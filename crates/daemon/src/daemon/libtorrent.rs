@@ -22,6 +22,13 @@ const LISTEN_PORT_FILE: &str = "listen.port";
 const DHT_STATE_FILE: &str = "dht.state";
 const STATS_EVERY: Duration = Duration::from_millis(500);
 const SAVE_DHT_EVERY: Duration = Duration::from_secs(15 * 60);
+/// How often the engine counts the nodes in its DHT routing table.
+const CHECK_DHT_EVERY: Duration = Duration::from_secs(60);
+/// How long the routing table may stay empty before the DHT starts over. Network changes can
+/// empty it for good: an engine that ran for days with one found no peer by DHT until it restarted.
+const DHT_EMPTY_FOR: Duration = Duration::from_secs(2 * 60);
+/// The longest wait between restarts while the table stays empty, as it does offline.
+const DHT_EMPTY_MOST: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Network {
@@ -44,6 +51,37 @@ pub struct Libtorrent {
     peers: Vec<SocketAddr>,
     stats_at: Instant,
     dht_saved_at: Instant,
+    dht_checked_at: Instant,
+    dht_watch: DhtWatch,
+}
+
+/// When an empty DHT routing table starts over, waiting twice as long after each restart that
+/// leaves it empty.
+#[derive(Debug, PartialEq)]
+struct DhtWatch {
+    empty_since: Option<Instant>,
+    wait: Duration,
+}
+
+impl DhtWatch {
+    fn new() -> Self {
+        Self { empty_since: None, wait: DHT_EMPTY_FOR }
+    }
+
+    /// Takes in a count of `nodes` at `now`, and says whether to restart the DHT.
+    fn restart(&mut self, nodes: u32, now: Instant) -> bool {
+        if nodes > 0 {
+            *self = Self::new();
+            return false;
+        }
+        let since = *self.empty_since.get_or_insert(now);
+        if now.duration_since(since) < self.wait {
+            return false;
+        }
+        self.empty_since = Some(now);
+        self.wait = (self.wait * 2).min(DHT_EMPTY_MOST);
+        true
+    }
 }
 
 /// The network interface every torrent socket is bound to, as last seen.
@@ -113,6 +151,8 @@ impl Libtorrent {
             peers,
             stats_at: now,
             dht_saved_at: now,
+            dht_checked_at: now,
+            dht_watch: DhtWatch::new(),
         };
         // Said on the first poll, so a play asked for at once already knows the interface is down.
         engine.watch_interface();
@@ -383,6 +423,23 @@ impl Libtorrent {
         self.events.push(EngineEvent::Interface { name, up });
     }
 
+    fn watch_dht(&mut self) {
+        let nodes = match self.session.dht_nodes() {
+            Ok(nodes) => nodes,
+            Err(e) => return log(&format!("cannot count the DHT nodes: {e}")),
+        };
+        if !self.dht_watch.restart(nodes, Instant::now()) {
+            return;
+        }
+        match self.session.restart_dht() {
+            Ok(()) => {
+                log("the DHT has no nodes, so it starts over from its bootstrap nodes");
+                self.dht_bootstrapped = false;
+            }
+            Err(e) => log(&format!("cannot restart the DHT: {e}")),
+        }
+    }
+
     fn save_dht_state(&mut self) {
         self.dht_saved_at = Instant::now();
         let Some(path) = &self.dht_state else { return };
@@ -561,6 +618,10 @@ impl Engine for Libtorrent {
         }
         if self.dht_saved_at.elapsed() >= SAVE_DHT_EVERY {
             self.save_dht_state();
+        }
+        if self.dht_state.is_some() && self.dht_checked_at.elapsed() >= CHECK_DHT_EVERY {
+            self.dht_checked_at = Instant::now();
+            self.watch_dht();
         }
         std::mem::take(&mut self.events)
     }
@@ -747,6 +808,26 @@ fn short(id: TorrentId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_dht_restarts_after_two_minutes_then_waits_twice_as_long() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut watch = DhtWatch::new();
+        let restarts: Vec<u64> = (0..=1500).step_by(60).filter(|&secs| watch.restart(0, at(secs))).collect();
+        assert_eq!(restarts, [120, 360, 840], "after 2, then 4, then 8 more minutes");
+
+        let mut watch = DhtWatch::new();
+        assert!(!watch.restart(0, at(0)));
+        assert!(!watch.restart(5, at(100)), "a node ends the wait");
+        assert!(!watch.restart(0, at(130)));
+        assert!(watch.restart(0, at(250)), "the next empty spell waits 2 minutes again");
+
+        let mut watch = DhtWatch { empty_since: None, wait: DHT_EMPTY_MOST };
+        assert!(!watch.restart(0, at(0)));
+        assert!(watch.restart(0, at(1800)));
+        assert_eq!(watch.wait, DHT_EMPTY_MOST, "the wait stops growing at 30 minutes");
+    }
 
     #[test]
     fn a_full_disk_is_disk_full_and_other_failures_are_storage_errors() {
