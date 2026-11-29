@@ -958,7 +958,7 @@ async fn while_the_torrent_interface_is_down_a_title_play_fails_at_once_unless_i
         h.play_title("tt0100258", None, None).await,
         [
             "resolved tt0100258 Night of the Living Dead",
-            "failed network_unavailable: torrential is waiting for wg0, the torrent_interface in config.yaml, to come up []",
+            "failed network_unavailable: torrential is waiting for wg0, the torrent.interface in config.yaml, to come up []",
         ]
     );
     assert_eq!((h.search.searches(), h.status().await.len()), (0, 1), "no source was looked for or tried");

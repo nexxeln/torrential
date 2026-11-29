@@ -354,7 +354,10 @@ fn serve(env: &Env, paths: &Paths, service: bool, http_port: Option<u16>, server
     let asked = |hook| test.and_then(|test| test.duration(hook));
     let timing = match asked(hooks::TITLE_WAIT) {
         Some(wait) => titles::Timing { file_list: wait, first_bytes: wait, ..titles::Timing::default() },
-        None => titles::Timing::default(),
+        None => {
+            let default = titles::Timing::default();
+            titles::Timing { file_list: settings.file_list_wait.unwrap_or(default.file_list), ..default }
+        }
     };
     let pause = |hook| test.map_or(Duration::ZERO, |test| test.pause(hook));
     let config = OwnerConfig {

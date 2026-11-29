@@ -745,7 +745,7 @@ fn doctor_says_which_port_torrents_listen_on_and_whether_it_is_bound() {
 
     assert_eq!(
         line(None, Some(46111), EngineAt::Here, true),
-        (CheckStatus::Ok, "46111, chosen automatically; set torrent_port to choose one".into())
+        (CheckStatus::Ok, "46111, chosen automatically; set torrent.port to choose one".into())
     );
     assert_eq!(line(set, None, EngineAt::Here, true), (CheckStatus::Ok, "25418 from config.yaml, bound".into()));
     let unbound = line(set, Some(46111), EngineAt::Here, false);

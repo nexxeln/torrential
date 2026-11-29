@@ -294,7 +294,7 @@ impl Libtorrent {
             }
             (A::ListenFailed { interface, port, transport, operation, error }, _) => {
                 let stays = if self.fixed_port.is_some() {
-                    "; torrents take no other port there, since torrent_port is set"
+                    "; torrents take no other port there, since torrent.port is set"
                 } else {
                     ""
                 };
@@ -739,7 +739,7 @@ fn interface_up(name: &str) -> bool {
     up
 }
 
-/// config.yaml refuses `torrent_interface` on Windows.
+/// config.yaml refuses `torrent.interface` on Windows.
 #[cfg(windows)]
 fn interface_up(_: &str) -> bool {
     false
@@ -755,7 +755,7 @@ fn free_port(ip: IpAddr, port: u16) -> std::io::Result<()> {
 fn port_taken(port: u16, interface: Option<&lt::InterfaceName>, e: &std::io::Error) -> Error {
     let on = interface.map_or_else(|| "every interface".to_string(), |name| name.to_string());
     Error::new(ErrorCode::NetworkUnavailable, format!("torrents cannot listen on port {port} on {on}: {e}")).with_hint(
-        "free the port, or set torrent_port in config.yaml to another one; \
+        "free the port, or set torrent.port in config.yaml to another one; \
          torrential does not move to another port, since only the configured one is forwarded",
     )
 }

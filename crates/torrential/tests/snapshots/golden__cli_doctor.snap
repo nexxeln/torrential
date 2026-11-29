@@ -34,6 +34,11 @@ expression: value
         "detail": "agents missing, claude missing"
       },
       {
+        "check": "port",
+        "status": "ok",
+        "detail": "chosen automatically when the engine first starts; set torrent.port to choose one"
+      },
+      {
         "check": "config",
         "status": "ok",
         "detail": "[home]/th/config/config.yaml"

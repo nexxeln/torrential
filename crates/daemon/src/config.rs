@@ -2,12 +2,13 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_saphyr::{Localizer, Location, SnippetMode, Spanned, UserMessageFormatter};
 use torrential_core::indexer::{ApiKey, KeyFrom};
-use torrential_core::units::{parse_size, size_text};
+use torrential_core::units::{self, parse_size, size_text};
 use torrential_core::{Error, ErrorCode, Playback, Preferences, Screen};
 use torrential_engine::InterfaceName;
 use torrential_search::catalog::CatalogConfig;
@@ -37,6 +38,8 @@ pub struct Config {
     pub torrent_interface: Option<InterfaceName>,
     /// The port torrents listen on, such as one a VPN forwards. `None` picks one automatically.
     pub torrent_port: Option<NonZeroU16>,
+    /// How long a play waits for a source's file list. `None` waits the default.
+    pub file_list_wait: Option<Duration>,
     pub branding: Branding,
 }
 
@@ -156,11 +159,22 @@ struct File {
     ffmpeg: Ffmpeg,
     plays: Plays,
     server: Option<bool>,
+    torrent: Torrent,
+    /// Moved to `torrent`, named here to say so.
     torrent_interface: Option<Spanned<String>>,
     torrent_port: Option<Spanned<i64>>,
     public_address: Option<Spanned<String>>,
     trusted_proxies: Vec<Spanned<String>>,
     branding: BrandingFile,
+}
+
+/// `torrent`: how torrents reach peers, and how long a play waits for them.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Torrent {
+    interface: Option<Spanned<String>>,
+    port: Option<Spanned<i64>>,
+    file_list_wait: Option<Spanned<String>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -826,16 +840,33 @@ fn parse(text: &str, env: &Env) -> Result<Config, Problem> {
         favicon: image("favicon", file.branding.favicon)?,
         icon: image("icon", file.branding.icon)?,
     };
+    let moved = |old: &str, new: &str, line: u64| (Some(line), format!("{old} is now {new}, under torrent"));
+    if let Some(old) = &file.torrent_interface {
+        return Err(moved("torrent_interface", "interface", old.referenced.line()));
+    }
+    if let Some(old) = &file.torrent_port {
+        return Err(moved("torrent_port", "port", old.referenced.line()));
+    }
     let torrent_interface =
-        file.torrent_interface.map(|Spanned { value, referenced, .. }| torrent_interface(&value, referenced.line()));
-    let torrent_port =
-        file.torrent_port
-            .map(|Spanned { value, referenced, .. }| {
-                u16::try_from(value).ok().and_then(NonZeroU16::new).ok_or_else(|| {
-                    (Some(referenced.line()), format!("torrent_port {value} is not a port from 1 to 65535"))
-                })
+        file.torrent.interface.map(|Spanned { value, referenced, .. }| torrent_interface(&value, referenced.line()));
+    let torrent_port = file
+        .torrent
+        .port
+        .map(|Spanned { value, referenced, .. }| {
+            u16::try_from(value).ok().and_then(NonZeroU16::new).ok_or_else(|| {
+                (Some(referenced.line()), format!("torrent.port {value} is not a port from 1 to 65535"))
             })
-            .transpose()?;
+        })
+        .transpose()?;
+    let file_list_wait = file
+        .torrent
+        .file_list_wait
+        .map(|Spanned { value, referenced, .. }| {
+            units::parse_duration(&value).filter(|wait| !wait.is_zero()).ok_or_else(|| {
+                (Some(referenced.line()), format!("torrent.file_list_wait {value:?} is not a wait such as 20s"))
+            })
+        })
+        .transpose()?;
     Ok(Config {
         downloads,
         search,
@@ -850,6 +881,7 @@ fn parse(text: &str, env: &Env) -> Result<Config, Problem> {
         exposure,
         torrent_interface: torrent_interface.transpose()?,
         torrent_port,
+        file_list_wait,
         branding,
     })
 }
@@ -857,7 +889,7 @@ fn parse(text: &str, env: &Env) -> Result<Config, Problem> {
 #[cfg(unix)]
 fn torrent_interface(name: &str, line: u64) -> Result<InterfaceName, Problem> {
     InterfaceName::new(name).ok_or_else(|| {
-        let message = format!("torrent_interface {name:?} is not a network interface name; use one like wg0");
+        let message = format!("torrent.interface {name:?} is not a network interface name; use one like wg0");
         (Some(line), message)
     })
 }
@@ -866,7 +898,7 @@ fn torrent_interface(name: &str, line: u64) -> Result<InterfaceName, Problem> {
 /// torrent traffic could still leave by another adapter.
 #[cfg(windows)]
 fn torrent_interface(_: &str, line: u64) -> Result<InterfaceName, Problem> {
-    Err((Some(line), "torrent_interface works on Linux and macOS, not on Windows".to_string()))
+    Err((Some(line), "torrent.interface works on Linux and macOS, not on Windows".to_string()))
 }
 
 fn describe(error: &serde_saphyr::Error) -> String {
@@ -1049,16 +1081,16 @@ sources:
         let read = |text: &str| parse(text, &env()).map(|c| c.torrent_interface.map(|name| name.to_string()));
         assert_eq!(read(""), Ok(None));
         if cfg!(windows) {
-            let refused = "torrent_interface works on Linux and macOS, not on Windows".to_string();
-            assert_eq!(read("torrent_interface: wg0\n"), Err((Some(1), refused)));
+            let refused = "torrent.interface works on Linux and macOS, not on Windows".to_string();
+            assert_eq!(read("torrent:\n  interface: wg0\n"), Err((Some(2), refused)));
             return;
         }
-        assert_eq!(read("torrent_interface: wg0\n"), Ok(Some("wg0".to_string())));
+        assert_eq!(read("torrent:\n  interface: wg0\n"), Ok(Some("wg0".to_string())));
         assert_eq!(
-            read("updates: auto\ntorrent_interface: wg0,eth0\n"),
+            read("updates: auto\ntorrent:\n  interface: wg0,eth0\n"),
             Err((
-                Some(2),
-                "torrent_interface \"wg0,eth0\" is not a network interface name; use one like wg0".to_string()
+                Some(3),
+                "torrent.interface \"wg0,eth0\" is not a network interface name; use one like wg0".to_string()
             ))
         );
     }
@@ -1067,12 +1099,33 @@ sources:
     fn torrent_port_is_one_port() {
         let read = |text: &str| parse(text, &env()).map(|c| c.torrent_port.map(NonZeroU16::get));
         assert_eq!(read(""), Ok(None));
-        assert_eq!(read("torrent_port: 25418\n"), Ok(Some(25418)));
+        assert_eq!(read("torrent:\n  port: 25418\n"), Ok(Some(25418)));
         for (text, value) in [("0", "0"), ("65536", "65536"), ("-1", "-1")] {
-            let refused = format!("torrent_port {value} is not a port from 1 to 65535");
-            assert_eq!(read(&format!("updates: auto\ntorrent_port: {text}\n")), Err((Some(2), refused)));
+            let refused = format!("torrent.port {value} is not a port from 1 to 65535");
+            assert_eq!(read(&format!("updates: auto\ntorrent:\n  port: {text}\n")), Err((Some(3), refused)));
         }
-        assert!(read("torrent_port: tun0\n").is_err());
+        assert!(read("torrent:\n  port: tun0\n").is_err());
+    }
+
+    #[test]
+    fn the_file_list_wait_is_a_duration_and_twenty_seconds_by_default() {
+        let read = |text: &str| parse(text, &env()).map(|c| c.file_list_wait);
+        assert_eq!(read(""), Ok(None));
+        assert_eq!(read("torrent:\n  file_list_wait: 45s\n"), Ok(Some(Duration::from_secs(45))));
+        assert_eq!(read("torrent:\n  file_list_wait: 1m\n"), Ok(Some(Duration::from_secs(60))));
+        for bad in ["0s", "soon"] {
+            let refused = format!("torrent.file_list_wait {bad:?} is not a wait such as 20s");
+            assert_eq!(read(&format!("torrent:\n  file_list_wait: {bad}\n")), Err((Some(2), refused)));
+        }
+        assert_eq!(crate::daemon::titles::Timing::default().file_list, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn the_old_torrent_keys_say_where_they_went() {
+        let read = |text: &str| parse(text, &env()).map(|_| ());
+        let moved = |old: &str, new: &str| format!("{old} is now {new}, under torrent");
+        assert_eq!(read("torrent_port: 25418\n"), Err((Some(1), moved("torrent_port", "port"))));
+        assert_eq!(read("\ntorrent_interface: wg0\n"), Err((Some(2), moved("torrent_interface", "interface"))));
     }
 
     #[test]

@@ -248,8 +248,8 @@ pub fn port_check(
         return check(
             CheckStatus::Ok,
             match saved {
-                Some(port) => format!("{port}, chosen automatically; set torrent_port to choose one"),
-                None => "chosen automatically when the engine first starts; set torrent_port to choose one".into(),
+                Some(port) => format!("{port}, chosen automatically; set torrent.port to choose one"),
+                None => "chosen automatically when the engine first starts; set torrent.port to choose one".into(),
             },
         );
     };

@@ -224,10 +224,10 @@ pub async fn run(ctx: &Ctx, ask: PlayTitle, mut report: impl FnMut(AttemptEvent)
 fn unreachable(interface: &str) -> Error {
     Error::new(
         ErrorCode::NetworkUnavailable,
-        format!("torrential is waiting for {interface}, the torrent_interface in config.yaml, to come up"),
+        format!("torrential is waiting for {interface}, the torrent.interface in config.yaml, to come up"),
     )
     .with_hint(format!(
-        "bring {interface} up, or remove torrent_interface from config.yaml and run torrential engine stop"
+        "bring {interface} up, or remove torrent.interface from config.yaml and run torrential engine stop"
     ))
 }
 

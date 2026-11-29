@@ -105,7 +105,7 @@ pub fn job_state_cell(job: &Job) -> Cell {
 /// The line that says why downloads wait, once for all of them.
 pub fn waiting_line<'a>(jobs: impl IntoIterator<Item = &'a Job>) -> Option<String> {
     let name = jobs.into_iter().find_map(|job| job.waiting_for.as_deref())?;
-    Some(format!("waiting for {}, the torrent_interface in config.yaml, to come up", sanitize(name)))
+    Some(format!("waiting for {}, the torrent.interface in config.yaml, to come up", sanitize(name)))
 }
 
 pub fn next_for_stopped(status: &JobStatus, id: &str) -> Option<String> {

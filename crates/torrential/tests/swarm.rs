@@ -598,13 +598,13 @@ fn a_download_bound_to_a_missing_interface_waits_for_it_and_takes_nothing_from_a
     let fixture = Fixture::new("set", &SET, 13);
     let seeder = Seeder::start(&fixture, None);
     let home = Home::seeded_by(&[&seeder]);
-    home.write_config("torrent_interface: tr-missing0\n");
+    home.write_config("torrent:\n  interface: tr-missing0\n");
     home.get(&fixture.torrent_file(), &[]);
     let job = home.until(&fixture.id(), "it waits for the interface", |j| j["waiting_for"] == "tr-missing0");
     assert_eq!(state(&job), "downloading");
     let status = home.run(&["status"]);
     assert!(
-        status.stdout.contains("waiting for tr-missing0, the torrent_interface in config.yaml, to come up"),
+        status.stdout.contains("waiting for tr-missing0, the torrent.interface in config.yaml, to come up"),
         "{}",
         status.stdout
     );
@@ -619,7 +619,7 @@ fn a_download_bound_to_the_loopback_interface_finishes_through_it() {
     let fixture = Fixture::new("set", &SET, 14);
     let seeder = Seeder::start(&fixture, None);
     let home = Home::seeded_by(&[&seeder]);
-    home.write_config(&format!("torrent_interface: {LOOPBACK}\n"));
+    home.write_config(&format!("torrent:\n  interface: {LOOPBACK}\n"));
     home.get(&fixture.torrent_file(), &[]);
     let wait = home.run(&["wait", &fixture.short()]);
     assert_eq!(wait.code, 0, "{}{}", wait.stdout, wait.stderr);
