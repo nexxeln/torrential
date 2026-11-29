@@ -679,6 +679,22 @@ rust::Vec<std::uint8_t> Session::save_state() const {
   return to_vec(lt::write_session_params_buf(params, lt::session_handle::save_dht_state));
 }
 
+std::uint32_t Session::dht_nodes() const {
+  lt::session_params const params = session_.session_state(lt::session_handle::save_dht_state);
+  return static_cast<std::uint32_t>(params.dht_state.nodes.size() + params.dht_state.nodes6.size());
+}
+
+// Two packs, since libtorrent runs a setting's update only when its value changes. Starting the
+// DHT adds the bootstrap routers again, or looks them up if it never resolved them.
+void Session::restart_dht() {
+  lt::settings_pack off;
+  off.set_bool(lt::settings_pack::enable_dht, false);
+  session_.apply_settings(std::move(off));
+  lt::settings_pack on;
+  on.set_bool(lt::settings_pack::enable_dht, true);
+  session_.apply_settings(std::move(on));
+}
+
 std::uint16_t Session::listen_port() const { return session_.listen_port(); }
 
 rust::Vec<AlertRecord> Session::wait_alerts(std::uint32_t timeout_ms) {

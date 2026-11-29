@@ -74,6 +74,8 @@ class Session {
   void download_in_order(rust::Slice<const std::uint8_t> id);
   void set_download_limit(rust::Slice<const std::uint8_t> id, std::uint32_t bytes_per_second);
   rust::Vec<std::uint8_t> save_state() const;
+  std::uint32_t dht_nodes() const;
+  void restart_dht();
   std::uint16_t listen_port() const;
   rust::Vec<AlertRecord> wait_alerts(std::uint32_t timeout_ms);
   void set_alert_notify(rust::Box<AlertWaker> waker);
