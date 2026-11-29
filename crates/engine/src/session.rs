@@ -237,6 +237,16 @@ impl Session {
         Ok(DhtState::from_bytes(bytes))
     }
 
+    /// The nodes in the DHT routing table, over IPv4 and IPv6.
+    pub fn dht_nodes(&self) -> Result<u32, EngineError> {
+        self.native.dht_nodes().map_err(bridge::error)
+    }
+
+    /// Stops the DHT and starts it again, which bootstraps it from the bootstrap nodes.
+    pub fn restart_dht(&mut self) -> Result<(), EngineError> {
+        self.native.pin_mut().restart_dht().map_err(bridge::error)
+    }
+
     /// The TCP port peers should use for the first listen socket: the port a
     /// UPnP or NAT-PMP mapping gave, if one exists, otherwise the bound port.
     /// `None` while no socket is open.

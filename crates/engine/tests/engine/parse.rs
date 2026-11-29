@@ -96,6 +96,25 @@ fn saved_dht_state_keeps_the_node_id() {
 }
 
 #[test]
+fn a_dht_that_reaches_no_router_has_no_nodes_and_runs_again_after_a_restart() {
+    let config = Config { dht: Dht::On { bootstrap_nodes: vec!["127.0.0.1:9".to_owned()] }, ..Config::loopback() };
+    let running = |s: &Session| {
+        let state = s.save_state().unwrap();
+        bencode::dict_value(state.as_bytes(), b"dht state")
+            .and_then(|dht| bencode::dict_value(dht, b"node-id"))
+            .is_some()
+    };
+
+    let mut node = Node::new(config);
+    node.wait_until("a running DHT", running);
+    assert_eq!(node.session.dht_nodes().unwrap(), 0);
+
+    node.session.restart_dht().unwrap();
+    node.wait_until("the DHT running again", running);
+    assert_eq!(node.session.dht_nodes().unwrap(), 0);
+}
+
+#[test]
 fn listen_failures_and_taken_ports() {
     let unassigned: SocketAddr = "192.0.2.1:6881".parse().unwrap();
     let mut session =

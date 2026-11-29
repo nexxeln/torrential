@@ -223,6 +223,8 @@ pub(crate) mod ffi {
         fn download_in_order(self: Pin<&mut Session>, id: &[u8]) -> Result<()>;
         fn set_download_limit(self: Pin<&mut Session>, id: &[u8], bytes_per_second: u32) -> Result<()>;
         fn save_state(self: &Session) -> Result<Vec<u8>>;
+        fn dht_nodes(self: &Session) -> Result<u32>;
+        fn restart_dht(self: Pin<&mut Session>) -> Result<()>;
         fn listen_port(self: &Session) -> Result<u16>;
         fn wait_alerts(self: Pin<&mut Session>, timeout_ms: u32) -> Result<Vec<AlertRecord>>;
         fn set_alert_notify(self: Pin<&mut Session>, waker: Box<AlertWaker>);
