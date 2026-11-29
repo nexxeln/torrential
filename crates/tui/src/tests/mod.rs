@@ -119,6 +119,7 @@ fn release(
         seeds: Vec::new(),
         live: None,
         mismatch: None,
+        demoted: None,
     }
 }
 

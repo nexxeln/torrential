@@ -68,6 +68,22 @@ pub struct SearchConfig {
     /// How many of the top results have their swarm counted by its trackers and the DHT before
     /// the final ranking. 0 ranks by the indexers' counts alone.
     pub live_checks: usize,
+    /// Where archive.org's items of a title that is not in the public domain rank.
+    pub archive_org: ArchiveOrg,
+}
+
+/// Where archive.org's items of a title rank, unless they are in the public domain, which always
+/// rank by their own merits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveOrg {
+    /// With every other source.
+    On,
+    /// After every other source.
+    #[default]
+    Last,
+    /// Not at all.
+    Off,
 }
 
 impl Default for SearchConfig {
@@ -78,6 +94,7 @@ impl Default for SearchConfig {
             endpoints: BTreeMap::new(),
             disabled: Vec::new(),
             live_checks: SearchConfig::LIVE_CHECKS,
+            archive_org: ArchiveOrg::default(),
         }
     }
 }
@@ -142,6 +159,7 @@ struct Inner {
     /// so a download of it starts from those servers.
     servers: Mutex<VecDeque<Servers>>,
     checks: Checks,
+    archive_org: ArchiveOrg,
 }
 
 struct Registry {
@@ -285,7 +303,9 @@ impl Search {
             if !lookups.is_empty() {
                 let answered: Vec<Run> = runs.iter().flatten().cloned().collect();
                 let checks = &self.inner.checks;
-                let (result, linked) = merged(query, rank_for(), terms, &answered, millis(started.elapsed()), checks);
+                let elapsed = millis(started.elapsed());
+                let archive_org = self.inner.archive_org;
+                let (result, linked) = merged(query, rank_for(), terms, &answered, elapsed, checks, archive_org);
                 cache.remember(self.inner.saved_links(linked));
                 let pending = selected
                     .iter()
@@ -301,7 +321,7 @@ impl Search {
         let checks = &self.inner.checks;
         // Counts move releases into the top, so it is counted again until each there is.
         for _ in 0..LIVE_ROUNDS {
-            let (_, linked) = merged(query, rank_for(), terms, &runs, 0, checks);
+            let (_, linked) = merged(query, rank_for(), terms, &runs, 0, checks, self.inner.archive_org);
             let counting: Vec<_> = linked
                 .iter()
                 .filter_map(|(release, _)| match release.id {
@@ -314,7 +334,8 @@ impl Search {
             }
             futures_util::future::join_all(counting).await;
         }
-        let (result, linked) = assemble(query, rank_for(), terms, &runs, millis(started.elapsed()), checks)?;
+        let elapsed = millis(started.elapsed());
+        let (result, linked) = assemble(query, rank_for(), terms, &runs, elapsed, checks, self.inner.archive_org)?;
         cache.remember(self.inner.saved_links(linked));
         Ok(result)
     }
@@ -404,7 +425,8 @@ impl Inner {
         let registry = RwLock::new(Arc::new(Registry::new(config)?));
         let stores = Stores::new(config.cache_dir.clone());
         let checks = Checks::new(config.live_checks, seeds.detached());
-        Ok(Inner { http, seeds, links, registry, stores, cache, servers: Mutex::default(), checks })
+        let archive_org = config.archive_org;
+        Ok(Inner { http, seeds, links, registry, stores, cache, servers: Mutex::default(), checks, archive_org })
     }
 
     fn registry(&self) -> Arc<Registry> {

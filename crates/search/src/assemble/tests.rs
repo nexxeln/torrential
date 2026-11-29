@@ -37,6 +37,11 @@ fn with(mut o: Observation, seeders: Option<u32>, size: Option<u64>, published: 
     o
 }
 
+/// archive.org's items of a film in the public domain, which its license says they are.
+fn public(rows: Vec<Observation>) -> Vec<Observation> {
+    rows.into_iter().map(|row| row.flag(Flag::PublicDomain, true)).collect()
+}
+
 fn fresh(source: &Arc<SourceMeta>, rows: Vec<Observation>) -> Run {
     Run { source: source.clone(), answer: Answer::Fresh(Arc::new(rows)), elapsed_ms: 40 }
 }
@@ -46,7 +51,9 @@ fn failed(source: &Arc<SourceMeta>, failure: Failure) -> Run {
 }
 
 fn search(query: &SearchQuery, runs: &[Run]) -> SearchResult {
-    assemble(query, query.profile.clone(), &Terms::parse(&query.text), runs, 1200, &Checks::off()).unwrap().0
+    assemble(query, query.profile.clone(), &Terms::parse(&query.text), runs, 1200, &Checks::off(), ArchiveOrg::On)
+        .unwrap()
+        .0
 }
 
 fn names(result: &SearchResult) -> Vec<&str> {
@@ -107,6 +114,7 @@ fn merges_one_torrent_listed_by_two_sources() {
             ],
             live: None,
             mismatch: None,
+            demoted: None,
         }]
     );
     assert_eq!(result.total, 1);
@@ -129,7 +137,7 @@ fn a_count_far_above_another_indexers_is_doubted_and_the_lower_one_ranks() {
     };
     let q = SearchQuery::new("avengers endgame");
     let terms = Terms::parse(&q.text);
-    let (result, _) = assemble(&q, Profile::default(), &terms, &runs(0x37), 0, &checks).unwrap();
+    let (result, _) = assemble(&q, Profile::default(), &terms, &runs(0x37), 0, &checks, ArchiveOrg::On).unwrap();
     let release = &result.releases[0];
     assert_eq!(release.seeders, Some(1));
     assert_eq!(
@@ -142,11 +150,11 @@ fn a_count_far_above_another_indexers_is_doubted_and_the_lower_one_ranks() {
     assert!(!checks.doubted("kickasstorrents"), "once is not yet a habit");
 
     for hash in [0x38, 0x39] {
-        assemble(&q, Profile::default(), &terms, &runs(hash), 0, &checks).unwrap();
+        assemble(&q, Profile::default(), &terms, &runs(hash), 0, &checks, ArchiveOrg::On).unwrap();
     }
     assert!(checks.doubted("kickasstorrents"));
     let alone = [fresh(&knaben(), vec![endgame(0x40, 900, Some("kickasstorrents"))])];
-    let (result, _) = assemble(&q, Profile::default(), &terms, &alone, 0, &checks).unwrap();
+    let (result, _) = assemble(&q, Profile::default(), &terms, &alone, 0, &checks, ArchiveOrg::On).unwrap();
     assert_eq!(result.releases[0].seeders, Some(900), "a lone count still stands");
     assert!(result.releases[0].seeds[0].doubtful, "but is marked as doubted");
 }
@@ -228,6 +236,7 @@ fn private_links_stay_out_of_results_and_with_their_own_listing() {
         &[fresh(&knaben(), vec![public]), fresh(&torznab, vec![private, private_only])],
         0,
         &Checks::off(),
+        ArchiveOrg::On,
     )
     .unwrap();
 
@@ -276,6 +285,7 @@ fn locator_rows_get_a_stable_u_ref() {
         &[fresh(&torznab, vec![locator()])],
         0,
         &Checks::off(),
+        ArchiveOrg::On,
     )
     .unwrap();
     let again = search(&q, &[fresh(&torznab, vec![locator(), locator()])]);
@@ -752,7 +762,8 @@ fn every_source_failing_is_an_error_not_an_empty_list() {
         failed(&knaben(), Failure::Timeout),
         failed(&archive(), Failure::Irrelevant),
     ];
-    let err = assemble(&q, Profile::default(), &Terms::parse("ubuntu"), &runs, 6000, &Checks::off()).unwrap_err();
+    let err = assemble(&q, Profile::default(), &Terms::parse("ubuntu"), &runs, 6000, &Checks::off(), ArchiveOrg::On)
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::ProvidersUnavailable);
     assert_eq!(err.message, "all sources failed (archive.org, knaben, apibay)");
     assert_eq!(
@@ -839,7 +850,7 @@ fn a_thousand_shuffles_give_one_order() {
         groups.iter().map(|(s, rows)| fresh(s, rows.clone())).collect()
     };
     let (expected, expected_linked) =
-        assemble(&query, Profile::default(), &terms, &runs_from(&base), 0, &Checks::off()).unwrap();
+        assemble(&query, Profile::default(), &terms, &runs_from(&base), 0, &Checks::off(), ArchiveOrg::On).unwrap();
     assert_eq!(expected.releases.len(), 25);
     let hybrid = expected.releases.iter().find(|r| r.id.to_ref() == h(0x01)).unwrap();
     assert_eq!(hybrid.name, "Night of the Living Dead (1968) 1080p");
@@ -854,7 +865,8 @@ fn a_thousand_shuffles_give_one_order() {
             rng.shuffle(rows);
         }
         let (shuffled, linked) =
-            assemble(&query, Profile::default(), &terms, &runs_from(&groups), 0, &Checks::off()).unwrap();
+            assemble(&query, Profile::default(), &terms, &runs_from(&groups), 0, &Checks::off(), ArchiveOrg::On)
+                .unwrap();
         assert_eq!(shuffled.releases, expected.releases);
         assert_eq!(linked, expected_linked);
         assert_eq!(shuffled.sources, expected.sources);
@@ -927,7 +939,7 @@ fn archive_org_without_seeders_counts_as_a_strong_swarm() {
     let lawful = video(0x64, "Night of the Living Dead (1968)", None, 1_200_000_000);
     let dead = video(0x6c, "Night Of The Living Dead ( 1968)", Some(0), 800_000_000);
     let yts = video(0x65, "Night of the Living Dead (1968) 1080p BRRip x264 -YTS", Some(232), 1_600_000_000);
-    let runs = [fresh(&archive(), vec![dead, lawful]), fresh(&knaben(), vec![dvdrip(), yts])];
+    let runs = [fresh(&archive(), public(vec![dead, lawful])), fresh(&knaben(), vec![dvdrip(), yts])];
     assert_eq!(
         played(&night(Namesakes::Leading, 1968), Profile::default(), &runs),
         [
@@ -1001,7 +1013,7 @@ fn archived(byte: u8, videos: &[(&str, u64, u32, u32)]) -> Observation {
                 "ogv" => Some(VideoCodec::Old),
                 _ => None,
             };
-            VideoFile { name: format!("night.{extension}"), size, width, height, codec }
+            VideoFile { name: format!("night.{extension}"), size, width, height, codec, length: None }
         })
         .collect();
     o
@@ -1141,7 +1153,10 @@ fn a_remux_that_fits_the_screen_plays_after_a_copy_that_streams() {
     let remux = "Night of the Living Dead (1968) 4K UHD Blu-ray Remux";
     let runs = [fresh(
         &archive(),
-        vec![video(0x95, remux, None, 59 * GB), video(0x96, "Night of the Living Dead (1968)", None, 1_200_000_000)],
+        public(vec![
+            video(0x95, remux, None, 59 * GB),
+            video(0x96, "Night of the Living Dead (1968)", None, 1_200_000_000),
+        ]),
     )];
     let on_4k = preferring(Preferences { screen: Some(Screen::Tv4k), ..Preferences::default() });
     assert_eq!(played(&night(Namesakes::Leading, 1968), on_4k, &runs), ["Night of the Living Dead (1968)", remux]);
@@ -1207,14 +1222,14 @@ fn a_plainly_named_release_plays_before_an_alternate_version() {
     let flesh = "Night of the Living Dead (1968) - The Flesh Harvest 4k re-sound design (2024)";
     let runs = [fresh(
         &archive(),
-        vec![
+        public(vec![
             video(0x88, flesh, None, 15 * GB),
             video(0x89, "Night of the Living Dead (1968) [colorised, 4k, 60FPS]", None, 6_900_000_000),
             video(0x8a, "Night Of The Living Dead (1968) Synthwave Horror Cut", None, 1_900_000_000),
             video(0x8b, "Night Of The Living Dead 1968 Svengoolie", None, 2_700_000_000),
             video(0x8c, "Night Of The Living Dead (1968) Colorized", None, 1_200_000_000),
             video(0x64, "Night of the Living Dead (1968)", None, 1_200_000_000),
-        ],
+        ]),
     )];
     let screen = preferring(Preferences { screen: Some(Screen::Tv), ..Preferences::default() });
     assert_eq!(
@@ -1315,7 +1330,7 @@ fn a_remake_with_another_year_is_absent() {
     let remake = video(0x68, "Night of the Living Dead (1990) 1080p BluRay", Some(500), 9 * GB);
     let dated = video(0x65, "Night Of The Living Dead 1968 720p BRRip x264-x0r", Some(22), 1_700_000_000);
     let yearless = video(0x6b, "night_of_the_living_dead", None, 1_100_000_000);
-    let runs = [fresh(&archive(), vec![yearless]), fresh(&knaben(), vec![remake, dated])];
+    let runs = [fresh(&archive(), public(vec![yearless])), fresh(&knaben(), vec![remake, dated])];
     assert_eq!(
         played(&night(Namesakes::Leading, 1968), Profile::default(), &runs),
         ["Night Of The Living Dead 1968 720p BRRip x264-x0r", "night_of_the_living_dead"],
@@ -1399,7 +1414,8 @@ fn live_counts_rank_in_place_of_the_indexers_unless_no_swarm_answered() {
     let q = SearchQuery { sort: Sort::Seeds, ..SearchQuery::new("avengers endgame") };
     let id = |hash: u8| TorrentId::from_bytes([hash; 20]);
     let ranked = |checks: &Checks| {
-        let (result, _) = assemble(&q, Profile::default(), &Terms::parse(&q.text), &runs, 0, checks).unwrap();
+        let (result, _) =
+            assemble(&q, Profile::default(), &Terms::parse(&q.text), &runs, 0, checks, ArchiveOrg::On).unwrap();
         result.releases.iter().map(|r| (r.seeders, r.live)).collect::<Vec<_>>()
     };
 
@@ -1421,4 +1437,108 @@ fn live_counts_rank_in_place_of_the_indexers_unless_no_swarm_answered() {
         offline.taken(id(hash), Live::Unreachable);
     }
     assert_eq!(ranked(&offline), [(Some(1105), None), (Some(40), None), (Some(15), None)]);
+}
+
+fn endgame() -> Wanted {
+    Wanted {
+        name: "Avengers: Endgame".into(),
+        year: Some(2019),
+        episode: None,
+        namesakes: Namesakes::None,
+        runtime: Some(std::time::Duration::from_secs(181 * 60)),
+        season_episodes: None,
+        countries: Default::default(),
+    }
+}
+
+/// An archive.org item of `name`, in `collections`, whose list of files came with a video of
+/// `minutes`, or with no video.
+fn item(byte: u8, name: &str, collections: &[&str], minutes: Option<u64>) -> Observation {
+    let mut o = video(byte, name, None, 4 * GB);
+    o.item = Some(crate::observation::Item {
+        collections: collections.iter().map(|c| c.to_string()).collect(),
+        year: None,
+        listed: true,
+    });
+    o.videos = minutes
+        .map(|minutes| VideoFile {
+            name: "film.mp4".into(),
+            size: 4 * GB,
+            width: 1280,
+            height: 720,
+            codec: None,
+            length: Some(std::time::Duration::from_secs(minutes * 60)),
+        })
+        .into_iter()
+        .collect();
+    o
+}
+
+fn archive_runs() -> [Run; 2] {
+    let items = vec![
+        item(0xa1, "Avengers: Endgame (uSer395x)", &["opensource_movies"], None),
+        item(0xa2, "Avengers Endgame", &["roosterteetharchive", "podcasts"], Some(129)),
+        item(0xa3, "avengers-endgame", &["opensource_movies"], Some(11)),
+        item(0xa4, "Avengers Endgame 2019 Interview", &["opensource_movies"], Some(190)),
+        item(0xa5, "Avengers Endgame 2019", &["opensource_movies"], Some(181)),
+    ];
+    let yts = video(0xa6, "Avengers Endgame (2019) 1080p BRRip x264 -YTS", Some(822), 3 * GB);
+    [fresh(&archive(), items), fresh(&knaben(), vec![yts])]
+}
+
+#[test]
+fn archive_org_items_that_are_not_the_film_rank_last_and_say_why() {
+    let query = for_title(&endgame(), Profile::default());
+    let (result, _) = assemble(
+        &query,
+        Profile::default(),
+        &Terms::parse(&query.text),
+        &archive_runs(),
+        0,
+        &Checks::off(),
+        ArchiveOrg::Last,
+    )
+    .unwrap();
+    let mut why: Vec<(&str, Option<(&str, bool)>)> = result
+        .releases
+        .iter()
+        .map(|r| (r.name.as_str(), r.demoted.as_ref().map(|d| (d.why.as_str(), d.rejected))))
+        .collect();
+    let last = "archive.org: not in the public domain, so it ranks after the torrents";
+    assert_eq!(
+        why[..2],
+        [("Avengers Endgame (2019) 1080p BRRip x264 -YTS", None), ("Avengers Endgame 2019", Some((last, false)))]
+    );
+    why[2..].sort();
+    assert_eq!(
+        why[2..],
+        [
+            ("Avengers Endgame", Some(("archive.org: filed under podcasts", true))),
+            ("Avengers Endgame 2019 Interview", Some(("archive.org: its name says interview", true))),
+            ("Avengers: Endgame (uSer395x)", Some(("archive.org: it holds no video file", true))),
+            ("avengers-endgame", Some(("archive.org: 11 min, expected 181", true))),
+        ],
+        "an item that is likely not the film goes after every other"
+    );
+}
+
+#[test]
+fn archive_org_items_of_a_film_not_in_the_public_domain_can_rank_with_the_rest_or_not_at_all() {
+    let query = for_title(&endgame(), Profile::default());
+    let mut unlisted = item(0xa7, "Avengers Endgame (2019)", &["opensource_movies"], None);
+    unlisted.item.as_mut().unwrap().listed = false;
+    let mut runs = archive_runs();
+    runs[0] = fresh(&archive(), vec![item(0xa5, "Avengers Endgame 2019", &["opensource_movies"], Some(181)), unlisted]);
+    let ranked = |archive_org| {
+        let terms = Terms::parse(&query.text);
+        let (result, _) = assemble(&query, Profile::default(), &terms, &runs, 0, &Checks::off(), archive_org).unwrap();
+        result.releases.into_iter().filter(|r| r.demoted.is_none()).map(|r| r.name).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ranked(ArchiveOrg::On),
+        ["Avengers Endgame 2019", "Avengers Endgame (2019) 1080p BRRip x264 -YTS", "Avengers Endgame (2019)"],
+        "with archive.org on, an item whose 720p video runs the film's length ranks with the rest, and one \
+         whose resolution and seeders are unknown ranks after a known one"
+    );
+    assert_eq!(ranked(ArchiveOrg::Off), ["Avengers Endgame (2019) 1080p BRRip x264 -YTS"]);
 }

@@ -67,6 +67,7 @@ pub fn declarations(cfg: &Config) -> Vec<String> {
         Swarm::decl(cfg),
         SeedCount::decl(cfg),
         Live::decl(cfg),
+        Demoted::decl(cfg),
         ReleaseWire::decl(cfg),
         SourceOutcome::decl(cfg),
         SourceReport::decl(cfg),

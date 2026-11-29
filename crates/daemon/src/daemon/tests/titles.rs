@@ -47,6 +47,7 @@ pub(super) fn listed(t: &fake::TorrentFile, source: &str, seeders: Option<u32>) 
         seeds: Vec::new(),
         live: None,
         mismatch: None,
+        demoted: None,
     }
 }
 

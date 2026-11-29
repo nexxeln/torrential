@@ -52,6 +52,20 @@ pub struct Release {
     /// file list is known.
     #[serde(default)]
     pub mismatch: Option<String>,
+    /// Why it ranks after every other release. Only in a title's sources.
+    #[serde(default)]
+    pub demoted: Option<Demoted>,
+}
+
+/// Why a release of a title ranks last, as its catalog shows it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Demoted {
+    /// Such as `archive.org: 42 min, expected 181`.
+    pub why: String,
+    /// It is likely not the title at all, so a play tries it only when asked for it by name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejected: bool,
 }
 
 /// The seed count one indexer reports for a release.
@@ -136,6 +150,9 @@ pub(crate) struct ReleaseWire<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(as = "Option<String>", optional))]
     mismatch: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Demoted>", optional))]
+    demoted: &'a Option<Demoted>,
 }
 
 impl Serialize for Release {
@@ -159,6 +176,7 @@ impl Serialize for Release {
             seeds,
             live,
             mismatch,
+            demoted,
         } = self;
         ReleaseWire {
             id,
@@ -180,6 +198,7 @@ impl Serialize for Release {
             seeds,
             live: *live,
             mismatch,
+            demoted,
         }
         .serialize(serializer)
     }
@@ -357,6 +376,7 @@ mod tests {
             seeds: Vec::new(),
             live: None,
             mismatch: None,
+            demoted: None,
         }
     }
 

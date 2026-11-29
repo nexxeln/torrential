@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use torrential_core::id::parse_full_infohash;
@@ -22,6 +23,17 @@ pub(crate) struct Observation {
     /// The video files the item holds, as its catalog lists them. Only archive.org lists them, and
     /// only in a title's search.
     pub videos: Vec<VideoFile>,
+    /// What archive.org says of the item beyond its name. `None` from every other source.
+    pub item: Option<Item>,
+}
+
+/// An archive.org item's collections and year, and whether the list of its files came.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Item {
+    pub collections: Vec<String>,
+    pub year: Option<u16>,
+    /// The list came, so `videos` holds every video file in it, maybe none.
+    pub listed: bool,
 }
 
 /// A video file of an item, with the size of its picture.
@@ -34,6 +46,8 @@ pub(crate) struct VideoFile {
     pub height: u32,
     /// `None` when its catalog's format does not say.
     pub codec: Option<VideoCodec>,
+    /// How long it runs, when its catalog says.
+    pub length: Option<Duration>,
 }
 
 /// A video's codec, as a catalog's format or a release's name gives it.
@@ -73,6 +87,7 @@ impl Observation {
             info_url: None,
             origin: None,
             videos: Vec::new(),
+            item: None,
         })
     }
 

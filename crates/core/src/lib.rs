@@ -34,6 +34,6 @@ pub use job::{Eighths, FileRisk, Job, JobStatus, PieceMap, Place, Progress, Sele
 pub use preferences::{Decoders, Decoding, Playback, Preferences, Screen};
 pub use profile::{Arch, Display, Language, Machine, Os, Player, Profile, Setting, Source, Viewer};
 pub use quality::{Codec, Quality, Resolution};
-pub use release::{Category, Flag, Live, Release, SearchQuery, SearchResult, SeedCount, Sort, Swarm};
+pub use release::{Category, Demoted, Flag, Live, Release, SearchQuery, SearchResult, SeedCount, Sort, Swarm};
 pub use target::Target;
 pub use watching::{AttemptEvent, Check, Next, TitleLink, Watched};

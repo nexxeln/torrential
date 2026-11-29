@@ -47,7 +47,9 @@ async fn main() {
         };
         let size = release.size.map_or("?".into(), |bytes| format!("{:.1}G", bytes as f64 / 1e9));
         let words = wanted.other_words(&release.name);
-        println!("  {span:<9}{seeders:>9} seeds {size:>7} +{words}  {}  [{}]", release.name, release.sources.join(","));
+        let demoted = release.demoted.as_ref().map(|d| format!("  ({})", d.why)).unwrap_or_default();
+        let (name, from) = (&release.name, release.sources.join(","));
+        println!("  {span:<9}{seeders:>9} seeds {size:>7} +{words}  {name}  [{from}]{demoted}");
     }
 
     let ids: Vec<_> = kept.releases.iter().map(|r| r.id).collect();

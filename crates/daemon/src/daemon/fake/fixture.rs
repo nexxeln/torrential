@@ -241,6 +241,7 @@ impl Iso {
             seeds: Vec::new(),
             live: None,
             mismatch: None,
+            demoted: None,
         }
     }
 }
@@ -284,6 +285,7 @@ pub fn search(now: i64) -> Search {
             seeds: Vec::new(),
             live: None,
             mismatch: None,
+            demoted: None,
         });
     }
     let script = vec![

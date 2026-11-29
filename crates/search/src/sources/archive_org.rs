@@ -47,7 +47,7 @@ const FORMAT_CODECS: [(&str, VideoCodec); 12] = [
     ("Motion JPEG", VideoCodec::Old),
 ];
 
-const FIELDS: [&str; 10] = [
+const FIELDS: [&str; 12] = [
     "identifier",
     "title",
     "btih",
@@ -58,6 +58,8 @@ const FIELDS: [&str; 10] = [
     "mediatype",
     "color",
     "format",
+    "collection",
+    "year",
 ];
 
 /// Archive.org's names for video files, most common first.
@@ -95,26 +97,32 @@ pub(super) async fn search(ctx: &Ctx<'_>, base: &Url) -> Result<Vec<Observation>
         let until = (ctx.started + LISTS_BY).min(ctx.deadline);
         let of_title = |o: &Observation| o.category == Some(Category::Video) && wanted.fit(o.name()).is_some();
         let videos = items.iter_mut().filter(|(_, o)| of_title(o)).take(FILES_OF);
-        join_all(videos.map(|(id, observation)| async move { observation.videos = files(ctx, base, id, until).await }))
-            .await;
+        join_all(videos.map(|(id, observation)| async move {
+            let listed = files(ctx, base, id, until).await;
+            if let (Some(item), Some(_)) = (&mut observation.item, &listed) {
+                item.listed = true;
+            }
+            observation.videos = listed.unwrap_or_default();
+        }))
+        .await;
     }
     Ok(items.into_iter().map(|(_, observation)| observation).collect())
 }
 
-/// The video files of the item `id`, from archive.org's list of its files, by `until`. None when
+/// The video files of the item `id`, from archive.org's list of its files, by `until`. `None` when
 /// the list has not come by then or will not, and the search is then partial.
-async fn files(ctx: &Ctx<'_>, base: &Url, id: &str, until: Instant) -> Vec<VideoFile> {
+async fn files(ctx: &Ctx<'_>, base: &Url, id: &str, until: Instant) -> Option<Vec<VideoFile>> {
     let listing = ctx.stores.lists.of(ctx.http, at(base, &format!("metadata/{id}/files")), id);
     match timeout_at(until, listing).await {
-        Ok(Some(files)) => files,
+        Ok(Some(files)) => Some(files),
         Ok(None) => {
             ctx.stores.lists.forget(id);
             ctx.mark_partial();
-            Vec::new()
+            None
         }
         Err(_) => {
             ctx.mark_partial();
-            Vec::new()
+            None
         }
     }
 }
@@ -180,6 +188,7 @@ struct FileDoc {
     size: Option<Number>,
     width: Option<Number>,
     height: Option<Number>,
+    length: Option<Number>,
 }
 
 /// Archive.org writes a file's numbers as strings, and now and then as numbers.
@@ -187,15 +196,29 @@ struct FileDoc {
 #[serde(untagged)]
 enum Number {
     Text(String),
-    Number(u64),
+    Whole(u64),
+    Fraction(f64),
 }
 
 impl Number {
     fn get(&self) -> Option<u64> {
         match self {
             Number::Text(text) => text.trim().parse().ok(),
-            Number::Number(n) => Some(*n),
+            Number::Whole(n) => Some(*n),
+            Number::Fraction(_) => None,
         }
+    }
+
+    /// A length, which archive.org writes in seconds, such as `7740.5`, or as `2:09:00`.
+    fn duration(&self) -> Option<Duration> {
+        let seconds = match self {
+            Number::Text(text) => text.trim().split(':').try_fold(0.0, |total: f64, part| {
+                part.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).map(|n| total * 60.0 + n)
+            })?,
+            Number::Whole(n) => *n as f64,
+            Number::Fraction(n) => *n,
+        };
+        (seconds.is_finite() && seconds > 0.0).then(|| Duration::from_secs_f64(seconds))
     }
 }
 
@@ -213,7 +236,8 @@ fn video_files(body: &[u8]) -> Result<Vec<VideoFile>, String> {
             let size = read(&file.size)?;
             let format = file.format.as_deref();
             let codec = FORMAT_CODECS.iter().find(|(name, _)| Some(*name) == format).map(|(_, codec)| *codec);
-            (width > 0 && height > 0).then_some(VideoFile { name: file.name, size, width, height, codec })
+            let length = file.length.as_ref().and_then(Number::duration);
+            (width > 0 && height > 0).then_some(VideoFile { name: file.name, size, width, height, codec, length })
         })
         .collect())
 }
@@ -240,6 +264,9 @@ struct Doc {
     mediatype: Option<Text>,
     color: Option<Text>,
     format: Option<Text>,
+    collection: Option<Text>,
+    /// A string, a number, or a list of either.
+    year: Option<serde_json::Value>,
 }
 
 /// Archive.org returns a list where an item has several values for a field.
@@ -308,7 +335,21 @@ fn observation(doc: Doc, base: &Url) -> Option<Observation> {
     obs.published = doc.publicdate.as_ref().and_then(Text::first).and_then(crate::dates::rfc3339);
     obs.category = category(&doc);
     obs.info_url = web_url(at(base, &format!("details/{id}")).as_str());
+    obs.item = Some(crate::observation::Item {
+        collections: doc.collection.as_ref().map(|c| c.all().to_vec()).unwrap_or_default(),
+        year: doc.year.as_ref().and_then(year),
+        listed: false,
+    });
     Some(obs)
+}
+
+fn year(value: &serde_json::Value) -> Option<u16> {
+    match value {
+        serde_json::Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
+        serde_json::Value::String(s) => s.trim().get(..4)?.parse().ok(),
+        serde_json::Value::Array(all) => all.first().and_then(year),
+        _ => None,
+    }
 }
 
 fn category(doc: &Doc) -> Option<Category> {
@@ -467,6 +508,22 @@ mod tests {
             video_files(br#"{"result": [{"name": "a.mp4", "size": 9, "width": "0", "height": "0"}]}"#),
             Ok(vec![])
         );
+    }
+
+    #[test]
+    fn a_files_length_reads_in_seconds_or_as_a_clock_and_a_year_as_text_or_a_number() {
+        let list = br#"{"result": [
+            {"name": "a.mp4", "size": "9", "width": "640", "height": "360", "length": "7740.5"},
+            {"name": "b.mp4", "size": "9", "width": "640", "height": "360", "length": "2:09:00"},
+            {"name": "c.mp4", "size": "9", "width": "640", "height": "360", "length": 635.74},
+            {"name": "d.mp4", "size": "9", "width": "640", "height": "360"}
+        ]}"#;
+        let lengths: Vec<Option<u64>> =
+            video_files(list).unwrap().iter().map(|v| v.length.map(|l| l.as_secs())).collect();
+        assert_eq!(lengths, [Some(7740), Some(7740), Some(635), None]);
+        let years = [serde_json::json!("2019"), serde_json::json!(2019), serde_json::json!(["2019-05-01"])];
+        assert_eq!(years.map(|y| year(&y)), [Some(2019); 3]);
+        assert_eq!(year(&serde_json::json!("soon")), None);
     }
 
     #[test]

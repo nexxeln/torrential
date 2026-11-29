@@ -207,10 +207,14 @@ pub(crate) fn bitrate(size: Option<u64>, span: Span, wanted: &Wanted) -> Option<
 /// Play preference for a release of the wanted title. Derived `Ord`, so lower plays first.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PlayRank {
+    /// 0 for most, 1 for one moved last, 2 for one that is likely not the title.
+    demoted: u8,
     cam: bool,
     unfit: bool,
     /// The name marks languages, and none is the system's or the original English.
     foreign: bool,
+    /// Neither its seeders nor its resolution is known, and it is not in the public domain.
+    unproven: bool,
     swarm: Swarm,
     undated: bool,
     standing: Reverse<u8>,
@@ -236,7 +240,7 @@ fn breadth(span: Option<Span>) -> u8 {
     }
 }
 
-/// In a title's search the play order leads: not a cam, fits, not in another language, swarm,
+/// In a title's search the play order leads: not moved last, not a cam, fits, not in another language, seeders or resolution known, swarm,
 /// names the year, standing, bitrate, a plain name, span, how the player decodes it, its
 /// container, screen, picture, and seeders. The chain after it orders every search.
 pub(crate) fn rank(candidates: &mut [Candidate], sort: Sort, profile: &Profile) {
@@ -248,9 +252,13 @@ pub(crate) fn rank(candidates: &mut [Candidate], sort: Sort, profile: &Profile) 
         let opened = opened(profile.player, &c.videos);
         let resolution = opened.map(|video| Resolution::of_width(video.width)).or(c.resolution);
         c.title.as_ref().map(|t| PlayRank {
+            demoted: c.release.demoted.as_ref().map_or(0, |d| 1 + u8::from(d.rejected)),
             cam: c.release.flags.contains(&Flag::Cam),
             unfit: !fits(c),
             foreign: language_rank(profile, &c.languages) == 2,
+            unproven: c.release.seeders.is_none()
+                && resolution.is_none()
+                && !c.release.flags.contains(&Flag::PublicDomain),
             swarm: t.swarm,
             undated: t.undated,
             standing: Reverse(standing(c)),
@@ -405,7 +413,8 @@ mod tests {
 
     #[test]
     fn an_ogg_avi_or_mpeg_file_is_in_an_older_container() {
-        let file = |name: &str| VideoFile { name: name.into(), size: 1, width: 1, height: 1, codec: None };
+        let file =
+            |name: &str| VideoFile { name: name.into(), size: 1, width: 1, height: 1, codec: None, length: None };
         let names = ["a.mp4", "a.mkv", "a.webm", "a.mov", "a.ogv", "a.avi", "a.mpg", "a.wmv"];
         assert_eq!(
             names.map(|name| old_container(Some(&file(name)))),

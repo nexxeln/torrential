@@ -5,13 +5,14 @@ use sha1::{Digest, Sha1};
 use torrential_core::error::Details;
 use torrential_core::title::{Namesakes, Wanted};
 use torrential_core::{
-    Arch, Error, ErrorCode, Flag, InfoHash, Language, Live, LocatorId, Profile, Quality, Release, ReleaseId,
+    Arch, Demoted, Error, ErrorCode, Flag, InfoHash, Language, Live, LocatorId, Profile, Quality, Release, ReleaseId,
     Resolution, SearchQuery, SearchResult, SeedCount, SourceOutcome, SourceReport, Swarm, TorrentId,
 };
 
+use crate::ArchiveOrg;
 use crate::classify;
 use crate::live::Checks;
-use crate::observation::{Identity, Observation, VideoFile, build_magnet};
+use crate::observation::{Identity, Item, Observation, VideoFile, build_magnet};
 use crate::rank::{self, FAKE_MBPS};
 use crate::sources::{Failure, SourceMeta};
 use crate::terms::{Relevance, Terms};
@@ -51,8 +52,9 @@ pub(crate) fn assemble(
     runs: &[Run],
     elapsed_ms: u32,
     checks: &Checks,
+    archive_org: ArchiveOrg,
 ) -> Result<(SearchResult, Vec<Linked>), Error> {
-    let (result, linked) = merged(query, profile, terms, runs, elapsed_ms, checks);
+    let (result, linked) = merged(query, profile, terms, runs, elapsed_ms, checks, archive_org);
     if !result.sources.iter().any(|r| r.outcome.is_ok()) {
         return Err(all_failed(result.sources));
     }
@@ -66,6 +68,7 @@ pub(crate) fn merged(
     runs: &[Run],
     elapsed_ms: u32,
     checks: &Checks,
+    archive_org: ArchiveOrg,
 ) -> (SearchResult, Vec<Linked>) {
     let mut runs: Vec<&Run> = runs.iter().collect();
     runs.sort_by(|a, b| (a.source.authority, &a.source.name).cmp(&(b.source.authority, &b.source.name)));
@@ -79,7 +82,7 @@ pub(crate) fn merged(
     });
     let mut candidates = merge(sightings, terms, checks);
     live(&mut candidates, checks);
-    let (mut kept, hidden_adult) = filter(candidates, query);
+    let (mut kept, hidden_adult) = filter(candidates, query, archive_org);
     rank::rank(&mut kept, query.sort, &profile);
     for c in kept.iter().filter(|c| !c.lawful && !c.private_trackers).take(checks.top) {
         if let ReleaseId::Torrent(id) = c.release.id {
@@ -154,6 +157,8 @@ pub(crate) struct Candidate {
     pub(crate) title: Option<TitleFit>,
     /// The video files its catalog lists, in a title's search.
     pub(crate) videos: Vec<VideoFile>,
+    /// What archive.org says of it, when only archive.org lists it.
+    item: Option<Item>,
 }
 
 /// How a release of the wanted title plays here. Its span is in `release.span`.
@@ -334,6 +339,7 @@ fn combine(id: ReleaseId, group: &[Sighting<'_>], terms: &Terms, checks: &Checks
             seeds,
             live: None,
             mismatch: None,
+            demoted: None,
         },
         relevance,
         extra_words,
@@ -346,6 +352,10 @@ fn combine(id: ReleaseId, group: &[Sighting<'_>], terms: &Terms, checks: &Checks
         languages,
         title: None,
         videos: group.iter().map(|(_, o)| &o.videos).find(|videos| !videos.is_empty()).cloned().unwrap_or_default(),
+        item: match group {
+            [(_, only)] => only.item.clone(),
+            _ => None,
+        },
     }
 }
 
@@ -363,7 +373,7 @@ fn combined_hash(group: &[Sighting<'_>]) -> Option<InfoHash> {
     }
 }
 
-fn filter(candidates: Vec<Candidate>, q: &SearchQuery) -> (Vec<Candidate>, u32) {
+fn filter(candidates: Vec<Candidate>, q: &SearchQuery, archive_org: ArchiveOrg) -> (Vec<Candidate>, u32) {
     let mut hidden_adult = 0;
     let kept = candidates
         .into_iter()
@@ -374,7 +384,7 @@ fn filter(candidates: Vec<Candidate>, q: &SearchQuery) -> (Vec<Candidate>, u32) 
                 && q.max_size.is_none_or(|max| r.size.is_some_and(|s| s <= max))
         })
         .filter_map(|c| match &q.wanted {
-            Some(wanted) => fitted(c, wanted),
+            Some(wanted) => fitted(c, wanted, archive_org),
             None => Some(c),
         })
         .filter(|c| {
@@ -387,13 +397,25 @@ fn filter(candidates: Vec<Candidate>, q: &SearchQuery) -> (Vec<Candidate>, u32) 
 }
 
 /// The candidate as a release of the wanted title, or `None` when it is another title or an
-/// extra such as its trailer, when its swarm is known to be dead, or when its bitrate says it
-/// is a fake.
-fn fitted(mut c: Candidate, wanted: &Wanted) -> Option<Candidate> {
+/// extra such as its trailer, when its swarm is known to be dead, when its bitrate says it is a
+/// fake, or when it is an archive.org item `archive_org` leaves out.
+fn fitted(mut c: Candidate, wanted: &Wanted, archive_org: ArchiveOrg) -> Option<Candidate> {
     if c.extra {
         return None;
     }
     let reading = wanted.fit(&c.release.name)?;
+    if let Some(item) = &c.item {
+        let public = c.release.flags.contains(&Flag::PublicDomain);
+        if !public && archive_org == ArchiveOrg::Off {
+            return None;
+        }
+        c.release.demoted = archived(&c.release.name, item, &c.videos, reading.year, wanted)
+            .map(|why| Demoted { why: format!("archive.org: {why}"), rejected: true })
+            .or_else(|| {
+                let why = "archive.org: not in the public domain, so it ranks after the torrents".to_string();
+                (!public && archive_org == ArchiveOrg::Last).then_some(Demoted { why, rejected: false })
+            });
+    }
     let doubted = !c.release.seeds.is_empty() && c.release.seeds.iter().all(|s| s.doubtful);
     let swarm = match c.release.live {
         Some(Live::Unreachable) => rank::swarm(c.release.seeders, c.lawful)?.max(Swarm::Weak),
@@ -414,6 +436,51 @@ fn fitted(mut c: Candidate, wanted: &Wanted) -> Option<Candidate> {
         other_words: wanted.other_words(&c.release.name),
     });
     Some(c)
+}
+
+/// Words in an archive.org item's name that say it is about the title, not the title.
+const ABOUT: [&[&str]; 9] = [
+    &["interview"],
+    &["interviews"],
+    &["podcast"],
+    &["review"],
+    &["reaction"],
+    &["trailer"],
+    &["behind", "the", "scenes"],
+    &["soundtrack"],
+    &["commentary"],
+];
+/// The share of the title's runtime an item's main video must run.
+const RUNTIME_SHARE: f64 = 0.8;
+
+/// Why an archive.org item named `name` is likely not the wanted title: words that say it is about
+/// it, a podcast, audio or texts collection, no video in its list of files, a main video far
+/// shorter than the title, or a year not the title's. `year` is the one its name gives.
+fn archived(name: &str, item: &Item, videos: &[VideoFile], year: Option<u16>, wanted: &Wanted) -> Option<String> {
+    let words = torrential_core::name::tags(name);
+    if let Some(about) = ABOUT.iter().find(|about| words.windows(about.len()).any(|w| w == **about)) {
+        return Some(format!("its name says {}", about.join(" ")));
+    }
+    let filed = |kind: &str| item.collections.iter().find(|c| c.to_ascii_lowercase().contains(kind));
+    if let Some(collection) = ["podcast", "audio", "texts"].into_iter().find_map(filed) {
+        return Some(format!("filed under {collection}"));
+    }
+    if item.listed && videos.is_empty() {
+        return Some("it holds no video file".into());
+    }
+    let main = videos.iter().max_by_key(|video| video.size).and_then(|video| video.length);
+    if let (Some(length), Some(runtime)) = (main, wanted.runtime)
+        && length.as_secs_f64() < runtime.as_secs_f64() * RUNTIME_SHARE
+    {
+        let minutes = |d: std::time::Duration| (d.as_secs_f64() / 60.0).round();
+        return Some(format!("{} min, expected {}", minutes(length), minutes(runtime)));
+    }
+    match (year.or(item.year), wanted.year) {
+        (Some(year), Some(expected)) if year.abs_diff(expected) > 1 => {
+            Some(format!("from {year}, expected {expected}"))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

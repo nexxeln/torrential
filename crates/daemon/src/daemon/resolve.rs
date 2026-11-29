@@ -117,6 +117,7 @@ mod tests {
             seeds: Vec::new(),
             live: None,
             mismatch: None,
+            demoted: None,
         }
     }
 
