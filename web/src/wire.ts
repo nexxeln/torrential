@@ -44,7 +44,17 @@ doubtful?: boolean, };
 
 export type Live = { "from": "trackers", seeders: number, leechers: number, } | { "from": "dht", peers: number, } | { "from": "unreachable" };
 
-export type Release = { id: string, name: string, size: number | null, seeders: number | null, leechers: number | null, published: number | null, category: Category | null, quality: Quality, flags: Array<Flag>, sources: Array<string>, magnet: string | null, torrent_url: string | null, info_url: string | null, span?: string, swarm?: Swarm, failed?: Skip, seeds?: Array<SeedCount>, live?: Live, mismatch?: string, };
+export type Demoted = {
+/**
+ * Such as `archive.org: 42 min, expected 181`.
+ */
+why: string,
+/**
+ * It is likely not the title at all, so a play tries it only when asked for it by name.
+ */
+rejected?: boolean, };
+
+export type Release = { id: string, name: string, size: number | null, seeders: number | null, leechers: number | null, published: number | null, category: Category | null, quality: Quality, flags: Array<Flag>, sources: Array<string>, magnet: string | null, torrent_url: string | null, info_url: string | null, span?: string, swarm?: Swarm, failed?: Skip, seeds?: Array<SeedCount>, live?: Live, mismatch?: string, demoted?: Demoted, };
 
 export type SourceOutcome = { "outcome": "ok", results: number, } | { "outcome": "cached", results: number, } | { "outcome": "timeout" } | { "outcome": "http", status: number, } | { "outcome": "connect", reason: string, } | { "outcome": "bad_response", reason: string, } | { "outcome": "irrelevant" };
 

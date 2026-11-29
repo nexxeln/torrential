@@ -67,6 +67,11 @@ export function ResultRow({ release, selected = false, copied = false, onPoint, 
             </Chip>
           )}
           {failed && <Chip title={failed}>Did not start earlier</Chip>}
+          {release.demoted && (
+            <Chip tone={release.demoted.rejected ? "bad" : "plain"} title={release.demoted.why}>
+              {release.demoted.rejected ? "Likely not the film" : "Ranked last"}
+            </Chip>
+          )}
           {release.mismatch && (
             <Chip tone="bad" title={`Ranked lower: ${release.mismatch}`}>
               Files differ

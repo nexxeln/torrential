@@ -220,6 +220,7 @@ fn holding(job: &Job, video: &VideoRef, ranked: &[Release]) -> Option<(Release, 
         seeds: Vec::new(),
         live: None,
         mismatch: None,
+        demoted: None,
     };
     Some((release, None))
 }
@@ -297,7 +298,8 @@ pub(super) async fn home(ctx: &Ctx) -> Result<Home, Error> {
     Ok(Home { going_on, saved: ctx.titles.shelf.saved()? })
 }
 
-/// The releases of the film or episode `video` names, in the order a play tries them.
+/// The releases of the film or episode `video` names, in the order a play tries them, then those
+/// ranked last for what their catalog says.
 pub(super) async fn sources(ctx: &Ctx, video: VideoRef) -> Result<TitleSources, Error> {
     let title = ctx.titles.resolve(&video, torrential_core::time::now()).await?;
     let mut result = search(ctx, ctx.titles.query(&title, (ctx.preferences)(), Player::External).await?).await?;
@@ -310,7 +312,14 @@ pub(super) async fn sources(ctx: &Ctx, video: VideoRef) -> Result<TitleSources, 
             ctx.titles.listed(release, &metainfo, title.video.episode);
         }
     }
+    let demoted: Vec<Release> = result.releases.iter().filter(|r| r.demoted.is_some()).cloned().collect();
     result.releases = ctx.titles.line(&jobs, &title.video, result.releases, Player::External, ffmpeg);
+    // Listed after the line even when ranked below its top, so the list says why each went last.
+    for release in demoted {
+        if !result.releases.iter().any(|listed| listed.id == release.id) {
+            result.releases.push(release);
+        }
+    }
     let here: BTreeSet<TorrentId> = jobs.iter().map(|job| job.id).collect();
     attempt::fetch_early(ctx, &here, &result.releases[..result.releases.len().min(attempt::RACED)]);
     Ok(TitleSources { video: title.video, title: title.details.card, episode: title.episode, result })
@@ -387,6 +396,7 @@ mod tests {
             seeds: Vec::new(),
             live: None,
             mismatch: None,
+            demoted: None,
         };
         let film = TitleLink { title: "tt0063350".parse().unwrap(), span: Span::Film, release: None };
         let job = |n: u8, title: Option<TitleLink>| Job {
@@ -448,6 +458,7 @@ mod tests {
             seeds: Vec::new(),
             live: None,
             mismatch: None,
+            demoted: None,
         };
         let by_link = ReleaseId::Locator(torrential_core::LocatorId::from_bytes([5; 20]));
         let by_hash = ReleaseId::Torrent(TorrentId::from_bytes([6; 20]));

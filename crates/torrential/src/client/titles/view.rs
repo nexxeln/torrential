@@ -222,6 +222,10 @@ pub fn sources(sources: &TitleSources, now: i64) -> Doc {
         if let Some(counts) = counted(release) {
             summary.push(format!("{id} seeds: {counts}"));
         }
+        if let Some(demoted) = &release.demoted {
+            let how = if demoted.rejected { "ranks last and plays only by its ID" } else { "ranks last" };
+            summary.push(format!("{id} {how}: {}", sanitize(&demoted.why)));
+        }
         if let Some(why) = &release.mismatch {
             summary.push(format!("{id} ranks lower, as its files do not match its listing: {why}"));
         }

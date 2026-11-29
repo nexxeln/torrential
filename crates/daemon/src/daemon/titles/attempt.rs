@@ -366,11 +366,13 @@ impl Walk<'_> {
 
 impl PlayTitle {
     /// Whether this play may try `release`: never the download it replaces, only the pinned
-    /// release when one is, and never one whose name says a codec the screen does not decode, held
-    /// here or not. A trial checks again once it knows the release's torrent.
+    /// release when one is, one likely not the title only when pinned, and never one whose name
+    /// says a codec the screen does not decode, held here or not. A trial checks again once it
+    /// knows the release's torrent.
     fn may_try(&self, release: &Release) -> bool {
+        let rejected = release.demoted.as_ref().is_some_and(|demoted| demoted.rejected);
         self.replace.is_none_or(|old| release.id != ReleaseId::Torrent(old))
-            && self.pin.is_none_or(|pin| release.id == pin)
+            && self.pin.map_or(!rejected, |pin| release.id == pin)
             && self.plays.decodes(Quality::parse(&release.name))
     }
 }
@@ -661,6 +663,7 @@ mod tests {
             seeds: Vec::new(),
             live: None,
             mismatch: None,
+            demoted: None,
         }
     }
 
@@ -693,6 +696,25 @@ mod tests {
             let next = numbers(next_up(&ask(replace, pin), line.clone(), &tried));
             assert_eq!(next, expected, "replacing {replace:?}, pinned to {pin:?}, {} tried", tried.len());
         }
+    }
+
+    #[test]
+    fn a_play_tries_a_release_that_is_likely_not_the_title_only_when_pinned_to_it() {
+        let ask = |pin: Option<u8>| PlayTitle {
+            video: "tt0063350".parse().unwrap(),
+            pin: pin.map(|n| release(n).id),
+            replace: None,
+            player: Player::External,
+            plays: Plays::BROWSER,
+            to: Destination::Plays,
+        };
+        let demoted = |n: u8, rejected: bool| Release {
+            demoted: Some(torrential_core::Demoted { why: "archive.org: 42 min, expected 96".into(), rejected }),
+            ..release(n)
+        };
+        let line = vec![release(1), demoted(2, false), demoted(3, true)];
+        assert_eq!(numbers(next_up(&ask(None), line.clone(), &[])), [1, 2]);
+        assert_eq!(numbers(next_up(&ask(Some(3)), line, &[])), [3]);
     }
 
     #[test]
