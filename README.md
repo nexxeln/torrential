@@ -156,6 +156,9 @@ catalog:
 ffmpeg:
   fetch: false                # do not fetch ffmpeg when it is not installed
 updates: notify               # say when a new version is out instead of installing it, or off
+sources:
+  live_checks: 5              # top results whose trackers and the DHT are asked how many seed now,
+                              # default 5; 0 ranks by the indexers' counts alone
 torrent:
   interface: wg0              # Linux and macOS: peers, trackers and the DHT use only this network
                               # interface, such as a VPN's, and wait while it is down

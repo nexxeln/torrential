@@ -250,6 +250,8 @@ struct Downloads {
 struct Sources {
     disabled: Vec<String>,
     torznab: Vec<Torznab>,
+    /// How many top results have their swarm counted live. 0 turns it off.
+    live_checks: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -322,6 +324,8 @@ impl Key {
 pub struct Indexers {
     pub entries: Vec<IndexerEntry>,
     pub disabled: Vec<String>,
+    /// Kept as config.yaml has it, so writing the indexers keeps it too.
+    pub live_checks: Option<usize>,
 }
 
 type Problem = (Option<u64>, String);
@@ -435,7 +439,8 @@ pub fn save_indexers(paths: &Paths, indexers: &Indexers, writes: &Writes) -> Res
     save(paths, writes, "sources block", |text| {
         let wanted = |edited: &String| read_indexers(edited).ok().as_ref() == Some(indexers);
         edit_torznab(text, &indexers.entries).filter(wanted).or_else(|| {
-            let whole = if indexers.entries.is_empty() && indexers.disabled.is_empty() {
+            let whole = if indexers.entries.is_empty() && indexers.disabled.is_empty() && indexers.live_checks.is_none()
+            {
                 without_block(text, "sources")
             } else {
                 with_block(text, "sources", &sources_block(indexers))
@@ -448,7 +453,7 @@ pub fn save_indexers(paths: &Paths, indexers: &Indexers, writes: &Writes) -> Res
 fn read_indexers(text: &str) -> Result<Indexers, Problem> {
     let file: SourcesOnly = serde_saphyr::from_str(text).map_err(|e| problem(&e))?;
     let entries = file.sources.torznab.into_iter().map(Torznab::entry).collect::<Result<_, _>>()?;
-    Ok(Indexers { entries, disabled: file.sources.disabled })
+    Ok(Indexers { entries, disabled: file.sources.disabled, live_checks: file.sources.live_checks })
 }
 
 /// Whether `text` holds an API key, or may: an unreadable `sources` block counts.
@@ -502,6 +507,9 @@ fn sources_block(indexers: &Indexers) -> String {
     if !indexers.disabled.is_empty() {
         let names: Vec<String> = indexers.disabled.iter().map(|name| scalar(name)).collect();
         block.push_str(&format!("  disabled: [{}]\n", names.join(", ")));
+    }
+    if let Some(checks) = indexers.live_checks {
+        block.push_str(&format!("  live_checks: {checks}\n"));
     }
     if !indexers.entries.is_empty() {
         block.push_str("  torznab:\n");
@@ -766,7 +774,8 @@ fn parse(text: &str, env: &Env) -> Result<Config, Problem> {
             Ok(TorznabConfig { name, url, api_key })
         })
         .collect::<Result<_, _>>()?;
-    let search = SearchConfig { torznab, disabled: file.sources.disabled, ..SearchConfig::default() };
+    let live_checks = file.sources.live_checks.unwrap_or(SearchConfig::LIVE_CHECKS);
+    let search = SearchConfig { torznab, disabled: file.sources.disabled, live_checks, ..SearchConfig::default() };
     let preferences = file.preferences.unwrap_or_default().read()?;
     let player = file
         .player
@@ -849,15 +858,15 @@ fn parse(text: &str, env: &Env) -> Result<Config, Problem> {
     }
     let torrent_interface =
         file.torrent.interface.map(|Spanned { value, referenced, .. }| torrent_interface(&value, referenced.line()));
-    let torrent_port = file
-        .torrent
-        .port
-        .map(|Spanned { value, referenced, .. }| {
-            u16::try_from(value).ok().and_then(NonZeroU16::new).ok_or_else(|| {
-                (Some(referenced.line()), format!("torrent.port {value} is not a port from 1 to 65535"))
+    let torrent_port =
+        file.torrent
+            .port
+            .map(|Spanned { value, referenced, .. }| {
+                u16::try_from(value).ok().and_then(NonZeroU16::new).ok_or_else(|| {
+                    (Some(referenced.line()), format!("torrent.port {value} is not a port from 1 to 65535"))
+                })
             })
-        })
-        .transpose()?;
+            .transpose()?;
     let file_list_wait = file
         .torrent
         .file_list_wait
@@ -1118,6 +1127,14 @@ sources:
             assert_eq!(read(&format!("torrent:\n  file_list_wait: {bad}\n")), Err((Some(2), refused)));
         }
         assert_eq!(crate::daemon::titles::Timing::default().file_list, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn live_checks_count_five_sources_unless_set() {
+        let read = |text: &str| parse(text, &env()).map(|c| c.search.live_checks);
+        assert_eq!(read(""), Ok(5));
+        assert_eq!(read("sources:\n  live_checks: 0\n"), Ok(0));
+        assert_eq!(read("sources:\n  live_checks: 8\n"), Ok(8));
     }
 
     #[test]
@@ -1464,7 +1481,7 @@ sources:
         let cases = [
             (
                 format!("downloads:\n  dir: {HOME}\nsources:\n  disable: [nyaa]\n"),
-                "line 4: unknown field `disable`, expected one of disabled, torznab",
+                "line 4: unknown field `disable`, expected one of disabled, torznab, live_checks",
             ),
             ("sources:\n  disabled: [nyaa, apibay\n".to_string(), "line 2: unclosed bracket '['"),
             (
@@ -1512,7 +1529,7 @@ sources:
         fn save_indexers(&self, entries: Vec<IndexerEntry>, disabled: &[&str]) {
             let writes = Writes { sandboxed: false, rerun: "torrential indexers add".into() };
             let disabled = disabled.iter().map(|d| d.to_string()).collect();
-            save_indexers(&self.paths, &Indexers { entries, disabled }, &writes).unwrap();
+            save_indexers(&self.paths, &Indexers { entries, disabled, live_checks: None }, &writes).unwrap();
         }
     }
 
