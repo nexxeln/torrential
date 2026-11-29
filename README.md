@@ -159,6 +159,8 @@ updates: notify               # say when a new version is out instead of install
 sources:
   live_checks: 5              # top results whose trackers and the DHT are asked how many seed now,
                               # default 5; 0 ranks by the indexers' counts alone
+  archive_org: last           # where archive.org's uploads of a film not in the public domain rank:
+                              # on (with the torrents), last (the default), or off
 torrent:
   interface: wg0              # Linux and macOS: peers, trackers and the DHT use only this network
                               # interface, such as a VPN's, and wait while it is down

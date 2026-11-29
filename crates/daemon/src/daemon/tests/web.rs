@@ -2113,6 +2113,7 @@ async fn a_phone_and_a_tv_on_the_home_network_each_get_the_copy_for_their_screen
         endpoints: std::collections::BTreeMap::new(),
         disabled: builtin.map(String::from).to_vec(),
         live_checks: 0,
+        archive_org: torrential_search::ArchiveOrg::default(),
     };
     let search = torrential_search::Search::new(&config, torrential_search::ResultCache::new()).unwrap();
     let search: Arc<dyn SearchPort> = Arc::new(search);

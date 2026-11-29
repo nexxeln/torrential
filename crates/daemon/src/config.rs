@@ -13,7 +13,7 @@ use torrential_core::{Error, ErrorCode, Playback, Preferences, Screen};
 use torrential_engine::InterfaceName;
 use torrential_search::catalog::CatalogConfig;
 use torrential_search::subtitles::SubtitleConfig;
-use torrential_search::{SearchConfig, TorznabConfig};
+use torrential_search::{ArchiveOrg, SearchConfig, TorznabConfig};
 
 use crate::env::{Env, hooks};
 use crate::fsutil::{Writes, write_atomic, write_private};
@@ -252,6 +252,8 @@ struct Sources {
     torznab: Vec<Torznab>,
     /// How many top results have their swarm counted live. 0 turns it off.
     live_checks: Option<usize>,
+    /// Where archive.org's items of a title not in the public domain rank.
+    archive_org: Option<ArchiveOrg>,
 }
 
 #[derive(Deserialize)]
@@ -324,8 +326,9 @@ impl Key {
 pub struct Indexers {
     pub entries: Vec<IndexerEntry>,
     pub disabled: Vec<String>,
-    /// Kept as config.yaml has it, so writing the indexers keeps it too.
+    /// Kept as config.yaml has them, so writing the indexers keeps them too.
     pub live_checks: Option<usize>,
+    pub archive_org: Option<ArchiveOrg>,
 }
 
 type Problem = (Option<u64>, String);
@@ -439,7 +442,10 @@ pub fn save_indexers(paths: &Paths, indexers: &Indexers, writes: &Writes) -> Res
     save(paths, writes, "sources block", |text| {
         let wanted = |edited: &String| read_indexers(edited).ok().as_ref() == Some(indexers);
         edit_torznab(text, &indexers.entries).filter(wanted).or_else(|| {
-            let whole = if indexers.entries.is_empty() && indexers.disabled.is_empty() && indexers.live_checks.is_none()
+            let whole = if indexers.entries.is_empty()
+                && indexers.disabled.is_empty()
+                && indexers.live_checks.is_none()
+                && indexers.archive_org.is_none()
             {
                 without_block(text, "sources")
             } else {
@@ -453,7 +459,9 @@ pub fn save_indexers(paths: &Paths, indexers: &Indexers, writes: &Writes) -> Res
 fn read_indexers(text: &str) -> Result<Indexers, Problem> {
     let file: SourcesOnly = serde_saphyr::from_str(text).map_err(|e| problem(&e))?;
     let entries = file.sources.torznab.into_iter().map(Torznab::entry).collect::<Result<_, _>>()?;
-    Ok(Indexers { entries, disabled: file.sources.disabled, live_checks: file.sources.live_checks })
+    let (disabled, live_checks, archive_org) =
+        (file.sources.disabled, file.sources.live_checks, file.sources.archive_org);
+    Ok(Indexers { entries, disabled, live_checks, archive_org })
 }
 
 /// Whether `text` holds an API key, or may: an unreadable `sources` block counts.
@@ -510,6 +518,14 @@ fn sources_block(indexers: &Indexers) -> String {
     }
     if let Some(checks) = indexers.live_checks {
         block.push_str(&format!("  live_checks: {checks}\n"));
+    }
+    if let Some(archive_org) = indexers.archive_org {
+        let word = match archive_org {
+            ArchiveOrg::On => "on",
+            ArchiveOrg::Last => "last",
+            ArchiveOrg::Off => "off",
+        };
+        block.push_str(&format!("  archive_org: {word}\n"));
     }
     if !indexers.entries.is_empty() {
         block.push_str("  torznab:\n");
@@ -775,7 +791,9 @@ fn parse(text: &str, env: &Env) -> Result<Config, Problem> {
         })
         .collect::<Result<_, _>>()?;
     let live_checks = file.sources.live_checks.unwrap_or(SearchConfig::LIVE_CHECKS);
-    let search = SearchConfig { torznab, disabled: file.sources.disabled, live_checks, ..SearchConfig::default() };
+    let archive_org = file.sources.archive_org.unwrap_or_default();
+    let disabled = file.sources.disabled;
+    let search = SearchConfig { torznab, disabled, live_checks, archive_org, ..SearchConfig::default() };
     let preferences = file.preferences.unwrap_or_default().read()?;
     let player = file
         .player
@@ -1138,6 +1156,15 @@ sources:
     }
 
     #[test]
+    fn archive_org_ranks_last_unless_set_on_or_off() {
+        let read = |text: &str| parse(text, &env()).map(|c| c.search.archive_org);
+        assert_eq!(read(""), Ok(ArchiveOrg::Last));
+        assert_eq!(read("sources:\n  archive_org: on\n"), Ok(ArchiveOrg::On));
+        assert_eq!(read("sources:\n  archive_org: off\n"), Ok(ArchiveOrg::Off));
+        assert!(read("sources:\n  archive_org: first\n").is_err());
+    }
+
+    #[test]
     fn the_old_torrent_keys_say_where_they_went() {
         let read = |text: &str| parse(text, &env()).map(|_| ());
         let moved = |old: &str, new: &str| format!("{old} is now {new}, under torrent");
@@ -1481,7 +1508,7 @@ sources:
         let cases = [
             (
                 format!("downloads:\n  dir: {HOME}\nsources:\n  disable: [nyaa]\n"),
-                "line 4: unknown field `disable`, expected one of disabled, torznab, live_checks",
+                "line 4: unknown field `disable`, expected one of disabled, torznab, live_checks, archive_org",
             ),
             ("sources:\n  disabled: [nyaa, apibay\n".to_string(), "line 2: unclosed bracket '['"),
             (
@@ -1529,7 +1556,8 @@ sources:
         fn save_indexers(&self, entries: Vec<IndexerEntry>, disabled: &[&str]) {
             let writes = Writes { sandboxed: false, rerun: "torrential indexers add".into() };
             let disabled = disabled.iter().map(|d| d.to_string()).collect();
-            save_indexers(&self.paths, &Indexers { entries, disabled, live_checks: None }, &writes).unwrap();
+            save_indexers(&self.paths, &Indexers { entries, disabled, live_checks: None, archive_org: None }, &writes)
+                .unwrap();
         }
     }
 
