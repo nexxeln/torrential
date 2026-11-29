@@ -17,7 +17,8 @@ pub struct Release {
     pub name: String,
     /// Total bytes. `None` when no source reported a size.
     pub size: Option<u64>,
-    /// `None` when no source reported seeders. Never zero by default.
+    /// The live count when one was taken, else what the indexers report. `None` when neither
+    /// says. Never zero by default.
     pub seeders: Option<u32>,
     pub leechers: Option<u32>,
     /// Unix seconds.
@@ -41,6 +42,57 @@ pub struct Release {
     /// sources, which put it last.
     #[serde(default)]
     pub failed: Option<Skip>,
+    /// Each indexer's own seed count, most authoritative first.
+    #[serde(default)]
+    pub seeds: Vec<SeedCount>,
+    /// What the swarm's trackers and the DHT said lately. `None` when it was not checked.
+    #[serde(default)]
+    pub live: Option<Live>,
+    /// How its files differ from what its name and size say. Only in a title's sources, once its
+    /// file list is known.
+    #[serde(default)]
+    pub mismatch: Option<String>,
+}
+
+/// The seed count one indexer reports for a release.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SeedCount {
+    /// The indexer, or for a meta-index such as Knaben, the index it read the count from.
+    pub indexer: String,
+    pub seeders: u32,
+    /// Far above another indexer's count for the same torrent, so the release ranks by the lower.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub doubtful: bool,
+}
+
+/// A count of a swarm taken from its trackers and the DHT.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "from")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub enum Live {
+    Trackers {
+        seeders: u32,
+        leechers: u32,
+    },
+    /// No tracker answered, and the DHT knows this many peers, seeding or not.
+    Dht {
+        peers: u32,
+    },
+    /// Neither the trackers nor the DHT answered.
+    Unreachable,
+}
+
+impl Live {
+    /// The seeders a release ranks by. A DHT count holds leechers too, but a peer that answers
+    /// the DHT for a torrent nobody seeds is rare.
+    pub fn seeders(self) -> Option<u32> {
+        match self {
+            Live::Trackers { seeders, .. } => Some(seeders),
+            Live::Dht { peers } => Some(peers),
+            Live::Unreachable => None,
+        }
+    }
 }
 
 impl Release {
@@ -75,6 +127,15 @@ pub(crate) struct ReleaseWire<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(as = "Option<Skip>", optional))]
     failed: &'a Option<Skip>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<SeedCount>>", optional))]
+    seeds: &'a [SeedCount],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    live: Option<Live>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<String>", optional))]
+    mismatch: &'a Option<String>,
 }
 
 impl Serialize for Release {
@@ -95,6 +156,9 @@ impl Serialize for Release {
             span,
             swarm,
             failed,
+            seeds,
+            live,
+            mismatch,
         } = self;
         ReleaseWire {
             id,
@@ -113,6 +177,9 @@ impl Serialize for Release {
             span: *span,
             swarm: *swarm,
             failed,
+            seeds,
+            live: *live,
+            mismatch,
         }
         .serialize(serializer)
     }
@@ -287,6 +354,9 @@ mod tests {
             span: None,
             swarm: None,
             failed: None,
+            seeds: Vec::new(),
+            live: None,
+            mismatch: None,
         }
     }
 

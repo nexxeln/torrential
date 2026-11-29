@@ -61,6 +61,9 @@ fn release(id: ReleaseId, name: &str) -> Release {
         span: None,
         swarm: None,
         failed: None,
+        seeds: Vec::new(),
+        live: None,
+        mismatch: None,
     }
 }
 

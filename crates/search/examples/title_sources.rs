@@ -40,10 +40,14 @@ async fn main() {
     println!("\nkept {} of {} in play order:", kept.releases.len(), kept.total);
     for release in &kept.releases {
         let span = release.span.map(|span| span.to_string()).unwrap_or_default();
-        let seeders = release.seeders.map_or("?".into(), |s| s.to_string());
+        let seeders = match (release.live, release.seeders) {
+            (Some(live), Some(s)) if live.seeders().is_some() => format!("{s} live"),
+            (_, Some(s)) => format!("{s}?"),
+            (_, None) => "?".into(),
+        };
         let size = release.size.map_or("?".into(), |bytes| format!("{:.1}G", bytes as f64 / 1e9));
         let words = wanted.other_words(&release.name);
-        println!("  {span:<9}{seeders:>6} seeds {size:>7} +{words}  {}  [{}]", release.name, release.sources.join(","));
+        println!("  {span:<9}{seeders:>9} seeds {size:>7} +{words}  {}  [{}]", release.name, release.sources.join(","));
     }
 
     let ids: Vec<_> = kept.releases.iter().map(|r| r.id).collect();

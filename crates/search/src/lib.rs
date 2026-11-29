@@ -13,6 +13,7 @@ mod dates;
 mod http;
 mod imdb;
 pub mod indexers;
+mod live;
 mod metainfo;
 mod observation;
 pub mod rank;
@@ -36,7 +37,7 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
-use torrential_core::{Error, ErrorCode, Profile, Release, SearchQuery, SearchResult, text};
+use torrential_core::{Error, ErrorCode, Profile, Release, ReleaseId, SearchQuery, SearchResult, text};
 use url::Url;
 
 use crate::assemble::{Answer, Linked, Run, assemble, merged, vet};
@@ -44,12 +45,14 @@ use crate::cache::AnswerKey;
 pub use crate::cache::ResultCache;
 pub use crate::http::Fetched;
 use crate::http::{FetchError, Http};
+use crate::live::Checks;
+pub use crate::live::Dht;
 use crate::sources::{Ctx, Failure, Source, Stores, archive_org};
 pub use crate::sources::{SavedLink, builtin, lawful};
 use crate::terms::Terms;
 pub use crate::web_seeds::WebSeeds;
 
-#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SearchConfig {
     /// Where the Academic Torrents catalog, the official listing pages, and hashed
@@ -62,6 +65,25 @@ pub struct SearchConfig {
     pub endpoints: BTreeMap<String, String>,
     /// Sources never searched, by name. A query that names one fails.
     pub disabled: Vec<String>,
+    /// How many of the top results have their swarm counted by its trackers and the DHT before
+    /// the final ranking. 0 ranks by the indexers' counts alone.
+    pub live_checks: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        SearchConfig {
+            cache_dir: None,
+            torznab: Vec::new(),
+            endpoints: BTreeMap::new(),
+            disabled: Vec::new(),
+            live_checks: SearchConfig::LIVE_CHECKS,
+        }
+    }
+}
+
+impl SearchConfig {
+    pub const LIVE_CHECKS: usize = 5;
 }
 
 /// A Jackett, Prowlarr, or bitmagnet Torznab endpoint, such as
@@ -119,6 +141,7 @@ struct Inner {
     /// archive.org's answers about an item's servers, asked for as its `.torrent` file was fetched,
     /// so a download of it starts from those servers.
     servers: Mutex<VecDeque<Servers>>,
+    checks: Checks,
 }
 
 struct Registry {
@@ -141,6 +164,8 @@ struct Servers {
     lookup: Lookup,
 }
 
+/// Times a search counts its top releases' swarms before its final ranking.
+const LIVE_ROUNDS: usize = 3;
 /// Lookups begun with a `.torrent` fetch whose download has not started yet.
 const SERVERS_KEPT: usize = 8;
 /// How long a lookup's answer is used for a download that starts after it.
@@ -162,6 +187,11 @@ impl Search {
     /// archive.org item asked for with its `.torrent` are not asked for again.
     pub fn web_seeds(&self) -> WebSeeds {
         WebSeeds(self.inner.clone())
+    }
+
+    /// Counts swarms on the DHT through `dht`, where their trackers do not answer.
+    pub fn set_dht(&self, dht: Dht) {
+        self.inner.checks.set_dht(dht);
     }
 
     /// Every enabled source, most authoritative first.
@@ -254,7 +284,8 @@ impl Search {
             }
             if !lookups.is_empty() {
                 let answered: Vec<Run> = runs.iter().flatten().cloned().collect();
-                let (result, linked) = merged(query, rank_for(), terms, &answered, millis(started.elapsed()));
+                let checks = &self.inner.checks;
+                let (result, linked) = merged(query, rank_for(), terms, &answered, millis(started.elapsed()), checks);
                 cache.remember(self.inner.saved_links(linked));
                 let pending = selected
                     .iter()
@@ -267,7 +298,23 @@ impl Search {
         }
         self.inner.stores.save().await;
         let runs: Vec<Run> = runs.into_iter().flatten().collect();
-        let (result, linked) = assemble(query, rank_for(), terms, &runs, millis(started.elapsed()))?;
+        let checks = &self.inner.checks;
+        // Counts move releases into the top, so it is counted again until each there is.
+        for _ in 0..LIVE_ROUNDS {
+            let (_, linked) = merged(query, rank_for(), terms, &runs, 0, checks);
+            let counting: Vec<_> = linked
+                .iter()
+                .filter_map(|(release, _)| match release.id {
+                    ReleaseId::Torrent(id) => checks.counting(id),
+                    ReleaseId::Locator(_) => None,
+                })
+                .collect();
+            if counting.is_empty() {
+                break;
+            }
+            futures_util::future::join_all(counting).await;
+        }
+        let (result, linked) = assemble(query, rank_for(), terms, &runs, millis(started.elapsed()), checks)?;
         cache.remember(self.inner.saved_links(linked));
         Ok(result)
     }
@@ -356,7 +403,8 @@ impl Inner {
         let links = Http::unfollowed(http::USER_AGENT).map_err(no_client)?;
         let registry = RwLock::new(Arc::new(Registry::new(config)?));
         let stores = Stores::new(config.cache_dir.clone());
-        Ok(Inner { http, seeds, links, registry, stores, cache, servers: Mutex::default() })
+        let checks = Checks::new(config.live_checks, seeds.detached());
+        Ok(Inner { http, seeds, links, registry, stores, cache, servers: Mutex::default(), checks })
     }
 
     fn registry(&self) -> Arc<Registry> {

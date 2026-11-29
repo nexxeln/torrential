@@ -200,6 +200,9 @@ fn holding(job: &Job, video: &VideoRef, ranked: &[Release]) -> Option<(Release, 
         span: Some(link.span),
         swarm: None,
         failed: None,
+        seeds: Vec::new(),
+        live: None,
+        mismatch: None,
     };
     Some((release, None))
 }
@@ -355,6 +358,9 @@ mod tests {
             span: None,
             swarm: None,
             failed: None,
+            seeds: Vec::new(),
+            live: None,
+            mismatch: None,
         };
         let film = TitleLink { title: "tt0063350".parse().unwrap(), span: Span::Film, release: None };
         let job = |n: u8, title: Option<TitleLink>| Job {
@@ -413,6 +419,9 @@ mod tests {
             span: Some(Span::Film),
             swarm: None,
             failed: None,
+            seeds: Vec::new(),
+            live: None,
+            mismatch: None,
         };
         let by_link = ReleaseId::Locator(torrential_core::LocatorId::from_bytes([5; 20]));
         let by_hash = ReleaseId::Torrent(TorrentId::from_bytes([6; 20]));

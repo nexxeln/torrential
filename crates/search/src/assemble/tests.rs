@@ -4,8 +4,10 @@ use std::sync::Arc;
 use torrential_core::error::Details;
 use torrential_core::{
     Arch, Category, Codec, Decoders, Decoding, Display, ErrorCode, Flag, Language, Machine, Os, Playback, Player,
-    Preferences, Profile, Release, ReleaseId, Screen, SearchQuery, Sort, SourceOutcome, SourceReport, Viewer,
+    Preferences, Profile, Release, ReleaseId, Screen, SearchQuery, SeedCount, Sort, SourceOutcome, SourceReport,
+    Viewer,
 };
+use torrential_core::{Live, TorrentId};
 
 use super::*;
 use crate::observation::{Identity, Observation, Peers, VideoCodec, VideoFile, infohash};
@@ -44,7 +46,7 @@ fn failed(source: &Arc<SourceMeta>, failure: Failure) -> Run {
 }
 
 fn search(query: &SearchQuery, runs: &[Run]) -> SearchResult {
-    assemble(query, query.profile.clone(), &Terms::parse(&query.text), runs, 1200).unwrap().0
+    assemble(query, query.profile.clone(), &Terms::parse(&query.text), runs, 1200, &Checks::off()).unwrap().0
 }
 
 fn names(result: &SearchResult) -> Vec<&str> {
@@ -99,9 +101,54 @@ fn merges_one_torrent_listed_by_two_sources() {
             span: None,
             swarm: None,
             failed: None,
+            seeds: vec![
+                SeedCount { indexer: "knaben".into(), seeders: 50, doubtful: false },
+                SeedCount { indexer: "apibay".into(), seeders: 80, doubtful: false },
+            ],
+            live: None,
+            mismatch: None,
         }]
     );
     assert_eq!(result.total, 1);
+}
+
+#[test]
+fn a_count_far_above_another_indexers_is_doubted_and_the_lower_one_ranks() {
+    let checks = Checks::off();
+    let endgame = |hash: u8, seeders: u32, origin: Option<&str>| {
+        let mut o = row(&h(hash), "Avengers Endgame.2019.1080p.HDRip.X264.AC3-EVO");
+        o.peers = Some(Peers { seeders, leechers: None });
+        o.origin = origin.map(str::to_string);
+        o
+    };
+    let runs = |hash: u8| {
+        [
+            fresh(&knaben(), vec![endgame(hash, 1105, Some("kickasstorrents"))]),
+            fresh(&apibay(), vec![endgame(hash, 1, None)]),
+        ]
+    };
+    let q = SearchQuery::new("avengers endgame");
+    let terms = Terms::parse(&q.text);
+    let (result, _) = assemble(&q, Profile::default(), &terms, &runs(0x37), 0, &checks).unwrap();
+    let release = &result.releases[0];
+    assert_eq!(release.seeders, Some(1));
+    assert_eq!(
+        release.seeds,
+        [
+            SeedCount { indexer: "kickasstorrents".into(), seeders: 1105, doubtful: true },
+            SeedCount { indexer: "apibay".into(), seeders: 1, doubtful: false },
+        ]
+    );
+    assert!(!checks.doubted("kickasstorrents"), "once is not yet a habit");
+
+    for hash in [0x38, 0x39] {
+        assemble(&q, Profile::default(), &terms, &runs(hash), 0, &checks).unwrap();
+    }
+    assert!(checks.doubted("kickasstorrents"));
+    let alone = [fresh(&knaben(), vec![endgame(0x40, 900, Some("kickasstorrents"))])];
+    let (result, _) = assemble(&q, Profile::default(), &terms, &alone, 0, &checks).unwrap();
+    assert_eq!(result.releases[0].seeders, Some(900), "a lone count still stands");
+    assert!(result.releases[0].seeds[0].doubtful, "but is marked as doubted");
 }
 
 #[test]
@@ -180,6 +227,7 @@ fn private_links_stay_out_of_results_and_with_their_own_listing() {
         &Terms::parse(&q.text),
         &[fresh(&knaben(), vec![public]), fresh(&torznab, vec![private, private_only])],
         0,
+        &Checks::off(),
     )
     .unwrap();
 
@@ -221,8 +269,15 @@ fn locator_rows_get_a_stable_u_ref() {
     let locator = || Observation::new(Identity::Locator { torrent_url: url.into() }, "Ubuntu 26.04 LTS").unwrap();
     let torznab = source("tracker", 8, false, false);
     let q = SearchQuery::new("ubuntu");
-    let (first, linked) =
-        assemble(&q, Profile::default(), &Terms::parse(&q.text), &[fresh(&torznab, vec![locator()])], 0).unwrap();
+    let (first, linked) = assemble(
+        &q,
+        Profile::default(),
+        &Terms::parse(&q.text),
+        &[fresh(&torznab, vec![locator()])],
+        0,
+        &Checks::off(),
+    )
+    .unwrap();
     let again = search(&q, &[fresh(&torznab, vec![locator(), locator()])]);
     let digest: [u8; 20] = Sha1::digest(url.as_bytes()).into();
     assert_eq!(first.releases[0].id, ReleaseId::Locator(LocatorId::from_bytes(digest)));
@@ -697,7 +752,7 @@ fn every_source_failing_is_an_error_not_an_empty_list() {
         failed(&knaben(), Failure::Timeout),
         failed(&archive(), Failure::Irrelevant),
     ];
-    let err = assemble(&q, Profile::default(), &Terms::parse("ubuntu"), &runs, 6000).unwrap_err();
+    let err = assemble(&q, Profile::default(), &Terms::parse("ubuntu"), &runs, 6000, &Checks::off()).unwrap_err();
     assert_eq!(err.code, ErrorCode::ProvidersUnavailable);
     assert_eq!(err.message, "all sources failed (archive.org, knaben, apibay)");
     assert_eq!(
@@ -783,7 +838,8 @@ fn a_thousand_shuffles_give_one_order() {
     let runs_from = |groups: &[(Arc<SourceMeta>, Vec<Observation>)]| -> Vec<Run> {
         groups.iter().map(|(s, rows)| fresh(s, rows.clone())).collect()
     };
-    let (expected, expected_linked) = assemble(&query, Profile::default(), &terms, &runs_from(&base), 0).unwrap();
+    let (expected, expected_linked) =
+        assemble(&query, Profile::default(), &terms, &runs_from(&base), 0, &Checks::off()).unwrap();
     assert_eq!(expected.releases.len(), 25);
     let hybrid = expected.releases.iter().find(|r| r.id.to_ref() == h(0x01)).unwrap();
     assert_eq!(hybrid.name, "Night of the Living Dead (1968) 1080p");
@@ -797,7 +853,8 @@ fn a_thousand_shuffles_give_one_order() {
         for (_, rows) in &mut groups {
             rng.shuffle(rows);
         }
-        let (shuffled, linked) = assemble(&query, Profile::default(), &terms, &runs_from(&groups), 0).unwrap();
+        let (shuffled, linked) =
+            assemble(&query, Profile::default(), &terms, &runs_from(&groups), 0, &Checks::off()).unwrap();
         assert_eq!(shuffled.releases, expected.releases);
         assert_eq!(linked, expected_linked);
         assert_eq!(shuffled.sources, expected.sources);
@@ -1329,4 +1386,39 @@ fn each_source_reports_once_over_a_titles_queries() {
             ("Night Of The Living Dead 1968 720p BRRip x264", &apibay[..]),
         ]
     );
+}
+
+#[test]
+fn live_counts_rank_in_place_of_the_indexers_unless_no_swarm_answered() {
+    let film = |hash: u8, seeders: u32| {
+        let mut o = row(&h(hash), &format!("Avengers Endgame 2019 1080p {hash}"));
+        o.peers = Some(Peers { seeders, leechers: None });
+        o
+    };
+    let runs = [fresh(&knaben(), vec![film(0x37, 1105), film(0xeb, 15), film(0x01, 40)])];
+    let q = SearchQuery { sort: Sort::Seeds, ..SearchQuery::new("avengers endgame") };
+    let id = |hash: u8| TorrentId::from_bytes([hash; 20]);
+    let ranked = |checks: &Checks| {
+        let (result, _) = assemble(&q, Profile::default(), &Terms::parse(&q.text), &runs, 0, checks).unwrap();
+        result.releases.iter().map(|r| (r.seeders, r.live)).collect::<Vec<_>>()
+    };
+
+    let checks = Checks::off();
+    checks.taken(id(0x37), Live::Trackers { seeders: 1, leechers: 0 });
+    checks.taken(id(0xeb), Live::Trackers { seeders: 12, leechers: 3 });
+    checks.taken(id(0x01), Live::Unreachable);
+    assert_eq!(
+        ranked(&checks),
+        [
+            (Some(40), Some(Live::Unreachable)),
+            (Some(12), Some(Live::Trackers { seeders: 12, leechers: 3 })),
+            (Some(1), Some(Live::Trackers { seeders: 1, leechers: 0 })),
+        ]
+    );
+
+    let offline = Checks::off();
+    for hash in [0x37, 0xeb, 0x01] {
+        offline.taken(id(hash), Live::Unreachable);
+    }
+    assert_eq!(ranked(&offline), [(Some(1105), None), (Some(40), None), (Some(15), None)]);
 }

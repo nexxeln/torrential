@@ -97,7 +97,7 @@ impl Server {
     fn config(&self, sources: &[&str]) -> SearchConfig {
         let endpoints: BTreeMap<String, String> =
             sources.iter().map(|s| (s.to_string(), format!("{}/{s}/", self.base))).collect();
-        SearchConfig { endpoints, ..SearchConfig::default() }
+        SearchConfig { endpoints, live_checks: 0, ..SearchConfig::default() }
     }
 }
 

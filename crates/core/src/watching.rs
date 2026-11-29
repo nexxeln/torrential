@@ -424,6 +424,9 @@ mod tests {
             span: Some(Span::Film),
             swarm: None,
             failed: None,
+            seeds: Vec::new(),
+            live: None,
+            mismatch: None,
         }
     }
 

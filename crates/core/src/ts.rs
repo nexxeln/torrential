@@ -65,6 +65,8 @@ pub fn declarations(cfg: &Config) -> Vec<String> {
         Codec::decl(cfg),
         Quality::decl(cfg),
         Swarm::decl(cfg),
+        SeedCount::decl(cfg),
+        Live::decl(cfg),
         ReleaseWire::decl(cfg),
         SourceOutcome::decl(cfg),
         SourceReport::decl(cfg),

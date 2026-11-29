@@ -116,6 +116,9 @@ fn release(
         span: None,
         swarm: None,
         failed: None,
+        seeds: Vec::new(),
+        live: None,
+        mismatch: None,
     }
 }
 

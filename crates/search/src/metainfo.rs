@@ -52,6 +52,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Metainfo, String> {
     Ok(Metainfo { hash, size, trackers })
 }
 
+/// The seeders and leechers an HTTP tracker's scrape reply (BEP 48) gives for `hash`.
+pub(crate) fn scraped(bytes: &[u8], hash: &[u8; 20]) -> Option<(u32, u32)> {
+    let root = Parser { bytes, pos: 0, depth: 0 }.value().ok()?;
+    let file = root.get(b"files")?.get(hash)?;
+    let count = |key: &[u8]| file.get(key).and_then(Value::int).and_then(|n| u32::try_from(n).ok());
+    Some((count(b"complete")?, count(b"incomplete").unwrap_or(0)))
+}
+
 struct Value<'a> {
     kind: Kind<'a>,
     span: (usize, usize),
@@ -172,6 +180,16 @@ mod tests {
         assert_eq!(meta.hash, InfoHash::V1(expected));
         assert_eq!(meta.size, Some(1024));
         assert_eq!(meta.trackers, vec!["udp://tracker.example.org:1337/announce".to_string()]);
+    }
+
+    #[test]
+    fn reads_a_scrape_reply_for_its_hash() {
+        let hash = [7u8; 20];
+        let reply =
+            [b"d5:filesd20:".as_slice(), &hash, b"d8:completei12e10:downloadedi90e10:incompletei3eeee"].concat();
+        assert_eq!(scraped(&reply, &hash), Some((12, 3)));
+        assert_eq!(scraped(&reply, &[8; 20]), None);
+        assert_eq!(scraped(b"d14:failure reason4:nopee", &hash), None);
     }
 
     #[test]

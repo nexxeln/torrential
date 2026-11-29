@@ -37,6 +37,7 @@ struct Hit {
     magnet_url: Option<String>,
     link: Option<String>,
     details: Option<String>,
+    tracker_id: Option<String>,
 }
 
 fn parse(body: &[u8]) -> Result<Vec<Observation>, String> {
@@ -67,6 +68,7 @@ fn observation(hit: Hit) -> Option<Observation> {
     obs.category = category;
     obs.trackers = magnet.map(|m| m.trackers).unwrap_or_default();
     obs.info_url = hit.details.as_deref().and_then(web_url);
+    obs.origin = hit.tracker_id.map(|id| torrential_core::text::sanitize(&id)).filter(|id| !id.is_empty());
     Some(obs)
 }
 

@@ -238,6 +238,9 @@ impl Iso {
             span: None,
             swarm: None,
             failed: None,
+            seeds: Vec::new(),
+            live: None,
+            mismatch: None,
         }
     }
 }
@@ -278,6 +281,9 @@ pub fn search(now: i64) -> Search {
             span: None,
             swarm: None,
             failed: None,
+            seeds: Vec::new(),
+            live: None,
+            mismatch: None,
         });
     }
     let script = vec![

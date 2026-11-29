@@ -16,6 +16,9 @@ pub(crate) struct Observation {
     pub flags: BTreeSet<Flag>,
     pub trackers: Vec<String>,
     pub info_url: Option<String>,
+    /// The index a meta-index such as Knaben read this row from, which its seed count is that
+    /// index's.
+    pub origin: Option<String>,
     /// The video files the item holds, as its catalog lists them. Only archive.org lists them, and
     /// only in a title's search.
     pub videos: Vec<VideoFile>,
@@ -68,6 +71,7 @@ impl Observation {
             flags: BTreeSet::new(),
             trackers: Vec::new(),
             info_url: None,
+            origin: None,
             videos: Vec::new(),
         })
     }
