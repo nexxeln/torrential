@@ -42,7 +42,8 @@ use url::Url;
 use crate::assemble::{Answer, Linked, Run, assemble, merged, vet};
 use crate::cache::AnswerKey;
 pub use crate::cache::ResultCache;
-use crate::http::{FetchError, Http, Retry};
+pub use crate::http::Fetched;
+use crate::http::{FetchError, Http};
 use crate::sources::{Ctx, Failure, Source, Stores, archive_org};
 pub use crate::sources::{SavedLink, builtin, lawful};
 use crate::terms::Terms;
@@ -110,6 +111,7 @@ struct Inner {
     http: Http,
     /// For the redirects of a torrent's web seeds, which must not lead inside.
     seeds: Http,
+    links: Http,
     /// The sources a search may use, which [`Search::reconfigure`] replaces whole.
     registry: RwLock<Arc<Registry>>,
     stores: Stores,
@@ -303,9 +305,9 @@ impl Search {
         Ok(Some(url))
     }
 
-    /// The `.torrent` file at `url`, which may be a private link from
-    /// [`ResultCache::find`], so errors never quote it.
-    pub async fn fetch_torrent(&self, url: &str) -> Result<Vec<u8>, Error> {
+    /// The `.torrent` file at `url`, or the magnet link it leads to. `url` may be a private link
+    /// from [`ResultCache::find`], so errors never quote it.
+    pub async fn fetch_torrent(&self, url: &str) -> Result<Fetched, Error> {
         const CAP: usize = 16 << 20;
         const WITHIN: Duration = Duration::from_secs(20);
         let url = Url::parse(url)
@@ -316,7 +318,7 @@ impl Search {
             self.inner.ask_servers(item);
         }
         // A private tracker may count each request for a .torrent as a grab.
-        let body = self.inner.http.fetch(&url, CAP, Instant::now() + WITHIN, Retry::Never).await;
+        let body = self.inner.links.torrent(&url, CAP, Instant::now() + WITHIN).await;
         body.map_err(|e| {
             Error::new(ErrorCode::FetchFailed, format!("could not fetch the .torrent file: {}", fetch_reason(e)))
                 .with_hint("check the network connection, or download by magnet link")
@@ -351,9 +353,10 @@ impl Search {
 impl Inner {
     fn new(config: &SearchConfig, cache: ResultCache, http: Http) -> Result<Inner, Error> {
         let seeds = Http::public(http::USER_AGENT, redirect::policy()).map_err(no_client)?;
+        let links = Http::unfollowed(http::USER_AGENT).map_err(no_client)?;
         let registry = RwLock::new(Arc::new(Registry::new(config)?));
         let stores = Stores::new(config.cache_dir.clone());
-        Ok(Inner { http, seeds, registry, stores, cache, servers: Mutex::default() })
+        Ok(Inner { http, seeds, links, registry, stores, cache, servers: Mutex::default() })
     }
 
     fn registry(&self) -> Arc<Registry> {

@@ -1411,6 +1411,29 @@ async fn a_result_with_only_a_torrent_url_is_fetched_once_found() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_result_whose_torrent_url_leads_to_a_magnet_link_downloads_from_that_link() {
+    let film = torrent(41, "film", &[("film.mkv", GIB)]);
+    let url = "https://indexer.example/dl/7?file=film";
+    let row = torrential_core::Release {
+        id: torrential_core::ReleaseId::Locator(torrential_core::LocatorId::from_bytes([0xcd; 20])),
+        name: "film".into(),
+        magnet: None,
+        torrent_url: Some(url.into()),
+        ..fake::isos().remove(0)
+    };
+    let h = Harness::with_catalog(vec![row]);
+    h.search.serve_magnet(url, &format!("magnet:?xt=urn:btih:{}&dn=film", film.info_hash.id().to_hex()));
+    let Response::Search { .. } =
+        h.ask(Request::Search { query: torrential_core::SearchQuery::new("film"), stream: false }).await
+    else {
+        panic!("expected results")
+    };
+    let reply = h.get(Target::Prefix("ucdcd".into()), &[]).await.unwrap();
+    assert_eq!((reply.outcome, reply.job.id), (GetOutcome::Started, film.info_hash.id()));
+    assert_eq!(h.search.fetched(), [url]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_full_id_of_a_search_result_fetches_its_torrent_as_a_prefix_does() {
     let bunny = torrent(40, "BigBuckBunny_124", &[("BigBuckBunny_124.mp4", GIB), ("BigBuckBunny_124.ogv", GIB)]);
     let id = bunny.info_hash.id().to_hex();
