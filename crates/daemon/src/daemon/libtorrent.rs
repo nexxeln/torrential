@@ -42,6 +42,7 @@ pub struct Libtorrent {
     /// libtorrent reports a bootstrap for each listen socket.
     dht_bootstrapped: bool,
     peers: Vec<SocketAddr>,
+    fixed_port: Option<u16>,
     stats_at: Instant,
     dht_saved_at: Instant,
 }
@@ -79,13 +80,28 @@ enum Check {
 }
 
 impl Libtorrent {
-    pub fn start(state: &Path, network: Network, interface: Option<lt::InterfaceName>) -> Result<Self, Error> {
+    /// Fails when `fixed_port` is held, rather than taking another port.
+    pub fn start(
+        state: &Path,
+        network: Network,
+        interface: Option<lt::InterfaceName>,
+        fixed_port: Option<u16>,
+    ) -> Result<Self, Error> {
         let ip = match network {
             Network::Public => Ipv4Addr::UNSPECIFIED,
             Network::Loopback { .. } => Ipv4Addr::LOCALHOST,
         };
-        let port = listen_port(&state.join(LISTEN_PORT_FILE), ip.into())?;
-        let config = config(&network, port, interface.clone());
+        let port = match fixed_port {
+            Some(port) => {
+                // A missing interface has nothing to bind yet.
+                if interface.as_ref().is_none_or(|name| interface_up(name.as_str())) {
+                    free_port(ip.into(), port).map_err(|e| port_taken(port, interface.as_ref(), &e))?;
+                }
+                port
+            }
+            None => listen_port(&state.join(LISTEN_PORT_FILE), ip.into())?,
+        };
+        let config = lt::Config { fixed_port: fixed_port.is_some(), ..config(&network, port, interface.clone()) };
         let dht_state = (network == Network::Public).then(|| state.join(DHT_STATE_FILE));
         let peers = match network {
             Network::Public => Vec::new(),
@@ -111,6 +127,7 @@ impl Libtorrent {
             dht_state,
             dht_bootstrapped: false,
             peers,
+            fixed_port,
             stats_at: now,
             dht_saved_at: now,
         };
@@ -224,13 +241,21 @@ impl Libtorrent {
                 self.report_if_finished(id);
             }
             (A::ListenSucceeded { address, transport }, _) => {
-                log(&format!("listening on {address} ({transport})"));
+                let from = if self.fixed_port.is_some() { "from config" } else { "automatic" };
+                log(&format!("listening on {address} ({transport}) — {from}"));
                 // libtorrent announces only on listen sockets, so torrents added while the bound
                 // interface was missing have announced nowhere yet.
                 self.reannounce |= self.bound.is_some();
             }
             (A::ListenFailed { interface, port, transport, operation, error }, _) => {
-                log(&format!("cannot listen on {interface} port {port} ({transport}): {operation}: {error}"));
+                let stays = if self.fixed_port.is_some() {
+                    "; torrents take no other port there, since torrent_port is set"
+                } else {
+                    ""
+                };
+                log(&format!(
+                    "error: cannot listen on {interface} port {port} ({transport}): {operation}: {error}{stays}"
+                ));
             }
             (A::DhtBootstrapped, _) => {
                 if !self.dht_bootstrapped {
@@ -638,9 +663,32 @@ fn interface_up(_: &str) -> bool {
     false
 }
 
+fn free_port(ip: IpAddr, port: u16) -> std::io::Result<()> {
+    let tcp = std::net::TcpListener::bind((ip, port))?;
+    let udp = std::net::UdpSocket::bind((ip, port))?;
+    drop((tcp, udp));
+    Ok(())
+}
+
+fn port_taken(port: u16, interface: Option<&lt::InterfaceName>, e: &std::io::Error) -> Error {
+    let on = interface.map_or_else(|| "every interface".to_string(), |name| name.to_string());
+    Error::new(ErrorCode::NetworkUnavailable, format!("torrents cannot listen on port {port} on {on}: {e}")).with_hint(
+        "free the port, or set torrent_port in config.yaml to another one; \
+         torrential does not move to another port, since only the configured one is forwarded",
+    )
+}
+
+/// The port the engine picked automatically.
+pub fn saved_listen_port(state: &Path) -> Option<u16> {
+    read_port(&state.join(LISTEN_PORT_FILE))
+}
+
+fn read_port(path: &Path) -> Option<u16> {
+    std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != 0)
+}
+
 fn listen_port(path: &Path, ip: IpAddr) -> Result<u16, Error> {
-    let saved = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != 0);
-    if let Some(port) = saved {
+    if let Some(port) = read_port(path) {
         return Ok(port);
     }
     let unavailable = |e: std::io::Error| Error::internal(format!("cannot choose a listen port: {e}"));
@@ -747,6 +795,44 @@ fn short(id: TorrentId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loopback() -> Network {
+        Network::Loopback { peers: Vec::new() }
+    }
+
+    #[test]
+    fn a_configured_port_that_another_program_holds_stops_the_engine_rather_than_moving() {
+        let state = tempfile::tempdir().unwrap();
+        let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+
+        let refused = Libtorrent::start(state.path(), loopback(), None, Some(port)).err().unwrap();
+
+        assert_eq!(refused.code, ErrorCode::NetworkUnavailable);
+        assert!(
+            refused.message.starts_with(&format!("torrents cannot listen on port {port} on every interface: ")),
+            "{}",
+            refused.message
+        );
+        assert!(refused.hint.unwrap().contains("does not move to another port"));
+        assert!(!state.path().join(LISTEN_PORT_FILE).exists(), "the automatic port is not chosen instead");
+    }
+
+    #[test]
+    fn a_configured_port_is_the_one_torrents_listen_on_and_the_saved_one_stays() {
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(state.path().join(LISTEN_PORT_FILE), "6881\n").unwrap();
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+
+        let engine = Libtorrent::start(state.path(), loopback(), None, Some(port)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.session.listen_port().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(engine.session.listen_port().unwrap(), Some(port));
+        assert_eq!(std::fs::read_to_string(state.path().join(LISTEN_PORT_FILE)).unwrap(), "6881\n");
+    }
 
     #[test]
     fn a_full_disk_is_disk_full_and_other_failures_are_storage_errors() {

@@ -6,6 +6,8 @@ use std::num::NonZeroU32;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen: Listen,
+    /// Listen on exactly `listen`'s port or nowhere, and announce that port. It must not be 0.
+    pub fixed_port: bool,
     pub dht: Dht,
     /// Find peers on the local network (BEP 14), and ask the router to forward the listen port
     /// with UPnP and NAT-PMP.
@@ -17,12 +19,22 @@ pub struct Config {
     pub dht_state: Option<DhtState>,
 }
 
+impl Listen {
+    pub fn port(&self) -> u16 {
+        match self {
+            Listen::Addresses(addresses) => addresses.first().map_or(0, SocketAddr::port),
+            Listen::Interface { port, .. } => *port,
+        }
+    }
+}
+
 impl Config {
     /// Peers on this machine only: 127.0.0.1 on a port the OS chooses, no DHT, nothing on the
     /// local network, and any number of connections from 127.0.0.1.
     pub fn loopback() -> Self {
         Config {
             listen: Listen::Addresses(vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)]),
+            fixed_port: false,
             dht: Dht::Off,
             local_network: false,
             upload: UploadPolicy::Normal,
@@ -34,8 +46,9 @@ impl Config {
 }
 
 /// Where the session accepts peers, and which way its own connections leave. Port 0 lets the OS
-/// choose. A port of `Addresses` that another program holds, or that the system refuses, is not an
-/// error: the session takes one the OS chooses. `Session::listen_port` reports the port it got.
+/// choose. Unless `Config::fixed_port` is set, a port that another program holds, or that the
+/// system refuses, is not an error: the session takes one the OS chooses. `Session::listen_port`
+/// reports the port it got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Listen {
     /// Accept peers on these addresses. Connections to peers, trackers and the DHT leave by the
