@@ -121,6 +121,11 @@ pub trait EnginePort: Send {
     /// Adds web seeds that serve every file of a download the engine has. One it no longer has
     /// gets none.
     fn add_web_seeds(&mut self, id: TorrentId, seeds: &[String]);
+    /// Asks the DHT for the peers of `id`, and answers how many it found. An engine without a DHT
+    /// drops `reply`.
+    fn dht_peers(&mut self, id: TorrentId, reply: oneshot::Sender<u32>) {
+        let _ = (id, reply);
+    }
 }
 
 /// What the engine thread runs: the port each request acts on, and the events it waits for.
@@ -178,6 +183,21 @@ impl EngineHandle {
                 log(&format!("cannot change how fast {id} downloads: {}", error.message));
             }
         });
+    }
+
+    /// Looks up torrents' peers on the DHT for searches. It does not keep the engine thread running.
+    pub fn dht(&self) -> torrential_search::Dht {
+        let requests = Arc::downgrade(&self.requests);
+        Arc::new(move |id| {
+            let requests = requests.clone();
+            Box::pin(async move {
+                let engine = EngineHandle { requests: requests.upgrade()? };
+                let (reply, answer) = oneshot::channel();
+                engine.run(move |port| port.dht_peers(id, reply));
+                drop(engine);
+                answer.await.ok()
+            })
+        })
     }
 
     fn push(&self, request: Request) {

@@ -4,6 +4,8 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use tokio::sync::oneshot;
+
 use torrential_core::{Error, ErrorCode, InfoHash, PieceMap, Slice, TorrentId};
 use torrential_engine as lt;
 
@@ -54,6 +56,8 @@ pub struct Libtorrent {
     dht_saved_at: Instant,
     dht_checked_at: Instant,
     dht_watch: DhtWatch,
+    /// Who waits for the DHT's answer about each torrent.
+    dht_lookups: BTreeMap<TorrentId, Vec<oneshot::Sender<u32>>>,
 }
 
 /// When an empty DHT routing table starts over, waiting twice as long after each restart that
@@ -170,6 +174,7 @@ impl Libtorrent {
             dht_saved_at: now,
             dht_checked_at: now,
             dht_watch: DhtWatch::new(),
+            dht_lookups: BTreeMap::new(),
         };
         // Said on the first poll, so a play asked for at once already knows the interface is down.
         engine.watch_interface();
@@ -306,6 +311,11 @@ impl Libtorrent {
                 // libtorrent would wait 15 minutes to announce it again.
                 for &id in self.torrents.keys() {
                     let _ = self.session.announce_to_dht(id);
+                }
+            }
+            (A::DhtPeers { torrent, peers }, _) => {
+                for reply in self.dht_lookups.remove(&torrent).unwrap_or_default() {
+                    let _ = reply.send(peers);
                 }
             }
             (
@@ -612,6 +622,17 @@ impl EnginePort for Libtorrent {
             }
         }
         log(&format!("{} also downloads from {}", short(id), seeds.join(", ")));
+    }
+
+    fn dht_peers(&mut self, id: TorrentId, reply: oneshot::Sender<u32>) {
+        let asked = self.dht_lookups.entry(id).or_default();
+        asked.retain(|waiting| !waiting.is_closed());
+        let first = asked.is_empty();
+        asked.push(reply);
+        if first && let Err(e) = self.session.dht_get_peers(id) {
+            log(&format!("{} cannot be looked up on the DHT: {e}", short(id)));
+            self.dht_lookups.remove(&id);
+        }
     }
 }
 

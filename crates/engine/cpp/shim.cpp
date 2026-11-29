@@ -316,7 +316,8 @@ lt::session_params make_params(SessionSettings const& s) {
   p.set_int(lt::settings_pack::disk_io_write_mode, lt::settings_pack::enable_os_cache);
   p.set_int(lt::settings_pack::alert_queue_size, 10000);
   p.set_int(lt::settings_pack::alert_mask, lt::alert_category::status | lt::alert_category::error |
-                                               lt::alert_category::storage | lt::alert_category::dht);
+                                               lt::alert_category::storage | lt::alert_category::dht |
+                                               lt::alert_category::dht_operation);
   if (s.upload_off) {
     p.set_int(lt::settings_pack::choking_algorithm, lt::settings_pack::fixed_slots_choker);
     p.set_int(lt::settings_pack::unchoke_slots_limit, 0);
@@ -462,6 +463,11 @@ void Session::set_file_priorities(rust::Slice<const std::uint8_t> id,
 void Session::force_recheck(rust::Slice<const std::uint8_t> id) { find_with_metadata(id).force_recheck(); }
 
 void Session::announce_to_dht(rust::Slice<const std::uint8_t> id) { find(id).force_dht_announce(); }
+
+void Session::dht_get_peers(rust::Slice<const std::uint8_t> id) {
+  if (id.size() != lt::sha1_hash::size()) fail(FailureKind::InvalidInput, "a DHT lookup takes a 20-byte hash");
+  session_.dht_get_peers(lt::sha1_hash(reinterpret_cast<char const*>(id.data())));
+}
 
 void Session::reannounce(rust::Slice<const std::uint8_t> id) {
   lt::torrent_handle const h = find(id);
@@ -788,6 +794,14 @@ rust::Vec<AlertRecord> Session::wait_alerts(std::uint32_t timeout_ms) {
         r.transport = transport_name(l->socket_type);
         r.operation = str(lt::operation_name(l->op));
         r.error = to_error(l->error);
+        keep = true;
+        break;
+      }
+      case lt::dht_get_peers_reply_alert::alert_type: {
+        auto const* p = lt::alert_cast<lt::dht_get_peers_reply_alert>(a);
+        r.kind = AlertKind::DhtPeers;
+        r.hashes = to_hashes(lt::info_hash_t(p->info_hash));
+        r.piece = p->num_peers();
         keep = true;
         break;
       }

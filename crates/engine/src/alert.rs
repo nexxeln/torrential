@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use torrential_core::InfoHash;
+use torrential_core::{InfoHash, TorrentId};
 
 use crate::error::NativeError;
 use crate::torrent::{ResumeData, TorrentState};
@@ -89,6 +89,11 @@ pub enum Alert {
         error: NativeError,
     },
     DhtBootstrapped,
+    /// The DHT's answer to `Session::dht_get_peers`: the peers it found for `torrent`.
+    DhtPeers {
+        torrent: TorrentId,
+        peers: u32,
+    },
 }
 
 impl Alert {
@@ -109,7 +114,10 @@ impl Alert {
             | Alert::HashFailed { torrent, .. }
             | Alert::TorrentRemoved { torrent }
             | Alert::FilePrioritiesApplied { torrent } => Some(*torrent),
-            Alert::ListenSucceeded { .. } | Alert::ListenFailed { .. } | Alert::DhtBootstrapped => None,
+            Alert::ListenSucceeded { .. }
+            | Alert::ListenFailed { .. }
+            | Alert::DhtBootstrapped
+            | Alert::DhtPeers { .. } => None,
         }
     }
 }

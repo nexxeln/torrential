@@ -21,6 +21,8 @@ pub trait SearchPort: Send + Sync {
     fn torrent_url(&self, release: &Release) -> Result<Option<String>, Error>;
     fn saved_link(&self, id: &ReleaseId) -> Option<SavedLink>;
     fn restore(&self, saved: Vec<(Release, Option<SavedLink>)>);
+    /// Counts swarms on the DHT through `dht`. A made-up search counts none.
+    fn set_dht(&self, _dht: torrential_search::Dht) {}
     /// Searches the indexers `config` names from now on. A made-up search has none to change.
     fn reconfigure(&self, _config: &SearchConfig) -> Result<(), Error> {
         Ok(())
@@ -64,5 +66,9 @@ impl SearchPort for Search {
 
     fn reconfigure(&self, config: &SearchConfig) -> Result<(), Error> {
         Search::reconfigure(self, config)
+    }
+
+    fn set_dht(&self, dht: torrential_search::Dht) {
+        Search::set_dht(self, dht);
     }
 }

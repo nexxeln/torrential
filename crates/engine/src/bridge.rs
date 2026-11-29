@@ -165,6 +165,7 @@ pub(crate) mod ffi {
         ListenSucceeded,
         ListenFailed,
         DhtBootstrapped,
+        DhtPeers,
     }
 
     struct AlertRecord {
@@ -227,6 +228,7 @@ pub(crate) mod ffi {
         fn save_state(self: &Session) -> Result<Vec<u8>>;
         fn dht_nodes(self: &Session) -> Result<u32>;
         fn restart_dht(self: Pin<&mut Session>) -> Result<()>;
+        fn dht_get_peers(self: Pin<&mut Session>, id: &[u8]) -> Result<()>;
         fn listen_port(self: &Session) -> Result<u16>;
         fn wait_alerts(self: Pin<&mut Session>, timeout_ms: u32) -> Result<Vec<AlertRecord>>;
         fn set_alert_notify(self: Pin<&mut Session>, waker: Box<AlertWaker>);
@@ -479,6 +481,10 @@ pub(crate) fn alert(r: ffi::AlertRecord) -> Result<Alert, EngineError> {
             error: required_error(r.error),
         },
         K::DhtBootstrapped => Alert::DhtBootstrapped,
+        K::DhtPeers => Alert::DhtPeers {
+            torrent: torrent()?.id(),
+            peers: u32::try_from(r.piece).map_err(|_| EngineError::new(ErrorKind::Native, "negative peer count"))?,
+        },
         _ => return Err(EngineError::new(ErrorKind::Native, "unknown alert kind")),
     })
 }

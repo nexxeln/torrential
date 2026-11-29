@@ -252,6 +252,12 @@ impl Session {
         self.native.pin_mut().restart_dht().map_err(bridge::error)
     }
 
+    /// Asks the DHT for the peers of the torrent with v1 hash or truncated v2 hash `id`. The answer
+    /// comes as [`Alert::DhtPeers`](Alert::DhtPeers).
+    pub fn dht_get_peers(&mut self, id: TorrentId) -> Result<(), EngineError> {
+        self.native.pin_mut().dht_get_peers(id.as_bytes()).map_err(bridge::error)
+    }
+
     /// The TCP port peers should use for the first listen socket: the port a
     /// UPnP or NAT-PMP mapping gave, if one exists, otherwise the bound port.
     /// `None` while no socket is open.

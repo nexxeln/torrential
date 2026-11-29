@@ -76,6 +76,7 @@ class Session {
   rust::Vec<std::uint8_t> save_state() const;
   std::uint32_t dht_nodes() const;
   void restart_dht();
+  void dht_get_peers(rust::Slice<const std::uint8_t> id);
   std::uint16_t listen_port() const;
   rust::Vec<AlertRecord> wait_alerts(std::uint32_t timeout_ms);
   void set_alert_notify(rust::Box<AlertWaker> waker);

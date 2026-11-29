@@ -244,6 +244,7 @@ pub fn start(
     let shelf = Arc::new(shelf::Shelf::open(db)?);
     let (events_tx, events) = mpsc::unbounded_channel();
     let (engine, thread) = engine_port::spawn(ports.engine, events_tx);
+    ports.search.set_dht(engine.dht());
     let playing = playing::Playing::new();
     let owner = Owner::new(
         store,
