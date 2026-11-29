@@ -32,7 +32,19 @@ hdr: boolean, };
 
 export type Swarm = "strong" | "fair" | "weak" | "unknown";
 
-export type Release = { id: string, name: string, size: number | null, seeders: number | null, leechers: number | null, published: number | null, category: Category | null, quality: Quality, flags: Array<Flag>, sources: Array<string>, magnet: string | null, torrent_url: string | null, info_url: string | null, span?: string, swarm?: Swarm, failed?: Skip, };
+export type SeedCount = {
+/**
+ * The indexer, or for a meta-index such as Knaben, the index it read the count from.
+ */
+indexer: string, seeders: number,
+/**
+ * Far above another indexer's count for the same torrent, so the release ranks by the lower.
+ */
+doubtful?: boolean, };
+
+export type Live = { "from": "trackers", seeders: number, leechers: number, } | { "from": "dht", peers: number, } | { "from": "unreachable" };
+
+export type Release = { id: string, name: string, size: number | null, seeders: number | null, leechers: number | null, published: number | null, category: Category | null, quality: Quality, flags: Array<Flag>, sources: Array<string>, magnet: string | null, torrent_url: string | null, info_url: string | null, span?: string, swarm?: Swarm, failed?: Skip, seeds?: Array<SeedCount>, live?: Live, mismatch?: string, };
 
 export type SourceOutcome = { "outcome": "ok", results: number, } | { "outcome": "cached", results: number, } | { "outcome": "timeout" } | { "outcome": "http", status: number, } | { "outcome": "connect", reason: string, } | { "outcome": "bad_response", reason: string, } | { "outcome": "irrelevant" };
 

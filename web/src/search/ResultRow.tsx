@@ -2,7 +2,7 @@ import { ArrowUpIcon, ClipboardDocumentCheckIcon, ClipboardDocumentIcon } from "
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { Codec, Flag, Release, Resolution } from "../api";
 import { age, bytes } from "../lib/format";
-import { isVideo, readable } from "../lib/release";
+import { isVideo, readable, seedLabel, seedSources } from "../lib/release";
 import { isTv } from "../lib/tv";
 import { Link, watchPath } from "../router";
 import { Chip } from "../ui/Chip";
@@ -67,6 +67,11 @@ export function ResultRow({ release, selected = false, copied = false, onPoint, 
             </Chip>
           )}
           {failed && <Chip title={failed}>Did not start earlier</Chip>}
+          {release.mismatch && (
+            <Chip tone="bad" title={`Ranked lower: ${release.mismatch}`}>
+              Files differ
+            </Chip>
+          )}
           {quality.resolution && <Chip>{RESOLUTIONS[quality.resolution]}</Chip>}
           {quality.codec && <Chip>{CODECS[quality.codec]}</Chip>}
           {quality.hdr && <Chip>HDR</Chip>}
@@ -84,12 +89,12 @@ export function ResultRow({ release, selected = false, copied = false, onPoint, 
           {release.size === null ? "–" : bytes(release.size)}
         </div>
         <div
-          className="flex items-center gap-0.5 data-dead:text-error sm:w-16 sm:justify-end"
+          className="flex items-center gap-0.5 data-dead:text-error sm:w-20 sm:justify-end"
           data-dead={release.seeders === 0 ? "" : undefined}
-          title="Seeders: peers that have the whole torrent"
+          title={seedSources(release)}
         >
           <ArrowUpIcon className="size-4 shrink-0 fill-pencil" />
-          {release.seeders === null ? "–" : release.seeders.toLocaleString("en")}
+          {seedLabel(release)}
         </div>
         <div className="text-pencil sm:w-9 sm:text-right" title="Published">
           {release.published === null ? "–" : age(release.published)}

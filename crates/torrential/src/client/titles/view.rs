@@ -6,7 +6,7 @@ use std::time::Duration;
 use torrential_core::protocol::{TitlePage, TitleSources};
 use torrential_core::text::sanitize;
 use torrential_core::title::title_name;
-use torrential_core::{AttemptEvent, Check, Kind, Release, TitleCard, Watched};
+use torrential_core::{AttemptEvent, Check, Kind, Live, Release, TitleCard, Watched};
 
 use crate::client::rows::{ranked_for, release_ids, release_row, short_ids, short_ref};
 use crate::output::format::{self, NONE, UNKNOWN, source_outcome};
@@ -191,6 +191,7 @@ pub fn sources(sources: &TitleSources, now: i64) -> Doc {
         .zip(&ids)
         .map(|(r, id)| {
             let mut row = release_row(r, id, true, now);
+            row[1] = Cell::new(seeds(r));
             if episode {
                 let span = r.span.map_or_else(|| NONE.to_string(), |span| span.to_string());
                 row.insert(row.len() - 1, Cell::new(span));
@@ -218,6 +219,12 @@ pub fn sources(sources: &TitleSources, now: i64) -> Doc {
         summary.push(failed.join(" · "));
     }
     for (release, id) in result.releases.iter().zip(&ids) {
+        if let Some(counts) = counted(release) {
+            summary.push(format!("{id} seeds: {counts}"));
+        }
+        if let Some(why) = &release.mismatch {
+            summary.push(format!("{id} ranks lower, as its files do not match its listing: {why}"));
+        }
         if let Some(why) = &release.failed {
             summary.push(format!("{id} failed lately, so play tries it last: {why}"));
         }
@@ -230,6 +237,32 @@ pub fn sources(sources: &TitleSources, now: i64) -> Doc {
         format!("torrential play {}", sources.video)
     };
     Doc { body: Body::Table { header, rows }, summary, next: Some(next) }
+}
+
+/// A release's seeders: `12 live` when its swarm was counted just now, else `1105?`, as an
+/// indexer reported it.
+fn seeds(release: &Release) -> String {
+    match (release.live.and_then(Live::seeders), release.seeders) {
+        (Some(live), _) => format!("{live} live"),
+        (None, Some(reported)) => format!("{reported}{UNKNOWN}"),
+        (None, None) => UNKNOWN.to_string(),
+    }
+}
+
+/// Where a release's seed counts come from, when more than one says or one is in doubt.
+fn counted(release: &Release) -> Option<String> {
+    let live = match release.live {
+        Some(Live::Trackers { seeders, .. }) => Some(format!("{seeders} live from its trackers")),
+        Some(Live::Dht { peers }) => Some(format!("{peers} peers live on the DHT")),
+        Some(Live::Unreachable) => Some("no tracker or DHT answered just now".to_string()),
+        None => None,
+    };
+    let reported = release.seeds.iter().map(|count| {
+        let doubt = if count.doubtful { ", doubted" } else { "" };
+        format!("{} by {}{doubt}", count.seeders, sanitize(&count.indexer))
+    });
+    let all: Vec<String> = live.into_iter().chain(reported).collect();
+    (all.len() > 1 || release.seeds.iter().any(|count| count.doubtful)).then(|| all.join(", "))
 }
 
 /// A title play's step as a line, or `None` for a step a person need not see. `started` names
@@ -271,6 +304,36 @@ fn described(release: &Release) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeds_say_whether_they_are_live_and_which_indexer_gave_each() {
+        let release = |extra: serde_json::Value| -> Release {
+            let mut json = serde_json::json!({
+                "id": "37db31ee991d224c2a03f14d9b61e8d6763490f2",
+                "name": "Avengers Endgame.2019.1080p.HDRip.X264.AC3-EVO",
+                "flags": [],
+                "sources": ["knaben", "apibay"],
+                "seeders": 1,
+                "seeds": [
+                    { "indexer": "kickasstorrents", "seeders": 1105, "doubtful": true },
+                    { "indexer": "apibay", "seeders": 1 },
+                ],
+            });
+            json.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(json).unwrap()
+        };
+        let reported = release(serde_json::json!({}));
+        assert_eq!(seeds(&reported), "1?");
+        assert_eq!(counted(&reported).as_deref(), Some("1105 by kickasstorrents, doubted, 1 by apibay"));
+        let live = release(serde_json::json!({ "live": { "from": "trackers", "seeders": 1, "leechers": 0 } }));
+        assert_eq!(seeds(&live), "1 live");
+        assert_eq!(
+            counted(&live).as_deref(),
+            Some("1 live from its trackers, 1105 by kickasstorrents, doubted, 1 by apibay")
+        );
+        let alone = release(serde_json::json!({ "seeds": [{ "indexer": "apibay", "seeders": 13 }] }));
+        assert_eq!(counted(&alone), None, "one count, not in doubt, needs no line");
+    }
 
     #[test]
     fn where_a_video_stopped_reads_as_a_clock_and_a_stored_time_no_clock_can_show_as_unknown() {

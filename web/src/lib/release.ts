@@ -52,3 +52,30 @@ export function savedVideo(files: TorrentFile[]): TorrentFile | null {
 export function fileUrl(id: string, file: TorrentFile): string {
   return `/${id}/${file.index}/${encodeURIComponent(fileName(file.path))}`;
 }
+
+/** A release's seeders: `12 live` when its swarm was counted just now, `1,105?` as an indexer reported it, or a dash. */
+export function seedLabel(release: Release): string {
+  const live = release.live?.from === "trackers" ? release.live.seeders : release.live?.from === "dht" ? release.live.peers : null;
+  if (live !== null) return `${live.toLocaleString("en")} live`;
+  if (release.seeders === null) return "–";
+  return release.seeds?.length ? `${release.seeders.toLocaleString("en")}?` : release.seeders.toLocaleString("en");
+}
+
+/** Where a release's seed counts come from, one per line. */
+export function seedSources(release: Release): string {
+  const live = (() => {
+    switch (release.live?.from) {
+      case "trackers":
+        return `${release.live.seeders} live from its trackers`;
+      case "dht":
+        return `${release.live.peers} peers live on the DHT`;
+      case "unreachable":
+        return "No tracker or DHT answered just now";
+      default:
+        return null;
+    }
+  })();
+  const reported = (release.seeds ?? []).map((c) => `${c.seeders} by ${c.indexer}${c.doubtful ? ", doubted" : ""}`);
+  const lines = [live, ...reported].filter((line) => line !== null);
+  return lines.length ? lines.join("\n") : "Seeders: peers that have the whole torrent";
+}
