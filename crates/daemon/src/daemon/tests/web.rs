@@ -1828,18 +1828,18 @@ async fn tried_by_play(h: &Harness, video: &str) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_play_tries_a_titles_sources_in_the_order_listed_and_the_list_then_puts_those_that_failed_last_with_why() {
+async fn a_play_tries_the_sources_whose_file_lists_arrive_and_the_list_then_puts_those_that_failed_last_with_why() {
     use torrential_core::protocol::{Request, Response};
     let (h, night) = titles::night();
     let name = |n: usize| night[n].name.clone();
     let fresh: Vec<(String, Value)> = (0..4).map(|n| (name(n), Value::Null)).collect();
     assert_eq!(listed_sources(&h, "tt0063350").await, fresh);
-    assert_eq!(tried_by_play(&h, "tt0063350").await, (0..4).map(name).collect::<Vec<_>>());
+    assert_eq!(tried_by_play(&h, "tt0063350").await, [name(2), name(3)], "the dead swarm and the disc image wait");
 
     let after = vec![
         (name(3), Value::Null),
-        (name(0), json!({ "reason": "no_file_list", "waited_s": 1, "text": "no peer sent its file list in 1s" })),
-        (name(1), json!({ "reason": "no_video", "text": "none of its files is the video" })),
+        (name(0), Value::Null),
+        (name(1), Value::Null),
         (name(2), json!({ "reason": "no_data", "waited_s": 1, "text": "no data arrived in 1s" })),
     ];
     assert_eq!(listed_sources(&h, "tt0063350").await, after);

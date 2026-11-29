@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::playback::stream::{self, Playable};
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use torrential_core::catalog::Episode;
 use torrential_core::filetype;
 use torrential_core::text::sanitize;
@@ -23,13 +24,13 @@ use super::super::metainfo::Metainfo;
 use super::super::owner::plays::Destination;
 use super::super::owner::{Command, Finish, Hold, MetaTarget, Origin, PlayCommand, Source, TitlePlay};
 use super::super::search_port::Progress;
-use super::Resolved;
+use super::{Resolved, contents};
 use crate::log::log;
 
 const MOST_TRIED: usize = 6;
-/// Sources after the one under test whose file lists are asked for early, so dead swarms in a row
-/// cost one wait.
-const LOOK_AHEAD: usize = 2;
+/// Sources whose file lists are asked for at once, so a play starts with the first that answers
+/// and dead swarms in a row cost one wait.
+pub const RACED: usize = 3;
 /// How long a source whose file list was asked for early still waits for it, however long ago
 /// that was.
 const ANSWER_WITHIN: Duration = Duration::from_millis(100);
@@ -192,7 +193,17 @@ pub async fn run(ctx: &Ctx, ask: PlayTitle, mut report: impl FnMut(AttemptEvent)
             continue;
         };
         let of = (walk.tried.len() + candidates.len()) as u32;
-        walk.look_ahead(&candidates[1..]);
+        let first = {
+            let first = walk.first_listed(&candidates);
+            tokio::pin!(first);
+            loop {
+                tokio::select! {
+                    first = &mut first => break first,
+                    () = search.next() => {}
+                }
+            }
+        };
+        let release = candidates.get(first).cloned().unwrap_or(release);
         let trial = walk.try_source(release, of, &mut report);
         tokio::pin!(trial);
         let over = loop {
@@ -282,36 +293,34 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// Asks peers for the file lists of the first of `next` while another source is under test.
-    /// The owner keeps what arrives and drops each probe once nobody waits for it, so a probe
-    /// never downloads.
-    fn look_ahead(&mut self, next: &[Release]) {
-        for release in next.iter().take(LOOK_AHEAD) {
-            if self.asked.contains_key(&release.id) {
-                continue;
-            }
-            let Some(magnet) = self.magnet_for(release) else { continue };
-            let now = Instant::now();
-            self.asked.insert(release.id, now);
-            let (reply, _) = oneshot::channel();
-            let deadline = now + self.ctx.titles.timing.file_list;
+    /// Asks for the file lists of the first [`RACED`] of `candidates` at once, and answers which
+    /// to try first: the first whose list arrives and matches its listing, else the first whose
+    /// list arrives with a video, else the first. A download here, or a release with a .torrent file, needs no
+    /// peers, so it answers at once.
+    async fn first_listed(&mut self, candidates: &[Release]) -> usize {
+        let raced = &candidates[..candidates.len().min(RACED)];
+        let episode = self.title.video.episode;
+        let mut asking = JoinSet::new();
+        for (index, release) in raced.iter().enumerate() {
+            let Some(magnet) = magnet_for(self.ctx, self.here, release) else { return index };
+            let asked = *self.asked.entry(release.id).or_insert_with(Instant::now);
+            let deadline = self.end.min(asked + self.ctx.titles.timing.file_list);
+            let (reply, answer) = oneshot::channel();
             self.ctx.owner.tell(Command::Metadata { target: MetaTarget::Magnet(magnet), deadline, reply });
+            asking.spawn(async move { (index, answer.await) });
         }
-    }
-
-    /// The magnet a trial of `release` asks peers for its file list with. `None` for a download
-    /// here, and for a release with a .torrent file.
-    fn magnet_for(&self, release: &Release) -> Option<Magnet> {
-        if matches!(release.id, ReleaseId::Torrent(id) if self.here.contains(&id))
-            || !matches!(self.ctx.search.torrent_url(release), Ok(None))
-        {
-            return None;
+        let mut listed = None;
+        while let Some(joined) = asking.join_next().await {
+            let Ok((index, Ok(Ok(info)))) = joined else { continue };
+            let release = &raced[index];
+            self.ctx.titles.listed(release, &info.metainfo, episode);
+            match contents::mismatch(&release.name, release.size, &info.metainfo, episode) {
+                None => return index,
+                Some(why) if why != contents::NO_VIDEO => _ = listed.get_or_insert(index),
+                Some(_) => {}
+            }
         }
-        match (&release.magnet, release.id) {
-            (Some(uri), _) => magnet::parse(uri).ok(),
-            (None, ReleaseId::Torrent(id)) => Some(magnet::from_hash(InfoHash::V1(*id.as_bytes()))),
-            (None, ReleaseId::Locator(_)) => None,
-        }
+        listed.unwrap_or(0)
     }
 
     /// Tries `release` as the next of `of` sources, and answers how the play ended once it is over:
@@ -366,6 +375,31 @@ impl PlayTitle {
     }
 }
 
+/// The magnet a trial of `release` asks peers for its file list with. `None` for a download in
+/// `here`, and for a release with a .torrent file.
+fn magnet_for(ctx: &Ctx, here: &BTreeSet<TorrentId>, release: &Release) -> Option<Magnet> {
+    if matches!(release.id, ReleaseId::Torrent(id) if here.contains(&id))
+        || !matches!(ctx.search.torrent_url(release), Ok(None))
+    {
+        return None;
+    }
+    match (&release.magnet, release.id) {
+        (Some(uri), _) => magnet::parse(uri).ok(),
+        (None, ReleaseId::Torrent(id)) => Some(magnet::from_hash(InfoHash::V1(*id.as_bytes()))),
+        (None, ReleaseId::Locator(_)) => None,
+    }
+}
+
+/// Asks peers for the file lists of `releases`, so a play of one soon finds it here. The owner
+/// keeps what arrives and drops each probe once nobody waits for it, so a probe never downloads.
+pub fn fetch_early(ctx: &Ctx, here: &BTreeSet<TorrentId>, releases: &[Release]) {
+    let deadline = Instant::now() + ctx.titles.timing.file_list;
+    for magnet in releases.iter().filter_map(|release| magnet_for(ctx, here, release)) {
+        let (reply, _) = oneshot::channel();
+        ctx.owner.tell(Command::Metadata { target: MetaTarget::Magnet(magnet), deadline, reply });
+    }
+}
+
 /// The sources `ask` tries next, in the order of its `line`: those it may try and has not
 /// `tried`, as many as it has tries left.
 fn next_up(ask: &PlayTitle, line: Vec<Release>, tried: &[Tried]) -> Vec<Release> {
@@ -400,6 +434,7 @@ impl Trial<'_> {
             Err(error) if error.code != ErrorCode::MetadataTimeout => return Err(Skip::Failed { error }.into()),
             Err(_) => return Err(Skip::NoFileList { waited_s: seconds(asked.elapsed()) }.into()),
         };
+        ctx.titles.listed(release, &metainfo, title.video.episode);
         // A release found by its .torrent link names no torrent until the file is read.
         if let Some(stalled) = ask.replace
             && download_of(ctx, &source).await == Some(stalled)

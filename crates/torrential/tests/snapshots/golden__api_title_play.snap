@@ -30,7 +30,7 @@ expression: value
         }
       },
       {
-        "release": "e3a9155d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c",
+        "release": "7a0c3f5d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c",
         "reason": {
           "reason": "no_data",
           "waited_s": 1,
@@ -46,7 +46,7 @@ expression: value
         }
       },
       {
-        "release": "7a0c3f5d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c",
+        "release": "e3a9155d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c",
         "reason": {
           "reason": "no_data",
           "waited_s": 1,

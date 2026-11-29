@@ -1097,13 +1097,7 @@ async fn three_dead_swarms_in_a_row_cost_one_wait_for_a_file_list() {
             "trying 1 of 4 Night.of.the.Living.Dead.1968.480p.WEB.x264",
             "check file_list",
             r#"skipped d1d1d1 {"reason":"no_file_list","waited_s":1,"text":"no peer sent its file list in 1s"}"#,
-            "trying 2 of 4 Night.of.the.Living.Dead.1968.576p.WEB.x264",
-            "check file_list",
-            r#"skipped d2d2d2 {"reason":"no_file_list","waited_s":1,"text":"no peer sent its file list in 1s"}"#,
-            "trying 3 of 4 Night.of.the.Living.Dead.1968.720p.WEB.x264",
-            "check file_list",
-            r#"skipped d3d3d3 {"reason":"no_file_list","waited_s":1,"text":"no peer sent its file list in 1s"}"#,
-            "trying 4 of 4 Night.of.the.Living.Dead.1968.1080p.WEB.x264",
+            "trying 2 of 4 Night.of.the.Living.Dead.1968.1080p.WEB.x264",
             "check file_list",
             "check start",
             "check first_bytes",
@@ -1253,9 +1247,9 @@ async fn replace_with_no_other_source_fails_and_leaves_the_stalled_download_alon
         steps.last().unwrap(),
         concat!(
             "failed no_source: no other source of Night of the Living Dead (1968) plays now [",
+            r#""a3a3a3 {\"reason\":\"no_data\",\"waited_s\":1,\"text\":\"no data arrived in 1s\"}", "#,
             r#""a1a1a1 {\"reason\":\"no_file_list\",\"waited_s\":1,\"text\":\"no peer sent its file list in 1s\"}", "#,
-            r#""a2a2a2 {\"reason\":\"no_video\",\"text\":\"none of its files is the video\"}", "#,
-            r#""a3a3a3 {\"reason\":\"no_data\",\"waited_s\":1,\"text\":\"no data arrived in 1s\"}"]"#
+            r#""a2a2a2 {\"reason\":\"no_video\",\"text\":\"none of its files is the video\"}"]"#
         )
     );
     let after = h.job(&night[3]).await.unwrap();

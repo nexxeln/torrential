@@ -3,6 +3,7 @@
 
 pub mod attempt;
 pub mod catalog_port;
+pub mod contents;
 pub mod follow;
 pub mod watching;
 
@@ -41,6 +42,9 @@ pub struct Titles {
     /// When each release last failed to play, and why. In memory, so a restart gives every one a
     /// chance.
     failed: Mutex<HashMap<ReleaseId, (Instant, Skip)>>,
+    /// How each release whose file list came differs from its listing, or `None` when it does
+    /// not.
+    contents: Mutex<HashMap<ReleaseId, Option<String>>>,
 }
 
 /// Every deadline of a title play, and of the home lists. Tests shrink them.
@@ -76,6 +80,7 @@ impl Titles {
             shelf,
             timing,
             failed: Mutex::default(),
+            contents: Mutex::default(),
         }
     }
 
@@ -83,12 +88,19 @@ impl Titles {
         self.failed.lock().unwrap_or_else(PoisonError::into_inner).insert(release, (Instant::now(), why));
     }
 
+    /// Notes how `release`'s files, now known, differ from its listing.
+    pub fn listed(&self, release: &Release, metainfo: &super::metainfo::Metainfo, episode: Option<Episode>) {
+        let mismatch = contents::mismatch(&release.name, release.size, metainfo, episode);
+        self.contents.lock().unwrap_or_else(PoisonError::into_inner).insert(release.id, mismatch);
+    }
+
     /// `video`'s sources in the order a play in `player` tries them and a list of sources shows
     /// them: the downloads in `jobs` that hold it, then the top of `ranked`. A download takes the
     /// place of the release of `ranked` it was found as. A download on this machine goes ahead of a
     /// release that is not, when `player` reuses it with `ffmpeg` there or not. Any other download
     /// that holds it comes after the top of `ranked`. A release that failed lately goes last, with
-    /// why. Releases ranked below the top rarely play better, so neither shows them.
+    /// why, and one whose files differ from its listing goes after those that do not. Releases
+    /// ranked below the top rarely play better, so neither shows them.
     pub fn line(
         &self,
         jobs: &[Job],
@@ -100,6 +112,7 @@ impl Titles {
         let here: BTreeSet<TorrentId> = jobs.iter().map(|job| job.id).collect();
         let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
         let failed_lately = |id: &ReleaseId| failed.get(id).filter(|(at, _)| at.elapsed() < FAILED_FOR);
+        let contents = self.contents.lock().unwrap_or_else(PoisonError::into_inner);
         let reused = |release: &Release| {
             matches!(release.id, ReleaseId::Torrent(id) if here.contains(&id))
                 && player.reuses(Quality::parse(&release.name), ffmpeg)
@@ -120,9 +133,13 @@ impl Titles {
             .chain(ranked.into_iter().take(MOST_CONSIDERED).filter(|release| !found_as.contains(&release.id)))
             .chain(other)
             .filter(|release| seen.insert(release.id))
-            .map(|release| Release { failed: failed_lately(&release.id).map(|(_, why)| why.clone()), ..release })
+            .map(|release| Release {
+                failed: failed_lately(&release.id).map(|(_, why)| why.clone()),
+                mismatch: contents.get(&release.id).cloned().flatten(),
+                ..release
+            })
             .collect();
-        line.sort_by_key(|release| (release.failed.is_some(), !reused(release)));
+        line.sort_by_key(|release| (release.failed.is_some(), release.mismatch.is_some(), !reused(release)));
         line
     }
 
@@ -286,7 +303,16 @@ pub(super) async fn sources(ctx: &Ctx, video: VideoRef) -> Result<TitleSources, 
     let mut result = search(ctx, ctx.titles.query(&title, (ctx.preferences)(), Player::External).await?).await?;
     let jobs = ctx.owner.ask(|reply| Command::Status { refs: Vec::new(), reply }).await?;
     let ffmpeg = ctx.media.ffmpeg.converts();
+    for release in &result.releases {
+        if let ReleaseId::Torrent(id) = release.id
+            && let Ok(Some(metainfo)) = ctx.owner.ask(|reply| Command::Cached { id, reply }).await
+        {
+            ctx.titles.listed(release, &metainfo, title.video.episode);
+        }
+    }
     result.releases = ctx.titles.line(&jobs, &title.video, result.releases, Player::External, ffmpeg);
+    let here: BTreeSet<TorrentId> = jobs.iter().map(|job| job.id).collect();
+    attempt::fetch_early(ctx, &here, &result.releases[..result.releases.len().min(attempt::RACED)]);
     Ok(TitleSources { video: title.video, title: title.details.card, episode: title.episode, result })
 }
 
