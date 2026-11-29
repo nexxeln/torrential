@@ -30,6 +30,7 @@ struct Report<'a> {
     result: Setup,
     profile: &'a Profile,
     updates: Policy,
+    torrent_port: String,
     file: String,
 }
 
@@ -61,8 +62,10 @@ pub fn run(args: SetupArgs, mode: Mode, env: &Env) -> Result<u8, Error> {
     let file = config::file(&paths)?;
     let profile =
         Profile { detected: Some(torrential_daemon::machine::detect(env)?), preferences: wanted, ..Profile::default() };
-    let doc = setup(&profile, updates, &file, result);
-    let report = Report { result, profile: &profile, updates, file: file.display().to_string() };
+    let configured = config::Config::load(&paths, env).map(|settings| settings.torrent_port);
+    let torrent_port = torrent_port(configured, torrential_daemon::daemon::saved_listen_port(&paths.state));
+    let doc = setup(&profile, updates, &torrent_port, &file, result);
+    let report = Report { result, profile: &profile, updates, torrent_port, file: file.display().to_string() };
     Ok(super::emit(mode, &doc, &Typed { kind: DocKind::Setup, body: report }))
 }
 
@@ -76,11 +79,21 @@ fn command(preferences: &Preferences, updates: Policy) -> String {
     )
 }
 
-pub fn setup(profile: &Profile, updates: Policy, file: &Path, result: Setup) -> Doc {
+fn torrent_port(configured: Result<Option<std::num::NonZeroU16>, Error>, saved: Option<u16>) -> String {
+    match (configured, saved) {
+        (Ok(Some(port)), _) => format!("{port} (from config.yaml)"),
+        (Ok(None), Some(port)) => format!("{port} (automatic)"),
+        (Ok(None), None) => "automatic".to_string(),
+        (Err(_), _) => "unknown: config.yaml has an error; run torrential doctor".to_string(),
+    }
+}
+
+pub fn setup(profile: &Profile, updates: Policy, torrent_port: &str, file: &Path, result: Setup) -> Doc {
     let detected = profile.detected.as_ref().map_or_else(|| "nothing".to_string(), machine);
     let fields = vec![
         ("detected", Cell::new(detected)),
         ("updates", Cell::new(updates.as_str())),
+        ("torrent port", Cell::new(torrent_port)),
         ("file", Cell::new(file.display().to_string())),
     ];
     let title = match result {
@@ -110,6 +123,13 @@ fn machine(machine: &Machine) -> String {
 mod tests {
     use super::*;
     use torrential_core::{Playback, Screen};
+
+    #[test]
+    fn the_torrent_port_says_where_it_comes_from() {
+        assert_eq!(torrent_port(Ok(std::num::NonZeroU16::new(25418)), Some(46111)), "25418 (from config.yaml)");
+        assert_eq!(torrent_port(Ok(None), Some(46111)), "46111 (automatic)");
+        assert_eq!(torrent_port(Ok(None), None), "automatic");
+    }
 
     #[test]
     fn the_rerun_command_names_each_preference_or_what_clears_it() {

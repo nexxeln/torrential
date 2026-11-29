@@ -1,6 +1,6 @@
 use tokio::sync::mpsc;
 use torrential_core::{Error, HexPrefix, Profile, Release, ReleaseId, SearchQuery, SearchResult};
-pub use torrential_search::{Progress, SavedLink};
+pub use torrential_search::{Fetched, Progress, SavedLink};
 use torrential_search::{Search, SearchConfig};
 
 use super::BoxFuture;
@@ -16,7 +16,7 @@ pub trait SearchPort: Send + Sync {
         rank_for: RankFor<'a>,
         progress: mpsc::UnboundedSender<Progress>,
     ) -> BoxFuture<'a, Result<SearchResult, Error>>;
-    fn fetch_torrent(&self, url: String) -> BoxFuture<'_, Result<Vec<u8>, Error>>;
+    fn fetch_torrent(&self, url: String) -> BoxFuture<'_, Result<Fetched, Error>>;
     fn find(&self, prefix: &HexPrefix) -> Vec<Release>;
     fn torrent_url(&self, release: &Release) -> Result<Option<String>, Error>;
     fn saved_link(&self, id: &ReleaseId) -> Option<SavedLink>;
@@ -42,7 +42,7 @@ impl SearchPort for Search {
         })
     }
 
-    fn fetch_torrent(&self, url: String) -> BoxFuture<'_, Result<Vec<u8>, Error>> {
+    fn fetch_torrent(&self, url: String) -> BoxFuture<'_, Result<Fetched, Error>> {
         Box::pin(async move { Search::fetch_torrent(self, &url).await })
     }
 

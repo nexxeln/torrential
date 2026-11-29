@@ -38,9 +38,14 @@ impl Session {
         {
             return Err(EngineError::new(ErrorKind::InvalidInput, "dht_state needs at least one DHT bootstrap node"));
         }
+        if config.fixed_port && config.listen.port() == 0 {
+            return Err(EngineError::new(ErrorKind::InvalidInput, "a fixed listen port cannot be 0"));
+        }
         let listen = match config.listen {
-            Listen::Addresses(addresses) => Listen::Addresses(addresses.into_iter().map(port::bindable).collect()),
-            interface => interface,
+            Listen::Addresses(addresses) if !config.fixed_port => {
+                Listen::Addresses(addresses.into_iter().map(port::bindable).collect())
+            }
+            listen => listen,
         };
         let native = ffi::new_session(&bridge::settings(&Config { listen, ..config })).map_err(bridge::error)?;
         Ok(Session { native })

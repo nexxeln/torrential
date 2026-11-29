@@ -3,6 +3,7 @@ mod hybrid;
 // torrential binds torrent traffic to an interface only on Unix.
 #[cfg(unix)]
 mod interface;
+mod listen;
 mod missing_pieces;
 mod parse;
 mod pause;

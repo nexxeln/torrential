@@ -16,7 +16,7 @@ use torrential_core::{
 };
 
 use super::changes::changes;
-use super::doctor::{Check, CheckStatus, Checked, doctor, skill_check};
+use super::doctor::{Check, CheckStatus, Checked, EngineAt, doctor, port_check, skill_check};
 use super::engine::{DaemonReport, daemon_status};
 use super::files::{Files, files, keep_matching};
 use super::get::get;
@@ -730,6 +730,30 @@ fn doctor_report() {
         &doctor(&checks, fix),
         &crate::output::Typed { kind: DocKind::Doctor, body: serde_json::json!({"checks": checks}) }
     ));
+}
+
+#[test]
+fn doctor_says_which_port_torrents_listen_on_and_whether_it_is_bound() {
+    let set = std::num::NonZeroU16::new(25418);
+    let line = |configured, saved, engine: EngineAt, held: bool| {
+        let Check { status, detail, .. } = port_check(configured, saved, &engine, |_| held);
+        (status, detail)
+    };
+
+    assert_eq!(
+        line(None, Some(46111), EngineAt::Here, true),
+        (CheckStatus::Ok, "46111, chosen automatically; set torrent_port to choose one".into())
+    );
+    assert_eq!(line(set, None, EngineAt::Here, true), (CheckStatus::Ok, "25418 from config.yaml, bound".into()));
+    let unbound = line(set, Some(46111), EngineAt::Here, false);
+    assert_eq!(unbound.0, CheckStatus::Fail);
+    assert!(unbound.1.starts_with("25418 from config.yaml, but nothing listens on it"), "{}", unbound.1);
+    assert_eq!(
+        line(set, None, EngineAt::Stopped, true),
+        (CheckStatus::Fail, "25418 from config.yaml is held by another program, so the engine will not start".into())
+    );
+    assert_eq!(line(set, None, EngineAt::Stopped, false).0, CheckStatus::Ok);
+    assert_eq!(line(set, None, EngineAt::Remote("nas:8765".into()), false).0, CheckStatus::Skipped);
 }
 
 #[test]

@@ -25,7 +25,7 @@ use super::owner::plays::Destination;
 use super::owner::{
     Command, FileBytes, FilesInfo, Finish, GetCommand, MetaTarget, Origin, PlayCommand, Resolved, Source, Update,
 };
-use super::search_port::Progress;
+use super::search_port::{Fetched, Progress};
 use crate::log::log;
 
 const MAX_TORRENT_BYTES: u64 = 16 * 1024 * 1024;
@@ -188,11 +188,15 @@ async fn read_torrent(ctx: &Ctx, path: &std::path::Path) -> Result<Metainfo, Err
     parse(ctx, &tokio::fs::read(path).await.map_err(unreadable)?)
 }
 
-async fn fetch(ctx: &Ctx, url: String) -> Result<Metainfo, Error> {
-    let bytes = ctx.search.fetch_torrent(url).await?;
-    let metainfo = parse(ctx, &bytes)?;
-    ctx.owner.tell(Command::Cache { metainfo: metainfo.clone() });
-    Ok(metainfo)
+async fn fetch(ctx: &Ctx, url: String) -> Result<Source, Error> {
+    match ctx.search.fetch_torrent(url).await? {
+        Fetched::Torrent(bytes) => {
+            let metainfo = parse(ctx, &bytes)?;
+            ctx.owner.tell(Command::Cache { metainfo: metainfo.clone() });
+            Ok(Source::Torrent { metainfo, origin: Origin::Url })
+        }
+        Fetched::Magnet(uri) => Ok(Source::Magnet(magnet::parse(&uri)?)),
+    }
 }
 
 pub(super) async fn resolve(ctx: &Ctx, target: Target, command: &'static str) -> Result<Source, Error> {
@@ -210,7 +214,7 @@ pub(super) async fn resolve(ctx: &Ctx, target: Target, command: &'static str) ->
             }
         }
         Target::Magnet(uri) => Ok(Source::Magnet(magnet::parse(&uri)?)),
-        Target::TorrentUrl(url) => Ok(Source::Torrent { metainfo: fetch(ctx, url).await?, origin: Origin::Url }),
+        Target::TorrentUrl(url) => fetch(ctx, url).await,
         Target::TorrentFile(path) => {
             Ok(Source::Torrent { metainfo: read_torrent(ctx, &path).await?, origin: Origin::File })
         }
@@ -241,7 +245,7 @@ pub(super) async fn release_source(
     let magnet = release.magnet.as_deref().map(magnet::parse).transpose()?;
     if let Some(url) = ctx.search.torrent_url(&release)? {
         match fetch(ctx, url).await {
-            Ok(metainfo) => return Ok(Source::Torrent { metainfo, origin: Origin::Url }),
+            Ok(source) => return Ok(source),
             Err(error) if !magnet.as_ref().is_some_and(Magnet::has_trackers) => return Err(error),
             Err(error) => log(&format!("{} falls back to its magnet: {}", release.id.to_ref(), error.message)),
         }

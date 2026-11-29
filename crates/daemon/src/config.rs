@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::net::IpAddr;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
 use ipnet::IpNet;
@@ -34,6 +35,8 @@ pub struct Config {
     /// The network interface, such as a VPN's `wg0`, that every torrent socket is bound to. The web
     /// app, pairing and casting stay on every network.
     pub torrent_interface: Option<InterfaceName>,
+    /// The port torrents listen on, such as one a VPN forwards. `None` picks one automatically.
+    pub torrent_port: Option<NonZeroU16>,
     pub branding: Branding,
 }
 
@@ -154,6 +157,7 @@ struct File {
     plays: Plays,
     server: Option<bool>,
     torrent_interface: Option<Spanned<String>>,
+    torrent_port: Option<Spanned<i64>>,
     public_address: Option<Spanned<String>>,
     trusted_proxies: Vec<Spanned<String>>,
     branding: BrandingFile,
@@ -824,6 +828,14 @@ fn parse(text: &str, env: &Env) -> Result<Config, Problem> {
     };
     let torrent_interface =
         file.torrent_interface.map(|Spanned { value, referenced, .. }| torrent_interface(&value, referenced.line()));
+    let torrent_port =
+        file.torrent_port
+            .map(|Spanned { value, referenced, .. }| {
+                u16::try_from(value).ok().and_then(NonZeroU16::new).ok_or_else(|| {
+                    (Some(referenced.line()), format!("torrent_port {value} is not a port from 1 to 65535"))
+                })
+            })
+            .transpose()?;
     Ok(Config {
         downloads,
         search,
@@ -837,6 +849,7 @@ fn parse(text: &str, env: &Env) -> Result<Config, Problem> {
         plays_max,
         exposure,
         torrent_interface: torrent_interface.transpose()?,
+        torrent_port,
         branding,
     })
 }
@@ -1048,6 +1061,18 @@ sources:
                 "torrent_interface \"wg0,eth0\" is not a network interface name; use one like wg0".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn torrent_port_is_one_port() {
+        let read = |text: &str| parse(text, &env()).map(|c| c.torrent_port.map(NonZeroU16::get));
+        assert_eq!(read(""), Ok(None));
+        assert_eq!(read("torrent_port: 25418\n"), Ok(Some(25418)));
+        for (text, value) in [("0", "0"), ("65536", "65536"), ("-1", "-1")] {
+            let refused = format!("torrent_port {value} is not a port from 1 to 65535");
+            assert_eq!(read(&format!("updates: auto\ntorrent_port: {text}\n")), Err((Some(2), refused)));
+        }
+        assert!(read("torrent_port: tun0\n").is_err());
     }
 
     #[test]

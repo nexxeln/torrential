@@ -53,6 +53,7 @@ use ctx::{Ctx, OwnerHandle};
 use db::Db;
 use detector::Detector;
 use engine_port::Engine;
+pub use libtorrent::saved_listen_port;
 use libtorrent::{Libtorrent, Network};
 use metainfo::ParseTorrent;
 use owner::{Ended, Owner, OwnerConfig};
@@ -156,7 +157,12 @@ impl Ports {
         let web_seeds = search.web_seeds();
         let search: Arc<dyn SearchPort> = Arc::new(search);
         Ok(Self {
-            engine: Box::new(Libtorrent::start(&paths.state, network, settings.torrent_interface.clone())?),
+            engine: Box::new(Libtorrent::start(
+                &paths.state,
+                network,
+                settings.torrent_interface.clone(),
+                settings.torrent_port.map(std::num::NonZeroU16::get),
+            )?),
             web_seeds,
             search,
             parse: libtorrent::parse,

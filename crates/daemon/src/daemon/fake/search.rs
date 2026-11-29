@@ -9,7 +9,7 @@ use torrential_core::{
 use torrential_search::rank;
 
 use crate::daemon::BoxFuture;
-use crate::daemon::search_port::{Progress, RankFor, SavedLink, SearchPort};
+use crate::daemon::search_port::{Fetched, Progress, RankFor, SavedLink, SearchPort};
 
 /// A search that answers from a fixed catalog, each source after its own delay.
 #[derive(Clone, Default)]
@@ -19,6 +19,7 @@ pub struct Search(Arc<Mutex<State>>);
 struct State {
     catalog: Vec<Release>,
     torrents: BTreeMap<String, Vec<u8>>,
+    magnets: BTreeMap<String, String>,
     delay: Duration,
     script: Vec<Source>,
     recent: Vec<Release>,
@@ -57,6 +58,7 @@ impl Search {
         Self(Arc::new(Mutex::new(State {
             catalog,
             torrents,
+            magnets: BTreeMap::new(),
             delay: Duration::ZERO,
             script,
             recent: Vec::new(),
@@ -84,6 +86,11 @@ impl Search {
     #[cfg(test)]
     pub fn serve_torrent(&self, url: &str, bytes: Vec<u8>) {
         self.0.lock().unwrap().torrents.insert(url.to_string(), bytes);
+    }
+
+    #[cfg(test)]
+    pub fn serve_magnet(&self, url: &str, uri: &str) {
+        self.0.lock().unwrap().magnets.insert(url.to_string(), uri.to_string());
     }
 
     #[cfg(test)]
@@ -172,11 +179,14 @@ impl SearchPort for Search {
         })
     }
 
-    fn fetch_torrent(&self, url: String) -> BoxFuture<'_, Result<Vec<u8>, Error>> {
+    fn fetch_torrent(&self, url: String) -> BoxFuture<'_, Result<Fetched, Error>> {
         Box::pin(async move {
             let mut state = self.0.lock().unwrap();
             state.fetched.push(url.clone());
-            state.torrents.get(&url).cloned().ok_or_else(|| {
+            if let Some(uri) = state.magnets.get(&url) {
+                return Ok(Fetched::Magnet(uri.clone()));
+            }
+            state.torrents.get(&url).cloned().map(Fetched::Torrent).ok_or_else(|| {
                 Error::new(ErrorCode::FetchFailed, "could not fetch the .torrent file: HTTP 404")
                     .with_hint("try the magnet link instead")
             })

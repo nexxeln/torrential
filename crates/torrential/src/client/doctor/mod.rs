@@ -67,6 +67,13 @@ pub fn run(env: &Env, mode: Mode, network: bool) -> u8 {
         Ok(None) => connect::running(&paths, env),
         Err(error) => Err(error.clone()),
     };
+    let engine = match &found {
+        Ok(Some(conn)) => match &conn.engine {
+            connect::Engine::Local { .. } => EngineAt::Here,
+            connect::Engine::Remote(address) => EngineAt::Remote(address.to_string()),
+        },
+        _ => EngineAt::Stopped,
+    };
     match found {
         Ok(Some(conn)) => {
             let detail = match conn.engine {
@@ -97,6 +104,10 @@ pub fn run(env: &Env, mode: Mode, network: bool) -> u8 {
         (Err(_), _) => check(Checked::Profile, CheckStatus::Skipped, "the config has an error".into()),
         (_, Err(error)) => check(Checked::Profile, CheckStatus::Fail, error.message),
     };
+    if let Ok(settings) = &settings {
+        let saved = torrential_daemon::daemon::saved_listen_port(&paths.state);
+        checks.push(port_check(settings.torrent_port, saved, &engine, held));
+    }
     let fetch_ffmpeg = settings.as_ref().map_or(true, |settings| settings.ffmpeg.fetch);
     checks.extend(probe::checks(&paths, settings, network));
     checks.push(profile);
@@ -127,6 +138,7 @@ pub enum Checked {
     Source(String),
     Profile,
     Ffmpeg,
+    Port,
 }
 
 impl fmt::Display for Checked {
@@ -142,6 +154,7 @@ impl fmt::Display for Checked {
             Self::Source(name) => write!(f, "source {name}"),
             Self::Profile => f.write_str("profile"),
             Self::Ffmpeg => f.write_str("ffmpeg"),
+            Self::Port => f.write_str("port"),
         }
     }
 }
@@ -210,6 +223,57 @@ pub fn skill_check(installed: &[Installed]) -> (Check, Option<String>) {
     let fixable = states.iter().all(|s| matches!(s, State::UpToDate | State::Missing | State::Outdated));
     let fix = (fixable && status != CheckStatus::Ok).then(|| "torrential skill install".to_string());
     (Check { check: Checked::Skill, status, detail: detail.join(", ") }, fix)
+}
+
+pub enum EngineAt {
+    Here,
+    Remote(String),
+    Stopped,
+}
+
+// std reuses the address, so on macOS a listener on one interface's address goes unseen.
+fn held(port: u16) -> bool {
+    let bound = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port));
+    bound.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+pub fn port_check(
+    configured: Option<std::num::NonZeroU16>,
+    saved: Option<u16>,
+    engine: &EngineAt,
+    held: impl Fn(u16) -> bool,
+) -> Check {
+    let check = |status, detail: String| Check { check: Checked::Port, status, detail };
+    let Some(port) = configured else {
+        return check(
+            CheckStatus::Ok,
+            match saved {
+                Some(port) => format!("{port}, chosen automatically; set torrent_port to choose one"),
+                None => "chosen automatically when the engine first starts; set torrent_port to choose one".into(),
+            },
+        );
+    };
+    match (engine, held(port.get())) {
+        (EngineAt::Remote(address), _) => check(
+            CheckStatus::Skipped,
+            format!("{port} from config.yaml here; the engine runs at {address}, which this machine cannot check"),
+        ),
+        (EngineAt::Here, true) => check(CheckStatus::Ok, format!("{port} from config.yaml, bound")),
+        (EngineAt::Here, false) => check(
+            CheckStatus::Fail,
+            format!(
+                "{port} from config.yaml, but nothing listens on it; the engine reads the port when it starts, \
+                 so run torrential engine stop, or see its log"
+            ),
+        ),
+        (EngineAt::Stopped, true) => check(
+            CheckStatus::Fail,
+            format!("{port} from config.yaml is held by another program, so the engine will not start"),
+        ),
+        (EngineAt::Stopped, false) => {
+            check(CheckStatus::Ok, format!("{port} from config.yaml, free; the engine listens on it when it starts"))
+        }
+    }
 }
 
 /// The `torrential doctor` line about ffmpeg, which the web player uses to play what the browser

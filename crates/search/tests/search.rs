@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 use torrential_core::error::Details;
 use torrential_core::title::{Namesakes, Wanted};
 use torrential_core::{Category, ErrorCode, Flag, HexPrefix, SearchQuery, SourceOutcome};
-use torrential_search::{Progress, ResultCache, SavedLink, Search, SearchConfig, TorznabConfig};
+use torrential_search::{Fetched, Progress, ResultCache, SavedLink, Search, SearchConfig, TorznabConfig};
 
 #[derive(Clone)]
 struct Reply {
@@ -17,14 +17,20 @@ struct Reply {
     delay: Duration,
     stall: Duration,
     content_length: bool,
+    location: Option<String>,
 }
 
 fn ok(body: Vec<u8>) -> Reply {
-    Reply { status: 200, body, delay: Duration::ZERO, stall: Duration::ZERO, content_length: true }
+    Reply { status: 200, body, delay: Duration::ZERO, stall: Duration::ZERO, content_length: true, location: None }
 }
 
 fn status(code: u16) -> Reply {
-    Reply { status: code, body: b"no".to_vec(), delay: Duration::ZERO, stall: Duration::ZERO, content_length: true }
+    let body = b"no".to_vec();
+    Reply { status: code, body, delay: Duration::ZERO, stall: Duration::ZERO, content_length: true, location: None }
+}
+
+fn redirect(code: u16, to: &str) -> Reply {
+    Reply { location: Some(to.to_string()), ..status(code) }
 }
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -66,6 +72,9 @@ impl Server {
                     };
                     tokio::time::sleep(reply.delay).await;
                     let mut response = format!("HTTP/1.1 {} X\r\nConnection: close\r\n", reply.status);
+                    if let Some(location) = &reply.location {
+                        response.push_str(&format!("Location: {location}\r\n"));
+                    }
                     if reply.content_length {
                         response.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
                     }
@@ -875,7 +884,7 @@ async fn a_torrent_fetch_failure_never_quotes_the_link() {
     let huge = search.fetch_torrent(&link("/dl/huge")).await.unwrap_err();
     let refused = search.fetch_torrent("http://127.0.0.1:9/dl?apikey=k3y").await.unwrap_err();
 
-    assert_eq!(fetched, torrent);
+    assert_eq!(fetched, Fetched::Torrent(torrent));
     assert_eq!(
         (missing.code, missing.message.as_str()),
         (ErrorCode::FetchFailed, "could not fetch the .torrent file: HTTP 404")
@@ -885,6 +894,36 @@ async fn a_torrent_fetch_failure_never_quotes_the_link() {
     for error in [&missing, &huge, &refused] {
         assert!(!serde_json::to_string(error).unwrap().contains("k3y"), "{error:?}");
     }
+}
+
+#[tokio::test]
+async fn a_torrent_link_that_redirects_to_a_magnet_link_fetches_that_link() {
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Big%20Buck%20Bunny";
+    let torrent = netinst();
+    let server = Server::start(vec![
+        ("/dl/magnet", vec![redirect(301, magnet)]),
+        ("/dl/moved", vec![redirect(302, "/dl/again?apikey=k3y")]),
+        ("/dl/again", vec![redirect(307, "/dl/magnet?apikey=k3y")]),
+        ("/dl/file", vec![redirect(303, "/dl/ok")]),
+        ("/dl/ok", vec![ok(torrent.clone())]),
+        ("/dl/text", vec![ok(format!("{magnet}\n").into_bytes())]),
+        ("/dl/loop", vec![redirect(302, "/dl/loop")]),
+        ("/dl/nowhere", vec![status(301)]),
+        ("/dl/ftp", vec![redirect(302, "ftp://files.example/a.torrent")]),
+    ])
+    .await;
+    let search = Search::new(&SearchConfig::default(), ResultCache::new()).unwrap();
+    let link = |path: &str| format!("{}{path}?apikey=k3y", server.base);
+    let fetch = async |path: &str| search.fetch_torrent(&link(path)).await.map_err(|e| e.message);
+
+    assert_eq!(fetch("/dl/magnet").await, Ok(Fetched::Magnet(magnet.into())));
+    assert_eq!(fetch("/dl/moved").await, Ok(Fetched::Magnet(magnet.into())), "a chain of redirects");
+    assert_eq!(fetch("/dl/file").await, Ok(Fetched::Torrent(torrent)), "a redirect to the file itself");
+    assert_eq!(fetch("/dl/text").await, Ok(Fetched::Magnet(magnet.into())), "a magnet link as the answer");
+    assert_eq!(fetch("/dl/loop").await, Err("could not fetch the .torrent file: HTTP 302".into()));
+    assert_eq!(server.hits("/dl/loop"), 11, "the first request and 10 redirects");
+    assert_eq!(fetch("/dl/nowhere").await, Err("could not fetch the .torrent file: HTTP 301".into()));
+    assert_eq!(fetch("/dl/ftp").await, Err("could not fetch the .torrent file: HTTP 302".into()));
 }
 
 #[tokio::test]

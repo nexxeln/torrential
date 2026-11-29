@@ -35,6 +35,15 @@ pub(crate) enum FetchError {
     Decode(String),
 }
 
+/// What a `.torrent` link led to. Indexers that only know a magnet link redirect to it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Fetched {
+    Torrent(Vec<u8>),
+    Magnet(String),
+}
+
+const LINK_REDIRECTS: usize = 10;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Retry {
     Once,
@@ -56,6 +65,11 @@ impl Http {
     /// A client that introduces itself as `agent`.
     pub fn named(agent: &str) -> Result<Http, reqwest::Error> {
         Http::build(agent, reqwest::redirect::Policy::default(), false)
+    }
+
+    /// A client that follows no redirects, for [`Http::torrent`].
+    pub fn unfollowed(agent: &str) -> Result<Http, reqwest::Error> {
+        Http::build(agent, reqwest::redirect::Policy::none(), false)
     }
 
     /// A client for the public internet that introduces itself as `agent` and follows only the
@@ -95,6 +109,46 @@ impl Http {
             recorded.lock().unwrap_or_else(|e| e.into_inner()).push((url.to_string(), body.clone()));
         }
         Ok(body)
+    }
+
+    /// Follows redirects by hand, since reqwest cannot follow one to a `magnet:` URI.
+    pub async fn torrent(&self, url: &Url, cap: usize, deadline: Instant) -> Result<Fetched, FetchError> {
+        let started = Instant::now();
+        timeout_at(deadline, self.torrent_by(url, cap, started))
+            .await
+            .unwrap_or_else(|_| Err(FetchError::Timeout(started.elapsed())))
+    }
+
+    async fn torrent_by(&self, url: &Url, cap: usize, started: Instant) -> Result<Fetched, FetchError> {
+        let mut at = url.clone();
+        let mut hops = 0;
+        loop {
+            let response = self.client.get(at.clone()).send().await.map_err(|e| classify(e, started))?;
+            let status = response.status();
+            if status.is_redirection() {
+                let location = response.headers().get(reqwest::header::LOCATION).map(|l| l.as_bytes());
+                let location = location.and_then(|l| std::str::from_utf8(l).ok()).map(str::trim);
+                if let Some(magnet) = location.filter(|l| is_magnet(l)) {
+                    return Ok(Fetched::Magnet(magnet.to_string()));
+                }
+                let next = location
+                    .filter(|_| matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) && hops < LINK_REDIRECTS)
+                    .and_then(|l| at.join(l).ok())
+                    .filter(|next| matches!(next.scheme(), "http" | "https"));
+                let Some(next) = next else { return Err(FetchError::Status(status.as_u16())) };
+                at = next;
+                hops += 1;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(FetchError::Status(status.as_u16()));
+            }
+            let body = read(response, cap, started).await?;
+            return Ok(match magnet_text(&body) {
+                Some(magnet) => Fetched::Magnet(magnet),
+                None => Fetched::Torrent(body),
+            });
+        }
     }
 
     /// Where a request for the first byte of `url` lands once its redirects are followed.
@@ -159,6 +213,20 @@ impl Http {
         }
         Ok(response)
     }
+}
+
+fn is_magnet(text: &str) -> bool {
+    text.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:"))
+}
+
+/// A body that is only a magnet link, as some indexers answer with.
+fn magnet_text(body: &[u8]) -> Option<String> {
+    const LONGEST: usize = 64 << 10;
+    if body.len() > LONGEST {
+        return None;
+    }
+    let text = std::str::from_utf8(body).ok()?.trim_start_matches('\u{feff}').trim();
+    (is_magnet(text) && !text.contains(char::is_whitespace)).then(|| text.to_string())
 }
 
 async fn read(mut response: reqwest::Response, cap: usize, started: Instant) -> Result<Vec<u8>, FetchError> {
@@ -289,6 +357,18 @@ mod tests {
     async fn a_name_that_leads_only_to_this_machine_resolves_to_nothing() {
         let error = PublicOnly.resolve("localhost".parse().unwrap()).await.err().map(|e| e.to_string());
         assert_eq!(error.as_deref(), Some("localhost has no address on the public internet"));
+    }
+
+    #[test]
+    fn a_body_that_is_only_a_magnet_link_reads_as_one() {
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=a";
+        assert_eq!(magnet_text(format!("{magnet}\r\n").as_bytes()).as_deref(), Some(magnet));
+        assert_eq!(magnet_text(format!("\u{feff}  {magnet}").as_bytes()).as_deref(), Some(magnet));
+        assert_eq!(magnet_text(b"MAGNET:?xt=urn:btih:aa").as_deref(), Some("MAGNET:?xt=urn:btih:aa"));
+        assert_eq!(magnet_text(b"d8:announce3:urle"), None);
+        assert_eq!(magnet_text(format!("see {magnet}").as_bytes()), None);
+        assert_eq!(magnet_text(format!("{magnet}\n{magnet}").as_bytes()), None);
+        assert_eq!(magnet_text(&[0xff, 0xfe, b'm']), None);
     }
 
     #[tokio::test(start_paused = true)]

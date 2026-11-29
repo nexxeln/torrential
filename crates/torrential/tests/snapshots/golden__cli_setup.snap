@@ -38,6 +38,7 @@ expression: value
       }
     },
     "updates": "auto",
+    "torrent_port": "automatic",
     "file": "[home]/th/config/config.yaml",
     "next": "torrential setup --screen phone|laptop|tv|tv-4k|auto --max-size 8GB|none --playback hevc-hdr|hevc|h264|auto --updates notify|auto|off"
   }

@@ -275,8 +275,15 @@ lt::session_params make_params(SessionSettings const& s) {
   p.set_bool(lt::settings_pack::enable_dht, s.dht);
   p.set_str(lt::settings_pack::dht_bootstrap_nodes, std::string(s.dht_bootstrap_nodes));
   p.set_bool(lt::settings_pack::enable_lsd, s.local_network);
-  p.set_bool(lt::settings_pack::enable_upnp, s.local_network);
-  p.set_bool(lt::settings_pack::enable_natpmp, s.local_network);
+  // A router mapping could announce a different port.
+  p.set_bool(lt::settings_pack::enable_upnp, s.local_network && !s.fixed_port);
+  p.set_bool(lt::settings_pack::enable_natpmp, s.local_network && !s.fixed_port);
+  if (s.fixed_port) {
+    // Otherwise a taken port moves to the next ones, then to one the OS picks.
+    p.set_int(lt::settings_pack::max_retry_port_bind, 0);
+    p.set_bool(lt::settings_pack::listen_system_port_fallback, false);
+  }
+  p.set_int(lt::settings_pack::announce_port, s.announce_port);
   p.set_int(lt::settings_pack::upload_rate_limit, rate_limit(s.upload_rate_limit));
   p.set_int(lt::settings_pack::connections_limit,
             static_cast<int>(std::min<std::uint32_t>(s.connections_limit, std::numeric_limits<int>::max())));
