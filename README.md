@@ -67,6 +67,14 @@ tv.example.com {
 }
 ```
 
+To let your own browsers in without a code each time, set a password:
+
+```sh
+torrential devices password
+```
+
+The pairing page then has a password field that password managers fill, and signing in pairs the browser as a code does. `torrential devices password --off` turns it off, and devices already in stay in.
+
 ## Watch on your computer
 
 ```sh

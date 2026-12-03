@@ -32,7 +32,7 @@ pub const WRITES_STOP_WITHIN: Duration = Duration::from_secs(10);
 pub const STEP_WITHIN: Duration = Duration::from_secs(240);
 const REPLY_WITHIN: Duration = Duration::from_secs(30);
 
-pub const WIRE_VERSION: u32 = 12;
+pub const WIRE_VERSION: u32 = 13;
 /// Version of every JSON document printed with `--json`.
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 32 * 1024 * 1024;
@@ -117,6 +117,11 @@ pub enum Request {
     /// Locks a device out at once.
     RemoveDevice {
         id: String,
+    },
+    /// Sets the password a browser may sign in with in place of a code, or with `None` turns
+    /// signing in with one off. Devices already in stay in.
+    SetPassword {
+        password: Option<crate::Password>,
     },
     /// The TVs on the home network and the casts playing. `fresh` searches the network again even
     /// when the last search was moments ago.
@@ -204,10 +209,12 @@ impl Request {
             Request::Shutdown { .. } => {
                 local("only the machine that runs the engine can stop it", "run torrential engine stop on that machine")
             }
-            Request::Devices | Request::AddDevice | Request::RemoveDevice { .. } => local(
-                "only the machine that runs the engine can list, add, or remove devices",
-                "run torrential devices on that machine",
-            ),
+            Request::Devices | Request::AddDevice | Request::RemoveDevice { .. } | Request::SetPassword { .. } => {
+                local(
+                    "only the machine that runs the engine can list, add, or remove devices",
+                    "run torrential devices on that machine",
+                )
+            }
             Request::Follow { .. } => local(
                 "only a player on the machine that runs the engine can be followed",
                 "play on that machine, or in the web app",
@@ -724,6 +731,7 @@ mod tests {
             ("list devices", Request::Devices, devices),
             ("add a device", Request::AddDevice, devices),
             ("remove a device", Request::RemoveDevice { id: "3f9a0c2e".into() }, devices),
+            ("set the password", Request::SetPassword { password: crate::Password::new("hunter2") }, devices),
             ("list indexers", Request::Indexers, None),
             (
                 "add an indexer",
@@ -799,6 +807,8 @@ mod tests {
         (11, &[]),
         // Torznab indexers are added, listed and removed through the engine, which may be on a server.
         (12, &["indexers", "add_indexer", "remove_indexer"]),
+        // A browser may sign in with a password in place of a code.
+        (13, &["set_password"]),
     ];
 
     #[test]
@@ -816,7 +826,7 @@ mod tests {
     fn a_device_list_reads_as_one_flat_document() {
         let list = Response::Devices { list: crate::DeviceList::default() };
         let text = serde_json::to_string(&list).unwrap();
-        assert_eq!(text, r#"{"type":"devices","devices":[],"offer":null,"unreachable":null}"#);
+        assert_eq!(text, r#"{"type":"devices","devices":[],"offer":null,"unreachable":null,"password":false}"#);
         assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), list);
         let remove = serde_json::to_value(Request::RemoveDevice { id: "3f9a0c2e".into() }).unwrap();
         assert_eq!(remove, serde_json::json!({"op": "remove_device", "id": "3f9a0c2e"}));

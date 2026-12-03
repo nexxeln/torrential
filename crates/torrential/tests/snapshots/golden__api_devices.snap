@@ -8,6 +8,7 @@ expression: value
   "body": {
     "devices": [],
     "offer": null,
-    "unreachable": null
+    "unreachable": null,
+    "password": false
   }
 }

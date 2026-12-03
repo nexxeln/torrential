@@ -531,7 +531,11 @@ tailnet_address: string | null,
  */
 expires_at: number, };
 
-export type DeviceList = { devices: Array<Device>, offer: PairingOffer | null, unreachable: string | null, };
+export type DeviceList = { devices: Array<Device>, offer: PairingOffer | null, unreachable: string | null,
+/**
+ * Whether a browser may sign in with the password.
+ */
+password: boolean, };
 
 export type Me = { "asker": "device", device: Device | null, } | { "asker": "mac" };
 
