@@ -16,6 +16,7 @@ expression: value
       "expires_at": "[redacted]",
       "qr": "[redacted]"
     },
-    "unreachable": null
+    "unreachable": null,
+    "password": false
   }
 }

@@ -25,7 +25,7 @@ pub mod words;
 
 pub use cast::{Cast, CastAction, CastRequest, CastState, Containers, Opens, Plays, Tv, TvList};
 pub use catalog::{Art, ArtKind, EpisodeInfo, Kind, Season, TitleCard, TitleDetails, TitleId, VideoRef};
-pub use device::{Device, DeviceList, PairingOffer};
+pub use device::{Device, DeviceList, PairingOffer, Password};
 pub use error::{Error, ErrorCode, Skip, SourceOutcome, SourceReport, Tried};
 pub use filetype::Container;
 pub use id::{HexPrefix, InfoHash, LocatorId, ReleaseId, TorrentId};

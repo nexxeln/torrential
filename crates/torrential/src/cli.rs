@@ -64,7 +64,7 @@ pub enum Command {
     Web(WebArgs),
     /// List, add, or remove the phones and TVs that watch from this computer
     #[command(
-        after_help = "Examples:\n  torrential devices\n  torrential devices add\n  torrential devices remove 3f9a0c2e --json"
+        after_help = "Examples:\n  torrential devices\n  torrential devices add\n  torrential devices remove 3f9a0c2e --json\n  torrential devices password\n  torrential devices password --off"
     )]
     Devices {
         #[command(subcommand)]
@@ -393,6 +393,13 @@ pub enum DevicesCommand {
         /// A device ID from torrential devices
         #[arg(value_name = "ID")]
         id: String,
+    },
+    /// Set a password that lets a browser in at the pairing page in place of a code, which it asks
+    /// for twice, or reads from standard input when that is not a terminal
+    Password {
+        /// Turn signing in with a password off. Devices already in stay in
+        #[arg(long)]
+        off: bool,
     },
 }
 
