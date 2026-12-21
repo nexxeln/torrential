@@ -652,6 +652,7 @@ async fn a_title_searches_each_of_its_queries_and_reports_each_source_that_lists
         runtime: Some(Duration::from_secs(96 * 60)),
         season_episodes: None,
         countries: Default::default(),
+        absolute: None,
     };
     let q = SearchQuery { wanted: Some(wanted), ..query("night of the living dead", &sources) };
     let search = Search::new(&server.config(&sources), ResultCache::new()).unwrap();

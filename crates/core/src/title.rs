@@ -214,16 +214,26 @@ pub struct Named {
     /// The country whose code ends the name, as `US` ends `The.Office.US` or `The Office (US)`.
     /// `name` then leaves the code out.
     pub country: Option<Country>,
+    /// The first and last episode the name counts without a season, or in season 1, where it may
+    /// count from the series' first episode on: the `29` of a fansub's `[Group] Title - 29`, the
+    /// `1122` of `S01E1122`, or the `01-28` of a batch.
+    pub counted: Option<(u32, u32)>,
 }
 
 /// Reads a release's name as a title, keeping the season of a pack, which `read` drops. `S02`,
 /// `Season 2`, `S01-S05`, and `Complete` are packs. Several readings when a year may be part of
 /// the title, as `read` gives, when a country code may be part of it, as in This Is Us, or when
-/// one file holds several episodes, as `S01E01E02` does.
+/// one file holds several episodes, as `S01E01E02` does. A batch of episodes numbered without a
+/// season, as `(01-28)`, reads as a film that counts them.
 pub fn named(release: &str) -> Vec<Named> {
     let reading = Reading::of(stem(release));
     let season = reading.season;
     let counted = reading.counted.filter(|_| season.is_some() || reading.grouped).map(|n| (n, n));
+    let across = match (reading.episode.or(counted), season) {
+        (Some(episodes), None | Some((1, 1))) => Some(episodes),
+        (None, None) => reading.batch,
+        _ => None,
+    };
     let spans: Vec<Span> = match (reading.episode.or(counted), season) {
         (Some((first, last)), season) => {
             let season = season.map_or(1, |(season, _)| season);
@@ -248,10 +258,16 @@ pub fn named(release: &str) -> Vec<Named> {
     }
     let mut readings = Vec::new();
     for (name, country) in names {
-        readings.extend(spans.iter().map(|&span| Named { name: name.clone(), year: reading.year, span, country }));
+        readings.extend(spans.iter().map(|&span| Named {
+            name: name.clone(),
+            year: reading.year,
+            span,
+            country,
+            counted: across,
+        }));
     }
     if let Some(with_year) = reading.with_year {
-        readings.push(Named { name: with_year.join(" "), year: None, span: Span::Film, country: None });
+        readings.push(Named { name: with_year.join(" "), year: None, span: Span::Film, country: None, counted: None });
     }
     readings.retain(|n| !n.name.is_empty());
     readings
@@ -306,6 +322,16 @@ pub fn season_episodes(details: &TitleDetails, episode: Option<Episode>) -> Resu
     }
 }
 
+/// The number of `episode` counted from the series' first episode on, as fansubs number a
+/// long-running series: 29 for the fifth episode of a second season that follows a first of 24.
+/// `None` for a special, and for an episode the series does not have.
+pub fn absolute(details: &TitleDetails, episode: Episode) -> Option<u32> {
+    let season = details.seasons.iter().find(|s| s.number == episode.season && s.number > 0)?;
+    let at = season.episodes.iter().position(|info| info.episode == episode)?;
+    let earlier = details.seasons.iter().filter(|s| (1..episode.season).contains(&s.number));
+    Some(earlier.map(|s| s.episodes.len() as u32).sum::<u32>() + at as u32 + 1)
+}
+
 /// The film or episode a person wants, as the catalog names it, to tell its releases from others.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Wanted {
@@ -323,6 +349,10 @@ pub struct Wanted {
     /// The countries the title is from, whose codes tell its releases from a namesake's.
     #[serde(default)]
     pub countries: Countries,
+    /// The wanted episode's number counted from the series' first episode on, as [`absolute`]
+    /// gives it. `None` for a film and for a special.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absolute: Option<u32>,
 }
 
 impl Wanted {
@@ -346,6 +376,7 @@ impl Wanted {
             runtime: details.runtime_min.map(|minutes| Duration::from_secs(u64::from(minutes) * 60)),
             season_episodes,
             countries: details.countries,
+            absolute: episode.and_then(|episode| absolute(details, episode)),
         })
     }
 
@@ -355,10 +386,16 @@ impl Wanted {
     /// name must be one this title is from, or with no country known, no other title may share
     /// the name. A release without a year fits unless another title of the name is listed first,
     /// or for a series when it names this title's country. For an episode, the release holds the
-    /// episode itself or a pack that covers it.
+    /// episode itself or a pack that covers it, or counts episodes from the series' first on and
+    /// reaches this one, as `[Group] One Piece - 1122` and a batch of `(01-28)` do. Such a release
+    /// reads as the episode, or for a batch as its season, or as the whole series when the batch
+    /// is longer than the season.
     pub fn fit(&self, release: &str) -> Option<Named> {
         let name = normalized(&self.name);
-        named(release).into_iter().find(|reading| {
+        let span = |reading: &Named| {
+            if reading.span.covers(self.episode) { Some(reading.span) } else { self.counted_span(reading.counted?) }
+        };
+        named(release).into_iter().find_map(|reading| {
             let country = match reading.country {
                 None => true,
                 Some(_) if self.countries.is_empty() => self.namesakes == Namesakes::None,
@@ -371,13 +408,30 @@ impl Wanted {
                 (Some(_), None) => true,
                 (Some(named), Some(year)) => named.abs_diff(year) <= year_slack(self.episode.is_some()),
             };
-            country && year && reading.span.covers(self.episode) && normalized(&reading.name) == name
+            let span = span(&reading).filter(|_| country && year && normalized(&reading.name) == name)?;
+            Some(Named { span, ..reading })
+        })
+    }
+
+    /// What a release that counts the episodes `first` to `last` from the series' first on holds
+    /// of this title, or `None` when the wanted episode is not among them.
+    fn counted_span(&self, (first, last): (u32, u32)) -> Option<Span> {
+        let episode = self.episode?;
+        if !(first..=last).contains(&self.absolute?) {
+            return None;
+        }
+        Some(match self.season_episodes {
+            _ if first == last => Span::Episode(episode),
+            Some(season) if last - first >= season => Span::Complete,
+            _ => Span::Season(episode.season),
         })
     }
 
     /// What to search for. A film: `name year`, then `name` for releases without the year
     /// unless they cannot be this film. An episode: `name S03E05`, `name S03`, and `name complete`,
-    /// and when other series share the name, `name US S03E05` for each country it is from.
+    /// and when other series share the name, `name US S03E05` for each country it is from. Then
+    /// `name 29` and `name batch`, as fansubs name an episode by its number counted from the
+    /// series' first and a pack of them.
     pub fn queries(&self) -> Vec<String> {
         let name = &self.name;
         match (self.episode, self.year) {
@@ -388,6 +442,9 @@ impl Wanted {
                     queries.extend(coded);
                 }
                 queries.extend([format!("{name} S{season:02}"), format!("{name} complete")]);
+                if let Some(number) = self.absolute {
+                    queries.extend([format!("{name} {number:02}"), format!("{name} batch")]);
+                }
                 queries
             }
             (None, Some(year)) if self.namesakes == Namesakes::Shadowed => vec![format!("{name} {year}")],
@@ -489,6 +546,8 @@ struct Reading {
     counted: Option<u32>,
     /// The title up to `counted`, when the number follows it.
     counted_words: Vec<String>,
+    /// The first and last episode of a batch numbered without a season: `01-28` or `01~28`.
+    batch: Option<(u32, u32)>,
     /// The name starts with a `[Group]`, as fansubs do.
     grouped: bool,
     /// The title with the year as its last word, when nothing but tags follow the year.
@@ -499,7 +558,8 @@ impl Reading {
     fn of(name: &str) -> Reading {
         let (tokens, grouped) = tokens(name);
         let lower: Vec<String> = tokens.iter().map(|t| t.to_lowercase()).collect();
-        let number = |i: usize| lower.get(i).and_then(|t| digits(t, 1, 3));
+        // Up to four digits, as a long-running series counts its episodes, but never a year.
+        let number = |i: usize| lower.get(i).filter(|t| year(t).is_none()).and_then(|t| digits(t, 1, 4));
         let mut reading = Reading { grouped, ..Reading::default() };
         // Where the title ends: at the first tag or the first word about seasons and episodes.
         let mut end = tokens.len();
@@ -520,6 +580,9 @@ impl Reading {
                 letter_number(token, "ep", 3).or(letter_number(token, "e", 3)).or(word_number(&lower, i, "episode"))
             {
                 reading.episode.get_or_insert((episode, episode));
+                true
+            } else if let Some(batch) = batch(token) {
+                reading.batch.get_or_insert(batch);
                 true
             } else if token == "complete" && i > 0 && completes(&lower, i + 1) {
                 reading.complete = true;
@@ -571,8 +634,8 @@ impl Reading {
 }
 
 /// The name's words. Dots, underscores, and bars separate them, `[...]` is dropped, and `(...)`
-/// is dropped but for the first year in it, as in `(Howard Hawks, 1940)`. Also whether the name
-/// starts with a `[Group]`.
+/// is dropped but for the first year in it, as in `(Howard Hawks, 1940)`. A batch's episodes in
+/// either, as in `(01-28)`, stay. Also whether the name starts with a `[Group]`.
 fn tokens(name: &str) -> (Vec<String>, bool) {
     let grouped = name.trim_start().starts_with('[');
     let mut spaced = String::new();
@@ -585,7 +648,10 @@ fn tokens(name: &str) -> (Vec<String>, bool) {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     let dated = name::words(&held).find(|word| year(word).is_some());
-                    if c == ')'
+                    if let Some(episodes) = held.split_whitespace().find(|word| batch(word).is_some()) {
+                        spaced.push(' ');
+                        spaced.push_str(episodes);
+                    } else if c == ')'
                         && let Some(dated) = dated
                     {
                         spaced.push_str(dated);
@@ -619,6 +685,17 @@ fn digits(token: &str, min: usize, max: usize) -> Option<u32> {
     ((min..=max).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_digit())).then(|| token.parse().ok())?
 }
 
+/// `01-28` and `01~28` as the first and last episode of a batch: two numbers of two to four
+/// digits, the second larger, neither a year.
+fn batch(token: &str) -> Option<(u32, u32)> {
+    let (first, last) = token.split_once(['-', '~'])?;
+    let number = |text: &str| {
+        let plain = (2..=4).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit()) && year(text).is_none();
+        plain.then(|| text.parse::<u32>().ok())?
+    };
+    number(first).zip(number(last)).filter(|(first, last)| first < last)
+}
+
 /// `s01e02` and `1x02` as season, first, and last episode. The last differs in `s01e02e03`,
 /// `s01e02-e03`, and `s01e02-03`.
 fn season_and_episode(token: &str) -> Option<(u32, u32, u32)> {
@@ -629,14 +706,14 @@ fn season_and_episode(token: &str) -> Option<(u32, u32, u32)> {
     }
     if let Some(rest) = token.strip_prefix('s') {
         let (season, rest) = number(rest, 2)?;
-        let (episode, mut rest) = number(rest.strip_prefix('e')?, 3)?;
+        let (episode, mut rest) = number(rest.strip_prefix('e')?, 4)?;
         let (season, episode) = (season?, episode?);
         if !(rest.is_empty() || rest.starts_with(['e', '-'])) {
             return None;
         }
         let mut last = episode;
         while let Some(more) = rest.strip_prefix("-e").or(rest.strip_prefix('-')).or(rest.strip_prefix('e')) {
-            match number(more, 3) {
+            match number(more, 4) {
                 Some((Some(next), after)) if next > last && next - episode < 30 => (last, rest) = (next, after),
                 _ => break,
             }
@@ -853,6 +930,7 @@ mod tests {
             runtime: None,
             season_episodes: None,
             countries: Countries::default(),
+            absolute: None,
         }
     }
 
@@ -973,7 +1051,13 @@ mod tests {
         let alone = film_named("Night of the Living Dead", 1968, Namesakes::None);
         let shadowed = film_named("Night of the Living Dead", 1990, Namesakes::Shadowed);
         let read = [&leading, &alone, &shadowed].map(|wanted| wanted.fit(archive));
-        let yearless = Named { name: "night of the living dead".into(), year: None, span: Span::Film, country: None };
+        let yearless = Named {
+            name: "night of the living dead".into(),
+            year: None,
+            span: Span::Film,
+            country: None,
+            counted: None,
+        };
         assert_eq!(read, [Some(yearless.clone()), Some(yearless), None]);
         let dated = leading.fit("Night.of.the.Living.Dead.1968.1080p").unwrap();
         assert_eq!((dated.year, dated.span), (Some(1968), Span::Film));
@@ -1076,6 +1160,103 @@ mod tests {
         ];
         let wanted = episode_of("Sousou no Frieren", 2023, Namesakes::None, 1, 5);
         assert_eq!(fits(&wanted, &releases), expect(&releases, &[Some("s1e5"), Some("s1e5"), None, None]));
+    }
+
+    #[test]
+    fn a_number_counted_from_the_first_episode_is_a_later_seasons_episode() {
+        let counted = |season, episode, absolute, in_season| Wanted {
+            absolute: Some(absolute),
+            season_episodes: Some(in_season),
+            ..episode_of("Jujutsu Kaisen", 2020, Namesakes::None, season, episode)
+        };
+        let releases = [
+            "[SubsPlease] Jujutsu Kaisen - 29 (1080p) [ABCD1234].mkv",
+            "[Judas] Jujutsu Kaisen - S02E05 [1080p][HEVC x265 10bit][Multi-Subs]",
+            "[LostYears] Jujutsu Kaisen - S02E05 [29] (WEB 1080p HEVC AAC) [Dual-Audio]",
+            "Jujutsu Kaisen S01E29 1080p WEB H264-GRP",
+            "[SubsPlease] Jujutsu Kaisen - 05 (1080p) [ABCD1234].mkv",
+            "[SubsPlease] Jujutsu Kaisen - 30 (1080p) [ABCD1234].mkv",
+            "[SubsPlease] Jujutsu Kaisen (25-47) (1080p) [Batch]",
+            "[Group] Jujutsu Kaisen - 01~47 [BD 1080p][HEVC-x265]",
+            "[SubsPlease] Jujutsu Kaisen (01-24) (1080p) [Batch]",
+            "[Group] Jujutsu Kaisen (2020 - 2023) [BD 1080p]",
+        ];
+        let spans = [Some("s2e5"), Some("s2e5"), Some("s2e5"), Some("s2e5"), None, None, Some("s2"), Some("complete")];
+        let spans = [&spans[..], &[None, None]].concat();
+        assert_eq!(fits(&counted(2, 5, 29, 23), &releases), expect(&releases, &spans));
+        let first = [None, None, None, None, Some("s1e5"), None, None, Some("complete"), Some("s1"), None];
+        assert_eq!(fits(&counted(1, 5, 5, 24), &releases), expect(&releases, &first));
+
+        let piece = Wanted {
+            absolute: Some(1122),
+            season_episodes: Some(70),
+            ..episode_of("One Piece", 1999, Namesakes::None, 22, 38)
+        };
+        let releases = [
+            "[SubsPlease] One Piece - 1122 (1080p) [ABCD1234].mkv",
+            "[Erai-raws] One Piece - 1122 [1080p][HEVC][Multiple Subtitle]",
+            "One Piece S01E1122 The Last Lesson REPACK 1080p CR WEB-DL AAC2.0 H 264-VARYG",
+            "One Piece S01E1109-E1122 1080p CR WEB-DL AAC2.0 H 264 DUAL-VARYG",
+            "[Group] One Piece (1089-1122) [1080p]",
+            "[Group] One Piece (0001-1122) [1080p]",
+            "[SubsPlease] One Piece - 1123 (1080p) [ABCD1234].mkv",
+            "One.Piece.S22E38.1080p.WEB.H264-GRP",
+        ];
+        let spans = [Some("s22e38"), Some("s22e38"), Some("s22e38"), Some("s22"), Some("s22"), Some("complete")];
+        let spans = [&spans[..], &[None, Some("s22e38")]].concat();
+        assert_eq!(fits(&piece, &releases), expect(&releases, &spans));
+        assert_eq!(
+            piece.queries(),
+            ["One Piece S22E38", "One Piece S22", "One Piece complete", "One Piece 1122", "One Piece batch"]
+        );
+        assert_eq!(counted(1, 5, 5, 24).queries()[3..], ["Jujutsu Kaisen 05", "Jujutsu Kaisen batch"]);
+    }
+
+    #[test]
+    fn a_batch_keeps_the_title_before_it_and_a_span_of_years_is_no_batch() {
+        let read = |release: &str| named(release).into_iter().map(|n| (n.name, n.counted)).collect::<Vec<_>>();
+        assert_eq!(read("[Group] Show - 01~28 [BD 1080p]"), [("Show".to_string(), Some((1, 28)))]);
+        assert_eq!(read("[Group] Show (001-500 + Movies) [1080p]"), [("Show".to_string(), Some((1, 500)))]);
+        assert_eq!(read("[Group] Show [01-12] [720p]"), [("Show".to_string(), Some((1, 12)))]);
+        assert_eq!(read("[Anime Time] Monster (2004 - 2005) Complete [Dual Audio]")[0].1, None);
+        assert_eq!(read("Show.S02.1080p.WEB")[0].1, None);
+        assert_eq!(read("Show (2019-2021) 1080p")[0].1, None);
+    }
+
+    #[test]
+    fn an_episodes_number_counts_the_seasons_before_it_and_never_a_special() {
+        let episodes = |season, count: u32| crate::Season {
+            number: season,
+            episodes: (1..=count)
+                .map(|episode| crate::EpisodeInfo {
+                    episode: Episode { season, episode },
+                    name: None,
+                    aired: None,
+                    overview: None,
+                    thumbnail: false,
+                })
+                .collect(),
+        };
+        let details = TitleDetails {
+            card: TitleCard {
+                id: "tt12343534".parse().unwrap(),
+                kind: catalog::Kind::Series,
+                name: "Jujutsu Kaisen".into(),
+                year: Some(2020),
+                rating: None,
+            },
+            synopsis: None,
+            genres: Vec::new(),
+            runtime_min: Some(24),
+            cast: Vec::new(),
+            countries: Countries::default(),
+            art: crate::Art { poster: false, background: false, logo: false },
+            seasons: vec![episodes(1, 24), episodes(2, 23), episodes(0, 3)],
+        };
+        let number = |season, episode| absolute(&details, Episode { season, episode });
+        assert_eq!([number(1, 5), number(2, 5), number(0, 1), number(2, 24)], [Some(5), Some(29), None, None]);
+        let wanted = Wanted::of(&details, &[], Some(Episode { season: 2, episode: 5 })).unwrap();
+        assert_eq!((wanted.absolute, wanted.season_episodes), (Some(29), Some(23)));
     }
 
     #[test]
