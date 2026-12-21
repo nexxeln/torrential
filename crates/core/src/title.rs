@@ -324,12 +324,23 @@ pub fn season_episodes(details: &TitleDetails, episode: Option<Episode>) -> Resu
 
 /// The number of `episode` counted from the series' first episode on, as fansubs number a
 /// long-running series: 29 for the fifth episode of a second season that follows a first of 24.
-/// `None` for a special, and for an episode the series does not have.
+/// `None` for a special, for an episode the series does not have, and when the catalog misses an
+/// episode or a season before it, which would shift the count.
 pub fn absolute(details: &TitleDetails, episode: Episode) -> Option<u32> {
-    let season = details.seasons.iter().find(|s| s.number == episode.season && s.number > 0)?;
-    let at = season.episodes.iter().position(|info| info.episode == episode)?;
-    let earlier = details.seasons.iter().filter(|s| (1..episode.season).contains(&s.number));
-    Some(earlier.map(|s| s.episodes.len() as u32).sum::<u32>() + at as u32 + 1)
+    let season = |number: u32| details.seasons.iter().find(|s| s.number == number);
+    // Every episode from 1 on is listed, so the last one's number is how many there are.
+    let whole =
+        |s: &catalog::Season| s.episodes.iter().map(|info| info.episode.episode).eq(1..=s.episodes.len() as u32);
+    let own = season(episode.season).filter(|s| s.number > 0)?;
+    let before = own.episodes.iter().take_while(|info| info.episode != episode).map(|info| info.episode.episode);
+    if !own.episodes.iter().any(|info| info.episode == episode) || !before.eq(1..episode.episode) {
+        return None;
+    }
+    let mut earlier = 0;
+    for number in 1..episode.season {
+        earlier += season(number).filter(|s| whole(s))?.episodes.len() as u32;
+    }
+    Some(earlier + episode.episode)
 }
 
 /// The film or episode a person wants, as the catalog names it, to tell its releases from others.
@@ -1255,6 +1266,10 @@ mod tests {
         };
         let number = |season, episode| absolute(&details, Episode { season, episode });
         assert_eq!([number(1, 5), number(2, 5), number(0, 1), number(2, 24)], [Some(5), Some(29), None, None]);
+        let mut gapped = details.clone();
+        gapped.seasons[0].episodes.remove(1);
+        let number = |season, episode| absolute(&gapped, Episode { season, episode });
+        assert_eq!([number(1, 1), number(1, 5), number(2, 5)], [Some(1), None, None], "a gap shifts the count");
         let wanted = Wanted::of(&details, &[], Some(Episode { season: 2, episode: 5 })).unwrap();
         assert_eq!((wanted.absolute, wanted.season_episodes), (Some(29), Some(23)));
     }

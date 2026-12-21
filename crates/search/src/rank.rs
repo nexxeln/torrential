@@ -200,6 +200,12 @@ pub(crate) fn bitrate(size: Option<u64>, span: Span, wanted: &Wanted) -> Option<
         Span::Seasons { first, last } => wanted.season_episodes? * (last - first + 1),
         Span::Complete => return None,
     };
+    per_episode(size, episodes, wanted)
+}
+
+/// Mbit/s per episode of a release that holds `episodes` of them, as a batch that counts its
+/// episodes says. `None` when the size or the runtime is unknown.
+pub(crate) fn per_episode(size: Option<u64>, episodes: u32, wanted: &Wanted) -> Option<f64> {
     let seconds = wanted.runtime?.as_secs_f64() * f64::from(episodes);
     (seconds > 0.0).then(|| size.map(|size| size as f64 * 8.0 / seconds / 1e6))?
 }
