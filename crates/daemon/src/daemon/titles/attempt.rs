@@ -551,7 +551,8 @@ fn video_of(
     let listing = metainfo.listing();
     let torrent = sanitize(&metainfo.name);
     let playable = match episode {
-        Some(episode) => stream::episode(&listing, &torrent, episode).or_else(|| stream::counted(&listing, number?)),
+        Some(episode) => stream::episode(&listing, &torrent, episode)
+            .or_else(|| stream::counted(&listing, &torrent, episode, number?)),
         None => stream::pick(&listing, plays),
     };
     let playable = playable.filter(|p| !stream::is_sample(&listing[p.video as usize].path)).ok_or(Skip::NoVideo)?;

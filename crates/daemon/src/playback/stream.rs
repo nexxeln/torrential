@@ -70,17 +70,21 @@ pub fn episode(files: &[TorrentFile], torrent: &str, episode: Episode) -> Option
 
 /// The file of `episode` in a pack whose files count episodes from the series' first on, where
 /// `number` is the episode's: `[Group] Title - 29.mkv` for the fifth episode of a second season
-/// that follows a first of 24. A file counts so when its own name gives the number without a
-/// season, so `Show.S02E29.mkv` is never taken for it.
-pub fn counted(files: &[TorrentFile], number: u32) -> Option<Playable> {
-    let counts = |path: &str| {
+/// that follows a first of 24. A file counts so when it reads as that number in no season or in
+/// the episode's, by a folder or the torrent, and its own name gives no season of its own, so
+/// neither `Show.S02E29.mkv` nor a file under `S03` is taken for it.
+pub fn counted(files: &[TorrentFile], torrent: &str, episode: Episode, number: u32) -> Option<Playable> {
+    let seasoned = |path: &str| {
         let name = path.rsplit('/').next().unwrap_or(path);
-        title::named(name).iter().any(|reading| reading.counted == Some((number, number)))
+        title::named(name)
+            .iter()
+            .any(|reading| matches!(reading.span, title::Span::Episode(_)) && reading.counted.is_none())
     };
+    let counts = |read: Episode| read.episode == number && (read.season == 1 || read.season == episode.season);
     let video = files
         .iter()
         .filter(|f| kind(&f.path) == Some(Kind::Video) && !is_sample(&f.path))
-        .filter(|f| counts(&f.path))
+        .filter(|f| title::episode(&f.path, torrent).is_some_and(counts) && !seasoned(&f.path))
         .max_by_key(|f| f.size)?;
     around(files, video.index)
 }
@@ -318,10 +322,13 @@ mod tests {
         ]);
         let wanted = Episode { season: 2, episode: 5 };
         assert_eq!(episode(&files, "[Group] Show (01-47) [1080p] [Batch]", wanted), None);
-        assert_eq!(counted(&files, 29).map(|p| p.video), Some(1));
-        assert_eq!(counted(&files, 50), None);
+        let batch = "[Group] Show (01-47) [1080p] [Batch]";
+        assert_eq!(counted(&files, batch, wanted, 29).map(|p| p.video), Some(1));
+        assert_eq!(counted(&files, batch, wanted, 50), None);
         let seasoned = listed(&[("Show.S02E29.mkv", 900_000_000), ("Show.S02E04.mkv", 900_000_000)]);
-        assert_eq!(counted(&seasoned, 29), None, "a file that names its season counts within it");
+        assert_eq!(counted(&seasoned, "Show", wanted, 29), None, "a file that names its season counts within it");
+        let foldered = listed(&[("S03/[Group] Show - 29.mkv", 900_000_000), ("Show S02/29.mkv", 900_000_000)]);
+        assert_eq!(counted(&foldered, "Show", wanted, 29).map(|p| p.video), Some(1), "a folder's season holds");
     }
 
     #[test]
