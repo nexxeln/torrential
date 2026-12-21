@@ -22,6 +22,9 @@ pub trait CatalogPort: Send + Sync {
     /// The titles of `card`'s kind under its normalized name, `card` among them, in the order the
     /// catalog lists them.
     fn namesakes<'a>(&'a self, card: &'a TitleCard) -> BoxFuture<'a, Result<Vec<TitleCard>, Error>>;
+    /// The other names the releases of an anime go by, such as its romaji title. `None` for any
+    /// other title, and when they cannot be looked up.
+    fn anime<'a>(&'a self, details: &'a TitleDetails) -> BoxFuture<'a, Option<Vec<String>>>;
     fn art<'a>(&'a self, id: &'a TitleId, kind: ArtKind) -> BoxFuture<'a, Result<Picture, Error>>;
 }
 
@@ -52,6 +55,10 @@ impl CatalogPort for Live {
 
     fn namesakes<'a>(&'a self, card: &'a TitleCard) -> BoxFuture<'a, Result<Vec<TitleCard>, Error>> {
         Box::pin(self.0.namesakes(card))
+    }
+
+    fn anime<'a>(&'a self, details: &'a TitleDetails) -> BoxFuture<'a, Option<Vec<String>>> {
+        Box::pin(self.0.anime(details))
     }
 
     fn art<'a>(&'a self, id: &'a TitleId, kind: ArtKind) -> BoxFuture<'a, Result<Picture, Error>> {
@@ -212,6 +219,10 @@ impl CatalogPort for Fake {
         let same = self.titles.iter().filter(|t| t.card.kind == card.kind && normalized(&t.card.name) == name);
         let cards = self.searched(same.map(|t| t.card.clone()).collect());
         Box::pin(async move { cards })
+    }
+
+    fn anime<'a>(&'a self, _: &'a TitleDetails) -> BoxFuture<'a, Option<Vec<String>>> {
+        Box::pin(async { None })
     }
 
     fn art<'a>(&'a self, id: &'a TitleId, kind: ArtKind) -> BoxFuture<'a, Result<Picture, Error>> {
