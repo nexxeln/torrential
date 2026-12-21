@@ -17,6 +17,8 @@ pub fn question(name: &str) -> Vec<u8> {
 #[derive(Deserialize)]
 struct Answer {
     data: Option<Data>,
+    #[serde(default)]
+    errors: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +63,9 @@ const FILMS: [&str; 4] = ["MOVIE", "SPECIAL", "OVA", "ONA"];
 /// `Err`.
 pub fn aliases(body: &[u8], card: &TitleCard) -> Result<Option<Vec<String>>, String> {
     let answer: Answer = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    if answer.errors.is_some_and(|errors| !errors.is_empty()) {
+        return Err("AniList answered with an error".into());
+    }
     let media = answer.data.and_then(|data| data.page).map(|page| page.media).ok_or("AniList answered no list")?;
     let own = normalized(&card.name);
     let formats: &[&str] = match card.kind {
@@ -126,6 +131,8 @@ mod tests {
         let dune = card(Kind::Series, "Dune", None);
         assert_eq!(aliases(br#"{"data":{"Page":{"media":[]}}}"#, &dune).unwrap(), None);
         assert!(aliases(br#"{"data":null,"errors":[{"status":429}]}"#, &dune).is_err(), "an error is no answer");
+        let partly = br#"{"errors":[{"message":"x"}],"data":{"Page":{"media":[]}}}"#;
+        assert!(aliases(partly, &dune).is_err(), "nor is a list that comes with an error");
         let undated = br#"{"data":{"Page":{"media":[
             {"format":"TV","startDate":{"year":null},"title":{"romaji":"Dyuun","english":"Dune"}},
             {"format":"TV","startDate":{"year":2001},"title":{"romaji":"Suna no Wakusei","english":"Dune"}}]}}}"#;

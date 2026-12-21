@@ -828,11 +828,12 @@ fn seasons(tokens: &[String], i: usize) -> Option<(u32, u32)> {
     match tokens[i].as_str() {
         "season" | "seasons" => tokens.get(i + 1).and_then(|next| range(next, 3).or_else(|| spelled(next))),
         token if token.contains('+') => {
-            // `s01+s02+specials`: the seasons joined from the start, when each follows the last.
-            let joined = token.split('+').map_while(|part| digits(part.strip_prefix('s')?, 1, 2));
-            let joined: Vec<u32> = joined.collect();
-            let (first, last) = (*joined.first()?, *joined.last()?);
-            (joined.len() > 1 && joined.iter().copied().eq(first..=last)).then_some((first, last))
+            // `s01+s02+specials`: the seasons joined from the start, as far as each follows the
+            // last, so `s01+s03` is its first season alone and never claims the second.
+            let mut joined = token.split('+').map_while(|part| digits(part.strip_prefix('s')?, 1, 2));
+            let first = joined.next()?;
+            let last = joined.zip(first + 1..).take_while(|(season, next)| season == next).last();
+            Some((first, last.map_or(first, |(season, _)| season)))
         }
         token => range(token.strip_prefix('s')?, 2),
     }
@@ -1378,6 +1379,9 @@ mod tests {
         let second = Wanted { absolute: Some(29), ..episode_of("Mushi-Shi", 2005, Namesakes::None, 2, 3) };
         assert_eq!(second.fit(releases[3]).map(|n| n.span.to_string()), Some("s1-2".into()));
         assert_eq!(second.fit("Mushi-Shi S01+S03 1080p"), None, "seasons the pack does not name");
+        let first = episode_of("Mushi-Shi", 2005, Namesakes::None, 1, 3);
+        assert_eq!(first.fit("Mushi-Shi S01+S03 1080p").map(|n| n.span.to_string()), Some("s1".into()));
+        assert_eq!(seasons_in("S01+S03"), Some((1, 1)));
         let clones = episode_of("Star Wars: The Bad Batch", 2021, Namesakes::None, 1, 5);
         assert!(clones.fit("Star.Wars.The.Bad.Batch.S01E05.1080p.WEB.h264-GRP").is_some());
         assert!(Wanted { anime: true, ..clones }.fit("Star.Wars.The.Bad.Batch.S01E05.1080p.WEB.h264-GRP").is_some());
