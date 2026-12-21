@@ -27,7 +27,6 @@ struct Data {
 
 #[derive(Deserialize)]
 struct Page {
-    #[serde(default)]
     media: Vec<Media>,
 }
 
@@ -58,9 +57,11 @@ const FILMS: [&str; 4] = ["MOVIE", "SPECIAL", "OVA", "ONA"];
 /// is `card`, less any that compares as `card`'s own name. `None` when no anime in it is `card`. An anime is `card` when one of its
 /// titles compares as `card`'s name, it is a series for a series and a film for a film, and it
 /// began within a year of `card`'s year.
-pub fn aliases(body: &[u8], card: &TitleCard) -> Result<Option<Vec<String>>, serde_json::Error> {
-    let answer: Answer = serde_json::from_slice(body)?;
-    let media = answer.data.and_then(|data| data.page).map(|page| page.media).unwrap_or_default();
+/// An answer that is not AniList's list of anime, as one that only reports an error is not, is
+/// `Err`.
+pub fn aliases(body: &[u8], card: &TitleCard) -> Result<Option<Vec<String>>, String> {
+    let answer: Answer = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let media = answer.data.and_then(|data| data.page).map(|page| page.media).ok_or("AniList answered no list")?;
     let own = normalized(&card.name);
     let formats: &[&str] = match card.kind {
         Kind::Series => &SERIES,
@@ -72,7 +73,7 @@ pub fn aliases(body: &[u8], card: &TitleCard) -> Result<Option<Vec<String>>, ser
     };
     let is_card = |media: &&Media| {
         let began = media.start_date.as_ref().and_then(|date| date.year);
-        let year = card.year.zip(began).is_none_or(|(card, began)| card.abs_diff(began) <= 1);
+        let year = card.year.is_none_or(|card| began.is_some_and(|began| card.abs_diff(began) <= 1));
         let format = media.format.as_deref().is_some_and(|format| formats.contains(&format));
         year && format && names(media).iter().any(|name| normalized(name) == own)
     };
@@ -124,7 +125,12 @@ mod tests {
         assert_eq!(named(Kind::Series, "Frieren: Beyond Journey's End", None), names(&["Sousou no Frieren"]));
         let dune = card(Kind::Series, "Dune", None);
         assert_eq!(aliases(br#"{"data":{"Page":{"media":[]}}}"#, &dune).unwrap(), None);
-        assert_eq!(aliases(br#"{"data":null,"errors":[{"status":429}]}"#, &dune).unwrap(), None);
+        assert!(aliases(br#"{"data":null,"errors":[{"status":429}]}"#, &dune).is_err(), "an error is no answer");
+        let undated = br#"{"data":{"Page":{"media":[
+            {"format":"TV","startDate":{"year":null},"title":{"romaji":"Dyuun","english":"Dune"}},
+            {"format":"TV","startDate":{"year":2001},"title":{"romaji":"Suna no Wakusei","english":"Dune"}}]}}}"#;
+        assert_eq!(aliases(undated, &card(Kind::Series, "Dune", Some(2001))).unwrap(), names(&["Suna no Wakusei"]));
+        assert_eq!(aliases(undated, &dune).unwrap(), names(&["Dyuun"]));
         assert!(aliases(b"<html>", &dune).is_err());
     }
 }

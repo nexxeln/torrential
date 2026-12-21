@@ -452,9 +452,11 @@ impl Wanted {
             }
         };
         // A release may give two of the title's names, as `Mushishi | Mushi-Shi` does.
-        let named = |name: &String| {
-            names.contains(name) || names.iter().any(|a| names.iter().any(|b| a != b && format!("{a} {b}") == *name))
-        };
+        // A fansub's pack may end the name with `Batch`, which is tried without it only after
+        // the name as it stands, as Star Wars: The Bad Batch ends so itself.
+        let known =
+            |name: &str| names.iter().any(|a| a == name || names.iter().any(|b| a != b && format!("{a} {b}") == name));
+        let named = |name: &String| known(name) || name.strip_suffix(" batch").is_some_and(known);
         self::named(release).into_iter().find_map(|reading| {
             let country = match reading.country {
                 None => true,
@@ -669,8 +671,6 @@ impl Reading {
             } else if let Some(batch) = batch(token) {
                 reading.batch.get_or_insert(batch);
                 true
-            } else if token == "batch" && i > 0 {
-                true
             } else if token == "complete" && i > 0 && completes(&lower, i + 1) {
                 reading.complete = true;
                 end = end.min(if lower[i - 1] == "the" { i - 1 } else { i });
@@ -748,7 +748,7 @@ fn tokens(name: &str) -> (Vec<String>, bool) {
                 }
             }
             c if depth > 0 => held.push(c),
-            '.' | '_' | ',' | ':' | '|' | '+' => spaced.push(' '),
+            '.' | '_' | ',' | ':' | '|' => spaced.push(' '),
             c => spaced.push(c),
         }
     }
@@ -827,6 +827,13 @@ fn seasons(tokens: &[String], i: usize) -> Option<(u32, u32)> {
     };
     match tokens[i].as_str() {
         "season" | "seasons" => tokens.get(i + 1).and_then(|next| range(next, 3).or_else(|| spelled(next))),
+        token if token.contains('+') => {
+            // `s01+s02+specials`: the seasons joined from the start, when each follows the last.
+            let joined = token.split('+').map_while(|part| digits(part.strip_prefix('s')?, 1, 2));
+            let joined: Vec<u32> = joined.collect();
+            let (first, last) = (*joined.first()?, *joined.last()?);
+            (joined.len() > 1 && joined.iter().copied().eq(first..=last)).then_some((first, last))
+        }
         token => range(token.strip_prefix('s')?, 2),
     }
 }
@@ -1366,8 +1373,14 @@ mod tests {
             "[Group] Mushishi Zoku Shou [BD 1080p]",
             "[Group] Mushishi (2014) [BD 1080p]",
         ];
-        let spans = [Some("complete"), Some("complete"), Some("complete"), Some("s1"), None, None, None];
+        let spans = [Some("complete"), Some("complete"), Some("complete"), Some("s1-2"), None, None, None];
         assert_eq!(fits(&mushishi, &releases), expect(&releases, &spans));
+        let second = Wanted { absolute: Some(29), ..episode_of("Mushi-Shi", 2005, Namesakes::None, 2, 3) };
+        assert_eq!(second.fit(releases[3]).map(|n| n.span.to_string()), Some("s1-2".into()));
+        assert_eq!(second.fit("Mushi-Shi S01+S03 1080p"), None, "seasons the pack does not name");
+        let clones = episode_of("Star Wars: The Bad Batch", 2021, Namesakes::None, 1, 5);
+        assert!(clones.fit("Star.Wars.The.Bad.Batch.S01E05.1080p.WEB.h264-GRP").is_some());
+        assert!(Wanted { anime: true, ..clones }.fit("Star.Wars.The.Bad.Batch.S01E05.1080p.WEB.h264-GRP").is_some());
         assert_eq!(
             mushishi.queries()[5..],
             ["Mushishi 05", "Mushishi S01E05", "Mushishi batch", "Mushishi", "Mushi-Shi"]

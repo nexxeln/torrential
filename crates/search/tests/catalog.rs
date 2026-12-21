@@ -712,6 +712,18 @@ async fn with_anilist_down_or_turned_off_no_title_is_an_anime() {
     assert_eq!(catalog.anime(&frieren).await, None);
     assert_eq!(catalog.anime(&frieren).await, None);
     assert_eq!(broken.asked().len(), 2, "a failed lookup is not remembered");
+    let dir = scratch_dir("aliases-kept");
+    let good = Server::start(|_| vec![("/anilist", ok(fixture("anilist/frieren-beyond-journey-s-end.json")))]).await;
+    assert_eq!(good.catalog(true, Some(&dir)).anime(&frieren).await, names(&["Sousou no Frieren"]));
+    let kept = dir.join("aliases/tt22248376.json");
+    let old = std::fs::File::options().write(true).open(&kept).unwrap();
+    old.set_modified(SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60)).unwrap();
+    let errors =
+        Server::start(|_| vec![("/anilist", ok(br#"{"data":null,"errors":[{"status":500}]}"#.to_vec()))]).await;
+    let catalog = errors.catalog(true, Some(&dir));
+    assert_eq!(catalog.anime(&frieren).await, names(&["Sousou no Frieren"]), "stale names outlive an error");
+    assert_eq!(catalog.anime(&frieren).await, names(&["Sousou no Frieren"]));
+    assert_eq!(errors.asked().len(), 2, "an error answer is not kept in their place");
     let off = Server::start(|_| vec![("/anilist", ok(fixture("anilist/frieren-beyond-journey-s-end.json")))]).await;
     assert_eq!(off.catalog(false, None).anime(&frieren).await, None);
     assert_eq!(off.asked(), [""; 0]);
