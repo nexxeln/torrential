@@ -6,6 +6,7 @@
 //! picture is fetched once. Picture addresses come only from Cinemeta's and IMDb's answers and
 //! never leave this module: callers name a picture by title ID and kind.
 
+mod anilist;
 mod cinemeta;
 
 use std::collections::{HashMap, HashSet};
@@ -25,6 +26,17 @@ use crate::imdb;
 use crate::store::{self, Store};
 
 const BASE: &str = "https://v3-cinemeta.strem.io/";
+const ANILIST: &str = "https://graphql.anilist.co/";
+/// A play waits this long at most for an anime's other names, and goes on without them.
+const ALIASES_WITHIN: Duration = Duration::from_secs(3);
+const LARGEST_ALIASES: usize = 256 << 10;
+/// How long an anime's other names stay fresh, and how long it is before a title AniList does not
+/// know is asked for again.
+const ALIASES_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const NO_ALIASES_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+const ALIASES_BUDGET: u64 = 1 << 20;
+/// The genre Cinemeta gives every anime. Only such a title is looked up on AniList.
+const ANIMATION: &str = "Animation";
 const LOOKUP_WITHIN: Duration = Duration::from_secs(8);
 const LARGEST_LISTING: usize = 1 << 20;
 /// A long-running series lists thousands of episodes.
@@ -59,13 +71,15 @@ pub struct CatalogConfig {
     pub endpoint: Option<String>,
     /// Where IMDb's suggestions are asked for. `None` is https://v3.sg.media-imdb.com.
     pub imdb_endpoint: Option<String>,
+    /// Where AniList is asked for an anime's other names. `None` is https://graphql.anilist.co.
+    pub anilist_endpoint: Option<String>,
     /// Where details and pictures are kept. `None` keeps them in memory.
     pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for CatalogConfig {
     fn default() -> Self {
-        Self { online: true, endpoint: None, imdb_endpoint: None, cache_dir: None }
+        Self { online: true, endpoint: None, imdb_endpoint: None, anilist_endpoint: None, cache_dir: None }
     }
 }
 
@@ -145,6 +159,7 @@ pub struct Catalog {
     picture_from: PictureFrom,
     cinemeta: Url,
     imdb: Url,
+    anilist: Url,
     online: bool,
     store: Store,
     /// The kind and poster address of each title recent searches listed.
@@ -211,6 +226,8 @@ impl Catalog {
             picture_from,
             cinemeta,
             imdb: endpoint(config.imdb_endpoint.as_deref().unwrap_or(imdb::BASE), "IMDb")?,
+            anilist: Url::parse(config.anilist_endpoint.as_deref().unwrap_or(ANILIST))
+                .map_err(|e| Error::new(ErrorCode::Usage, format!("the AniList endpoint is not a URL: {e}")))?,
             online: config.online,
             store: Store::new(config.cache_dir.clone()),
             listed: Mutex::default(),
@@ -277,6 +294,42 @@ impl Catalog {
         let name = normalized(&card.name);
         let titles = self.remember(merged(suggested.unwrap_or_default(), listed.unwrap_or_default()));
         Ok(titles.into_iter().filter(|other| other.kind == card.kind && normalized(&other.name) == name).collect())
+    }
+
+    /// The other names the releases of the anime `details` describes go by, as AniList has them:
+    /// its romaji and English titles, such as `Sousou no Frieren`, less its own name. `None` for
+    /// a title that is not animation, one AniList does not know, and whenever AniList does not
+    /// answer in 3 seconds, so a play never fails or waits long for them. Kept for 30 days, and a
+    /// title AniList does not know is asked for again after a day. Turned off, only what is kept
+    /// answers.
+    pub async fn anime(&self, details: &TitleDetails) -> Option<Vec<String>> {
+        if !details.genres.iter().any(|genre| genre == ANIMATION) {
+            return None;
+        }
+        let name = format!("{}/{}.json", store::ALIASES, details.card.id);
+        let kept = self.store.get(&name).await;
+        let read = |kept: &store::Kept| serde_json::from_slice::<Option<Vec<String>>>(&kept.bytes).ok();
+        if let Some(kept) = &kept
+            && let Some(names) = read(kept)
+            && kept.age() < if names.is_some() { ALIASES_FOR } else { NO_ALIASES_FOR }
+        {
+            return names;
+        }
+        let stale = || kept.as_ref().and_then(read).flatten();
+        if !self.online {
+            return stale();
+        }
+        let question = anilist::question(&details.card.name);
+        let deadline = Instant::now() + ALIASES_WITHIN;
+        let Ok(body) = self.http.post_json(&self.anilist, question, LARGEST_ALIASES, deadline).await else {
+            return stale();
+        };
+        let Ok(names) = anilist::aliases(&body, &details.card) else { return stale() };
+        if let Ok(bytes) = serde_json::to_vec(&names) {
+            self.store.put(&name, &bytes).await;
+            self.store.trim(store::ALIASES, ALIASES_BUDGET).await;
+        }
+        names
     }
 
     /// From disk while fresh, a film for 30 days and a series for 1 day. A stale copy answers

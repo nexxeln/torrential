@@ -105,6 +105,7 @@ impl Server {
             online,
             endpoint: Some(self.base.clone()),
             imdb_endpoint: Some(format!("{}/imdb", self.base)),
+            anilist_endpoint: Some(format!("{}/anilist", self.base)),
             cache_dir: cache_dir.map(Path::to_path_buf),
         };
         Catalog::new(&config).unwrap().allow_plain_http_from(&self.base).unwrap()
@@ -656,4 +657,62 @@ async fn a_redirect_from_a_picture_host_to_another_host_is_not_followed() {
     );
     assert_eq!(server.asked().last().map(String::as_str), Some("/images/logo/medium/tt1727587/img"));
     assert_eq!(connections.load(Ordering::SeqCst), 0);
+}
+
+fn anime(id_: &str, name: &str, year: u16, genres: &[&str]) -> torrential_core::TitleDetails {
+    torrential_core::TitleDetails {
+        card: torrential_core::TitleCard {
+            id: id(id_),
+            kind: Kind::Series,
+            name: name.into(),
+            year: Some(year),
+            rating: None,
+        },
+        synopsis: None,
+        genres: genres.iter().map(|genre| genre.to_string()).collect(),
+        runtime_min: Some(24),
+        cast: Vec::new(),
+        countries: Default::default(),
+        art: Default::default(),
+        seasons: Vec::new(),
+    }
+}
+
+fn names(names: &[&str]) -> Option<Vec<String>> {
+    Some(names.iter().map(|name| name.to_string()).collect())
+}
+
+#[tokio::test]
+async fn an_animes_other_names_come_from_anilist_once_and_no_other_title_asks() {
+    let server = Server::start(|_| vec![("/anilist", ok(fixture("anilist/frieren-beyond-journey-s-end.json")))]).await;
+    let dir = scratch_dir("aliases");
+    let catalog = server.catalog(true, Some(&dir));
+    let frieren = anime("tt22248376", "Frieren: Beyond Journey's End", 2023, &["Animation", "Adventure"]);
+    assert_eq!(catalog.anime(&frieren).await, names(&["Sousou no Frieren"]));
+    assert_eq!(catalog.anime(&frieren).await, names(&["Sousou no Frieren"]));
+    assert_eq!(server.asked(), ["/anilist"], "kept names are not asked for again");
+    assert_eq!(server.agents.lock().unwrap().clone(), ["mozilla/5.0"], "no request names the program");
+    assert_eq!(server.catalog(false, Some(&dir)).anime(&frieren).await, names(&["Sousou no Frieren"]));
+
+    let drama = anime("tt0903747", "Breaking Bad", 2008, &["Crime", "Drama"]);
+    assert_eq!(catalog.anime(&drama).await, None);
+    let unknown = anime("tt0000002", "Some Cartoon", 2001, &["Animation"]);
+    assert_eq!(catalog.anime(&unknown).await, None);
+    assert_eq!(catalog.anime(&unknown).await, None);
+    assert_eq!(server.asked().len(), 2, "a title AniList does not know is asked for once a day");
+}
+
+#[tokio::test]
+async fn with_anilist_down_or_turned_off_no_title_is_an_anime() {
+    let frieren = anime("tt22248376", "Frieren: Beyond Journey's End", 2023, &["Animation"]);
+    let limited = Server::start(|_| vec![("/anilist", status(429))]).await;
+    assert_eq!(limited.catalog(true, None).anime(&frieren).await, None);
+    let broken = Server::start(|_| vec![("/anilist", ok(b"<html>".to_vec()))]).await;
+    let catalog = broken.catalog(true, None);
+    assert_eq!(catalog.anime(&frieren).await, None);
+    assert_eq!(catalog.anime(&frieren).await, None);
+    assert_eq!(broken.asked().len(), 2, "a failed lookup is not remembered");
+    let off = Server::start(|_| vec![("/anilist", ok(fixture("anilist/frieren-beyond-journey-s-end.json")))]).await;
+    assert_eq!(off.catalog(false, None).anime(&frieren).await, None);
+    assert_eq!(off.asked(), [""; 0]);
 }

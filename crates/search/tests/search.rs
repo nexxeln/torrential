@@ -653,6 +653,8 @@ async fn a_title_searches_each_of_its_queries_and_reports_each_source_that_lists
         season_episodes: None,
         countries: Default::default(),
         absolute: None,
+        aliases: Vec::new(),
+        anime: false,
     };
     let q = SearchQuery { wanted: Some(wanted), ..query("night of the living dead", &sources) };
     let search = Search::new(&server.config(&sources), ResultCache::new()).unwrap();

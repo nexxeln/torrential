@@ -141,7 +141,7 @@ The skill teaches Claude Code, Codex, Gemini CLI, Cursor, and other agents to us
 
 ## Settings
 
-`torrential setup` shows the screen and language torrential found on your computer and lets you change them. Film and show details come from Cinemeta and IMDb. Set everything else in `~/.config/torrential/config.yaml`, or `%LOCALAPPDATA%\torrential\config\config.yaml` on Windows:
+`torrential setup` shows the screen and language torrential found on your computer and lets you change them. Film and show details come from Cinemeta and IMDb. An anime's other names, such as its romaji title, come from AniList, so releases named that way are found. Set everything else in `~/.config/torrential/config.yaml`, or `%LOCALAPPDATA%\torrential\config\config.yaml` on Windows:
 
 ```yaml
 downloads:

@@ -23,6 +23,8 @@ async fn main() {
     let details = catalog.title(&video.title).await.unwrap_or_else(|e| fail(&e.to_string()));
     let same = catalog.namesakes(&details.card).await.unwrap_or_default();
     let wanted = Wanted::of(&details, &same, video.episode).unwrap_or_else(|e| fail(&e.to_string()));
+    let anime = catalog.anime(&details).await;
+    let wanted = Wanted { anime: anime.is_some(), aliases: anime.unwrap_or_default(), ..wanted };
     println!("{} ({:?}), {:?}, queries {:?}", wanted.name, wanted.year, wanted.namesakes, wanted.queries());
     println!("ranked for {}", profile.describe());
 

@@ -148,8 +148,10 @@ impl Titles {
         preferences: Preferences,
         player: Player,
     ) -> Result<SearchQuery, Error> {
-        let namesakes = self.catalog.namesakes(&title.details.card).await?;
-        let wanted = Wanted::of(&title.details, &namesakes, title.video.episode)?;
+        let (namesakes, anime) =
+            tokio::join!(self.catalog.namesakes(&title.details.card), self.catalog.anime(&title.details));
+        let wanted = Wanted::of(&title.details, &namesakes?, title.video.episode)?;
+        let wanted = Wanted { anime: anime.is_some(), aliases: anime.unwrap_or_default(), ..wanted };
         let text = wanted.queries().into_iter().next().unwrap_or_else(|| wanted.name.clone());
         Ok(SearchQuery {
             category: Some(Category::Video),

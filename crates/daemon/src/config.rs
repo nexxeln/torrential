@@ -727,6 +727,7 @@ fn parse(text: &str, env: &Env) -> Result<Config, Problem> {
         online: file.catalog.online.unwrap_or(true),
         endpoint: file.catalog.endpoint,
         imdb_endpoint: None,
+        anilist_endpoint: None,
         cache_dir: None,
     };
     let ffmpeg = FfmpegConfig { fetch: file.ffmpeg.fetch.unwrap_or(true) };

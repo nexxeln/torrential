@@ -97,6 +97,27 @@ impl Http {
         Ok(body)
     }
 
+    /// The answer to `body`, as JSON, posted to `url`. Asked once: a post is not retried.
+    pub async fn post_json(
+        &self,
+        url: &Url,
+        body: Vec<u8>,
+        cap: usize,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, FetchError> {
+        let started = Instant::now();
+        let asked = async {
+            let request = self.client.post(url.clone()).header(reqwest::header::CONTENT_TYPE, "application/json");
+            let request = request.header(reqwest::header::ACCEPT, "application/json").body(body);
+            let response = request.send().await.map_err(|e| classify(e, started))?;
+            if !response.status().is_success() {
+                return Err(FetchError::Status(response.status().as_u16()));
+            }
+            read(response, cap, started).await
+        };
+        timeout_at(deadline, asked).await.unwrap_or_else(|_| Err(FetchError::Timeout(started.elapsed())))
+    }
+
     /// Where a request for the first byte of `url` lands once its redirects are followed.
     pub async fn landing(&self, url: &Url, deadline: Instant) -> Result<Url, FetchError> {
         let started = Instant::now();

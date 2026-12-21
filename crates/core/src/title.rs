@@ -218,6 +218,9 @@ pub struct Named {
     /// count from the series' first episode on: the `29` of a fansub's `[Group] Title - 29`, the
     /// `1122` of `S01E1122`, or the `01-28` of a batch.
     pub counted: Option<(u32, u32)>,
+    /// The name starts with a `[Group]` or calls itself a batch, as a fansub's pack of a whole
+    /// series does without naming a season: `[Group] Mushishi [BD 1080p]`.
+    pub pack: bool,
 }
 
 /// Reads a release's name as a title, keeping the season of a pack, which `read` drops. `S02`,
@@ -244,6 +247,7 @@ pub fn named(release: &str) -> Vec<Named> {
         (None, None) if reading.complete => vec![Span::Complete],
         (None, None) => vec![Span::Film],
     };
+    let pack = reading.grouped || name::words(release).any(|word| word.eq_ignore_ascii_case("batch"));
     let mut words = reading.words;
     if let Some(country) = bracketed_country(release)
         && !words.is_empty()
@@ -264,10 +268,18 @@ pub fn named(release: &str) -> Vec<Named> {
             span,
             country,
             counted: across,
+            pack,
         }));
     }
     if let Some(with_year) = reading.with_year {
-        readings.push(Named { name: with_year.join(" "), year: None, span: Span::Film, country: None, counted: None });
+        readings.push(Named {
+            name: with_year.join(" "),
+            year: None,
+            span: Span::Film,
+            country: None,
+            counted: None,
+            pack,
+        });
     }
     readings.retain(|n| !n.name.is_empty());
     readings
@@ -278,6 +290,23 @@ pub fn named(release: &str) -> Vec<Named> {
 fn bracketed_country(release: &str) -> Option<Country> {
     let mut bracketed = release.split(['(', '[']).skip(1).filter_map(|after| Some(after.split_once([')', ']'])?.0));
     bracketed.find_map(|inside| Country::of_code(inside.trim()))
+}
+
+/// The episode number `name` gives without a season, as a file in a pack that counts episodes
+/// from the series' first does: the `29` of `[Group] Title - 29.mkv`, `29.mkv`, and `Title.E29.mkv`.
+/// `None` for a name that gives a season, as `Title.S02E29.mkv` and `S02E29.mkv` do.
+pub fn counted_in(name: &str) -> Option<u32> {
+    let reading = Reading::of(stem(name));
+    if reading.season.is_some() {
+        return None;
+    }
+    reading.episode.map(|(first, _)| first).or(reading.counted)
+}
+
+/// The first and last season `name` gives, as a folder or a torrent's name does: `S02`,
+/// `Season 2`, or `S01-S05`.
+pub fn seasons_in(name: &str) -> Option<(u32, u32)> {
+    Reading::of(stem(name)).season
 }
 
 /// The episode a file in a torrent plays from its start, as `read` reads it: none for a film, and
@@ -364,6 +393,13 @@ pub struct Wanted {
     /// gives it. `None` for a film and for a special.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absolute: Option<u32>,
+    /// Other names the title's releases go by, as an anime's romaji title: `Sousou no Frieren`
+    /// for Frieren: Beyond Journey's End. A release under one of them fits as under `name`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// The title is an anime, whose fansub packs often name no season.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anime: bool,
 }
 
 impl Wanted {
@@ -388,11 +424,13 @@ impl Wanted {
             season_episodes,
             countries: details.countries,
             absolute: episode.and_then(|episode| absolute(details, episode)),
+            aliases: Vec::new(),
+            anime: false,
         })
     }
 
     /// The reading of `release` that is this title, or `None`. The name must be the same once
-    /// normalized. A film's year may be 1 off the catalog's, since a release can name the year
+    /// normalized, or one of the title's other names, or two of them side by side. A film's year may be 1 off the catalog's, since a release can name the year
     /// after the premiere. A series' year must be the year it began. A country code after the
     /// name must be one this title is from, or with no country known, no other title may share
     /// the name. A release without a year fits unless another title of the name is listed first,
@@ -400,13 +438,24 @@ impl Wanted {
     /// episode itself or a pack that covers it, or counts episodes from the series' first on and
     /// reaches this one, as `[Group] One Piece - 1122` and a batch of `(01-28)` do. Such a release
     /// reads as the episode, or for a batch as its season, or as the whole series when the batch
-    /// is longer than the season.
+    /// is longer than the season. For an episode of an anime, a fansub's pack under the bare name,
+    /// as `[Group] Mushishi [BD 1080p]`, reads as the whole series.
     pub fn fit(&self, release: &str) -> Option<Named> {
-        let name = normalized(&self.name);
+        let names: Vec<String> =
+            std::iter::once(&self.name).chain(&self.aliases).map(|name| normalized(name)).collect();
         let span = |reading: &Named| {
-            if reading.span.covers(self.episode) { Some(reading.span) } else { self.counted_span(reading.counted?) }
+            let bare = self.anime && self.episode.is_some() && reading.pack && reading.span == Span::Film;
+            match reading.counted {
+                _ if reading.span.covers(self.episode) => Some(reading.span),
+                Some(counted) => self.counted_span(counted),
+                None => bare.then_some(Span::Complete),
+            }
         };
-        named(release).into_iter().find_map(|reading| {
+        // A release may give two of the title's names, as `Mushishi | Mushi-Shi` does.
+        let named = |name: &String| {
+            names.contains(name) || names.iter().any(|a| names.iter().any(|b| a != b && format!("{a} {b}") == *name))
+        };
+        self::named(release).into_iter().find_map(|reading| {
             let country = match reading.country {
                 None => true,
                 Some(_) if self.countries.is_empty() => self.namesakes == Namesakes::None,
@@ -419,7 +468,7 @@ impl Wanted {
                 (Some(_), None) => true,
                 (Some(named), Some(year)) => named.abs_diff(year) <= year_slack(self.episode.is_some()),
             };
-            let span = span(&reading).filter(|_| country && year && normalized(&reading.name) == name)?;
+            let span = span(&reading).filter(|_| country && year && named(&normalized(&reading.name)))?;
             Some(Named { span, ..reading })
         })
     }
@@ -442,9 +491,34 @@ impl Wanted {
     /// unless they cannot be this film. An episode: `name S03E05`, `name S03`, and `name complete`,
     /// and when other series share the name, `name US S03E05` for each country it is from. Then
     /// `name 29` and `name batch`, as fansubs name an episode by its number counted from the
-    /// series' first and a pack of them.
+    /// series' first and a pack of them. Each other name the title goes by adds what fansubs
+    /// write under it: for an episode `alias 29`, `alias 05` in a later season, `alias S02E05`,
+    /// `alias batch`, and `alias`, and for a film `alias year` and `alias`. An episode of an anime
+    /// also searches for the bare name, as a fansub's pack of the whole series is named.
     pub fn queries(&self) -> Vec<String> {
-        let name = &self.name;
+        let mut queries = self.queries_as(&self.name);
+        for alias in &self.aliases {
+            let more = match (self.episode, self.year) {
+                (Some(Episode { season, episode }), _) => {
+                    let numbers = [self.absolute, Some(episode)].into_iter().flatten();
+                    let mut more: Vec<String> = numbers.map(|number| format!("{alias} {number:02}")).collect();
+                    more.dedup();
+                    more.extend([format!("{alias} S{season:02}E{episode:02}"), format!("{alias} batch")]);
+                    more.push(alias.clone());
+                    more
+                }
+                (None, Some(year)) => vec![format!("{alias} {year}"), alias.clone()],
+                (None, None) => vec![alias.clone()],
+            };
+            queries.extend(more);
+        }
+        if self.anime && self.episode.is_some() {
+            queries.push(self.name.clone());
+        }
+        queries
+    }
+
+    fn queries_as(&self, name: &String) -> Vec<String> {
         match (self.episode, self.year) {
             (Some(Episode { season, episode }), _) => {
                 let mut queries = vec![format!("{name} S{season:02}E{episode:02}")];
@@ -474,8 +548,8 @@ impl Wanted {
         // Tags that `TAGS` leaves out because titles use them, as Charlotte's Web does. The
         // title's own words do not count here, so they are safe.
         const LOOSE_TAGS: [&str; 2] = ["web", "hd"];
-        let own = normalized(&self.name);
-        let own: Vec<&str> = own.split(' ').collect();
+        let own: Vec<String> = std::iter::once(&self.name).chain(&self.aliases).map(|name| normalized(name)).collect();
+        let own: Vec<&str> = own.iter().flat_map(|name| name.split(' ')).collect();
         let name = stem(release);
         let name = match name.rsplit_once('-') {
             Some((before, group)) if !group.is_empty() && group.chars().all(char::is_alphanumeric) => before,
@@ -595,6 +669,8 @@ impl Reading {
             } else if let Some(batch) = batch(token) {
                 reading.batch.get_or_insert(batch);
                 true
+            } else if token == "batch" && i > 0 {
+                true
             } else if token == "complete" && i > 0 && completes(&lower, i + 1) {
                 reading.complete = true;
                 end = end.min(if lower[i - 1] == "the" { i - 1 } else { i });
@@ -672,7 +748,7 @@ fn tokens(name: &str) -> (Vec<String>, bool) {
                 }
             }
             c if depth > 0 => held.push(c),
-            '.' | '_' | ',' | ':' | '|' => spaced.push(' '),
+            '.' | '_' | ',' | ':' | '|' | '+' => spaced.push(' '),
             c => spaced.push(c),
         }
     }
@@ -942,6 +1018,8 @@ mod tests {
             season_episodes: None,
             countries: Countries::default(),
             absolute: None,
+            aliases: Vec::new(),
+            anime: false,
         }
     }
 
@@ -1068,6 +1146,7 @@ mod tests {
             span: Span::Film,
             country: None,
             counted: None,
+            pack: false,
         };
         assert_eq!(read, [Some(yearless.clone()), Some(yearless), None]);
         let dated = leading.fit("Night.of.the.Living.Dead.1968.1080p").unwrap();
@@ -1221,6 +1300,100 @@ mod tests {
             ["One Piece S22E38", "One Piece S22", "One Piece complete", "One Piece 1122", "One Piece batch"]
         );
         assert_eq!(counted(1, 5, 5, 24).queries()[3..], ["Jujutsu Kaisen 05", "Jujutsu Kaisen batch"]);
+    }
+
+    #[test]
+    fn a_release_under_another_name_of_the_title_fits_and_is_searched_for() {
+        let frieren = |season, episode, absolute| Wanted {
+            aliases: vec!["Sousou no Frieren".into()],
+            absolute,
+            season_episodes: Some(28),
+            ..episode_of("Frieren: Beyond Journey's End", 2023, Namesakes::None, season, episode)
+        };
+        let releases = [
+            "[SubsPlease] Sousou no Frieren - 05 (1080p) [ABCD1234].mkv",
+            "[SubsPlease] Sousou no Frieren (01-28) (1080p) [Batch]",
+            "[Judas] Sousou no Frieren - S01E05 [1080p][HEVC x265 10bit]",
+            "Frieren Beyond Journeys End S01E05 1080p WEB H264-GRP",
+            "[SubsPlease] Sousou no Frieren S2 - 05 (1080p) [ABCD1234].mkv",
+            "[SubsPlease] Sousou no Majo - 05 (1080p) [ABCD1234].mkv",
+        ];
+        let first = frieren(1, 5, Some(5));
+        let spans = [Some("s1e5"), Some("s1"), Some("s1e5"), Some("s1e5"), None, None];
+        assert_eq!(fits(&first, &releases), expect(&releases, &spans));
+        assert_eq!(
+            fits(&Wanted { aliases: Vec::new(), ..first.clone() }, &releases)[..3],
+            expect(&releases, &[None; 3])
+        );
+        let unnamed = Wanted { aliases: Vec::new(), ..first.clone() };
+        assert_eq!((first.other_words(releases[0]), unnamed.other_words(releases[0])), (1, 3), "only the group");
+        assert_eq!(
+            first.queries()[5..],
+            ["Sousou no Frieren 05", "Sousou no Frieren S01E05", "Sousou no Frieren batch", "Sousou no Frieren"]
+        );
+        let second = frieren(2, 5, Some(33));
+        assert_eq!(fits(&second, &releases)[4], (releases[4], Some("s2e5".to_string())));
+        assert_eq!(
+            second.queries()[5..],
+            [
+                "Sousou no Frieren 33",
+                "Sousou no Frieren 05",
+                "Sousou no Frieren S02E05",
+                "Sousou no Frieren batch",
+                "Sousou no Frieren"
+            ]
+        );
+        let film = Wanted { aliases: vec!["Kimi no Na wa.".into()], ..film_named("Your Name.", 2016, Namesakes::None) };
+        assert_eq!(film.queries(), ["Your Name. 2016", "Your Name.", "Kimi no Na wa. 2016", "Kimi no Na wa."]);
+        assert!(film.fit("[Group] Kimi no Na wa. (2016) [BD 1080p HEVC FLAC]").is_some());
+        assert!(film.fit("[Group] Kimi no Na wa. (2019) [BD 1080p]").is_none());
+    }
+
+    #[test]
+    fn an_animes_fansub_pack_under_the_bare_name_is_the_whole_series() {
+        let mushishi = Wanted {
+            aliases: vec!["Mushishi".into()],
+            anime: true,
+            absolute: Some(5),
+            ..episode_of("Mushi-Shi", 2005, Namesakes::None, 1, 5)
+        };
+        let releases = [
+            "[Cleo] Mushishi | Mushi-Shi [Dual Audio 10bit BD1080p][HEVC-x265]",
+            "[Judas] Mushishi (Mushi-Shi) (Seasons 1-3 + Movie + Special) [BD 1080p][HEVC x265 10bit][Eng-Subs] (Batch)",
+            "[ToshY] Mushishi Batch (BD 1280x720/1920x1080 x264 FLAC)",
+            "[RigAV1] Mushi-Shi S01+S02+Specials+Movie (COMPLETE) (BD 1080p+720p AV1 Opus) [Multi-Subs]",
+            "Mushishi 1080p BluRay x264",
+            "[Group] Mushishi Zoku Shou [BD 1080p]",
+            "[Group] Mushishi (2014) [BD 1080p]",
+        ];
+        let spans = [Some("complete"), Some("complete"), Some("complete"), Some("s1"), None, None, None];
+        assert_eq!(fits(&mushishi, &releases), expect(&releases, &spans));
+        assert_eq!(
+            mushishi.queries()[5..],
+            ["Mushishi 05", "Mushishi S01E05", "Mushishi batch", "Mushishi", "Mushi-Shi"]
+        );
+        let series = Wanted { anime: false, ..mushishi.clone() };
+        assert_eq!(fits(&series, &releases[..3]), expect(&releases[..3], &[None; 3]), "only an anime's");
+        let film = Wanted { episode: None, absolute: None, ..mushishi };
+        assert_eq!(film.fit(releases[0]).map(|n| n.span), Some(Span::Film));
+    }
+
+    #[test]
+    fn a_file_counts_episodes_only_by_a_number_of_its_own_without_a_season() {
+        let cases = [
+            ("[Group] Show - 29 [1080p].mkv", Some(29)),
+            ("[Group] Show - 29v2 (1080p) [ABCD1234].mkv", Some(29)),
+            ("29.mkv", Some(29)),
+            ("Show.E29.mkv", Some(29)),
+            ("[Group] One Piece - 1104 (1080p).mkv", Some(1104)),
+            ("Show.S02E29.mkv", None),
+            ("S02E29.mkv", None),
+            ("Interview.mkv", None),
+        ];
+        assert_eq!(cases.map(|(name, _)| (name, counted_in(name))), cases);
+        let seasons = [("S03", Some((3, 3))), ("Show Season 2", Some((2, 2))), ("Show S01-S05", Some((1, 5)))];
+        assert_eq!(seasons.map(|(name, _)| (name, seasons_in(name))), seasons);
+        assert_eq!(seasons_in("[Group] Show (01-47) [Batch]"), None);
     }
 
     #[test]
