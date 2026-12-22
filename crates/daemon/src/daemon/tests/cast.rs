@@ -13,10 +13,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use torrential_core::protocol::{Request, Response, TitleRequest};
-use torrential_core::{Cast, CastAction, CastRequest, CastState, Error, ErrorCode, Target, TvList, VideoRef};
+use torrential_core::{
+    Cast, CastAction, CastRequest, CastState, Error, ErrorCode, ReleaseId, Target, TvList, VideoRef,
+};
 
 use super::super::cast::Find;
-use super::super::fake;
+use super::super::fake::{self, TorrentFile};
+use super::super::titles::Timing;
 use super::devices::{lan, listening, squatter};
 use super::titles::listed;
 use super::web::{magnet_link, post};
@@ -44,6 +47,10 @@ struct Screen {
     requests: Vec<String>,
     /// Actions it answers with a UPnP fault.
     faults: Vec<&'static str>,
+    /// The end of the name of a file it refuses with a fault.
+    refuses: Option<&'static str>,
+    /// The end of the name of a file it takes and does not play, as one it has no decoder for.
+    cannot_play: Option<&'static str>,
     /// Actions it hangs up on without an answer.
     hang_up: Vec<&'static str>,
     /// The next action of this name waits this long before the TV does it.
@@ -193,7 +200,9 @@ async fn answer(mut stream: TcpStream, screen: Arc<Mutex<Screen>>, sink: &'stati
         }
         let (fault, hang_up) = {
             let shown = screen.lock().unwrap();
-            (shown.faults.contains(&action.as_str()), shown.hang_up.contains(&action.as_str()))
+            let refused = action == "SetAVTransportURI"
+                && shown.refuses.is_some_and(|name| body.contains(&format!("{name}</CurrentURI>")));
+            (refused || shown.faults.contains(&action.as_str()), shown.hang_up.contains(&action.as_str()))
         };
         if hang_up {
             screen.lock().unwrap().actions.push((action, body));
@@ -235,9 +244,14 @@ fn act(screen: &Arc<Mutex<Screen>>, action: &str, body: &str, sink: &str) -> Str
     match action {
         "GetProtocolInfo" => return format!("<Source></Source><Sink>{sink}</Sink>"),
         "SetAVTransportURI" => {
+            let playing = !shown.uri.is_empty();
             shown.uri = argument("CurrentURI").unwrap_or_default().replace("&amp;", "&");
+            if playing {
+                shown.position = 0.0;
+            }
             shown.transport = "STOPPED";
         }
+        "Play" if shown.cannot_play.is_some_and(|name| shown.uri.ends_with(name)) => shown.transport = "STOPPED",
         "Play" => {
             shown.transport = "PLAYING";
             if !shown.uri.is_empty() {
@@ -704,6 +718,192 @@ async fn a_title_play_while_a_cast_plays_resumes_where_the_tv_last_was() {
     };
     assert_eq!(title.resume_at, Some(1_200.0));
     control(&h, CastAction::Stop).await.unwrap();
+}
+
+/// Night of the Living Dead on the TV from the first of two sources, twenty minutes in, and the
+/// second source, which no one shares until `swarm` publishes it.
+async fn twenty_minutes_in(tv: &FakeTv) -> (Harness, TorrentFile, TorrentFile) {
+    twenty_minutes_in_with(tv, Outside::default()).await
+}
+
+/// `twenty_minutes_in`, with what `outside` sets.
+async fn twenty_minutes_in_with(tv: &FakeTv, outside: Outside) -> (Harness, TorrentFile, TorrentFile) {
+    let first = torrent(0xc1, "Night.of.the.Living.Dead.1968.1080p.x264", &[("Night.1968.1080p.mkv", 2 * MIB)]);
+    let second = torrent(0xc2, "Night.of.the.Living.Dead.1968.720p.x264", &[("Night.1968.720p.mkv", 2 * MIB)]);
+    let catalog = vec![listed(&first, "knaben", Some(90)), listed(&second, "knaben", Some(40))];
+    let search = fake::Search::scripted(catalog, vec![fake::Source::answers("knaben", 0)], BTreeMap::new());
+    // Long enough for a source that sends nothing for a while to start in the end.
+    let timing = Timing { file_list: Duration::from_secs(3), first_bytes: Duration::from_secs(10), ..super::TIMING };
+    let h = Harness::with_outside(search, Outside { tvs: Find::At(tv.ssdp), timing, ..outside });
+    h.swarm.publish(first.clone());
+    h.swarm.set_rate(100 * GIB);
+    let playing = cast(&h, by_hand(Target::Title(night()))).await.unwrap();
+    assert_eq!(playing.download, Some(hex(&first)));
+    tv.set(|screen| screen.position = 1_200.0);
+    until(&h, "twenty minutes in", |cast| cast.position == Some(1_200.0)).await;
+    (h, first, second)
+}
+
+fn hex(torrent: &TorrentFile) -> String {
+    torrent.info_hash.id().to_hex()
+}
+
+async fn switch(h: &Harness, source: Option<&TorrentFile>) -> Cast {
+    let source = source.map(|torrent| ReleaseId::Torrent(torrent.info_hash.id()));
+    h.running.ctx.casts.switch(None, source).await.unwrap()
+}
+
+/// The names of the files the TV was told to play, oldest first.
+fn told(tv: &FakeTv) -> Vec<String> {
+    let screen = tv.screen.lock().unwrap();
+    let sent = screen.actions.iter().filter(|(name, _)| name == "SetAVTransportURI");
+    let name = |body: &String| Some(body.split_once("</CurrentURI>")?.0.rsplit('/').next()?.to_string());
+    sent.filter_map(|(_, body)| name(body)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_plays_the_old_source_until_the_new_one_starts_and_goes_on_from_the_same_place() {
+    let tv = FakeTv::start(lan(), SINK).await;
+    let (h, first, second) = twenty_minutes_in(&tv).await;
+
+    h.swarm.publish(second.clone());
+    h.swarm.set_rate(0);
+    let asked = switch(&h, Some(&second)).await;
+    assert_eq!(asked.switching, Some(ReleaseId::Torrent(second.info_hash.id())));
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    tv.set(|screen| screen.position = 1_230.0);
+    let waiting = until(&h, "half a minute more", |cast| cast.position == Some(1_230.0)).await;
+    assert_eq!((waiting.state, waiting.download), (CastState::Playing, Some(hex(&first))), "it plays on");
+    assert_eq!(told(&tv), ["Night.1968.1080p.mkv"]);
+
+    h.swarm.set_rate(100 * GIB);
+    tv.until("the new source", |screen| screen.uri.ends_with("/Night.1968.720p.mkv")).await;
+    let after = until(&h, "the switch", |cast| cast.switching.is_none()).await;
+    assert_eq!((after.download, after.switch_error), (Some(hex(&second)), None));
+    tv.until("the seek to the same place", |screen| screen.actions.iter().any(|(name, _)| name == "Seek")).await;
+    assert!(tv.sent("Seek").contains("<Target>0:20:30</Target>"), "{}", tv.sent("Seek"));
+    assert_eq!(tv.actions().iter().filter(|action| *action == "Stop").count(), 0);
+    until(&h, "the place", |cast| cast.position == Some(1_230.0)).await;
+    control(&h, CastAction::Stop).await.unwrap();
+    assert_eq!(kept(&h), Some((1_230.0, Some(5_760.0))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_the_tv_refuses_gives_way_to_the_one_it_played() {
+    let tv = FakeTv::start(lan(), SINK).await;
+    let (h, first, second) = twenty_minutes_in(&tv).await;
+    tv.set(|screen| screen.refuses = Some("720p.mkv"));
+    h.swarm.publish(second.clone());
+
+    switch(&h, Some(&second)).await;
+    let back = until(&h, "the old source again", |cast| cast.switch_error.is_some()).await;
+    assert_eq!((back.download, back.switching), (Some(hex(&first)), None));
+    until(&h, "the old source playing", |cast| cast.state == CastState::Playing).await;
+    tv.until("the seek to where it was", |screen| screen.actions.iter().any(|(name, _)| name == "Seek")).await;
+    assert!(tv.sent("Seek").contains("<Target>0:20:00</Target>"), "{}", tv.sent("Seek"));
+    assert_eq!(told(&tv).last().map(String::as_str), Some("Night.1968.1080p.mkv"));
+    control(&h, CastAction::Stop).await.unwrap();
+    assert_eq!(kept(&h), Some((1_200.0, Some(5_760.0))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_the_tv_takes_and_does_not_play_gives_way_to_the_one_it_played() {
+    let tv = FakeTv::start(lan(), SINK).await;
+    let (h, first, second) = twenty_minutes_in(&tv).await;
+    tv.set(|screen| screen.cannot_play = Some("720p.mkv"));
+    h.swarm.publish(second.clone());
+
+    switch(&h, Some(&second)).await;
+    tv.until("the new source", |screen| screen.uri.ends_with("/Night.1968.720p.mkv")).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let back = until(&h, "the old source again", |cast| cast.switch_error.is_some()).await;
+    assert_eq!(back.download, Some(hex(&first)));
+    assert_eq!(back.switch_error.unwrap().message, "Fake TV took the new source but did not play it");
+    until(&h, "the old source playing", |cast| cast.state == CastState::Playing).await;
+    assert_eq!(told(&tv), ["Night.1968.1080p.mkv", "Night.1968.720p.mkv", "Night.1968.1080p.mkv"]);
+    control(&h, CastAction::Stop).await.unwrap();
+    assert_eq!(kept(&h), Some((1_200.0, Some(5_760.0))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_switch_right_after_the_first_gives_way_to_the_source_that_played_last() {
+    let tv = FakeTv::start(lan(), SINK).await;
+    let (h, first, second) = twenty_minutes_in(&tv).await;
+    h.swarm.publish(second.clone());
+    switch(&h, Some(&second)).await;
+    until(&h, "the first switch", |cast| cast.switching.is_none() && cast.download == Some(hex(&second))).await;
+
+    tv.set(|screen| screen.cannot_play = Some("1080p.mkv"));
+    switch(&h, Some(&first)).await;
+    let after = until(&h, "the way back", |cast| cast.switch_error.is_some() && cast.state == CastState::Playing).await;
+    assert_eq!(after.download, Some(hex(&second)));
+    let last = ["Night.1968.1080p.mkv", "Night.1968.720p.mkv"];
+    assert_eq!(told(&tv), [last, last].concat());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_given_up_or_to_a_source_that_does_not_start_leaves_the_cast_as_it_was() {
+    let tv = FakeTv::start(lan(), SINK).await;
+    let (h, first, second) = twenty_minutes_in(&tv).await;
+
+    switch(&h, Some(&second)).await;
+    let kept_on = switch(&h, None).await;
+    assert_eq!((kept_on.switching, kept_on.download), (None, Some(hex(&first))));
+    h.swarm.publish(second.clone());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(told(&tv), ["Night.1968.1080p.mkv"], "a switch given up never reaches the TV");
+
+    tv.set(|screen| screen.cannot_play = Some("720p.mkv"));
+    switch(&h, Some(&second)).await;
+    tv.until("the new source", |screen| screen.uri.ends_with("/Night.1968.720p.mkv")).await;
+    until(&h, "the new source starting", |cast| cast.state == CastState::Loading).await;
+    let back = switch(&h, None).await;
+    assert_eq!(back.switching, None);
+    let back = until(&h, "the source before", |cast| cast.state == CastState::Playing).await;
+    assert_eq!((back.download, back.switch_error), (Some(hex(&first)), None));
+    assert_eq!(told(&tv), ["Night.1968.1080p.mkv", "Night.1968.720p.mkv", "Night.1968.1080p.mkv"]);
+
+    let unlisted = torrent(0xc3, "Something.Else.2001", &[("Else.mkv", MIB)]);
+    switch(&h, Some(&unlisted)).await;
+    let refused = until(&h, "a switch that failed", |cast| cast.switch_error.is_some()).await;
+    assert_eq!((refused.state, refused.download), (CastState::Playing, Some(hex(&first))));
+    assert_eq!(told(&tv).len(), 3);
+    control(&h, CastAction::Stop).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_given_up_never_puts_its_source_back_on_when_the_one_before_fails() {
+    let tv = FakeTv::start(lan(), SINK).await;
+    let (h, _, second) = twenty_minutes_in(&tv).await;
+    h.swarm.publish(second.clone());
+    tv.set(|screen| screen.cannot_play = Some("720p.mkv"));
+    switch(&h, Some(&second)).await;
+    tv.until("the new source", |screen| screen.uri.ends_with("/Night.1968.720p.mkv")).await;
+    until(&h, "the new source starting", |cast| cast.state == CastState::Loading).await;
+
+    tv.set(|screen| screen.refuses = Some("1080p.mkv"));
+    switch(&h, None).await;
+    let over = until(&h, "the end", |cast| cast.ended()).await;
+    assert!(matches!(over.state, CastState::Ended { error: Some(_) }), "{over:?}");
+    let told = told(&tv);
+    assert_eq!(told.iter().filter(|name| *name == "Night.1968.720p.mkv").count(), 1, "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_source_before_stays_in_a_full_plays_folder_until_the_tv_plays_the_new_one() {
+    let tv = FakeTv::start(lan(), SINK).await;
+    let (h, first, second) = twenty_minutes_in_with(&tv, Outside { plays_max: 3 * MIB, ..Outside::default() }).await;
+    h.swarm.publish(second.clone());
+    tv.set(|screen| screen.cannot_play = Some("720p.mkv"));
+    switch(&h, Some(&second)).await;
+    tv.until("the new source", |screen| screen.uri.ends_with("/Night.1968.720p.mkv")).await;
+    // Played last, so it is not the one that leaves.
+    let other = torrent(0xc4, "other", &[("other.mp4", 2 * MIB)]);
+    h.swarm.publish(other.clone());
+    let (status, body) = post(&h, "/api/play", serde_json::json!({ "ref": magnet_link(&other) })).await;
+    assert_eq!(status, 200, "{body}");
+    let after = until(&h, "the way back", |cast| cast.switch_error.is_some() && cast.state == CastState::Playing).await;
+    assert_eq!(after.download, Some(hex(&first)), "though they do not all fit");
 }
 
 #[tokio::test(flavor = "multi_thread")]

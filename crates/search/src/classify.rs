@@ -2,7 +2,21 @@ use torrential_core::{Category, name};
 
 use crate::terms::Terms;
 
-const CAM_ANY_CASE: &[&str] = &["hdcam", "camrip", "hdcamrip", "telesync", "telecine", "hdts", "hdtc"];
+/// The last five name an Indian film recorded in a cinema before its DVD came out.
+const CAM_ANY_CASE: &[&str] = &[
+    "hdcam",
+    "camrip",
+    "hdcamrip",
+    "telesync",
+    "telecine",
+    "hdts",
+    "hdtc",
+    "predvd",
+    "predvdrip",
+    "pdvd",
+    "pdvdrip",
+    "desipdvd",
+];
 const CAM_AFTER_YEAR: &[&str] = &["CAM", "TS"];
 
 const ADULT: &[&str] = &[
@@ -36,6 +50,10 @@ pub(crate) fn is_cam(name: &str, category: Option<Category>) -> bool {
             return true;
         }
         if after_year && CAM_AFTER_YEAR.contains(&token) && !previous.eq_ignore_ascii_case("mpeg") {
+            return true;
+        }
+        let dvd = ["dvd", "dvdrip"].iter().any(|dvd| token.eq_ignore_ascii_case(dvd));
+        if after_year && dvd && previous.eq_ignore_ascii_case("pre") {
             return true;
         }
         after_year |= name::year(token).is_some();
@@ -90,11 +108,15 @@ mod tests {
         assert!(is_cam("Some Movie 2024 TS 1080p", None));
         assert!(is_cam("Some Movie (2024) CAM", None));
         assert!(is_cam("Movie 2023 TELESYNC", None));
+        assert!(is_cam("Movie (2022) 1080p PreDVDRip Hindi Dubbed", None));
+        assert!(is_cam("Movie (2016) x264 DesiPDvD AAC 2.0", None));
+        assert!(is_cam("Movie ( 2022) Multi Auds[ Tel Tam Hin] 720 P Pre Dvd Rip AVC", None));
     }
 
     #[test]
     fn leaves_lookalikes_alone() {
         assert!(!is_cam("Cam Newton Highlights 2019", None));
+        assert!(!is_cam("Movie 2003 DVDRip x264", None));
         assert!(!is_cam("Dash CAM Compilation 2019", None));
         assert!(!is_cam("Concert 2021 MPEG-TS 1080p", None));
         assert!(!is_cam("Learn TS 2024 Edition", Some(Category::Book)));

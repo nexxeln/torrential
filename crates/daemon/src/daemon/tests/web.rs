@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use torrential_core::{
-    ArtKind, Display, Error, Playback, Preferences, Screen, Target, TitleCard, TitleDetails, TitleId,
+    ArtKind, Display, Error, Language, Playback, Preferences, Screen, Target, TitleCard, TitleDetails, TitleId,
 };
 use torrential_search::catalog::Picture;
 
@@ -1372,7 +1372,7 @@ async fn a_title_plays_from_the_first_of_its_sources_that_starts_and_cleans_up_t
     );
     let id = night[3].info_hash.id().to_hex();
     let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<String>>();
-    assert_eq!(keys(&playing), ["play", "release", "resume_at", "type", "video"].map(String::from).into());
+    assert_eq!(keys(&playing), ["hears", "play", "release", "resume_at", "type", "video"].map(String::from).into());
     let play_keys: Vec<String> = keys(&playing["play"]).into_iter().collect();
     assert_eq!(
         play_keys,
@@ -1407,6 +1407,7 @@ async fn a_title_play_whose_download_goes_before_its_video_is_served_fails_with_
         video: "tt0063350".parse().unwrap(),
         pin: None,
         replace: None,
+        leaving: None,
         player: Player::External,
         plays: torrential_core::Plays::BROWSER,
         to: Destination::Plays,
@@ -1551,6 +1552,13 @@ impl CatalogPort for Unanswered {
 
     fn anime<'a>(&'a self, _: &'a TitleDetails) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(std::future::pending())
+    }
+
+    fn languages<'a>(&'a self, _: &'a TitleDetails, within: Duration) -> BoxFuture<'a, Vec<Language>> {
+        Box::pin(async move {
+            tokio::time::sleep(within).await;
+            Vec::new()
+        })
     }
 
     fn art<'a>(&'a self, _: &'a TitleId, _: ArtKind) -> BoxFuture<'a, Result<Picture, Error>> {
@@ -1896,8 +1904,7 @@ async fn the_web_app_and_the_socket_read_the_same_title_page() {
 #[tokio::test(flavor = "multi_thread")]
 async fn with_title_lookups_off_title_search_says_so_and_torrent_search_still_works() {
     use torrential_search::catalog::CatalogConfig;
-    let off =
-        CatalogConfig { online: false, endpoint: None, imdb_endpoint: None, anilist_endpoint: None, cache_dir: None };
+    let off = CatalogConfig { online: false, ..CatalogConfig::default() };
     let catalog = std::sync::Arc::new(super::super::titles::catalog_port::Live::new(&off).unwrap());
     let h = Harness::with_titles(catalog);
     assert_eq!(get(&h, "/api/titles?q=night").await, (200, json!({ "titles": [], "offline": true })));
@@ -2120,7 +2127,8 @@ async fn a_phone_and_a_tv_on_the_home_network_each_get_the_copy_for_their_screen
     };
     let search = torrential_search::Search::new(&config, torrential_search::ResultCache::new()).unwrap();
     let search: Arc<dyn SearchPort> = Arc::new(search);
-    let phone_screen = Preferences { screen: Some(Screen::Phone), playback: Some(Playback::H264), max_size: None };
+    let phone_screen =
+        Preferences { screen: Some(Screen::Phone), playback: Some(Playback::H264), max_size: None, language: None };
     let outside = Outside { preferences: phone_screen, search: Some(search), ..Outside::default() };
     let h = Harness::with_outside(fake::Search::default(), outside);
     h.play_for(&uhd, &[0], Some("tt0063350")).await.unwrap();
@@ -2153,4 +2161,54 @@ async fn a_phone_and_a_tv_on_the_home_network_each_get_the_copy_for_their_screen
         (401, json!("not_paired")),
         "a TV that holds only a cast grant lists no sources"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_switched_to_plays_next_time_too_and_the_one_left_stops_soon() {
+    let (h, night) = titles::night_with(Outside { timing: titles::PATIENT, ..Outside::default() });
+    h.swarm.withhold(night[2].info_hash.id(), 0);
+    h.swarm.set_rate(10 * MIB);
+    let hex = |at: usize| night[at].info_hash.id().to_hex();
+    let playing = |lines: Vec<Value>| lines.last().unwrap()["play"]["id"].clone();
+    let film = json!({ "video": "tt0063350" });
+    assert_eq!(playing(play_on(&h, &On::Mac, json!({ "video": "tt0063350", "source": hex(3) })).await), hex(3));
+
+    let switch = json!({ "video": "tt0063350", "source": hex(2), "leaving": hex(3) });
+    let lines = play_on(&h, &On::Mac, switch).await;
+    assert_eq!(playing(lines), hex(2));
+    let state = |jobs: &[torrential_core::Job], id: &str| {
+        jobs.iter().find(|job| job.id.to_hex() == id).map(|job| job.status.name())
+    };
+    let jobs = h.status().await;
+    assert_eq!((state(&jobs, &hex(3)), state(&jobs, &hex(2))), (Some("downloading"), Some("downloading")));
+    let watched =
+        json!({ "video": "tt0063350", "position": 1834.0, "duration": 5760.0, "release": hex(2), "starts": true });
+    assert_eq!(post(&h, "/api/watched", watched).await.0, 200);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while state(&h.status().await, &hex(3)) != Some("paused") {
+        assert!(Instant::now() < deadline, "nobody streams the source left, so it stops");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(state(&h.status().await, &hex(2)), Some("downloading"), "the source that plays goes on");
+    let again = play_on(&h, &On::Mac, film.clone()).await;
+    assert_eq!(again.last().unwrap()["resume_at"], json!(1834.0));
+    assert_eq!(playing(again), hex(2), "the source the person switched to, though both are here");
+
+    let back = json!({ "video": "tt0063350", "source": hex(3), "leaving": hex(2) });
+    assert_eq!(playing(play_on(&h, &On::Mac, back).await), hex(3));
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(state(&h.status().await, &hex(3)), Some("downloading"), "played again, it is no longer left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_play_says_which_language_to_hear_the_chosen_one_before_the_films_own() {
+    let hears = |preferences: Preferences| async move {
+        let (h, _) = titles::night_with(Outside { preferences, ..Outside::default() });
+        let lines = play_on(&h, &On::Mac, json!({ "video": "tt0063350" })).await;
+        lines.last().unwrap()["hears"].clone()
+    };
+    assert_eq!(hears(Preferences::default()).await, json!(["en"]));
+    let hindi = Preferences { language: Language::of("Hindi"), ..Preferences::default() };
+    assert_eq!(hears(hindi).await, json!(["hi", "en"]));
 }

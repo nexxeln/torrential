@@ -39,6 +39,6 @@ expression: value
     },
     "updates": "auto",
     "file": "[home]/th/config/config.yaml",
-    "next": "torrential setup --screen phone|laptop|tv|tv-4k|auto --max-size 8GB|none --playback hevc-hdr|hevc|h264|auto --updates notify|auto|off"
+    "next": "torrential setup --screen phone|laptop|tv|tv-4k|auto --max-size 8GB|none --playback hevc-hdr|hevc|h264|auto --language auto|hi --updates notify|auto|off"
   }
 }

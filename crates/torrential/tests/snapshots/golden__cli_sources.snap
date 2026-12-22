@@ -66,6 +66,9 @@ expression: value
           "season_episodes": null,
           "countries": [
             "US"
+          ],
+          "languages": [
+            "en"
           ]
         }
       },

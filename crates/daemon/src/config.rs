@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_saphyr::{Localizer, Location, SnippetMode, Spanned, UserMessageFormatter};
 use torrential_core::indexer::{ApiKey, KeyFrom};
 use torrential_core::units::{parse_size, size_text};
-use torrential_core::{Error, ErrorCode, Playback, Preferences, Screen};
+use torrential_core::{Error, ErrorCode, Language, Playback, Preferences, Screen};
 use torrential_engine::InterfaceName;
 use torrential_search::catalog::CatalogConfig;
 use torrential_search::subtitles::SubtitleConfig;
@@ -159,6 +159,8 @@ struct Overrides {
     screen: Option<Screen>,
     max_size: Option<Spanned<String>>,
     playback: Option<Playback>,
+    /// A language's code or its English name.
+    language: Option<Spanned<String>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -587,7 +589,16 @@ impl Overrides {
             }
             _ => None,
         };
-        Ok(Preferences { screen: self.screen, max_size, playback: self.playback })
+        let language = match self.language {
+            Some(Spanned { value, referenced, .. }) => Some(Language::of(&value).ok_or_else(|| {
+                let message = format!(
+                    "preferences.language {value:?} is not a language torrential knows; use a form like hi or Hindi"
+                );
+                (Some(referenced.line()), message)
+            })?),
+            None => None,
+        };
+        Ok(Preferences { screen: self.screen, max_size, playback: self.playback, language })
     }
 }
 
@@ -596,6 +607,7 @@ fn block(preferences: &Preferences) -> String {
         preferences.screen.map(|s| format!("  screen: {}", s.as_str())),
         preferences.max_size.map(|max| format!("  max_size: {}", size_text(max))),
         preferences.playback.map(|p| format!("  playback: {}", p.as_str())),
+        preferences.language.map(|l| format!("  language: {}", l.code())),
     ]
     .into_iter()
     .flatten()
@@ -728,6 +740,7 @@ fn parse(text: &str, env: &Env) -> Result<Config, Problem> {
         endpoint: file.catalog.endpoint,
         imdb_endpoint: None,
         anilist_endpoint: None,
+        wikidata_endpoint: None,
         cache_dir: None,
     };
     let ffmpeg = FfmpegConfig { fetch: file.ffmpeg.fetch.unwrap_or(true) };
@@ -908,14 +921,15 @@ sources:
 
     #[test]
     fn reads_preferences_and_an_absent_or_empty_block_as_none() {
-        let all = "preferences:\n  screen: tv-4k\n  max_size: 8GB\n  playback: hevc-hdr\n";
+        let all = "preferences:\n  screen: tv-4k\n  max_size: 8GB\n  playback: hevc-hdr\n  language: Malayalam\n";
         let read = |text: &str| parse(text, &env()).unwrap().preferences;
         assert_eq!(
             read(all),
             Preferences {
                 screen: Some(Screen::Tv4k),
                 max_size: Some(8_000_000_000),
-                playback: Some(Playback::HevcHdr)
+                playback: Some(Playback::HevcHdr),
+                language: Language::of("Malayalam"),
             }
         );
         for none in ["preferences: {}\n", "preferences:\n", "preferences:\n  max_size: none\n", "sources: {}\n"] {
@@ -967,8 +981,12 @@ sources:
                 "line 2: preferences.max_size \"lots\" is not a size; use a form like 8GB, or none",
             ),
             (
+                "preferences:\n  language: klingon\n",
+                "line 2: preferences.language \"klingon\" is not a language torrential knows; use a form like hi or Hindi",
+            ),
+            (
                 "preferences:\n  speakers: 5.1\n",
-                "line 2: unknown field `speakers`, expected one of screen, max_size, playback",
+                "line 2: unknown field `speakers`, expected one of screen, max_size, playback, language",
             ),
         ];
         for (text, expected) in cases {
@@ -1017,8 +1035,12 @@ sources:
         }
     }
 
-    const LAPTOP: Preferences =
-        Preferences { screen: Some(Screen::Laptop), max_size: Some(2_000_000_000), playback: Some(Playback::H264) };
+    const LAPTOP: Preferences = Preferences {
+        screen: Some(Screen::Laptop),
+        max_size: Some(2_000_000_000),
+        playback: Some(Playback::H264),
+        language: None,
+    };
 
     #[test]
     fn setup_replaces_only_the_preferences_block_and_keeps_comments() {

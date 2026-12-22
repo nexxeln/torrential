@@ -5,9 +5,13 @@ use crate::state::Edit;
 
 use super::*;
 
-const TV_4K: Preferences = Preferences { screen: Some(Screen::Tv4k), max_size: None, playback: None };
-const LAPTOP: Preferences =
-    Preferences { screen: Some(Screen::Laptop), max_size: Some(8_000_000_000), playback: Some(Playback::H264) };
+const TV_4K: Preferences = Preferences { screen: Some(Screen::Tv4k), max_size: None, playback: None, language: None };
+const LAPTOP: Preferences = Preferences {
+    screen: Some(Screen::Laptop),
+    max_size: Some(8_000_000_000),
+    playback: Some(Playback::H264),
+    language: None,
+};
 
 fn searched_with(preferences: Preferences) -> State {
     let mut state = with_downloads((100, 30));
@@ -197,8 +201,12 @@ fn a_failed_save_says_why_and_searches_nothing() {
 
 #[test]
 fn the_saved_toast_names_the_changes_that_fit_beside_the_first_hint() {
-    let every =
-        Preferences { screen: Some(Screen::Tv4k), max_size: Some(20_000_000_000), playback: Some(Playback::H264) };
+    let every = Preferences {
+        screen: Some(Screen::Tv4k),
+        max_size: Some(20_000_000_000),
+        playback: Some(Playback::H264),
+        language: None,
+    };
     let toast = |size: (u16, u16), to: Preferences| {
         let mut state = app(size);
         let made = Edit { from: Preferences::default(), to };

@@ -57,11 +57,14 @@ interface Props {
   audioTracks: AudioTrack[];
   audio: number | null;
   onAudio: (stream: number) => void;
+  /** The source that plays in a few words, or null for a video with none to switch to. */
+  source: string | null;
+  onSources: () => void;
   speed: number;
   onSpeed: (speed: number) => void;
 }
 
-/** The player's settings: subtitles and their timing and look, the audio track, and the speed. */
+/** The player's settings: subtitles and their timing and look, the audio track, the way to its other sources, and the speed. */
 export function Settings(props: Props) {
   const { path, onOpen, onClose, subtitles, audioTracks } = props;
   const page = path.at(-1)!;
@@ -101,6 +104,7 @@ export function Settings(props: Props) {
               onOpen={() => onOpen("audio")}
             />
           )}
+          {props.source !== null && <MenuLink label="Source" value={props.source} onOpen={props.onSources} />}
           <MenuLink label="Speed" value={props.speed === 1 ? "Normal" : `${props.speed}×`} onOpen={() => onOpen("speed")} />
           <MenuLink label="Subtitle style" onOpen={() => onOpen("style")} />
         </Menu>

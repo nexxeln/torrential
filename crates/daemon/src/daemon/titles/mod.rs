@@ -15,8 +15,8 @@ use torrential_core::protocol::{Continue, Home, TitlePage, TitleSources};
 use torrential_core::title::{Wanted, season_episodes, title_name};
 use torrential_core::watching::{next, play_target};
 use torrential_core::{
-    Category, EpisodeInfo, Error, ErrorCode, HexPrefix, Job, Kind, Next, Player, Preferences, Profile, Quality,
-    Release, ReleaseId, SearchQuery, Skip, TitleDetails, TitleId, TorrentId, VideoRef,
+    Category, EpisodeInfo, Error, ErrorCode, HexPrefix, Job, Kind, Language, Next, Player, Preferences, Profile,
+    Quality, Release, ReleaseId, SearchQuery, Skip, Spoken, TitleDetails, TitleId, TorrentId, VideoRef,
 };
 
 use super::ctx::Ctx;
@@ -29,6 +29,13 @@ use catalog_port::CatalogPort;
 const FAILED_FOR: Duration = Duration::from_secs(6 * 60 * 60);
 /// Ranked releases a play looks at. The rest rarely play better than these.
 const MOST_CONSIDERED: usize = 12;
+/// A play waits this long at most for the languages its title was made in, and goes on without
+/// them.
+const LANGUAGES_WITHIN: Duration = Duration::from_secs(3);
+/// A play from a download here, which waits for no search, waits only this long.
+const LANGUAGES_AT_ONCE: Duration = Duration::from_secs(1);
+/// How long a title's page looks them up in the background, so the play it leads to has them.
+const LANGUAGES_AHEAD: Duration = Duration::from_secs(10);
 /// Titles listed under Continue on the home screens.
 const CONTINUE_MOST: usize = 20;
 
@@ -88,7 +95,9 @@ impl Titles {
     /// place of the release of `ranked` it was found as. A download on this machine goes ahead of a
     /// release that is not, when `player` reuses it with `ffmpeg` there or not. Any other download
     /// that holds it comes after the top of `ranked`. A release that failed lately goes last, with
-    /// why. Releases ranked below the top rarely play better, so neither shows them.
+    /// why. Of the downloads, the one the person last watched it from leads, so a source they
+    /// switched to plays the next time too. Releases ranked below the top rarely play better, so
+    /// neither shows them.
     pub fn line(
         &self,
         jobs: &[Job],
@@ -104,9 +113,17 @@ impl Titles {
             matches!(release.id, ReleaseId::Torrent(id) if here.contains(&id))
                 && player.reuses(Quality::parse(&release.name), ffmpeg)
         };
+        let watched = self.shelf.watched(&video.title).unwrap_or_default();
+        let last = watched.iter().find(|watched| watched.video == *video).and_then(|watched| watched.release);
+        let watched_last = |job: &Job| {
+            let found_as = job.title.as_ref().and_then(|link| link.release);
+            last.is_some_and(|last| last == ReleaseId::Torrent(job.id) || found_as == Some(last))
+        };
+        let (watched_last, others): (Vec<&Job>, Vec<&Job>) = jobs.iter().partition(|job| watched_last(job));
         let mut found_as = HashSet::new();
-        let held: Vec<Release> = jobs
-            .iter()
+        let held: Vec<Release> = watched_last
+            .into_iter()
+            .chain(others)
             .filter_map(|job| {
                 let (release, found) = holding(job, video, &ranked)?;
                 found_as.extend(found);
@@ -148,10 +165,13 @@ impl Titles {
         preferences: Preferences,
         player: Player,
     ) -> Result<SearchQuery, Error> {
-        let (namesakes, anime) =
-            tokio::join!(self.catalog.namesakes(&title.details.card), self.catalog.anime(&title.details));
+        let (namesakes, anime, languages) = tokio::join!(
+            self.catalog.namesakes(&title.details.card),
+            self.catalog.anime(&title.details),
+            self.catalog.languages(&title.details, LANGUAGES_WITHIN)
+        );
         let wanted = Wanted::of(&title.details, &namesakes?, title.video.episode)?;
-        let wanted = Wanted { anime: anime.is_some(), aliases: anime.unwrap_or_default(), ..wanted };
+        let wanted = Wanted { anime: anime.is_some(), aliases: anime.unwrap_or_default(), languages, ..wanted };
         let text = wanted.queries().into_iter().next().unwrap_or_else(|| wanted.name.clone());
         Ok(SearchQuery {
             category: Some(Category::Video),
@@ -159,6 +179,15 @@ impl Titles {
             wanted: Some(wanted),
             ..SearchQuery::new(text)
         })
+    }
+
+    /// The languages `title`'s audio should be in, best first: the one the person chose, then those
+    /// it was made in. A search for it has them by now, and a play without one waits a second at
+    /// most.
+    pub async fn hears(&self, title: &Resolved, preferences: Preferences) -> Vec<Language> {
+        let original = self.catalog.languages(&title.details, LANGUAGES_AT_ONCE).await;
+        let chosen = preferences.language;
+        chosen.into_iter().chain(original.into_iter().filter(|language| chosen != Some(*language))).collect()
     }
 }
 
@@ -186,9 +215,11 @@ fn holding(job: &Job, video: &VideoRef, ranked: &[Release]) -> Option<(Release, 
         let release = Release { id, size: job.progress.size, span: Some(link.span), failed: None, ..found.clone() };
         return Some((release, Some(found.id)));
     }
+    let name = job.name.clone().unwrap_or_else(|| job.id.to_hex());
     let release = Release {
         id,
-        name: job.name.clone().unwrap_or_else(|| job.id.to_hex()),
+        spoken: Some(Spoken::named_in(&name, &[])),
+        name,
         size: job.progress.size,
         seeders: None,
         leechers: None,
@@ -241,6 +272,10 @@ pub(super) async fn title_page(ctx: &Ctx, id: TitleId) -> Result<TitlePage, Erro
     let now = torrential_core::time::now();
     let details = ctx.titles.catalog.title(&id).await?;
     let watched = ctx.titles.shelf.watched(&id)?;
+    tokio::spawn({
+        let (catalog, details) = (ctx.titles.catalog.clone(), details.clone());
+        async move { catalog.languages(&details, LANGUAGES_AHEAD).await }
+    });
     let jobs = ctx.owner.ask(|reply| Command::Status { refs: Vec::new(), reply }).await?;
     Ok(TitlePage {
         next: next(&details, &watched, now),
@@ -356,6 +391,7 @@ mod tests {
             info_url: None,
             span: None,
             swarm: None,
+            spoken: None,
             failed: None,
         };
         let film = TitleLink { title: "tt0063350".parse().unwrap(), span: Span::Film, release: None };
@@ -414,6 +450,7 @@ mod tests {
             info_url: None,
             span: Some(Span::Film),
             swarm: None,
+            spoken: None,
             failed: None,
         };
         let by_link = ReleaseId::Locator(torrential_core::LocatorId::from_bytes([5; 20]));

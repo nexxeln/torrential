@@ -17,6 +17,8 @@ export type Command =
   /** Seconds later. Negative is earlier. */
   | { kind: "subtitleDelay"; seconds: number }
   | { kind: "audio" }
+  /** The list of other sources to switch to. */
+  | { kind: "sources" }
   | { kind: "stats" }
   | { kind: "shortcuts" }
   /** Shows the controls with focus on the timeline, for a remote that has no other way to reach them. */
@@ -41,6 +43,7 @@ export const SHORTCUTS: { title: string; keys: Key[] }[] = [
       { keys: "<  >", does: "Slower or faster" },
       { keys: "Page Up  Page Down", does: "Previous or next chapter" },
       { keys: "P  N", does: "Previous or next video in the torrent" },
+      { keys: "S", does: "Switch to another source" },
     ],
   },
   {
@@ -74,6 +77,7 @@ const LETTERS: Record<string, Command | ((shift: boolean) => Command)> = {
   c: { kind: "subtitles" },
   a: { kind: "audio" },
   i: { kind: "stats" },
+  s: { kind: "sources" },
   n: { kind: "file", direction: 1 },
   p: { kind: "file", direction: -1 },
   g: (shift) => ({ kind: "subtitleDelay", seconds: shift ? -0.5 : -0.1 }),

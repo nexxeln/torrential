@@ -10,6 +10,7 @@ mod xml;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ use super::downloads;
 use super::media;
 use super::names::Names;
 use super::owner::plays::Destination;
-use super::owner::{Command, MetaTarget};
+use super::owner::{Command, Lease, MetaTarget, StreamFile};
 use super::playing::Open;
 use super::titles;
 use super::titles::attempt::{self, Outcome, PlayTitle, Played};
@@ -60,6 +61,14 @@ const LOST_AFTER: Duration = Duration::from_secs(15);
 const FAILING_FOR: Duration = Duration::from_secs(60);
 /// How long an ended cast stays listed, so whoever started it can see how it ended.
 const ENDED_KEPT: Duration = Duration::from_secs(60);
+/// How long a TV may take to start playing a source the person switched to, before the source it
+/// played goes back on. Its first bytes are in by then.
+const SWITCH_WITHIN: Duration = Duration::from_secs(45);
+/// How long a TV that says it stopped may still be about to start the source it was switched to.
+const SWITCH_STOPPED_FOR: Duration = Duration::from_secs(8);
+/// How long a TV plays a source it was switched to before the one it played is let go. A TV that
+/// cannot decode a file may show a second of it.
+const SWITCHED_AFTER: Duration = Duration::from_secs(5);
 /// How long the engine waits to be reachable on the home network before it gives up on a cast.
 const REACHABLE_WITHIN: Duration = Duration::from_secs(5);
 /// Where the engine answers with its word, for anyone who asks.
@@ -145,6 +154,9 @@ struct Entry {
 
 enum Control {
     Act(CastAction, oneshot::Sender<Result<Cast, Error>>),
+    /// Find this source of the video, and play it from where the TV is once it starts. `None`
+    /// stops looking and plays on.
+    Switch(Option<ReleaseId>, oneshot::Sender<Result<Cast, Error>>),
     /// Another cast takes the TV: keep the position, and end without stopping the TV.
     Leave,
 }
@@ -279,6 +291,8 @@ impl Casts {
             duration: None,
             volume: None,
             started_at: now(),
+            switching: None,
+            switch_error: None,
         };
         let (view_tx, view) = watch::channel(cast);
         let (steps_tx, steps) = broadcast::channel(64);
@@ -302,6 +316,27 @@ impl Casts {
     /// Asks the cast on the TV `tv` names, or the only cast playing, to pause, resume, seek, stop,
     /// or set the volume, and returns it after.
     pub async fn control(&self, tv: Option<&str>, action: CastAction) -> Result<Cast, Error> {
+        self.tell(tv, |reply| Control::Act(action, reply)).await
+    }
+
+    /// Switches the film or episode on the TV `tv` names, or the only cast playing, to `source`,
+    /// from where it is. It plays on until the new source starts, and goes back on when the TV does
+    /// not play the new one. `None` gives up a switch under way. `Cast::switching` and
+    /// `Cast::switch_error` say how it goes.
+    pub async fn switch(&self, tv: Option<&str>, source: Option<ReleaseId>) -> Result<Cast, Error> {
+        self.tell(tv, |reply| Control::Switch(source, reply)).await
+    }
+
+    /// The TV with this ID.
+    pub fn tv(&self, id: &str) -> Result<Tv, Error> {
+        self.choose(Some(id)).map(|renderer| renderer.tv.clone())
+    }
+
+    async fn tell(
+        &self,
+        tv: Option<&str>,
+        message: impl FnOnce(oneshot::Sender<Result<Cast, Error>>) -> Control,
+    ) -> Result<Cast, Error> {
         let control = {
             let state = self.state();
             let live: Vec<&Entry> = state.casts.values().filter(|entry| !entry.view.borrow().ended()).collect();
@@ -348,7 +383,7 @@ impl Casts {
             chosen.control.clone()
         };
         let (reply, answer) = oneshot::channel();
-        control.send(Control::Act(action, reply)).map_err(|_| nothing_plays())?;
+        control.send(message(reply)).map_err(|_| nothing_plays())?;
         answer.await.map_err(|_| nothing_plays())?
     }
 
@@ -442,6 +477,12 @@ async fn renderer(http: &reqwest::Client, heard: &Heard) -> Option<Renderer> {
     Some(Renderer::new(description, heard.from.to_string(), sink))
 }
 
+/// Who a title play for `tv` ranks for. A TV says what it decodes but not its screen, and 1080p
+/// plays well on any TV.
+pub fn player(tv: &Tv) -> Player {
+    Player::Device(Viewer { screen: Resolution::P1080, playback: tv.decodes, decoders: None })
+}
+
 struct Found {
     id: TorrentId,
     file: u32,
@@ -451,10 +492,30 @@ struct Found {
     name: String,
     video: Option<VideoRef>,
     release: Option<ReleaseId>,
-    /// Seconds.
+    /// Seconds, or `None` for the top.
     start_at: Option<f64>,
     subtitle: Option<(u32, String)>,
 }
+
+/// How the TV's play of one source ended.
+enum Left {
+    /// The cast is over.
+    Over,
+    /// The person switched to this source.
+    For(Box<Found>),
+    /// The person gave up the switch to this source before the TV showed that it plays.
+    Back,
+}
+
+/// The source a switch goes back to until the TV plays the new one. It counts as streamed until
+/// then, so its download stays in the plays folder.
+struct Before {
+    found: Box<Found>,
+    streaming: (StreamFile, Lease),
+}
+
+/// The source a switch looks for, until it starts.
+type Finding = Pin<Box<dyn Future<Output = Result<Found, Error>> + Send>>;
 
 struct Run {
     ctx: Arc<Ctx>,
@@ -483,17 +544,7 @@ impl Run {
         let error = match found {
             None => None,
             Some(Err(error)) => Some(error),
-            Some(Ok(found)) => {
-                self.view.send_modify(|cast| {
-                    cast.name = found.name.clone();
-                    cast.video = found.video.clone();
-                    cast.download = Some(found.id.to_hex());
-                    cast.file = Some(found.file);
-                    cast.subtitle = found.subtitle.as_ref().map(|(_, path)| path.clone());
-                    cast.state = CastState::Loading;
-                });
-                self.play(&found, &mut control).await.err()
-            }
+            Some(Ok(found)) => self.play_all(found, &mut control).await.err(),
         };
         if let Some(error) = &error {
             log(&format!("the cast to {} ended: {error}", self.tv.tv.name));
@@ -504,23 +555,101 @@ impl Run {
             ended(before).await;
         }
         drop(playing);
-        self.view.send_modify(|cast| cast.state = CastState::Ended { error });
+        self.view.send_modify(|cast| {
+            cast.state = CastState::Ended { error };
+            cast.switching = None;
+        });
         drop(control);
         tokio::time::sleep(ENDED_KEPT).await;
         self.ctx.casts.forget(&self.tv.tv.id, self.id);
     }
 
-    /// Sends the file to the TV and follows it until the cast ends.
-    async fn play(&self, found: &Found, control: &mut mpsc::UnboundedReceiver<Control>) -> Result<(), Error> {
+    /// Plays `found` on the TV, and then each source the person switches to, until the cast ends. A
+    /// source the TV does not play gives way to the one it played before.
+    async fn play_all(&self, found: Found, control: &mut mpsc::UnboundedReceiver<Control>) -> Result<(), Error> {
+        let mut found = Box::new(found);
+        let mut before: Option<Before> = None;
+        // The stream of the source gone back to, which never ends in between.
+        let mut resumed = None;
+        loop {
+            self.view.send_modify(|cast| {
+                cast.name = found.name.clone();
+                cast.video = found.video.clone();
+                cast.download = Some(found.id.to_hex());
+                cast.file = Some(found.file);
+                cast.subtitle = found.subtitle.as_ref().map(|(_, path)| path.clone());
+                cast.state = CastState::Loading;
+            });
+            // A TV asks for the file a range at a time and holds nothing open while it pauses, so the
+            // cast streams the file until it ends, which keeps its download in the plays folder.
+            let (id, index) = (found.id, found.file);
+            let streaming = match resumed.take() {
+                Some(streaming) => Ok(streaming),
+                None => self.ctx.owner.ask(|reply| Command::Stream { id, index, reply }).await,
+            };
+            let (streaming, played) = match streaming {
+                Ok(streaming) => (Some(streaming), self.play(&found, &mut before, control).await),
+                Err(error) => (None, Err(error)),
+            };
+            match played {
+                Ok(Left::Over) => return Ok(()),
+                Ok(Left::For(next)) => {
+                    let left = std::mem::replace(&mut found, next);
+                    found.start_at = self.place();
+                    match &mut before {
+                        // The TV never showed that it plays the source left, so the one before it
+                        // stays the one to go back to.
+                        Some(before) => {
+                            before.found.start_at = self.place();
+                            self.ctx.owner.tell(Command::LetGo { id: left.id });
+                        }
+                        None => {
+                            before = streaming.map(|streaming| Before {
+                                found: Box::new(Found { start_at: self.place(), ..*left }),
+                                streaming,
+                            });
+                        }
+                    }
+                }
+                Ok(Left::Back) => {
+                    let Some(back) = before.take() else { return Ok(()) };
+                    self.ctx.owner.tell(Command::LetGo { id: found.id });
+                    found = Box::new(Found { start_at: self.place(), ..*back.found });
+                    resumed = Some(back.streaming);
+                }
+                Err(error) => {
+                    let Some(back) = before.take() else { return Err(error) };
+                    log(&format!("{} goes back to the source before, for {error}", self.tv.tv.name));
+                    self.ctx.owner.tell(Command::LetGo { id: found.id });
+                    self.view.send_modify(|cast| {
+                        cast.switching = None;
+                        cast.switch_error = Some(error);
+                    });
+                    found = back.found;
+                    resumed = Some(back.streaming);
+                }
+            }
+        }
+    }
+
+    /// Where the cast is, for a source that takes over from another.
+    fn place(&self) -> Option<f64> {
+        self.view.borrow().position.filter(|at| *at >= 1.0)
+    }
+
+    /// Sends the file to the TV and follows it until the cast ends, or the person switches to
+    /// another source. `before` is the source this one took over from, until the TV plays this one.
+    async fn play(
+        &self,
+        found: &Found,
+        before: &mut Option<Before>,
+        control: &mut mpsc::UnboundedReceiver<Control>,
+    ) -> Result<Left, Error> {
         let ctx = &self.ctx;
-        // A TV asks for the file a range at a time and holds nothing open while it pauses, so the
-        // cast streams the file until it ends, which keeps its download in the plays folder.
-        let (id, index) = (found.id, found.file);
-        let _streaming = ctx.owner.ask(|reply| Command::Stream { id, index, reply }).await?;
-        if let Some(before) = self.before.clone() {
+        if let Some(cast) = self.before.clone() {
             tokio::select! {
-                () = ended(before) => {}
-                () = until_stopped(control) => return Ok(()),
+                () = ended(cast) => {}
+                () = until_stopped(control) => return Ok(Left::Over),
             }
         }
         let tv = &self.tv.tv;
@@ -555,7 +684,7 @@ impl Run {
             caption: caption_url.as_deref().zip(kind.as_deref()).map(|(url, kind)| didl::Caption { url, kind }),
         });
         self.send(&url, &metadata).await?;
-        self.follow(found, video.token(), duration, control).await
+        self.follow(found, before, video.token(), duration, control).await
     }
 
     /// Tells the TV to play `url`. A TV that refuses a new video while it plays one gets a Stop
@@ -581,24 +710,72 @@ impl Run {
     async fn follow(
         &self,
         found: &Found,
+        before: &mut Option<Before>,
         token: &str,
         known: Option<f64>,
         control: &mut mpsc::UnboundedReceiver<Control>,
-    ) -> Result<(), Error> {
+    ) -> Result<Left, Error> {
         let tv = &self.tv.tv;
         let mut contact = Contact::new(Instant::now());
         let mut saved = Instant::now();
-        let mut resume = found.start_at.filter(|at| *at > WORTH_SAVING).map(Resume::new);
+        let mut resume = found.start_at.map(Resume::new);
+        let mut finding: Option<Finding> = None;
+        // When the TV first played a source it was switched to, and since when it says it stopped.
+        let (mut switched, mut stopped): (Option<Instant>, Option<Instant>) = (None, None);
         let mut polls = 0u32;
         let mut tick = tokio::time::interval(POLL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
+                next = async { finding.as_mut().expect("only while one is looked for").await }, if finding.is_some() => {
+                    finding = None;
+                    match next {
+                        Ok(next) if next.id == found.id && next.file == found.file => {
+                            self.view.send_modify(|cast| cast.switching = None);
+                        }
+                        Ok(next) => {
+                            self.save(found);
+                            // The TV plays this source, so it is the one to go back to.
+                            if contact.played
+                                && let Some(left) = before.take()
+                                && left.found.id != next.id
+                            {
+                                self.ctx.owner.tell(Command::LetGo { id: left.found.id });
+                            }
+                            return Ok(Left::For(Box::new(next)));
+                        }
+                        Err(error) => self.view.send_modify(|cast| {
+                            cast.switching = None;
+                            cast.switch_error = Some(error);
+                        }),
+                    }
+                    continue;
+                }
                 message = control.recv() => {
-                    let Some(Control::Act(action, reply)) = message else {
-                        self.save(found);
-                        return Ok(());
+                    let (action, reply) = match message {
+                        Some(Control::Act(action, reply)) => (action, reply),
+                        Some(Control::Switch(None, reply)) if finding.is_none() && before.is_some() => {
+                            self.view.send_modify(|cast| cast.switching = None);
+                            let _ = reply.send(Ok(self.view.borrow().clone()));
+                            return Ok(Left::Back);
+                        }
+                        Some(Control::Switch(source, reply)) => {
+                            let looking = source.map(|source| self.look_for(found, source)).transpose();
+                            let _ = reply.send(looking.map(|looking| {
+                                finding = looking;
+                                self.view.send_modify(|cast| {
+                                    cast.switching = source;
+                                    cast.switch_error = None;
+                                });
+                                self.view.borrow().clone()
+                            }));
+                            continue;
+                        }
+                        Some(Control::Leave) | None => {
+                            self.save(found);
+                            return Ok(Left::Over);
+                        }
                     };
                     let done = self.act(action).await;
                     if matches!(action, CastAction::Seek { .. }) && done.is_ok() {
@@ -617,7 +794,7 @@ impl Run {
                     }
                     let _ = reply.send(done.map(|()| self.view.borrow().clone()));
                     if stop {
-                        return Ok(());
+                        return Ok(Left::Over);
                     }
                     continue;
                 }
@@ -633,6 +810,15 @@ impl Run {
                 match transport {
                     Transport::Playing | Transport::Paused if !elsewhere => {
                         contact.played = true;
+                        stopped = None;
+                        if before.is_some() && finding.is_none() {
+                            self.view.send_modify(|cast| cast.switching = None);
+                        }
+                        if now.duration_since(*switched.get_or_insert(now)) >= SWITCHED_AFTER
+                            && let Some(left) = before.take()
+                        {
+                            self.ctx.owner.tell(Command::LetGo { id: left.found.id });
+                        }
                         let paused = transport == Transport::Paused;
                         if !paused && self.view.borrow().state == CastState::Paused {
                             self.start(found);
@@ -656,14 +842,24 @@ impl Run {
                     }
                     _ if contact.played && elsewhere => {
                         self.save(found);
-                        return Ok(());
+                        return Ok(Left::Over);
                     }
-                    Transport::Stopped if contact.played => {
+                    Transport::Stopped if contact.played && before.is_none() => {
                         self.save(found);
-                        return Ok(());
+                        return Ok(Left::Over);
+                    }
+                    Transport::Stopped
+                        if before.is_some()
+                            && (contact.played
+                                || now.duration_since(*stopped.get_or_insert(now)) >= SWITCH_STOPPED_FOR) =>
+                    {
+                        return Err(unplayed(&tv.name));
                     }
                     _ => {}
                 }
+            }
+            if before.is_some() && !contact.played && now.duration_since(contact.started) >= SWITCH_WITHIN {
+                return Err(unplayed(&tv.name));
             }
             if let Some(error) = contact.lost(now, &tv.name) {
                 self.save(found);
@@ -674,6 +870,18 @@ impl Run {
                 saved = Instant::now();
             }
         }
+    }
+
+    /// Looks for `source` of the film or episode `found` is, while the TV plays on.
+    fn look_for(&self, found: &Found, source: ReleaseId) -> Result<Finding, Error> {
+        let Some(video) = found.video.clone() else {
+            return Err(Error::new(ErrorCode::Usage, format!("{} is not a film or an episode", found.name)));
+        };
+        let (ctx, tv) = (self.ctx.clone(), self.tv.clone());
+        Ok(Box::pin(async move {
+            let picked = pick(&ctx, &tv, &video, Some(source), |_| {}).await?;
+            describe(&ctx, picked, None).await
+        }))
     }
 
     async fn act(&self, action: CastAction) -> Result<(), Error> {
@@ -809,11 +1017,12 @@ impl Resume {
         Self { at, seek: Seek::Due(RESUME_TRIES) }
     }
 
-    /// Whether the TV, at `position` at `now`, is done resuming: it got there, or it took the seek
-    /// `RESUME_WITHIN` ago and is still not there.
+    /// Whether the TV, at `position` at `now`, is done resuming: it took the seek and got there, or
+    /// it took it `RESUME_WITHIN` ago and is still not there. Before the seek, a TV that is there
+    /// already says where it was in the source it played before.
     fn over(&self, position: Option<f64>, now: Instant) -> bool {
-        position.is_some_and(|position| position >= self.at)
-            || matches!(self.seek, Seek::Taken(at) if now.saturating_duration_since(at) >= RESUME_WITHIN)
+        let Seek::Taken(taken) = self.seek else { return false };
+        position.is_some_and(|position| position >= self.at) || now.saturating_duration_since(taken) >= RESUME_WITHIN
     }
 }
 
@@ -911,6 +1120,12 @@ impl Polled {
     }
 }
 
+/// Why a source the person switched to gives way to the one before.
+fn unplayed(tv: &str) -> Error {
+    Error::new(ErrorCode::FetchFailed, format!("{tv} took the new source but did not play it"))
+        .with_hint("choose another source")
+}
+
 /// Returns once the cast `view` follows has ended, and can send its TV nothing more.
 async fn ended(mut view: watch::Receiver<Cast>) {
     let _ = view.wait_for(Cast::ended).await;
@@ -928,10 +1143,25 @@ async fn until_stopped(control: &mut mpsc::UnboundedReceiver<Control>) {
                 let _ = reply.send(Err(Error::new(ErrorCode::Usage, "the cast has not reached the TV yet")
                     .with_hint("wait until it plays, or stop it")));
             }
+            Control::Switch(_, reply) => {
+                let _ = reply.send(Err(Error::new(ErrorCode::Usage, "the cast has not reached the TV yet")
+                    .with_hint("wait until it plays, or stop it")));
+            }
             Control::Leave => return,
         }
     }
     std::future::pending().await
+}
+
+/// A download and its file that plays, before its file list is read.
+struct Picked {
+    id: TorrentId,
+    file: u32,
+    name: String,
+    video: Option<VideoRef>,
+    release: Option<ReleaseId>,
+    /// Where the person stopped it.
+    resume_at: Option<f64>,
 }
 
 /// The download and file to play: the first source of a title that starts, or a torrent's video.
@@ -942,7 +1172,7 @@ async fn find(
     steps: &broadcast::Sender<AttemptEvent>,
     view: &watch::Sender<Cast>,
 ) -> Result<Found, Error> {
-    let (id, file, name, video, release, resume_at) = match &request.target {
+    let picked = match &request.target {
         Target::Title(video) => {
             let pin = match &request.source {
                 Some(prefix) => {
@@ -958,29 +1188,13 @@ async fn find(
                 }
                 None => None,
             };
-            let ask = PlayTitle {
-                video: video.clone(),
-                pin,
-                replace: None,
-                // A TV says what it decodes but not its screen, and 1080p plays well on any TV.
-                player: Player::Device(Viewer { screen: Resolution::P1080, playback: tv.tv.decodes, decoders: None }),
-                plays: Plays::tv(&tv.tv),
-                to: Destination::Plays,
-            };
-            let outcome = attempt::run(ctx, ask, |step| {
+            pick(ctx, tv, video, pin, |step| {
                 if let AttemptEvent::Resolved { title, video, .. } = &step {
                     view.send_modify(|cast| cast.name = title_name(title, video.episode));
                 }
                 let _ = steps.send(step);
             })
-            .await;
-            match outcome {
-                Outcome::Played(played) => {
-                    let Played { name, video, release, job, file, resume_at, .. } = *played;
-                    (job, file, name, Some(video), Some(release.id), resume_at)
-                }
-                Outcome::Failed { error, .. } => return Err(error),
-            }
+            .await?
         }
         target => {
             let deadline = std::time::Instant::now() + METADATA_WAIT;
@@ -1005,9 +1219,42 @@ async fn find(
                     .map_or_else(|_| file_name(&path), |details| title_name(&details.card, video.episode)),
                 None => file_name(&path),
             };
-            (job.id, playable.video, name, video, release, resume_at)
+            Picked { id: job.id, file: playable.video, name, video, release, resume_at }
         }
     };
+    let resume_at = request.start_at.or(picked.resume_at).filter(|at| *at > WORTH_SAVING);
+    Ok(Found { start_at: resume_at, ..describe(ctx, picked, request.subtitle).await? })
+}
+
+/// The first source of `video` that starts and that `tv` plays, or the one `pin` names.
+async fn pick(
+    ctx: &Ctx,
+    tv: &Renderer,
+    video: &VideoRef,
+    pin: Option<ReleaseId>,
+    report: impl FnMut(AttemptEvent) + Send,
+) -> Result<Picked, Error> {
+    let ask = PlayTitle {
+        video: video.clone(),
+        pin,
+        replace: None,
+        leaving: None,
+        player: player(&tv.tv),
+        plays: Plays::tv(&tv.tv),
+        to: Destination::Plays,
+    };
+    match attempt::run(ctx, ask, report).await {
+        Outcome::Played(played) => {
+            let Played { name, video, release, job, file, resume_at, .. } = *played;
+            Ok(Picked { id: job, file, name, video: Some(video), release: Some(release.id), resume_at })
+        }
+        Outcome::Failed { error, .. } => Err(error),
+    }
+}
+
+/// `picked` with what its file list says, to play from the top with the `subtitle` file, if any.
+async fn describe(ctx: &Ctx, picked: Picked, subtitle: Option<u32>) -> Result<Found, Error> {
+    let Picked { id, file, name, video, release, .. } = picked;
     let info = downloads::metadata(ctx, MetaTarget::Job(id), std::time::Instant::now() + METADATA_WAIT).await?;
     let entry = info
         .metainfo
@@ -1015,7 +1262,7 @@ async fn find(
         .get(file as usize)
         .ok_or_else(|| Error::internal(format!("the download has no file {file}")))?;
     let path = sanitize(&entry.path);
-    let subtitle = match request.subtitle {
+    let subtitle = match subtitle {
         None => None,
         Some(index) => {
             let playable = downloads::choose(&info.metainfo, Some(file))?;
@@ -1032,17 +1279,7 @@ async fn find(
             Some((index, sanitize(&info.metainfo.files[index as usize].path)))
         }
     };
-    Ok(Found {
-        id,
-        file,
-        size: entry.size,
-        path,
-        name,
-        video,
-        release,
-        start_at: request.start_at.or(resume_at),
-        subtitle,
-    })
+    Ok(Found { id, file, size: entry.size, path, name, video, release, start_at: None, subtitle })
 }
 
 /// The film or episode a download made by playing a title holds, if it holds just one.

@@ -237,6 +237,7 @@ impl Iso {
             info_url: None,
             span: None,
             swarm: None,
+            spoken: None,
             failed: None,
         }
     }
@@ -277,6 +278,7 @@ pub fn search(now: i64) -> Search {
             info_url: archive.then(|| format!("https://archive.org/details/{}", t.name)),
             span: None,
             swarm: None,
+            spoken: None,
             failed: None,
         });
     }

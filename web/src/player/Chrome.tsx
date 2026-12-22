@@ -296,6 +296,8 @@ interface ProblemProps {
   children?: ReactNode;
   /** The command that fixes it, shown to copy. */
   fix?: string;
+  /** Opens the list of other sources, for a title that has them. */
+  onSources?: (() => void) | null;
   /** Another way out, under the fix. */
   note?: ReactNode;
   onRetry: () => void;
@@ -305,7 +307,7 @@ interface ProblemProps {
 }
 
 /** Playback cannot go on. Says why in the engine's words, and what to do. */
-export function Problem({ title, error, children, fix, note, onRetry, onBack, back = "Back to search" }: ProblemProps) {
+export function Problem({ title, error, children, fix, note, onSources, onRetry, onBack, back = "Back to search" }: ProblemProps) {
   return (
     <div role="alert" className="absolute inset-0 flex flex-col items-center justify-center gap-5 bg-black/70 p-6 text-center">
       <div className="flex max-w-[52ch] flex-col gap-2">
@@ -324,6 +326,7 @@ export function Problem({ title, error, children, fix, note, onRetry, onBack, ba
         <Button variant="primary" autoFocus={isTv()} onClick={onRetry}>
           Try again
         </Button>
+        {onSources && <Button onClick={onSources}>Other sources</Button>}
         <Button onClick={onBack}>{back}</Button>
       </div>
     </div>

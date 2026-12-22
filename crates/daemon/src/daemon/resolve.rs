@@ -113,6 +113,7 @@ mod tests {
             info_url: None,
             span: None,
             swarm: None,
+            spoken: None,
             failed: None,
         }
     }

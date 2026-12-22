@@ -27,6 +27,8 @@ export function useVideoSession<P, S extends { play: PlayInfo }>(
   first: P,
   begin: (signal: AbortSignal, report: (progress: P) => void) => Promise<Begun<P, S>>,
   deps: DependencyList,
+  /** The languages to hear what started in, best first. */
+  languages: (started: S) => string[] = () => [],
 ): Session<P, S> {
   const [session, setSession] = useState<Session<P, S>>({ stage: "starting", progress: first });
 
@@ -46,7 +48,7 @@ export function useVideoSession<P, S extends { play: PlayInfo }>(
       started = ready;
       setSession({ stage: "reading", progress, started: ready, ffmpeg: null });
       const fetching = (ffmpeg: Fetching) => setSession({ stage: "reading", progress, started: ready, ffmpeg });
-      const media = await readMedia(ready.play.id, ready.play.video.index, stop.signal, fetching);
+      const media = await readMedia(ready.play.id, ready.play.video.index, stop.signal, fetching, languages(ready));
       setSession({ stage: "ready", progress, started: ready, media });
     })().catch((thrown) => {
       if (!stop.signal.aborted) setSession({ stage: "failed", progress, error: asApiError(thrown), started });

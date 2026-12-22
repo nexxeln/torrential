@@ -171,6 +171,7 @@ impl Edit {
             screen: row(self.from.screen, self.to.screen, current.screen),
             max_size: row(self.from.max_size, self.to.max_size, current.max_size),
             playback: row(self.from.playback, self.to.playback, current.playback),
+            language: current.language,
         }
     }
 

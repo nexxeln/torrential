@@ -31,6 +31,8 @@ export type RecoveryEvent =
   | { type: "playing" }
   /** The engine found no other source that plays. */
   | { type: "failed"; error: ApiError }
+  /** The person chose another source themselves. */
+  | { type: "chosen" }
   /** The person asks to look for another source again. */
   | { type: "retry"; now: number };
 
@@ -64,6 +66,8 @@ export function recover(state: Recovery, event: RecoveryEvent): Recovery {
       return state.kind === "switching" ? WATCHING : state;
     case "failed":
       return state.kind === "switching" ? { kind: "exhausted", error: event.error } : state;
+    case "chosen":
+      return WATCHING;
     case "retry":
       return state.kind === "exhausted" ? { kind: "suspect", since: event.now } : state;
   }

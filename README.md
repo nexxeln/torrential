@@ -73,7 +73,7 @@ tv.example.com {
 torrential web
 ```
 
-Search by name. Each film or show is one card, not a list of torrents. Press Play. torrential picks the torrent that suits your language and the screen you watch on, and moves to the next one if it does not start. While you watch, the film gets the bandwidth before other downloads.
+Search by name. Each film or show is one card, not a list of torrents. Press Play. torrential picks a torrent in the language the film or show was made in that suits the screen you watch on, and moves to the next one if it does not start. To change it while you watch, on this screen or on a TV, choose Switch source: the new one goes on from the same place. While you watch, the film gets the bandwidth before other downloads.
 
 What you play goes to a folder that only torrential uses, capped at 20 GiB. When it fills, torrential deletes the plays you watched longest ago, but never the film you watched last or a title you saved. When you remove a download you started yourself, its files go to the Trash, or the Recycle Bin on Windows.
 
@@ -141,7 +141,7 @@ The skill teaches Claude Code, Codex, Gemini CLI, Cursor, and other agents to us
 
 ## Settings
 
-`torrential setup` shows the screen and language torrential found on your computer and lets you change them. Film and show details come from Cinemeta and IMDb. An anime's other names, such as its romaji title, come from AniList, so releases named that way are found. Set everything else in `~/.config/torrential/config.yaml`, or `%LOCALAPPDATA%\torrential\config\config.yaml` on Windows:
+`torrential setup` shows the screen torrential found on your computer and lets you change it. Films and shows play in the language they were made in. To always get another one when a source has it, run `torrential setup --language hindi`. Film and show details come from Cinemeta and IMDb, and the language each was made in comes from Wikidata, which is asked by the title's IMDb ID. An anime's other names, such as its romaji title, come from AniList, so releases named that way are found. Set everything else in `~/.config/torrential/config.yaml`, or `%LOCALAPPDATA%\torrential\config\config.yaml` on Windows:
 
 ```yaml
 downloads:

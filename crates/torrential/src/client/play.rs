@@ -198,11 +198,13 @@ pub fn open(conn: &mut Conn, player: &Player, playing: &Playing, env: &Env, path
         return Err(Error::internal("the engine streams no file to play"));
     };
     let language = torrential_daemon::machine::system_language(env);
+    let hears = playing.title.as_ref().map_or(&[][..], |title| &title.hears);
     let followed = playing.title.as_ref().filter(|_| player.says_where());
     let socket = followed.map(|_| paths.player_socket()).filter(|path| path.as_os_str().len() <= MAX_SOCKET_PATH);
     player.launch(&Launch {
         video: &video.url,
         subtitles: subtitles.iter().map(|s| s.url.as_str()).collect(),
+        audio: hears.iter().flat_map(|language| language.track_codes()).collect(),
         language: language.as_ref().map(|l| l.code()),
         title: &sanitize(&playing.name),
         start: resume_at(playing),

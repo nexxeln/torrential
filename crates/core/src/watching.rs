@@ -423,6 +423,7 @@ mod tests {
             info_url: None,
             span: Some(Span::Film),
             swarm: None,
+            spoken: None,
             failed: None,
         }
     }

@@ -20,6 +20,7 @@ use crate::error::{Error, ErrorCode};
 use crate::id::ReleaseId;
 use crate::indexer::{ApiKey, IndexerList};
 use crate::job::{Job, Selection, TorrentFile};
+use crate::language::Language;
 use crate::release::{Release, SearchQuery, SearchResult};
 use crate::target::Target;
 use crate::watching::{AttemptEvent, Next, Watched};
@@ -393,6 +394,9 @@ pub struct TitlePlayed {
     pub tried: Vec<Tried>,
     /// Seconds into the video where the person stopped, unless they finished it.
     pub resume_at: Option<f64>,
+    /// The languages its audio should be in, best first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hears: Vec<Language>,
 }
 
 /// One frame of a streamed reply: an update while the engine works, or the reply that ends it.

@@ -43,6 +43,7 @@ pub(super) fn listed(t: &fake::TorrentFile, source: &str, seeders: Option<u32>) 
         info_url: None,
         span: None,
         swarm: None,
+        spoken: None,
         failed: None,
     }
 }
@@ -187,6 +188,7 @@ impl Harness {
             video: video.parse().unwrap(),
             pin: pin.map(|t| ReleaseId::Torrent(t.info_hash.id())),
             replace,
+            leaving: None,
             player: Player::External,
             plays: torrential_core::Plays::BROWSER,
             to: Destination::Plays,
@@ -203,6 +205,7 @@ impl Harness {
             video: "tt0063350".parse().unwrap(),
             pin: pin.map(|t| ReleaseId::Torrent(t.info_hash.id())),
             replace: None,
+            leaving: None,
             player: Player::External,
             plays: torrential_core::Plays::BROWSER,
             to: Destination::Folder(None),
@@ -723,6 +726,7 @@ async fn testing(h: &Harness, source: &fake::TorrentFile) -> tokio::task::JoinHa
         video: "tt0063350".parse().unwrap(),
         pin: Some(ReleaseId::Torrent(source.info_hash.id())),
         replace: None,
+        leaving: None,
         player: Player::External,
         plays: torrential_core::Plays::BROWSER,
         to: Destination::Plays,
@@ -1154,6 +1158,39 @@ async fn replace_plays_another_source_and_then_pauses_the_one_that_stalled() {
     let states: Vec<(String, &str)> =
         h.status().await.iter().map(|j| (j.id.to_hex()[..6].to_string(), j.status.name())).collect();
     assert_eq!(states, [("a3a3a3".to_string(), "paused"), ("a4a4a4".to_string(), "downloading")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_pinned_by_the_id_it_was_found_as_plays_again_once_it_downloads_here() {
+    let film = torrent(0xe3, "night_of_the_living_dead", &[("night_of_the_living_dead.mp4", 700 * MIB)]);
+    let other = torrent(0xe4, "Night.of.the.Living.Dead.1968.720p.x264", &[("Night.1968.720p.mp4", 2 * GIB)]);
+    let url = "https://index.example/night.torrent";
+    let link = ReleaseId::Locator(LocatorId::from_bytes([0xef; 20]));
+    let by_link =
+        Release { id: link, magnet: None, torrent_url: Some(url.into()), ..listed(&film, "archive.org", None) };
+    let script = vec![fake::Source::answers("knaben", 0), fake::Source::answers("archive.org", 0)];
+    let torrents = BTreeMap::from([(url.to_string(), film.bytes())]);
+    let catalog = vec![listed(&other, "knaben", Some(40)), by_link];
+    let h = Harness::with_search(fake::Search::scripted(catalog, script, torrents));
+    h.swarm.publish(film.clone());
+    h.swarm.publish(other.clone());
+    h.swarm.set_rate(100 * MIB);
+    let play = || async {
+        let ask = PlayTitle {
+            video: "tt0063350".parse().unwrap(),
+            pin: Some(link),
+            replace: None,
+            leaving: None,
+            player: Player::External,
+            plays: torrential_core::Plays::BROWSER,
+            to: Destination::Plays,
+        };
+        let mut last = String::new();
+        attempt::run(&h.running.ctx, ask, |event| last = step(&serde_json::to_value(event).unwrap())).await;
+        last
+    };
+    assert_eq!(play().await, "playing tt0063350 e3e3e3 file 0 at null");
+    assert_eq!(play().await, "playing tt0063350 e3e3e3 file 0 at null", "listed as the download it is now");
 }
 
 #[tokio::test(flavor = "multi_thread")]

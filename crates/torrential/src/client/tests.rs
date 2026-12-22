@@ -60,6 +60,7 @@ fn release(id: ReleaseId, name: &str) -> Release {
         info_url: None,
         span: None,
         swarm: None,
+        spoken: None,
         failed: None,
     }
 }
@@ -1030,6 +1031,7 @@ fn play_shows_the_files_it_plays_and_the_runtime_once_known() {
         release: release(ReleaseId::Torrent(tid("6bc1af")), "Night of the Living Dead (1968) [DVD]"),
         tried: Vec::new(),
         resume_at: None,
+        hears: Vec::new(),
     };
     let titled = Playing { title: Some(title), ..named("Night of the Living Dead (1968)", &bare) };
     let out = [

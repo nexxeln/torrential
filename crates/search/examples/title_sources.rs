@@ -1,7 +1,7 @@
 //! Shows which releases a title's search keeps and which it drops, against the live sources.
 //! Run it to judge the matcher on real names: `cargo run --example title_sources tt0063350`.
 //! `--screen 1080p` or `--screen 2160p` and `--language en` rank as a machine with that screen
-//! and system language would.
+//! and system language would, and `--prefer hi` for a person who chose that language.
 
 use std::collections::BTreeSet;
 
@@ -16,7 +16,9 @@ const WITHIN_MS: u32 = 12_000;
 #[tokio::main]
 async fn main() {
     let (video, profile) = arguments().unwrap_or_else(|| {
-        eprintln!("usage: title_sources <tt0063350 | tt1748166:1:2> [--screen 1080p|2160p] [--language en]");
+        eprintln!(
+            "usage: title_sources <tt0063350 | tt1748166:1:2> [--screen 1080p|2160p] [--language en] [--prefer hi]"
+        );
         std::process::exit(2);
     });
     let catalog = Catalog::new(&CatalogConfig::default()).expect("a catalog");
@@ -24,7 +26,9 @@ async fn main() {
     let same = catalog.namesakes(&details.card).await.unwrap_or_default();
     let wanted = Wanted::of(&details, &same, video.episode).unwrap_or_else(|e| fail(&e.to_string()));
     let anime = catalog.anime(&details).await;
-    let wanted = Wanted { anime: anime.is_some(), aliases: anime.unwrap_or_default(), ..wanted };
+    let languages = catalog.languages(&details, std::time::Duration::from_secs(8)).await;
+    println!("made in {:?}", languages.iter().map(Language::name).collect::<Vec<_>>());
+    let wanted = Wanted { anime: anime.is_some(), aliases: anime.unwrap_or_default(), languages, ..wanted };
     println!("{} ({:?}), {:?}, queries {:?}", wanted.name, wanted.year, wanted.namesakes, wanted.queries());
     println!("ranked for {}", profile.describe());
 
@@ -103,6 +107,7 @@ fn arguments() -> Option<(VideoRef, Profile)> {
                 let language = Some(Language::from_locale(&args.next()?)?);
                 profile.detected = Some(Machine { os: Os::of_host(), display: None, arch: None, language });
             }
+            "--prefer" => profile.preferences.language = Some(Language::of(&args.next()?)?),
             text => video = Some(text.parse::<VideoRef>().ok()?),
         }
     }

@@ -98,6 +98,7 @@ fn merges_one_torrent_listed_by_two_sources() {
             info_url: Some("https://thepiratebay.org/description.php?id=1".into()),
             span: None,
             swarm: None,
+            spoken: None,
             failed: None,
         }]
     );
@@ -458,7 +459,12 @@ fn a_player_ranks_what_it_may_not_play_last() {
 
 #[test]
 fn every_preference_together_ranks_fit_then_lawful_then_screen() {
-    let laptop = Preferences { screen: Some(Screen::Laptop), max_size: Some(2 * GB), playback: Some(Playback::H264) };
+    let laptop = Preferences {
+        screen: Some(Screen::Laptop),
+        max_size: Some(2 * GB),
+        playback: Some(Playback::H264),
+        language: None,
+    };
     assert_eq!(
         ranked(Profile { preferences: laptop, ..mac() }),
         [
@@ -816,6 +822,7 @@ fn night(namesakes: Namesakes, year: u16) -> Wanted {
         absolute: None,
         aliases: Vec::new(),
         anime: false,
+        languages: Language::from_locale("en").into_iter().collect(),
     }
 }
 
@@ -1050,6 +1057,7 @@ fn friday() -> Wanted {
         absolute: None,
         aliases: Vec::new(),
         anime: false,
+        languages: Language::from_locale("en").into_iter().collect(),
     }
 }
 
@@ -1108,6 +1116,7 @@ fn sintel() -> Wanted {
         absolute: None,
         aliases: Vec::new(),
         anime: false,
+        languages: Language::from_locale("en").into_iter().collect(),
     }
 }
 
@@ -1152,6 +1161,7 @@ fn a_trailer_is_not_the_film() {
         absolute: None,
         aliases: Vec::new(),
         anime: false,
+        languages: Language::from_locale("en").into_iter().collect(),
     };
     let runs = [fresh(&knaben(), vec![video(0x87, "Trailer.Park.Boys.S01E01.720p.WEB.x264", Some(40), 500_000_000)])];
     assert_eq!(played(&boys, Profile::default(), &runs), ["Trailer.Park.Boys.S01E01.720p.WEB.x264"]);
@@ -1243,6 +1253,7 @@ fn an_episode_ranks_before_its_season_pack() {
         absolute: None,
         aliases: Vec::new(),
         anime: false,
+        languages: Language::from_locale("en").into_iter().collect(),
     };
     let runs = [fresh(
         &knaben(),
@@ -1344,4 +1355,93 @@ fn each_source_reports_once_over_a_titles_queries() {
             ("Night Of The Living Dead 1968 720p BRRip x264", &apibay[..]),
         ]
     );
+}
+
+/// The releases a play tries, best first, for a film made in `language`, or several joined by a +, with names from real
+/// listings whose title is replaced. Each comes with its seeders, and `None` is archive.org's.
+fn in_play_order<'a>(language: &str, chosen: Option<&str>, releases: &[(&'a str, Option<u32>)]) -> Vec<&'a str> {
+    let film = Wanted {
+        name: "Movie".into(),
+        year: Some(2024),
+        languages: language.split('+').filter_map(Language::of).collect(),
+        ..night(Namesakes::None, 2024)
+    };
+    let profile = Profile {
+        preferences: Preferences { language: chosen.and_then(Language::of), ..Preferences::default() },
+        ..mac()
+    };
+    let (lawful, others): (Vec<_>, Vec<_>) = (1..)
+        .zip(releases)
+        .map(|(n, (name, seeders))| video(n, name, *seeders, 2 * GB))
+        .partition(|o| o.peers.is_none());
+    let order = played(&film, profile, &[fresh(&archive(), lawful), fresh(&knaben(), others)]);
+    let given = |name: String| releases.iter().find(|(given, _)| *given == name).expect("a release given").0;
+    order.into_iter().map(given).collect()
+}
+
+#[test]
+fn a_film_plays_in_the_language_it_was_made_in_before_a_dub() {
+    let (tamil, malayalam) =
+        ("[ MS] Movie ( 2024) Tamil HDRip 1080p HEVC", "[ MS] Movie ( 2024) Malayalam HDRip 1080p HEVC");
+    let both = [(tamil, None), (malayalam, None)];
+    assert_eq!(in_play_order("ml", None, &both), [malayalam, tamil]);
+    assert_eq!(in_play_order("ta", None, &both), [tamil, malayalam]);
+    let hindi = ("Movie. 1080p Hin", Some(500));
+    assert_eq!(in_play_order("te", None, &[hindi, ("Movie (2024) 1080p WEB", Some(2))])[1], hindi.0);
+    let voiced = ("Movie 2024 English Voiceover 1080p", None);
+    assert_eq!(
+        in_play_order("ko", None, &[voiced, ("Movie 2024 1080p", Some(3))])[1],
+        voiced.0,
+        "English is a dub too"
+    );
+}
+
+#[test]
+fn a_release_that_does_not_say_its_language_comes_after_one_that_does_and_has_seeders_enough() {
+    let (unsaid, malayalam) = ("Movie ( 2024) 1080p", "Movie (2024) 720p Malayalam");
+    let order = |seeders| in_play_order("ml", None, &[(unsaid, None), (malayalam, Some(seeders))]);
+    assert_eq!(order(19), [malayalam, unsaid]);
+    assert_eq!(order(2), [unsaid, malayalam], "a swarm of two may never start");
+}
+
+#[test]
+fn a_file_in_one_language_comes_before_an_equal_one_in_several() {
+    let (many, one) = ("Movie (2024) 1080p Multi Auds[ Tel + Tam + Mal + Hin + Kan]", "Movie (2024) 1080p Malayalam");
+    let dual = "Movie (2024) 1080p Dual Audio [Hindi ORG DD 5.1";
+    assert_eq!(in_play_order("ml", None, &[(many, None), (dual, None), (one, None)]), [one, many, dual]);
+    assert_eq!(in_play_order("ml", None, &[(many, Some(90)), (one, Some(9))]), [one, many]);
+}
+
+#[test]
+fn a_language_the_person_chose_comes_before_the_original_and_then_any_other() {
+    let (hindi, malayalam, unsaid, tamil) =
+        ("Movie (2024) Hindi 1080p", "Movie (2024) Malayalam 1080p", "Movie (2024) 1080p", "Movie (2024) Tamil 1080p");
+    let all = [(tamil, None), (unsaid, None), (malayalam, None), (hindi, Some(3))];
+    assert_eq!(in_play_order("ml", Some("hi"), &all), [hindi, malayalam, unsaid, tamil]);
+    assert_eq!(in_play_order("ml", None, &all), [malayalam, unsaid, tamil, hindi]);
+}
+
+#[test]
+fn a_chosen_language_comes_first_among_those_a_film_was_made_in() {
+    let (malayalam, tamil, unsaid) = ("Movie (2024) Malayalam 1080p", "Movie (2024) Tamil 1080p", "Movie (2024) 1080p");
+    let all = [(tamil, Some(90)), (unsaid, Some(90)), (malayalam, Some(9))];
+    assert_eq!(in_play_order("ml+ta", Some("ml"), &all), [malayalam, unsaid, tamil]);
+    assert_eq!(in_play_order("ml+ta", None, &all)[0], tamil, "either is the original");
+    let both = "Movie (2024) 1080p English Spanish";
+    assert_eq!(in_play_order("en+es", Some("es"), &[(unsaid, Some(90)), (both, Some(90))]), [both, unsaid]);
+}
+
+#[test]
+fn nothing_is_marked_down_for_its_language_when_nobody_knows_the_original() {
+    let (tamil, unsaid) = ("Movie (2024) Tamil 1080p", "Movie (2024) 1080p");
+    assert_eq!(in_play_order("", None, &[(unsaid, Some(10)), (tamil, Some(90))]), [tamil, unsaid]);
+}
+
+#[test]
+fn an_english_film_ties_whether_or_not_its_name_says_english() {
+    let (plain, marked, dual) =
+        ("Movie 2024 1080p WEB", "Movie 2024 1080p WEB English", "Movie 2024 1080p WEB Ita Eng");
+    assert_eq!(in_play_order("en", None, &[(marked, Some(10)), (plain, Some(90))])[0], plain);
+    assert_eq!(in_play_order("en", None, &[(marked, Some(90)), (plain, Some(10))])[0], marked);
+    assert_eq!(in_play_order("en", None, &[(plain, Some(15)), (dual, Some(90))])[0], dual, "as before");
 }

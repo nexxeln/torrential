@@ -6,7 +6,7 @@ use torrential_core::units::format_limit;
 use torrential_core::units::size_text;
 use torrential_core::{Error, Preferences, Profile};
 
-use crate::cli::{Limit, PlaybackArg, ScreenArg, SetupArgs};
+use crate::cli::{Limit, PlaybackArg, ScreenArg, SetupArgs, Spoken};
 use crate::output::theme::Token;
 use crate::output::{Body, Cell, Doc};
 use crate::output::{DocKind, Mode, Typed};
@@ -40,12 +40,14 @@ pub fn run(args: SetupArgs, mode: Mode, env: &Env) -> Result<u8, Error> {
         screen: args.screen.map_or(current.screen, ScreenArg::screen),
         max_size: args.max_size.map_or(current.max_size, |Limit(max)| max),
         playback: args.playback.map_or(current.playback, PlaybackArg::playback),
+        language: args.language.map_or(current.language, |Spoken(language)| language),
     };
     let updates = match args.updates {
         Some(updates) => updates,
         None => config::updates(&paths)?,
     };
-    let preferences_flagged = args.screen.is_some() || args.max_size.is_some() || args.playback.is_some();
+    let preferences_flagged =
+        args.screen.is_some() || args.max_size.is_some() || args.playback.is_some() || args.language.is_some();
     let writes = Writes::new(env, command(&wanted, updates));
     let mut result = Setup::Shown;
     if preferences_flagged || args.updates.is_some() {
@@ -68,10 +70,11 @@ pub fn run(args: SetupArgs, mode: Mode, env: &Env) -> Result<u8, Error> {
 
 fn command(preferences: &Preferences, updates: Policy) -> String {
     format!(
-        "torrential setup --screen {} --max-size {} --playback {} --updates {}",
+        "torrential setup --screen {} --max-size {} --playback {} --language {} --updates {}",
         preferences.screen.map_or("auto", |s| s.as_str()),
         preferences.max_size.map_or_else(|| "none".to_string(), size_text),
         preferences.playback.map_or("auto", |p| p.as_str()),
+        preferences.language.as_ref().map_or("auto", |l| l.code()),
         updates.as_str(),
     )
 }
@@ -113,15 +116,19 @@ mod tests {
 
     #[test]
     fn the_rerun_command_names_each_preference_or_what_clears_it() {
-        let laptop =
-            Preferences { screen: Some(Screen::Laptop), max_size: Some(2_000_000_000), playback: Some(Playback::H264) };
+        let laptop = Preferences {
+            screen: Some(Screen::Laptop),
+            max_size: Some(2_000_000_000),
+            playback: Some(Playback::H264),
+            language: torrential_core::Language::of("Hindi"),
+        };
         assert_eq!(
             command(&laptop, Policy::Auto),
-            "torrential setup --screen laptop --max-size 2GB --playback h264 --updates auto"
+            "torrential setup --screen laptop --max-size 2GB --playback h264 --language hi --updates auto"
         );
         assert_eq!(
             command(&Preferences::default(), Policy::Notify),
-            "torrential setup --screen auto --max-size none --playback auto --updates notify"
+            "torrential setup --screen auto --max-size none --playback auto --language auto --updates notify"
         );
     }
 }
