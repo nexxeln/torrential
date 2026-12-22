@@ -511,7 +511,7 @@ enum Left {
 /// then, so its download stays in the plays folder.
 struct Before {
     found: Box<Found>,
-    _streaming: (StreamFile, Lease),
+    streaming: (StreamFile, Lease),
 }
 
 /// The source a switch looks for, until it starts.
@@ -569,6 +569,8 @@ impl Run {
     async fn play_all(&self, found: Found, control: &mut mpsc::UnboundedReceiver<Control>) -> Result<(), Error> {
         let mut found = Box::new(found);
         let mut before: Option<Before> = None;
+        // The stream of the source gone back to, which never ends in between.
+        let mut resumed = None;
         loop {
             self.view.send_modify(|cast| {
                 cast.name = found.name.clone();
@@ -581,7 +583,10 @@ impl Run {
             // A TV asks for the file a range at a time and holds nothing open while it pauses, so the
             // cast streams the file until it ends, which keeps its download in the plays folder.
             let (id, index) = (found.id, found.file);
-            let streaming = self.ctx.owner.ask(|reply| Command::Stream { id, index, reply }).await;
+            let streaming = match resumed.take() {
+                Some(streaming) => Ok(streaming),
+                None => self.ctx.owner.ask(|reply| Command::Stream { id, index, reply }).await,
+            };
             let (streaming, played) = match streaming {
                 Ok(streaming) => (Some(streaming), self.play(&found, &mut before, control).await),
                 Err(error) => (None, Err(error)),
@@ -601,7 +606,7 @@ impl Run {
                         None => {
                             before = streaming.map(|streaming| Before {
                                 found: Box::new(Found { start_at: self.place(), ..*left }),
-                                _streaming: streaming,
+                                streaming,
                             });
                         }
                     }
@@ -610,6 +615,7 @@ impl Run {
                     let Some(back) = before.take() else { return Ok(()) };
                     self.ctx.owner.tell(Command::LetGo { id: found.id });
                     found = Box::new(Found { start_at: self.place(), ..*back.found });
+                    resumed = Some(back.streaming);
                 }
                 Err(error) => {
                     let Some(back) = before.take() else { return Err(error) };
@@ -620,6 +626,7 @@ impl Run {
                         cast.switch_error = Some(error);
                     });
                     found = back.found;
+                    resumed = Some(back.streaming);
                 }
             }
         }

@@ -1427,6 +1427,8 @@ fn a_chosen_language_comes_first_among_those_a_film_was_made_in() {
     let all = [(tamil, Some(90)), (unsaid, Some(90)), (malayalam, Some(9))];
     assert_eq!(in_play_order("ml+ta", Some("ml"), &all), [malayalam, unsaid, tamil]);
     assert_eq!(in_play_order("ml+ta", None, &all)[0], tamil, "either is the original");
+    let both = "Movie (2024) 1080p English Spanish";
+    assert_eq!(in_play_order("en+es", Some("es"), &[(unsaid, Some(90)), (both, Some(90))]), [both, unsaid]);
 }
 
 #[test]
