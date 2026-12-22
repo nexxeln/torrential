@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::name;
+use crate::language::Language;
 use crate::preferences::{Decoders, Playback, Preferences, Screen};
 use crate::quality::{Quality, Resolution};
 use crate::units::{format_limit, size_text};
@@ -193,7 +193,7 @@ impl Arch {
     /// Every architecture a name mentions, as in `debian-13.7.0-arm64-netinst.iso` or
     /// `Ubuntu 11.04 Desktop dvd amd64 (x64)`.
     pub fn named_in(name: &str) -> Vec<Arch> {
-        let tokens = name::tags(name);
+        let tokens = crate::name::tags(name);
         let mut named = Vec::new();
         for (i, token) in tokens.iter().enumerate() {
             let next = tokens.get(i + 1).map_or("", String::as_str);
@@ -209,64 +209,6 @@ impl Arch {
             }
         }
         named
-    }
-}
-
-/// An ISO 639 language code from the system locale, such as `en` for `en-IN`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Language(String);
-
-const MARKERS: [(&str, &str, &[&str]); 9] = [
-    ("en", "English", &["english", "eng"]),
-    ("es", "Spanish", &["spanish", "español", "espanol", "castellano", "latino", "doblada", "doblado"]),
-    ("fr", "French", &["french", "truefrench", "vostfr", "vff", "vfq"]),
-    ("de", "German", &["german", "deutsch", "ger"]),
-    ("it", "Italian", &["italian", "ita"]),
-    ("pt", "Portuguese", &["portuguese", "português", "dublado"]),
-    ("ru", "Russian", &["russian", "rus"]),
-    ("hi", "Hindi", &["hindi"]),
-    ("sv", "Swedish", &["swedish", "swesub"]),
-];
-
-impl Language {
-    /// From a locale such as `en-IN`, `en_US.UTF-8`, or `zh-Hans-CN`. `None` for `C`,
-    /// `POSIX`, and anything else without a language code.
-    pub fn from_locale(locale: &str) -> Option<Language> {
-        let code = locale.split(['-', '_', '.', '@']).next()?.to_ascii_lowercase();
-        let letters = (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase());
-        (letters && code != "c").then_some(Language(code))
-    }
-
-    pub fn code(&self) -> &str {
-        &self.0
-    }
-
-    /// `English`, or the code for a language release names have no marker for.
-    pub fn name(&self) -> &str {
-        MARKERS.iter().find(|(code, ..)| *code == self.0).map_or(&self.0, |(_, name, _)| name)
-    }
-
-    /// The languages a release name marks, as `Doblada Al Español` marks Spanish. Words
-    /// of the query do not count, so a search for The French Connection finds no French, and
-    /// neither do subtitles, as in `with spanish subtitles`.
-    pub fn named_in(name: &str, query_words: &[String]) -> Vec<Language> {
-        const SUBTITLES: [&str; 5] = ["sub", "subs", "subbed", "subtitle", "subtitles"];
-        let lower = name.to_lowercase();
-        let all: Vec<&str> = name::words(&lower).collect();
-        let words: Vec<&str> = all
-            .iter()
-            .enumerate()
-            .filter(|(i, w)| {
-                !query_words.iter().any(|q| q == *w) && !all.get(i + 1).is_some_and(|next| SUBTITLES.contains(next))
-            })
-            .map(|(_, w)| *w)
-            .collect();
-        MARKERS
-            .iter()
-            .filter(|(_, _, markers)| words.iter().any(|w| markers.contains(w)))
-            .map(|(code, ..)| Language((*code).to_string()))
-            .collect()
     }
 }
 
@@ -355,6 +297,7 @@ impl Profile {
             screen,
             self.playback().map(|p| playback_phrase(p.value).to_string()),
             self.preferences.max_size.map(|max| format!("up to {}", format_limit(max))),
+            self.preferences.language.map(|l| format!("films in {}", l.name())),
             self.arch().map(|a| a.as_str().to_string()),
             self.language().map(|l| l.name().to_string()),
         ]
@@ -385,6 +328,7 @@ impl Profile {
             p.screen.map(|s| format!("screen {}", s.as_str())),
             p.max_size.map(|max| format!("max_size {}", size_text(max))),
             p.playback.map(|p| format!("playback {}", p.as_str())),
+            p.language.map(|l| format!("language {}", l.code())),
         ]
         .into_iter()
         .flatten()
@@ -610,7 +554,8 @@ mod tests {
         let read = |locale| Language::from_locale(locale).map(|l| (l.code().to_string(), l.name().to_string()));
         assert_eq!(read("en-IN"), Some(("en".into(), "English".into())));
         assert_eq!(read("fr_FR.UTF-8"), Some(("fr".into(), "French".into())));
-        assert_eq!(read("zh-Hans-CN"), Some(("zh".into(), "zh".into())));
+        assert_eq!(read("zh-Hans-CN"), Some(("zh".into(), "Chinese".into())));
+        assert_eq!(read("sw-KE"), Some(("sw".into(), "sw".into())), "a language no release name marks");
         assert_eq!(read("C.UTF-8"), None);
         assert_eq!(read("POSIX"), None);
     }

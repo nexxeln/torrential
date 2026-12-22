@@ -30,7 +30,21 @@ const LANGUAGES: Record<string, string[]> = {
   th: ["tha", "thai"],
   vi: ["vie", "vietnamese"],
   id: ["ind", "indonesian"],
+  ml: ["mal", "malayalam"],
+  ta: ["tam", "tamil"],
+  te: ["tel", "telugu"],
+  kn: ["kan", "kannada"],
+  bn: ["ben", "bengali", "bangla"],
+  mr: ["mar", "marathi"],
+  pa: ["pan", "punjabi"],
+  gu: ["guj", "gujarati"],
+  ur: ["urd", "urdu"],
+  tl: ["tgl", "fil", "tagalog", "filipino"],
+  fa: ["per", "fas", "persian", "farsi"],
 };
+
+/** Codes that are also words and names, so a file's name that holds one says nothing of its language. */
+const WORDS = new Set(["ben", "mar", "pan", "per", "fil", "ta", "te", "pa"]);
 
 const names = new Intl.DisplayNames(["en"], { type: "language" });
 
@@ -46,6 +60,7 @@ export function languageCode(tag: string | null): string | null {
 export function languageInPath(path: string): string | null {
   const words = path.toLowerCase().replace(/\.[a-z0-9]+$/, "").split(/[^a-z]+/);
   for (const word of words.reverse()) {
+    if (WORDS.has(word)) continue;
     const code = languageCode(word);
     if (code) return code;
   }

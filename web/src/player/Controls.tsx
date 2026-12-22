@@ -8,6 +8,7 @@ import {
   QueueListIcon,
   SpeakerWaveIcon,
   SpeakerXMarkIcon,
+  Square3Stack3DIcon,
   TvIcon,
 } from "@heroicons/react/20/solid";
 import { PauseIcon, PlayIcon } from "@heroicons/react/24/solid";
@@ -66,6 +67,8 @@ interface Props {
   filesOpen: boolean;
   /** More than one video in the torrent. */
   hasFiles: boolean;
+  /** The list of other sources is open, or null for a video that has none to switch to. */
+  sourcesOpen: boolean | null;
   hasNext: boolean;
   nextLabel: string;
   /** Safari can send this video to an AirPlay screen. */
@@ -78,6 +81,7 @@ interface Props {
   onNext: () => void;
   onMenu: (page: "subtitles" | "main") => void;
   onFiles: () => void;
+  onSources: () => void;
 }
 
 /** The bar of controls along the bottom of the picture. */
@@ -121,6 +125,12 @@ export function Controls(props: Props) {
         {props.hasFiles && (
           <ControlButton label="Videos in this torrent" aria-expanded={props.filesOpen} onClick={props.onFiles}>
             <QueueListIcon />
+          </ControlButton>
+        )}
+        {/* A phone has no room for it here. Its settings list it too. */}
+        {props.sourcesOpen !== null && (
+          <ControlButton label="Switch source (S)" aria-expanded={props.sourcesOpen} onClick={props.onSources} data-sources="" className="max-sm:hidden">
+            <Square3Stack3DIcon />
           </ControlButton>
         )}
         {/* On a phone the menu hangs from the whole bar, as the buttons are too near the left edge for its width. */}

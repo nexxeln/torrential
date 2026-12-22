@@ -49,6 +49,8 @@ pub struct Player {
 pub struct Launch<'a> {
     pub video: &'a str,
     pub subtitles: Vec<&'a str>,
+    /// The codes of the audio to play when the video has it, best first.
+    pub audio: Vec<&'a str>,
     /// An ISO 639 code for the subtitles to show first.
     pub language: Option<&'a str>,
     pub title: &'a str,
@@ -210,6 +212,7 @@ fn runnable(path: &Path) -> bool {
 /// The program and arguments that open `launch` in `player`.
 fn command(player: &Player, launch: &Launch) -> (PathBuf, Vec<String>) {
     let mut args = Vec::new();
+    let audio = (!launch.audio.is_empty()).then(|| launch.audio.join(","));
     match player.kind {
         Kind::Iina => {
             args.push("--no-stdin".to_string());
@@ -219,11 +222,13 @@ fn command(player: &Player, launch: &Launch) -> (PathBuf, Vec<String>) {
                 let escaped: Vec<String> = launch.subtitles.iter().map(|url| url.replace(':', "\\:")).collect();
                 args.push(format!("--mpv-sub-files={}", escaped.join(":")));
             }
+            args.extend(audio.map(|codes| format!("--mpv-alang={codes}")));
             args.extend(launch.language.map(|code| format!("--mpv-slang={code}")));
             args.push(format!("--mpv-force-media-title={}", launch.title));
         }
         Kind::Mpv => {
             args.extend(launch.subtitles.iter().map(|url| format!("--sub-file={url}")));
+            args.extend(audio.map(|codes| format!("--alang={codes}")));
             args.extend(launch.language.map(|code| format!("--slang={code}")));
             args.push(format!("--force-media-title={}", launch.title));
         }
@@ -232,6 +237,7 @@ fn command(player: &Player, launch: &Launch) -> (PathBuf, Vec<String>) {
             if !launch.subtitles.is_empty() {
                 args.push(format!("--input-slave={}", launch.subtitles.join("#")));
             }
+            args.extend(audio.map(|codes| format!("--audio-language={codes}")));
             args.extend(launch.language.map(|code| format!("--sub-language={code}")));
             args.push(format!("--meta-title={}", launch.title));
         }
@@ -290,6 +296,7 @@ mod tests {
         let launch = Launch {
             video: VIDEO,
             subtitles,
+            audio: vec![],
             language,
             title: "Night of the Living Dead (1968)",
             start: None,
@@ -297,6 +304,27 @@ mod tests {
         };
         let (program, args) = command(&player, &launch);
         [program.display().to_string()].into_iter().chain(args).collect()
+    }
+
+    #[test]
+    fn each_player_is_told_which_audio_to_play() {
+        let told = |kind| {
+            let player = Player { kind, program: "player".into() };
+            let launch = Launch {
+                video: VIDEO,
+                subtitles: vec![],
+                audio: vec!["ml", "mal", "en"],
+                language: None,
+                title: "Night",
+                start: None,
+                socket: None,
+            };
+            command(&player, &launch).1.into_iter().find(|arg| arg.contains("lang"))
+        };
+        assert_eq!(told(Kind::Iina).as_deref(), Some("--mpv-alang=ml,mal,en"));
+        assert_eq!(told(Kind::Mpv).as_deref(), Some("--alang=ml,mal,en"));
+        assert_eq!(told(Kind::Vlc).as_deref(), Some("--audio-language=ml,mal,en"));
+        assert_eq!(told(Kind::Program), None);
     }
 
     #[test]
@@ -358,8 +386,15 @@ mod tests {
         let started = |kind, program: &str| {
             let player = Player { kind, program: program.into() };
             let start = Some(Duration::from_secs_f64(200.9));
-            let launch =
-                Launch { video: VIDEO, subtitles: vec![], language: None, title: "Night", start, socket: None };
+            let launch = Launch {
+                video: VIDEO,
+                subtitles: vec![],
+                audio: vec![],
+                language: None,
+                title: "Night",
+                start,
+                socket: None,
+            };
             command(&player, &launch).1
         };
         assert_eq!(
@@ -386,8 +421,15 @@ mod tests {
             let player = Player { kind: Kind::Program, program: program.into() };
             let start = Some(Duration::from_secs_f64(200.9));
             let socket = Some(Path::new("/tmp/th/run/player-1.sock"));
-            let launch =
-                Launch { video: VIDEO, subtitles: vec![ENGLISH], language: Some("en"), title: "Night", start, socket };
+            let launch = Launch {
+                video: VIDEO,
+                subtitles: vec![ENGLISH],
+                audio: vec![],
+                language: Some("en"),
+                title: "Night",
+                start,
+                socket,
+            };
             (player.says_where(), command(&player, &launch).1)
         };
         let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();

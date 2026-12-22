@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::language::Language;
 use crate::quality::{Codec, Quality, Resolution};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -17,6 +18,10 @@ pub struct Preferences {
     pub max_size: Option<u64>,
     #[serde(default)]
     pub playback: Option<Playback>,
+    /// The language films and shows play in where a source has it. Without one, each plays in the
+    /// language it was made in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<Language>,
 }
 
 impl Preferences {

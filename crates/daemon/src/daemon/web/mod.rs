@@ -102,6 +102,7 @@ async fn respond(ctx: &Ctx, request: &Request, route: &str, asker: &Asker) -> Re
         (Method::Get, "tvs") => value(ctx.casts.list()),
         (Method::Post, "tvs") => cast::search(ctx, body(request)?).await,
         (Method::Post, "cast") => cast::start(ctx, body(request)?).await,
+        (Method::Post, "cast/switch") => cast::switch(ctx, body(request)?).await,
         (Method::Post, "cast/control") => cast::control(ctx, body(request)?).await,
         (Method::Post, "play") => value(play::play(ctx, body(request)?).await?),
         (Method::Get, "titles") => titles::search(ctx, request).await,

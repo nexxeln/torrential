@@ -1,4 +1,6 @@
-import type { Release, TorrentFile } from "../api";
+import type { Release, Resolution, TorrentFile } from "../api";
+import { bytes } from "./format";
+import { languageName } from "./language";
 
 const VIDEO_FILE = /\.(mkv|mp4|m4v|mov|webm|avi|ts|m2ts|wmv|mpg|mpeg|ogv)$/i;
 /** Where a release name stops being the title: a year, an episode, or a resolution. */
@@ -32,6 +34,24 @@ export function readable(name: string): ReadableName {
 export function isVideo(release: Release): boolean {
   if (release.category) return release.category === "video";
   return release.quality.resolution !== null || release.quality.codec !== null;
+}
+
+export const RESOLUTIONS: Record<Resolution, string> = { sd: "SD", "720p": "720p", "1080p": "1080p", "2160p": "4K" };
+
+/** The languages a source's name says it has, such as `Malayalam` or `Hindi, Tamil and more`. Null when it does not say. */
+export function spokenIn({ spoken }: Pick<Release, "spoken">): string | null {
+  if (!spoken || (spoken.languages.length === 0 && !spoken.several)) return null;
+  const names = spoken.languages.map(languageName);
+  if (names.length === 0) return "Several languages";
+  return names.join(", ") + (spoken.several && names.length === 1 ? " and more" : "");
+}
+
+/** What tells one source of a title from another in a few words: `Malayalam · 1080p`, or its size when its name says neither. */
+export function sourceName(release: Release): string {
+  const { resolution } = release.quality;
+  const facts = [spokenIn(release), resolution && RESOLUTIONS[resolution]].filter(Boolean);
+  if (facts.length === 0 && release.size !== null) facts.push(bytes(release.size));
+  return facts.join(" · ") || readable(release.name).title;
 }
 
 export function isVideoFile(path: string): boolean {

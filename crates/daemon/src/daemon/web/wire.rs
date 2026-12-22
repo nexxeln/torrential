@@ -6,7 +6,7 @@ use torrential_core::PieceMap;
 use torrential_core::watching::{FINISHED_SHARE, FINISHED_WITHIN, SAVE_EVERY, WORTH_SAVING};
 use ts_rs::{Config, TS};
 
-use super::cast::Start;
+use super::cast::{Start, Switch};
 use super::devices::{Me, Offer, Shown};
 use super::online::{Listed, Named, Online};
 use super::play::Playing;
@@ -51,6 +51,7 @@ fn declarations(cfg: &Config) -> Vec<String> {
         Shown::decl(cfg),
         Me::decl(cfg),
         Start::decl(cfg),
+        Switch::decl(cfg),
     ]);
     all
 }

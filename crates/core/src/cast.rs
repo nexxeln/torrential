@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::catalog::VideoRef;
 use crate::error::Error;
 use crate::filetype::{Container, FileType};
+use crate::id::ReleaseId;
 use crate::preferences::Playback;
 use crate::quality::Quality;
 use crate::target::Target;
@@ -175,6 +176,13 @@ pub struct Cast {
     pub volume: Option<u8>,
     /// Unix seconds.
     pub started_at: i64,
+    /// The source the person is switching to, from when they choose it until the TV plays it. The
+    /// TV plays the source before it until the new one is found.
+    #[serde(default)]
+    pub switching: Option<ReleaseId>,
+    /// Why the last switch did not happen, until the next one. The TV plays the source before it.
+    #[serde(default)]
+    pub switch_error: Option<Error>,
 }
 
 impl Cast {
@@ -272,6 +280,8 @@ mod tests {
             duration: Some(5760.0),
             volume: Some(12),
             started_at: 1_800_000_000,
+            switching: None,
+            switch_error: None,
         };
         let json = serde_json::to_value(&cast).unwrap();
         assert_eq!(json["state"], "paused");

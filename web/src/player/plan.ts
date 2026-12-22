@@ -1,4 +1,5 @@
-import type { AudioTrack, Decoders, Decoding, MediaInfo, Playback, Viewer } from "../api";
+import type { Decoders, Decoding, MediaInfo, Playback, Viewer } from "../api";
+import { defaultAudio, spokenAudio } from "./audio";
 
 /** How a file reaches the video element. */
 export type Plan =
@@ -19,9 +20,10 @@ export function mediaSourceClass(): MediaSourceClass | null {
   return globalThis.MediaSource ?? managed ?? null;
 }
 
-/** The track a browser plays when it reads the file itself. */
-export function defaultAudio(tracks: AudioTrack[]): AudioTrack | null {
-  return tracks.find((track) => track.default) ?? tracks[0] ?? null;
+/** `spokenAudio`, unless only the file's own choice can play here. */
+export function startingAudio(media: MediaInfo, languages: string[]): number | null {
+  const wanted = spokenAudio(media.audio, languages);
+  return wanted !== null && plan(media, wanted, true).kind === "blocked" ? null : wanted;
 }
 
 const probe = document.createElement("video");

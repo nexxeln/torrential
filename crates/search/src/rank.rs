@@ -7,8 +7,8 @@ use std::ops::RangeInclusive;
 use torrential_core::filetype::FileType;
 use torrential_core::title::{Span, Wanted};
 use torrential_core::{
-    Arch, Category, Codec, Container, Decoding, Flag, Language, Player, Plays, Profile, Quality, Resolution, Sort,
-    Swarm, name,
+    Arch, Category, Codec, Container, Decoding, Flag, Heard, Language, Player, Plays, Profile, Quality, Resolution,
+    Sort, Spoken, Swarm, name,
 };
 
 use crate::assemble::Candidate;
@@ -191,6 +191,42 @@ fn language_rank(profile: &Profile, named: &[Language]) -> u8 {
     }
 }
 
+/// How a release's audio stands to the language a title should play in: the one the person chose,
+/// or without one, the one it was made in. Lower plays first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Audio {
+    /// 0 for a release that may hold that language, 1 for one marked in others only, or for one
+    /// in the original when the person chose another, and 2 for one in neither.
+    elsewhere: u8,
+    /// 0 for a release in that language alone, 1 for one with others too, where the wrong one may
+    /// play first, and 2 for one that does not say, which may be a dub.
+    doubt: u8,
+}
+
+/// `original` is empty when nothing says what the title was made in, and then no release is marked
+/// down for its language. For an English title every release that may be in English ties.
+pub(crate) fn audio(spoken: &Spoken, original: &[Language], chosen: Option<Language>) -> Audio {
+    let as_made = match original {
+        [] => Audio::default(),
+        _ => {
+            let heard = spoken.heard(original, original);
+            let doubt = match heard {
+                _ if original.iter().any(Language::is_english) => 0,
+                Heard::Alone | Heard::Elsewhere => 0,
+                Heard::Among => 1,
+                Heard::Unsaid => 2,
+            };
+            Audio { elsewhere: u8::from(heard == Heard::Elsewhere), doubt }
+        }
+    };
+    let Some(chosen) = chosen.filter(|chosen| !original.contains(chosen)) else { return as_made };
+    match spoken.heard(&[chosen], original) {
+        Heard::Alone => Audio::default(),
+        Heard::Among => Audio { doubt: 1, ..Audio::default() },
+        Heard::Unsaid | Heard::Elsewhere => Audio { elsewhere: as_made.elsewhere + 1, ..as_made },
+    }
+}
+
 /// Mbit/s per film or episode, from the size and the catalog's runtime. `None` when either is
 /// unknown, and for a release of every season, whose episodes are not counted.
 pub(crate) fn bitrate(size: Option<u64>, span: Span, wanted: &Wanted) -> Option<f64> {
@@ -215,8 +251,11 @@ pub(crate) fn per_episode(size: Option<u64>, episodes: u32, wanted: &Wanted) -> 
 struct PlayRank {
     cam: bool,
     unfit: bool,
-    /// The name marks languages, and none is the system's or the original English.
-    foreign: bool,
+    /// In another language than the title should play in.
+    elsewhere: u8,
+    /// Ahead of whether it may be a dub, which matters less than whether it plays at all.
+    thin: bool,
+    doubt: u8,
     swarm: Swarm,
     undated: bool,
     standing: Reverse<u8>,
@@ -242,7 +281,8 @@ fn breadth(span: Option<Span>) -> u8 {
     }
 }
 
-/// In a title's search the play order leads: not a cam, fits, not in another language, swarm,
+/// In a title's search the play order leads: not a cam, fits, not in another language, a swarm of
+/// some size, is in the title's own language alone, then among others, then does not say, swarm,
 /// names the year, standing, bitrate, a plain name, span, how the player decodes it, its
 /// container, screen, picture, and seeders. The chain after it orders every search.
 pub(crate) fn rank(candidates: &mut [Candidate], sort: Sort, profile: &Profile) {
@@ -256,7 +296,9 @@ pub(crate) fn rank(candidates: &mut [Candidate], sort: Sort, profile: &Profile) 
         c.title.as_ref().map(|t| PlayRank {
             cam: c.release.flags.contains(&Flag::Cam),
             unfit: !fits(c),
-            foreign: language_rank(profile, &c.languages) == 2,
+            elsewhere: t.audio.elsewhere,
+            thin: t.swarm > Swarm::Fair,
+            doubt: t.audio.doubt,
             swarm: t.swarm,
             undated: t.undated,
             standing: Reverse(standing(c)),
@@ -284,7 +326,7 @@ pub(crate) fn rank(candidates: &mut [Candidate], sort: Sort, profile: &Profile) 
             .then_with(|| standing(b).cmp(&standing(a)))
             .then_with(|| closeness_here(a).cmp(&closeness_here(b)))
             .then_with(|| arch_rank(profile, &a.arches).cmp(&arch_rank(profile, &b.arches)))
-            .then_with(|| language_rank(profile, &a.languages).cmp(&language_rank(profile, &b.languages)))
+            .then_with(|| language_rank(profile, &a.spoken.languages).cmp(&language_rank(profile, &b.spoken.languages)))
             .then_with(|| known_first_desc(ra.seeders, rb.seeders))
             .then_with(|| a.extra_words.cmp(&b.extra_words))
             .then_with(|| known_first_desc(a.downloads, b.downloads))
@@ -437,7 +479,7 @@ mod tests {
         };
         let es = Language::from_locale("es").unwrap();
         let en = Language::from_locale("en").unwrap();
-        let names = [vec![], vec![en.clone()], vec![es.clone()], vec![es, en]];
+        let names = [vec![], vec![en], vec![es], vec![es, en]];
         let ranks = |p: Profile| names.clone().map(|n| language_rank(&p, &n));
         assert_eq!(ranks(with_locale("en-IN")), [0, 0, 2, 0]);
         assert_eq!(ranks(with_locale("es_MX.UTF-8")), [1, 1, 0, 0]);

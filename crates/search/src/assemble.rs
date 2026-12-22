@@ -6,7 +6,7 @@ use torrential_core::error::Details;
 use torrential_core::title::{Namesakes, Span, Wanted};
 use torrential_core::{
     Arch, Error, ErrorCode, Flag, InfoHash, Language, LocatorId, Profile, Quality, Release, ReleaseId, Resolution,
-    SearchQuery, SearchResult, SourceOutcome, SourceReport, Swarm, TorrentId,
+    SearchQuery, SearchResult, SourceOutcome, SourceReport, Spoken, Swarm, TorrentId,
 };
 
 use crate::classify;
@@ -134,7 +134,7 @@ pub(crate) struct Candidate {
     pub(crate) quality: Quality,
     pub(crate) resolution: Option<Resolution>,
     pub(crate) arches: Vec<Arch>,
-    pub(crate) languages: Vec<Language>,
+    pub(crate) spoken: Spoken,
     /// Set only in a title's search, for a release of the wanted title.
     pub(crate) title: Option<TitleFit>,
     /// The video files its catalog lists, in a title's search.
@@ -144,6 +144,7 @@ pub(crate) struct Candidate {
 /// How a release of the wanted title plays here. Its span is in `release.span`.
 pub(crate) struct TitleFit {
     pub(crate) swarm: Swarm,
+    pub(crate) audio: rank::Audio,
     /// Other titles share the name and this release names no year.
     pub(crate) undated: bool,
     /// Mbit/s per film or episode. `None` when the size or the runtime is unknown.
@@ -238,7 +239,7 @@ fn combine(id: ReleaseId, group: &[Sighting<'_>], terms: &Terms) -> Candidate {
     let extra = classify::is_extra(&name, terms);
     let resolution = quality.resolution.filter(|r| !extra && !rank::is_too_small(size, *r));
     let arches = Arch::named_in(&name);
-    let languages = Language::named_in(&name, terms.words());
+    let spoken = Spoken::named_in(&name, terms.words());
     Candidate {
         hash,
         private_url: link.filter(|(_, private, ..)| *private).map(|(.., source)| source.clone()),
@@ -259,6 +260,7 @@ fn combine(id: ReleaseId, group: &[Sighting<'_>], terms: &Terms) -> Candidate {
             info_url: info.map(|(.., url)| url.to_string()),
             span: None,
             swarm: None,
+            spoken: None,
             failed: None,
         },
         relevance,
@@ -269,7 +271,7 @@ fn combine(id: ReleaseId, group: &[Sighting<'_>], terms: &Terms) -> Candidate {
         quality,
         resolution,
         arches,
-        languages,
+        spoken,
         title: None,
         videos: group.iter().map(|(_, o)| &o.videos).find(|videos| !videos.is_empty()).cloned().unwrap_or_default(),
     }
@@ -300,7 +302,7 @@ fn filter(candidates: Vec<Candidate>, q: &SearchQuery) -> (Vec<Candidate>, u32) 
                 && q.max_size.is_none_or(|max| r.size.is_some_and(|s| s <= max))
         })
         .filter_map(|c| match &q.wanted {
-            Some(wanted) => fitted(c, wanted),
+            Some(wanted) => fitted(c, wanted, q.profile.preferences.language),
             None => Some(c),
         })
         .filter(|c| {
@@ -315,7 +317,7 @@ fn filter(candidates: Vec<Candidate>, q: &SearchQuery) -> (Vec<Candidate>, u32) 
 /// The candidate as a release of the wanted title, or `None` when it is another title or an
 /// extra such as its trailer, when its swarm is known to be dead, or when its bitrate says it
 /// is a fake.
-fn fitted(mut c: Candidate, wanted: &Wanted) -> Option<Candidate> {
+fn fitted(mut c: Candidate, wanted: &Wanted, chosen: Option<Language>) -> Option<Candidate> {
     if c.extra {
         return None;
     }
@@ -332,8 +334,10 @@ fn fitted(mut c: Candidate, wanted: &Wanted) -> Option<Candidate> {
     }
     c.release.span = Some(reading.span);
     c.release.swarm = Some(swarm);
+    c.release.spoken = Some(c.spoken.clone());
     c.title = Some(TitleFit {
         swarm,
+        audio: rank::audio(&c.spoken, &wanted.languages, chosen),
         undated: wanted.namesakes == Namesakes::Leading && reading.year.is_none(),
         mbps: bitrate,
         other_words: wanted.other_words(&c.release.name),

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::engine::ArgValueCandidates;
-use torrential_core::{Category, Playback, Screen, Sort};
+use torrential_core::{Category, Language, Playback, Screen, Sort};
 
 use crate::completions::complete_download_ids;
 
@@ -259,16 +259,24 @@ pub struct SetupArgs {
     /// The formats your player supports, if they differ from this machine's. auto uses the detected formats
     #[arg(long, value_enum)]
     pub playback: Option<PlaybackArg>,
+    /// The language films and shows play in when a source has it, such as hi or Hindi. auto plays each in the
+    /// language it was made in
+    #[arg(long, value_name = "LANGUAGE", value_parser = parse_language)]
+    pub language: Option<Spoken>,
     /// How to handle new versions: show a notice, install in the background, or never check
     #[arg(long, value_enum)]
     pub updates: Option<torrential_daemon::config::Policy>,
 }
 
 pub const SETUP_FLAGS: &str = "torrential setup --screen phone|laptop|tv|tv-4k|auto --max-size 8GB|none --playback \
-                               hevc-hdr|hevc|h264|auto --updates notify|auto|off";
+                               hevc-hdr|hevc|h264|auto --language auto|hi --updates notify|auto|off";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limit(pub Option<u64>);
+
+/// A language to play in. `None` is the one each film or show was made in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Spoken(pub Option<Language>);
 
 #[derive(Args, Debug)]
 pub struct DoctorArgs {
@@ -633,6 +641,15 @@ impl From<SortArg> for Sort {
 
 fn parse_size(s: &str) -> Result<u64, String> {
     torrential_core::units::parse_size(s).ok_or_else(|| format!("{s:?} is not a size; use a form like 8GiB or 700MB"))
+}
+
+fn parse_language(s: &str) -> Result<Spoken, String> {
+    if s.trim().eq_ignore_ascii_case("auto") {
+        return Ok(Spoken(None));
+    }
+    Language::of(s)
+        .map(|language| Spoken(Some(language)))
+        .ok_or_else(|| format!("{s:?} is not a language torrential knows; use a form like hi or Hindi, or auto"))
 }
 
 fn parse_limit(s: &str) -> Result<Limit, String> {

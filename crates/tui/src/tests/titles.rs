@@ -149,7 +149,14 @@ fn found() -> Vec<TitleCard> {
 
 fn played(name: &str, video_text: &str, resume_at: Option<f64>) -> TitlePlayed {
     let release = super::night().remove(0);
-    TitlePlayed { video: video(video_text), name: name.into(), release, tried: Vec::new(), resume_at }
+    TitlePlayed {
+        video: video(video_text),
+        name: name.into(),
+        release,
+        tried: Vec::new(),
+        resume_at,
+        hears: Vec::new(),
+    }
 }
 
 /// Bare `torrential` once the engine has answered with the downloads of `jobs()` and this home.

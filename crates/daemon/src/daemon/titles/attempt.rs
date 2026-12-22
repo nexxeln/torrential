@@ -12,8 +12,8 @@ use torrential_core::filetype;
 use torrential_core::text::sanitize;
 use torrential_core::title::{Span, absolute};
 use torrential_core::{
-    AttemptEvent, Check, Error, ErrorCode, InfoHash, Job, JobStatus, Opens, Player, Plays, Quality, Release, ReleaseId,
-    Skip, SourceReport, Swarm, TitleLink, TorrentId, Tried, VideoRef,
+    AttemptEvent, Check, Error, ErrorCode, InfoHash, Job, JobStatus, Language, Opens, Player, Plays, Quality, Release,
+    ReleaseId, Skip, SourceReport, Swarm, TitleLink, TorrentId, Tried, VideoRef,
 };
 
 use super::super::ctx::{Ctx, OwnerHandle};
@@ -46,6 +46,9 @@ pub struct PlayTitle {
     pub pin: Option<ReleaseId>,
     /// The download that stalled. It is never tried, and once another source plays it is paused.
     pub replace: Option<TorrentId>,
+    /// The download the person switches away from. It plays on until the new source does, and is
+    /// then let go.
+    pub leaving: Option<TorrentId>,
     /// What the title plays in, which its sources are ranked for.
     pub player: Player,
     /// What the screen plays, which a source's file must suit.
@@ -71,6 +74,8 @@ pub struct Played {
     pub file: u32,
     /// Seconds into the video where the person stopped, unless they finished it.
     pub resume_at: Option<f64>,
+    /// The languages its audio should be in, best first.
+    pub hears: Vec<Language>,
     /// The sources that did not play, in the order they were tried.
     pub tried: Vec<Tried>,
 }
@@ -127,6 +132,7 @@ pub async fn run(ctx: &Ctx, ask: PlayTitle, mut report: impl FnMut(AttemptEvent)
         Err(error) => return ended(&mut report, Outcome::Failed { error, tried: Vec::new() }),
     };
     let here: BTreeSet<TorrentId> = jobs.iter().map(|j| j.id).collect();
+    let ask = PlayTitle { pin: ask.pin.map(|pin| listed_as(pin, &jobs)), ..ask };
     let mut walk = Walk { ctx, ask: &ask, title: &title, here: &here, end, tried: Vec::new(), asked: HashMap::new() };
     // While no peer can be reached, only a finished download plays.
     let healthy: Vec<Job> = jobs
@@ -207,6 +213,13 @@ pub async fn run(ctx: &Ctx, ask: PlayTitle, mut report: impl FnMut(AttemptEvent)
     }
     let error = failure(&title.name(), &walk.tried, ask.pin.is_some(), ask.replace.is_some());
     ended(&mut report, Outcome::Failed { error, tried: walk.tried })
+}
+
+/// The ID the sources of a title have for the release `pin` now. A search may know a release by a
+/// link or another hash of its torrent, and once it downloads it is listed as that download.
+fn listed_as(pin: ReleaseId, jobs: &[Job]) -> ReleaseId {
+    let found = |job: &&Job| job.title.as_ref().and_then(|link| link.release) == Some(pin);
+    jobs.iter().find(found).map_or(pin, |job| ReleaseId::Torrent(job.id))
 }
 
 /// Why a title play tries no source: torrents reach peers only through `interface`, which is down.
@@ -335,11 +348,15 @@ impl Walk<'_> {
                 trial.hold = None;
                 let video = self.title.video.clone();
                 let resume_at = resume_at(ctx, &video);
+                let hears = ctx.titles.hears(self.title, (ctx.preferences)()).await;
                 let tried = std::mem::take(&mut self.tried);
-                let played = Played { name: self.title.name(), video, release, job: id, file, resume_at, tried };
+                let played = Played { name: self.title.name(), video, release, job: id, file, resume_at, hears, tried };
                 let outcome = ended(report, Outcome::Played(Box::new(played)));
                 if let Some(old) = self.ask.replace.filter(|old| *old != id) {
                     let _ = ctx.owner.ask(|reply| Command::Pause { refs: vec![old.to_hex()], reply }).await;
+                }
+                if let Some(old) = self.ask.leaving.filter(|old| *old != id) {
+                    ctx.owner.tell(Command::LetGo { id: old });
                 }
                 Some(outcome)
             }
@@ -633,6 +650,7 @@ mod tests {
             info_url: None,
             span: None,
             swarm: None,
+            spoken: None,
             failed: None,
         }
     }
@@ -647,6 +665,7 @@ mod tests {
             video: "tt0063350".parse().unwrap(),
             pin: pin.map(|n| release(n).id),
             replace: replace.map(|n| TorrentId::from_bytes([n; 20])),
+            leaving: None,
             player: Player::External,
             plays: Plays::BROWSER,
             to: Destination::Plays,

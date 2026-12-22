@@ -25,6 +25,10 @@ use crate::log::log;
 /// minutes soon stops taking bandwidth and disk.
 pub const IDLE_AFTER: Duration = Duration::from_secs(10 * 60);
 
+/// How long a play the person switched away from keeps downloading once no one streams it. A
+/// player asks for a file a range at a time, so a moment without a stream is not the end of it.
+const LEFT_AFTER: Duration = Duration::from_secs(10);
+
 /// How often the owner looks for plays to pause or to take out of the plays folder.
 const TEND_EVERY: Duration = Duration::from_secs(1);
 
@@ -84,6 +88,8 @@ pub struct Tending {
     /// Plays leaving the plays folder, on the list until the engine lets go of them, and when
     /// each may leave.
     leaving: BTreeMap<TorrentId, Instant>,
+    /// Plays the person switched away from, until one is played again.
+    left: BTreeSet<TorrentId>,
     /// `rm`s that answer once their deletions are done.
     removals: Vec<Removal>,
     tended_at: Option<Instant>,
@@ -97,6 +103,7 @@ impl Tending {
             deleter,
             letting_go: BTreeMap::new(),
             leaving: BTreeMap::new(),
+            left: BTreeSet::new(),
             removals: Vec::new(),
             tended_at: None,
             refused: None,
@@ -117,6 +124,11 @@ impl Tending {
         reach: &Reach,
     ) -> Result<(), Error> {
         self.deleter.remove(store, tombstone, doom, reach)
+    }
+
+    /// The person switched from `id` to another source.
+    pub(super) fn left(&mut self, id: TorrentId) {
+        self.left.insert(id);
     }
 
     /// The engine has yet to let go of a removed download, whose folder and files are these.
@@ -178,6 +190,7 @@ impl Owner {
     /// Someone pressed play on `id`. A play is watched now, and one played to keep is the
     /// person's.
     pub(super) fn pressed_play(&mut self, id: TorrentId, finish: Finish) -> Result<(), Error> {
+        self.tending.left.remove(&id);
         self.watched_now(id);
         if finish == Finish::Keep {
             return self.keep_play(id);
@@ -333,8 +346,8 @@ impl Owner {
         Ok(in_use)
     }
 
-    /// Pauses the plays no one has streamed for a while, and takes the plays watched longest ago
-    /// out of the plays folder while it is over its limit. A play the person started by hand, or
+    /// Pauses the plays no one has streamed for a while, sooner when the person switched away from
+    /// them, and takes the plays watched longest ago out of the plays folder while it is over its limit. A play the person started by hand, or
     /// whose title is in the library, is the person's: it does neither, and does not count.
     pub(super) fn tend_plays(&mut self, at: Instant) {
         if self.stopping.is_some() || self.tending.tended_at.is_some_and(|last| at.duration_since(last) < TEND_EVERY) {
@@ -343,19 +356,24 @@ impl Owner {
         self.tending.tended_at = Some(at);
         self.closed_streams();
         let (clock, idle_after) = (SystemTime::now(), self.config.plays.idle_after);
-        let idle: Vec<TorrentId> = self
+        let within = |id: &TorrentId| match self.tending.left.contains(id) {
+            true => idle_after.min(LEFT_AFTER),
+            false => idle_after,
+        };
+        let idle: Vec<(TorrentId, Duration)> = self
             .jobs
             .values()
             .filter(|job| self.tended(job))
             .filter(|job| job.record.intent == Intent::Running && !self.playing(job.id()))
-            .filter(|job| {
-                let Home::Plays(play) = job.record.home else { return false };
-                clock.duration_since(play.watched_at).unwrap_or_default() >= idle_after
+            .filter_map(|job| {
+                let Home::Plays(play) = job.record.home else { return None };
+                let within = within(&job.id());
+                let idle = clock.duration_since(play.watched_at).unwrap_or_default() >= within;
+                idle.then(|| (job.id(), within))
             })
-            .map(JobEntry::id)
             .collect();
-        let after = torrential_core::units::elapsed(idle_after);
-        for id in idle {
+        for (id, after) in idle {
+            let after = torrential_core::units::elapsed(after);
             log(&format!("{} paused, for no one has streamed it for {after}", self.named(id)));
             self.pause(vec![id], oneshot::channel().0);
         }

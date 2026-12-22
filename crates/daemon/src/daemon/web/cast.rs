@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use torrential_core::{Cast, CastAction, CastRequest, Error, ErrorCode, Target, VideoRef};
+use torrential_core::{Cast, CastAction, CastRequest, Error, ErrorCode, ReleaseId, Target, VideoRef};
 
 use super::super::ctx::Ctx;
 
@@ -62,6 +62,23 @@ pub struct Control {
     tv: Option<String>,
     #[serde(flatten)]
     action: CastAction,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(rename = "CastSwitch", optional_fields))]
+pub struct Switch {
+    /// A TV's ID. Without it, the only cast playing.
+    tv: Option<String>,
+    /// The source of the film or episode to play in place of the one that plays. Without it, a
+    /// switch under way is given up.
+    source: Option<ReleaseId>,
+}
+
+/// `POST /api/cast/switch`: plays another source of what a TV plays, from where it is, and answers
+/// at once. `GET /api/tvs` says how it goes.
+pub async fn switch(ctx: &Ctx, request: Switch) -> Result<Value, Error> {
+    let cast = ctx.casts.switch(request.tv.as_deref(), request.source).await?;
+    super::value(CastReply { cast })
 }
 
 /// `POST /api/cast/control`: pauses, resumes, seeks, stops, or sets the volume of a cast.

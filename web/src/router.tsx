@@ -95,6 +95,16 @@ export function navigate(to: string, options: { replace?: boolean } = {}): void 
   dispatchEvent(new Event(CHANGED));
 }
 
+/**
+ * Puts another address on the page that shows, which stays as it is. It is what a reload opens, such
+ * as the source the person switched to.
+ */
+export function rename(to: string): void {
+  const route = current();
+  history.replaceState(history.state, "", to);
+  cached = { href: location.href, route };
+}
+
 /** Returns to the page that led here, or to `fallback` when this page was opened directly. */
 export function goBack(fallback: string): void {
   if (history.state?.inApp) history.back();

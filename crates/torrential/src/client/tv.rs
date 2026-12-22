@@ -184,6 +184,8 @@ mod tests {
             duration: Some(888.0),
             volume: Some(12),
             started_at: 1_800_000_000,
+            switching: None,
+            switch_error: None,
         }
     }
 

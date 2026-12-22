@@ -1,11 +1,13 @@
 import { BackwardIcon, ForwardIcon, SpeakerWaveIcon, StopIcon, TvIcon, XMarkIcon } from "@heroicons/react/20/solid";
 import { PauseIcon, PlayIcon } from "@heroicons/react/24/solid";
 import { type CSSProperties, useState } from "react";
-import { asApiError, type Cast, type CastAction, controlCast } from "../api";
+import { asApiError, type Cast, type CastAction, controlCast, switchCast } from "../api";
 import { clock, sentence } from "../lib/format";
+import { Button } from "../ui/Button";
 import { ControlButton } from "../ui/ControlButton";
 import { useRoute } from "../router";
 import { Spinner } from "../ui/Spinner";
+import { CastSources } from "./CastSources";
 import { changed, useTvList } from "./casts";
 
 function key(cast: Cast): string {
@@ -43,9 +45,16 @@ function Remote({ cast, volume, onDismiss }: { cast: Cast; volume: boolean; onDi
   const [error, setError] = useState<string | null>(null);
   const [scrub, setScrub] = useState<number | null>(null);
   const [level, setLevel] = useState<number | null>(null);
-  const act = (action: CastAction) => {
+  /** The person has read why the last switch did not happen. */
+  const [read, setRead] = useState(false);
+  const ask = (asked: Promise<Cast>) => {
     setError(null);
-    controlCast(cast.tv, action).then(changed, (thrown: unknown) => setError(sentence(asApiError(thrown).message)));
+    asked.then(changed, (thrown: unknown) => setError(sentence(asApiError(thrown).message)));
+  };
+  const act = (action: CastAction) => ask(controlCast(cast.tv, action));
+  const switchTo = (source: string | null) => {
+    setRead(false);
+    ask(switchCast(cast.tv, source));
   };
 
   if (cast.state === "ended") {
@@ -70,7 +79,7 @@ function Remote({ cast, volume, onDismiss }: { cast: Cast; volume: boolean; onDi
   const status =
     cast.state === "finding" ? `Finding a source for ${cast.name}` : cast.state === "loading" ? `Starting on ${cast.tv_name}` : `On ${cast.tv_name}`;
   return (
-    <section aria-label={`Playing on ${cast.tv_name}`} className="mx-auto flex max-w-4xl flex-col gap-1.5 px-4 py-2.5 sm:px-6">
+    <section aria-label={`Playing on ${cast.tv_name}`} className="relative mx-auto flex max-w-4xl flex-col gap-1.5 px-4 py-2.5 sm:px-6">
       <div className="flex items-center gap-3">
         {started ? <TvIcon aria-hidden="true" className="size-5 shrink-0 fill-action" /> : <Spinner className="size-4 text-soft" />}
         <div className="flex min-w-0 flex-1 flex-col">
@@ -97,6 +106,9 @@ function Remote({ cast, volume, onDismiss }: { cast: Cast; volume: boolean; onDi
               <ForwardIcon />
             </ControlButton>
           </>
+        )}
+        {started && cast.video && (
+          <CastSources cast={cast} video={cast.video} onChoose={(release) => release.id !== cast.download && switchTo(release.id)} />
         )}
         <ControlButton label="Stop" onClick={() => act({ action: "stop" })}>
           <StopIcon />
@@ -155,6 +167,25 @@ function Remote({ cast, volume, onDismiss }: { cast: Cast; volume: boolean; onDi
               />
             </label>
           )}
+        </div>
+      )}
+      {cast.switching && (
+        <div role="status" className="flex items-center gap-2 text-xs text-soft">
+          <Spinner className="size-3.5" />
+          <p className="flex-1 text-pretty">
+            {started ? "Getting another source ready. This one plays until then." : "Starting the other source."}
+          </p>
+          <Button variant="quiet" size="small" onClick={() => switchTo(null)}>
+            Cancel
+          </Button>
+        </div>
+      )}
+      {cast.switch_error && !cast.switching && !read && (
+        <div role="status" className="flex items-center gap-2 text-xs text-soft">
+          <p className="flex-1 text-pretty">The other source did not play, so this is the one you had. {sentence(cast.switch_error.message)}</p>
+          <Button variant="quiet" size="small" onClick={() => setRead(true)}>
+            Dismiss
+          </Button>
         </div>
       )}
       {error && <p className="text-xs text-pretty text-error">{error}</p>}

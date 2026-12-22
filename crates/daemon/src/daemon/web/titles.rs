@@ -9,10 +9,11 @@ use tokio::sync::mpsc;
 use torrential_core::catalog::Episode;
 use torrential_core::time::now;
 use torrential_core::{
-    ArtKind, AttemptEvent, Decoders, Decoding, Error, ErrorCode, Playback, Player, Plays, Release, ReleaseId,
+    ArtKind, AttemptEvent, Decoders, Decoding, Error, ErrorCode, Language, Playback, Player, Plays, Release, ReleaseId,
     TitleCard, TitleId, TorrentId, VideoRef, Viewer, Watched,
 };
 
+use super::super::cast;
 use super::super::ctx::Ctx;
 use super::super::devices::Asker;
 use super::super::http::{Connection, Request};
@@ -95,25 +96,34 @@ fn art_of(request: &Request) -> Result<(TitleId, ArtKind), Error> {
 }
 
 /// `GET /api/title/sources?video=[&width=&height=&scale=&playback=]`: the title's releases as
-/// `/api/search` streams them, in the order a play from that browser tries them.
+/// `/api/search` streams them, in the order a play from that browser tries them. With `tv=`, the
+/// ones that TV decodes, in the order a cast to it tries them.
 pub async fn sources(conn: &mut Connection<'_>, request: &Request, asker: &Asker) -> io::Result<bool> {
     let ctx = conn.ctx;
     let asked = async {
         let video: VideoRef = required(request, "video")?.parse()?;
-        let player = listed_for(request, asker)?;
+        let tv = request.param("tv").map(|id| ctx.casts.tv(&id)).transpose()?;
+        let player = match &tv {
+            Some(tv) => cast::player(tv),
+            None => listed_for(request, asker)?,
+        };
         let title = ctx.titles.resolve(&video, now()).await?;
         let jobs = ctx.owner.ask(|reply| Command::Status { refs: Vec::new(), reply }).await?;
         let query = ctx.titles.query(&title, (ctx.preferences)(), player).await?;
-        Ok::<_, Error>((query, title.video, jobs))
+        Ok::<_, Error>((query, title.video, jobs, tv.map(|tv| Plays::tv(&tv))))
     };
     let asked = tokio::select! {
         asked = asked => asked,
         gone = conn.gone() => return Err(gone),
     };
     match asked {
-        Ok((query, video, jobs)) => {
+        Ok((query, video, jobs, plays)) => {
             let (player, ffmpeg) = (query.profile.player, ctx.media.ffmpeg.converts());
-            let line = |releases| ctx.titles.line(&jobs, &video, releases, player, ffmpeg);
+            let line = |releases| {
+                let mut line = ctx.titles.line(&jobs, &video, releases, player, ffmpeg);
+                line.retain(|release| plays.is_none_or(|plays| plays.decodes(release.quality())));
+                line
+            };
             super::results(conn, request, query, line).await
         }
         Err(error) => fail(conn, request, &error).await,
@@ -214,6 +224,8 @@ pub(super) struct Play {
     source: Option<ReleaseId>,
     /// The download that stalled.
     replace: Option<TorrentId>,
+    /// The download the person switches away from to `source`, which stops once the new one plays.
+    leaving: Option<TorrentId>,
 }
 
 /// `POST /api/title/play`: a line of JSON for each step of the play, the last being `playing` or
@@ -224,9 +236,9 @@ pub async fn play(conn: &mut Connection<'_>, request: &Request, asker: &Asker) -
         Ok(open) => open,
         Err(updating) => return fail(conn, request, &updating).await,
     };
-    let ask = super::body::<Play>(request).and_then(|Play { video, viewer, playback, source, replace }| {
+    let ask = super::body::<Play>(request).and_then(|Play { video, viewer, playback, source, replace, leaving }| {
         let player = player(viewer.map(Measured::viewer).transpose()?, playback, asker);
-        Ok(PlayTitle { video, pin: source, replace, player, plays: Plays::BROWSER, to: Destination::Plays })
+        Ok(PlayTitle { video, pin: source, replace, leaving, player, plays: Plays::BROWSER, to: Destination::Plays })
     });
     let ask = match ask {
         Ok(ask) => ask,
@@ -261,10 +273,10 @@ pub async fn play(conn: &mut Connection<'_>, request: &Request, asker: &Asker) -
 pub(in crate::daemon) async fn last(ctx: &Ctx, outcome: Outcome) -> Value {
     let (error, tried) = match outcome {
         Outcome::Played(played) => {
-            let Played { video, release, job, file, resume_at, tried, .. } = *played;
+            let Played { video, release, job, file, resume_at, hears, tried, .. } = *played;
             match super::play::playing_file(ctx, job, file).await {
                 Ok(play) => {
-                    let line = PlayingLine::Playing { video, release, play, resume_at };
+                    let line = PlayingLine::Playing { video, release, play, resume_at, hears };
                     return serde_json::to_value(line).expect("steps serialize");
                 }
                 Err(error) => (error, tried),
@@ -280,7 +292,14 @@ pub(in crate::daemon) async fn last(ctx: &Ctx, outcome: Outcome) -> Value {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) enum PlayingLine {
-    Playing { video: VideoRef, release: Release, play: super::play::Playing, resume_at: Option<f64> },
+    Playing {
+        video: VideoRef,
+        release: Release,
+        play: super::play::Playing,
+        resume_at: Option<f64>,
+        /// The languages its audio should be in, best first. Empty when they are not known.
+        hears: Vec<Language>,
+    },
 }
 
 /// What `POST /api/watched` takes.

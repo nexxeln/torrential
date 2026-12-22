@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime};
 pub const TITLES: &str = "titles";
 /// The folder of each anime's other names, as a JSON list.
 pub const ALIASES: &str = "aliases";
+/// The folder of the languages each title was made in, as a JSON list of codes.
+pub const LANGUAGES: &str = "languages";
 /// The folder of pictures, and of the misses remembered for a day.
 pub const PICTURES: &str = "pictures";
 /// The folder of the official listing pages.

@@ -521,6 +521,7 @@ fn the_panel_opens_on_the_saved_overrides_and_fits_60_columns() {
         screen: Some(torrential_core::Screen::Laptop),
         max_size: Some(5_000_000_000),
         playback: Some(torrential_core::Playback::H264),
+        language: None,
     };
     let mut state = searched_for((60, 16), Profile { detected: Some(mac()), preferences: five, ..Profile::default() });
     press(&mut state, "S");

@@ -712,6 +712,13 @@ expression: value
             ]
           },
           {
+            "name": "--language",
+            "help": "The language films and shows play in when a source has it, such as hi or Hindi. auto plays each in the language it was made in",
+            "takes_value": true,
+            "repeatable": false,
+            "value_name": "LANGUAGE"
+          },
+          {
             "name": "--updates",
             "help": "How to handle new versions: show a notice, install in the background, or never check",
             "takes_value": true,
@@ -1143,11 +1150,15 @@ expression: value
       },
       {
         "name": "result.query.profile",
-        "help": "What the results were ranked for. screen and playback each carry a value and a source, detected or override, and are null when nothing is known. max_size comes from the preferences that torrential setup saves. room, arch, and language are detected, and room is the bytes a download may take in the download folder. detected is null until the engine finishes detecting the machine after it starts. Within equal relevance, results that fit max_size, the room, and the player come first, then official and lawful sources, then the resolution closest to the screen, then the machine's CPU architecture, then releases in the system language"
+        "help": "What the results were ranked for. screen and playback each carry a value and a source, detected or override, and are null when nothing is known. max_size comes from the preferences that torrential setup saves. room, arch, and language are detected, and room is the bytes a download may take in the download folder. detected is null until the engine finishes detecting the machine after it starts. Within equal relevance, results that fit max_size, the room, and the player come first, then official and lawful sources, then the resolution closest to the screen, then the machine's CPU architecture, then releases in the system language. A title's sources go by the language it was made in instead, or by preferences.language when setup saved one"
       },
       {
         "name": "result.releases[].span",
         "help": "In sources, what of the film or series a release holds: film, an episode such as s3e5, a season such as s3, seasons such as s1-5, or complete"
+      },
+      {
+        "name": "result.releases[].spoken",
+        "help": "In sources, what the release name says of its audio. languages lists the languages it marks, and is empty when it does not say. several is true when it says it has audio in more than one"
       },
       {
         "name": "result.releases[].failed",

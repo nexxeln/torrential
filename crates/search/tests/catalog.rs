@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use torrential_core::catalog::Episode;
 use torrential_core::catalog::{Countries, Country};
-use torrential_core::{ArtKind, ErrorCode, Kind, TitleCard, TitleId};
+use torrential_core::{ArtKind, ErrorCode, Kind, TitleCard, TitleDetails, TitleId};
 use torrential_search::catalog::{Catalog, CatalogConfig, ImageFormat};
 
 const NOTLD: &str = "tt0063350";
@@ -106,6 +106,7 @@ impl Server {
             endpoint: Some(self.base.clone()),
             imdb_endpoint: Some(format!("{}/imdb", self.base)),
             anilist_endpoint: Some(format!("{}/anilist", self.base)),
+            wikidata_endpoint: Some(format!("{}/wikidata", self.base)),
             cache_dir: cache_dir.map(Path::to_path_buf),
         };
         Catalog::new(&config).unwrap().allow_plain_http_from(&self.base).unwrap()
@@ -700,6 +701,71 @@ async fn an_animes_other_names_come_from_anilist_once_and_no_other_title_asks() 
     assert_eq!(catalog.anime(&unknown).await, None);
     assert_eq!(catalog.anime(&unknown).await, None);
     assert_eq!(server.asked().len(), 2, "a title AniList does not know is asked for once a day");
+}
+
+/// Wikidata's answers for a title whose original languages are the items `languages`.
+fn wikidata(languages: &[u32]) -> Vec<(&'static str, Reply)> {
+    let statement =
+        |item: &u32| format!(r#"{{"mainsnak":{{"datavalue":{{"value":{{"numeric-id":{item}}}}}}},"rank":"normal"}}"#);
+    let statements: Vec<String> = languages.iter().map(statement).collect();
+    let claims = format!(r#"{{"claims":{{"P364":[{}]}}}}"#, statements.join(","));
+    let item = br#"{"query":{"search":[{"title":"Q124636001"}]}}"#;
+    vec![("/wikidata?action=query", ok(item.to_vec())), ("/wikidata?action=wbgetclaims", ok(claims.into_bytes()))]
+}
+
+/// Wikidata's items of the languages.
+const MALAYALAM: u32 = 36236;
+const KOREAN: u32 = 9176;
+const ENGLISH: u32 = 1860;
+
+fn from(countries: Countries) -> TitleDetails {
+    TitleDetails { countries, ..anime("tt0000003", "Some Film", 2024, &["Drama"]) }
+}
+
+async fn spoken(catalog: &Catalog, details: &TitleDetails) -> Vec<String> {
+    let languages = catalog.languages(details, Duration::from_secs(3)).await;
+    languages.iter().map(|language| language.code().to_string()).collect()
+}
+
+#[tokio::test]
+async fn a_titles_languages_come_from_wikidata_once_which_is_told_who_asks() {
+    let server = Server::start(|_| wikidata(&[MALAYALAM])).await;
+    let dir = scratch_dir("languages");
+    let catalog = server.catalog(true, Some(&dir));
+    let film = from(Countries::default());
+    assert_eq!(spoken(&catalog, &film).await, ["ml"]);
+    assert_eq!(spoken(&catalog, &film).await, ["ml"]);
+    let asked = server.asked();
+    assert_eq!(asked.len(), 2, "kept languages are not asked for again");
+    assert!(asked[0].contains("tt0000003") && asked[1].contains("Q124636001"), "{asked:?}");
+    let agent = server.agents.lock().unwrap()[0].clone();
+    assert!(agent.starts_with("torrential/") && agent.contains("github.com/nexxeln/torrential"), "{agent}");
+    assert_eq!(spoken(&server.catalog(false, Some(&dir)), &film).await, ["ml"]);
+    assert_eq!(server.asked().len(), 2, "with lookups off only what is kept answers");
+}
+
+#[tokio::test]
+async fn a_title_in_english_and_others_is_in_english_only_from_an_english_speaking_country() {
+    let both = Server::start(|_| wikidata(&[ENGLISH, KOREAN])).await;
+    assert_eq!(spoken(&both.catalog(true, None), &from(Countries::default())).await, ["ko"]);
+    assert_eq!(spoken(&both.catalog(true, None), &from([Country::Us].into())).await, ["en"]);
+    let english = Server::start(|_| wikidata(&[ENGLISH])).await;
+    assert_eq!(spoken(&english.catalog(true, None), &from(Countries::default())).await, ["en"]);
+}
+
+#[tokio::test]
+async fn without_wikidata_a_title_from_an_english_speaking_country_is_in_english_and_others_are_unknown() {
+    let down = Server::start(|_| vec![("/wikidata", status(500))]).await;
+    let catalog = down.catalog(true, None);
+    assert_eq!(spoken(&catalog, &from(Countries::default())).await, [""; 0]);
+    let before = down.asked().len();
+    assert_eq!(spoken(&catalog, &from([Country::Us].into())).await, ["en"]);
+    assert!(down.asked().len() > before, "a failed lookup is not remembered");
+    let unknown = Server::start(|_| wikidata(&[])).await;
+    let catalog = unknown.catalog(true, None);
+    assert_eq!(spoken(&catalog, &from(Countries::default())).await, [""; 0]);
+    assert_eq!(spoken(&catalog, &from(Countries::default())).await, [""; 0]);
+    assert_eq!(unknown.asked().len(), 2, "a title Wikidata does not know is asked for once a day");
 }
 
 #[tokio::test]

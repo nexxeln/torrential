@@ -200,6 +200,7 @@ pub enum Command {
     Get { get: Box<GetCommand>, reply: Reply<GetReply> },
     Play { play: Box<PlayCommand>, reply: Reply<(Job, Arc<Metainfo>)> },
     Played { id: TorrentId, reply: Reply<()> },
+    LetGo { id: TorrentId },
     Release { hold: Hold, reply: Reply<()> },
     Metadata { target: MetaTarget, deadline: Instant, reply: Reply<FilesInfo> },
     Cache { metainfo: Metainfo },
@@ -439,6 +440,7 @@ impl Owner {
             Command::Played { id, reply } => {
                 let _ = reply.send(self.played(id));
             }
+            Command::LetGo { id } => self.tending.left(id),
             Command::Release { hold, reply } => {
                 self.release(hold);
                 let _ = reply.send(Ok(()));

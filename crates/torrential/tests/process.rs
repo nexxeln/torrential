@@ -1113,7 +1113,7 @@ fn setup_shows_the_detected_machine_and_saves_and_clears_overrides() {
     let config = home.path("th/config/config.yaml");
     let file = config.display().to_string();
     let flags = "torrential setup --screen phone|laptop|tv|tv-4k|auto --max-size 8GB|none --playback \
-                 hevc-hdr|hevc|h264|auto --updates notify|auto|off";
+                 hevc-hdr|hevc|h264|auto --language auto|hi --updates notify|auto|off";
     let mac = "detected: 3024x1964 display with HDR, arm64, English";
 
     let shown = home.run(&["setup"]);
@@ -1150,6 +1150,12 @@ fn setup_shows_the_detected_machine_and_saves_and_clears_overrides() {
     );
     assert_eq!(cleared.code, 0, "{}", cleared.stderr);
     assert!(cleared.stdout.contains("· overrides: none\n"), "{}", cleared.stdout);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "");
+
+    let hindi = home.json(&["setup", "--language", "Hindi", "--json"]);
+    assert_eq!(hindi["profile"]["preferences"]["language"], serde_json::json!("hi"));
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "preferences:\n  language: hi\n");
+    assert_eq!(home.run(&["setup", "--language", "auto"]).code, 0);
     assert_eq!(std::fs::read_to_string(&config).unwrap(), "");
 
     let off = home.json(&["setup", "--updates", "off", "--json"]);

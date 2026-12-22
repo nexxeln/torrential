@@ -67,7 +67,7 @@ struct FieldSchema {
     help: &'static str,
 }
 
-const FIELDS: [FieldSchema; 8] = [
+const FIELDS: [FieldSchema; 9] = [
     FieldSchema {
         name: "progress.piece_map",
         help: "Where a download's data has arrived, in status, wait, and the TUI's watch stream: 64 characters, one \
@@ -89,12 +89,18 @@ const FIELDS: [FieldSchema; 8] = [
                download folder. detected is null until the engine finishes detecting the machine after it starts. \
                Within equal relevance, results that fit max_size, the room, and the player come first, then \
                official and lawful sources, then the resolution closest to the screen, then the machine's CPU \
-               architecture, then releases in the system language",
+               architecture, then releases in the system language. A title's sources go by the language it was \
+               made in instead, or by preferences.language when setup saved one",
     },
     FieldSchema {
         name: "result.releases[].span",
         help: "In sources, what of the film or series a release holds: film, an episode such as s3e5, a season such \
                as s3, seasons such as s1-5, or complete",
+    },
+    FieldSchema {
+        name: "result.releases[].spoken",
+        help: "In sources, what the release name says of its audio. languages lists the languages it marks, and is \
+               empty when it does not say. several is true when it says it has audio in more than one",
     },
     FieldSchema {
         name: "result.releases[].failed",

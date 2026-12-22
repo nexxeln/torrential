@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{self, Countries, Country, Episode, TitleCard, TitleDetails};
 use crate::error::{Error, ErrorCode};
 use crate::filetype::{FileType, Kind};
+use crate::language::Language;
 use crate::name::{self, year};
 use crate::quality::Quality;
 
@@ -400,6 +401,10 @@ pub struct Wanted {
     /// The title is an anime, whose fansub packs often name no season.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub anime: bool,
+    /// The languages the title was made in, which it plays in unless the person chose another.
+    /// Empty when they are not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<Language>,
 }
 
 impl Wanted {
@@ -426,6 +431,7 @@ impl Wanted {
             absolute: episode.and_then(|episode| absolute(details, episode)),
             aliases: Vec::new(),
             anime: false,
+            languages: Vec::new(),
         })
     }
 
@@ -847,7 +853,7 @@ fn completes(tokens: &[String], next: usize) -> bool {
     PACKS.contains(&word.as_str()) || is_tag(word) || year(word).is_some() || seasons(tokens, next).is_some()
 }
 
-fn is_tag(token: &str) -> bool {
+pub(crate) fn is_tag(token: &str) -> bool {
     TAGS.contains(&token.split('-').next().unwrap_or_default()) || TAGS.contains(&token)
 }
 
@@ -1028,6 +1034,7 @@ mod tests {
             absolute: None,
             aliases: Vec::new(),
             anime: false,
+            languages: Vec::new(),
         }
     }
 

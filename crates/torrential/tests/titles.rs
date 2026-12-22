@@ -228,7 +228,7 @@ fn play_hands_a_title_to_the_player_as_play_does_a_torrent() {
     assert_eq!(
         socketless(&portless(&std::fs::read_to_string(&argv).unwrap())).0,
         format!(
-            "--sub-file=http://127.0.0.1:PORT/{ARCHIVE}/3/night_of_the_living_dead.srt\n--slang=en\n\
+            "--sub-file=http://127.0.0.1:PORT/{ARCHIVE}/3/night_of_the_living_dead.srt\n--alang=en,eng\n--slang=en\n\
              --force-media-title=Night of the Living Dead (1968)\n--input-ipc-server=SOCKET\n\
              http://127.0.0.1:PORT/{ARCHIVE}/0/night_of_the_living_dead.mp4\n"
         )
@@ -298,7 +298,7 @@ fn play_starts_the_player_where_the_person_stopped() {
     assert_eq!(
         socketless(&portless(&std::fs::read_to_string(&argv).unwrap())).0,
         format!(
-            "--sub-file=http://127.0.0.1:PORT/{ARCHIVE}/3/night_of_the_living_dead.srt\n--slang=en\n\
+            "--sub-file=http://127.0.0.1:PORT/{ARCHIVE}/3/night_of_the_living_dead.srt\n--alang=en,eng\n--slang=en\n\
              --force-media-title=Night of the Living Dead (1968)\n--start=200\n--input-ipc-server=SOCKET\n\
              http://127.0.0.1:PORT/{ARCHIVE}/0/night_of_the_living_dead.mp4\n"
         )
