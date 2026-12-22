@@ -1357,13 +1357,13 @@ fn each_source_reports_once_over_a_titles_queries() {
     );
 }
 
-/// The releases a play tries, best first, for a film made in `language`, with names from real
+/// The releases a play tries, best first, for a film made in `language`, or several joined by a +, with names from real
 /// listings whose title is replaced. Each comes with its seeders, and `None` is archive.org's.
 fn in_play_order<'a>(language: &str, chosen: Option<&str>, releases: &[(&'a str, Option<u32>)]) -> Vec<&'a str> {
     let film = Wanted {
         name: "Movie".into(),
         year: Some(2024),
-        languages: Language::of(language).into_iter().collect(),
+        languages: language.split('+').filter_map(Language::of).collect(),
         ..night(Namesakes::None, 2024)
     };
     let profile = Profile {
@@ -1419,6 +1419,14 @@ fn a_language_the_person_chose_comes_before_the_original_and_then_any_other() {
     let all = [(tamil, None), (unsaid, None), (malayalam, None), (hindi, Some(3))];
     assert_eq!(in_play_order("ml", Some("hi"), &all), [hindi, malayalam, unsaid, tamil]);
     assert_eq!(in_play_order("ml", None, &all), [malayalam, unsaid, tamil, hindi]);
+}
+
+#[test]
+fn a_chosen_language_comes_first_among_those_a_film_was_made_in() {
+    let (malayalam, tamil, unsaid) = ("Movie (2024) Malayalam 1080p", "Movie (2024) Tamil 1080p", "Movie (2024) 1080p");
+    let all = [(tamil, Some(90)), (unsaid, Some(90)), (malayalam, Some(9))];
+    assert_eq!(in_play_order("ml+ta", Some("ml"), &all), [malayalam, unsaid, tamil]);
+    assert_eq!(in_play_order("ml+ta", None, &all)[0], tamil, "either is the original");
 }
 
 #[test]

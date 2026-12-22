@@ -1,14 +1,14 @@
 import { useEffect, useRef } from "react";
 import type { Release } from "../api";
 import { bytes, count, list, sentence } from "../lib/format";
-import { isVideo, RESOLUTIONS, spokenIn } from "../lib/release";
+import { RESOLUTIONS, spokenIn } from "../lib/release";
 import type { SearchState } from "../search/useSearch";
 import { Spinner } from "../ui/Spinner";
 import { skipText } from "./words";
 
 /** The sources to choose from, the one that plays first, then in the order Play tries them. */
 function choices(state: SearchState, current: Release | null, playing: string[]): Release[] {
-  const found = state.kind === "searching" || state.kind === "done" ? state.result?.releases.filter(isVideo) ?? [] : [];
+  const found = state.kind === "searching" || state.kind === "done" ? state.result?.releases ?? [] : [];
   const here = found.find((release) => playing.includes(release.id)) ?? current;
   return here ? [here, ...found.filter((release) => release.id !== here.id)] : found;
 }

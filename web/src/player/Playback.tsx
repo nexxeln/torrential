@@ -300,7 +300,10 @@ function Stage({ element, frame, play, media, onReload, onBack, shown, sources }
   /** The browser said it reads this file and does not, and the engine can repackage it. */
   const convertible = howKind === "direct" && converts && [mediaErrorCode(3), mediaErrorCode(4)].some((code) => code === failure?.code);
   useEffect(() => {
-    if (convertible) setDirectWorks(false);
+    if (!convertible) return;
+    setDirectWorks(false);
+    // The failure was the file's own. Kept, it would count against the repackaged one before that starts.
+    setSourceState({ kind: "streaming" });
   }, [convertible]);
   const { onStuck } = shown;
   useEffect(() => {

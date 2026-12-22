@@ -723,13 +723,18 @@ async fn a_title_play_while_a_cast_plays_resumes_where_the_tv_last_was() {
 /// Night of the Living Dead on the TV from the first of two sources, twenty minutes in, and the
 /// second source, which no one shares until `swarm` publishes it.
 async fn twenty_minutes_in(tv: &FakeTv) -> (Harness, TorrentFile, TorrentFile) {
+    twenty_minutes_in_with(tv, Outside::default()).await
+}
+
+/// `twenty_minutes_in`, with what `outside` sets.
+async fn twenty_minutes_in_with(tv: &FakeTv, outside: Outside) -> (Harness, TorrentFile, TorrentFile) {
     let first = torrent(0xc1, "Night.of.the.Living.Dead.1968.1080p.x264", &[("Night.1968.1080p.mkv", 2 * MIB)]);
     let second = torrent(0xc2, "Night.of.the.Living.Dead.1968.720p.x264", &[("Night.1968.720p.mkv", 2 * MIB)]);
     let catalog = vec![listed(&first, "knaben", Some(90)), listed(&second, "knaben", Some(40))];
     let search = fake::Search::scripted(catalog, vec![fake::Source::answers("knaben", 0)], BTreeMap::new());
     // Long enough for a source that sends nothing for a while to start in the end.
     let timing = Timing { file_list: Duration::from_secs(3), first_bytes: Duration::from_secs(10), ..super::TIMING };
-    let h = Harness::with_outside(search, Outside { tvs: Find::At(tv.ssdp), timing, ..Outside::default() });
+    let h = Harness::with_outside(search, Outside { tvs: Find::At(tv.ssdp), timing, ..outside });
     h.swarm.publish(first.clone());
     h.swarm.set_rate(100 * GIB);
     let playing = cast(&h, by_hand(Target::Title(night()))).await.unwrap();
@@ -864,6 +869,41 @@ async fn a_switch_given_up_or_to_a_source_that_does_not_start_leaves_the_cast_as
     assert_eq!((refused.state, refused.download), (CastState::Playing, Some(hex(&first))));
     assert_eq!(told(&tv).len(), 3);
     control(&h, CastAction::Stop).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_given_up_never_puts_its_source_back_on_when_the_one_before_fails() {
+    let tv = FakeTv::start(lan(), SINK).await;
+    let (h, _, second) = twenty_minutes_in(&tv).await;
+    h.swarm.publish(second.clone());
+    tv.set(|screen| screen.cannot_play = Some("720p.mkv"));
+    switch(&h, Some(&second)).await;
+    tv.until("the new source", |screen| screen.uri.ends_with("/Night.1968.720p.mkv")).await;
+    until(&h, "the new source starting", |cast| cast.state == CastState::Loading).await;
+
+    tv.set(|screen| screen.refuses = Some("1080p.mkv"));
+    switch(&h, None).await;
+    let over = until(&h, "the end", |cast| cast.ended()).await;
+    assert!(matches!(over.state, CastState::Ended { error: Some(_) }), "{over:?}");
+    let told = told(&tv);
+    assert_eq!(told.iter().filter(|name| *name == "Night.1968.720p.mkv").count(), 1, "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_source_before_stays_in_a_full_plays_folder_until_the_tv_plays_the_new_one() {
+    let tv = FakeTv::start(lan(), SINK).await;
+    let (h, first, second) = twenty_minutes_in_with(&tv, Outside { plays_max: 3 * MIB, ..Outside::default() }).await;
+    h.swarm.publish(second.clone());
+    tv.set(|screen| screen.cannot_play = Some("720p.mkv"));
+    switch(&h, Some(&second)).await;
+    tv.until("the new source", |screen| screen.uri.ends_with("/Night.1968.720p.mkv")).await;
+    // Played last, so it is not the one that leaves.
+    let other = torrent(0xc4, "other", &[("other.mp4", 2 * MIB)]);
+    h.swarm.publish(other.clone());
+    let (status, body) = post(&h, "/api/play", serde_json::json!({ "ref": magnet_link(&other) })).await;
+    assert_eq!(status, 200, "{body}");
+    let after = until(&h, "the way back", |cast| cast.switch_error.is_some() && cast.state == CastState::Playing).await;
+    assert_eq!(after.download, Some(hex(&first)), "though they do not all fit");
 }
 
 #[tokio::test(flavor = "multi_thread")]

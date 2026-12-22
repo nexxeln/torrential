@@ -219,10 +219,11 @@ pub(crate) fn audio(spoken: &Spoken, original: &[Language], chosen: Option<Langu
             Audio { elsewhere: u8::from(heard == Heard::Elsewhere), doubt }
         }
     };
-    let Some(chosen) = chosen.filter(|chosen| !original.contains(chosen)) else { return as_made };
+    let Some(chosen) = chosen.filter(|chosen| original != [*chosen]) else { return as_made };
     match spoken.heard(&[chosen], original) {
         Heard::Alone => Audio::default(),
         Heard::Among => Audio { doubt: 1, ..Audio::default() },
+        Heard::Unsaid if original.contains(&chosen) => as_made,
         Heard::Unsaid | Heard::Elsewhere => Audio { elsewhere: as_made.elsewhere + 1, ..as_made },
     }
 }

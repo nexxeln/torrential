@@ -29,7 +29,7 @@ use super::downloads;
 use super::media;
 use super::names::Names;
 use super::owner::plays::Destination;
-use super::owner::{Command, MetaTarget};
+use super::owner::{Command, Lease, MetaTarget, StreamFile};
 use super::playing::Open;
 use super::titles;
 use super::titles::attempt::{self, Outcome, PlayTitle, Played};
@@ -503,6 +503,15 @@ enum Left {
     Over,
     /// The person switched to this source.
     For(Box<Found>),
+    /// The person gave up the switch to this source before the TV showed that it plays.
+    Back,
+}
+
+/// The source a switch goes back to until the TV plays the new one. It counts as streamed until
+/// then, so its download stays in the plays folder.
+struct Before {
+    found: Box<Found>,
+    _streaming: (StreamFile, Lease),
 }
 
 /// The source a switch looks for, until it starts.
@@ -559,7 +568,7 @@ impl Run {
     /// source the TV does not play gives way to the one it played before.
     async fn play_all(&self, found: Found, control: &mut mpsc::UnboundedReceiver<Control>) -> Result<(), Error> {
         let mut found = Box::new(found);
-        let mut before: Option<Box<Found>> = None;
+        let mut before: Option<Before> = None;
         loop {
             self.view.send_modify(|cast| {
                 cast.name = found.name.clone();
@@ -569,7 +578,15 @@ impl Run {
                 cast.subtitle = found.subtitle.as_ref().map(|(_, path)| path.clone());
                 cast.state = CastState::Loading;
             });
-            match self.play(&found, &mut before, control).await {
+            // A TV asks for the file a range at a time and holds nothing open while it pauses, so the
+            // cast streams the file until it ends, which keeps its download in the plays folder.
+            let (id, index) = (found.id, found.file);
+            let streaming = self.ctx.owner.ask(|reply| Command::Stream { id, index, reply }).await;
+            let (streaming, played) = match streaming {
+                Ok(streaming) => (Some(streaming), self.play(&found, &mut before, control).await),
+                Err(error) => (None, Err(error)),
+            };
+            match played {
                 Ok(Left::Over) => return Ok(()),
                 Ok(Left::For(next)) => {
                     let left = std::mem::replace(&mut found, next);
@@ -578,11 +595,21 @@ impl Run {
                         // The TV never showed that it plays the source left, so the one before it
                         // stays the one to go back to.
                         Some(before) => {
-                            before.start_at = self.place();
+                            before.found.start_at = self.place();
                             self.ctx.owner.tell(Command::LetGo { id: left.id });
                         }
-                        None => before = Some(Box::new(Found { start_at: self.place(), ..*left })),
+                        None => {
+                            before = streaming.map(|streaming| Before {
+                                found: Box::new(Found { start_at: self.place(), ..*left }),
+                                _streaming: streaming,
+                            });
+                        }
                     }
+                }
+                Ok(Left::Back) => {
+                    let Some(back) = before.take() else { return Ok(()) };
+                    self.ctx.owner.tell(Command::LetGo { id: found.id });
+                    found = Box::new(Found { start_at: self.place(), ..*back.found });
                 }
                 Err(error) => {
                     let Some(back) = before.take() else { return Err(error) };
@@ -592,7 +619,7 @@ impl Run {
                         cast.switching = None;
                         cast.switch_error = Some(error);
                     });
-                    found = back;
+                    found = back.found;
                 }
             }
         }
@@ -608,14 +635,10 @@ impl Run {
     async fn play(
         &self,
         found: &Found,
-        before: &mut Option<Box<Found>>,
+        before: &mut Option<Before>,
         control: &mut mpsc::UnboundedReceiver<Control>,
     ) -> Result<Left, Error> {
         let ctx = &self.ctx;
-        // A TV asks for the file a range at a time and holds nothing open while it pauses, so the
-        // cast streams the file until it ends, which keeps its download in the plays folder.
-        let (id, index) = (found.id, found.file);
-        let _streaming = ctx.owner.ask(|reply| Command::Stream { id, index, reply }).await?;
         if let Some(cast) = self.before.clone() {
             tokio::select! {
                 () = ended(cast) => {}
@@ -680,7 +703,7 @@ impl Run {
     async fn follow(
         &self,
         found: &Found,
-        before: &mut Option<Box<Found>>,
+        before: &mut Option<Before>,
         token: &str,
         known: Option<f64>,
         control: &mut mpsc::UnboundedReceiver<Control>,
@@ -709,9 +732,9 @@ impl Run {
                             // The TV plays this source, so it is the one to go back to.
                             if contact.played
                                 && let Some(left) = before.take()
-                                && left.id != next.id
+                                && left.found.id != next.id
                             {
-                                self.ctx.owner.tell(Command::LetGo { id: left.id });
+                                self.ctx.owner.tell(Command::LetGo { id: left.found.id });
                             }
                             return Ok(Left::For(Box::new(next)));
                         }
@@ -728,7 +751,7 @@ impl Run {
                         Some(Control::Switch(None, reply)) if finding.is_none() && before.is_some() => {
                             self.view.send_modify(|cast| cast.switching = None);
                             let _ = reply.send(Ok(self.view.borrow().clone()));
-                            return Ok(Left::For(before.take().expect("checked above")));
+                            return Ok(Left::Back);
                         }
                         Some(Control::Switch(source, reply)) => {
                             let looking = source.map(|source| self.look_for(found, source)).transpose();
@@ -787,7 +810,7 @@ impl Run {
                         if now.duration_since(*switched.get_or_insert(now)) >= SWITCHED_AFTER
                             && let Some(left) = before.take()
                         {
-                            self.ctx.owner.tell(Command::LetGo { id: left.id });
+                            self.ctx.owner.tell(Command::LetGo { id: left.found.id });
                         }
                         let paused = transport == Transport::Paused;
                         if !paused && self.view.borrow().state == CastState::Paused {
