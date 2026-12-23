@@ -1,0 +1,273 @@
+/// A torrent made up here, and a peer that sends its files over BitTorrent's own protocol, on TCP and in the clear.
+namespace cli.tests
+
+const PIECE_SIZE: u64 = 16384
+
+/// The files of a torrent, one after another, and the `info` part of its .torrent file.
+struct Fixture {
+    name: str
+    files: Vec<(str, u64)>
+    bytes: Vec<u8>
+    info: Vec<u8>
+}
+
+/// Files of `name` with the sizes in `files`, filled from `seed`.
+fn Fixture.new(name: str, files: Vec<(str, u64)>, seed: u64) -> Fixture {
+    let total: u64 = 0
+    for f in files { total += f.1 }
+    let state: u64 = seed | 1
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0..total {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        bytes.push(((state >> 24) & 0xff).to_u8())
+    }
+    let info = std.bytes.Bytes.new()
+    info.push_str("d5:filesl")
+    for f in files {
+        info.push_str("d6:lengthi${f.1}e4:pathl")
+        for part in core.text.split(f.0, "/") { info.push_str("${part.len()}:$part") }
+        info.push_str("ee")
+    }
+    let hashes: Vec<u8> = []
+    let from: u64 = 0
+    while from < total {
+        for b in std.crypto.sha1(bytes[from..std.num.min<u64>(from + PIECE_SIZE, total)]) { hashes.push(b) }
+        from += PIECE_SIZE
+    }
+    info.push_str("e4:name${name.len()}:${name}12:piece lengthi${PIECE_SIZE}e6:pieces${hashes.len()}:")
+    info.push_bytes(hashes)
+    info.push_str("e")
+    Fixture { name: name.clone(), files: files.clone(), bytes, info: info.view_of().to_vec() }
+}
+
+fn Fixture.id(f: Fixture) -> str { std.enc.hex_str(std.crypto.sha1(f.info)) }
+
+fn Fixture.short(f: Fixture) -> str { first_six(f.id()) }
+
+fn Fixture.magnet(f: Fixture) -> str { "magnet:?xt=urn:btih:${f.id()}&dn=${f.name}" }
+
+fn Fixture.total(f: Fixture) -> u64 { f.bytes.len() }
+
+/// Writes the .torrent file into `home` and answers its path.
+fn Fixture.torrent_file(f: Fixture, home: Home) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("d4:info")
+    out.push_bytes(f.info)
+    out.push_str("e")
+    let path = home.path("${f.id()}.torrent")
+    put_bytes(path, out.view_of().to_vec()) ?? ()
+    path
+}
+
+fn Fixture.file(f: Fixture, name: str) -> Vec<u8> {
+    let from: u64 = 0
+    for file in f.files {
+        if file.0 == name { return f.bytes[from..from + file.1].to_vec() }
+        from += file.1
+    }
+    []
+}
+
+fn Fixture.downloaded(f: Fixture, home: Home, file: str) -> str { "${home.dl()}/${f.name}/$file" }
+
+fn Fixture.intact(f: Fixture, home: Home, file: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(f.downloaded(home, file))) { .Ok(bytes) => bytes == f.file(file), .Err(_) => false }
+}
+
+fn Fixture.all_intact(f: Fixture, home: Home) -> bool needs { std.sys.Fs } {
+    for file in f.files { if !f.intact(home, file.0) { return false } }
+    true
+}
+
+/// A peer that has a torrent's files, or the pieces of them it was given.
+struct Seeder {
+    listener: std.sync.Mutex<Option<std.os.Fd>>
+    port: u16
+    info: Vec<u8>
+    hash: Vec<u8>
+    bytes: Vec<u8>
+    has: Vec<bool>
+    /// Bytes of files a second, or 0 for as fast as they go.
+    rate: u64
+    sent: std.sync.Atomic<u64>
+    peers: std.sync.Atomic<u64>
+    stopped: std.sync.Atomic<bool>
+}
+
+fn Seeder.new(f: Fixture, rate: u64) -> Seeder needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let pieces = (f.total() + PIECE_SIZE - 1) / PIECE_SIZE
+    Seeder {
+        listener: std.sync.Mutex.new<Option<std.os.Fd>>(.Some(listener)), port, info: f.info.clone(), hash: std.crypto.sha1(f.info).to_vec(), bytes: f.bytes.clone(),
+        has: [true for _ in 0..pieces], rate, sent: std.sync.Atomic.new<u64>(0), peers: std.sync.Atomic.new<u64>(0), stopped: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+fn Seeder.close(move s: Seeder) needs { std.sys.Net } {
+    let Seeder { listener, .. } = s
+    if std.sync.Mutex.into_inner(move listener) is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+}
+
+fn Seeder.address(s: Seeder) -> str { "127.0.0.1:${s.port}" }
+
+fn Seeder.stop(s: Seeder) { s.stopped.store(true, .SeqCst) }
+
+/// The bytes of files it sent.
+fn Seeder.uploaded(s: Seeder) -> u64 { s.sent.load(.SeqCst) }
+
+/// The same, once no peer is left.
+fn Seeder.uploaded_once_alone(s: Seeder) -> u64 needs { std.sys.Clock } {
+    let _ = eventually(60, { => s.peers.load(.SeqCst) == 0 })
+    s.uploaded()
+}
+
+struct Peer {
+    fd: std.os.Fd
+    rx: Vec<u8> = []
+    tx: std.bytes.Bytes
+    at: u64 = 0
+    /// Blocks asked for and not sent: the piece, where it begins, and how long it is.
+    wants: Vec<(u64, u64, u64)> = []
+    greeted: bool = false
+    /// The number the peer gives its metadata messages.
+    metadata: u64 = 0
+    done: bool = false
+}
+
+/// Sends what its peers ask for until `Seeder.stop`, and then hangs up.
+fn Seeder.serve(s: Seeder) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let peers: Vec<Peer> = []
+    // When the next block may go, so that the rate holds over all peers.
+    let next = std.sys.Clock.now()
+    while !s.stopped.load(.SeqCst) {
+        loop {
+            let came: Option<std.os.Fd> = s.listener.with { mut l => match l { .Some(fd) => try std.sys.Net.accept_nonblocking(fd), .None => .None } }
+            match move came { .Some(fd) => peers.push(Peer { fd, tx: std.bytes.Bytes.new() }), .None => break }
+        }
+        for i in 0..peers.len() {
+            s.hear(mut peers[i])
+            s.send(mut peers[i], mut next)
+        }
+        let left: Vec<Peer> = []
+        for p in move peers { if p.done { hang_up(move p) } else { left.push(p) } }
+        peers = left
+        s.peers.store(peers.len(), .SeqCst)
+        let slept: Option<()> = try std.tasks.sleep(std.time.millis(1))
+        if slept.is_none() { break }
+    }
+    let listener: Option<std.os.Fd> = s.listener.with { mut l => l.take() }
+    if move listener is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+    for p in move peers { hang_up(move p) }
+    s.peers.store(0, .SeqCst)
+}
+
+fn hang_up(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = p
+    std.sys.Net.close(move fd) ?? ()
+}
+
+fn be32(bytes: [u8], at: u64) -> u64 { (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64() }
+
+fn Peer.push32(mut p: Peer, n: u64) { for shift in [24u64, 16, 8, 0] { p.tx.push_byte(((n >> shift) & 0xff).to_u8()) } }
+
+/// Queues a message of `kind` with `body`.
+fn Peer.tell(mut p: Peer, kind: u8, body: [u8]) {
+    p.push32(body.len() + 1)
+    p.tx.push_byte(kind)
+    p.tx.push_bytes(body)
+}
+
+fn Seeder.hear(s: Seeder, mut p: Peer) needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    match (try std.sys.Net.recv_upto(p.fd, mut got, 65536)) {
+        .Ok(n) => if n == 0 { p.done = true; return },
+        .Err(e) => if !waits(e) { p.done = true; return },
+    }
+    p.rx.push_bytes(got.view_of())
+    if !p.greeted {
+        // A peer that greets another way, as with an encrypted handshake, tries again in the clear.
+        let hello: [u8] = "\u{13}BitTorrent protocol"
+        for i in 0..std.num.min<u64>(p.rx.len(), hello.len()) { if p.rx[i] != hello[i] { p.done = true; return } }
+        if p.rx.len() < 68 { return }
+        if p.rx[28..48].to_vec() != s.hash { p.done = true; return }
+        p.greeted = true
+        p.rx = p.rx[68..].to_vec()
+        p.tx.push_bytes(hello)
+        p.tx.push_bytes([0u8, 0, 0, 0, 0, 0x10, 0, 0])
+        p.tx.push_bytes(s.hash)
+        p.tx.push_str("-BL0001-000000000000")
+        let extended: [u8] = "\0d1:md11:ut_metadatai1ee13:metadata_sizei${s.info.len()}ee"
+        p.tell(20, extended)
+        let field: Vec<u8> = [0u8 for _ in 0..(s.has.len() + 7) / 8]
+        for i in 0..s.has.len() { if s.has[i] { field[i / 8] |= 128u8 >> (i % 8).to_u8() } }
+        p.tell(5, field)
+        p.tell(1, [])
+    }
+    let from: u64 = 0
+    while p.rx.len() - from >= 4 {
+        let length = be32(p.rx, from)
+        if p.rx.len() - from - 4 < length { break }
+        if length > 0 {
+            let body = p.rx[from + 5..from + 4 + length].to_vec()
+            s.told_by(mut p, p.rx[from + 4], body)
+        }
+        from += 4 + length
+    }
+    if from > 0 { p.rx = p.rx[from..].to_vec() }
+}
+
+/// Takes in a message of `kind` with `body`.
+fn Seeder.told_by(s: Seeder, mut p: Peer, kind: u8, body: Vec<u8>) {
+    if kind == 6 && body.len() == 12 { p.wants.push((be32(body, 0), be32(body, 4), be32(body, 8))) }
+    if kind == 8 && body.len() == 12 {
+        let gone = (be32(body, 0), be32(body, 4), be32(body, 8))
+        p.wants = [w for w in p.wants if w != gone]
+    }
+    if kind != 20 || body.len() < 2 { return }
+    let text = std.text.from_utf8_lossy(body[1..])
+    if body[0] == 0 {
+        if number_after(text, "11:ut_metadatai") is .Some(n) { p.metadata = n }
+    } else if number_after(text, "8:msg_typei") == Option.Some(0) {
+        let piece = number_after(text, "5:piecei") ?? 0
+        let from = std.num.min<u64>(piece * PIECE_SIZE, s.info.len())
+        let out = std.bytes.Bytes.new()
+        out.push_byte(p.metadata.to_u8())
+        out.push_str("d8:msg_typei1e5:piecei${piece}e10:total_sizei${s.info.len()}ee")
+        out.push_bytes(s.info[from..std.num.min<u64>(from + PIECE_SIZE, s.info.len())])
+        p.tell(20, out.view_of())
+    }
+}
+
+fn number_after(text: str, before: str) -> Option<u64> {
+    let (_, rest) = core.text.split_once(text, before)?
+    core.text.parse_u64(core.text.split(rest, "e")[0])
+}
+
+fn Seeder.send(s: Seeder, mut p: Peer, mut next: u64) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    while !p.wants.is_empty() && p.tx.len() - p.at < 262144 && (s.rate == 0 || now >= next) {
+        let (piece, begin, length) = p.wants[0]
+        p.wants = p.wants[1..].to_vec()
+        let from = piece * PIECE_SIZE + begin
+        if piece >= s.has.len() || !s.has[piece] || from + length > s.bytes.len() { continue }
+        p.push32(length + 9)
+        p.tx.push_byte(7)
+        p.push32(piece)
+        p.push32(begin)
+        p.tx.push_bytes(s.bytes[from..from + length])
+        let _ = s.sent.fetch_add(length, .SeqCst)
+        if s.rate > 0 { next = std.num.max<u64>(next, now) + length * S / s.rate }
+    }
+    while p.at < p.tx.len() {
+        match (try std.sys.Net.send_from(p.fd, p.tx, p.at)) {
+            .Ok(n) => p.at += n,
+            .Err(e) => { if !waits(e) { p.done = true }; return }
+        }
+    }
+    p.tx.clear()
+    p.at = 0
+}

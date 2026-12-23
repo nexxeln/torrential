@@ -1,0 +1,712 @@
+/// Downloads from a peer on this machine: what reaches the disk, and what survives pauses, crashes and damage.
+namespace cli.tests
+
+const SLOW: u64 = 262144
+/// libtorrent waits 60 seconds before it dials a peer again after disconnecting it, as on pause or a refused connection.
+/// With one seeder, nothing else fills that gap.
+const RECONNECT: str = "4m"
+
+fn set(seed: u64) -> Fixture { Fixture.new("set", [("a.bin", 300000), ("b.bin", 200000), ("docs/readme.txt", 70000)], seed) }
+
+fn big(seed: u64) -> Fixture { Fixture.new("big", [("a.bin", 1200000), ("b.bin", 900000)], seed) }
+
+/// Two files of four pieces each.
+fn even(seed: u64) -> Fixture { Fixture.new("set", [("a.bin", 65536), ("b.bin", 65536)], seed) }
+
+/// A home whose engine knows the peers at `peers`.
+fn Home.seeded(peers: str) -> Home needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = Home.new()?
+    home.set(daemon.hooks.PEERS, peers)
+    home.set(daemon.hooks.DISK, "roomy")
+    home
+}
+
+fn Home.job(h: Home, id: str) -> std.json.Value needs { std.sys.Process } { part(h.doc("status $id"), "jobs.0") ?? std.json.Value.Null }
+
+fn state(job: std.json.Value) -> str { at(job, "state") }
+
+fn verified(job: std.json.Value) -> u64 { core.text.parse_u64(at(job, "progress.verified")) ?? 0 }
+
+/// The download, once `done` says yes to it or a minute has passed.
+fn Home.until(h: Home, id: str, done: |std.json.Value| -> bool) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 60 * S
+    let job = h.job(id)
+    while !done(job) && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(100))
+        job = h.job(id)
+    }
+    job
+}
+
+fn Home.get(h: Home, line: str) -> std.json.Value needs { std.sys.Process } { h.doc("get $line --dir ${h.dl()}") }
+
+/// The result of a command that changes one download.
+fn Home.change(h: Home, line: str) -> str needs { std.sys.Process } { at(h.doc(line), "changes.0.result") }
+
+fn Home.stop(h: Home) needs { std.sys.Process } { let _ = h.doc("daemon stop") }
+
+/// Ends the engine as a crash would, and says whether it is gone.
+fn Home.crash(h: Home) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let pid = core.text.parse_u32(at(h.doc("daemon status"), "pid")) ?? 0
+    if pid == 0 { return false }
+    end_at_once(pid)
+    gone(pid)
+}
+
+/// Every file under `dir`, with its size, its time and what it holds.
+fn files_under(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = "$dir/${e.name}"
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        if stat is .Some(stat) {
+            if stat.kind == std.sys.FileKind.Dir { for f in files_under(path) { out.push(f.clone()) } } else {
+                out.push("$path ${stat.len} ${stat.modified.ns} ${daemon.files.sha256(std.sys.Fs.read(path) ?? [])}")
+            }
+        }
+    }
+    std.slice.sort(mut out)
+    out
+}
+
+/// The verified bytes of each file of a download.
+fn Home.by_file(h: Home, id: str) -> Vec<u64> needs { std.sys.Process } { [core.text.parse_u64(n) ?? 0 for n in each(h.doc("files $id"), "files.files", "verified")] }
+
+fn sum(all: Vec<u64>) -> u64 { let n: u64 = 0; for x in all { n += x }; n }
+
+/// Turns over every bit of the byte `offset` of the file at `path`.
+fn damage(path: str, offset: u64) needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? []
+    if offset < bytes.len() { bytes[offset] ^= 255 }
+    put_bytes(path, bytes) ?? ()
+}
+
+/// Runs `body` while the seeder sends.
+fn Seeder.during<T>(s: Seeder, body: () -> T) -> T needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let serving = fork { s.serve() }
+        let out = body()
+        s.stop()
+        std.tasks.Task.join_ok(move serving)
+        out
+    }
+}
+
+@timeout(secs: 120)
+test "a .torrent file downloads and every file matches its source" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = set(1)
+        let seeder = Seeder.new(f, 0)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let (outcome, wait, job) = seeder.during({ => (at(home.get(f.torrent_file(home)), "reply.outcome"), home.ask("wait ${f.short()}"), home.job(f.id())) })
+        assert outcome == "started"
+        assert (wait.code, wait.err) == (0, "")
+        assert (state(job), verified(job)) == ("done", f.total())
+        assert f.all_intact(home)
+    }
+}
+
+@timeout(secs: 120)
+test "a --files glob downloads only the matching files" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = set(3)
+        let seeder = Seeder.new(f, 0)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let wait = seeder.during({ =>
+            let _ = home.get("${f.magnet()} --files *.bin")
+            home.ask("wait ${f.short()}")
+        })
+        assert (wait.code, wait.err) == (0, "")
+        let job = home.job(f.id())
+        assert (state(job), at(job, "progress.size")) == ("done", "500000")
+        assert f.intact(home, "a.bin") && f.intact(home, "b.bin")
+        assert !f.intact(home, "docs/readme.txt")
+        assert ["${at(x, "path")} ${at(x, "selected")}" for x in items(home.doc("files ${f.short()}"), "files.files")] == ["a.bin true", "b.bin true", "docs/readme.txt false"]
+    }
+}
+
+@timeout(secs: 200)
+test "a removed torrent reuses completed files without a peer" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = even(21)
+        let first = Seeder.new(f, 0)?
+        defer (move first).close()
+        let home = Home.seeded(first.address())?
+        defer (move home).close()
+        let file = f.torrent_file(home)
+        let short = f.short()
+        assert first.during({ =>
+            let _ = home.get("$file --files a.bin")
+            let code = home.ask("wait $short").code
+            let _ = home.doc("rm $short")
+            home.stop()
+            code
+        }) == 0
+        let before = files_under(home.dl())
+        home.set(daemon.hooks.PEERS, "")
+        let _ = home.get("$file --files a.bin")
+        assert home.ask("wait $short --timeout 20s").code == 0
+        assert verified(home.job(f.id())) == 65536
+        assert files_under(home.dl()) == before && before.len() == 1
+        assert !there(f.downloaded(home, "b.bin"))
+
+        let _ = home.doc("rm $short")
+        home.stop()
+        let second = Seeder.new(f, 0)?
+        defer (move second).close()
+        home.set(daemon.hooks.PEERS, second.address())
+        assert second.during({ =>
+            let _ = home.get("${f.magnet()} --files b.bin")
+            home.ask("wait $short").code
+        }) == 0
+        assert f.intact(home, "b.bin")
+        // The file downloaded before stays untouched when only the other one is selected.
+        assert has(files_under(home.dl()), before[0])
+        assert second.uploaded() == 65536
+    }
+}
+
+/// The last selected piece overlaps the readme skipped before. Adding the torrent again with that file may fetch this
+/// shared piece again; its bytes of b.bin count as verified before, while its bytes of the readme do not.
+@timeout(secs: 200)
+test "a removed partial torrent reuses pieces with a new file selection" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = Fixture.new("set", [("a.bin", 1200000), ("b.bin", 900000), ("docs/readme.txt", 70000)], 22)
+        let first = Seeder.new(f, SLOW)?
+        defer (move first).close()
+        let home = Home.seeded(first.address())?
+        defer (move home).close()
+        let short = f.short()
+        let before = first.during({ =>
+            let _ = home.get("${f.magnet()} --files *.bin")
+            let _ = home.until(f.id(), { job => verified(job) >= 500000 })
+            let _ = home.doc("pause $short")
+            let before = verified(home.job(f.id()))
+            let _ = home.doc("rm $short")
+            home.stop()
+            before
+        })
+        let selected: u64 = 2100000
+        assert before >= 500000 && before < selected
+        let second = Seeder.new(f, 0)?
+        defer (move second).close()
+        home.set(daemon.hooks.PEERS, second.address())
+        assert second.during({ =>
+            let _ = home.get("${f.magnet()} --files *.bin --files docs/readme.txt")
+            home.ask("wait $short").code
+        }) == 0
+        assert second.uploaded() <= f.total() - before + selected % PIECE_SIZE
+        assert f.all_intact(home)
+    }
+}
+
+@timeout(secs: 120)
+test "a magnet hashes existing files after fetching its metadata" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = even(23)
+        let seeder = Seeder.new(f, 0)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        put_bytes(f.downloaded(home, "a.bin"), f.file("a.bin"))?
+        damage(f.downloaded(home, "a.bin"), 100)
+        assert !f.intact(home, "a.bin")
+        assert seeder.during({ =>
+            let _ = home.get("${f.magnet()} --files a.bin")
+            home.ask("wait ${f.short()}").code
+        }) == 0
+        assert f.intact(home, "a.bin")
+        // Only the damaged piece needed downloading.
+        assert seeder.uploaded() == PIECE_SIZE
+        assert !there(f.downloaded(home, "b.bin"))
+    }
+}
+
+@timeout(secs: 400)
+test "pause stops writes and resume finishes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = big(4)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let short = f.short()
+        scope {
+            let serving = fork { seeder.serve() }
+            let _ = home.get(f.torrent_file(home))
+            let _ = home.until(f.id(), { job => verified(job) >= f.total() / 4 })
+            assert home.change("pause $short") == "paused"
+            let paused = home.job(f.id())
+            let before = files_under(home.dl())
+            std.sys.Clock.sleep(std.time.millis(1500))
+            assert files_under(home.dl()) == before
+            let still = home.job(f.id())
+            assert (state(still), verified(still)) == ("paused", verified(paused))
+            assert verified(still) < f.total()
+            let map = at(paused, "progress.piece_map")
+            assert at(still, "progress.piece_map") == map
+            // Every run of the map holds selected pieces, and it is as full as the download.
+            let digits: [u8] = map
+            assert digits.len() == 64 && digits.all({ b => b >= '0' && b <= '8' })
+            let filled: u64 = 0
+            for b in digits { filled += (b - '0').to_u64() }
+            let share = verified(paused) * 1000 / f.total()
+            let shown = filled * 1000 / 512
+            assert shown < share + 70 && share < shown + 70
+            assert home.change("resume $short") == "resumed"
+            assert home.ask("wait $short --timeout $RECONNECT").code == 0
+            assert at(home.job(f.id()), "progress.piece_map") == "-"
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+        assert f.all_intact(home)
+    }
+}
+
+@timeout(secs: 120)
+test "a paused download keeps its file progress across an engine restart" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = big(9)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let short = f.short()
+        let (result, paused, before, after, left) = seeder.during({ =>
+            let _ = home.get(f.torrent_file(home))
+            let _ = home.until(f.id(), { job => verified(job) >= f.total() / 3 })
+            let result = home.change("pause $short")
+            let paused = verified(home.job(f.id()))
+            let before = home.by_file(short)
+            home.stop()
+            (result, paused, before, home.by_file(short), state(home.job(f.id())))
+        })
+        assert result == "paused"
+        assert sum(before) == paused && before.len() == 2 && before.all({ n => n > 0 })
+        assert after == before
+        assert left == "paused"
+    }
+}
+
+/// The addresses the engine's log says it listened on.
+fn Home.logged_addresses(h: Home) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for line in lines(h.log()) {
+        if core.text.split_once(line, " listening on ") is .Some((_, rest)) {
+            if core.text.split_once(rest, " (tcp)") is .Some((address, "")) { out.push(address.clone()) }
+        }
+    }
+    out
+}
+
+@timeout(secs: 400)
+test "a killed engine resumes by itself without downloading verified pieces again" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = big(5)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let short = f.short()
+        scope {
+            let serving = fork { seeder.serve() }
+            let _ = home.get(f.torrent_file(home))
+            let before = verified(home.until(f.id(), { job => verified(job) >= f.total() / 3 }))
+            let listened = home.logged_addresses()
+            assert listened.len() > 0
+            std.sys.Clock.sleep(std.time.millis(1000))
+            assert home.crash()
+            let sent = seeder.uploaded_once_alone()
+            assert home.change("resume $short") == "already_running"
+            let now = home.logged_addresses()
+            assert now.len() > listened.len() && now[now.len() - 1] == listened[listened.len() - 1]
+            assert home.ask("wait $short").code == 0
+            assert seeder.uploaded() - sent <= f.total() - before
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+        assert f.all_intact(home)
+    }
+}
+
+/// The verified count saved with the resume data is read when its alert arrives, and the resume data can trail it by the
+/// pieces still being written, so only "some, at most that" holds.
+@timeout(secs: 200)
+test "a killed engine trusts its last periodic save instead of hashing the files" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = big(8)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        home.set(daemon.hooks.SAVE_RESUME_EVERY, "1s")
+        seeder.during({ =>
+            let _ = home.get(f.torrent_file(home))
+            let _ = home.until(f.id(), { job => verified(job) >= f.total() / 3 })
+        })
+        std.sys.Clock.sleep(std.time.millis(3000))
+        let saved = verified(home.job(f.id()))
+        assert home.crash()
+        for name in ["a.bin", "b.bin"] {
+            let path = f.downloaded(home, name)
+            if there(path) { put_bytes(path, [0u8 for _ in 0..std.sys.Fs.stat(path)?.len])? }
+        }
+        let job = home.until(f.id(), { job => state(job) == "downloading" })
+        assert (state(job), verified(job)) == ("downloading", saved)
+        let kept = sum(home.by_file(f.short()))
+        assert kept >= 1 && kept <= saved
+    }
+}
+
+@timeout(secs: 120)
+test "a download whose seeder lacks the rest stops with no source and keeps what it verified" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = big(10)
+        let a_alone = 73 * PIECE_SIZE
+        let seeder = Seeder.new(f, 0)?
+        defer (move seeder).close()
+        for i in 73..seeder.has.len() { seeder.has[i] = false }
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        home.set(daemon.hooks.STALL_AFTER, "3s")
+        let (wait, job, again) = seeder.during({ =>
+            let _ = home.get(f.torrent_file(home))
+            let wait = home.ask("wait ${f.short()} --timeout 60s --json")
+            let job = home.job(f.id())
+            home.stop()
+            (wait, job, home.job(f.id()))
+        })
+        assert (wait.code, at(doc_of(last_line(wait.out)), "outcome")) == (7, "error")
+        assert (state(job), at(job, "error.code"), verified(job)) == ("error", "no_source", a_alone)
+        assert verified(again) == a_alone
+    }
+}
+
+@timeout(secs: 200)
+test "after a storage error resume downloads what never reached the disk" {
+    provide { std.sys.Host, std.os.Libc, host.Calls, std.tasks.PoolTasks } {
+        // Root writes past any mode.
+        if !asked_for() || host.uid() == 0 { return }
+        let f = Fixture.new("set", [("a.bin", 4000000), ("b.bin", 300000)], 14)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let (short, folder) = (f.short(), "${home.dl()}/set")
+        let (failed, job, after) = seeder.during({ =>
+            let file = f.torrent_file(home)
+            let _ = home.get("$file --files a.bin")
+            let _ = home.until(f.id(), { job => verified(job) >= 524288 })
+            let mode = match (try std.sys.Fs.stat(folder)) { .Ok(s) => (s.mode & 0o777).to_u32(), .Err(_) => 0o755 }
+            host.set_mode(folder, 0o555) ?? ()
+            let _ = home.get("$file --files *.bin")
+            let failed = home.ask("wait $short --timeout 60s")
+            host.set_mode(folder, mode) ?? ()
+            let job = home.job(f.id())
+            home.stop()
+            let _ = home.doc("resume $short")
+            (failed, job, home.ask("wait $short --timeout 60s"))
+        })
+        assert failed.code == 7
+        assert (state(job), at(job, "error.code")) == ("error", "storage_error")
+        assert after.code == 0
+        // The pieces of b.bin that passed their check but failed to write came again.
+        assert f.all_intact(home)
+    }
+}
+
+@timeout(secs: 200)
+test "a check that cannot read a file fails and keeps what was verified" {
+    provide { std.sys.Host, std.os.Libc, host.Calls, std.tasks.PoolTasks } {
+        // Root reads past any mode.
+        if !asked_for() || host.uid() == 0 { return }
+        let f = set(15)
+        let seeder = Seeder.new(f, 0)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let short = f.short()
+        assert seeder.during({ =>
+            let _ = home.get(f.torrent_file(home))
+            home.ask("wait $short").code
+        }) == 0
+        let path = f.downloaded(home, "a.bin")
+        host.set_mode(path, 0o000)?
+        let checking = home.change("verify $short")
+        let job = home.until(f.id(), { job => state(job) != "checking" })
+        host.set_mode(path, 0o644)?
+        assert (checking, at(job, "error.code")) == ("checking", "storage_error")
+        home.stop()
+        assert verified(home.job(f.id())) == f.total()
+        let _ = home.doc("verify $short")
+        assert state(home.until(f.id(), { job => state(job) != "checking" })) == "done"
+    }
+}
+
+/// With nothing connected there is nothing to judge.
+@timeout(secs: 120)
+test "a download whose only seeder leaves keeps waiting" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = big(12)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        home.set(daemon.hooks.STALL_AFTER, "2s")
+        let had = seeder.during({ =>
+            let _ = home.get(f.torrent_file(home))
+            verified(home.until(f.id(), { job => verified(job) >= f.total() / 3 }))
+        })
+        assert had >= f.total() / 3
+        assert home.ask("wait ${f.short()} --timeout 8s").code == 8
+        assert state(home.job(f.id())) == "downloading"
+    }
+}
+
+/// A peer on 127.0.0.1 sends this small set well within two seconds when nothing binds the engine.
+@timeout(secs: 120)
+test "a download bound to a missing interface waits for it and takes nothing from a peer" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = set(13)
+        let seeder = Seeder.new(f, 0)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        home.write_config("torrent_interface: tr-missing0\n")?
+        let (job, status, after) = seeder.during({ =>
+            let _ = home.get(f.torrent_file(home))
+            let job = home.until(f.id(), { job => at(job, "waiting_for") == "tr-missing0" })
+            let status = home.ask("status")
+            std.sys.Clock.sleep(std.time.millis(2000))
+            (job, status, home.job(f.id()))
+        })
+        assert (state(job), at(job, "waiting_for")) == ("downloading", "tr-missing0")
+        assert status.out.contains("waiting for tr-missing0, the torrent_interface in config.yaml, to come up")
+        assert (verified(after), seeder.uploaded()) == (0, 0)
+    }
+}
+
+@timeout(secs: 120)
+test "a download bound to the loopback interface finishes through it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = set(14)
+        let seeder = Seeder.new(f, 0)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        home.write_config("torrent_interface: ${if std.os.macos() { "lo0" } else { "lo" }}\n")?
+        let wait = seeder.during({ =>
+            let _ = home.get(f.torrent_file(home))
+            home.ask("wait ${f.short()}")
+        })
+        assert (wait.code, wait.err) == (0, "")
+        let job = home.job(f.id())
+        assert (state(job), verified(job), at(job, "waiting_for")) == ("done", f.total(), "-")
+    }
+}
+
+/// Byte 100 of the fourth piece of a.bin.
+const SPOT: u64 = 49252
+
+@timeout(secs: 200)
+test "verify reports a corrupted byte and --repair fixes it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = set(6)
+        let seeder = Seeder.new(f, 0)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let short = f.short()
+        scope {
+            let serving = fork { seeder.serve() }
+            let _ = home.get(f.torrent_file(home))
+            assert home.ask("wait $short").code == 0
+            damage(f.downloaded(home, "a.bin"), SPOT)
+            assert home.change("verify $short") == "checking"
+            let job = home.until(f.id(), { job => state(job) != "checking" })
+            assert (at(job, "error.code"), at(job, "error.message")) == ("verification_failed", "1 damaged piece in the selected files")
+            assert verified(job) == f.total() - PIECE_SIZE
+            assert !f.intact(home, "a.bin")
+            assert home.change("verify $short --repair") == "checking"
+            assert home.ask("wait $short").code == 0
+            assert f.intact(home, "a.bin")
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+@timeout(secs: 200)
+test "a failed check outlives the engine and resume repairs the damage" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = set(11)
+        let seeder = Seeder.new(f, 0)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let short = f.short()
+        scope {
+            let serving = fork { seeder.serve() }
+            let _ = home.get(f.torrent_file(home))
+            assert home.ask("wait $short").code == 0
+            damage(f.downloaded(home, "a.bin"), SPOT)
+            assert home.change("verify $short") == "checking"
+            let _ = home.until(f.id(), { job => state(job) == "error" })
+            home.stop()
+            let job = home.job(f.id())
+            assert (state(job), verified(job)) == ("error", f.total() - PIECE_SIZE)
+            assert sum(home.by_file(short)) == f.total() - PIECE_SIZE
+            assert home.change("resume $short") == "resumed"
+            assert home.ask("wait $short").code == 0
+            assert f.intact(home, "a.bin")
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+@timeout(secs: 120)
+test "a symbolic link inside the download folder is refused and nothing lands where it points" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = set(16)
+        let seeder = Seeder.new(f, 0)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let (outside, link) = (home.path("outside"), "${home.dl()}/set")
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.make_dir_all(home.dl())?
+        std.sys.Fs.symlink(outside, link)?
+        let (refused, jobs) = seeder.during({ => (home.ask("get ${f.torrent_file(home)} --dir ${home.dl()} --json"), at(home.doc("status"), "jobs")) })
+        assert jobs == "[]"
+        assert refused.code == 4 && files_under(outside).is_empty()
+        assert [at(refused.doc(), "error.$key") for key in ["code", "message", "hint"]] == ["path_conflict", "$link is a symbolic link, and torrential writes only inside ${home.dl()}", "remove the link, or choose another folder with --dir"]
+    }
+}
+
+@timeout(secs: 200)
+test "a download to files a queued download will write is refused" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let first = Fixture.new("pack", [("same.bin", 300000)], 17)
+        let second = Fixture.new("pack", [("same.bin", 300000)], 18)
+        let a = Seeder.new(first, 0)?
+        defer (move a).close()
+        let b = Seeder.new(second, 0)?
+        defer (move b).close()
+        let home = Home.seeded("${a.address()},${b.address()}")?
+        defer (move home).close()
+        let blockers = [std.text.repeat("01", 20), std.text.repeat("02", 20), std.text.repeat("03", 20)]
+        let (outcomes, refused, jobs) = a.during({ => b.during({ =>
+            let outcomes: Vec<str> = [at(home.get("magnet:?xt=urn:btih:$hash"), "reply.outcome") for hash in blockers]
+            outcomes.push(at(home.get(first.torrent_file(home)), "reply.outcome"))
+            let refused = home.ask("get ${second.torrent_file(home)} --dir ${home.dl()} --json")
+            for hash in blockers { let _ = home.doc("rm ${first_six(hash)}") }
+            let _ = eventually(60, { => items(home.doc("status"), "jobs").all({ job => state(job) == "done" }) })
+            (outcomes, refused, ["${at(job, "id")} ${state(job)}" for job in items(home.doc("status"), "jobs")])
+        }) })
+        assert outcomes == ["started", "started", "started", "queued"]
+        assert jobs == ["${first.id()} done"]
+        assert first.intact(home, "same.bin")
+        let short = first.short()
+        assert refused.code == 4
+        assert [at(refused.doc(), "error.$key") for key in ["code", "message", "hint"]] == [
+            "path_conflict",
+            "1 file under ${home.dl()}/pack is already a file of download $short (pack)",
+            "choose another folder with --dir, or remove $short with torrential rm $short",
+        ]
+    }
+}
+
+/// The head and the body of the answer to a GET of bytes `first` to `last` of `url`.
+fn get_range(url: str, first: u64, last: u64) -> (str, Vec<u8>) needs { std.sys.Net } {
+    let (host, path) = core.text.split_once(core.text.after(url, "http://") ?? "", "/") ?? ("", "")
+    let got = std.bytes.Bytes.new()
+    let came: Option<std.os.Fd> = try std.sys.Net.connect(loopback(port_of(url)), .None)
+    if move came is .Some(fd) {
+        std.sys.Net.send(fd, std.bytes.of_str("GET /$path HTTP/1.1\r\nHost: $host\r\nRange: bytes=$first-$last\r\nConnection: close\r\n\r\n")) ?? ()
+        while (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) > 0 {}
+        std.sys.Net.close(move fd) ?? ()
+    }
+    let all = got.view_of()
+    let end: [u8] = "\r\n\r\n"
+    for i in 0..all.len() { if i + 4 <= all.len() && all[i..i + 4] == end { return (std.text.from_utf8_lossy(all[0..i]), all[i + 4..].to_vec()) } }
+    ("", [])
+}
+
+/// Asks the engine to play the first file of `f` into `dir`, and answers the URL it streams from.
+fn play_first(home: Home, f: Fixture, dir: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let play = core.PlayRequest { target: .TorrentFile(f.torrent_file(home)), dir: .Some(dir.clone()), files: [0] }
+    let reply: Option<std.json.Value> = try { home.ask_as(VERSION, core.WIRE_VERSION, core.Request.Play { play })? }
+    at(reply ?? std.json.Value.Null, "reply.streams.0.url")
+}
+
+@timeout(secs: 200)
+test "a player reads the middle of a file long before the download finishes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = Fixture.new("film", [("film.mkv", 20971520), ("film.srt", 3000)], 23)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        assert home.ask("status").code == 0
+        let (url, head, body, job) = seeder.during({ =>
+            let url = play_first(home, f, home.dl())
+            let (head, body) = get_range(url, 10000000, 10099999)
+            (url, head, body, home.job(f.id()))
+        })
+        assert url.ends_with("/${f.id()}/0/film.mkv")
+        assert head.starts_with("HTTP/1.1 206 Partial Content\r\n")
+        assert "$head\r\n".contains("\r\nContent-Range: bytes 10000000-10099999/20971520\r\n")
+        assert body == f.bytes[10000000..10100000].to_vec()
+        assert verified(job) < f.total() / 2
+    }
+}
+
+/// libtorrent renames files only on Linux without a UTF-8 locale.
+@timeout(secs: 120)
+test "a file named differently on disk plays and shows where it is" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = Fixture.new("Sintel - Français", [("Sintel - Français.mkv", 300000)], 29)
+        let seeder = Seeder.new(f, 0)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        home.unset("LC_ALL")
+        home.unset("LC_CTYPE")
+        home.set("LANG", "C")
+        assert home.ask("status").code == 0
+        let (head, body, job) = seeder.during({ =>
+            let (head, body) = get_range(play_first(home, f, home.path("Téléchargements")), 0, 299999)
+            (head, body, home.job(f.id()))
+        })
+        assert head.starts_with("HTTP/1.1 206 Partial Content\r\n")
+        assert body == f.bytes
+        let written = home.path(if std.os.macos() { "Téléchargements/Sintel - Français/Sintel - Français.mkv" } else { "T.l.chargements/Sintel - Fran.ais/Sintel - Fran.ais.mkv" })
+        assert there(written)
+        assert at(job, "path") == written
+    }
+}
