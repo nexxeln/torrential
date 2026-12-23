@@ -3,7 +3,7 @@ namespace fetch
 
 /// How a client introduces itself and where it may go.
 pub struct Options {
-    /// User-Agent.
+    /// User-Agent. An empty one is not sent.
     pub agent: str
     pub roots: tls.TrustStore
     pub proxies: Proxies = Proxies.none()
@@ -53,7 +53,7 @@ pub enum Redirects {
 pub struct Request {
     pub method: str = "GET"
     pub url: str
-    /// Sent as they are, after Host, User-Agent and Accept. One of those here takes its place.
+    /// Sent first, with their names in lower case. A Host, User-Agent or Accept here takes the place of the client's.
     pub headers: Vec<Header> = []
     pub body: Vec<u8> = []
     pub redirects: Redirects = Redirects.Follow { most: 10 }
@@ -224,7 +224,10 @@ priv fn ask(client: Client, request: Request, limits: Limits, packed: bool) -> A
     let url: std.url.Url = bare_url(asked)
     let method: str = request.method.clone()
     let headers: Vec<Header> = request.headers.clone()
-    if header(headers, "authorization") is .None && login_of(asked) is .Some(login) { headers.push(Header { name: "authorization", value: login }) }
+    if header(headers, "authorization") is .None && login_of(asked) is .Some(login) {
+        headers = [Header { name: "authorization", value: login }]
+        for h in request.headers { headers.push(h.clone()) }
+    }
     let body: Vec<u8> = request.body.clone()
     let followed: u32 = 0
     loop {
@@ -349,7 +352,8 @@ priv fn look_up(client: Client, host: str, port: u16, until: u64) -> Vec<std.sys
 /// Asks the proxy for a way through to `place` (RFC 9110 §9.3.6).
 priv fn tunnel(mut stream: Stream, agent: str, place: Place, proxy: Proxy, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let target: str = "${place.host}:${place.port}"
-    let headers: Vec<Header> = [Header { name: "host", value: target.clone() }, Header { name: "user-agent", value: agent.clone() }]
+    let headers: Vec<Header> = [Header { name: "Host", value: target.clone() }]
+    if !agent.is_empty() { headers.push(Header { name: "user-agent", value: agent.clone() }) }
     if proxy.login is .Some(login) { headers.push(Header { name: "proxy-authorization", value: login.clone() }) }
     let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     push_head("CONNECT", target, headers, mut bytes)?
@@ -405,19 +409,20 @@ priv fn ask_one(client: Client, url: std.url.Url, method: str, headers: Vec<Head
 
 /// Everything a request puts on the wire.
 priv fn request_bytes(agent: str, place: Place, url: std.url.Url, method: str, headers: Vec<Header>, body: Vec<u8>, packed: bool) -> std.bytes.Bytes fails { Error } {
+    // In the order and the case reqwest writes them.
     let all: Vec<Header> = []
-    if header(headers, "host") is .None { all.push(Header { name: "host", value: authority(url) }) }
-    if header(headers, "user-agent") is .None { all.push(Header { name: "user-agent", value: agent.clone() }) }
-    if header(headers, "accept") is .None { all.push(Header { name: "accept", value: "*/*" }) }
-    if packed && header(headers, "accept-encoding") is .None { all.push(Header { name: "accept-encoding", value: "gzip, br" }) }
     // Whose length it is, is this client's to say.
-    for h in headers { if !h.name.eq_ignore_ascii_case("content-length") && !h.name.eq_ignore_ascii_case("transfer-encoding") { all.push(h.clone()) } }
-    if !body.is_empty() || method == "POST" || method == "PUT" || method == "PATCH" { all.push(Header { name: "content-length", value: "${body.len()}" }) }
+    for h in headers { if !h.name.eq_ignore_ascii_case("content-length") && !h.name.eq_ignore_ascii_case("transfer-encoding") { all.push(Header { name: h.name.lower(), value: h.value.clone() }) } }
+    if header(headers, "accept") is .None { all.push(Header { name: "accept", value: "*/*" }) }
+    if !agent.is_empty() && header(headers, "user-agent") is .None { all.push(Header { name: "user-agent", value: agent.clone() }) }
     let target: str = path_of(url)
     if !place.secure && place.proxy is .Some(proxy) {
         target = "http://${authority(url)}$target"
         if proxy.login is .Some(login) { all.push(Header { name: "proxy-authorization", value: login.clone() }) }
     }
+    if packed && header(headers, "accept-encoding") is .None { all.push(Header { name: "accept-encoding", value: "gzip,br" }) }
+    if header(headers, "host") is .None { all.push(Header { name: "host", value: authority(url) }) }
+    if !body.is_empty() || method == "POST" || method == "PUT" || method == "PATCH" { all.push(Header { name: "content-length", value: "${body.len()}" }) }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     push_head(method, target, all, mut out)?
     out.push_bytes(body)

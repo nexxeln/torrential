@@ -82,7 +82,7 @@ test "a clear request goes to the proxy whole, and an encrypted one through a tu
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = by_proxy("http://far.example/a?b", "http", [Play { replies: [OK] }])?
         assert told(r.got[0]) == "200 ok"
-        assert r.heard[0].starts_with("GET http://far.example/a?b HTTP/1.1\r\nhost: far.example\r\n") && r.heard[0].contains("\r\nproxy-authorization: Basic dTpw\r\n")
+        assert r.heard[0] == "GET http://far.example/a?b HTTP/1.1\r\naccept: */*\r\nuser-agent: test/1\r\nproxy-authorization: Basic dTpw\r\naccept-encoding: gzip,br\r\nhost: far.example\r\n\r\n"
         let connecting: str = "connect error sending request: client error (Connect): "
         for (answer, why) in [
             ("HTTP/1.1 407 No\r\n\r\n", "tunnel error: proxy authorization required")
@@ -93,7 +93,7 @@ test "a clear request goes to the proxy whole, and an encrypted one through a tu
         ] {
             let r = by_proxy("https://far.example/a", "http", [Play { replies: [answer.clone()], then: if why.contains("eof") { End.Hold } else { End.Close } }])?
             assert told(r.got[0]) == "$connecting$why"
-            assert r.heard[0].starts_with("CONNECT far.example:443 HTTP/1.1\r\nhost: far.example:443\r\n") && r.heard[0].contains("\r\nproxy-authorization: Basic dTpw\r\n")
+            assert r.heard[0] == "CONNECT far.example:443 HTTP/1.1\r\nHost: far.example:443\r\nuser-agent: test/1\r\nproxy-authorization: Basic dTpw\r\n\r\n"
             assert !r.heard.any { x => x.contains("GET") }
         }
     }

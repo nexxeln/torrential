@@ -15,8 +15,7 @@ test "a request says who asks and what it takes" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = talk([Play { replies: [OK] }], [at("/a?b=c d#e")], soon(), [], tls.TrustStore.new())?
         assert told(r.got[0]) == "200 ok"
-        assert r.heard[0].starts_with("GET /a?b=c%20d HTTP/1.1\r\nhost: 127.0.0.1:")
-        assert r.heard[0].ends_with("\r\nuser-agent: test/1\r\naccept: */*\r\naccept-encoding: gzip, br\r\n\r\n")
+        assert r.heard[0].starts_with("GET /a?b=c%20d HTTP/1.1\r\naccept: */*\r\nuser-agent: test/1\r\naccept-encoding: gzip,br\r\nhost: 127.0.0.1:")
         let reply: Reply = r.got[0].clone()?
         assert reply.url.path == "/a" && reply.url.fragment is .None
     }
@@ -26,10 +25,9 @@ test "a request's own headers take the place of the client's, and its body is se
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let ask = Request { method: "POST", url: "http://me:p%40ss@127.0.0.1:PORT/x", headers: [Header { name: "Accept", value: "application/json" }, Header { name: "Content-Length", value: "99" }], body: std.slice.to_vec(b"{}") }
         let r = talk([Play { replies: [OK] }], [ask], soon(), [], tls.TrustStore.new())?
-        assert r.heard[0].starts_with("POST /x HTTP/1.1\r\n") && r.heard[0].ends_with("\r\n\r\n{}")
-        assert r.heard[0].contains("\r\nAccept: application/json\r\n") && !r.heard[0].contains("*/*")
+        assert r.heard[0].starts_with("POST /x HTTP/1.1\r\nauthorization: Basic bWU6cEBzcw==\r\n") && r.heard[0].ends_with("\r\n\r\n{}")
+        assert r.heard[0].contains("\r\naccept: application/json\r\nuser-agent: test/1\r\n") && !r.heard[0].contains("*/*")
         assert r.heard[0].contains("\r\ncontent-length: 2\r\n") && !r.heard[0].contains("99")
-        assert r.heard[0].contains("\r\nauthorization: Basic bWU6cEBzcw==\r\n")
     }
 }
 
@@ -105,7 +103,7 @@ test "secrets stay with the origin they were given to" {
         let r = talk([Play { replies: [moved(302, "/b"), moved(302, "http://localhost:PORT/c")] }, Play { replies: [OK] }], [Request { url: "http://127.0.0.1:PORT/a", headers: secrets }], soon(), [], tls.TrustStore.new())?
         assert told(r.got[0]) == "200 ok"
         assert r.heard[1].contains("s1") && r.heard[1].contains("s2")
-        assert !r.heard[2].contains("s1") && !r.heard[2].contains("s2") && r.heard[2].contains("X-Mine: kept")
+        assert !r.heard[2].contains("s1") && !r.heard[2].contains("s2") && r.heard[2].contains("x-mine: kept")
     }
 }
 
