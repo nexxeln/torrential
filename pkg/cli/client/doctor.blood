@@ -91,7 +91,7 @@ pub fn doctor_run(env: daemon.Env, mode: cli.output.Mode, network: bool) -> u8
 pub fn profile_check(profile: core.Profile) -> Finding { Finding { check: "profile", status: .Ok, detail: ranked_for(profile) } }
 
 fn disk_check(downloads: str) -> Finding needs { host.Calls, std.os.Libc, std.sys.Clock } {
-    let space: Result<daemon.Space, std.sys.IoError> = try { provide { daemon.Disk.Real(true, 0) } { daemon.Disk.space(downloads)? } }
+    let space: Result<daemon.Space, std.sys.IoError> = try { provide { daemon.Disk.Real(true, 0, false) } { daemon.Disk.space(downloads)? } }
     match space {
         .Ok(space) => Finding { check: "disk", status: if space.free < daemon.reserve(space.total) { .Warn } else { .Ok }, detail: "${core.units.size(space.free)} free in $downloads" },
         .Err(e) => Finding { check: "disk", status: .Fail, detail: "$downloads: ${daemon.files.why(e)}" },

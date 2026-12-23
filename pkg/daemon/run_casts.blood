@@ -1,0 +1,22 @@
+namespace daemon
+
+fn unwired() -> core.Error { core.Error.internal("this engine does not play on a TV yet") }
+
+/// Stands where the engine's own answers to a cast go, until they are written.
+layer NoCasts: daemon.cast.Engine {
+    fn open() fails { core.Error } { fail unwired() }
+    fn done() {}
+    fn stream(_id: core.TorrentId, _file: u32) -> u64 fails { core.Error } { fail unwired() }
+    fn release(_stream: u64) {}
+    fn let_go(_id: core.TorrentId) {}
+    fn keep(_cast: u64, _video: core.VideoRef) {}
+    fn leave(_cast: u64, _video: core.VideoRef) {}
+    fn save(_cast: u64, _watched: core.Watched) fails { core.Error } { fail unwired() }
+    fn resume_at(_video: core.VideoRef) -> Option<f64> fails { core.Error } { fail unwired() }
+    fn card(_title: core.TitleId) -> core.TitleCard fails { core.Error } { fail unwired() }
+    fn pinned(_video: core.VideoRef, _prefix: str) -> core.Release fails { core.Error } { fail unwired() }
+    fn play(_ask: daemon.cast.PlayTitle, _report: |core.AttemptEvent| -> ()) -> daemon.cast.Played fails { core.Error } { fail unwired() }
+    fn begin(_target: core.Target, _file: Option<u32>, _until: u64, _refuse: |str| -> Option<core.Error>) -> daemon.cast.Begun fails { core.Error } { fail unwired() }
+    fn metainfo(_id: core.TorrentId, _until: u64) -> Metainfo fails { core.Error } { fail unwired() }
+    fn duration(_id: core.TorrentId, _file: u32) -> Option<f64> { .None }
+}

@@ -97,11 +97,11 @@ test "single files land beside folders" {
 
 test "names without a UTF-8 locale are the ones earlier versions wrote" {
     provide { std.sys.Clock.Live, std.os.Libc, host.Disk } {
-        provide { daemon.Disk.Real(true, 0) } {
+        provide { daemon.Disk.Real(true, 0, false) } {
             let show = torrent(hash(2), "Français", [("Épisode 1.mkv", 5), ("日本/日.mkv", 5), ("日", 5)])?
             assert targets(show, "/é/x", [true, true, true]) == ["/_/x/Fran.ais/.pisode 1.mkv", "/_/x/Fran.ais/__/..mkv", "/_/x/Fran.ais/_"]
         }
-        provide { daemon.Disk.Real(false, 0) } { assert daemon.Disk.on_disk("/é/日") == "/é/日" }
+        provide { daemon.Disk.Real(false, 0, false) } { assert daemon.Disk.on_disk("/é/日") == "/é/日" }
     }
     if std.os.target() is .Linux {
         for on in [("LANG", "C"), ("LANG", "en_US.utf8"), ("LC_ALL", "C.UTF-8")] { assert daemon.plain_names(daemon.Env.of([on.clone()])) }

@@ -61,7 +61,7 @@ fn links_found(tmp: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, host.Di
     std.sys.Fs.make_dir_all(outside)?
     std.sys.Fs.symlink(real, dir)?
     let set = (daemon.fake.TorrentFile { info_hash: .V1([8; 20]), name: "set", files: [daemon.fake.File { path: "a.bin", size: 5 }, daemon.fake.File { path: "docs/b.txt", size: 5 }, daemon.fake.File { path: "link", size: 0 }] }).metainfo()?
-    provide { daemon.Disk.Real(false, 0) } {
+    provide { daemon.Disk.Real(false, 0, false) } {
         let all: Vec<bool> = [true, true, true]
         let last: Vec<bool> = [false, false, true]
         assert links(set, dir, all).is_empty()

@@ -53,9 +53,9 @@ fn plain(path: str) -> str {
 }
 
 /// The disks of this machine. `trash_pause` is how many nanoseconds to wait before a file moves to the Trash, for a
-/// person testing the engine to change the file by hand.
-pub layer Disk.Real(plain_names: bool, trash_pause: u64): Disk needs { host.Disk, std.os.Libc, std.sys.Clock } {
-    fn space(path: str) -> Space fails { std.sys.IoError } { real_space(path)? }
+/// person testing the engine to change the file by hand. A `roomy` disk has room for anything, for a test engine.
+pub layer Disk.Real(plain_names: bool, trash_pause: u64, roomy: bool): Disk needs { host.Disk, std.os.Libc, std.sys.Clock } {
+    fn space(path: str) -> Space fails { std.sys.IoError } { if roomy { Space { device: 0, total: 1 << 50, free: 1 << 49 } } else { real_space(path)? } }
     fn lineage(path: str) -> Vec<host.Identity> fails { std.sys.IoError } { host.lineage(path)? }
     fn identity(path: str) -> host.Identity fails { std.sys.IoError } { host.identity(path)? }
     fn entry(path: str) -> Option<host.Entry> fails { std.sys.IoError } { host.entry(path)? }

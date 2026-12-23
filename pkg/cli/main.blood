@@ -15,9 +15,9 @@ const SHORT_HELP: str = r#"torrential searches torrent indexes and downloads tor
 Run torrential --help for every command, or torrential schema for JSON.
 "#
 
-pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } { provide { host.Calls, std.tasks.PoolTasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } { program() } }
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } { provide { host.NetworkCalls, host.Disk, std.tasks.PoolTasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } { program() } }
 
-fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } {
+fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } {
     let env = daemon.Env.from_process()
     let line: Vec<str> = [match std.sys.Env.arg0_bytes() { .Some(b) => b.to_str() ?? "", .None => "" }]
     for a in std.os.args() { line.push(a.clone()) }
@@ -28,7 +28,7 @@ fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Task
     started(line, env)
 }
 
-fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } {
+fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } {
     let words = line[1..].to_vec()
     let terminal = std.sys.Stdio.is_tty(1)
     let look = cli.args.Look { width: terminal_width(), color: cli.output.has_color(1) }
@@ -58,6 +58,7 @@ fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.L
         "completions" => return completions(m, mode),
         _ => {}
     }
+    if m.command == "engine run" { return engine(m, mode, env) }
     let s = cli.client.Session { env: env.clone(), mode, cwd: cli.client.here() }
     let exit: u8 = if m.command == "schema" {
         let _ = try std.sys.Stdio.write_out(cli.output.json_document(cli.schema.document(cli.args.program(), env.version()), .None))
@@ -65,6 +66,16 @@ fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.L
     } else { cli.client.run(m, mut s) }
     if m.command != "update" && m.command != "tui" { cli.client.print_notices(s) }
     exit
+}
+
+/// Runs the engine in this process until it stops.
+fn engine(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { daemon.Running } {
+    if (try daemon.Paths.from_process(env)) is .Err(e) {
+        cli.output.print_error(mode, e)
+        return daemon.exit.code(e.code)
+    }
+    let port: Option<u16> = match core.text.parse_u32(m.text("http-port") ?? "") { .Some(n) => .Some(n.to_u16()), .None => .None }
+    daemon.run_engine(env, m.has("service"), port, m.has("server"))
 }
 
 /// How wide the help may be: as the terminal, else as `COLUMNS` says, else 100 columns.

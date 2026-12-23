@@ -92,7 +92,7 @@ layer EngineBackend(paths: daemon.Paths, downloads: str, env: daemon.Env, vars: 
     fn free_space() -> Option<u64> {
         let here: Result<bool, core.Error> = try { Remotes.using(paths)?.is_none() }
         if here != Result.Ok(true) { return .None }
-        let space: Result<daemon.Space, std.sys.IoError> = try { provide { daemon.Disk.Real(true, 0) } { daemon.Disk.space(downloads)? } }
+        let space: Result<daemon.Space, std.sys.IoError> = try { provide { daemon.Disk.Real(true, 0, false) } { daemon.Disk.space(downloads)? } }
         match space { .Ok(space) => .Some(space.free), .Err(_) => .None }
     }
 

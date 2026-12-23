@@ -1,0 +1,335 @@
+/// The engine's process: what it starts, what it stands on, and how it ends.
+namespace daemon
+
+const SAVE_RESUME_EVERY: u64 = 300 * SECOND
+/// Longer than btorrent's 15-minute DHT announce, so a new source gets a round of discovery.
+const STALL_AFTER: u64 = 1200 * SECOND
+pub const MAX_ACTIVE: u64 = 3
+/// Torrents whose web seeds are looked up at once.
+const SEEKERS: u64 = 4
+
+/// What running an engine takes.
+pub bundle Running = { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, std.tasks.Tasks }
+
+/// Why an engine did not start, or that another one serves this home.
+enum Startup { AlreadyRunning(str), Failed(core.Error) }
+
+/// Runs the engine until `torrential engine stop`, a signal, or, when `service` says launchd, systemd or Task Scheduler started
+/// it, a switch to an installed update. `server` runs it as a server whatever config.yaml says. The answer is the exit status.
+pub fn run_engine(env: Env, service: bool, http_port: Option<u16>, server: bool) -> u8 needs { Running } {
+    let paths = match (try Paths.from_process(env)) { .Ok(paths) => paths, .Err(e) => return fail_start(.None, e) }
+    let ran: Result<u8, Startup> = try serve_home(env, paths, service, http_port, server)
+    match ran {
+        .Ok(code) => code,
+        // The other engine serves this home, so launchd and systemd have nothing to start again.
+        .Err(.AlreadyRunning(message)) => { daemon.log.say(message); 0 },
+        .Err(.Failed(e)) => fail_start(.Some(paths), e),
+    }
+}
+
+fn fail_start(paths: Option<Paths>, error: core.Error) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    daemon.log.say("engine failed to start: ${error.line()}")
+    if paths is .Some(p) { p.record_startup_error(error) }
+    daemon.exit.code(error.code)
+}
+
+fn serve_home(env: Env, paths: Paths, service: bool, http_port: Option<u16>, server: bool) -> u8 needs { Running } fails { Startup } {
+    let settings = try { load(env, paths, server)? } catch { e => fail Startup.Failed(e) }
+    let lock: Result<Option<std.os.Fd>, core.Error> = try own_home(paths.lock())
+    let held: std.os.Fd = match move lock {
+        .Ok(.Some(fd)) => fd,
+        .Ok(.None) => fail Startup.AlreadyRunning("another engine owns ${paths.state}"),
+        .Err(e) => fail Startup.Failed(e),
+    }
+    let code: Result<u8, core.Error> = try serve_owned(env, paths, settings, service, http_port)
+    std.sys.Fs.close_quiet(move held)
+    match code { .Ok(code) => code, .Err(e) => fail Startup.Failed(e) }
+}
+
+/// The settings, once the state folder is there and fit for the engine.
+fn load(env: Env, paths: Paths, server: bool) -> daemon.config.Config needs { std.sys.Fs, host.Calls } fails { core.Error } {
+    let settings = daemon.config.Config.load(paths, env)?
+    if server { settings.exposure.server = true }
+    match (try paths.make_state()) { .Ok(_) => {}, .Err(e) => fail core.Error.new(.StateCorrupt, "cannot create ${paths.state}: ${daemon.files.why(e)}") }
+    check_state_filesystem(paths.state)?
+    settings
+}
+
+/// Holds the lock that makes one engine the owner of a state folder, with the engine's process ID in the lock file. None when
+/// another engine holds it.
+fn own_home(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Process } fails { core.Error } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)
+    match move opened {
+        .Err(e) => fail core.Error.new(.StateCorrupt, "cannot open $path: ${daemon.files.why(e)}"),
+        .Ok(file) => match (try std.sys.Fs.lock(file, .ExclusiveNonBlocking)) {
+            .Ok(_) => {
+                let text: [u8] = "${std.sys.Process.pid()}\n"
+                let _: Option<()> = try { std.sys.Fs.truncate(file, 0)?; std.sys.Fs.write_all(file, text)? }
+                .Some(file)
+            }
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move file)
+                if e.kind is .WouldBlock { return .None }
+                fail core.Error.new(.StateCorrupt, "cannot lock $path: ${daemon.files.why(e)}")
+            }
+        },
+    }
+}
+
+fn persist(what: str, done: Result<(), std.sys.IoError>) needs { std.sys.Clock, std.sys.Stdio } { if done is .Err(e) { daemon.log.lost(what, daemon.files.why(e)) } }
+
+fn unfit(why: str) -> core.Error { core.Error.new(.DaemonUnavailable, why).hinted("remove it, or set XDG_RUNTIME_DIR") }
+
+/// Makes the runtime folder this user's alone.
+fn prepare_runtime(dir: str) needs { std.sys.Fs, std.os.Libc, host.Calls } fails { core.Error } {
+    match (try daemon.files.make_folders(dir, 0o777)) { .Ok(_) => {}, .Err(e) => if !(e.kind is .Exists) { fail unfit("cannot create $dir: ${daemon.files.why(e)}") } }
+    let stat = match (try std.sys.Fs.lstat(dir)) { .Ok(s) => s, .Err(e) => fail unfit("cannot inspect $dir: ${daemon.files.why(e)}") }
+    if stat.kind != std.sys.FileKind.Dir { fail unfit("$dir is not a directory") }
+    let owner: Option<u32> = try {
+        let folder = host.Folder.open(dir)?
+        defer folder.close()
+        folder.owner()?.0
+    }
+    if owner != .Some(host.uid()) { fail unfit("$dir is not a directory owned by you") }
+    match (try host.set_mode(dir, 0o700)) { .Ok(_) => {}, .Err(e) => fail unfit("cannot protect $dir: ${daemon.files.why(e)}") }
+}
+
+/// What an engine runs with, read before any of its tasks starts.
+struct Plan {
+    env: Env
+    paths: Paths
+    settings: daemon.config.Config
+    /// The login service starts the engine again after a switch.
+    service: bool
+    ports: Vec<u16>
+    /// The port the engine served on last.
+    last: Option<u16>
+    config: OwnerConfig
+    find: daemon.cast.ssdp.Find
+    proxies: fetch.Proxies
+    roots: tls.TrustStore
+}
+
+/// Runs the engine of the home it owns, and answers the exit status.
+fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: bool, http_port: Option<u16>) -> u8 needs { Running } fails { core.Error } {
+    persist("remove ${paths.startup_error()}", try daemon.files.remove(paths.startup_error()))
+    prepare_runtime(paths.runtime)?
+    match (try daemon.service.add_at_start(env, paths)) {
+        .Ok(.Some(unit)) => daemon.log.say("added a login service at $unit, so the engine starts at login"),
+        .Ok(.None) => {},
+        .Err(e) => daemon.log.say("cannot add a login service: ${e.message}"),
+    }
+    let made_up = env.fake_engine()
+    let fresh = !(std.sys.Fs.exists(paths.database()) ?? false)
+    let db = Db.connect(paths.database())?
+    let downloads = settings.downloads_dir(paths)
+    if made_up && fresh {
+        let store = Store.open(db)?
+        let seeded: Result<(), core.Error> = try daemon.fake.seed(mut store, downloads, daemon.log.now())
+        store.close()
+        seeded?
+    }
+    let written: Option<Vec<u8>> = try std.sys.Fs.read(paths.http_port())
+    let last: Option<u16> = match written { .Some(bytes) => port_of(std.text.from_utf8_lossy(bytes)), .None => .None }
+    // Open pages reconnect to the address they loaded from, so the engine serves where it last did.
+    let ports: Vec<u16> = match last { .Some(port) => [port], .None => [] }
+    ports.push(http_port ?? env.http_port() ?? daemon.wire.PORT)
+    let plan = Plan {
+        env: env.clone(), paths: paths.clone(), settings: settings.clone(), service, ports, last, config: owner_config(env, paths, settings, downloads),
+        find: match env.ssdp()? { .Some(to) => .At { to }, .None => .Multicast }, proxies: fetch.Proxies.from_env(), roots: roots()?,
+    }
+    // Before any task starts, or the signal would end the process instead.
+    let signals = match (try daemon.process.watch()) { .Ok(w) => w, .Err(e) => fail core.Error.internal("cannot watch for signals: ${daemon.files.why(e)}") }
+    defer std.sys.Signals.close(move signals) catch { _ => {} }
+    let pause = env.pause(daemon.hooks.TRASH_PAUSE)
+    provide { Disk.Real(plain_names(env), pause, made_up || env.roomy_disk()), search.Web.Live(plan.roots, plan.proxies) } {
+        if made_up { with_made_up(plan, signals)? } else { fail core.Error.internal("this build has no torrent engine yet") }
+    }
+}
+
+fn port_of(text: str) -> Option<u16> { match core.text.parse_u32(core.text.trim(text)) { .Some(n) => if n <= 65_535 { .Some(n.to_u16()) } else { .None }, .None => .None } }
+
+fn roots() -> tls.TrustStore needs { std.sys.TlsRoots } fails { core.Error } {
+    match (try tls.TrustStore.system()) { .Ok(roots) => roots, .Err(e) => fail core.Error.internal("cannot build an HTTP client: $e") }
+}
+
+fn owner_config(env: Env, paths: Paths, settings: daemon.config.Config, downloads: str) -> OwnerConfig {
+    OwnerConfig {
+        default_dir: downloads.clone(), probe_dir: daemon.files.join(paths.cache, "probes"), max_active: MAX_ACTIVE,
+        save_resume_every: env.hook_duration(daemon.hooks.SAVE_RESUME_EVERY) ?? SAVE_RESUME_EVERY, stall_after: env.hook_duration(daemon.hooks.STALL_AFTER) ?? STALL_AFTER,
+        writes_stop_within: core.WRITES_STOP_WITHIN_MS * 1_000_000,
+        plays: Plays { root: paths.plays(), max: settings.plays_max, idle_after: env.hook_duration(daemon.hooks.PLAYS_IDLE) ?? IDLE_AFTER },
+        trash: trash_of(env, paths), deletion_pause: env.pause(daemon.hooks.DELETION_PAUSE),
+    }
+}
+
+/// Where the files of a download in a folder the person chose go when they delete them. A test engine never uses the person's
+/// Trash: `TRASH` names its own, or it keeps one beside its state.
+fn trash_of(env: Env, paths: Paths) -> Trash {
+    if env.is_test() { return .At(env.hook(daemon.hooks.TRASH) ?? daemon.files.join(paths.state, "trash")) }
+    Trash.system(env.get("XDG_DATA_HOME") ?? daemon.files.join(env.home() ?? "/", ".local/share"))
+}
+
+/// Runs the test engine, whose torrents, peers and search are made up.
+fn with_made_up(plan: Plan, signals: std.sys.SignalWatcher) -> u8 needs { Running, Disk, search.Web } fails { core.Error } {
+    let swarm = daemon.fake.peers(plan.env.fake_rate())
+    defer swarm.close()
+    // Torrents no peer sends a piece of, so a title play moves past them.
+    for id in plan.env.dead() { swarm.withhold(id, std.u32.MAX) }
+    let library: std.sync.Shared<daemon.fake.Search> = std.sync.Shared.new(daemon.fake.library(daemon.log.now()))
+    defer std.sync.Shared.release_with(move library, { move s => s.close() })
+    provide { MadeUp, daemon.fake.Scripts(library) } { engine(plan, signals, { hub => daemon.fake.run(hub, swarm) })? }
+}
+
+layer MadeUp: Torrents { fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)? } }
+
+/// Runs every part of the engine until it is asked to stop. `torrents` downloads and answers the orders in the hub until those
+/// end.
+fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub| -> () from {}) -> u8 needs { Running, Disk, Finder, Torrents, search.Web } fails { core.Error } {
+    let db = Db.connect(plan.paths.database())?
+    let store = Store.open(db)?
+    let kept: Result<Vec<(core.Release, Option<search.SavedLink>)>, core.Error> = try store.results(daemon.log.now())
+    store.close()
+    Finder.restore([search.Remembered { release: r.0.clone(), saved: r.1.clone() } for r in kept?])
+    let hub: std.sync.Shared<Hub> = std.sync.Shared.new(Hub.new())
+    let ended: Result<u8, core.Error> = try engine_on(plan, signals, db, hub, torrents)
+    std.sync.Shared.release_with(move hub, { move h => h.close() })
+    ended?
+}
+
+fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, db: Db, hub: std.sync.Shared<Hub>, torrents: |Hub| -> () from {}) -> u8
+    needs { Running, Disk, Finder, Torrents, search.Web } fails { core.Error } {
+    let devices = daemon.devices.Devices.open(db, plan.settings.exposure)?
+    errdefer devices.close()
+    let bound: Result<daemon.http.Listener, std.sys.IoError> = try daemon.http.bind(plan.ports, devices.reach().0)
+    let listener: daemon.http.Listener = match move bound { .Ok(l) => l, .Err(e) => fail core.Error.internal("cannot listen for players and the web app: ${daemon.files.why(e)}") }
+    errdefer listener.close()
+    let port = match (try listener.port()) { .Ok(p) => p, .Err(e) => fail core.Error.internal("cannot read the player port: ${daemon.files.why(e)}") }
+    let token = plan.paths.engine_token()
+    match (try (daemon.wire.Access { port, token: devices.local_token() }).write(token)) {
+        .Ok(_) => {},
+        .Err(e) => fail core.Error.new(.StateCorrupt, "cannot write $token: ${daemon.files.why(e)}"),
+    }
+    let casts = daemon.cast.Casts.new(plan.find, port)?
+    let ctx = Ctx {
+        hub: hub.share(), machine: std.sync.Shared.new(Detector.new(plan.config.default_dir)), version: plan.env.version(), preferred: .File(plan.paths.clone()), http_port: port,
+        assets: [], media: daemon.media.State.new(), news: daemon.switch.Board.new(), devices, strangers: daemon.http.Strangers.new(), casts,
+        indexers: daemon.indexers.Indexers.new(plan.paths, plan.env), over: std.sync.Atomic.new<bool>(false),
+    }
+    ctx.news.post(daemon.switch.opening(plan.env, plan.paths))
+    let client = daemon.cast.lan_client()
+    let code = connected(plan, signals, ctx, hub, client, move listener, torrents)
+    client.close()
+    ctx.close()
+    code
+}
+
+/// Runs the engine with what reaches other computers: TVs through `client`, and the releases of torrential.
+fn connected(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, hub: std.sync.Shared<Hub>, client: fetch.Client, move listener: daemon.http.Listener, torrents: |Hub| -> () from {}) -> u8
+    needs { Running, Disk, Finder, Torrents, search.Web } {
+    let releases = daemon.update.release.Releases.from_env(plan.env)
+    provide { daemon.cast.Lan.Live(client), NoCasts, daemon.Restarts(hub), daemon.update.release.Live(releases, plan.env) } { parts(plan, signals, ctx, move listener, torrents) }
+}
+
+/// Every task of the engine. The process ends here once the engine has: a folder that never answers would hold up its task for
+/// good.
+fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, move listener: daemon.http.Listener, torrents: |Hub| -> () from {}) -> u8
+    needs { Running, Disk, Finder, Torrents, search.Web, daemon.cast.Lan, daemon.cast.Engine, daemon.switch.Running, daemon.switch.Releases } {
+    let asks: std.sync.Channel<Asked> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move asks)
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move answers)
+    let doors: std.sync.Channel<daemon.http.Listener> = std.sync.Channel.new(1)
+    defer doors.close_drain({ move l => l.close() })
+    match move hand(doors, move listener) { .Some(l) => l.close(), .None => {} }
+    let opened: std.sync.Channel<Option<core.Error>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move opened)
+    let told = std.sys.Signals.poll_fd(signals)
+    let code: u8 = 0
+    scope {
+        let looks = fork { looking(asks, answers) }
+        defer looks.cancel()
+        let owner = fork { owning(ctx.hub, asks, answers, plan, opened) }
+        let started: Option<Option<core.Error>> = try opened.recv()
+        if (started ?? .Some(core.Error.internal("the owner did not start"))) is .Some(e) { std.sys.Process.exit(fail_start(.Some(plan.paths.clone()), e)) }
+        let working = fork { ctx.hub.with { h =>
+            torrents(h)
+            match move hand(h.mail, .EngineOver) { .Some(back) => back.drop(), .None => {} }
+        } }
+        let web = fork { serve_first(ctx, doors) }
+        let detecting = fork { ctx.machine.with { m => m.run(plan.env) } }
+        defer detecting.cancel()
+        let timing = fork { ctx.devices.keep_time() }
+        defer timing.cancel()
+        let casting = fork { ctx.casts.run(ctx.devices) }
+        defer casting.cancel()
+        let stopping_it = fork { stop_on_signal(ctx, told) }
+        defer stopping_it.cancel()
+        let updating = fork { daemon.switch.follow_updates(plan.env, plan.paths, ctx.news, plan.service) }
+        defer updating.cancel()
+        announce(plan, ctx)
+        let ended = owner.join_ok()
+        // Before the port stops answering, so a stop that finds it refusing waits for the next engine.
+        if ended == .Restart && plan.service { daemon.service.leave_switching(plan.paths, daemon.log.now()) }
+        ctx.end()
+        web.join_ok()
+        // An engine that stops for a newer version leaves its token file, so a client following it finds a port that refuses for
+        // a moment instead of none, and waits for the next engine.
+        let token = plan.paths.engine_token()
+        if ended == .Stopped { persist("remove $token", try daemon.files.remove(token)) }
+        ctx.hub.with { h => h.engine.close() }
+        working.join_ok()
+        daemon.log.say("engine stopped")
+        std.sys.Process.exit(if ended == .Restart && plan.service { daemon.service.RESTART } else { 0 })
+    }
+    code
+}
+
+fn announce(plan: Plan, ctx: Ctx) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if plan.last != .Some(ctx.http_port) {
+        let text: [u8] = "${ctx.http_port}"
+        persist("write ${plan.paths.http_port()}", try daemon.files.write_atomic(plan.paths.http_port(), text))
+    }
+    daemon.log.say("engine ${ctx.version} started, pid ${std.sys.Process.pid()}, web app and players http://127.0.0.1:${ctx.http_port}")
+    if plan.settings.exposure.server { daemon.log.say("engine ${ctx.version} runs as a server, on the network on port ${ctx.http_port}") }
+    persist("remove ${plan.paths.switching()}", try daemon.files.remove(plan.paths.switching()))
+}
+
+fn serve_first(ctx: Ctx, doors: std.sync.Channel<daemon.http.Listener>) needs { daemon.http.Serving } {
+    match doors.try_recv() { .Ok(l) => daemon.http.accept(ctx, move l), .Err(_) => {} }
+}
+
+/// Runs the owner, and says in `opened` whether it could start.
+fn owning(hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, plan: Plan, opened: std.sync.Channel<Option<core.Error>>) -> Ended
+    needs { Owning, std.tasks.Tasks } {
+    let made: Result<Owner, core.Error> = try {
+        let db = Db.connect(plan.paths.database())?
+        Owner.new(hub.share(), db, Reach.new(asks, answers, [plan.config.plays.root.clone()]), plan.config)?
+    }
+    let ended: Ended = match move made {
+        .Ok(o) => {
+            let _ = opened.try_send(.None)
+            let ended = o.run()
+            o.close()
+            ended
+        }
+        .Err(e) => { let _ = opened.try_send(.Some(e)); .Stopped },
+    }
+    hub.with { h => h.owner_over() }
+    ended
+}
+
+/// Stops the engine once the system tells of a signal through `told`.
+fn stop_on_signal(ctx: Ctx, told: Option<std.os.BorrowedFd>) needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let fd = told ?? return
+    let caught: Result<bool, std.sys.IoError> = try {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) catch { _ => {} }
+        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut poll, mut events, .None)? > 0
+    }
+    if caught != Result.Ok(true) { return }
+    daemon.log.say("stopping on a signal")
+    let _: Option<()> = try ctx.shutdown()
+}
