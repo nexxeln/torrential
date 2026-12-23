@@ -60,3 +60,4 @@ Compare with the Rust version whenever the code has an answer that can be printe
 - Search asks over HTTP/1.1, with a connection for each request under way, where 0.8.1 also spoke HTTP/2.
 - A crash inside a source ends the engine, where 0.8.1 reported "the source adapter crashed" and went on.
 - A `.torrent` file a listing leads to, whose hashing finishes first, does not come first: hashed results keep the order of the listing.
+- A request body the web app's API cannot read is refused with the same status and code, but the reason after "the request body is not the JSON this route takes:" is worded by `std.json`, not serde.

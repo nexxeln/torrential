@@ -121,18 +121,18 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/store.rs` | 907 | Done |
 | `daemon/subtitle_port.rs` | 109 | Done |
 | `daemon/switch.rs` | 247 | Done |
-| `daemon/titles/attempt.rs` | 803 | To do |
-| `daemon/titles/catalog_port.rs` | 304 | To do |
-| `daemon/titles/follow.rs` | 184 | To do |
-| `daemon/titles/mod.rs` | 551 | To do |
-| `daemon/titles/watching.rs` | 120 | To do |
+| `daemon/titles/attempt.rs` | 803 | Done |
+| `daemon/titles/catalog_port.rs` | 304 | Done |
+| `daemon/titles/follow.rs` | 184 | Done |
+| `daemon/titles/mod.rs` | 551 | Done |
+| `daemon/titles/watching.rs` | 120 | Done |
 | `daemon/web/assets.rs` | 78 | Done |
 | `daemon/web/cast.rs` | 88 | Done |
 | `daemon/web/devices.rs` | 159 | Done |
-| `daemon/web/mod.rs` | 476 | In part: without titles |
+| `daemon/web/mod.rs` | 476 | Done |
 | `daemon/web/online.rs` | 145 | Done |
 | `daemon/web/play.rs` | 68 | Done |
-| `daemon/web/titles.rs` | 408 | To do |
+| `daemon/web/titles.rs` | 408 | Done |
 | `daemon/web/watch.rs` | 165 | Done |
 | `daemon/web/wire.rs` | 102 | Not needed: it writes TypeScript types, and the web app is not TypeScript |
 | `disk.rs` | 330 | Done |
