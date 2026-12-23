@@ -1,0 +1,147 @@
+/// One torrent as one source lists it.
+namespace search
+
+@derive(Eq, Show)
+pub struct Observation {
+    pub identity: Identity
+    /// Made fit to print, and never empty.
+    pub name: str
+    pub size: Option<u64> = .None
+    pub peers: Option<Peers> = .None
+    pub downloads: Option<u64> = .None
+    pub published: Option<i64> = .None
+    pub category: Option<core.Category> = .None
+    pub flags: Vec<core.Flag> = []
+    pub trackers: Vec<str> = []
+    pub info_url: Option<str> = .None
+    /// The video files the item holds, as its catalog lists them. Only archive.org lists them, and
+    /// only in a title's search.
+    pub videos: Vec<VideoFile> = []
+}
+
+/// A video file of an item, with the size of its picture.
+@derive(Eq, Show)
+pub struct VideoFile {
+    /// Its path in the item, which ends in its extension.
+    pub name: str
+    pub size: u64
+    pub width: u32
+    pub height: u32
+    /// `None` when its catalog's format does not say.
+    pub codec: Option<VideoCodec>
+}
+
+/// A video's codec, as a catalog's format or a release's name gives it.
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    /// H.264, HEVC or AV1, which a screen may decode in hardware.
+    Modern(core.Codec),
+    /// An older codec no browser decodes, such as Theora, XviD, DivX or MPEG-2.
+    Old,
+}
+
+@derive(Eq, Show)
+pub enum Identity {
+    Hash { hash: core.InfoHash, torrent_url: Option<str> },
+    Locator { torrent_url: str },
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub struct Peers { pub seeders: u32, pub leechers: Option<u32> }
+
+pub fn Observation.new(identity: Identity, raw_name: str) -> Option<Observation> {
+    let name = core.text.sanitize(raw_name)
+    if name.is_empty() { .None } else { .Some(Observation { identity: identity.clone(), name }) }
+}
+
+pub fn Observation.torrent_url(o: Observation) -> Option<str> {
+    match o.identity {
+        .Hash { torrent_url, .. } => torrent_url.clone(),
+        .Locator { torrent_url } => .Some(torrent_url.clone()),
+    }
+}
+
+pub fn Observation.flag(mut o: Observation, flag: core.Flag, on: bool) { if on { core.add_flag(mut o.flags, flag) } }
+
+pub fn Peers.new(seeders: Option<u32>, leechers: Option<u32>) -> Option<Peers> {
+    match seeders { .Some(seeders) => .Some(Peers { seeders, leechers }), .None => .None }
+}
+
+/// The infohash `s` writes. A hash of zeros stands for none.
+pub fn infohash(s: str) -> Option<core.InfoHash> {
+    let hash = core.parse_infohash(trim(s))?
+    let zero = match hash {
+        .V1(v1) => is_zero(v1),
+        .V2(v2) => is_zero(v2),
+        .Hybrid { v1, v2 } => is_zero(v1) || is_zero(v2),
+    }
+    if zero { .None } else { .Some(hash) }
+}
+
+fn is_zero(bytes: [u8]) -> bool {
+    for b in bytes { if b != 0 { return false } }
+    true
+}
+
+pub fn count(s: str) -> Option<u32> { core.text.parse_u32(trim(s)) }
+
+const LONGEST_TRACKER: u64 = 512
+
+/// The address of a tracker, its host in lower case.
+pub fn tracker(raw: str) -> Option<str> {
+    let trimmed = trim(raw)
+    if trimmed.len() > LONGEST_TRACKER { return .None }
+    let url = parse_url(trimmed)?
+    if !core.text.has(["http", "https", "udp", "wss"], url.scheme) || url.host.is_empty() { return .None }
+    // Parsing lowercases hosts only for special schemes, and `udp` is not one.
+    let from = url.scheme.len() + 3 + if url.userinfo.is_empty() { 0 } else { url.userinfo.len() + 1 }
+    let to = from + url.host.len()
+    let text = url.text[0..from].clone()
+    text.push(core.text.ascii_lower(url.host))
+    text.push(url.text[to..url.text.len()])
+    .Some(text)
+}
+
+pub struct Magnet { pub hash: core.InfoHash, pub trackers: Vec<str> }
+
+pub fn parse_magnet(raw: str) -> Option<Magnet> {
+    let url = parse_url(trim(raw))?
+    if url.scheme != "magnet" { return .None }
+    let v1: Option<[u8; 20]> = .None
+    let v2: Option<[u8; 32]> = .None
+    let trackers: Vec<str> = []
+    for pair in query_pairs(url.query ?? "") {
+        if pair.0 == "xt" {
+            if core.text.after(pair.1, "urn:btih:") is .Some(h) {
+                if infohash(h) is .Some(hash) { if hash.v1() is .Some(b) { v1 = .Some(b) } }
+            } else if core.text.after(pair.1, "urn:btmh:1220") is .Some(h) {
+                if infohash(h) is .Some(hash) { if hash.v2() is .Some(b) { v2 = .Some(b) } }
+            }
+        } else if pair.0 == "tr" {
+            if tracker(pair.1) is .Some(t) { trackers.push(t) }
+        }
+    }
+    let hash: core.InfoHash = match v1 {
+        .Some(a) => match v2 { .Some(b) => .Hybrid { v1: a, v2: b }, .None => .V1(a) },
+        .None => match v2 { .Some(b) => .V2(b), .None => return .None },
+    }
+    .Some(Magnet { hash, trackers })
+}
+
+/// Undoes the HTML escaping The Pirate Bay applies to names, which apibay and Knaben pass on.
+pub fn unescape_html(name: str) -> str {
+    let out = name.clone()
+    for pair in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#039;", "'"), ("&#39;", "'"), ("&amp;", "&")] {
+        out = std.text.replace(out, pair.0, pair.1)
+    }
+    out
+}
+
+pub fn build_magnet(hash: core.InfoHash, name: str, trackers: Vec<str>) -> str {
+    let out = "magnet:?"
+    if hash.v1() is .Some(v1) { out.push("xt=urn:btih:${std.enc.hex_str(v1)}&") }
+    if hash.v2() is .Some(v2) { out.push("xt=urn:btmh:1220${std.enc.hex_str(v2)}&") }
+    out.push("dn=${percent(name)}")
+    for t in trackers { out.push("&tr=${percent(t)}") }
+    out
+}

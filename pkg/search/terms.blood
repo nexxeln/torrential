@@ -1,0 +1,141 @@
+/// The words of a search, and how well a name answers them.
+namespace search
+
+const STOPWORDS: [str; 20] = [
+    "a", "an", "and", "at", "by", "de", "der", "die", "das", "el", "for", "in", "la", "le", "of", "on", "or", "the",
+    "to", "with",
+]
+
+pub struct Terms {
+    /// The search in lower case, made fit to print.
+    pub text: str
+    /// Each word once, in order.
+    pub words: Vec<str>
+    pub year: Option<u16>
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub enum YearMatch { Other, Absent, Same }
+
+@derive(Copy, Eq, Ord, Show)
+pub struct Relevance { pub matched: u16, pub year: YearMatch }
+
+pub fn Terms.parse(text: str) -> Terms {
+    let lower = core.text.lower(core.text.sanitize(text))
+    let words: Vec<str> = []
+    let year: Option<u16> = .None
+    for word in tokens(lower) {
+        if words.contains(word) { continue }
+        if year.is_none() { year = core.name.year(word) }
+        words.push(word.clone())
+    }
+    Terms { text: lower, words, year }
+}
+
+pub fn Terms.relevance(t: Terms, name: str) -> Relevance {
+    let name_tokens = tokens(name)
+    let year: YearMatch = match t.year {
+        .None => .Absent,
+        .Some(wanted) => {
+            let found: YearMatch = .Absent
+            for token in name_tokens {
+                if core.name.year(token) is .Some(y) {
+                    if y == wanted { found = .Same }
+                    if found is .Absent { found = .Other }
+                }
+            }
+            found
+        }
+    }
+    Relevance { matched: clamp_u16(t.hits(name, name_tokens)), year }
+}
+
+/// How many words `name` has beyond those of the search.
+pub fn Terms.extra_words(t: Terms, name: str) -> u16 {
+    let name_tokens = tokens(name)
+    let matched = t.hits(name, name_tokens)
+    clamp_u16(if name_tokens.len() > matched { name_tokens.len() - matched } else { 0 })
+}
+
+/// Whether `name` holds a word of the search that says something, unless none does.
+pub fn Terms.is_relevant(t: Terms, name: str) -> bool {
+    let hits = t.matches(name, tokens(name))
+    let telling = false
+    for word in t.words { if !core.text.has(STOPWORDS, word) { telling = true } }
+    for i in 0..t.words.len() {
+        if hits[i] && (!telling || !core.text.has(STOPWORDS, t.words[i])) { return true }
+    }
+    false
+}
+
+/// Whether `name` holds every word of the search.
+pub fn Terms.covers(t: Terms, name: str) -> bool {
+    !t.words.is_empty() && t.hits(name, tokens(name)) == t.words.len()
+}
+
+priv fn Terms.hits(t: Terms, name: str, name_tokens: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for hit in t.matches(name, name_tokens) { if hit { n += 1 } }
+    n
+}
+
+/// Whether each word of the search is in `name`. Two or three words side by side in either count as one, so
+/// that `spiderman` finds `Spider-Man`.
+priv fn Terms.matches(t: Terms, name: str, name_tokens: Vec<str>) -> Vec<bool> {
+    let held = name_tokens.clone()
+    for run in 2..=3u64 {
+        if name_tokens.len() < run { break }
+        for i in 0..=name_tokens.len() - run {
+            if joinable(name_tokens, i, run) { held.push(joined(name_tokens, i, run)) }
+        }
+    }
+    held.sort()
+    let folded = core.text.lower(name)
+    let hits: Vec<bool> = [if std.text.is_ascii(w) { holds(held, w) } else { folded.contains(w) } for w in t.words]
+    for run in 2..=3u64 {
+        if t.words.len() < run { break }
+        for i in 0..=t.words.len() - run {
+            if joinable(t.words, i, run) && holds(held, joined(t.words, i, run)) {
+                for j in i..i + run { hits[j] = true }
+            }
+        }
+    }
+    hits
+}
+
+fn holds(sorted: Vec<str>, s: str) -> bool {
+    let at: Option<u64> = try sorted.binary_search(s)
+    at.is_some()
+}
+
+fn joined(words: Vec<str>, from: u64, run: u64) -> str {
+    let out = ""
+    for i in from..from + run { out.push(words[i]) }
+    out
+}
+
+/// Two numbers side by side are not one word.
+fn joinable(words: Vec<str>, from: u64, run: u64) -> bool {
+    for i in from..from + run - 1 {
+        if core.text.is_digits(words[i]) && core.text.is_digits(words[i + 1]) { return false }
+    }
+    true
+}
+
+/// Orders names by their words, and a higher number first, so newer versions and dates lead.
+pub fn newer_first(a: str, b: str) -> Ordering {
+    let (left, right) = (tokens(a), tokens(b))
+    for i in 0..std.num.min<u64>(left.len(), right.len()) {
+        let (x, y) = (core.text.parse_u64(left[i]), core.text.parse_u64(right[i]))
+        let order: Ordering = match x {
+            .Some(n) => match y { .Some(m) => m.cmp(n), .None => .Less },
+            .None => match y { .Some(_) => .Greater, .None => std.text.cmp(left[i], right[i]) },
+        }
+        if !(order is .Equal) { return order }
+    }
+    left.len().cmp(right.len())
+}
+
+fn tokens(s: str) -> Vec<str> { [core.text.lower(w) for w in core.name.words(s)] }
+
+fn clamp_u16(n: u64) -> u16 { if n > 0xFFFF { 0xFFFF } else { n.to_u16() } }

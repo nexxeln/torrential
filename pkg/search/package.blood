@@ -1,0 +1,8 @@
+/// Search sources, the title catalogue, online subtitles, and how releases rank. The network is the service
+/// `search.Web`, so nothing here opens a connection.
+Package {
+    name: "search"
+    caps: [.Clock, .Fs, .Scheduler]
+    test_caps: [.Clock, .Fs, .Scheduler]
+    deps: [Dep { name: "core" }]
+}

@@ -1,0 +1,90 @@
+/// Web addresses as the sources give them. `std.url` parses them as browsers do.
+namespace search
+
+pub fn parse_url(raw: str) -> Option<std.url.Url> {
+    let url: Option<std.url.Url> = try std.url.parse(raw)
+    url
+}
+
+fn is_http(url: std.url.Url) -> bool { url.scheme == "http" || url.scheme == "https" }
+
+/// An `http` or `https` address, written out in full. None for anything else.
+pub fn web_url(raw: str) -> Option<str> {
+    match parse_url(trim(raw)) {
+        .Some(url) => if is_http(url) && !url.host.is_empty() { .Some(url.text.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// `reference` against `base`, such as a link against the page it is on.
+pub fn at(base: std.url.Url, reference: str) -> std.url.Url {
+    let url: Option<std.url.Url> = try base.resolve(reference)
+    url ?? base.clone()
+}
+
+/// `url` with `pairs` added to its query, encoded as a form.
+pub fn with_query(url: std.url.Url, pairs: [(str, str)]) -> std.url.Url {
+    let query = match url.query { .Some(q) => q.clone(), .None => "" }
+    for i in 0..pairs.len() {
+        if !query.is_empty() { query.push("&") }
+        std.url.encode_form(mut query, pairs[i].0)
+        query.push("=")
+        std.url.encode_form(mut query, pairs[i].1)
+    }
+    replace_query(url, .Some(query))
+}
+
+/// `url` with this query, or with none.
+pub fn replace_query(url: std.url.Url, query: Option<str>) -> std.url.Url {
+    let end = std.text.find(url.text, "?") ?? (std.text.find(url.text, "#") ?? url.text.len())
+    let text = url.text[0..end].clone()
+    if query is .Some(q) {
+        text.push("?")
+        text.push(q)
+    }
+    if url.fragment is .Some(f) {
+        text.push("#")
+        text.push(f)
+    }
+    parse_url(text) ?? url.clone()
+}
+
+/// The pairs of a query, decoded. What does not decode stays as it is, as browsers read it.
+pub fn query_pairs(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in core.text.split(query, "&") {
+        if part.is_empty() { continue }
+        let (key, value) = core.text.split_once(part, "=") ?? (part.clone(), "")
+        out.push((decode_form(key), decode_form(value)))
+    }
+    out
+}
+
+fn decode_form(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b == '%' && i + 2 < s.len() {
+            let high = std.enc.hex_nibble(std.text.byte(s, i + 1))
+            let low = std.enc.hex_nibble(std.text.byte(s, i + 2))
+            if high is .Some(h) {
+                if low is .Some(l) {
+                    out.push(h * 16 + l)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(if b == '+' { ' ' } else { b })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Encodes a URL query value with `%20` for spaces. apibay reads `+` literally.
+pub fn percent(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}

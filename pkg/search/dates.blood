@@ -1,0 +1,287 @@
+/// The dates the sources write, as Unix seconds. Each reader takes and refuses what the Rust `time` crate did.
+namespace search.dates
+
+/// Reads one text from the left. A step that finds something else returns None, or false.
+struct Reader { s: str, at: u64 }
+
+priv fn Reader.peek(r: Reader, ahead: u64) -> u8 { if r.at + ahead < r.s.len() { std.text.byte(r.s, r.at + ahead) } else { 0 } }
+priv fn Reader.left(r: Reader) -> u64 { r.s.len() - r.at }
+priv fn Reader.eat(mut r: Reader, b: u8) -> bool {
+    if r.left() == 0 || r.peek(0) != b { return false }
+    r.at += 1
+    true
+}
+
+/// Exactly `n` digits. More may follow.
+priv fn Reader.digits(mut r: Reader, n: u64) -> Option<i64> {
+    if r.left() < n { return .None }
+    let out: i64 = 0
+    for i in 0..n {
+        let b = r.peek(i)
+        if b < '0' || b > '9' { return .None }
+        out = out * 10 + (b - '0').to_i64()
+    }
+    r.at += n
+    .Some(out)
+}
+
+/// The offset of the clock from UTC in minutes, after its sign.
+priv fn Reader.sign(mut r: Reader) -> Option<i64> { if r.eat('+') { .Some(1) } else if r.eat('-') { .Some(-1) } else { .None } }
+
+/// Unix seconds of a date, a time and an offset in minutes, or None when no such time exists. A leap second
+/// may only end a month, and reads as the second before it.
+fn moment(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, offset: i64) -> Option<i64> {
+    if day < 1 || hour > 23 || minute > 59 || second > 60 { return .None }
+    let m = std.time.Month.check(month.to_u8())?
+    if day > std.time.days_in_month(year.to_i32(), m).to_i64() { return .None }
+    let d = std.time.Day.check(day.to_u8())?
+    let days = std.time.days_from_civil(std.time.Date { year: year.to_i32(), month: m, day: d })
+    let leap = second == 60
+    let at = days * 86_400 + hour * 3600 + minute * 60 + (if leap { 59 } else { second }) - offset * 60
+    if leap {
+        // Whether the next second starts a month in UTC.
+        let next = at + 1
+        if next % 86_400 != 0 || std.time.civil_from_days(next / 86_400).day != 1 { return .None }
+    }
+    .Some(at)
+}
+
+pub fn rfc3339(s: str) -> Option<i64> {
+    let r = Reader { s: search.trim(s), at: 0 }
+    let year = r.digits(4)?
+    if !r.eat('-') { return .None }
+    let month = r.digits(2)?
+    if !r.eat('-') { return .None }
+    let day = r.digits(2)?
+    // Any one byte separates the date from the time.
+    if r.left() == 0 { return .None }
+    r.at += 1
+    let hour = r.digits(2)?
+    if !r.eat(':') { return .None }
+    let minute = r.digits(2)?
+    if !r.eat(':') { return .None }
+    let second = r.digits(2)?
+    if r.eat('.') {
+        let _ = r.digits(1)?
+        while r.digits(1).is_some() {}
+    }
+    let offset: i64 = 0
+    if !r.eat('Z') && !r.eat('z') {
+        let sign = r.sign()?
+        let hours = r.digits(2)?
+        if !r.eat(':') { return .None }
+        let minutes = r.digits(2)?
+        if hours > 23 || minutes > 59 { return .None }
+        offset = sign * (hours * 60 + minutes)
+    }
+    if r.left() > 0 { return .None }
+    moment(year, month, day, hour, minute, second, offset)
+}
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn Reader.spaces(mut r: Reader) -> bool {
+    let from = r.at
+    while r.left() > 0 && is_space(r.peek(0)) { r.at += 1 }
+    r.at > from
+}
+
+/// RFC 2822's folding whitespace. A lone return counts as a space.
+priv fn Reader.fold(mut r: Reader) -> bool {
+    let first = r.peek(0)
+    if r.left() == 0 || first != ' ' && first != '\t' && first != '\r' { return false }
+    let second = r.peek(1)
+    if second != ' ' && second != '\t' && second != '\r' && second != '\n' {
+        r.at += 1
+        return true
+    }
+    let start = r.at
+    if first == '\r' {
+        if second == '\n' {
+            r.at += 2
+            if r.spaces() { return true }
+        }
+        r.at = start
+        return false
+    }
+    let _ = r.spaces()
+    while r.peek(0) == '\r' && r.peek(1) == '\n' {
+        r.at += 2
+        if !r.spaces() {
+            r.at = start
+            return false
+        }
+    }
+    true
+}
+
+const DEEPEST_COMMENT: u64 = 32
+
+/// A comment in parentheses, which may hold others.
+priv fn Reader.comment(mut r: Reader, depth: u64) -> bool {
+    let start = r.at
+    if depth == DEEPEST_COMMENT || !r.eat('(') { return false }
+    loop {
+        while r.fold() {}
+        let b = r.peek(0)
+        if r.left() == 0 { break }
+        if b >= 1 && b <= 8 || b == 11 || b == 12 || b >= 14 && b <= 31 || b >= 33 && b <= 39 || b >= 42 && b <= 91 || b >= 93 && b <= 127 {
+            r.at += 1
+        } else if b == '\\' {
+            r.at += 1
+            r.quoted_pair()
+        } else if !r.comment(depth + 1) {
+            break
+        }
+    }
+    if r.eat(')') { return true }
+    r.at = start
+    false
+}
+
+/// What a backslash quotes.
+priv fn Reader.quoted_pair(mut r: Reader) {
+    let b = r.peek(0)
+    if r.left() == 0 { return }
+    if b >= 1 && b <= 127 && b != '\n' && b != '\r' {
+        r.at += 1
+        return
+    }
+    r.breaks()
+    while r.left() > 0 {
+        let c = r.peek(0)
+        if c == ')' || c == '\n' || c == '\r' || c > 127 { break }
+        r.at += 1
+        r.breaks()
+    }
+}
+
+priv fn Reader.breaks(mut r: Reader) {
+    while r.eat('\n') {}
+    while r.eat('\r') {}
+}
+
+/// Whitespace and comments.
+priv fn Reader.gap(mut r: Reader) -> bool {
+    let from = r.at
+    let second = r.peek(1)
+    let first = r.peek(0)
+    if r.left() == 0 { return false }
+    if first != '(' {
+        if first != ' ' && first != '\t' && first != '\r' { return false }
+        if second != '(' && second != ' ' && second != '\t' && second != '\r' && second != '\n' {
+            r.at += 1
+            return true
+        }
+    }
+    while r.fold() || r.comment(1) {}
+    r.at > from
+}
+
+priv fn Reader.colon(mut r: Reader) -> bool {
+    let start = r.at
+    let _ = r.gap()
+    if !r.eat(':') {
+        r.at = start
+        return false
+    }
+    let _ = r.gap()
+    true
+}
+
+/// Which of the three-letter names in `names` comes next, in any case.
+priv fn Reader.name(mut r: Reader, names: str) -> Option<i64> {
+    if r.left() < 3 { return .None }
+    let word = ""
+    for i in 0..3u64 {
+        if r.peek(i) > 127 { return .None }
+        word.push_byte(r.peek(i))
+    }
+    let lower = core.text.ascii_lower(word)
+    for i in 0..names.len() / 3 {
+        if names[i * 3..i * 3 + 3] == lower {
+            r.at += 3
+            return .Some(i.to_i64())
+        }
+    }
+    .None
+}
+
+/// The offset in minutes of a time zone named by letters.
+priv fn Reader.zone(mut r: Reader) -> Option<i64> {
+    let b = r.peek(0)
+    if r.left() < 3 {
+        if r.left() == 2 && core.text.ascii_lower(r.s[r.at..r.s.len()]) == "ut" {
+            r.at += 2
+            return .Some(0)
+        }
+        if b != 'j' && b != 'J' && std.text.is_ascii_alpha(b) {
+            r.at += 1
+            return .Some(0)
+        }
+        return .None
+    }
+    match r.name("estedtcstcdtmstmdtpstpdtgmt")? {
+        0 => .Some(-300), 1 => .Some(-240), 2 => .Some(-360), 3 => .Some(-300), 4 => .Some(-420), 5 => .Some(-360),
+        6 => .Some(-480), 7 => .Some(-420), _ => .Some(0),
+    }
+}
+
+pub fn rfc2822(s: str) -> Option<i64> {
+    let r = Reader { s: search.trim(s), at: 0 }
+    let _ = r.gap()
+    if r.name("montuewedthufrisatsun").is_some() {
+        if !r.eat(',') { return .None }
+        let _ = r.gap()
+    }
+    let day = match r.digits(2) { .Some(d) => d, .None => r.digits(1)? }
+    if !r.gap() { return .None }
+    let month = r.name("janfebmaraprmayjunjulaugsepoctnovdec")? + 1
+    if !r.gap() { return .None }
+    let year: i64 = 0
+    if r.digits(4) is .Some(y) {
+        if y < 1900 || !r.fold() { return .None }
+        year = y
+    } else {
+        let y = r.digits(2)?
+        year = if y < 50 { y + 2000 } else { y + 1900 }
+        if !r.gap() { return .None }
+    }
+    let hour = r.digits(2)?
+    if !r.colon() { return .None }
+    let minute = r.digits(2)?
+    let second: i64 = 0
+    if r.colon() { second = r.digits(2)? }
+    if !r.gap() { return .None }
+    let offset: i64 = 0
+    if r.sign() is .Some(sign) {
+        let hours = r.digits(2)?
+        let minutes = r.digits(2)?
+        if hours > 25 || minutes > 59 { return .None }
+        // An offset of minus no hours loses its sign.
+        offset = if hours == 0 { minutes } else { sign * (hours * 60 + minutes) }
+    } else {
+        offset = r.zone()?
+    }
+    let _ = r.gap()
+    if r.left() > 0 { return .None }
+    moment(year, month, day, hour, minute, second, offset)
+}
+
+/// `2026-09-12`, or `2026-09-12 13:32`, as directory listings write a time.
+pub fn civil(s: str) -> Option<i64> {
+    let trimmed = search.trim(s)
+    let (date, clock) = core.text.split_once(trimmed, " ") ?? (trimmed.clone(), "00:00")
+    let parts = std.text.splitn(date, "-", 3)
+    if parts.len() != 3 { return .None }
+    let (year, month, day) = (small(parts[0], 0xFFFF)?, small(parts[1], 0xFFFF)?, small(parts[2], 0xFFFF)?)
+    let (h, m) = core.text.split_once(clock, ":")?
+    if year > 9999 { return .None }
+    let (hour, minute) = (small(h, 255)?, small(m, 255)?)
+    moment(year, month, day, hour, minute, 0, 0)
+}
+
+fn small(s: str, most: u64) -> Option<i64> {
+    let n = core.text.parse_u64(s)?
+    if n > most { .None } else { .Some(n.to_i64()) }
+}

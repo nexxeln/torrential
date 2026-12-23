@@ -1,0 +1,144 @@
+/// The torrent a `.torrent` file describes: its infohash, its size, and its trackers.
+namespace search
+
+@derive(Eq, Show)
+pub struct Metainfo { pub hash: core.InfoHash, pub size: Option<u64>, pub trackers: Vec<str> }
+
+pub fn Metainfo.parse(bytes: [u8]) -> Metainfo fails { Unread } {
+    let parser = Bencode { pos: 0, depth: 0 }
+    let root = parser.value(bytes)?
+    if parser.pos != bytes.len { fail unread("trailing bytes after the torrent") }
+    let .Some(info) = root.get(bytes, "info") else { fail unread("no info dictionary") }
+    if !(info.kind is .Dict { .. }) { fail unread("info is not a dictionary") }
+    let info_bytes = bytes[info.from..info.to]
+    let v2 = info.number(bytes, "meta version") == Option.Some(2i64)
+    let v1 = info.get(bytes, "pieces").is_some()
+    let hash: core.InfoHash = if v1 && v2 { .Hybrid { v1: sha1(info_bytes), v2: sha256(info_bytes) } }
+        else if v2 { .V2(sha256(info_bytes)) }
+        else { .V1(sha1(info_bytes)) }
+    let size: Option<u64> = if info.get(bytes, "length").is_some() {
+        positive(info.number(bytes, "length"))
+    } else {
+        match info.get(bytes, "files") { .Some(files) => total(bytes, files), .None => .None }
+    }
+    let trackers: Vec<str> = []
+    if root.get(bytes, "announce") is .Some(url) { add_tracker(mut trackers, bytes, url) }
+    if root.get(bytes, "announce-list") is .Some(list) {
+        for tier in list.items() { for url in tier.items() { add_tracker(mut trackers, bytes, url) } }
+    }
+    Metainfo { hash, size, trackers }
+}
+
+fn unread(why: str) -> Unread { Unread { why: why.clone() } }
+
+fn positive(n: Option<i64>) -> Option<u64> { match n { .Some(v) => if v >= 0 { .Some(v.to_u64()) } else { .None }, .None => .None } }
+
+fn total(bytes: [u8], files: Bvalue) -> Option<u64> {
+    if !(files.kind is .List(_)) { return .None }
+    let sum: u64 = 0
+    for f in files.items() {
+        let length = positive(f.number(bytes, "length"))?
+        if length > std.u64.MAX - sum { return .None }
+        sum += length
+    }
+    .Some(sum)
+}
+
+fn add_tracker(mut trackers: Vec<str>, bytes: [u8], url: Bvalue) {
+    if !(url.kind is .Bytes { .. }) { return }
+    let text: Option<str> = match url.kind { .Bytes { from, to } => try std.text.from_utf8_slice(bytes[from..to]), _ => .None }
+    if text is .Some(raw) {
+        if tracker(raw) is .Some(t) { if !trackers.contains(t) { trackers.push(t) } }
+    }
+}
+
+pub fn sha1(bytes: [u8]) -> [u8; 20] {
+    let h = std.crypto.Sha1.new()
+    h.update(bytes)
+    h.finish()
+}
+
+pub fn sha256(bytes: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    h.finish()
+}
+
+/// A value of a bencoded document, which ran from `from` to `to`. Its text stays in the document.
+struct Bvalue { kind: Bkind, from: u64, to: u64 }
+
+enum Bkind { Int(i64), Bytes { from: u64, to: u64 }, List(Vec<Bvalue>), Dict { keys: Vec<(u64, u64)>, values: Vec<Bvalue> } }
+
+priv fn Bvalue.get(v: Bvalue, bytes: [u8], key: str) -> Option<view Bvalue> from { v } {
+    match v.kind {
+        .Dict { keys, values } => {
+            for i in 0..keys.len() {
+                if bytes[keys[i].0..keys[i].1] == std.bytes.of_str(key).view_of() { return values.get_view(i) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn Bvalue.number(v: Bvalue, bytes: [u8], key: str) -> Option<i64> {
+    match v.get(bytes, key) { .Some(n) => match n.kind { .Int(i) => .Some(i), _ => .None }, .None => .None }
+}
+
+priv fn Bvalue.items(v: Bvalue) -> Vec<Bvalue> { match v.kind { .List(items) => items.clone(), _ => [] } }
+
+struct Bencode { pos: u64, depth: u64 }
+
+const DEEPEST: u64 = 64
+
+priv fn Bencode.value(mut p: Bencode, bytes: [u8]) -> Bvalue fails { Unread } {
+    let from = p.pos
+    let first = p.peek(bytes)?
+    let kind: Bkind = if first == 'i' {
+        p.pos += 1
+        .Int(p.int_until(bytes, 'e')?)
+    } else if first == 'l' || first == 'd' {
+        p.depth += 1
+        if p.depth > DEEPEST { fail unread("nested too deeply") }
+        p.pos += 1
+        let keys: Vec<(u64, u64)> = []
+        let values: Vec<Bvalue> = []
+        while p.peek(bytes)? != 'e' {
+            if first == 'd' { keys.push(p.text(bytes)?) }
+            values.push(p.value(bytes)?)
+        }
+        p.pos += 1
+        p.depth -= 1
+        if first == 'd' { .Dict { keys, values } } else { .List(values) }
+    } else if first >= '0' && first <= '9' {
+        let (a, b) = p.text(bytes)?
+        .Bytes { from: a, to: b }
+    } else {
+        fail Unread { why: "unexpected byte 0x${std.enc.hex_str([first])} at $from" }
+    }
+    Bvalue { kind, from, to: p.pos }
+}
+
+priv fn Bencode.text(mut p: Bencode, bytes: [u8]) -> (u64, u64) fails { Unread } {
+    let len = p.int_until(bytes, ':')?
+    if len < 0 { fail unread("negative string length") }
+    if len.to_u64() > bytes.len - p.pos { fail unread("string runs past the end") }
+    let from = p.pos
+    p.pos += len.to_u64();
+    (from, p.pos)
+}
+
+priv fn Bencode.int_until(mut p: Bencode, bytes: [u8], end: u8) -> i64 fails { Unread } {
+    let at = std.bytes.find_byte(bytes, p.pos, bytes.len, end)
+    if at >= bytes.len { fail unread("unterminated number") }
+    let text: Option<str> = try std.text.from_utf8_slice(bytes[p.pos..at])
+    let .Some(digits) = text else { fail unread("number is not ASCII") }
+    let .Some(n) = parse_i64(digits) else { fail Unread { why: "bad number ${core.text.quoted(digits)}" } }
+    p.pos = at + 1
+    n
+}
+
+priv fn Bencode.peek(p: Bencode, bytes: [u8]) -> u8 fails { Unread } {
+    if p.pos >= bytes.len { fail unread("unexpected end of torrent") }
+    bytes[p.pos]
+}

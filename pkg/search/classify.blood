@@ -1,0 +1,52 @@
+/// What a name says a release is: a camera recording, an extra, or adult.
+namespace search
+
+/// The last five name an Indian film recorded in a cinema before its DVD came out.
+const CAM_ANY_CASE: [str; 12] = [
+    "hdcam", "camrip", "hdcamrip", "telesync", "telecine", "hdts", "hdtc", "predvd", "predvdrip", "pdvd", "pdvdrip",
+    "desipdvd",
+]
+
+const ADULT: [str; 17] = [
+    "bangbros", "brazzers", "camwhores", "chaturbate", "digitalplayground", "evilangel", "fansly", "javhd", "manyvids",
+    "myfreecams", "naughtyamerica", "onlyfans", "porn", "pornhub", "realitykings", "xnxx", "xvideos",
+]
+
+pub fn is_cam(name: str, category: Option<core.Category>) -> bool {
+    if category is .Some(c) { if c != core.Category.Video { return false } }
+    let after_year = false
+    let previous = ""
+    for token in core.name.words(name) {
+        let lower = core.text.ascii_lower(token)
+        if core.text.has(CAM_ANY_CASE, lower) { return true }
+        if after_year && (token == "CAM" || token == "TS") && previous != "mpeg" { return true }
+        if after_year && (lower == "dvd" || lower == "dvdrip") && previous == "pre" { return true }
+        if core.name.year(token).is_some() { after_year = true }
+        previous = lower
+    }
+    false
+}
+
+/// What a name calls a piece of a film, or something made around it, as a run of words.
+const EXTRAS: [str; 16] = [
+    "trailer", "trailers", "teaser", "teasers", "promo", "clip", "clips", "snippet", "sample", "featurette",
+    "featurettes", "preview", "soundtrack", "ost", "making of", "behind the scenes",
+]
+
+/// Whether a name is a trailer, a clip, or another extra rather than the work itself. Words the query holds do
+/// not count, so Trailer Park Boys is no trailer.
+pub fn is_extra(name: str, terms: Terms) -> bool {
+    let words = tokens(name)
+    for extra in EXTRAS {
+        let run = core.text.split(extra, " ")
+        let asked = true
+        for word in run { if !terms.words.contains(word) { asked = false } }
+        if !asked && core.name.says(words, run) { return true }
+    }
+    false
+}
+
+pub fn is_adult(name: str) -> bool {
+    for word in tokens(name) { if core.text.has(ADULT, word) { return true } }
+    false
+}
