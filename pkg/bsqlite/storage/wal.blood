@@ -1,0 +1,990 @@
+namespace bsqlite;
+
+pub const bsqlite.internal.WAL_HEADER_LEN: u64 = 32
+priv const WAL_HEADER_LEN: u64 = bsqlite.internal.WAL_HEADER_LEN
+pub const bsqlite.internal.WAL_FRAME_HEADER_LEN: u64 = 24
+priv const WAL_FRAME_HEADER_LEN: u64 = bsqlite.internal.WAL_FRAME_HEADER_LEN
+priv const WAL_MAGIC_NATIVE: u32 = 0x377f_0682
+priv const WAL_MAGIC_BIG: u32 = 0x377f_0683
+pub const bsqlite.internal.WAL_VERSION: u32 = 3007000
+priv const WAL_VERSION: u32 = bsqlite.internal.WAL_VERSION
+
+/// The decoded 32-byte WAL header.
+@derive(Copy, std.Eq, std.Show)
+pub struct WalHeader {
+    pub page_size: u64,
+    pub checkpoint_seq: u32,
+    pub salt1: u32,
+    pub salt2: u32,
+    pub cksum1: u32,
+    pub cksum2: u32,
+    pub big_endian: bool,
+}
+
+/// What a scan of a WAL proved: the committed page map and the database size at the
+/// last commit frame.
+@derive(Copy, std.Eq, std.Show)
+pub struct WalInfo {
+    pub page_size: u64,
+    pub frames: u64,
+    pub last_db_size: u64,
+    pub valid: bool,
+}
+
+priv const MAX_WAL_PAGES: u64 = 262_144
+
+@derive(Copy, Eq)
+pub struct Pair { pub a: u32, pub b: u32 }
+@derive(Copy)
+pub struct Frontier { pub frames: u32, pub pages: u32, pub sum: Pair }
+@derive(Copy)
+priv struct Generation { pub id: Epoch, pub header: WalHeader }
+@derive(Copy, Eq)
+priv enum Handoff { Inherited, Adopted }
+@derive(Copy, Eq)
+priv enum Durability { Unknown, Empty, Through(Epoch, u32) }
+@derive(Copy, Eq)
+priv enum Install { Unknown, Through(Epoch, u32) }
+@derive(Copy, Eq)
+priv enum Restart { Continuing, NextAppend }
+@derive(Copy)
+priv struct WalState {
+    pub generation: Option<Generation>, pub committed: Frontier,
+    pub map: PageLookup, pub handoff: Handoff, pub stable: Durability,
+    pub installed: Install, pub restart: Restart,
+    // A live reader's map lives in the SQLite index regions copied to io.shm.
+    pub shared: Option<SharedIndex> = .None,
+}
+@derive(Copy)
+pub struct Rolling {
+    pub header: WalHeader, pub checked: u32, pub sum: Pair, pub committed: Frontier,
+}
+@derive(Copy)
+pub struct FrameHeader { pub page: PageId, pub pages: u32, pub sum: Pair }
+
+/// SQLite 3.55.0 WAL-index geometry (wal.c): each 32 KiB region holds 4096
+/// page numbers, then 8192 u16 hash slots at byte 16384. Region zero cedes its
+/// first 136 bytes (34 words) to the two headers and the checkpoint block.
+priv const SHM_BYTES: u64 = 32_768
+priv const SHM_PAGES: u64 = 4096
+priv const SHM_FIRST: u64 = 4062
+priv const SHM_SLOTS: u64 = 8192
+priv const SHM_HASH_AT: u64 = 16_384
+priv const SHM_PREFIX: u64 = 136
+/// A reader copies at most 8 MiB of regions (about a million unbackfilled
+/// frames); a longer live suffix is proven by the full scan instead.
+priv const SHM_READ_REGIONS: u64 = 256
+/// The open transaction's page numbers wait here until its commit frame; a
+/// longer uncommitted tail falls back to a second pass over the proven prefix.
+priv const PENDING_LIMIT: u64 = 1_048_576
+
+/// The unbackfilled committed frames [first, last] of a live pin, resolved
+/// through regions base..base+regions held in io.shm.
+@derive(Copy)
+priv struct SharedIndex { pub first: u32, pub last: u32, pub base: u64, pub regions: u64 }
+
+/// walFramePage: the region holding one-based frame `frame`.
+priv fn shm_region(frame: u64) -> u64 { (frame + SHM_PAGES - SHM_FIRST - 1) / SHM_PAGES }
+/// walHashGet's iZero: the frame just before a region's first slot.
+@inline
+priv fn shm_zero(part: u64) -> u64 { if part == 0 { 0 } else { SHM_FIRST + (part - 1) * SHM_PAGES } }
+/// A region's page-number array, relative to the region start.
+@inline
+priv fn shm_pgnos(part: u64) -> u64 { if part == 0 { SHM_PREFIX } else { 0 } }
+/// walHash: (page * 383) mod 8192.
+@inline
+priv fn shm_hash(page: u32) -> u64 { (page.to_u64() * 383) & (SHM_SLOTS - 1) }
+
+priv fn shm_hash_clear(mut buf: std.bytes.Bytes) {
+    let end = SHM_HASH_AT + SHM_SLOTS * 2
+    if end <= buf.len() {
+        let s: [u8] = buf.slice_mut(SHM_HASH_AT, end)
+        let z = std.simd.u8x32.splat(0u8)
+        let i: u64 = 0u64
+        while i + 32u64 <= s.len {
+            std.simd.u8x32.store(z, mut s, i)
+            i += 32u64
+        }
+        return
+    }
+    for k in 0..(SHM_SLOTS / 2) {
+        buf.put_u32_le(SHM_HASH_AT + k * 4, 0)
+    }
+}
+
+priv fn shm_hash_insert(mut buf: std.bytes.Bytes, idx: u64, page: u32) fails { Error } {
+    let key = shm_hash(page)
+    for _ in 0..SHM_SLOTS {
+        let at = SHM_HASH_AT + key * 2
+        if std.bytes.load_u16_le(buf.view_of(), at) == 0 {
+            buf.put_u16_le(at, idx.to_u16())
+            return
+        }
+        key = (key + 1) & (SHM_SLOTS - 1)
+    }
+    fail Error.Corrupt
+}
+
+/// SQLite walCleanupHash: rebuild aHash for the already-valid slots 1..idx
+/// from aPgno instead of punching holes in linear-probe chains.
+priv fn shm_hash_rebuild(mut buf: std.bytes.Bytes, part: u64, idx: u64) fails { Error } {
+    shm_hash_clear(mut buf)
+    if idx > 1 {
+        let base = shm_pgnos(part)
+        for slot in 1..idx {
+            let page = std.bytes.load_u32_le(buf.view_of(), base + (slot - 1) * 4)
+            if page != 0 { shm_hash_insert(mut buf, slot, page)? }
+        }
+    }
+}
+
+priv fn shm_hash_stale(buf: [u8], idx: u64) -> bool {
+    for k in 0..SHM_SLOTS {
+        if std.bytes.load_u16_le(buf, SHM_HASH_AT + k * 2).to_u64() >= idx { return true }
+    }
+    false
+}
+
+/// One-based slot index of `frame` inside WAL-index region `part`. Region 0
+/// holds `SHM_FIRST` (4062) slots before `SHM_HASH_AT`; later regions hold `SHM_PAGES` (4096).
+@inline
+priv fn shm_slot_idx(part: u64, frame: u64) -> u64 fails { Error } {
+    if part > (std.u64.MAX - SHM_BYTES) / SHM_BYTES { fail Error.Corrupt }
+    let zero = shm_zero(part)
+    if frame <= zero { fail Error.Corrupt }
+    let idx = frame - zero
+    let cap = if part == 0 { SHM_FIRST } else { SHM_PAGES }
+    if idx > cap { fail Error.Corrupt }
+    idx
+}
+
+/// Prepare a loaded region before a batch of appends: if any hash entry still
+/// names a slot at or after the next frame, rebuild the whole table from aPgno.
+pub fn bsqlite.internal.shm_region_prepare(mut buf: std.bytes.Bytes, part: u64, frame: u64) fails { Error } {
+    let idx = shm_slot_idx(part, frame)?
+    if buf.len() != SHM_BYTES { fail Error.Corrupt }
+    if idx == 1 {
+        shm_hash_clear(mut buf)
+    } else if shm_hash_stale(buf.view_of(), idx) {
+        shm_hash_rebuild(mut buf, part, idx)?
+    }
+}
+
+@inline
+priv fn shm_region_prepare(mut buf: std.bytes.Bytes, part: u64, frame: u64) fails { Error } {
+    bsqlite.internal.shm_region_prepare(mut buf, part, frame)?
+}
+
+/// Fast append after the caller prepared/owns the region and its hash table.
+pub fn bsqlite.internal.shm_append_prepared(mut buf: std.bytes.Bytes, part: u64, frame: u64, page: u32) fails { Error } {
+    let idx = shm_slot_idx(part, frame)?
+    if buf.len() != SHM_BYTES { fail Error.Corrupt }
+    if idx == 1 { shm_hash_clear(mut buf) }
+    buf.put_u32_le(shm_pgnos(part) + (idx - 1) * 4, page)
+    shm_hash_insert(mut buf, idx, page)?
+}
+
+@inline
+priv fn shm_append_prepared(mut buf: std.bytes.Bytes, part: u64, frame: u64, page: u32) fails { Error } {
+    bsqlite.internal.shm_append_prepared(mut buf, part, frame, page)?
+}
+
+/// walIndexAppend's region preparation straight in a pinned live index:
+/// a region's first frame clears its aPgno and aHash; otherwise a page number
+/// left in this frame's own slot marks an aborted writer, and walCleanupHash
+/// drops every hash entry at or past the frame and zeroes the page numbers from
+/// it on. Earlier entries never probed past a later one, so their chains stay
+/// whole for readers walking them concurrently.
+priv fn shm_pin_prepare(pin: std.SharedRwPin, part: u64, frame: u64) fails { Error } {
+    let idx = shm_slot_idx(part, frame)?
+    let base = part * SHM_BYTES
+    let pgnos = base + shm_pgnos(part)
+    if idx == 1 {
+        if !pin.zero(pgnos, SHM_BYTES - shm_pgnos(part)) { fail Error.Corrupt }
+        return
+    }
+    if pin.load_u32_le(pgnos + (idx - 1) * 4) == 0 { return }
+    for k in 0..SHM_SLOTS {
+        let at = base + SHM_HASH_AT + k * 2
+        if pin.load_u16_le(at).to_u64() >= idx && !pin.store_u16_le(at, 0) { fail Error.Corrupt }
+    }
+    if !pin.zero(pgnos + (idx - 1) * 4, base + SHM_HASH_AT - (pgnos + (idx - 1) * 4)) { fail Error.Corrupt }
+}
+
+/// walIndexAppend's store straight in a pinned live index: the page number
+/// first, then its hash slot, each one atomic word.
+priv fn shm_pin_append(pin: std.SharedRwPin, part: u64, frame: u64, page: u32) fails { Error } {
+    let idx = shm_slot_idx(part, frame)?
+    let base = part * SHM_BYTES
+    if !pin.store_u32_le(base + shm_pgnos(part) + (idx - 1) * 4, page) { fail Error.Corrupt }
+    let hash_base = base + SHM_HASH_AT
+    let hash_bytes = SHM_SLOTS * 2
+    let plen = pin.len()
+    let can_wide = hash_base <= plen && hash_bytes <= plen - hash_base
+    let key = shm_hash(page)
+    let rem = SHM_SLOTS
+    while (key & 3) != 0 && rem != 0 {
+        let at = hash_base + key * 2
+        if pin.load_u16_le(at) == 0 {
+            if !pin.store_u16_le(at, idx.to_u16()) { fail Error.Corrupt }
+            return
+        }
+        key = (key + 1) & (SHM_SLOTS - 1)
+        rem -= 1
+    }
+    while can_wide && rem >= 4 {
+        let at = hash_base + key * 2
+        let w = pin.load_u64_le(at)
+        if ((w.wrapping_sub(0x0001_0001_0001_0001u64) & (w ^ 0xffff_ffff_ffff_ffffu64)) & 0x8000_8000_8000_8000u64) != 0 {
+            let lane = if (w & 0xffffu64) == 0 { 0u64 }
+                else if (w & 0xffff_0000u64) == 0 { 2u64 }
+                else if (w & 0xffff_0000_0000u64) == 0 { 4u64 }
+                else { 6u64 }
+            if !pin.store_u16_le(at + lane, idx.to_u16()) { fail Error.Corrupt }
+            return
+        }
+        key = (key + 4) & (SHM_SLOTS - 1)
+        rem -= 4
+    }
+    while rem != 0 {
+        let at = hash_base + key * 2
+        if pin.load_u16_le(at) == 0 {
+            if !pin.store_u16_le(at, idx.to_u16()) { fail Error.Corrupt }
+            return
+        }
+        key = (key + 1) & (SHM_SLOTS - 1)
+        rem -= 1
+    }
+    fail Error.Corrupt
+}
+
+/// walIndexAppend into one region-sized buffer. The first frame clears aHash;
+/// stale entries at or past this frame trigger a full walCleanupHash rebuild
+/// from aPgno so linear-probing chains stay intact.
+pub fn bsqlite.internal.shm_append(mut buf: std.bytes.Bytes, part: u64, frame: u64, page: u32) fails { Error } {
+    let idx = shm_slot_idx(part, frame)?
+    if buf.len() != SHM_BYTES { fail Error.Corrupt }
+    if idx == 1 {
+        shm_hash_clear(mut buf)
+    } else if shm_hash_stale(buf.view_of(), idx) {
+        shm_hash_rebuild(mut buf, part, idx)?
+    }
+    buf.put_u32_le(shm_pgnos(part) + (idx - 1) * 4, page)
+    shm_hash_insert(mut buf, idx, page)?
+}
+
+@inline
+priv fn shm_append(mut buf: std.bytes.Bytes, part: u64, frame: u64, page: u32) fails { Error } {
+    bsqlite.internal.shm_append(mut buf, part, frame, page)?
+}
+
+/// walFindFrame over the copied regions, newest region first: the largest
+/// frame in [first, last] whose page-number word names `page`.
+priv fn shared_frame(p: Pager, s: SharedIndex, page: u32) -> Option<WalFrame> fails { Error } {
+    let b = p.io.shm.view_of()
+    if b.len != s.regions * SHM_BYTES { fail Error.Corrupt }
+    let first = s.first.to_u64()
+    let last = s.last.to_u64()
+    let k = s.regions
+    while k > 0 {
+        k -= 1
+        let part = s.base + k
+        let off = k * SHM_BYTES
+        let zero = shm_zero(part)
+        let pgnos = off + shm_pgnos(part)
+        // The region's newest frame in range is the most any probe here can
+        // find: when it carries the page, it is the answer.
+        let cap = if part == 0 { SHM_FIRST } else { SHM_PAGES }
+        let top = std.num.min(last, zero + cap)
+        if top >= first && top > zero && std.bytes.load_u32_le(b, pgnos + (top - zero - 1) * 4) == page {
+            return .Some(WalFrame { raw: top.to_u32() })
+        }
+        let hash = off + SHM_HASH_AT
+        let key = shm_hash(page)
+        let best = 0u64
+        let open = for _ in 0..SHM_SLOTS {
+            let slot = std.bytes.load_u16_le(b, hash + key * 2).to_u64()
+            if slot == 0 { break true }
+            if slot > cap { fail Error.Corrupt }
+            if std.bytes.load_u32_le(b, pgnos + (slot - 1) * 4) == page {
+                let frame = slot + zero
+                if frame <= last && frame >= first && frame > best { best = frame }
+            }
+            key = (key + 1) & (SHM_SLOTS - 1)
+        } else { false }
+        if !open { fail Error.Corrupt }
+        if best != 0 { return .Some(WalFrame { raw: best.to_u32() }) }
+    }
+    .None
+}
+
+/// One frame header of the pinned prefix, as the interior and end checks need it.
+priv fn frame_head(mut p: Pager, h: WalHeader, frame: u32) -> FrameHeader needs { std.sys.Fs } fails { Error } {
+    let .Some(wal) = p.files.wal else { fail Error.Io }
+    read_slot(wal, WAL_HEADER_LEN + (frame.to_u64() - 1) * wal_stride(h)?, WAL_FRAME_HEADER_LEN, mut p.io.batch)?
+    let b = p.io.batch.view_of()
+    if be32(b, 8)? != h.salt1 || be32(b, 12)? != h.salt2 { fail Error.Busy }
+    FrameHeader { page: PageId { raw: be32(b, 0)? }, pages: be32(b, 4)?, sum: Pair { a: be32(b, 16)?, b: be32(b, 20)? } }
+}
+
+/// Adopt a live index's committed prefix without reading the log (stock
+/// walTryBeginRead + walFindFrame). The checksummed header names the end; the
+/// end frame's own header must carry the published size, salts and chain
+/// value; backfill, mark and attempted must land on commit frames; and every
+/// unbackfilled frame must have a page number. An index without page numbers
+/// for its frames returns None, and the caller proves the prefix by scanning.
+priv fn shared_view(mut p: Pager, h: WalHeader, live: LivePin) -> Option<WalState> needs { std.sys.Fs } fails { Error } {
+    let .Some(shm) = p.files.shm else { return .None }
+    let pub = live.published
+    let end = pub.end
+    if end == 0 || end > FRAME_LIMIT || pub.pages == 0 || pub.pages > FRAME_LIMIT ||
+        pub.salt1 != h.salt1 || pub.salt2 != h.salt2 { fail Error.Busy }
+    if live.backfill > live.attempted || live.attempted > end { fail Error.Busy }
+    let .Positive(slot, mark) = live.slot else { fail Error.Busy }
+    if slot == 0 || slot >= 5 || mark == 0 || mark < live.backfill || mark > end { fail Error.Busy }
+    let last = frame_head(mut p, h, end)?
+    if last.page.raw == 0 || last.page.raw > FRAME_LIMIT || last.page.raw.to_u64() == lock_page(p.pool.geometry) ||
+        last.pages != pub.pages || last.sum.a != pub.sum1 || last.sum.b != pub.sum2 { fail Error.Busy }
+    for at in [live.backfill, mark, live.attempted] {
+        if at != 0 && at != end && frame_head(mut p, h, at)?.pages == 0 { fail Error.Busy }
+    }
+    let s = SharedIndex { first: live.backfill + 1, last: end, base: 0, regions: 0 }
+    let lo = live.backfill.to_u64() + 1
+    let hi = end.to_u64()
+    p.io.shm.clear()
+    if lo <= hi {
+        let base = shm_region(lo)
+        let top = shm_region(hi)
+        let n = top - base + 1
+        if n > SHM_READ_REGIONS { return .None }
+        try { read_slot(shm, base * SHM_BYTES, n * SHM_BYTES, mut p.io.shm)? } catch {
+            e => { p.io.shm.clear(); if e is .Truncated { fail Error.Busy }; fail e }
+        }
+        let b = p.io.shm.view_of()
+        for part in base..(top + 1) {
+            let zero = shm_zero(part)
+            let cap = if part == 0 { SHM_FIRST } else { SHM_PAGES }
+            let from = std.num.max(lo, zero + 1)
+            let to = std.num.min(hi, zero + cap)
+            let words = (part - base) * SHM_BYTES + shm_pgnos(part)
+            // walIndexAppend fills a region's slots in frame order, so its last
+            // slot in range proves the ones before it were written; an index
+            // without page numbers falls back to the checked pass. SQLite
+            // trusts the rest of the index as published.
+            if from > to {
+                p.io.shm.clear()
+                return .None
+            }
+            let first_pg = std.bytes.load_u32_le(b, words + (from - zero - 1) * 4)
+            let last_pg = std.bytes.load_u32_le(b, words + (to - zero - 1) * 4)
+            if first_pg == 0 || first_pg > FRAME_LIMIT || last_pg == 0 || last_pg > FRAME_LIMIT || (to == hi && last_pg != last.page.raw) {
+                p.io.shm.clear()
+                return .None
+            }
+        }
+        s.base = base
+        s.regions = n
+    }
+    let state = empty_log()
+    state.handoff = .Adopted
+    state.generation = .Some(Generation { id: tick(mut p.clock)?, header: h })
+    state.committed = Frontier { frames: end, pages: pub.pages, sum: Pair { a: pub.sum1, b: pub.sum2 } }
+    state.shared = .Some(s)
+    .Some(state)
+}
+
+// One window of the bounded distinct counter: one bit per page number, 2 MiB of bits.
+priv const REPLAY_WINDOW: u64 = 16_777_216
+// The largest page number a frame or a committed size may name. 0xffff_ffff never is one.
+priv const FRAME_LIMIT: u32 = 0xffff_fffe
+
+/// The whole on-disk span of one frame: its 24-byte header plus the page it carries.
+@inline
+priv fn wal_stride(h: WalHeader) -> u64 fails { Error } {
+    if !page_size_valid(h.page_size) { fail Error.Corrupt }
+    WAL_FRAME_HEADER_LEN + h.page_size
+}
+
+/// Complete frames per bounded batch: never more than WINDOW_BYTES of log at once.
+priv fn wal_batch(h: WalHeader) -> u64 fails { Error } {
+    let stride = wal_stride(h)?
+    std.num.max(1, WINDOW_BYTES / stride)
+}
+
+/// Count the distinct committed page numbers inside the half-open range [lo, hi)
+/// without writable scratch and without allocating to the largest key: disjoint
+/// 2 MiB key windows over the still pinned committed prefix, at most 256 of them.
+priv fn replay_count(mut p: Pager, h: WalHeader, frames: u32, lo: u64, hi: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if hi <= lo || frames == 0 { return 0 }
+    let .Some(wal) = p.files.wal else { fail Error.Io }
+    let stride = wal_stride(h)?
+    let per_batch = wal_batch(h)?
+    let stop = WAL_HEADER_LEN + frames.to_u64() * stride
+    let marks = std.bytes.Bytes.new()
+
+    let total = 0u64
+    let base = lo
+    while base < hi {
+        let width = std.num.min(hi - base, REPLAY_WINDOW)
+        let end = base + width
+        marks.clear()
+        marks.resize((width + 7) / 8, 0)
+        let at: u64 = WAL_HEADER_LEN
+        while stride <= stop - at {
+            let left = (stop - at) / stride
+            let count = std.num.min(left, per_batch)
+            let span = count * stride
+            read_slot(wal, at, span, mut p.io.batch)?
+            let k: u64 = 0
+            while k < count {
+                let off = k * stride
+                let v = be32(p.io.batch.view_of(), off)?.to_u64()
+                if v >= base && v < end {
+                    let bit = v - base
+                    let at_byte = bit / 8
+                    let seen = marks.view_of()[at_byte]
+                    let mark = 1u8 << (bit & 7).to_u8()
+                    if (seen & mark) == 0 {
+                        marks.set(at_byte, seen | mark)
+                        total += 1
+                    }
+                }
+                k += 1
+            }
+            at += span
+        }
+        base = end
+    }
+    total
+}
+
+/// The newest committed frame for one page when no map is resident: walk complete
+/// frame headers backward from the proven frontier. Nothing past it is trusted.
+priv fn replay_frame(mut p: Pager, page: PageId, h: WalHeader, frames: u32) -> Option<WalFrame> needs { std.sys.Fs } fails { Error } {
+    let .Some(wal) = p.files.wal else { fail Error.Io }
+    let stride = wal_stride(h)?
+    let per_batch = wal_batch(h)?
+    let last = frames.to_u64()
+    while last >= 1 {
+        let count = std.num.min(last, per_batch)
+        let first = last - count + 1
+        let at = WAL_HEADER_LEN + (first - 1) * stride
+        read_slot(wal, at, count * stride, mut p.io.batch)?
+        let k = count
+        while k > 0 {
+            k -= 1
+            let off = k * stride
+            if be32(p.io.batch.view_of(), off)? == page.raw {
+                return .Some(WalFrame { raw: (first + k).to_u32() })
+            }
+        }
+        last = first - 1
+    }
+    .None
+}
+
+// A = [[1, 1], [1, 2]] advances (s1, s2) by one 8-byte pair; A^64 mod 2^32
+// advances by 512 bytes (64 pairs): [[F_127, F_128], [F_128, F_129]] mod 2^32.
+priv const WAL_CKSUM_A64_00: u32 = 0x9bcc_a01d
+priv const WAL_CKSUM_A64_01: u32 = 0xaedf_2ac5
+priv const WAL_CKSUM_A64_11: u32 = 0x4aab_cae2
+// Reversed Fibonacci weights F_{128}, F_{127}, ..., F_0 mod 2^32 for 512-byte blocks.
+priv const WAL_FIB_REV_128: [u32; 129] = [
+    0xaedf2ac5u32, 0x9bcca01du32, 0x13128aa8u32, 0x88ba1575u32, 0x8a587533u32, 0xfe61a042u32, 0x8bf6d4f1u32, 0x726acb51u32,
+    0x198c09a0u32, 0x58dec1b1u32, 0xc0ad47efu32, 0x983179c2u32, 0x287bce2du32, 0x6fb5ab95u32, 0xb8c62298u32, 0xb6ef88fdu32,
+    0x01d6999bu32, 0xb518ef62u32, 0x4cbdaa39u32, 0x685b4529u32, 0xe4626510u32, 0x83f8e019u32, 0x606984f7u32, 0x238f5b22u32,
+    0x3cda29d5u32, 0xe6b5314du32, 0x5624f888u32, 0x909038c5u32, 0xc594bfc3u32, 0xcafb7902u32, 0xfa9946c1u32, 0xd0623241u32,
+    0x2a371480u32, 0xa62b1dc1u32, 0x840bf6bfu32, 0x221f2702u32, 0x61eccfbdu32, 0xc0325745u32, 0xa1ba7878u32, 0x1e77decdu32,
+    0x834299abu32, 0x9b354522u32, 0xe80d5489u32, 0xb327f099u32, 0x34e563f0u32, 0x7e428ca9u32, 0xb6a2d747u32, 0xc79fb562u32,
+    0xef0321e5u32, 0xd89c937du32, 0x16668e68u32, 0xc2360515u32, 0x54308953u32, 0x6e057bc2u32, 0xe62b0d91u32, 0x87da6e31u32,
+    0x5e509f60u32, 0x2989ced1u32, 0x34c6d08fu32, 0xf4c2fe42u32, 0x4003d24du32, 0xb4bf2bf5u32, 0x8b44a658u32, 0x297a859du32,
+    0x61ca20bbu32, 0xc7b064e2u32, 0x9a19bbd9u32, 0x2d96a909u32, 0x6c8312d0u32, 0xc1139639u32, 0xab6f7c97u32, 0x15a419a2u32,
+    0x95cb62f5u32, 0x7fd8b6adu32, 0x15f2ac48u32, 0x69e60a65u32, 0xac0ca1e3u32, 0xbdd96882u32, 0xee333961u32, 0xcfa62f21u32,
+    0x1e8d0a40u32, 0xb11924e1u32, 0x6d73e55fu32, 0x43a53f82u32, 0x29cea5ddu32, 0x19d699a5u32, 0x0ff80c38u32, 0x09de8d6du32,
+    0x06197ecbu32, 0x03c50ea2u32, 0x02547029u32, 0x01709e79u32, 0x00e3d1b0u32, 0x008cccc9u32, 0x005704e7u32, 0x0035c7e2u32,
+    0x00213d05u32, 0x00148addu32, 0x000cb228u32, 0x0007d8b5u32, 0x0004d973u32, 0x0002ff42u32, 0x0001da31u32, 0x00012511u32,
+    0x0000b520u32, 0x00006ff1u32, 0x0000452fu32, 0x00002ac2u32, 0x00001a6du32, 0x00001055u32, 0x00000a18u32, 0x0000063du32,
+    0x000003dbu32, 0x00000262u32, 0x00000179u32, 0x000000e9u32, 0x00000090u32, 0x00000059u32, 0x00000037u32, 0x00000022u32,
+    0x00000015u32, 0x0000000du32, 0x00000008u32, 0x00000005u32, 0x00000003u32, 0x00000002u32, 0x00000001u32, 0x00000001u32,
+    0x00000000u32,
+]
+
+@inline(always) @overflow(wrap)
+priv fn wal_cksum_le_512(blk: [u8], s1: u32, s2: u32) -> (u32, u32) {
+    let fib = WAL_FIB_REV_128[0..129]
+    let a1 = std.simd.u32x8.splat(0u32)
+    let a2 = std.simd.u32x8.splat(0u32)
+    let b1 = std.simd.u32x8.splat(0u32)
+    let b2 = std.simd.u32x8.splat(0u32)
+    let k: u64 = 0u64
+    while k < 128u64 {
+        let v0 = std.simd.u32x8.load(blk, k << 2u64)
+        let v1 = std.simd.u32x8.load(blk, (k + 8u64) << 2u64)
+        a2 = a2 + v0 * std.simd.u32x8.load_slice(fib, k)
+        a1 = a1 + v0 * std.simd.u32x8.load_slice(fib, k + 1u64)
+        b2 = b2 + v1 * std.simd.u32x8.load_slice(fib, k + 8u64)
+        b1 = b1 + v1 * std.simd.u32x8.load_slice(fib, k + 9u64)
+        k += 16u64
+    }
+    let c1 = std.simd.u32x8.reduce_add(a1 + b1)
+    let c2 = std.simd.u32x8.reduce_add(a2 + b2)
+    let n1 = s1 * WAL_CKSUM_A64_00 + s2 * WAL_CKSUM_A64_01 + c1
+    let n2 = s1 * WAL_CKSUM_A64_01 + s2 * WAL_CKSUM_A64_11 + c2
+    (n1, n2)
+}
+
+/// The SQLite checksum chain: for each consecutive pair of 32-bit words,
+/// s1 += x0 + s2; s2 += x1 + s1, all modulo 2^32. Words are native order for a
+/// native-endian log and byte-swapped for a big-endian one. A trailing partial pair
+/// is not part of the chain.
+pub fn bsqlite.internal.wal_cksum(data: [u8], s1_in: u32, s2_in: u32, big_endian: bool) -> (u32, u32) {
+    let s1: u32 = s1_in
+    let s2: u32 = s2_in
+    let n: u64 = data.len
+    let n32: u64 = n - (n & 31)
+    let n8: u64 = n - (n & 7)
+    let i: u64 = 0
+    if !big_endian {
+        let n512: u64 = n - (n & 511)
+        while i < n512 {
+            let r = wal_cksum_le_512(data[i..i + 512], s1, s2)
+            s1 = r.0
+            s2 = r.1
+            i += 512
+        }
+        while i < n32 {
+            let w0 = std.bytes.load_u64_le(data, i)
+            let w1 = std.bytes.load_u64_le(data, i + 8)
+            let w2 = std.bytes.load_u64_le(data, i + 16)
+            let w3 = std.bytes.load_u64_le(data, i + 24)
+            s1 = s1.wrapping_add((w0 & 0xffff_ffff).to_u32()).wrapping_add(s2)
+            s2 = s2.wrapping_add((w0 >> 32).to_u32()).wrapping_add(s1)
+            s1 = s1.wrapping_add((w1 & 0xffff_ffff).to_u32()).wrapping_add(s2)
+            s2 = s2.wrapping_add((w1 >> 32).to_u32()).wrapping_add(s1)
+            s1 = s1.wrapping_add((w2 & 0xffff_ffff).to_u32()).wrapping_add(s2)
+            s2 = s2.wrapping_add((w2 >> 32).to_u32()).wrapping_add(s1)
+            s1 = s1.wrapping_add((w3 & 0xffff_ffff).to_u32()).wrapping_add(s2)
+            s2 = s2.wrapping_add((w3 >> 32).to_u32()).wrapping_add(s1)
+            i += 32
+        }
+        while i < n8 {
+            let w = std.bytes.load_u64_le(data, i)
+            s1 = s1.wrapping_add((w & 0xffff_ffff).to_u32()).wrapping_add(s2)
+            s2 = s2.wrapping_add((w >> 32).to_u32()).wrapping_add(s1)
+            i += 8
+        }
+    } else {
+        while i < n32 {
+            let w0 = std.bytes.load_u64_le(data, i).swap_bytes()
+            let w1 = std.bytes.load_u64_le(data, i + 8).swap_bytes()
+            let w2 = std.bytes.load_u64_le(data, i + 16).swap_bytes()
+            let w3 = std.bytes.load_u64_le(data, i + 24).swap_bytes()
+            s1 = s1.wrapping_add((w0 >> 32).to_u32()).wrapping_add(s2)
+            s2 = s2.wrapping_add((w0 & 0xffff_ffff).to_u32()).wrapping_add(s1)
+            s1 = s1.wrapping_add((w1 >> 32).to_u32()).wrapping_add(s2)
+            s2 = s2.wrapping_add((w1 & 0xffff_ffff).to_u32()).wrapping_add(s1)
+            s1 = s1.wrapping_add((w2 >> 32).to_u32()).wrapping_add(s2)
+            s2 = s2.wrapping_add((w2 & 0xffff_ffff).to_u32()).wrapping_add(s1)
+            s1 = s1.wrapping_add((w3 >> 32).to_u32()).wrapping_add(s2)
+            s2 = s2.wrapping_add((w3 & 0xffff_ffff).to_u32()).wrapping_add(s1)
+            i += 32
+        }
+        while i < n8 {
+            let w = std.bytes.load_u64_le(data, i).swap_bytes()
+            s1 = s1.wrapping_add((w >> 32).to_u32()).wrapping_add(s2)
+            s2 = s2.wrapping_add((w & 0xffff_ffff).to_u32()).wrapping_add(s1)
+            i += 8
+        }
+    }
+    (s1, s2)
+}
+
+@inline
+priv fn wal_cksum(data: [u8], s1_in: u32, s2_in: u32, big_endian: bool) -> (u32, u32) {
+    bsqlite.internal.wal_cksum(data, s1_in, s2_in, big_endian)
+}
+
+/// Parses and checksum-validates the 32-byte WAL header.
+pub fn bsqlite.internal.parse_wal_header(wal: [u8]) -> WalHeader fails { Error } {
+    if wal.len < WAL_HEADER_LEN { fail Error.Truncated }
+    let magic: u32 = be32(wal, 0)?
+    if magic != WAL_MAGIC_NATIVE && magic != WAL_MAGIC_BIG { fail Error.InvalidHeader }
+    let version: u32 = be32(wal, 4)?
+    if version != WAL_VERSION { fail Error.Unsupported }
+    let raw_ps: u64 = be32(wal, 8)?.to_u64()
+    if !page_size_valid(raw_ps) { fail Error.InvalidHeader }
+    let big_endian: bool = magic == WAL_MAGIC_BIG
+    let (c1, c2) = wal_cksum(wal[0..24], 0, 0, big_endian)
+    if c1 != be32(wal, 24)? || c2 != be32(wal, 28)? { fail Error.Corrupt }
+    WalHeader {
+        page_size: raw_ps,
+        checkpoint_seq: be32(wal, 12)?,
+        salt1: be32(wal, 16)?,
+        salt2: be32(wal, 20)?,
+        cksum1: c1,
+        cksum2: c2,
+        big_endian,
+    }
+}
+
+@inline
+priv fn parse_wal_header(wal: [u8]) -> WalHeader fails { Error } {
+    bsqlite.internal.parse_wal_header(wal)?
+}
+
+/// The one checked frame decoder both the pure index and the file-backed scan use.
+/// It continues the chain from r.sum and only a verified frame advances r.checked:
+/// a short frame, a zero page, a foreign salt, or a payload or checksum mismatch
+/// ends the valid prefix with .None and leaves the chain where it was.
+@inline
+pub fn bsqlite.internal.check_frame(mut r: Rolling, frame: [u8]) -> Option<FrameHeader> fails { Error } {
+    check_frame_inner(mut r, frame)?
+}
+
+@inline
+priv fn check_frame(mut r: Rolling, frame: [u8]) -> Option<FrameHeader> fails { Error } {
+    check_frame_inner(mut r, frame)?
+}
+
+priv fn check_frame_inner(mut r: Rolling, frame: [u8]) -> Option<FrameHeader> fails { Error } {
+    let stride = wal_stride(r.header)?
+    if frame.len != stride { return .None }
+    let pgno: u32 = be32(frame, 0)?
+    let pages: u32 = be32(frame, 4)?
+    let size = r.header.page_size
+    if pgno == 0 || pgno > FRAME_LIMIT || pgno.to_u64() == lock_page(Geometry { size, usable: size }) { return .None }
+    if be32(frame, 8)? != r.header.salt1 || be32(frame, 12)? != r.header.salt2 { return .None }
+    let (a, b) = wal_cksum(frame[0..8], r.sum.a, r.sum.b, r.header.big_endian)
+    let (c, d) = wal_cksum(frame[WAL_FRAME_HEADER_LEN..stride], a, b, r.header.big_endian)
+    if c != be32(frame, 16)? || d != be32(frame, 20)? { return .None }
+    if pages > FRAME_LIMIT { fail Error.Corrupt }
+    if r.checked >= FRAME_LIMIT { fail Error.ResourceLimit }
+    r.checked += 1
+    let sum = Pair { a: c, b: d }
+    r.sum = sum
+    if pages != 0 {
+        r.committed = Frontier { frames: r.checked, pages: pages, sum: sum }
+    }
+    .Some(FrameHeader { page: PageId { raw: pgno }, pages: pages, sum: sum })
+}
+
+priv fn wal_start(h: WalHeader) -> Rolling {
+    let sum = Pair { a: h.cksum1, b: h.cksum2 }
+    Rolling { header: h, checked: 0, sum, committed: Frontier { frames: 0, pages: 0, sum } }
+}
+
+/// This caller owns a bounded `std.SecureMap`. The checked pass fixes the committed
+/// frontier without allocating; the indexing pass then keeps the newest frame
+/// of every page within the final extent, exactly as wal_directory does.
+@inline
+pub fn bsqlite.internal.build_index(wal: [u8], db_page_size: u64, mut frames: std.SecureMap<u32, u64>, mut info: WalInfo) -> bool fails { Error } {
+    build_index_inner(wal, db_page_size, mut frames, mut info)?
+}
+
+@inline
+priv fn build_index(wal: [u8], db_page_size: u64, mut frames: std.SecureMap<u32, u64>, mut info: WalInfo) -> bool fails { Error } {
+    build_index_inner(wal, db_page_size, mut frames, mut info)?
+}
+
+priv fn build_index_inner(wal: [u8], db_page_size: u64, mut frames: std.SecureMap<u32, u64>, mut info: WalInfo) -> bool fails { Error } {
+    let h = parse_wal_header(wal)?
+    if h.page_size != db_page_size { fail Error.Corrupt }
+    let stride = wal_stride(h)?
+    frames.clear()
+    let r = wal_start(h)
+    let at: u64 = WAL_HEADER_LEN
+    while stride <= wal.len - at {
+        let .Some(_) = check_frame(mut r, wal[at..(at + stride)])? else { break }
+        at += stride
+    }
+    let through = r.committed
+    for k in 0..through.frames.to_u64() {
+        let n = be32(wal, WAL_HEADER_LEN + k * stride)?
+        if n > through.pages { continue }
+        frames.insert(n, k + 1)
+        if frames.len() > MAX_WAL_PAGES { fail Error.Unsupported }
+    }
+    info = WalInfo {
+        page_size: db_page_size, frames: through.frames.to_u64(),
+        last_db_size: through.pages.to_u64(), valid: through.frames != 0,
+    }
+    info.valid
+}
+
+@derive(Copy, Eq)
+priv enum Projecting { Indexed, Replay, Deferred }
+
+/// The single-pass page map (arena/wal-commits/projection.py): committed
+/// frames go straight into the directory, and the open transaction's page
+/// numbers wait in `pending` until its commit frame. That is the two-ordinal
+/// rule with the uncommitted ordinal kept outside the map, so a valid but
+/// uncommitted overwrite never hides the committed frame beneath it.
+priv struct Projection {
+    priv dir: Directory,
+    priv pending: Vec<u32>,
+    priv mode: Projecting,
+    // Largest committed page number seen, and largest key installed.
+    priv observed: u32,
+    priv top: u32,
+}
+
+priv fn projection() -> Projection {
+    Projection { dir: empty_directory(.Frames), pending: [], mode: .Indexed, observed: 0, top: 0 }
+}
+
+/// Feed one checked frame. A commit frame installs its whole transaction;
+/// read-only pressure discards the accelerator, never a proven page.
+priv fn project_frame(mut p: Pager, mut b: Projection, f: FrameHeader, frame: u32) needs { std.sys.Fs } fails { Error } {
+    if b.mode is .Deferred { return }
+    b.pending.push(f.page.raw)
+    if f.pages == 0 {
+        if b.pending.len() > PENDING_LIMIT {
+            b.pending.clear()
+            if b.mode is .Indexed { drop_dir(mut p.work, mut b.dir)? }
+            b.mode = .Deferred
+        }
+        return
+    }
+    let first = frame - b.pending.len().to_u32()
+    for i in 0..b.pending.len() {
+        let n = b.pending[i]
+        if n > b.observed { b.observed = n }
+        if b.mode is .Replay { continue }
+        let id = PageId { raw: n }
+        if read_map_full(p.work, b.dir) && lookup_entry(mut p.work, b.dir, id)? is .None {
+            drop_dir(mut p.work, mut b.dir)?
+            b.mode = .Replay
+            continue
+        }
+        set_entry(mut p.work, mut b.dir, id, .Some(.Frame(WalFrame { raw: first + i.to_u32() + 1 })))?
+        if n > b.top { b.top = n }
+    }
+    b.pending.clear()
+}
+
+/// Publish the map for the proven frontier: keys above the final size drop
+/// out, a full read-only map becomes an exact replay count, and an oversized
+/// open transaction falls back to the bounded second pass.
+priv fn finish_projection(mut p: Pager, h: WalHeader, through: Frontier, mut b: Projection) -> PageLookup needs { std.sys.Fs } fails { Error } {
+    b.pending.clear()
+    match b.mode {
+        .Deferred => return wal_directory(mut p, h, through)?
+        .Replay => {
+            let hi = std.num.min(b.observed, through.pages).to_u64()
+            return .Replay(replay_count(mut p, h, through.frames, 1, hi + 1)?)
+        }
+        .Indexed => ()
+    }
+    if b.top > through.pages {
+        if b.dir.count > p.work.limits.flat_keys.to_u64() {
+            drop_dir(mut p.work, mut b.dir)?
+            return wal_directory(mut p, h, through)?
+        }
+        let doomed: Vec<u32> = []
+        let scan = scan_dir(b.dir)
+        loop {
+            let .Some(hit) = next_entry(mut p.work, b.dir, mut scan)? else { break }
+            if hit.0.raw > through.pages { doomed.push(hit.0.raw) }
+        }
+        for i in 0..doomed.len() { set_entry(mut p.work, mut b.dir, PageId { raw: doomed[i] }, .None)? }
+    }
+    .Indexed(b.dir)
+}
+
+/// The bounded fallback for an uncommitted tail past PENDING_LIMIT: a second
+/// pass over headers through the proven frontier.
+priv fn wal_directory(mut p: Pager, h: WalHeader, through: Frontier) -> PageLookup needs { std.sys.Fs } fails { Error } {
+    let .Some(wal) = p.files.wal else { fail Error.Io }
+    let stride = wal_stride(h)?
+    let per_batch = wal_batch(h)?
+    let d = empty_directory(.Frames)
+    let replay = false
+    let observed: u32 = 0
+    let base = 0u64
+    while base < through.frames.to_u64() {
+        let count = std.num.min(through.frames.to_u64() - base, per_batch)
+        read_slot(wal, WAL_HEADER_LEN + base * stride, count * stride, mut p.io.batch)?
+        for k in 0..count {
+            let n = be32(p.io.batch.view_of(), k * stride)?
+            if n > through.pages { continue }
+            if n > observed { observed = n }
+            if replay { continue }
+            let id = PageId { raw: n }
+            if read_map_full(p.work, d) && lookup_entry(mut p.work, d, id)? is .None {
+                drop_dir(mut p.work, mut d)?
+                replay = true
+                continue
+            }
+            let frame = WalFrame { raw: (base + k + 1).to_u32() }
+            set_entry(mut p.work, mut d, id, .Some(.Frame(frame)))?
+        }
+        base += count
+    }
+    if !replay { return .Indexed(d) }
+    .Replay(replay_count(mut p, h, through.frames, 1, observed.to_u64() + 1)?)
+}
+
+priv fn read_map_full(w: Workspace, d: Directory) -> bool {
+    w.policy is .ReadOnly && d.count >= w.limits.flat_keys.to_u64()
+}
+
+/// Prove the committed prefix of the pinned log and install its newest frame per
+/// page into the workspace source directory in the same pass. A live pin whose
+/// index vouches for its frames reads no log frames at all. This runs during
+/// Opening: no resolve, fetch, current_head or page_into, and nothing is
+/// allocated to an untrusted count.
+priv fn scan_wal(mut p: Pager, length: u64, pin: Option<LivePin>) -> WalState needs { std.sys.Fs } fails { Error } {
+    let .Some(wal) = p.files.wal else { fail Error.Io }
+    let g = p.pool.geometry
+    if length < WAL_HEADER_LEN {
+        if pin is .Some { fail Error.Busy }
+        return empty_log()
+    }
+    let parsed: Result<WalHeader, Error> = try {
+        read_slot(wal, 0, WAL_HEADER_LEN, mut p.io.batch)?
+        parse_wal_header(p.io.batch.view_of())?
+    }
+    let h = match parsed {
+        .Ok(value) => value,
+        .Err(e) => {
+            // SQLite walIndexRecover treats a torn, zeroed or concurrently truncated
+            // unpinned header as an empty log; an unknown version still fails closed.
+            if pin is .None && (e is .InvalidHeader || e is .Corrupt || e is .Truncated) { return empty_log() }
+            fail e
+        }
+    }
+    if h.page_size != g.size { fail Error.Corrupt }
+    let stride = wal_stride(h)?
+    let per_batch = wal_batch(h)?
+    let limit = length
+    let backfill: u32 = 0
+    let mark: u32 = 0
+    let attempted: u32 = 0
+    if pin is .Some(live) {
+        let pubd = live.published
+        if pubd.size != h.page_size || pubd.big != h.big_endian { fail Error.Busy }
+        if pubd.end == 0xffff_ffff || live.backfill > pubd.end { fail Error.Busy }
+        match live.slot {
+            .Zero => ()
+            .Positive(_, value) => {
+                if value > pubd.end { fail Error.Busy }
+                mark = value
+                attempted = live.attempted
+            }
+        }
+        backfill = live.backfill
+        let need = WAL_HEADER_LEN + pubd.end.to_u64() * stride
+        if length < need { fail Error.Busy }
+        limit = need
+        // Writers need the complete committed page map to append and
+        // checkpoint, so only read-only snapshots use the shared index map.
+        if p.lease.access is .Reader {
+            if shared_view(mut p, h, live)? is .Some(state) { return state }
+        }
+    }
+    let r = wal_start(h)
+    let b = projection()
+    let at = WAL_HEADER_LEN
+    let torn = false
+    while !torn && stride <= limit - at {
+        let count = std.num.min((limit - at) / stride, per_batch)
+        let span = count * stride
+        read_slot(wal, at, span, mut p.io.batch)?
+        for k in 0..count {
+            let off = k * stride
+            let .Some(f) = check_frame(mut r, p.io.batch.view_range(off, off + stride))? else {
+                torn = true
+                break
+            }
+            if f.pages == 0 && (r.checked == backfill || r.checked == mark || r.checked == attempted) {
+                fail Error.Busy
+            }
+            project_frame(mut p, mut b, f, r.checked)?
+        }
+        at += span
+    }
+    if pin is .Some(live) { validate_pin(live, r)? }
+    let state = empty_log()
+    if pin is .Some { state.handoff = .Adopted }
+    state.generation = .Some(Generation { id: tick(mut p.clock)?, header: h })
+    state.committed = r.committed
+    if r.committed.frames != 0 { state.map = finish_projection(mut p, h, r.committed, mut b)? }
+    state
+}
+
+/// Every address of the committed logical extent that complete main pages cannot
+/// cover needs its own committed frame, including a partial final page and
+/// excluding the reserved lock page. A key count is not a derivation here.
+priv fn check_extent(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    let .Wal(log) = p.snap.base else { return }
+    let frames = log.committed.frames
+    if frames == 0 { return }
+    let g = p.pool.geometry
+    let n = log.committed.pages.to_u64()
+    if n == 0 || n > MAX_DB_PAGES { fail Error.Corrupt }
+    let complete = p.snap.main_bytes / g.size
+    if n <= complete { return }
+    let gap = lock_page(g)
+    let first = complete + 1
+    let total = n - complete
+    if gap > complete && gap <= n { total -= 1 }
+    if total > frames.to_u64() { fail Error.Truncated }
+    if log.shared is .Some(s) {
+        for addr in first..(n + 1) {
+            if addr == gap { continue }
+            if shared_frame(p, s, addr.to_u32())? is .None { fail Error.Truncated }
+        }
+        return
+    }
+    match log.map {
+        .Indexed(d) => {
+            if d.count < total { fail Error.Truncated }
+            for addr in first..(n + 1) {
+                if addr == gap { continue }
+                match lookup_entry(mut p.work, d, PageId { raw: addr.to_u32() })? {
+                    .Some(.Frame(f)) => {
+                        if f.raw == 0 || f.raw > frames { fail Error.Corrupt }
+                    }
+                    .Some(_) => fail Error.Corrupt
+                    .None => fail Error.Truncated
+                }
+            }
+        }
+        .Replay(_) => {
+            let .Some(gen) = log.generation else { fail Error.Corrupt }
+            let found = replay_count(mut p, gen.header, frames, first, n + 1)?
+            if found != total { fail Error.Truncated }
+        }
+    }
+}
+
+/// The newest committed frame for one page of the installed projection. A zero-frame
+/// log never probes its directory, and keys above the committed size stay dropped.
+priv fn committed_frame(mut p: Pager, page: PageId) -> Option<WalFrame> needs { std.sys.Fs } fails { Error } {
+    let .Wal(log) = p.snap.base else { return .None }
+    if log.committed.frames == 0 { return .None }
+    let pages = log.committed.pages
+    if pages == 0 || pages > FRAME_LIMIT { fail Error.Corrupt }
+    if page.raw == 0 || page.raw > pages || page.raw.to_u64() == lock_page(p.pool.geometry) { return .None }
+    if log.shared is .Some(s) {
+        let found = shared_frame(p, s, page.raw)?
+        if found is .Some(f) && f.raw > log.committed.frames { fail Error.Corrupt }
+        return found
+    }
+    match log.map {
+        .Indexed(d) => {
+            match lookup_entry(mut p.work, d, page)? {
+                .Some(.Frame(f)) => {
+                    if f.raw == 0 || f.raw > log.committed.frames { fail Error.Corrupt }
+                    .Some(f)
+                }
+                .Some(_) => fail Error.Corrupt
+                .None => .None
+            }
+        }
+        .Replay(_) => {
+            let .Some(gen) = log.generation else { fail Error.Corrupt }
+            replay_frame(mut p, page, gen.header, log.committed.frames)?
+        }
+    }
+}

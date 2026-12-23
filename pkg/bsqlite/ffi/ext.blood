@@ -1,0 +1,650 @@
+namespace bsqlite
+
+priv const BSQLITE_OPEN_READONLY: u32 = ABI_READER
+priv const BSQLITE_OPEN_READWRITE: u32 = 2u32
+priv const BSQLITE_OPEN_CREATE: u32 = 4u32
+priv const BSQLITE_OPEN_MEMORY: u32 = 0x80u32
+priv const BSQLITE_OPEN_NOFOLLOW: u32 = 0x01000000u32
+priv const BSQLITE_OPEN_REAL_CLOCK: u32 = 0x10000000u32
+priv const BSQLITE_OPEN_TEMP: u32 = 0x20000000u32
+
+priv const BSQLITE_TXN_NONE: u32 = 0u32
+priv const BSQLITE_TXN_READ: u32 = 1u32
+priv const BSQLITE_TXN_WRITE: u32 = 2u32
+
+priv fn open_v2_err(rc: i32, msg: [u8], mut err_out: [u8], mut err_len: u64) -> i32 {
+    err_len = abi_copy(msg, mut err_out)
+    rc
+}
+
+priv fn open_memory_v2(ro: bool) -> Database needs { std.sys.Fs } fails { Error } {
+    if !ro { return Database.open_memory([], .Exclusive)? }
+    let p = acquire_memory([], .Reader)?
+    let cat = physical_catalog(p, [], [])?
+    let session = session_of(move p, move cat, empty_evidence())
+    Database { session, reads: [] }
+}
+
+priv fn abi_open_v2(path: [u8], flags: u32, mut db: u64, mut err_out: [u8], mut err_len: u64) -> i32 needs { std.sys.Fs } {
+    db = 0
+    err_len = 0
+    let ro = (flags & BSQLITE_OPEN_READONLY) != 0u32
+    let rw = (flags & BSQLITE_OPEN_READWRITE) != 0u32
+    let create = (flags & BSQLITE_OPEN_CREATE) != 0u32
+    if ro == rw {
+        return open_v2_err(ABI_MISUSE, b"invalid open flags: specify READONLY or READWRITE, not both", mut err_out, mut err_len)
+    }
+    if ro && create {
+        return open_v2_err(ABI_MISUSE, b"invalid open flags: READONLY cannot be combined with CREATE", mut err_out, mut err_len)
+    }
+    let name = try { abi_sql(path)? } catch {
+        e => return open_v2_err(abi_code(e), error_text(e), mut err_out, mut err_len)
+    }
+    let is_mem = (flags & BSQLITE_OPEN_MEMORY) != 0u32 || (flags & BSQLITE_OPEN_TEMP) != 0u32 ||
+        name == ":memory:" || name == ""
+    let nofollow = (flags & BSQLITE_OPEN_NOFOLLOW) != 0u32
+    let real_clock = (flags & BSQLITE_OPEN_REAL_CLOCK) != 0u32
+    let opened: Result<Database, Error> = if is_mem {
+        try open_memory_v2(ro)
+    } else {
+        let target = move name
+        match (try std.sys.Fs.stat(target)) {
+            .Ok(st) => {
+                if st.kind is std.sys.FileKind.Symlink {
+                    if nofollow {
+                        return open_v2_err(ABI_CANTOPEN, b"unable to open database file: symbolic link", mut err_out, mut err_len)
+                    }
+                    let resolved = match (try std.sys.Fs.resolve(target)) {
+                        .Ok(r) => move r,
+                        .Err(_) => return open_v2_err(ABI_CANTOPEN, b"unable to open database file", mut err_out, mut err_len),
+                    }
+                    match (try std.sys.Fs.stat(resolved)) {
+                        .Ok(rst) => {
+                            if !(rst.kind is std.sys.FileKind.File) {
+                                return open_v2_err(ABI_CANTOPEN, b"unable to open database file", mut err_out, mut err_len)
+                            }
+                        }
+                        .Err(rio) => {
+                            if rio.kind is std.sys.IoKind.NotFound {
+                                if ro || !create {
+                                    return open_v2_err(ABI_CANTOPEN, b"unable to open database file", mut err_out, mut err_len)
+                                }
+                            } else {
+                                return open_v2_err(ABI_CANTOPEN, b"unable to open database file", mut err_out, mut err_len)
+                            }
+                        }
+                    }
+                    target = move resolved
+                } else if !(st.kind is std.sys.FileKind.File) {
+                    return open_v2_err(ABI_CANTOPEN, b"unable to open database file", mut err_out, mut err_len)
+                }
+            }
+            .Err(io_err) => {
+                if io_err.kind is std.sys.IoKind.NotFound {
+                    if ro || !create {
+                        return open_v2_err(ABI_CANTOPEN, b"unable to open database file", mut err_out, mut err_len)
+                    }
+                } else {
+                    return open_v2_err(ABI_CANTOPEN, b"unable to open database file", mut err_out, mut err_len)
+                }
+            }
+        }
+        if ro { try Database.open(target) } else { try Database.open_writer(target, "") }
+    }
+    let conn = match move opened {
+        .Ok(c) => move c,
+        .Err(e) => {
+            if e is .Io {
+                return open_v2_err(ABI_CANTOPEN, b"unable to open database file", mut err_out, mut err_len)
+            }
+            return open_v2_err(abi_code(e), error_text(e), mut err_out, mut err_len)
+        }
+    }
+    if !is_mem && !create && conn.session.pager.lease.guard is .Absent {
+        Database.close(move conn)
+        return open_v2_err(ABI_CANTOPEN, b"unable to open database file", mut err_out, mut err_len)
+    }
+    conn.session.pager.real_clock = real_clock
+    let rc = publish_db(move conn, mut db)
+    if rc != ABI_OK {
+        err_len = abi_copy(error_text(.ResourceLimit), mut err_out)
+    }
+    rc
+}
+
+pub fn c_bs_open_v2(path: [u8], flags: u32, mut db: u64, mut err_out: [u8], mut err_len: u64) -> i32 needs { std.sys.Fs } {
+    let is_mem = (flags & BSQLITE_OPEN_MEMORY) != 0u32 || (flags & BSQLITE_OPEN_TEMP) != 0u32 ||
+        path.len == 0 || path.eq(b":memory:")
+    if std.os.target() is .Wasm && !is_mem {
+        db = 0
+        return open_v2_err(abi_code(.Unsupported), b"filesystem databases are unsupported on wasm32", mut err_out, mut err_len)
+    }
+    abi_open_v2(path, flags, mut db, mut err_out, mut err_len)
+}
+
+priv fn abi_set_clock_ns(db: u64, wall_ns: i64, zone_offset_s: i32) -> i32 {
+    let c = match claim_db(db) { .Err(rc) => return rc, .Ok(held) => move held }
+    defer put_db(move c)
+    if c.data[0].db.session.pager.phase is .Poisoned {
+        return set_simple_err(mut c.data[0].last, mut c.data[0].meta, .Io)
+    }
+    c.data[0].db.session.pager.clock_wall_ns = .Some(wall_ns)
+    c.data[0].db.session.pager.zone_offset_s = .Some(zone_offset_s.to_i64())
+    c.data[0].db.session.pager.real_clock = false
+    clear_diag(mut c.data[0].last, mut c.data[0].meta)
+    ABI_OK
+}
+
+pub fn c_bs_set_clock_ns(db: u64, wall_ns: i64, zone_offset_s: i32) -> i32 {
+    abi_set_clock_ns(db, wall_ns, zone_offset_s)
+}
+
+priv fn abi_set_real_clock(db: u64, enabled: u32) -> i32 {
+    let c = match claim_db(db) { .Err(rc) => return rc, .Ok(held) => move held }
+    defer put_db(move c)
+    if c.data[0].db.session.pager.phase is .Poisoned {
+        return set_simple_err(mut c.data[0].last, mut c.data[0].meta, .Io)
+    }
+    let on = enabled != 0u32
+    c.data[0].db.session.pager.real_clock = on
+    if on {
+        c.data[0].db.session.pager.clock_wall_ns = .None
+        c.data[0].db.session.pager.zone_offset_s = .None
+    }
+    clear_diag(mut c.data[0].last, mut c.data[0].meta)
+    ABI_OK
+}
+
+pub fn c_bs_set_real_clock(db: u64, enabled: u32) -> i32 {
+    abi_set_real_clock(db, enabled)
+}
+
+priv fn abi_prepare_next_in(db: u64, sql: [u8], mode: PrepareMode, mut stmt: u64, mut tail: u64, mut is_empty: u32) -> i32 needs { std.sys.Fs } {
+    stmt = 0
+    tail = 0
+    is_empty = 0
+    let c = match claim_db(db) { .Err(rc) => return rc, .Ok(held) => move held }
+    defer put_db(move c)
+    clear_pager_err(mut c.data[0].db.session.pager)
+    let text = match (try abi_sql(sql)) {
+        .Ok(s) => move s,
+        .Err(e) => return set_simple_err(mut c.data[0].last, mut c.data[0].meta, e),
+    }
+    let next_tail = 0u64
+    let prep_mode: PrepareMode = if mode == .QuietExpired { .QuietExpired } else { .Quiet }
+    let prepared = try prepare_owned_next_in(mut c.data[0].db, move text, mut next_tail, prep_mode)
+    match move prepared {
+        .Err(e) => {
+            signal_poison(mut c.data[0].db)
+            let _ = record_pager_err(mut c.data[0].db.session.pager, mut c.data[0].last, mut c.data[0].meta, e)
+            c.data[0].meta.primary
+        }
+        .Ok(.None) => {
+            tail = next_tail
+            is_empty = 1u32
+            clear_pager_err(mut c.data[0].db.session.pager)
+            clear_diag(mut c.data[0].last, mut c.data[0].meta)
+            ABI_OK
+        }
+        .Ok(.Some(st)) => {
+            let pending_trusted: Option<bool> = if mode == .Normal { statement_trusted_schema(st) } else { .None }
+            match (try box_statement(db, mut c.data[0].db, move st)) {
+                .Ok(id) => {
+                    if pending_trusted is .Some(on) { c.data[0].db.session.trusted_schema = on }
+                    stmt = id
+                    tail = next_tail
+                    is_empty = 0u32
+                    clear_pager_err(mut c.data[0].db.session.pager)
+                    clear_diag(mut c.data[0].last, mut c.data[0].meta)
+                    ABI_OK
+                }
+                .Err(e) => {
+                    signal_poison(mut c.data[0].db)
+                    let _ = record_pager_err(mut c.data[0].db.session.pager, mut c.data[0].last, mut c.data[0].meta, e)
+                    c.data[0].meta.primary
+                }
+            }
+        }
+    }
+}
+
+priv fn abi_prepare_next(db: u64, sql: [u8], mut stmt: u64, mut tail: u64, mut is_empty: u32) -> i32 needs { std.sys.Fs } {
+    abi_prepare_next_in(db, sql, .Normal, mut stmt, mut tail, mut is_empty)
+}
+
+/// Prepare without applying `PRAGMA trusted_schema = ...` side effects or
+/// ticking `Session.semantics`/`Session.expire`; when `expire != 0`, stamp the
+/// plan expired so its next step recompiles (used by `sqlite3_deserialize` idle reprepare).
+priv fn abi_prepare_next_quiet(db: u64, sql: [u8], expire: u32, mut stmt: u64, mut tail: u64, mut is_empty: u32) -> i32 needs { std.sys.Fs } {
+    let mode: PrepareMode = if expire != 0u32 { .QuietExpired } else { .Quiet }
+    abi_prepare_next_in(db, sql, mode, mut stmt, mut tail, mut is_empty)
+}
+
+@inline
+pub fn c_bs_prepare_next(db: u64, sql: [u8], mut stmt: u64, mut tail: u64, mut is_empty: u32) -> i32 needs { std.sys.Fs } {
+    abi_prepare_next(db, sql, mut stmt, mut tail, mut is_empty)
+}
+
+@inline
+pub fn c_bs_prepare_next_quiet(db: u64, sql: [u8], expire: u32, mut stmt: u64, mut tail: u64, mut is_empty: u32) -> i32 needs { std.sys.Fs } {
+    abi_prepare_next_quiet(db, sql, expire, mut stmt, mut tail, mut is_empty)
+}
+
+@inline
+priv fn fetch_val_bytes(value: OwnedVal, mut kind: u32, mut out: [u8], mut needed: u64) {
+    let k = abi_kind(value)
+    kind = k
+    if k == 5u32 {
+        needed = 0
+        return
+    }
+    needed = abi_bytes(value, mut out)
+}
+
+priv fn abi_column_fetch(stmt: u64, column: u32, as_text: u32, mut kind: u32, mut out: [u8], mut needed: u64) -> i32 {
+    let _ = as_text
+    kind = 0
+    needed = 0
+    let ticket = match std.hot.try_box_ticket(stmt, CHILD_KEY) {
+        .Busy => return ABI_BUSY,
+        .Invalid => return ABI_MISUSE,
+        .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    let rc = if column >= stmts[0].stmt.column_count() {
+        set_range_diag(mut stmts[0].last, mut stmts[0].meta)
+    } else {
+        let tag = family_tag(stmts[0].stmt)
+        let ok = tag == stmts[0].stmt.owner && match stmts[0].stmt.state {
+            .Pull if column.to_u64() < stmts[0].stmt.cells.len() => {
+                fetch_val_bytes(stmts[0].stmt.cells[column], mut kind, mut out, mut needed)
+                true
+            }
+            .SingleRow if column == 0u32 => {
+                fetch_val_bytes(stmts[0].stmt.single, mut kind, mut out, mut needed)
+                true
+            }
+            .BoundRow(slot) if column == 0u32 => {
+                fetch_val_bytes(stmts[0].stmt.values[slot], mut kind, mut out, mut needed)
+                true
+            }
+            _ => false,
+        }
+        if ok {
+            if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
+            ABI_OK
+        } else {
+            kind = 0
+            needed = 0
+            abi_column_err(mut stmts[0], column, tag)
+        }
+    }
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+pub fn c_bs_column_fetch(stmt: u64, column: u32, as_text: u32, mut kind: u32, mut out: [u8], mut needed: u64) -> i32 {
+    abi_column_fetch(stmt, column, as_text, mut kind, mut out, mut needed)
+}
+
+priv fn abi_column_decltype(stmt: u64, column: u32, mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    let ticket = match std.hot.try_box_ticket(stmt, CHILD_KEY) {
+        .Busy => return ABI_BUSY,
+        .Invalid => return ABI_MISUSE,
+        .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    let rc = if column >= stmts[0].stmt.column_count() {
+        set_range_diag(mut stmts[0].last, mut stmts[0].meta)
+    } else {
+        match (try { abi_copy(stmts[0].stmt.column_decltype(column)?, mut out) }) {
+            .Ok(n) => {
+                needed = n
+                if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
+                ABI_OK
+            }
+            .Err(e) => set_simple_err(mut stmts[0].last, mut stmts[0].meta, e),
+        }
+    }
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+pub fn c_bs_column_decltype(stmt: u64, column: u32, mut out: [u8], mut needed: u64) -> i32 {
+    abi_column_decltype(stmt, column, mut out, mut needed)
+}
+
+priv fn stmt_is_readonly(plan: PreparedSql) -> bool {
+    if plan.writes { return false }
+    if plan.body is .Command(op) {
+        if op is .Vacuum | .Reindex | .Schema { return false }
+        if op is .Pragma(req) && req.writes() { return false }
+    }
+    true
+}
+
+priv fn abi_stmt_info(stmt: u64, mut readonly: u32, mut busy: u32, mut col_count: u32, mut param_count: u32) -> i32 {
+    readonly = 0
+    busy = 0
+    col_count = 0
+    param_count = 0
+    let ticket = match std.hot.try_box_ticket(stmt, CHILD_KEY) {
+        .Busy => return ABI_BUSY,
+        .Invalid => return ABI_MISUSE,
+        .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    readonly = if stmt_is_readonly(stmts[0].stmt.plan) { 1u32 } else { 0u32 }
+    busy = if stmts[0].stmt.state is .Pull | .SingleRow | .BoundRow { 1u32 } else { 0u32 }
+    col_count = stmts[0].stmt.column_count()
+    param_count = stmts[0].stmt.parameter_count()
+    std.hot.box_restore(move token, move stmts)
+    ABI_OK
+}
+
+pub fn c_bs_stmt_info(stmt: u64, mut readonly: u32, mut busy: u32, mut col_count: u32, mut param_count: u32) -> i32 {
+    abi_stmt_info(stmt, mut readonly, mut busy, mut col_count, mut param_count)
+}
+
+priv fn abi_stmt_sql(stmt: u64, mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    let ticket = match std.hot.try_box_ticket(stmt, CHILD_KEY) {
+        .Busy => return ABI_BUSY,
+        .Invalid => return ABI_MISUSE,
+        .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    needed = abi_copy(stmts[0].stmt.plan.source, mut out)
+    std.hot.box_restore(move token, move stmts)
+    ABI_OK
+}
+
+pub fn c_bs_stmt_sql(stmt: u64, mut out: [u8], mut needed: u64) -> i32 {
+    abi_stmt_sql(stmt, mut out, mut needed)
+}
+
+priv fn pager_txn_state(p: Pager, active_serial: u64) -> u32 {
+    if p.phase is .Poisoned { return BSQLITE_TXN_NONE }
+    if in_transaction(p) {
+        if !writer_access(p.lease.access) || !(p.phase is .Editing) { return BSQLITE_TXN_READ }
+        if p.tx_eager || p.tx_write_lock || p.edits.wrote || p.edits.heads.count != 0 ||
+            p.schema_epoch != p.edits.levels[0].schema || p.edits.live != .Some(p.edits.levels[0].start) {
+            return BSQLITE_TXN_WRITE
+        }
+        return BSQLITE_TXN_READ
+    }
+    if p.tx_write_lock { return BSQLITE_TXN_WRITE }
+    if p.read_lock_held || active_serial != 0 { return BSQLITE_TXN_READ }
+    BSQLITE_TXN_NONE
+}
+
+priv fn abi_db_state(db: u64, mut changes: i64, mut total: i64, mut rowid: i64, mut txn_state: u32) -> i32 {
+    changes = 0
+    total = 0
+    rowid = 0
+    txn_state = BSQLITE_TXN_NONE
+    let c = match claim_db(db) { .Err(rc) => return rc, .Ok(held) => move held }
+    defer put_db(move c)
+    let p = c.data[0].db.session.pager
+    changes = p.sql.changes
+    total = p.sql.total_changes
+    rowid = p.sql.last_insert_rowid
+    txn_state = pager_txn_state(p, c.data[0].db.active_serial)
+    ABI_OK
+}
+
+pub fn c_bs_db_state(db: u64, mut changes: i64, mut total: i64, mut rowid: i64, mut txn_state: u32) -> i32 {
+    abi_db_state(db, mut changes, mut total, mut rowid, mut txn_state)
+}
+
+/// Whether the connection is in autocommit mode (no active explicit `BEGIN`
+/// transaction or standalone outer `SAVEPOINT`). Implicit statement-scoped
+/// read cursors and automatic write boundaries (such as a parked
+/// `INSERT ... RETURNING`) stay in autocommit mode, matching SQLite.
+priv fn pager_autocommit(p: Pager) -> u32 {
+    if p.phase is .Poisoned || !in_transaction(p) || p.edits.tx is .Auto { 1u32 } else { 0u32 }
+}
+
+priv fn abi_get_autocommit(db: u64, mut autocommit: u32) -> i32 {
+    autocommit = 0u32
+    let c = match claim_db(db) { .Err(rc) => return rc, .Ok(held) => move held }
+    defer put_db(move c)
+    autocommit = pager_autocommit(c.data[0].db.session.pager)
+    ABI_OK
+}
+
+pub fn c_bs_get_autocommit(db: u64, mut autocommit: u32) -> i32 {
+    abi_get_autocommit(db, mut autocommit)
+}
+
+/// Query (`val < 0`) or set (`val == 0` off, `val > 0` on) `Session.trusted_schema`.
+/// Ticks `Session.semantics` and `Session.expire` when the flag changes, or unconditionally if `force_expire != 0`.
+priv fn abi_trusted_schema(db: u64, val: i32, force_expire: u32, mut out: u32) -> i32 {
+    out = 0u32
+    let c = match claim_db(db) { .Err(rc) => return rc, .Ok(held) => move held }
+    defer put_db(move c)
+    let changed = val >= 0 && (val != 0) != c.data[0].db.session.trusted_schema
+    if changed || force_expire != 0u32 {
+        if (try tick_semantics(mut c.data[0].db.session)) is .Err(e) {
+            return set_simple_err(mut c.data[0].last, mut c.data[0].meta, e)
+        }
+        if changed { c.data[0].db.session.trusted_schema = val != 0 }
+    }
+    out = if c.data[0].db.session.trusted_schema { 1u32 } else { 0u32 }
+    ABI_OK
+}
+
+pub fn c_bs_trusted_schema(db: u64, val: i32, force_expire: u32, mut out: u32) -> i32 {
+    abi_trusted_schema(db, val, force_expire, mut out)
+}
+
+priv fn fill_errinfo(last: AbiDiagnostic, meta: AbiErrMeta, mut primary: i32, mut extended: i32, mut err_offset: i32, mut out: [u8], mut needed: u64) {
+    match last {
+        .Good => {
+            primary = 0
+            extended = 0
+            err_offset = -1
+            needed = abi_copy(b"not an error", mut out)
+        }
+        .Range => {
+            primary = ABI_RANGE
+            extended = 0
+            err_offset = -1
+            needed = abi_copy(b"index out of range", mut out)
+        }
+        .Error(e) => {
+            primary = if meta.primary != 0 { meta.primary } else { abi_code(e) }
+            extended = meta.ext
+            err_offset = meta.offset
+            let msg: str = if primary == ABI_READONLY { "attempt to write a readonly database" }
+                else if primary == ABI_CANTOPEN { "unable to open database file" }
+                else { error_text(e) }
+            needed = abi_copy(msg, mut out)
+        }
+    }
+}
+
+priv fn abi_errinfo(handle: u64, mut primary: i32, mut extended: i32, mut err_offset: i32, mut out: [u8], mut needed: u64) -> i32 {
+    primary = 0
+    extended = 0
+    err_offset = -1
+    needed = 0
+    match claim_child(handle) {
+        .Ok(child) => {
+            fill_errinfo(child.data[0].last, child.data[0].meta, mut primary, mut extended, mut err_offset, mut out, mut needed)
+            put_child(move child)
+            return ABI_OK
+        }
+        .Err(rc) => { if rc != ABI_MISUSE { return rc } }
+    }
+    let c = match claim_db(handle) { .Err(rc) => return rc, .Ok(held) => move held }
+    fill_errinfo(c.data[0].last, c.data[0].meta, mut primary, mut extended, mut err_offset, mut out, mut needed)
+    put_db(move c)
+    ABI_OK
+}
+
+pub fn c_bs_errinfo(handle: u64, mut primary: i32, mut extended: i32, mut err_offset: i32, mut out: [u8], mut needed: u64) -> i32 {
+    abi_errinfo(handle, mut primary, mut extended, mut err_offset, mut out, mut needed)
+}
+
+priv fn abi_bind_parameter_name(stmt: u64, index: u32, mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    let ticket = match std.hot.try_box_ticket(stmt, CHILD_KEY) {
+        .Busy => return ABI_BUSY,
+        .Invalid => return ABI_MISUSE,
+        .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    let count = stmts[0].stmt.parameter_count()
+    if index >= 1u32 && index <= count {
+        let src: [u8] = stmts[0].stmt.plan.source
+        if (try inline_number_slots_with_key(src, stmts[0].stmt.plan.hash_key)) is .Ok(plan) {
+            let uses = plan.view()
+            for u in uses {
+                if u.slot.raw + 1u32 == index && u.end - u.at > 1 {
+                    needed = abi_copy(src[u.at..u.end], mut out)
+                    break
+                }
+            }
+        }
+    }
+    std.hot.box_restore(move token, move stmts)
+    ABI_OK
+}
+
+pub fn c_bs_bind_parameter_name(stmt: u64, index: u32, mut out: [u8], mut needed: u64) -> i32 {
+    abi_bind_parameter_name(stmt, index, mut out, mut needed)
+}
+
+priv fn abi_bind_parameter_index(stmt: u64, name: [u8], mut index: u32) -> i32 {
+    index = 0
+    let ticket = match std.hot.try_box_ticket(stmt, CHILD_KEY) {
+        .Busy => return ABI_BUSY,
+        .Invalid => return ABI_MISUSE,
+        .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    if name.len >= 2 && (name[0] == ':' || name[0] == '@' || name[0] == '$' || name[0] == '?') {
+        let src: [u8] = stmts[0].stmt.plan.source
+        if (try inline_number_slots_with_key(src, stmts[0].stmt.plan.hash_key)) is .Ok(plan) {
+            let uses = plan.view()
+            for i in 0..uses.len {
+                let u = uses[i]
+                if u.end - u.at == name.len && src[u.at..u.end].eq(name) {
+                    // SQLite matches only each slot's first non-anonymous name.
+                    let canonical = true
+                    if name[0] == '?' {
+                        for j in 0..i {
+                            let prev = uses[j]
+                            if prev.slot.raw == u.slot.raw && prev.end - prev.at > 1 {
+                                canonical = false
+                                break
+                            }
+                        }
+                    }
+                    if canonical { index = u.slot.raw + 1u32 }
+                    break
+                }
+            }
+        }
+    }
+    std.hot.box_restore(move token, move stmts)
+    ABI_OK
+}
+
+pub fn c_bs_bind_parameter_index(stmt: u64, name: [u8], mut index: u32) -> i32 {
+    abi_bind_parameter_index(stmt, name, mut index)
+}
+
+/// Export the database image for both private volumes and file-backed databases
+/// (normalizing WAL header bytes 18..19 to 1,1 for standalone loading).
+priv fn export_db_image(mut db: Database, mut out: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let in_tx = in_transaction(db.session.pager)
+    let is_priv = db.session.pager.lease.scope is .PrivateVolume
+    if is_priv && !in_tx {
+        return export_volume(mut db, mut out)?
+    }
+    db_idle(db)?
+    defer {
+        if !in_tx && (db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager)) {
+            release_tx_locks(mut db.session.pager)
+        }
+    }
+    if !is_priv && !in_tx {
+        ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    }
+    if current_head(db.session.pager).extent is .Virtual {
+        if !is_priv { check_lease(db.session.pager)? }
+        return 0
+    }
+    let ps = page_size(db.session.pager)
+    let pc = page_count(db.session.pager)
+    if pc == 0 || ps == 0 {
+        if !is_priv { check_lease(db.session.pager)? }
+        return 0
+    }
+    if pc > MAX_RETAINED / ps { fail Error.ResourceLimit }
+    let total = pc * ps
+    if out.len == 0 {
+        if !is_priv { check_lease(db.session.pager)? }
+        return total
+    }
+    let cap = std.num.min(out.len, total)
+    let written = 0u64
+    let vis: VisibilityAt = if in_tx { .Current } else { .Committed }
+    for pg in 1..(pc + 1) {
+        let tk = fetch(mut db.session.pager, PageId { raw: pg.to_u32() }, vis, .Scan)?
+        let view = page_view(db.session.pager, tk)?
+        let n = std.num.min(ps, cap - written)
+        if n > 0 {
+            let _ = std.slice.copy_bytes(mut out[written..(written + n)], view[0..n])
+            if pg == 1 && in_tx && db.session.pager.edits.live is .Some(head) && view.len >= DB_HEADER_LEN {
+                let hdr = std.bytes.Bytes.with_capacity(DB_HEADER_LEN)
+                hdr.push_bytes(view[0..DB_HEADER_LEN])
+                encode_head(head, mut hdr)?
+                let hn = std.num.min(n, DB_HEADER_LEN)
+                let _ = std.slice.copy_bytes(mut out[0..hn], hdr.view_of()[0..hn])
+            }
+            if pg == 1 && written + n >= 20 && out[18] == 2u8 && out[19] == 2u8 {
+                out[18] = 1u8
+                out[19] = 1u8
+            }
+            written += n
+        }
+        if written >= cap { break }
+    }
+    // Resident fetch hits skip lease checks and watch_lease skips idle dynamic
+    // rollback pagers, so validate the named lease before returning.
+    if !is_priv { check_lease(db.session.pager)? }
+    total
+}
+
+priv fn abi_export_db(db: u64, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Fs } {
+    needed = 0
+    let c = match claim_db(db) { .Err(rc) => return rc, .Ok(held) => move held }
+    defer put_db(move c)
+    if c.data[0].db.active_serial != 0 { return ABI_BUSY }
+    if c.data[0].db.session.pager.phase is .Poisoned {
+        return set_simple_err(mut c.data[0].last, mut c.data[0].meta, .Io)
+    }
+    clear_pager_err(mut c.data[0].db.session.pager)
+    match (try export_db_image(mut c.data[0].db, mut out)) {
+        .Ok(n) => {
+            needed = n
+            clear_pager_err(mut c.data[0].db.session.pager)
+            clear_diag(mut c.data[0].last, mut c.data[0].meta)
+            ABI_OK
+        }
+        .Err(e) => {
+            signal_poison(mut c.data[0].db)
+            let _ = record_pager_err(mut c.data[0].db.session.pager, mut c.data[0].last, mut c.data[0].meta, e)
+            c.data[0].meta.primary
+        }
+    }
+}
+
+@inline
+pub fn c_bs_export_db(db: u64, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Fs } {
+    abi_export_db(db, mut out, mut needed)
+}

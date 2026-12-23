@@ -1,0 +1,13 @@
+/// The least a program that uses SQL reaches.
+namespace probe.sql
+
+fn fill(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY)")?
+    db.query("SELECT id FROM items")?.len()
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    match (try fill(std.sys.Env.arg(0) ?? "")) { .Ok(n) => { std.sys.Stdio.eprintln("$n"); 0 }, .Err(e) => { std.sys.Stdio.eprintln(bsqlite.error_text(e)); 1 } }
+}

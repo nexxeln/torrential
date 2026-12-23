@@ -1,0 +1,855 @@
+namespace bsqlite;
+
+// SQLite's value model: five storage classes, the five-rule type affinity, three-valued
+// logic, and the storage-class comparison order (NULL < numbers < text < blob).
+
+@derive(Copy, Eq, Show)
+pub enum Collation { Binary, NoCase, RTrim, Unknown }
+
+priv fn collation(name: str) -> Collation {
+    if name_eq(name, "BINARY") { return .Binary }
+    if name_eq(name, "NOCASE") { return .NoCase }
+    if name_eq(name, "RTRIM") { return .RTrim }
+    .Unknown
+}
+
+/// The five type affinities a declared column type can resolve to.
+@derive(Copy, std.Eq, std.Show)
+pub enum Affinity { None, Blob, Text, Integer, Real, Numeric }
+
+/// Case-insensitive ASCII substring test over a declared type.
+priv fn contains_ci(text: [u8], needle: str) -> bool {
+    if needle.len == 0 { return true }
+    if text.len < needle.len { return false }
+    let start: u64 = 0
+    while start + needle.len <= text.len {
+        let hit: bool = true
+        let i: u64 = 0
+        while i < needle.len {
+            if std.text.ascii_upper(text[start + i]) != std.text.ascii_upper(needle.byte(i)) { hit = false; break }
+            i += 1
+        }
+        if hit { return true }
+        start += 1
+    }
+    false
+}
+
+/// SQLite's five affinity rules, applied to the declared type text.
+priv fn affinity_of(decl: [u8]) -> Affinity {
+    if contains_ci(decl, "INT") { return Affinity.Integer }
+    if contains_ci(decl, "CHAR") || contains_ci(decl, "CLOB") || contains_ci(decl, "TEXT") {
+        return Affinity.Text
+    }
+    if decl.len == 0 || contains_ci(decl, "BLOB") { return Affinity.Blob }
+    if contains_ci(decl, "REAL") || contains_ci(decl, "FLOA") || contains_ci(decl, "DOUB") {
+        return Affinity.Real
+    }
+    Affinity.Numeric
+}
+
+/// Three-valued logic: every predicate is one of these, never a bare `bool`.
+@derive(Copy, std.Eq, std.Show)
+priv enum Tri { False, True, Unknown }
+
+/// A value that points into the current row payload, the query's literal pool, or the
+/// aggregate text buffer. `off`/`len` are byte ranges into `Buf.row` (`Text`/`Blob`),
+/// `Buf.lits` (`LitText`/`LitBlob`) or `Buf.agg` (`AggText`/`AggBlob`).
+@derive(Copy)
+pub enum Val {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text { off: u32, len: u32 },
+    LitText { off: u32, len: u32 },
+    Blob { off: u32, len: u32 },
+    LitBlob { off: u32, len: u32 },
+    AggText { off: u32, len: u32 },
+    JsonText { off: u32, len: u32 },
+    AggBlob { off: u32, len: u32 },
+}
+
+/// The byte buffers a `Val` can point into: the row payload, the literal pool, and the
+/// already-finished aggregate values (so `HAVING min(x) > ...` compares real text).
+@derive(Copy)
+priv struct Buf { priv row: [u8], priv lits: [u8], priv agg: [u8] }
+
+@derive(Copy)
+pub struct DmlAttempt {
+    pub changes: i64 = 0,
+    pub total_changes: i64 = 0,
+    pub aborted_total: i64 = 0,
+    pub last_insert_rowid: i64 = 0,
+}
+
+/// Connection-level SQL state visible to scalar expressions.
+@derive(Copy, Eq)
+pub struct SqlState {
+    pub changes: i64 = 0,
+    pub total_changes: i64 = 0,
+    pub last_insert_rowid: i64 = 0,
+    pub now_ns: i64 = 0,
+    pub now_set: bool = false,
+    pub zone_offset_s: i64 = 0,
+    pub schema: bool = false,
+}
+
+/// Deterministic fallback wall-clock UTC time in nanoseconds (2026-12-15T16:00:00Z)
+/// used until a connection sets its own clock with `Database.set_clock_wall_ns`.
+priv fn clock_wall_ns() -> i64 {
+    1797350400i64 * 1_000_000_000i64
+}
+
+priv fn live_clock_ns(p: Pager) -> i64 {
+    match p.clock_wall_ns {
+        .Some(v) => v,
+        .None => if p.real_clock {
+            p.real_now_ns ?? clock_wall_ns()
+        } else {
+            clock_wall_ns()
+        }
+    }
+}
+
+priv fn live_zone_offset_s(p: Pager) -> i64 {
+    match p.zone_offset_s {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+priv fn stamp_sql_clock_if(mut p: Pager, need_real: bool) {
+    p.sql.now_ns = if need_real && p.real_clock { live_clock_ns(p) } else { p.clock_wall_ns ?? clock_wall_ns() }
+    p.sql.now_set = true
+    p.sql.zone_offset_s = live_zone_offset_s(p)
+    if p.live_sql is .Some(live) {
+        let st = live
+        st.now_ns = p.sql.now_ns
+        st.now_set = true
+        st.zone_offset_s = p.sql.zone_offset_s
+        p.live_sql = .Some(st)
+    }
+}
+
+priv fn stamp_sql_clock(mut p: Pager) {
+    stamp_sql_clock_if(mut p, true)
+}
+
+/// Snapshot of the clock fields on `SqlState`, leaving DML counters untouched.
+@derive(Copy, Eq)
+priv struct SqlClock {
+    priv now_ns: i64 = 0,
+    priv now_set: bool = false,
+    priv zone_offset_s: i64 = 0,
+}
+
+@inline
+priv fn save_sql_clock(p: Pager) -> SqlClock {
+    let st = live_sql(p)
+    SqlClock { now_ns: st.now_ns, now_set: st.now_set, zone_offset_s: st.zone_offset_s }
+}
+
+@inline
+priv fn restore_sql_clock(mut p: Pager, clk: SqlClock) {
+    p.sql.now_ns = clk.now_ns
+    p.sql.now_set = clk.now_set
+    p.sql.zone_offset_s = clk.zone_offset_s
+    if p.live_sql is .Some(live) {
+        let st = live
+        st.now_ns = clk.now_ns
+        st.now_set = clk.now_set
+        st.zone_offset_s = clk.zone_offset_s
+        p.live_sql = .Some(st)
+    }
+}
+
+priv fn state_now_ns(state: SqlState) -> i64 {
+    if state.now_set { state.now_ns } else { clock_wall_ns() }
+}
+
+priv fn live_sql(p: Pager) -> SqlState {
+    match p.live_sql {
+        .Some(st) => st,
+        .None => p.sql,
+    }
+}
+
+/// Monotonic clock reading in nanoseconds.
+priv fn clock_mono_ns() -> u64 {
+    std.perf.now_ns()
+}
+
+/// The bytes behind a text/blob value (empty for scalars).
+priv fn val_bytes(v: Val, buf: Buf) -> [u8] {
+    match v {
+        .Text { off, len } => buf.row[off.to_u64()..(off.to_u64() + len.to_u64())]
+        .LitText { off, len } => buf.lits[off.to_u64()..(off.to_u64() + len.to_u64())]
+        .Blob { off, len } => buf.row[off.to_u64()..(off.to_u64() + len.to_u64())]
+        .LitBlob { off, len } => buf.lits[off.to_u64()..(off.to_u64() + len.to_u64())]
+        .AggText { off, len } => buf.agg[off.to_u64()..(off.to_u64() + len.to_u64())]
+        .JsonText { off, len } => buf.agg[off.to_u64()..(off.to_u64() + len.to_u64())]
+        .AggBlob { off, len } => buf.agg[off.to_u64()..(off.to_u64() + len.to_u64())]
+        .Null => buf.row[0..0]
+        .Int(_) => buf.row[0..0]
+        .Real(_) => buf.row[0..0]
+    }
+}
+
+priv fn is_num(v: Val) -> bool { v is .Int | .Real }
+priv fn is_text(v: Val) -> bool { v is .Text | .LitText | .AggText | .JsonText }
+
+/// Storage-class rank used when two values are of different classes.
+priv fn class_rank(v: Val) -> u8 {
+    match v {
+        .Null => 0
+        .Int(_) => 1
+        .Real(_) => 1
+        .Text { .. } => 2
+        .LitText { .. } => 2
+        .AggText { .. } => 2
+        .JsonText { .. } => 2
+        .Blob { .. } => 3
+        .LitBlob { .. } => 3
+        .AggBlob { .. } => 3
+    }
+}
+
+priv fn real_of(v: Val) -> f64 {
+    match v {
+        .Int(i) => i.to_f64()
+        .Real(f) => f
+        _ => 0.0
+    }
+}
+
+priv fn until_nul(s: [u8]) -> [u8] {
+    let end: u64 = std.bytes.find_byte(s, 0, s.len, 0)
+    s[0..end]
+}
+
+/// Ordering of two byte strings under BINARY collation (memcmp, then length).
+@inline
+priv fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    if n >= 8u64 { return std.bytes.cmp(a, b) }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] { return Ordering.Less }
+        if a[i] > b[i] { return Ordering.Greater }
+        i += 1u64
+    }
+    a.len.cmp(b.len)
+}
+
+priv fn flip_ord(o: Ordering) -> Ordering {
+    match o {
+        Ordering.Less => Ordering.Greater,
+        Ordering.Greater => Ordering.Less,
+        Ordering.Equal => Ordering.Equal,
+    }
+}
+
+/// Exact comparison of a 64-bit integer against an IEEE-754 double without rounding `i`
+/// to `f64` (matching SQLite's `sqlite3IntFloatCompare`).
+priv fn cmp_int_real(i: i64, r: f64) -> Option<Ordering> {
+    if std.f64.is_nan(r) { return .None }
+    if r < -9223372036854775808.0 { return .Some(Ordering.Greater) }
+    if r >= 9223372036854775808.0 { return .Some(Ordering.Less) }
+    let y: i64 = std.f64.to_i64(r)
+    if i < y { return .Some(Ordering.Less) }
+    if i > y { return .Some(Ordering.Greater) }
+    let fy: f64 = y.to_f64()
+    if fy < r { return .Some(Ordering.Less) }
+    if fy > r { return .Some(Ordering.Greater) }
+    .Some(Ordering.Equal)
+}
+
+/// Compares two values; `None` when either is NULL (SQLite's incomparable case).
+@inline
+priv fn cmp_vals(a: Val, b: Val, buf: Buf) -> Option<Ordering> {
+    if a is .Null || b is .Null { return .None }
+    if is_num(a) && is_num(b) {
+        if a is .Int(x) {
+            if b is .Int(y) { return .Some(x.cmp(y)) }
+            if b is .Real(ry) { return cmp_int_real(x, ry) }
+        }
+        if a is .Real(rx) {
+            if b is .Int(y) {
+                return match cmp_int_real(y, rx) {
+                    .Some(o) => .Some(flip_ord(o)),
+                    .None => .None,
+                }
+            }
+            if b is .Real(ry) {
+                if rx != rx || ry != ry { return .None }
+                if rx < ry { return .Some(Ordering.Less) }
+                if rx > ry { return .Some(Ordering.Greater) }
+                return .Some(Ordering.Equal)
+            }
+        }
+    }
+    let ra: u8 = class_rank(a)
+    let rb: u8 = class_rank(b)
+    if ra != rb {
+        if ra < rb { return .Some(Ordering.Less) }
+        return .Some(Ordering.Greater)
+    }
+    .Some(bytes_cmp(val_bytes(a, buf), val_bytes(b, buf)))
+}
+
+/// Sort order: NULL sorts first, then the storage-class order of `cmp_vals`.
+priv fn sort_cmp(a: Val, b: Val, buf: Buf) -> Ordering {
+    if a is .Null && b is .Null { return Ordering.Equal }
+    if a is .Null { return Ordering.Less }
+    if b is .Null { return Ordering.Greater }
+    cmp_vals(a, b, buf) ?? Ordering.Equal
+}
+
+priv fn parse_i64_opt(t: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn parse_f64_opt(t: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Numeric prefix bounds and the first non-space byte after it.
+priv fn numeric_bounds(b: [u8]) -> (u64, u64, u64) {
+    let start: u64 = 0
+    while start < b.len && (is_space(b[start]) || b[start] == 11) { start += 1 }
+    let at: u64 = start
+    if at < b.len && (b[at] == '-' || b[at] == '+') { at += 1 }
+    let end: u64 = decimal_end(b, at, .Text)
+    if end == at { return (start, start, start) }
+    let tail: u64 = end
+    while tail < b.len && (is_space(b[tail]) || b[tail] == 11) { tail += 1 }
+    (start, end, tail)
+}
+
+/// SQLite arithmetic interprets a numeric prefix; comparison affinity, unlike
+/// arithmetic, needs a complete decimal (up to the first NUL).
+priv fn parse_numeric(b: [u8], whole: bool) -> Option<Val> {
+    let (start, end, tail) = numeric_bounds(b)
+    let at_nul = tail < b.len && b[tail] == 0
+    if end == start || (whole && tail < b.len && !at_nul) { return .None }
+    let sign: u64 = if b[start] == '+' { start + 1 } else { start }
+    let s: str = std.text.from_utf8_slice(b[sign..end]) ?? ""
+    // A NUL stops the decimal scan but not the exact integer scan. Only
+    // affinity can recover an integer here, in SQLite's signed 52-bit
+    // round-trip range. Arithmetic still uses the REAL prefix.
+    if !at_nul || whole {
+        if parse_i64_opt(s) is .Some(i) {
+            if !at_nul || (i >= -2_251_799_813_685_248 && i < 2_251_799_813_685_248) {
+                return .Some(Val.Int(i))
+            }
+        }
+    }
+    if parse_f64_opt(s) is .Some(f) { return .Some(Val.Real(f)) }
+    .None
+}
+
+priv fn text_to_num(b: [u8]) -> Val { parse_numeric(b, false) ?? Val.Int(0) }
+priv fn numeric_text_like(b: [u8]) -> bool { parse_numeric(b, true) is .Some }
+
+priv fn rtrim_len(b: [u8]) -> u64 {
+    let n: u64 = b.len
+    while n > 0 && b[n - 1] == ' ' { n -= 1 }
+    n
+}
+
+@overflow(wrap)
+priv fn nocase_skip_simd(a: [u8], b: [u8], n: u64) -> u64 requires n <= a.len && n <= b.len ensures { r => r <= n } {
+    let start: u64 = 0u64
+    let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let cap_a: simd<u8, 32> = std.simd.u8x32.splat(65u8)
+    let span: simd<u8, 32> = std.simd.u8x32.splat(25u8)
+    let bit5: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    while n - start >= 32u64 {
+        let va: simd<u8, 32> = std.simd.u8x32.load(a, start)
+        let vb: simd<u8, 32> = std.simd.u8x32.load(b, start)
+        if (va == zero).bitmask() != 0u32 { break }
+        if (va != vb).bitmask() != 0u32 {
+            let fa: simd<u8, 32> = std.simd.u8x32.select((va - cap_a) <= span, va | bit5, va)
+            let fb: simd<u8, 32> = std.simd.u8x32.select((vb - cap_a) <= span, vb | bit5, vb)
+            if (fa != fb).bitmask() != 0u32 { break }
+        }
+        start += 32u64
+    }
+    start
+}
+
+/// Collations affect TEXT only. NOCASE folds ASCII, stops at NUL and breaks
+/// ties by the full byte length. RTRIM removes trailing U+0020, not whitespace.
+priv fn compare_text(a: [u8], b: [u8], coll: Collation) -> Ordering {
+    if coll is .RTrim { return bytes_cmp(a[0..rtrim_len(a)], b[0..rtrim_len(b)]) }
+    if coll is .NoCase {
+        let n: u64 = if a.len < b.len { a.len } else { b.len }
+        if n == 0u64 { return a.len.cmp(b.len) }
+        let x0: u8 = std.text.ascii_lower(a[0u64])
+        let y0: u8 = std.text.ascii_lower(b[0u64])
+        if x0 != y0 { return x0.cmp(y0) }
+        if x0 == 0u8 { return a.len.cmp(b.len) }
+        let start: u64 = if n >= 32u64 { nocase_skip_simd(a, b, n) } else { 1u64 }
+        for i in start..n {
+            let x: u8 = std.text.ascii_lower(a[i])
+            let y: u8 = std.text.ascii_lower(b[i])
+            if x != y { return x.cmp(y) }
+            if x == 0 { break }
+        }
+        return a.len.cmp(b.len)
+    }
+    bytes_cmp(a, b)
+}
+
+priv fn numeric_affinity(a: Affinity) -> bool { a is .Integer | .Real | .Numeric }
+
+priv fn compare(a: Val, aa: Affinity, b: Val, ab: Affinity, coll: Collation, buf: Buf) -> Option<Ordering> {
+    if a is .Null || b is .Null { return .None }
+    if numeric_affinity(aa) || numeric_affinity(ab) {
+        let a2: Val = if is_text(a) { parse_numeric(val_bytes(a, buf), true) ?? a } else { a }
+        let b2: Val = if is_text(b) { parse_numeric(val_bytes(b, buf), true) ?? b } else { b }
+        if is_text(a2) && is_text(b2) { return .Some(compare_text(val_bytes(a2, buf), val_bytes(b2, buf), coll)) }
+        return cmp_vals(a2, b2, buf)
+    }
+    if is_text(a) && is_text(b) { return .Some(compare_text(val_bytes(a, buf), val_bytes(b, buf), coll)) }
+    // An expression has no affinity. A declared BLOB column does: unlike a
+    // literal it must not be converted to TEXT by the other operand. When one
+    // side has TEXT affinity and the other has none, SQLite applies TEXT
+    // affinity to both sides (including an integer carried by a TEXT-typed
+    // compound scalar subquery).
+    if (aa is .Text && ab is .None) || (ab is .Text && aa is .None) {
+        if is_num(b) && is_text(a) {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+            push_val(b, buf, mut tmp)
+            return .Some(compare_text(val_bytes(a, buf), tmp.view_of(), coll))
+        }
+        if is_num(a) && is_text(b) {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+            push_val(a, buf, mut tmp)
+            return .Some(compare_text(tmp.view_of(), val_bytes(b, buf), coll))
+        }
+    }
+    cmp_vals(a, b, buf)
+}
+
+/// Interprets a value as a predicate.
+priv fn truth(v: Val, buf: Buf) -> Tri {
+    match v {
+        .Null => Tri.Unknown
+        .Int(i) => if i != 0 { Tri.True } else { Tri.False }
+        .Real(f) => if f != 0.0 { Tri.True } else { Tri.False }
+        .Text { .. } => text_truth(val_bytes(v, buf))
+        .LitText { .. } => text_truth(val_bytes(v, buf))
+        .AggText { .. } => text_truth(val_bytes(v, buf))
+        .JsonText { .. } => text_truth(val_bytes(v, buf))
+        .Blob { .. } => text_truth(val_bytes(v, buf))
+        .LitBlob { .. } => text_truth(val_bytes(v, buf))
+        .AggBlob { .. } => text_truth(val_bytes(v, buf))
+    }
+}
+
+priv fn text_truth(b: [u8]) -> Tri {
+    let n: Val = text_to_num(b)
+    if n is .Int(i) { return if i != 0 { Tri.True } else { Tri.False } }
+    if n is .Real(f) { return if f != 0.0 { Tri.True } else { Tri.False } }
+    Tri.False
+}
+
+// --- serial decoding -------------------------------------------------------
+
+@inline
+priv fn decode_int(b: [u8], off: u64, n: u64) -> i64 {
+    // one 8-byte load and a byte swap beats a per-byte shift loop; fall back at the tail
+    if off + 8 <= b.len {
+        let be: u64 = std.bytes.load_u64_le(b, off).swap_bytes()
+        if n == 8 { return be.to_i64() }
+        let shifted: u64 = be >> ((8 - n) * 8)
+        let sign_bit: u64 = 1
+        if (shifted & (sign_bit << ((n * 8) - 1))) != 0 {
+            let one: i64 = 1
+            return shifted.to_i64() - (one << (n * 8).to_i64())
+        }
+        return shifted.to_i64()
+    }
+    let v: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        v = (v << 8) | b[off + i].to_i64()
+        i += 1
+    }
+    if n < 8 && (b[off] & 0x80) != 0 {
+        let one: i64 = 1
+        return v - (one << (n * 8).to_i64())
+    }
+    v
+}
+
+/// Decodes one serial type at `off` in a record payload into a `Val`.
+@inline
+pub fn bsqlite.internal.val_from_serial(payload: [u8], t: u64, off: u64) -> Val fails { Error } {
+    val_from_serial_inner(payload, t, off)?
+}
+
+@inline
+priv fn val_from_serial(payload: [u8], t: u64, off: u64) -> Val fails { Error } {
+    val_from_serial_inner(payload, t, off)?
+}
+
+@inline
+priv fn val_from_serial_inner(payload: [u8], t: u64, off: u64) -> Val fails { Error } {
+    let width: u64 = serial_len(t)?
+    // compare by subtraction so `off + width` can never wrap
+    if off > payload.len || width > payload.len - off { fail Error.Corrupt }
+    if t == 0 { return Val.Null }
+    if t == 7 {
+        let f: f64 = std.f64.from_bits(decode_int(payload, off, 8).to_u64())
+        return if std.f64.is_nan(f) { Val.Null } else { Val.Real(f) }
+    }
+    if t <= 6 { return Val.Int(decode_int(payload, off, width)) }
+    if t == 8 { return Val.Int(0) }
+    if t == 9 { return Val.Int(1) }
+    // a value span is held as u32 offsets: refuse a column wider than that, never truncate
+    if off > 4294967295 || width > 4294967295 { fail Error.Unsupported }
+    if t % 2 == 0 { return Val.Blob { off: off.to_u32(), len: width.to_u32() } }
+    Val.Text { off: off.to_u32(), len: width.to_u32() }
+}
+
+// --- arithmetic ------------------------------------------------------------
+
+priv const OP_ADD: u8 = 1
+priv const OP_SUB: u8 = 2
+priv const OP_MUL: u8 = 3
+priv const OP_DIV: u8 = 4
+priv const OP_MOD: u8 = 5
+
+/// Saturating truncation of `f` to `i64`, matching SQLite's `sqlite3VdbeIntValue`.
+priv fn real_to_i64_trunc(f: f64) -> i64 {
+    if std.f64.is_nan(f) { return 0 }
+    if f <= -9223372036854775808.0 { return -9223372036854775807 - 1 }
+    if f >= 9223372036854775808.0 { return 9223372036854775807 }
+    std.f64.to_i64(f)
+}
+
+/// Numeric form of a value: text coerces like SQLite's arithmetic does, NULL stays NULL.
+priv fn numeric(v: Val, buf: Buf) -> Val {
+    if !is_num(v) && !(v is .Null) { return text_to_num(val_bytes(v, buf)) }
+    v
+}
+
+/// Remainder uses the storage value's integer conversion. Text consumes
+/// the signed integer prefix, so '5e-1' % 2.0 is 1.0 and not 0.0.
+priv fn integer_value(v: Val, buf: Buf) -> i64 {
+    if v is .Int(i) { return i }
+    if v is .Real(f) { return real_to_i64_trunc(f) }
+    cast_integer(val_bytes(v, buf))
+}
+
+priv fn number_result(f: f64) -> Val {
+    if std.f64.is_nan(f) { return Val.Null }
+    Val.Real(f)
+}
+
+@inline
+priv fn add_i(a: i64, b: i64) -> Option<i64> { try { .Some(a.checked_add(b)?) } catch { std.Overflow { .. } => .None } }
+@inline
+priv fn sub_i(a: i64, b: i64) -> Option<i64> { try { .Some(a.checked_sub(b)?) } catch { std.Overflow { .. } => .None } }
+@inline
+priv fn mul_i(a: i64, b: i64) -> Option<i64> { try { .Some(a.checked_mul(b)?) } catch { std.Overflow { .. } => .None } }
+priv fn div_i(a: i64, b: i64) -> Option<i64> { try { .Some(a.checked_div(b)?) } catch { std.Overflow { .. } => .None, std.DivByZero { .. } => .None } }
+priv fn rem_i(a: i64, b: i64) -> Option<i64> { try { .Some(a.checked_rem(b)?) } catch { std.Overflow { .. } => .None, std.DivByZero { .. } => .None } }
+priv fn neg_i(a: i64) -> Option<i64> { try { .Some(a.checked_neg()?) } catch { std.Overflow { .. } => .None } }
+
+/// Checked `+`, `-`, `*` on two integers, promoting overflow to REAL.
+@inline
+priv fn arith_int_fast(op: u8, ia: i64, ib: i64) -> Val {
+    if op == OP_ADD {
+        match add_i(ia, ib) {
+            .Some(r) => Val.Int(r),
+            .None => Val.Real(ia.to_f64() + ib.to_f64()),
+        }
+    } else if op == OP_SUB {
+        match sub_i(ia, ib) {
+            .Some(r) => Val.Int(r),
+            .None => Val.Real(ia.to_f64() - ib.to_f64()),
+        }
+    } else {
+        match mul_i(ia, ib) {
+            .Some(r) => Val.Int(r),
+            .None => Val.Real(ia.to_f64() * ib.to_f64()),
+        }
+    }
+}
+
+/// `+`, `-`, `*`, `/` and `%` with SQLite's integer-then-real rule:
+/// integer overflow and `MIN / -1` promote to REAL, and division by zero is NULL.
+priv fn arith(op: u8, a: Val, b: Val, buf: Buf) -> Val {
+    let x: Val = numeric(a, buf)
+    let y: Val = numeric(b, buf)
+    if x is .Null || y is .Null { return Val.Null }
+    if x is .Int(ia) {
+        if y is .Int(ib) {
+            if op >= OP_ADD && op <= OP_MUL { return arith_int_fast(op, ia, ib) }
+            if ib == 0 { return Val.Null }
+            if op == OP_DIV {
+                match div_i(ia, ib) {
+                    .Some(r) => return Val.Int(r)
+                    .None => return Val.Real(ia.to_f64() / ib.to_f64())
+                }
+            }
+            match rem_i(ia, ib) {
+                .Some(r) => return Val.Int(r)
+                .None => return Val.Int(0)
+            }
+        }
+    }
+    let fa: f64 = real_of(x)
+    let fb: f64 = real_of(y)
+    if op == OP_DIV {
+        if fb == 0.0 { return Val.Null }
+        return number_result(fa / fb)
+    }
+    if op == OP_MOD {
+        let ka: i64 = integer_value(a, buf)
+        let kb: i64 = integer_value(b, buf)
+        if kb == 0 { return Val.Null }
+        return Val.Real((rem_i(ka, kb) ?? 0).to_f64())
+    }
+    if op == OP_ADD { return number_result(fa + fb) }
+    if op == OP_SUB { return number_result(fa - fb) }
+    number_result(fa * fb)
+}
+
+/// Unary minus with the same overflow promotion.
+priv fn arith_neg(a: Val, buf: Buf) -> Val {
+    let x: Val = numeric(a, buf)
+    if x is .Int(i) {
+        match neg_i(i) {
+            .Some(r) => return Val.Int(r)
+            .None => return Val.Real(-i.to_f64())
+        }
+    }
+    if x is .Real(f) { return Val.Real(-f) }
+    Val.Null
+}
+
+// --- rendering -------------------------------------------------------------
+
+/// Renders a value as the text `sqlite3` prints in list mode (NULL is empty).
+priv fn push_val(v: Val, buf: Buf, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => ()
+        .Int(i) => out.push_i64(i)
+        .Real(f) => fmt_real(f, mut out)
+        .Text { .. } => out.push_bytes(val_bytes(v, buf))
+        .LitText { .. } => out.push_bytes(val_bytes(v, buf))
+        .AggText { .. } => out.push_bytes(val_bytes(v, buf))
+        .JsonText { .. } => out.push_bytes(val_bytes(v, buf))
+        .Blob { .. } => out.push_bytes(val_bytes(v, buf))
+        .LitBlob { .. } => out.push_bytes(val_bytes(v, buf))
+        .AggBlob { .. } => out.push_bytes(val_bytes(v, buf))
+    }
+}
+
+// --- owned values ----------------------------------------------------------
+
+/// Keep original bytes even for TEXT (which may be ill-formed UTF-8). Only
+/// catalog identifiers and SQL source must decode to a Blood string.
+pub enum OwnedVal { Null, Int(i64), Real(f64), Text(Vec<u8>), Blob(Vec<u8>) }
+
+/// Construct a `TEXT` value copying the UTF-8 bytes of `s`.
+@inline
+pub fn OwnedVal.text(s: str) -> OwnedVal { OwnedVal.Text(own_bytes(s)) }
+
+/// Construct a `BLOB` value copying `data`.
+@inline
+pub fn OwnedVal.blob(data: [u8]) -> OwnedVal { OwnedVal.Blob(own_bytes(data)) }
+
+/// Construct an `INTEGER` value representing a SQLite boolean (`1` or `0`).
+@inline
+pub fn OwnedVal.bool(v: bool) -> OwnedVal { OwnedVal.Int(if v { 1 } else { 0 }) }
+
+@inline
+pub fn OwnedVal.is_null(v: OwnedVal) -> bool { v is .Null }
+
+@inline
+pub fn OwnedVal.as_i64(v: OwnedVal) -> Option<i64> {
+    match v { .Int(i) => .Some(i), _ => .None }
+}
+
+/// Returns the stored `REAL` value without coercing `INTEGER` or `TEXT`.
+@inline
+pub fn OwnedVal.as_f64(v: OwnedVal) -> Option<f64> {
+    match v { .Real(f) => .Some(f), _ => .None }
+}
+
+/// Decodes a `TEXT` value as UTF-8, returning `.None` for other variants or
+/// `TEXT` containing ill-formed UTF-8 bytes.
+pub fn OwnedVal.as_str(v: OwnedVal) -> Option<str> {
+    match v {
+        .Text(b) => (try std.bytes.to_str(b.view_of())).ok(),
+        _ => .None,
+    }
+}
+
+/// Returns a borrowed slice of a `BLOB` value's bytes, or `.None` for other variants.
+@inline
+pub fn OwnedVal.as_blob(v: OwnedVal) -> Option<[u8]> {
+    match v { .Blob(b) => .Some(b.view_of()), _ => .None }
+}
+
+/// Interprets an `INTEGER` value as a SQLite boolean (`0` is `false`, nonzero is
+/// `true`). Returns `.None` for non-integer variants.
+@inline
+pub fn OwnedVal.as_bool(v: OwnedVal) -> Option<bool> {
+    match v { .Int(i) => .Some(i != 0), _ => .None }
+}
+
+priv fn own_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(bytes)
+    out
+}
+
+@inline
+priv fn owned_of(v: Val, buf: Buf) -> OwnedVal {
+    match v {
+        .Null => OwnedVal.Null,
+        .Int(i) => OwnedVal.Int(i),
+        .Real(f) => OwnedVal.Real(f),
+        .Text | .LitText | .AggText | .JsonText => OwnedVal.Text(own_bytes(val_bytes(v, buf))),
+        .Blob | .LitBlob | .AggBlob => OwnedVal.Blob(own_bytes(val_bytes(v, buf))),
+    }
+}
+
+/// Address offsets are relative to this row's, this statement's, or this
+/// evaluation's byte buffer. The value is never used without those buffers.
+@derive(Copy)
+priv enum BytesIn { Row, Literals, Computed }
+
+priv fn byte_value(text: bool, at: u32, n: u32, arena: BytesIn) -> Val {
+    match arena {
+        .Row => if text { Val.Text { off: at, len: n } } else { Val.Blob { off: at, len: n } },
+        .Literals => if text { Val.LitText { off: at, len: n } } else { Val.LitBlob { off: at, len: n } },
+        .Computed => if text { Val.AggText { off: at, len: n } } else { Val.AggBlob { off: at, len: n } },
+    }
+}
+
+priv fn owned_ref(v: OwnedVal, off: u64, arena: BytesIn) -> Val {
+    match v {
+        .Null => Val.Null,
+        .Int(n) => Val.Int(n),
+        .Real(f) => number_result(f),
+        .Text(b) => byte_value(true, off.to_u32(), b.len().to_u32(), arena),
+        .Blob(b) => byte_value(false, off.to_u32(), b.len().to_u32(), arena),
+    }
+}
+
+priv fn lend_owned(v: OwnedVal, arena: BytesIn, mut data: std.bytes.Bytes) -> Val fails { Error } {
+    let at: u64 = data.len()
+    let bytes: [u8] = match v { .Text(s) => s.view_of(), .Blob(s) => s.view_of(), _ => b"" }
+    if at + bytes.len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    data.push_bytes(bytes)
+    owned_ref(v, at, arena)
+}
+
+priv fn compare_val_owned(x: Val, xbuf: Buf, y: OwnedVal, coll: Collation) -> Ordering {
+    if x is .Null && y is .Null { return Ordering.Equal }
+    if x is .Null { return Ordering.Less }
+    if y is .Null { return Ordering.Greater }
+    let right: Val = owned_ref(y, 0, .Literals)
+    if is_text(x) && is_text(right) {
+        let yv: [u8] = match y { .Text(s) => s.view_of(), _ => b"" }
+        return compare_text(val_bytes(x, xbuf), yv, coll)
+    }
+    if class_rank(x) == 3 && class_rank(right) == 3 {
+        let yv: [u8] = match y { .Blob(s) => s.view_of(), _ => b"" }
+        return bytes_cmp(val_bytes(x, xbuf), yv)
+    }
+    sort_cmp(x, right, xbuf)
+}
+
+priv fn compare_owned(a: OwnedVal, b: OwnedVal, coll: Collation) -> Ordering {
+    let left: Val = owned_ref(a, 0, .Row)
+    let right: Val = owned_ref(b, 0, .Literals)
+    let av: [u8] = match a { .Text(s) => s.view_of(), .Blob(s) => s.view_of(), _ => b"" }
+    let bv: [u8] = match b { .Text(s) => s.view_of(), .Blob(s) => s.view_of(), _ => b"" }
+    let buf: Buf = Buf { row: av, lits: bv, agg: b"" }
+    if is_text(left) && is_text(right) { return compare_text(buf.row, buf.lits, coll) }
+    sort_cmp(left, right, buf)
+}
+
+priv fn owned_cmp(a: OwnedVal, b: OwnedVal) -> Ordering { compare_owned(a, b, .Binary) }
+
+/// Encode the equality class used by GROUP BY, DISTINCT and DISTINCT aggregates.
+priv fn append_key(v: Val, buf: Buf, coll: Collation, mut out: std.bytes.Bytes) {
+    if !is_text(v) || coll is .Binary {
+        push_key(v, buf, mut out)
+        return
+    }
+    let b: [u8] = val_bytes(v, buf)
+    let n: u64 = if coll is .RTrim { rtrim_len(b) } else { b.len }
+    push_key_bytes(3, b[0..n], mut out)
+    if coll is .NoCase { fold_key_case(n, mut out) }
+}
+
+/// `append_key` for TEXT or BLOB bytes already held at `out[lo..lo + n]`.
+priv fn append_key_within(text: bool, lo: u64, n: u64, coll: Collation, mut out: std.bytes.Bytes) {
+    let len: u64 = if text && coll is .RTrim { rtrim_len(out.view_range(lo, lo + n)) } else { n }
+    out.push_byte(if text { 3 } else { 4 })
+    out.push_u64_le(len)
+    let dst: u64 = out.len()
+    out.resize(dst + len, 0)
+    if len > 0 { out.copy_within(dst, lo, len) }
+    if text && coll is .NoCase { fold_key_case(len, mut out) }
+}
+
+/// NOCASE folds ASCII up to the first NUL and zeroes the rest of the last `n` key bytes.
+priv fn fold_key_case(n: u64, mut out: std.bytes.Bytes) {
+    let nul: bool = false
+    for i in (out.len() - n)..out.len() {
+        let c: u8 = out.byte(i)
+        if c == 0 { nul = true }
+        out.set(i, if nul { 0 } else { std.text.ascii_lower(c) })
+    }
+}
+
+/// Appends a value's canonical key bytes: one type tag plus a length-prefixed body,
+/// with INTEGRAL REALs canonicalized to INTEGER so `1` and `1.0` group together.
+priv fn push_key(v: Val, buf: Buf, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_byte(0)
+        .Int(i) => push_key_int(i, mut out)
+        .Real(f) => {
+            if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+                let t: i64 = std.f64.to_i64(std.f64.trunc(f))
+                if t.to_f64() == f {
+                    push_key_int(t, mut out)
+                } else {
+                    out.push_byte(2)
+                    out.push_u64_le(std.f64.to_bits(f))
+                }
+            } else {
+                out.push_byte(2)
+                out.push_u64_le(std.f64.to_bits(f))
+            }
+        }
+        .Text { .. } => push_key_bytes(3, val_bytes(v, buf), mut out)
+        .LitText { .. } => push_key_bytes(3, val_bytes(v, buf), mut out)
+        .AggText { .. } => push_key_bytes(3, val_bytes(v, buf), mut out)
+        .JsonText { .. } => push_key_bytes(3, val_bytes(v, buf), mut out)
+        .Blob { .. } => push_key_bytes(4, val_bytes(v, buf), mut out)
+        .LitBlob { .. } => push_key_bytes(4, val_bytes(v, buf), mut out)
+        .AggBlob { .. } => push_key_bytes(4, val_bytes(v, buf), mut out)
+    }
+}
+
+priv fn push_key_int(i: i64, mut out: std.bytes.Bytes) {
+    out.push_byte(1)
+    out.push_u64_le((i.to_u64() ^ 0x8000_0000_0000_0000))
+}
+
+priv fn push_key_bytes(tag: u8, b: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(tag)
+    out.push_u64_le(b.len)
+    out.push_bytes(b)
+}

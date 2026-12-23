@@ -1,0 +1,357 @@
+namespace bsqlite;
+
+// The one tree editor's typed coordinates, cursor and mutation entry. A cursor
+// keeps only root-relative steps and a position stamped with the pager's
+// mutation epoch; every page is fetched again by PageId before it is read.
+// change_cell resolves and proves its target, stages the edited node as a
+// logical cell list and hands it to balance (balance.blood), which is the
+// only writer of tree pages.
+
+@derive(Copy, Eq)
+priv enum Side { Before, At, After }
+@derive(Copy, Eq)
+priv enum BoundKind { Lower, Upper }
+@derive(Copy)
+priv enum Key { Rowid(i64), Record([u8], u32) }
+priv enum SavedKey { Rowid(i64), Record(std.bytes.Bytes, u32) }
+@derive(Copy)
+priv struct Step { priv page: PageId, priv child: u32 }
+/// height 0 is a leaf entry; an index branch entry carries its levels above the leaf layer.
+@derive(Copy)
+priv struct Place { priv page: PageId, priv slot: CellId, priv side: Side, priv height: u32, priv revision: Epoch }
+priv struct Cursor {
+    priv tree: TreeId, priv schema: Epoch, priv revision: Epoch, priv at: VisibilityAt,
+    priv path: Vec<Step>, priv here: Option<Place>, priv resume: Option<SavedKey>, priv direction: Direction,
+}
+@derive(Copy)
+priv struct Walk {
+    pub data: Payload, pub next: Option<PageId>, pub remaining: u64, pub consumed: u64,
+    priv tortoise: u32 = 0, priv visited: u32 = 0,
+}
+@derive(Copy, Eq)
+priv enum ChangeKind { Add, Remove, Replace }
+@derive(Copy)
+priv enum Change {
+    Add(Key, [u8]), Remove(Key), Replace(Key, [u8]),
+}
+priv struct Encoded {
+    priv bytes: std.bytes.Bytes, priv offsets: Vec<u32>, priv ops: Vec<Op>,
+}
+/// A logical run of cells: each LocalCell spans its body in bytes (no child
+/// prefix, no minimum-size padding); left carries the child link of a branch cell.
+priv struct Neighborhood {
+    priv pages: Vec<PageId>, priv cells: Vec<LocalCell>, priv bytes: std.bytes.Bytes,
+    priv right: Option<PageId>, priv cuts: Vec<u32>, priv costs: Vec<u64>,
+}
+@derive(Copy)
+priv struct PendingDivider { priv depth: u32, priv slot: CellId, priv span: std.bytes.Span }
+priv const LC_SLOTS: u64 = 256
+priv const LC_MASK: u32 = 255
+priv const LC_NO_FREE: u32 = 0xffff_ffff
+priv const RT_MAX_KEYS: u32 = 512
+
+/// Compact 32-byte cached frame slot and optional exact free-byte count
+/// (`LC_NO_FREE` when unknown). Valid while `gen == TreeWork.lc_gen` and the
+/// frame at `slot` still carries `(incarnation, content, page)`.
+@derive(Copy)
+priv struct LeafCache {
+    priv page: u32, priv gen: u32, priv slot: u32, priv free_bytes: u32, priv incarnation: u64, priv content: u64,
+}
+
+/// Out-parameter for `tr_rowid_lookup`, avoiding a large sret tuple return.
+@derive(Copy)
+priv struct RowidHit {
+    priv has_overflow: bool, priv has_free: bool, priv free_bytes: u32,
+    priv off: u32, priv total: u64, priv begin: u32, priv end: u32,
+    priv leaf: PageId, priv slot: u32, priv depth: u32, priv node: Node,
+}
+
+@inline
+priv fn empty_rowid_hit() -> RowidHit {
+    RowidHit {
+        has_overflow: false, has_free: false, free_bytes: 0,
+        off: 0, total: 0, begin: 0, end: 0,
+        leaf: PageId { raw: 0 }, slot: 0, depth: 0,
+        node: Node { kind: .TableLeaf, first: 0, count: 0, content: 0, right: .None, free_bytes: 0 },
+    }
+}
+
+@inline
+priv fn tr_tag_eq(a: Tag, b: Tag) -> bool {
+    if a.page.raw != b.page.raw { return false }
+    match (a.version, b.version) {
+        (.Private(x), .Private(y)) => x.raw == y.raw,
+        (.Main(x), .Main(y)) => x.raw == y.raw,
+        (.Wal(x1, x2), .Wal(y1, y2)) => x1.raw == y1.raw && x2.raw == y2.raw,
+        (.Virtual(x), .Virtual(y)) => x.raw == y.raw,
+        (.Hot(x1, x2), .Hot(y1, y2)) => x1.raw == y1.raw && x2 == y2,
+        _ => false,
+    }
+}
+/// Reusable mutation scratch. cell holds the staged stored cell of the change in
+/// flight (no child prefix), independent of out, which receives node images
+/// and local edit programs.
+priv struct TreeWork {
+    priv decode: Decode, priv check: LayoutScratch, priv out: Encoded, priv cell: std.bytes.Bytes,
+    priv group: Neighborhood, priv gather: Neighborhood, priv next: Neighborhood, priv path: Vec<Step>,
+    priv divider: std.bytes.Bytes, priv pending_replace: Option<PendingDivider>,
+    priv lc_entries: Vec<LeafCache>, priv lc_gen: u32, priv lc_snap: Epoch, priv lc_lease: Epoch,
+    priv lc_schema: Epoch, priv lc_levels: u64, priv lc_mutation: Epoch,
+    priv rt_root: u32, priv rt_slot: u32, priv rt_gen: u32, priv rt_right: u32,
+    priv rt_inc: u64, priv rt_content: u64, priv rt_keys: Vec<i64>, priv rt_kids: Vec<u32>,
+    priv rt2_root: u32, priv rt2_slot: u32, priv rt2_gen: u32, priv rt2_right: u32,
+    priv rt2_inc: u64, priv rt2_content: u64, priv rt2_keys: Vec<i64>, priv rt2_kids: Vec<u32>,
+    priv ir_root: u32, priv ir_slot: u32, priv ir_gen: u32, priv ir_right: u32,
+    priv ir_inc: u64, priv ir_content: u64, priv ir_flags: u8, priv ir_kind: u8,
+    priv ir_keys: Vec<i64>, priv ir_kids: Vec<u32>, priv ir_offs: Vec<u32>, priv ir_bytes: std.bytes.Bytes,
+}
+
+/// One row to store. id is the table rowid (or the rowid a .Rowid slot asks for);
+/// vals are the columns in declaration order.
+priv struct WriteRow {
+    priv id: i64,
+    priv vals: Vec<OwnedVal>,
+}
+
+// ---- scratch owners ----------------------------------------------------------
+
+priv fn rec_new() -> Rec { Rec { types: [], offs: [], body: 0 } }
+
+priv fn decode_new() -> Decode {
+    Decode { left: rec_new(), right: rec_new(), bytes: std.bytes.Bytes.new(), aux: std.bytes.Bytes.new() }
+}
+
+priv fn layout_new() -> LayoutScratch { LayoutScratch { occupied: [], starts: [], ends: [] } }
+
+priv fn encoded_new() -> Encoded { Encoded { bytes: std.bytes.Bytes.new(), offsets: [], ops: [] } }
+
+priv fn neighborhood_new() -> Neighborhood {
+    Neighborhood { pages: [], cells: [], bytes: std.bytes.Bytes.new(), right: .None, cuts: [], costs: [] }
+}
+
+priv fn tree_work() -> TreeWork {
+    TreeWork {
+        decode: decode_new(), check: layout_new(), out: encoded_new(), cell: std.bytes.Bytes.new(),
+        group: neighborhood_new(), gather: neighborhood_new(), next: neighborhood_new(),
+        path: [], divider: std.bytes.Bytes.new(), pending_replace: .None,
+        lc_entries: [], lc_gen: 0, lc_snap: Epoch { raw: 0 }, lc_lease: Epoch { raw: 0 },
+        lc_schema: Epoch { raw: 0 }, lc_levels: 0, lc_mutation: Epoch { raw: 0 },
+        rt_root: 0, rt_slot: 0, rt_gen: 0, rt_right: 0,
+        rt_inc: 0, rt_content: 0, rt_keys: [], rt_kids: [],
+        rt2_root: 0, rt2_slot: 0, rt2_gen: 0, rt2_right: 0,
+        rt2_inc: 0, rt2_content: 0, rt2_keys: [], rt2_kids: [],
+        ir_root: 0, ir_slot: 0, ir_gen: 0, ir_right: 0,
+        ir_inc: 0, ir_content: 0, ir_flags: 0, ir_kind: 0,
+        ir_keys: [], ir_kids: [], ir_offs: [], ir_bytes: std.bytes.Bytes.new(),
+    }
+}
+
+// ---- varint and record codec -------------------------------------------------
+
+/// Bytes the SQLite varint for v occupies: 1..8 groups of seven bits, then a ninth byte
+/// carrying all eight remaining bits for the full 64-bit range.
+@inline
+priv fn varint_len(v: u64) -> u64 {
+    // Z3-proved equivalent across all 2^64 u64 values: b is MSB index of (v | 1) in 0..=63.
+    let b: u64 = 63u64 - (v | 1u64).leading_zeros()
+    1u64 + (((b * 9u64) + 8u64) >> 6u64)
+}
+
+/// Out-of-line encoder for 3..9-byte SQLite varints (`v >= 0x4000`).
+priv fn encode_varint_wide(v: u64) -> ([u8; 9], u64) {
+    let out: [u8; 9] = [0u8; 9]
+    let n: u64 = varint_len(v)
+    let (hi, tail) = if n == 9 { (v >> 8, (v & 0xff).to_u8()) } else { (v >> 7, (v & 0x7f).to_u8()) }
+    let lead = n - 1
+    for i in 0..lead { out[i] = (((hi >> ((lead - 1 - i) * 7)) & 0x7f) | 0x80).to_u8() }
+    out[lead] = tail
+    (out, n)
+}
+
+/// Encodes v as a SQLite varint into a 9-byte stack buffer, returning (bytes, len).
+@inline
+priv fn encode_varint(v: u64) -> ([u8; 9], u64) {
+    let out: [u8; 9] = [0u8; 9]
+    if v < 0x80 { out[0] = v.to_u8(); return (out, 1) }
+    if v < 0x4000 { out[0] = ((v >> 7) | 0x80).to_u8(); out[1] = (v & 0x7f).to_u8(); return (out, 2) }
+    encode_varint_wide(v)
+}
+
+/// Appends v as a SQLite varint. Negative rowids arrive as their two's-complement u64,
+/// so they take the full nine bytes and are read back as negative by the format decoder.
+priv fn push_varint(mut out: Vec<u8>, v: u64) {
+    let (buf, n) = encode_varint(v)
+    for i in 0..n { out.push(buf[i]) }
+}
+
+/// push_varint into a byte buffer.
+@inline
+priv fn put_varint(mut out: std.bytes.Bytes, v: u64) {
+    if v < 0x80 { out.push_byte(v.to_u8()); return }
+    if v < 0x4000 { out.push_byte(((v >> 7) | 0x80).to_u8()); out.push_byte((v & 0x7f).to_u8()); return }
+    let (buf, n) = encode_varint_wide(v)
+    out.push_bytes(buf[0..n])
+}
+
+priv fn push_be32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_be(v)
+}
+
+/// The narrowest serial type for an integer, with the constants 8 and 9 for 0 and 1.
+@inline(always)
+priv fn serial_int(i: i64) -> u64 {
+    if i == 0 { 8 }
+    else if i == 1 { 9 }
+    else if i >= -128 && i <= 127 { 1 }
+    else if i >= -32768 && i <= 32767 { 2 }
+    else if i >= -8_388_608 && i <= 8_388_607 { 3 }
+    else if i >= -2_147_483_648 && i <= 2_147_483_647 { 4 }
+    else if i >= -140_737_488_355_328 && i <= 140_737_488_355_327 { 5 }
+    else { 6 }
+}
+
+@inline(always)
+priv fn tr_int_width(t: u64) -> u64 {
+    if t == 1 { 1 }
+    else if t == 2 { 2 }
+    else if t == 3 { 3 }
+    else if t == 4 { 4 }
+    else if t == 5 { 6 }
+    else if t == 6 { 8 }
+    else { 0 }
+}
+
+@inline
+priv fn tr_serial(v: OwnedVal) -> u64 fails { Error } {
+    match v {
+        .Null => 0
+        .Int(i) => serial_int(i)
+        .Real(_) => 7
+        .Text(b) => {
+            if b.len() > 2_147_483_647 { fail Error.ResourceLimit }
+            13 + 2 * b.len()
+        }
+        .Blob(b) => {
+            if b.len() > 2_147_483_647 { fail Error.ResourceLimit }
+            12 + 2 * b.len()
+        }
+    }
+}
+
+@inline
+priv fn tr_put_int(mut out: std.bytes.Bytes, i: i64, w: u64) {
+    let bits: u64 = i.to_u64()
+    if w == 0 { return }
+    if w == 1 { out.push_byte((bits & 0xff).to_u8()); return }
+    if w == 2 { out.push_u16_be((bits & 0xffff).to_u16()); return }
+    if w == 4 { out.push_u32_be((bits & 0xffff_ffff).to_u32()); return }
+    if w == 8 { out.push_u64_be(bits); return }
+    for k in 0..w {
+        let shift: u64 = (w - 1 - k) * 8
+        out.push_byte(((bits >> shift) & 0xff).to_u8())
+    }
+}
+
+@inline
+priv fn tr_put_body_as(v: OwnedVal, code: u64, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => ()
+        .Int(i) => tr_put_int(mut out, i, tr_int_width(code))
+        .Real(f) => out.push_u64_be(std.f64.to_bits(f))
+        .Text(b) | .Blob(b) => out.push_bytes(b.view_of())
+    }
+}
+
+/// Resolve a physical slot without cloning a text or blob column.
+@inline
+priv fn tr_field(vals: [OwnedVal], slots: [Field], i: u64) -> Field fails { Error } {
+    if slots.len == 0 { return .Column(ColumnId { raw: i.to_u32() }) }
+    let f = slots[i]
+    if f is .Column(c) && c.raw.to_u64() >= vals.len { fail Error.Usage }
+    f
+}
+
+@inline
+priv fn tr_code(vals: [OwnedVal], id: i64, f: Field) -> u64 fails { Error } {
+    match f {
+        .Column(c) => tr_serial(vals[c.raw])?
+        .NullAlias => 0
+        .Rowid => serial_int(id)
+    }
+}
+
+/// The header length H of a record whose serial varints take serials bytes:
+/// H = varint_len(H) + serials.
+@inline(always)
+priv fn serial_header_len(serials: u64) -> u64 {
+    if serials < 127 { return serials + 1 }
+    let h = serials + 2
+    while varint_len(h) + serials != h { h += 1 }
+    h
+}
+
+@inline
+priv fn tr_emit_record(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64], serials: u64, body: u64, mut out: std.bytes.Bytes) {
+    let h = serial_header_len(serials)
+    out.reserve(h + body)
+    put_varint(mut out, h)
+    for i in 0..codes.len { put_varint(mut out, codes[i]) }
+    for i in 0..codes.len {
+        if slots.len == 0 { tr_put_body_as(vals[i], codes[i], mut out) }
+        else {
+            match slots[i] {
+                .Column(c) => tr_put_body_as(vals[c.raw], codes[i], mut out)
+                .NullAlias => ()
+                .Rowid => tr_put_int(mut out, id, tr_int_width(codes[i]))
+            }
+        }
+    }
+}
+
+/// Encode one canonical record into out (cleared first). Empty slots write every value
+/// in order.
+priv fn put_record(vals: [OwnedVal], id: i64, slots: [Field], mut out: std.bytes.Bytes) fails { Error } {
+    out.clear()
+    let n = if slots.len == 0 { vals.len } else { slots.len }
+    let (serials, body) = (0u64, 0u64)
+    if n <= 32 {
+        let codes = [0u64; 32]
+        for i in 0..n {
+            let c = tr_code(vals, id, tr_field(vals, slots, i)?)?
+            codes[i] = c; serials += varint_len(c); body += serial_len(c)?
+        }
+        tr_emit_record(vals, id, slots, codes[0..n], serials, body, mut out)
+        return
+    }
+    let codes: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let c = tr_code(vals, id, tr_field(vals, slots, i)?)?
+        codes.push(c); serials += varint_len(c); body += serial_len(c)?
+    }
+    tr_emit_record(vals, id, slots, codes.view_of(), serials, body, mut out)
+}
+
+/// put_record of an index entry (key, rowid) whose key is an integer or NULL.
+/// Both serial types fit one varint byte, so the header is three bytes.
+priv fn put_index_int_record(key: Option<i64>, rowid: i64, mut out: std.bytes.Bytes) {
+    out.clear()
+    let ks: u64 = match key { .Some(k) => serial_int(k), .None => 0 }
+    let rs = serial_int(rowid)
+    out.push_byte(3u8)
+    out.push_byte(ks.to_u8())
+    out.push_byte(rs.to_u8())
+    if key is .Some(k) { tr_put_int(mut out, k, tr_int_width(ks)) }
+    tr_put_int(mut out, rowid, tr_int_width(rs))
+}
+
+priv fn encode_record_into(row: WriteRow, slots: [Field], mut out: Encoded) fails { Error } {
+    put_record(row.vals.view_of(), row.id, slots, mut out.bytes)?
+}
+
+/// Apply a Patch.Program to a page image held outside the pool, with the same
+/// whole-plan validation as patch_page: no operation runs unless all are in [low, end).
+priv fn run_program(mut page: std.bytes.Bytes, low: u64, end: u64, ops: [Op], src: [u8]) fails { Error } {
+    if end > page.len() { fail Error.Corrupt }
+    for op in ops { check_op(op, src.len, low, end)? }
+    for op in ops { run_op(mut page, 0, op, src) }
+}

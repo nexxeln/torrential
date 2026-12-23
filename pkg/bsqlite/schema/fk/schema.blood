@@ -1,0 +1,195 @@
+namespace bsqlite
+
+@derive(Copy, Eq)
+priv enum RefAction { NoAction, Restrict, Cascade, SetNull, SetDefault }
+@derive(Copy, Eq)
+priv enum RefTime { Immediate, Deferred }
+@derive(Copy)
+priv struct RefPair { priv child: ColumnId, priv parent: Target, priv affinity: Affinity, priv coll: Collation }
+priv struct ParentKey { priv table: TableId, priv tree: TreeId, priv pairs: Vec<RefPair> }
+priv struct ReferenceRule {
+    priv owner: TableId, priv ordinal: u32, priv columns: Vec<ColumnId>, priv parent_name: str,
+    priv parent_columns: Vec<str>, priv resolved: Option<ParentKey>,
+    priv remove: RefAction, priv update: RefAction, priv timing: RefTime,
+}
+
+/// DDL coordinates are transient. Only a table constraint spells the
+/// child field names; an inline REFERENCES belongs to its declaring field.
+priv struct ReferenceSite {
+    priv columns: Vec<ColumnId>, priv children: Vec<Token>, priv parent: Token, priv targets: Vec<Token>,
+    priv remove: RefAction, priv update: RefAction, priv timing: RefTime,
+}
+
+priv fn reference_names(mut d: Ddl) -> Vec<Token> fails { Error } {
+    if !d.punct('(') { fail Error.Sql { at: d.peek().off } }
+    d.take()
+    let names: Vec<Token> = []
+    loop {
+        let token = d.take_name()?
+        if names.len() >= 2000 { fail Error.ResourceLimit }
+        names.push(token)
+        if d.punct(')') { d.take(); break }
+        if !d.punct(',') { fail Error.Sql { at: d.peek().off } }
+        let _ = d.take()
+    }
+    names
+}
+
+priv fn reference_action(mut d: Ddl) -> RefAction fails { Error } {
+    if d.accept("RESTRICT") { return .Restrict }
+    if d.accept("CASCADE") { return .Cascade }
+    if d.accept("SET") {
+        if d.accept("NULL") { return .SetNull }
+        d.expect("DEFAULT")?
+        return .SetDefault
+    }
+    d.expect("NO")?
+    d.expect("ACTION")?
+    .NoAction
+}
+
+/// Always consume the complete action grammar, including with enforcement
+/// disabled. SQLite accepts MATCH names as SIMPLE and ignores ON INSERT.
+priv fn ddl_reference(mut d: Ddl, to: u64, move columns: Vec<ColumnId>, move children: Vec<Token>) -> ReferenceSite fails { Error } {
+    let parent = d.take_name()?
+    let targets: Vec<Token> = if d.punct('(') { reference_names(mut d)? } else { [] }
+    if targets.len() != 0 && targets.len() != columns.len() { fail Error.Sql { at: parent.off } }
+    let remove = RefAction.NoAction
+    let update = RefAction.NoAction
+    while d.peek().off < to {
+        if d.accept("MATCH") { let _ = d.take_name()?; continue }
+        if !d.accept("ON") { break }
+        if d.accept("DELETE") { remove = reference_action(mut d)? }
+        else if d.accept("UPDATE") { update = reference_action(mut d)? }
+        else { d.expect("INSERT")?; let _ = reference_action(mut d)? }
+    }
+    let timing = RefTime.Immediate
+    let negative = d.is_word("NOT") && tok_is(d.b, lex_at(d.b, tok_after(d.peek())), "DEFERRABLE")
+    if negative { d.take() }
+    if d.accept("DEFERRABLE") && d.accept("INITIALLY") {
+        if d.accept("DEFERRED") {
+            if !negative { timing = .Deferred }
+        } else { d.expect("IMMEDIATE")? }
+    }
+    if d.at > to { fail Error.Sql { at: parent.off } }
+    ReferenceSite { columns, children, parent, targets, remove, update, timing }
+}
+
+priv fn reference_uses(schema: Schema, table: TableId, site: ReferenceSite, mut refs: Vec<BoundUse>) fails { Error } {
+    let sql = schema.tables[table.raw].sql
+    for i in 0..site.children.len() {
+        let part = RefPart.Column(site.columns[i])
+        refs.push(BoundUse { table, part, span: token_span(site.children[i], 0)? })
+    }
+    let .Some(ti) = schema.table_index(span_text(sql, site.parent)) else { return }
+    let parent = TableId { raw: ti.to_u32() }
+    refs.push(BoundUse { table: parent, part: .Object, span: token_span(site.parent, 0)? })
+    for name in site.targets {
+        if schema.tables[ti].col_index(span_text(sql, name)) is .Some(index) {
+            let part = RefPart.Column(ColumnId { raw: index.to_u32() })
+            refs.push(BoundUse { table: parent, part, span: token_span(name, 0)? })
+        }
+    }
+}
+
+/// Implicit references use the entire declared primary key, not just
+/// some UNIQUE index on the same table and never the hidden rowid.
+priv fn declared_primary(cat: Catalog, table: TableId, spec: TreeSpec) -> bool {
+    let t = cat.schema.tables[table.raw]
+    if spec.kind is .Rowids { return t.rowid_alias is .Some }
+    if spec.kind is .Clustered { return true }
+    let .Secondary(ix) = spec.kind else { return false }
+    let .Some(n) = cat.tables[table.raw].primary_index else { return false }
+    name_eq(cat.schema.indexes[ix.raw].name, ddl_auto_name(t.name, n))
+}
+
+priv fn key_conflict_ext(cat: Catalog, table: TableId, spec: TreeSpec) -> i32 {
+    if declared_primary(cat, table, spec) { return EXT_CONSTRAINT_PRIMARYKEY }
+    if spec.kind is .Rowids { return EXT_CONSTRAINT_ROWID }
+    EXT_CONSTRAINT_UNIQUE
+}
+
+/// Emit pairs in physical parent key order. An explicit target may
+/// permute the unique columns, but its collations come from the column
+/// declarations. The implicit form names the PK as declared, in order.
+priv fn match_parent(cat: Catalog, table: TableId, spec: TreeSpec, rule: ReferenceRule) -> Option<ParentKey> {
+    if spec.partial is .Some { return .None }
+    let t = cat.schema.tables[table.raw]
+    let implicit = rule.parent_columns.len() == 0
+    if implicit && !declared_primary(cat, table, spec) { return .None }
+    let pairs: Vec<RefPair> = []
+    if spec.kind is .Rowids {
+        let .Some(ci) = t.rowid_alias else { return .None }
+        if rule.columns.len() != 1 || (!implicit && !name_eq(t.cols[ci].name, rule.parent_columns[0])) { return .None }
+        pairs.push(RefPair { child: rule.columns[0], parent: .Rowid, affinity: .Integer, coll: .Binary })
+    } else {
+        let n = if spec.unique is .Terms(k) { k.to_u64() } else { spec.order.len() }
+        if n == 0 || n != rule.columns.len() { return .None }
+        for i in 0..n {
+            let .Column(col) = spec.slots[i] else { return .None }
+            let c = t.cols[col.raw]
+            let coll = spec.order[i].coll
+            let j = i
+            if !implicit {
+                if coll != c.coll { return .None }
+                j = 0
+                // SQLite looks up each physical term independently. A
+                // repeated unique term binds the first matching name.
+                while j < n && !name_eq(rule.parent_columns[j], c.name) { j += 1 }
+                if j == n { return .None }
+            }
+            pairs.push(RefPair { child: rule.columns[j], parent: .Column(col), affinity: c.affinity, coll: c.coll })
+        }
+    }
+    .Some(ParentKey { table, tree: spec.id, pairs })
+}
+
+priv fn resolve_parent(cat: Catalog, rule: ReferenceRule) -> Option<ParentKey> {
+    let .Some(i) = cat.schema.table_index(rule.parent_name) else { return .None }
+    let table = TableId { raw: i.to_u32() }
+    for tree in unique_order(cat, table) {
+        let key = match_parent(cat, table, cat.trees[tree.raw], rule)
+        if key is .Some { return key }
+    }
+    .None
+}
+
+/// Local DDL errors have already failed CREATE. Only now, with every
+/// table and explicit index bound, resolve the other side. Record absent
+/// and incompatible parents too: a later DDL can make either valid.
+priv fn reference_rules(cat: Catalog, table: TableId, sql: str) -> Vec<ReferenceRule> fails { Error } {
+    let sites = DefinitionSites {}
+    let _ = table_definition_with_key(sql, mut sites, cat.schema.hash_key)?
+    let rules: Vec<ReferenceRule> = []
+    let entries = move sites.references
+    entries.reverse()
+    for site in move entries {
+        let parent_columns: Vec<str> = []
+        for token in site.targets { parent_columns.push(span_text(sql, token)) }
+        let rule = ReferenceRule {
+            owner: table, ordinal: rules.len().to_u32(), columns: move site.columns,
+            parent_name: span_text(sql, site.parent), parent_columns, resolved: .None,
+            remove: site.remove, update: site.update, timing: site.timing,
+        }
+        rule.resolved = resolve_parent(cat, rule)
+        rules.push(move rule)
+    }
+    rules
+}
+
+priv fn catalog_references(cat: Catalog) -> Vec<ReferenceRule> fails { Error } {
+    let rules: Vec<ReferenceRule> = []
+    let retained = 0u64
+    let i = cat.tables.len()
+    while i > 0 {
+        i -= 1
+        if !cat.tables[i].has_references { continue }
+        let table = TableId { raw: i.to_u32() }
+        for rule in move reference_rules(cat, table, cat.schema.tables[i].sql)? {
+            charge(mut retained, 192 + rule.parent_name.len + 64 * rule.columns.len())?
+            for name in rule.parent_columns { charge(mut retained, name.len)? }
+            rules.push(move rule)
+        }
+    }
+    rules
+}

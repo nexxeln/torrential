@@ -1,0 +1,271 @@
+namespace bsqlite
+
+// Generated-column and partial-index expressions: one binder/validator shared
+// by CREATE TABLE, CREATE INDEX and read-time evaluation.
+
+priv fn schema_has_dot(text: str) -> Option<u64> {
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len {
+        let t: Token = lex_at(b, at)
+        if t.kind == TK_PUNCT && tok_punct(b, t, '.') {
+            // A leading-dot numeral (`.5`) is a number token, never a qualifier.
+            if t.off + 1 >= b.len || !is_digit(b[t.off + 1]) { return .Some(t.off) }
+        }
+        if t.kind == TK_END || t.kind == TK_BAD { break }
+        at = tok_after(t)
+    }
+    .None
+}
+
+priv fn parse_schema_expr(text: str) -> Query fails { Error } {
+    if text.len == 0 { fail Error.Sql { at: 0 } }
+    let toks: Vec<Token> = tokenize(text)?
+    let p: Parser = Parser { b: text, toks: move toks, params: [], pos: 0, slots: .None, syntax: .SchemaExpr }
+    let q: Query = empty_query()
+    let e: ExprId = parse_expr(mut p, mut q, 0)?
+    let tail: Token = p.peek()
+    if tail.kind != TK_END { fail Error.Sql { at: tail.off } }
+    if q.has_ordered_agg { fail Error.Unsupported }
+    q.cols.push(ProjCol { expr: e, alias: .None, is_star: false })
+    q
+}
+
+priv fn schema_text_arg_ok(q: Query, arg: ExprId, timestring: bool) -> bool {
+    let .Lit(v) = q.exprs[arg.raw].kind else { return true }
+    if v is .Null || is_num(v) { return true }
+    let buf: Buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
+    let s: str = std.text.from_utf8_slice(until_nul(val_bytes(v, buf))) ?? ""
+    let t: str = s.trim()
+    if timestring { return !name_eq(t, "now") }
+    !(name_eq(t, "localtime") || name_eq(t, "utc") || name_eq(t, "subsec"))
+}
+
+priv fn schema_call_allowed(q: Query, c: Call) -> bool {
+    match c.func {
+        .Core(f) => match f {
+            .Random | .RandomBlob | .SqliteVersion | .Changes | .TotalChanges | .LastInsertRowid | .FtsMatch | .FtsCheck => false,
+            _ => true,
+        },
+        .Date(f) => {
+            if f is .CurrentDate | .CurrentTime | .CurrentTimestamp { return false }
+            if c.count == 0 { return false }
+            if f is .Strftime {
+                if c.count < 2 { return false }
+                // Format text (argument 0) may contain the word "now".
+                for k in 1..c.count.to_u64() {
+                    let arg = q.args[c.first.to_u64() + k]
+                    if !schema_text_arg_ok(q, arg, k == 1) { return false }
+                }
+                return true
+            }
+            for k in 0..c.count.to_u64() {
+                let arg = q.args[c.first.to_u64() + k]
+                let timestring: bool = f is .Timediff || k == 0
+                if !schema_text_arg_ok(q, arg, timestring) { return false }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Whether a parsed query is exactly one scalar projection over no table,
+/// with no clause tails, limits, parameters or nested queries.
+priv fn is_plain_schema_query(q: Query) -> bool {
+    q.cols.len() == 1 && q.sources.len() == 0 && q.filter is .None && q.order.len() == 0 &&
+        q.group_by.len() == 0 && q.having is .None && q.parameter is .None && !q.distinct &&
+        q.subqueries.len() == 0 && q.agg_args.len() == 0 && !has_win_syntax(q) &&
+        q.group_ord.len() == 0 && q.limit is .None && q.offset == 0 &&
+        q.bad_limit is .None && !q.bad_limit_zero && !q.has_limit &&
+        q.bounds.len() == 0 && q.ctes.len() == 0 && q.arms.len() == 0
+}
+
+/// Bind one scalar schema expression (generated column or partial index
+/// predicate), rejecting subqueries, aggregates, non-deterministic functions
+/// (including date/time calls with literal `'now'`, `'localtime'`, `'utc'` or
+/// `'subsec'` arguments; non-literal date/time arguments are not statically
+/// rejected), LIMIT/OFFSET and set-operation tails, and, for generated columns
+/// only, rowid and qualified column references.
+priv fn bind_schema_expr_ref(mut q: Query, t: TableRef, name: str, generated: bool) fails { Error } {
+    if !is_plain_schema_query(q) { fail Error.Sql { at: 0 } }
+    q.sources.push(Source { name: name.clone(), alias: .None, sql: "", is_main_table: true, join: .First, on: .None, using_cols: [] })
+    bind_query(mut q, t)?
+    for node in q.exprs {
+        match node.kind {
+            .Rowid => if generated { fail Error.Sql { at: 0 } },
+            .Agg(_) | .Win(_) => fail Error.Sql { at: 0 },
+            .Call(c) => if !schema_call_allowed(q, c) { fail Error.Sql { at: 0 } },
+            _ => (),
+        }
+    }
+}
+
+priv fn bind_schema_expr(t: Table, text: str) -> Query fails { Error } {
+    if schema_has_dot(text) is .Some(at) { fail Error.Sql { at } }
+    let q0 = parse_schema_expr(text)?
+    bind_schema_expr_ref(mut q0, writable_ref(t), t.name, true)?
+    q0
+}
+
+priv fn bind_partial_expr(t: Table, text: str) -> Query fails { Error } {
+    let q0 = parse_schema_expr(text)?
+    bind_schema_expr_ref(mut q0, writable_ref(t), t.name, false)?
+    q0
+}
+
+priv fn bind_generated_text(t: TableRef, text: str) -> Query fails { Error } {
+    if schema_has_dot(text) is .Some(at) { fail Error.Sql { at } }
+    let q0 = parse_schema_expr(text)?
+    bind_schema_expr_ref(mut q0, t, "", true)?
+    q0
+}
+
+priv fn generated_dep(q: Query, ci: u32) -> bool {
+    for node in q.exprs {
+        match node.kind {
+            .Col(c) => if c == ci { return true },
+            .CmpCol(c) => if c.col == ci { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn generated_closure(t: Table, assigned: [Target]) -> Vec<bool> {
+    let changed = Vec.filled(t.cols.len(), false)
+    for target in assigned {
+        if target is .Column(c) {
+            if c.raw.to_u64() < changed.len() { changed[c.raw.to_u64()] = true }
+        } else if target is .Rowid {
+            if t.rowid_alias is .Some(a) { changed[a.to_u64()] = true }
+        }
+    }
+    let progress = true
+    while progress {
+        progress = false
+        for g in t.generated {
+            let gi = g.col.to_u64()
+            if gi >= changed.len() || changed[gi] { continue }
+            for c in 0..changed.len() {
+                if changed[c] && generated_dep(g.query, c.to_u32()) {
+                    changed[gi] = true
+                    progress = true
+                    break
+                }
+            }
+        }
+    }
+    changed
+}
+
+priv fn generated_deps(t: Table, gq: Query, ci: u32) -> Vec<u32> {
+    let deps: Vec<u32> = []
+    for j in 0..t.cols.len() {
+        if j.to_u32() == ci || !t.cols[j].generated { continue }
+        if generated_dep(gq, j.to_u32()) { deps.push(j.to_u32()) }
+    }
+    deps
+}
+
+priv fn compile_generated(t: Table) -> (Vec<GenExpr>, Vec<u32>) fails { Error } {
+    let exprs: Vec<GenExpr> = []
+    for i in 0..t.cols.len() {
+        let c = t.cols[i]
+        if !c.generated { continue }
+        let q = bind_schema_expr(t, c.generated_expr)?
+        if generated_dep(q, i.to_u32()) { fail Error.Sql { at: 0 } }
+        exprs.push(GenExpr { col: i.to_u32(), query: q })
+    }
+    // Dependency order over generated columns only.
+    let order: Vec<u32> = []
+    let done: Vec<bool> = Vec.filled(t.cols.len(), false)
+    while order.len() < exprs.len() {
+        let progress = false
+        for g in exprs {
+            if done[g.col] { continue }
+            let deps = generated_deps(t, g.query, g.col)
+            let ready: bool = for d in deps { if !done[d] { break false } } else { true }
+            if ready {
+                order.push(g.col)
+                done[g.col] = true
+                progress = true
+            }
+        }
+        if !progress { fail Error.Sql { at: 0 } }
+    }
+    (move exprs, move order)
+}
+
+priv fn populate_generated(mut t: Table) fails { Error } {
+    let (exprs, order) = compile_generated(t)?
+    t.generated = move exprs
+    t.generated_order = move order
+}
+
+/// Index of the bound generated expression for a declared column.
+priv fn generated_index_table(t: Table, ci: u32) -> Option<u64> {
+    for i in 0..t.generated.len() {
+        if t.generated[i].col == ci { return .Some(i) }
+    }
+    .None
+}
+
+priv fn generated_need(t: TableRef, ci: u32) -> u64 {
+    let _ = ci
+    let n: u64 = 0
+    for c in t.cols {
+        if c.slot >= 0 {
+            let end: u64 = c.slot.to_u64() + 1
+            if end > n { n = end }
+        }
+    }
+    n
+}
+
+priv fn query_uses_generated(t: TableRef, q: Query) -> bool {
+    for node in q.exprs {
+        match node.kind {
+            .Col(ci) => {
+                if ci.to_u64() < t.cols.len && t.cols[ci].generated_virtual { return true }
+            }
+            .CmpCol(x) => {
+                if x.col.to_u64() < t.cols.len && t.cols[x.col].generated_virtual { return true }
+            }
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Evaluate one generated column over an already materialized row view and
+/// coerce the result to the column's affinity.
+priv fn eval_generated(gq: Query, row: RowView, aff: Affinity, mut tmp: std.bytes.Bytes) -> OwnedVal fails { Error } {
+    let v: Val = eval_expr(gq, row, gq.cols[0].expr, mut tmp)?
+    let owned = owned_of(v, row.buf(gq, tmp))
+    coerce(move owned, aff)
+}
+
+/// Evaluate every generated column of a write row in dependency order.
+priv fn compute_generated_row(t: Table, mut row: WriteRow, mut tmp: std.bytes.Bytes, sql: SqlState) fails { Error } {
+    compute_generated_cols(t, mut row, mut tmp, sql, false)?
+}
+
+/// Evaluate only VIRTUAL generated columns of a decoded row in dependency order,
+/// preserving physical values read from the primary record for STORED columns.
+priv fn compute_virtual_row(t: Table, mut row: WriteRow, mut tmp: std.bytes.Bytes, sql: SqlState) fails { Error } {
+    compute_generated_cols(t, mut row, mut tmp, sql, true)?
+}
+
+priv fn compute_generated_cols(t: Table, mut row: WriteRow, mut tmp: std.bytes.Bytes, sql: SqlState, virtual_only: bool) fails { Error } {
+    for ci in t.generated_order {
+        if virtual_only && !t.cols[ci.to_u64()].generated_virtual { continue }
+        let .Some(gi) = generated_index_table(t, ci) else { fail Error.Corrupt }
+        let tuple = mu_tuple(t, row)?
+        let view = mu_view(writable_ref(t), tuple, row.id, [], sql)
+        view.sql.schema = true
+        tmp.clear()
+        let val = eval_generated(t.generated[gi].query, view, t.cols[ci.to_u64()].affinity, mut tmp)?
+        row.vals[ci.to_u64()] = move val
+    }
+}

@@ -1,0 +1,627 @@
+/// `bsqlite` result radix-slot comparison, row shaping, and `project`.
+namespace bsqlite
+
+/// Statically monomorphized layout accessors for inline-prefix MSD radix sorting,
+/// shared by `sort_results` (`OutRow` slices) and `topk` (flat `OrderRows`).
+priv trait RadixSortOrder {
+    fn chunk40_0(ctx: Self, idx: u64, coll: Collation, depth: u64) -> (u64, u64);
+    fn cmp_term0_body(ctx: Self, ai: u64, bi: u64, pa: u64, pb: u64) -> Ordering;
+    fn cmp_tail(ctx: Self, a: IntSortSlot, b: IntSortSlot) -> Ordering;
+    fn cmp_tie(ctx: Self, a: IntSortSlot, b: IntSortSlot) -> Ordering;
+}
+
+@inline
+priv fn compare_radix_slots<C: RadixSortOrder>(ctx: C, desc0: bool, single: bool, a: IntSortSlot, b: IntSortSlot) -> Ordering {
+    if a.null_rank != b.null_rank { return a.null_rank.cmp(b.null_rank) }
+    if a.sort_key != b.sort_key { return a.sort_key.cmp(b.sort_key) }
+    if a.null_rank != 0 && a.null_rank != 4 {
+        let pa = if desc0 { a.sort_key ^ std.u64.MAX } else { a.sort_key }
+        let pb = if desc0 { b.sort_key ^ std.u64.MAX } else { b.sort_key }
+        let ord = ctx.cmp_term0_body(a.idx.to_u64(), b.idx.to_u64(), pa, pb)
+        if !(ord is .Equal) { return ord }
+    }
+    if !single { return ctx.cmp_tail(a, b) }
+    ctx.cmp_tie(a, b)
+}
+
+/// Whether every entry in `packed[lo..hi]` equals `packed[lo]` on term 0.
+priv fn run_all_eq_term0<C: RadixSortOrder>(ctx: C, desc0: bool, meta: [IntSortSlot],
+                                          packed: [u64], lo: u64, hi: u64) -> bool {
+    let i0 = packed[lo] & PACK_IDX_MASK
+    let s0 = meta[i0]
+    let ilast = packed[hi - 1] & PACK_IDX_MASK
+    if meta[ilast].sort_key != s0.sort_key { return false }
+    if s0.null_rank == 0 || s0.null_rank == 4 { return true }
+    let p_raw = if desc0 { s0.sort_key ^ std.u64.MAX } else { s0.sort_key }
+    for i in (lo + 1)..hi {
+        let ii = packed[i] & PACK_IDX_MASK
+        if meta[ii].sort_key != s0.sort_key { return false }
+        if !(ctx.cmp_term0_body(i0, ii, p_raw, p_raw) is .Equal) { return false }
+    }
+    true
+}
+
+priv fn sort_packed_run<C: RadixSortOrder>(ctx: C, desc0: bool, single: bool, ords_nd: bool,
+                                         meta: [IntSortSlot], mut packed: Vec<u64>, lo: u64, hi: u64) {
+    let len = hi - lo
+    if len <= 1 { return }
+    if len == 2 {
+        let sa = meta[packed[lo] & PACK_IDX_MASK]
+        let sb = meta[packed[lo + 1] & PACK_IDX_MASK]
+        if compare_radix_slots(ctx, desc0, single, sb, sa) is .Less {
+            packed.swap(lo, lo + 1)
+        }
+        return
+    }
+    if run_all_eq_term0(ctx, desc0, meta, packed.view_of(), lo, hi) {
+        // Equal-bucket runs already have strictly ascending `idx` from radix sort.
+        if single && ords_nd { return }
+        let run = packed.slice_mut(lo, hi)
+        if single {
+            if len <= RUN_INSERT_MAX {
+                for i in 1..len {
+                    let cur = run[i]
+                    let sc = meta[cur & PACK_IDX_MASK]
+                    let j = i
+                    while j > 0 && ctx.cmp_tie(sc, meta[run[j - 1] & PACK_IDX_MASK]) is .Less {
+                        run[j] = run[j - 1]
+                        j -= 1
+                    }
+                    run[j] = cur
+                }
+                return
+            }
+            run.sort_unstable_by(|pa: u64, pb: u64| -> Ordering {
+                ctx.cmp_tie(meta[pa & PACK_IDX_MASK], meta[pb & PACK_IDX_MASK])
+            })
+            return
+        }
+        if len <= RUN_INSERT_MAX {
+            for i in 1..len {
+                let cur = run[i]
+                let sc = meta[cur & PACK_IDX_MASK]
+                let j = i
+                while j > 0 && ctx.cmp_tail(sc, meta[run[j - 1] & PACK_IDX_MASK]) is .Less {
+                    run[j] = run[j - 1]
+                    j -= 1
+                }
+                run[j] = cur
+            }
+            return
+        }
+        run.sort_unstable_by(|pa: u64, pb: u64| -> Ordering {
+            ctx.cmp_tail(meta[pa & PACK_IDX_MASK], meta[pb & PACK_IDX_MASK])
+        })
+        return
+    }
+    let run = packed.slice_mut(lo, hi)
+    if len <= RUN_INSERT_MAX {
+        for i in 1..len {
+            let cur = run[i]
+            let sc = meta[cur & PACK_IDX_MASK]
+            let j = i
+            while j > 0 && compare_radix_slots(ctx, desc0, single, sc, meta[run[j - 1] & PACK_IDX_MASK]) is .Less {
+                run[j] = run[j - 1]
+                j -= 1
+            }
+            run[j] = cur
+        }
+        return
+    }
+    run.sort_unstable_by(|pa: u64, pb: u64| -> Ordering {
+        compare_radix_slots(ctx, desc0, single, meta[pa & PACK_IDX_MASK], meta[pb & PACK_IDX_MASK])
+    })
+}
+
+priv fn refine_bytes_run<C: RadixSortOrder>(ctx: C, desc0: bool, coll0: Collation, single: bool,
+                                          ords_nd: bool, is_text: bool, meta: [IntSortSlot],
+                                          mut packed: Vec<u64>, lo0: u64, hi0: u64) {
+    let s_lo: [u64; 128] = [0u64; 128]
+    let s_hi: [u64; 128] = [0u64; 128]
+    let s_depth: [u64; 128] = [0u64; 128]
+    s_lo[0] = lo0
+    s_hi[0] = hi0
+    s_depth[0] = 5
+    let sp = 1u64
+    let eff_coll = if is_text { coll0 } else { Collation.Binary }
+    let nocase = eff_coll is .NoCase
+    while sp > 0 {
+        sp -= 1
+        let lo = s_lo[sp]
+        let hi = s_hi[sp]
+        let depth = s_depth[sp]
+        let did_split = false
+        while depth <= MSD_MAX_DEPTH {
+            let lo_b = std.u64.MAX
+            let hi_b = 0u64
+            let max_len = 0u64
+            for i in lo..hi {
+                let idx = packed[i] & PACK_IDX_MASK
+                let (chunk, elen) = ctx.chunk40_0(idx, eff_coll, depth)
+                let key = if desc0 { chunk ^ CHUNK40_MASK } else { chunk }
+                if key < lo_b { lo_b = key }
+                if key > hi_b { hi_b = key }
+                if elen > max_len { max_len = elen }
+                packed[i] = (key << PACK_IDX_BITS) | idx
+            }
+            if lo_b == hi_b {
+                let raw = if desc0 { lo_b ^ CHUNK40_MASK } else { lo_b }
+                if max_len <= depth + 5 || (nocase && chunk40_has_zero(raw)) { break }
+                depth += 5
+                continue
+            }
+            let slice = packed.slice_mut(lo, hi)
+            slice.sort_u64()
+            let rlo = lo
+            while rlo < hi {
+                let rhi = next_packed_run(packed.view_of(), rlo, hi)
+                let rlen = rhi - rlo
+                if rlen > 1 {
+                    let b = packed[rlo] >> PACK_IDX_BITS
+                    let raw = if desc0 { b ^ CHUNK40_MASK } else { b }
+                    let ended = nocase && chunk40_has_zero(raw)
+                    if rlen >= MSD_RADIX_MIN && depth + 5 <= MSD_MAX_DEPTH && !ended && sp < MSD_STACK_CAP {
+                        s_lo[sp] = rlo
+                        s_hi[sp] = rhi
+                        s_depth[sp] = depth + 5
+                        sp += 1
+                    } else {
+                        sort_packed_run(ctx, desc0, single, ords_nd, meta, mut packed, rlo, rhi)
+                    }
+                }
+                rlo = rhi
+            }
+            did_split = true
+            break
+        }
+        if !did_split {
+            sort_packed_run(ctx, desc0, single, ords_nd, meta, mut packed, lo, hi)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RadixSortOptions {
+    priv desc0: bool,
+    priv coll0: Collation,
+    priv single: bool,
+    priv ords_nd: bool,
+}
+
+/// Stably sort `entries` by inline-prefix MSD radix sort over term 0, refining
+/// equal-bucket runs through `ctx`. Returns false when already sorted.
+priv fn sort_radix_entries<C: RadixSortOrder>(ctx: C, opts: RadixSortOptions, mut entries: Vec<IntSortSlot>) -> bool {
+    let desc0 = opts.desc0
+    let coll0 = opts.coll0
+    let single = opts.single
+    let ords_nd = opts.ords_nd
+    let n = entries.len()
+    let sorted = for i in 1..n {
+        if compare_radix_slots(ctx, desc0, single, entries[i], entries[i - 1]) is .Less {
+            break false
+        }
+    } else { true }
+    if sorted { return false }
+    if n <= 1u64 << PACK_IDX_BITS {
+        let packed = pack_radix_slots(entries.view_of())
+        let meta = entries.view_of()
+        let lo = 0u64
+        while lo < n {
+            let hi = next_packed_run(packed.view_of(), lo, n)
+            let len = hi - lo
+            if len > 1 {
+                let rank = packed[lo] >> PACK_RANK_SHIFT
+                if !(single && ords_nd && (rank == 0 || rank == 4)) {
+                    let is_text = rank == 2
+                    let raw0 = (if desc0 { meta[packed[lo] & PACK_IDX_MASK].sort_key ^ std.u64.MAX }
+                                else { meta[packed[lo] & PACK_IDX_MASK].sort_key }) >> 24
+                    if len >= MSD_RADIX_MIN && rank_is_bytes(rank, desc0) && !(is_text && (coll0 is .NoCase) && chunk40_has_zero(raw0)) {
+                        refine_bytes_run(ctx, desc0, coll0, single, ords_nd, is_text, meta, mut packed, lo, hi)
+                    } else {
+                        sort_packed_run(ctx, desc0, single, ords_nd, meta, mut packed, lo, hi)
+                    }
+                }
+            }
+            lo = hi
+        }
+        scatter_packed_slots(packed.view_of(), mut entries)
+    } else {
+        entries.sort_unstable_by(|a: IntSortSlot, b: IntSortSlot| -> Ordering {
+            compare_radix_slots(ctx, desc0, single, a, b)
+        })
+    }
+    true
+}
+
+priv struct RowSortOrder {
+    priv order: [OrderKey],
+    priv view: [OutRow],
+    priv aliases: [i64],
+    priv colls: [Collation],
+    priv o0: OrderKey,
+    priv coll0: Collation,
+    priv alias0: i64,
+}
+
+impl RadixSortOrder for RowSortOrder {
+    @inline
+    fn chunk40_0(ctx: RowSortOrder, idx: u64, coll: Collation, depth: u64) -> (u64, u64) {
+        row_chunk40_0(ctx.view[idx], ctx.alias0, coll, depth)
+    }
+    @inline
+    fn cmp_term0_body(ctx: RowSortOrder, ai: u64, bi: u64, pa: u64, pb: u64) -> Ordering {
+        compare_out_prefix_0(ctx.o0, ctx.coll0, ctx.view[ai], ctx.view[bi], ctx.alias0, pa, pb)
+    }
+    @inline
+    fn cmp_tail(ctx: RowSortOrder, a: IntSortSlot, b: IntSortSlot) -> Ordering {
+        let ai = a.idx.to_u64()
+        let bi = b.idx.to_u64()
+        for ti in 1..ctx.order.len {
+            let ord = compare_out_term_at(ctx.order[ti], ctx.colls[ti], ctx.view[ai], ctx.view[bi], ti, ctx.aliases[ti])
+            if !(ord is .Equal) { return ord }
+        }
+        if a.ord != b.ord { return a.ord.cmp(b.ord) }
+        a.idx.cmp(b.idx)
+    }
+    @inline
+    fn cmp_tie(_ctx: RowSortOrder, a: IntSortSlot, b: IntSortSlot) -> Ordering {
+        if a.ord != b.ord { return a.ord.cmp(b.ord) }
+        a.idx.cmp(b.idx)
+    }
+}
+
+/// Permute `rows` in place by chasing cycles of `slots[i].idx`.
+priv fn permute_rows(mut rows: Vec<OutRow>, mut slots: Vec<IntSortSlot>) {
+    let n = slots.len()
+    for i in 0..n {
+        if slots[i].idx.to_u64() != i {
+            let cur: u64 = i
+            loop {
+                let next: u64 = slots[cur].idx.to_u64()
+                slots[cur].idx = cur.to_u32()
+                if next == i { break }
+                rows.swap(cur, next)
+                cur = next
+            }
+        }
+    }
+}
+
+/// Stably sort `rows` by `slots`, one per row in row order, and permute
+/// `rows` in place by chasing cycles.
+priv fn sort_by_slots(mut rows: Vec<OutRow>, mut slots: Vec<IntSortSlot>) {
+    if !sort_slots(mut slots) { return }
+    permute_rows(mut rows, mut slots)
+}
+
+/// Stably sorts `rows` according to `q.order` and `OutRow.ord` tie-breaking.
+/// Single-column BINARY `ORDER BY` whose keys are all `INTEGER` or `NULL`
+/// uses `sort_by_slots`; other orders up to `u32::MAX` rows use inline-prefix
+/// radix sorting over term 0 before permuting `rows` in place.
+priv fn sort_results(q: Query, mut rows: Vec<OutRow>) {
+    let n: u64 = rows.len()
+    if n < 2 || q.order.len() == 0 { return }
+    let o0 = q.order[0]
+    let coll0 = expr_coll(q, o0.expr)
+    if n <= std.u32.MAX_U64 && !(coll0 is .Unknown) {
+        let alias0: i64 = match order_alias_col(q, 0) { .Some(j) => j.to_i64(), .None => -1 }
+        if q.order.len() == 1 && (coll0 is .Binary) {
+            let entries: Vec<IntSortSlot> = Vec.with_capacity(n)
+            for i in 0..n {
+                let .Some(key) = row_int_key0(rows[i], alias0) else { break }
+                entries.push(int_slot(o0, key, rows[i].ord, i))
+            }
+            if entries.len() == n {
+                sort_by_slots(mut rows, mut entries)
+                return
+            }
+        }
+        let single = q.order.len() == 1
+        let aliases: Vec<i64> = []
+        let colls: Vec<Collation> = []
+        if !single { resolve_order_terms(q, mut aliases, mut colls) }
+        let entries: Vec<IntSortSlot> = Vec.with_capacity(n)
+        let ords_nd = true
+        for i in 0..n {
+            if i > 0 && rows[i].ord < rows[i - 1].ord { ords_nd = false }
+            entries.push(row_owned_slot0(o0, coll0, rows[i], alias0, i))
+        }
+        let ctx = RowSortOrder {
+            order: q.order.view_of(), view: rows.view_of(),
+            aliases: aliases.view_of(), colls: colls.view_of(),
+            o0, coll0, alias0,
+        }
+        let opts = RadixSortOptions { desc0: o0.desc, coll0, single, ords_nd }
+        let moved = sort_radix_entries(ctx, opts, mut entries)
+        if moved { permute_rows(mut rows, mut entries) }
+        return
+    }
+    let aliases: Vec<i64> = []
+    let colls: Vec<Collation> = []
+    resolve_order_terms(q, mut aliases, mut colls)
+    let order_v = q.order.view_of()
+    let aliases_v = aliases.view_of()
+    let colls_v = colls.view_of()
+    rows.sort_by(|a: OutRow, b: OutRow| -> Ordering { order_cmp_cached(order_v, aliases_v, colls_v, a, b) })
+}
+
+priv fn topk_cap(q: Query) -> u64 {
+    if q.order.len() == 0 { return 0 }
+    let .Some(k) = q.limit else { return 0 }
+    k + q.offset
+}
+
+/// An owned result row with no borrowed sort keys: the ordered fast path already
+/// decided the order from unboxed keys, so only the projection values are retained.
+priv fn bare_row() -> OutRow {
+    OutRow { vals: [], keys: [], ord: 0, bytes: 80 }
+}
+
+/// Account for one projected column of payload length `n`: enforce
+/// `MAX_BUFFERED_RECORD` once when stepped, and charge `mult * (32 + n)`
+/// (`mult >= 1`) against `MAX_RETAINED` to cover aliased ORDER BY slots.
+@inline
+priv fn account_proj_mult(stepped: bool, n: u64, mult: u64, mut data: u64, mut row_bytes: u64) fails { Error } {
+    if stepped && n > MAX_BUFFERED_RECORD - data { fail Error.ResourceLimit }
+    data += n
+    let unit: u64 = 32 + n
+    if mult == 1 {
+        charge(mut row_bytes, unit)?
+    } else {
+        if unit > (MAX_RETAINED - row_bytes) / mult { fail Error.ResourceLimit }
+        row_bytes += unit * mult
+    }
+}
+
+/// Evaluate one projected expression and apply standard projection accounting.
+@inline
+priv fn eval_proj_col(q: Query, row: RowView, expr: ExprId, mut tmp: std.bytes.Bytes,
+                 mult: u64, mut data: u64, mut row_bytes: u64) -> (Val, u64) fails { Error } {
+    let v: Val = eval_expr(q, row, expr, mut tmp)?
+    let n: u64 = val_bytes(v, row.buf(q, tmp)).len
+    account_proj_mult(q.stepped, n, mult, mut data, mut row_bytes)?
+    (v, n)
+}
+
+@inline
+priv fn cmp_admit(q: Query, r: Results, a: OutRow, b: OutRow) -> Ordering {
+    if r.alias_ready != 0 {
+        order_cmp_cached(q.order.view_of(), r.order_aliases.view_of(), r.order_colls.view_of(), a, b)
+    } else {
+        order_cmp(q, a, b)
+    }
+}
+
+/// Max-heap: the least desirable admitted row is always at position zero.
+/// Both replacement and insertion take at most log2(limit + offset) swaps.
+priv fn admit(q: Query, mut r: Results, move row: OutRow) fails { Error } {
+    let n: u64 = r.rows.len()
+    if r.cap == 0 || n < r.cap {
+        charge(mut r.retained, row.bytes)?
+        r.rows.push(move row)
+        if n + 1 > r.peak { r.peak = n + 1 }
+        if r.cap == 0 { return }
+        let child: u64 = n
+        while child != 0 {
+            let parent: u64 = (child - 1) / 2
+            if !(cmp_admit(q, r, r.rows[parent], r.rows[child]) is .Less) { break }
+            r.rows.swap(parent, child)
+            child = parent
+        }
+        return
+    }
+    let next: u64 = r.retained - r.rows[0].bytes
+    if row.bytes > MAX_RETAINED - next { fail Error.ResourceLimit }
+    r.retained = next + row.bytes
+    r.rows[0] = move row
+    let at: u64 = 0
+    while at * 2 + 1 < n {
+        let child: u64 = at * 2 + 1
+        if child + 1 < n && cmp_admit(q, r, r.rows[child], r.rows[child + 1]) is .Less { child += 1 }
+        if !(cmp_admit(q, r, r.rows[at], r.rows[child]) is .Less) { break }
+        r.rows.swap(at, child)
+        at = child
+    }
+}
+
+@inline
+priv fn order_term_cmp_coll(o: OrderKey, coll: Collation, x: Val, xbuf: Buf, y: OwnedVal) -> Ordering {
+    if x is .Int(xi) && y is .Int(yi) { return apply_dir(o.desc, xi.cmp(yi)) }
+    if order_nulls(o.nulls, o.desc, if val_is_null(x) { if owned_is_null(y) { .Both } else { .Left } } else if owned_is_null(y) { .Right } else { .Neither }) is .Some(ord) { return ord }
+    apply_dir(o.desc, compare_val_owned(x, xbuf, y, coll))
+}
+
+@inline
+priv fn beats_heap_top(q: Query, r: Results, row: RowView, ordinal: u64,
+                       mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    let worst = r.rows[0]
+    let has_keys = worst.keys.len() > 0
+    for i in 0..q.order.len() {
+        let o: OrderKey = q.order[i]
+        let v: Val = eval_expr(q, row, o.expr, mut tmp)?
+        let xbuf = row.buf(q, tmp)
+        let coll = r.order_colls[i]
+        let ord: Ordering = if has_keys {
+            order_term_cmp_coll(o, coll, v, xbuf, worst.keys[i])
+        } else {
+            let a = r.order_aliases[i]
+            if a >= 0 { order_term_cmp_coll(o, coll, v, xbuf, worst.vals[a.to_u64()]) }
+            else { order_term_cmp_coll(o, coll, v, xbuf, OwnedVal.Null) }
+        }
+        if ord is .Less { return true }
+        if ord is .Greater { return false }
+    }
+    ordinal < worst.ord
+}
+
+priv fn record_poison_err(mut errs: Vec<KeyErr>, mut retained: u64, move key: OwnedVal, err: Error) fails { Error } {
+    charge(mut retained, 48 + binding_bytes(key))?
+    errs.push(KeyErr { key: move key, err })
+}
+
+priv fn record_proj_err(mut r: Results, ncols: u64, ordinal: u64, move key: OwnedVal, kbytes: u64,
+                        err: Error, poison: bool, skippable: bool) fails { Error } {
+    if poison {
+        record_poison_err(mut r.poison_errs, mut r.retained, move key, err)?
+        return
+    }
+    let bytes: u64 = 80
+    charge(mut bytes, ncols * 32 + kbytes)?
+    let vals: Vec<OwnedVal> = Vec.with_capacity(ncols)
+    for _ in 0..(ncols - 1) { vals.push(OwnedVal.Null) }
+    vals.push(move key)
+    charge(mut r.retained, bytes + 24)?
+    r.row_errs.push(RowErr { ord: ordinal, err, skippable })
+    r.rows.push(OutRow { vals: move vals, keys: [], ord: ordinal, bytes })
+    if r.rows.len() > r.peak { r.peak = r.rows.len() }
+}
+
+/// Admit one row for a decorrelated scalar subquery, deferring runtime errors
+/// against the correlation key in the trailing projection column.
+priv fn project_deferred(q: Query, row: RowView, ordinal: u64, mut tmp: std.bytes.Bytes, mut r: Results) fails { Error } {
+    let tmp_mark: u64 = tmp.len()
+    let ncols: u64 = q.cols.len()
+    if ncols == 0 { fail Error.Corrupt }
+    let key_idx: u64 = ncols - 1
+    let kv: Val = eval_expr(q, row, q.cols[key_idx].expr, mut tmp)?
+    if val_is_null(kv) {
+        tmp.truncate(tmp_mark)
+        return
+    }
+    let kbuf: Buf = row.buf(q, tmp)
+    let kbytes: u64 = val_bytes(kv, kbuf).len
+    let key_owned: OwnedVal = owned_of(kv, kbuf)
+    tmp.truncate(tmp_mark)
+    let poison_mode: bool = q.order.len() > 0 || q.has_agg
+    if !q.has_agg && q.defer_filter is .Some(fe) {
+        let fres = try { predicate(q, row, fe, mut tmp)? }
+        tmp.truncate(tmp_mark)
+        match fres {
+            .Ok(.True) => (),
+            .Ok(_) => return,
+            .Err(err) => {
+                if !is_deferrable_sub_err(err) { fail err }
+                record_proj_err(mut r, ncols, ordinal, move key_owned, kbytes, err, poison_mode, false)?
+                return
+            }
+        }
+    }
+    let alias_all: bool = r.alias_all
+    let out: OutRow = OutRow {
+        vals: Vec.with_capacity(ncols),
+        keys: if alias_all { [] } else { Vec.with_capacity(q.order.len()) },
+        bytes: 80,
+        ord: ordinal,
+    }
+    if !alias_all {
+        for term in q.order {
+            let ores = try { eval_expr(q, row, term.expr, mut tmp)? }
+            let v: Val = match ores {
+                .Ok(v) => v,
+                .Err(err) => {
+                    tmp.truncate(tmp_mark)
+                    if !is_deferrable_sub_err(err) { fail err }
+                    record_proj_err(mut r, ncols, ordinal, move key_owned, kbytes, err, true, false)?
+                    return
+                }
+            }
+            let buf: Buf = row.buf(q, tmp)
+            charge(mut out.bytes, 32 + val_bytes(v, buf).len)?
+            out.keys.push(owned_of(v, buf))
+        }
+    }
+    if q.distinct { r.key_buf.clear() }
+    let data: u64 = 0
+    for j in 0..key_idx {
+        let ce: ExprId = q.cols[j].expr
+        let mult: u64 = if alias_all { r.col_mult[j] } else { 1u64 }
+        let pres = try { eval_proj_col(q, row, ce, mut tmp, mult, mut data, mut out.bytes)? }
+        let v: Val = match pres {
+            .Ok(pair) => pair.0,
+            .Err(err) => {
+                tmp.truncate(tmp_mark)
+                if !is_deferrable_sub_err(err) { fail err }
+                record_proj_err(mut r, ncols, ordinal, move key_owned, kbytes, err, poison_mode, !poison_mode)?
+                return
+            }
+        }
+        let buf: Buf = row.buf(q, tmp)
+        if q.distinct { append_key(v, buf, expr_coll(q, ce), mut r.key_buf) }
+        out.vals.push(owned_of(v, buf))
+    }
+    let kmult: u64 = if alias_all { r.col_mult[key_idx] } else { 1u64 }
+    account_proj_mult(q.stepped, kbytes, kmult, mut data, mut out.bytes)?
+    if q.distinct {
+        let key_slice: [u8] = match key_owned { .Text(s) => s.view_of(), .Blob(s) => s.view_of(), _ => b"" }
+        append_key(owned_ref(key_owned, 0, .Literals), Buf { row: b"", lits: key_slice, agg: b"" },
+                   expr_coll(q, q.cols[key_idx].expr), mut r.key_buf)
+    }
+    out.vals.push(move key_owned)
+    tmp.truncate(tmp_mark)
+    if q.distinct {
+        if (try r.distinct.index_of_slice(r.key_buf.view_of())).ok() is .Some { return }
+        charge(mut r.retained, r.key_buf.len() + 64)?
+        r.distinct.insert(own_bytes(r.key_buf.view_of()), 1)
+    }
+    admit(q, mut r, move out)?
+}
+
+/// One admission path for scan rows, groups and subquery results. Compare keys
+/// before copying wide projections. Equal keys retain input order even for DESC.
+priv fn project(q: Query, row: RowView, ordinal: u64, mut tmp: std.bytes.Bytes, mut r: Results) fails { Error } {
+    if r.alias_ready == 0 {
+        ensure_order_aliases(q, row.table, mut r)
+    }
+    if q.defer_key_err {
+        project_deferred(q, row, ordinal, mut tmp, mut r)?
+        return
+    }
+    let tmp_mark = tmp.len()
+    if !q.distinct && r.cap > 0 && r.rows.len() == r.cap {
+        if !beats_heap_top(q, r, row, ordinal, mut tmp)? { return }
+        tmp.truncate(tmp_mark)
+    }
+    let alias_all = r.alias_all
+    let out: OutRow = OutRow {
+        vals: [],
+        keys: if alias_all { [] } else { Vec.with_capacity(q.order.len()) },
+        bytes: 80,
+        ord: ordinal,
+    }
+    let loses: bool = false
+    if alias_all {
+        // Aliased ORDER BY terms are charged from their projected column values
+        // below without re-evaluating them. DISTINCT owns the first representative
+        // even if its sort key loses the heap comparison.
+        if q.distinct && r.cap > 0 && r.rows.len() == r.cap {
+            loses = !beats_heap_top(q, r, row, ordinal, mut tmp)?
+            tmp.truncate(tmp_mark)
+        }
+    } else {
+        for term in q.order {
+            let v: Val = eval_expr(q, row, term.expr, mut tmp)?
+            let buf: Buf = row.buf(q, tmp)
+            charge(mut out.bytes, 32 + val_bytes(v, buf).len)?
+            out.keys.push(owned_of(v, buf))
+        }
+        loses = r.cap > 0 && r.rows.len() == r.cap && !(cmp_admit(q, r, out, r.rows[0]) is .Less)
+    }
+    if loses && !q.distinct { return }
+    if !loses { out.vals.reserve(q.cols.len()) }
+    if q.distinct { r.key_buf.clear() }
+    let data = 0u64
+    for j in 0..q.cols.len() {
+        let ce = q.cols[j].expr
+        let mult = if alias_all { r.col_mult[j] } else { 1u64 }
+        let (v, _) = eval_proj_col(q, row, ce, mut tmp, mult, mut data, mut out.bytes)?
+        let buf: Buf = row.buf(q, tmp)
+        if q.distinct { append_key(v, buf, expr_coll(q, ce), mut r.key_buf) }
+        if !loses { out.vals.push(owned_of(v, buf)) }
+    }
+    if q.distinct {
+        if (try r.distinct.index_of_slice(r.key_buf.view_of())).ok() is .Some { return }
+        charge(mut r.retained, r.key_buf.len() + 64)?
+        r.distinct.insert(own_bytes(r.key_buf.view_of()), 1)
+    }
+    if !loses { admit(q, mut r, move out)? }
+}

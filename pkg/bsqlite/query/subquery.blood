@@ -1,0 +1,998 @@
+namespace bsqlite
+
+/// Uncorrelated membership, correlated self-key membership and the safe
+/// equi-correlated subset share a statement-local lookup. NULL in a set only
+/// affects IN; EXISTS and the self-key boolean test are Boolean.
+@derive(Copy)
+priv enum TestKind {
+    In(bool),
+    SelfIn(bool),
+    Exists(bool),
+    Scalar(Val, u64),
+    /// Inline row-value comparison: `lhs[0..w]` op `rhs[0..w]` in `q.args`.
+    RowListCmp(u8),
+    /// Inline row-value `[NOT] BETWEEN`: `a`, `lo`, `hi` in `q.args`.
+    RowListBetween(bool),
+    /// Inline row-value `[NOT] IN ((...), ...)`: `probe[0..w]` then `rows` tuples.
+    RowListIn(bool, u32),
+    /// Row-value simple `CASE (a...) WHEN (w...) THEN t ... ELSE e END`.
+    RowCase(u32),
+    /// Uncorrelated row-value comparison against a subquery row (`op`, `swapped`).
+    RowSubCmp(u8, bool),
+    /// Uncorrelated row-value `[NOT] IN` against a subquery relation.
+    RowSubIn(bool),
+    /// Uncorrelated subquery row `[NOT] BETWEEN (lo...) AND (hi...)`.
+    RowSubBetween(bool),
+    /// Uncorrelated subquery row `CASE (SELECT ...) WHEN (w...) THEN t ... ELSE e END`.
+    RowSubCase(u32),
+    /// Correlated single-key equi-joined multi-column scalar subquery (`op`, `swapped`, `offset`).
+    RowScalar(u8, bool, u64),
+    /// Held 0-or-1 row from LHS subquery of a `(SELECT ...) OP/IN (SELECT ...)` pair.
+    RowHold,
+    /// Runtime error from an uncorrelated scalar subquery deferred until evaluated.
+    DeferredErr(Error),
+}
+
+@derive(Copy)
+priv enum KeyCoercion { Direct, Number, Text }
+
+@derive(Copy)
+priv enum RowAffMode { Side, Combined }
+
+/// SQLite distinguishes value evaluation from conditional jump evaluation for
+/// `BETWEEN` (eager upper bound in value context; skip on FALSE or matching NULL
+/// in conditional context).
+@derive(Copy, Eq)
+priv enum BetweenMode { Value, CondTrue, CondFalse }
+
+/// Three-state explicit collation separating `EP_Collate` from a concrete sequence.
+@derive(Copy, Eq)
+priv enum ExprCollate { None, Unspecified, Seq(Collation) }
+
+/// Natural storage category used to combine compound/VALUES column affinities.
+@derive(Copy, Eq)
+priv enum ColAffKind { Unknown, AnyNull, Text, Num, Blob }
+
+/// How a multi-row `VALUES` clause partitioned under SQLite's greedy plain-run
+/// merging (`SCAN k-ROW VALUES CLAUSE`, `k >= 2`): `SingleRun` merges every row,
+/// `MultiArm` leaves multiple arms ending in a single constant row, and
+/// `MultiArmTailRun` leaves multiple arms ending in a merged plain run.
+@derive(Copy, Eq)
+priv enum ValuesShape { None, SingleRun, MultiArm, MultiArmTailRun }
+
+@derive(Copy)
+priv struct SetTest { priv probe: ExprId, priv id: u32, priv kind: TestKind }
+
+/// A set for strictly INTEGER membership subqueries (IN / SelfIn / Exists):
+/// a bitset over `min..=min + span` when that is no larger than the table,
+/// else open addressing. `occ` stores 0 (empty) or 1 (occupied) so every
+/// `i64` including `MIN`/`MAX` fits without a sentinel value.
+priv struct IntSet {
+    priv bits: Vec<u64> = [],
+    priv min: i64 = 0,
+    priv span: u64 = 0,
+    priv keys: Vec<i64> = [],
+    priv occ: Vec<u8> = [],
+    priv mask: u64 = 0,
+    priv len: u64 = 0,
+    priv active: bool = false,
+    priv hash_key: std.crypto.SipKey = default_hash_key(),
+}
+
+/// High-bit tag in `Membership.index` values pointing into `Membership.errs`.
+priv const SET_ERR_BIT: u64 = 1u64 << 63
+
+@derive(Copy)
+priv struct SetRowErr {
+    priv row: u64,
+    priv err: Error,
+    priv skippable: bool,
+}
+
+struct Membership {
+    keys: Vec<Val>,
+    payload: Vec<Val>,
+    errs: Vec<Error> = [],
+    priv row_errs: Vec<SetRowErr> = [],
+    poison_keys: Vec<Val> = [],
+    poison_errs: Vec<Error> = [],
+    index: std.SecureMap<Vec<u8>, u64>,
+    priv int_set: IntSet = IntSet {},
+    has_null: bool = false,
+    aff: Affinity,
+    coll: Collation,
+    coll_explicit: bool = false,
+    inner_first: bool,
+    priv probe_mode: KeyCoercion = .Direct,
+    width: u32 = 1,
+    probe_first: u32 = 0,
+    cols_aff: Vec<Affinity> = [],
+    cols_coll: Vec<Collation> = [],
+    cols_explicit: Vec<bool> = [],
+    compound_rhs: bool = false,
+    priv between_mode: BetweenMode = .Value,
+    null_rows: Vec<u32> = [],
+    hash_key: std.crypto.SipKey = default_hash_key(),
+}
+
+priv fn coercion(aff: Affinity, other: Affinity) -> KeyCoercion {
+    if numeric_affinity(aff) || numeric_affinity(other) { return .Number }
+    if (aff is .None && other is .Text) || (aff is .Text && other is .None) { return .Text }
+    .Direct
+}
+
+priv fn set_key_append(v: Val, mode: KeyCoercion, coll: Collation, buf: Buf, mut bytes: std.bytes.Bytes) {
+    if mode is .Number && is_text(v) {
+        if parse_numeric(val_bytes(v, buf), true) is .Some(n) {
+            push_key(n, buf, mut bytes)
+            return
+        }
+    }
+    if mode is .Text && is_num(v) {
+        // Render the number, encode its key after it, then slide the key down.
+        let start: u64 = bytes.len()
+        push_val(v, buf, mut bytes)
+        let n: u64 = bytes.len() - start
+        append_key_within(true, start, n, coll, mut bytes)
+        let key: u64 = bytes.len() - start - n
+        bytes.copy_within(start, start + n, key)
+        bytes.truncate(start + key)
+        return
+    }
+    append_key(v, buf, coll, mut bytes)
+}
+
+priv fn set_key(v: Val, mode: KeyCoercion, coll: Collation, buf: Buf, mut bytes: std.bytes.Bytes) {
+    bytes.clear()
+    set_key_append(v, mode, coll, buf, mut bytes)
+}
+
+/// The widest span a bitset covers: 65,536 integers in 8 KiB.
+priv const INT_SET_SPAN_MAX: u64 = 65_535
+
+@inline
+priv fn int_set_has(s: IntSet, key: i64) -> bool {
+    if s.len == 0 { return false }
+    if s.bits.len() > 0 {
+        let d = key.to_u64().wrapping_sub(s.min.to_u64())
+        return d <= s.span && (s.bits[d >> 6] >> (d & 63)) & 1 != 0
+    }
+    let slot: u64 = s.hash_key.hash13_le(key.to_u64(), 8u64) & s.mask
+    loop {
+        if s.occ[slot] == 0 { return false }
+        if s.keys[slot] == key { return true }
+        slot = (slot + 1) & s.mask
+    }
+}
+
+/// The exact INTEGER an equality probe can meet in an all-INTEGER key set, with
+/// numeric TEXT parsed only when the comparison applies numeric affinity.
+@inline
+priv fn int_probe_key(v: Val, numeric: bool, buf: Buf) -> Option<i64> {
+    match v {
+        .Null => .None
+        .Int(x) => .Some(x)
+        .Real(f) => bound_seek(.Real(f))
+        _ => {
+            if !numeric || !is_text(v) { return .None }
+            match parse_numeric(val_bytes(v, buf), true) {
+                .Some(.Int(x)) => .Some(x)
+                .Some(.Real(f)) => bound_seek(.Real(f))
+                _ => .None
+            }
+        }
+    }
+}
+
+priv fn try_build_int_set(keys: [Val], mut has_null: bool, mut retained: u64) -> Option<IntSet> {
+    try_build_int_set_with_key(keys, default_hash_key(), mut has_null, mut retained)
+}
+
+priv fn try_build_int_set_with_key(keys: [Val], hash_key: std.crypto.SipKey, mut has_null: bool, mut retained: u64) -> Option<IntSet> {
+    let n: u64 = keys.len
+    if n >= std.u32.MAX_U64 { return .None }
+    let count: u64 = 0
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    for i in 0..n {
+        match keys[i] {
+            .Null => has_null = true
+            .Int(x) => {
+                count += 1
+                lo = std.num.min(lo, x)
+                hi = std.num.max(hi, x)
+            }
+            _ => return .None
+        }
+    }
+    if count == 0 {
+        return .Some(IntSet { active: true, hash_key })
+    }
+    let cap: u64 = 16
+    let target: u64 = count * 2
+    while cap < target && cap < (1u64 << 30) { cap *= 2 }
+    // Wrapping keeps `hi - lo` exact across the sign boundary.
+    let span = hi.to_u64().wrapping_sub(lo.to_u64())
+    if span <= INT_SET_SPAN_MAX && ((span >> 6) + 1) * 8 <= cap * 9 {
+        let words = (span >> 6) + 1
+        if (try charge(mut retained, words * 8)) is .Err(_) { return .None }
+        let out = IntSet { bits: Vec.filled(words, 0u64), min: lo, span, active: true, hash_key }
+        for i in 0..n {
+            if keys[i] is .Int(x) {
+                let d = x.to_u64().wrapping_sub(lo.to_u64())
+                let bit = 1u64 << (d & 63)
+                if out.bits[d >> 6] & bit == 0 { out.len += 1 }
+                out.bits[d >> 6] = out.bits[d >> 6] | bit
+            }
+        }
+        return .Some(move out)
+    }
+    if cap <= count { return .None }
+    // A table that would break the budget yields to the generic key index.
+    if (try charge(mut retained, cap * 9)) is .Err(_) { return .None }
+    let out: IntSet = IntSet {
+        keys: Vec.filled(cap, 0i64),
+        occ: Vec.filled(cap, 0u8),
+        mask: cap - 1,
+        len: 0,
+        active: true,
+        hash_key,
+    }
+    for i in 0..n {
+        if keys[i] is .Int(x) {
+            let slot: u64 = hash_key.hash13_le(x.to_u64(), 8u64) & out.mask
+            loop {
+                if out.occ[slot] == 0 {
+                    out.occ[slot] = 1
+                    out.keys[slot] = x
+                    out.len += 1
+                    break
+                }
+                if out.keys[slot] == x { break }
+                slot = (slot + 1) & out.mask
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn index_set(f: ExprFacts, lookup: SetTest, lits: [u8], mut set: Membership, mut retained: u64) fails { Error } {
+    // A self-key membership compares its outer key with the inner projection.
+    // A differing lifted where-collation can only meet at BINARY, which keeps
+    // the selected inner rows exact under SQLite's membership rule.
+    let outer_coll: Collation = if f.ep_collate {
+        f.explicit ?? .Binary
+    } else if set.coll_explicit {
+        f.explicit ?? set.coll
+    } else {
+        f.explicit ?? (f.declared ?? set.coll)
+    }
+    let where_coll: Collation = if set.inner_first { set.coll } else { outer_coll }
+    let coll: Collation = if lookup.kind is .SelfIn && where_coll != outer_coll { .Binary } else { where_coll }
+    let is_scalar: bool = lookup.kind is .Scalar | .RowScalar
+    if is_scalar {
+        // Grouping by the inner key is legal only when its equality
+        // classes coincide with the equality used by the correlation.
+        if coll != set.coll || (f.aff != set.aff && !(numeric_affinity(f.aff) && numeric_affinity(set.aff))) {
+            fail Error.Unsupported
+        }
+    }
+    set.coll = coll
+    set.probe_mode = coercion(f.aff, set.aff)
+    let key_mode: KeyCoercion = coercion(set.aff, f.aff)
+    if !is_scalar && (coll is .Binary) && !(key_mode is .Text) && !(set.probe_mode is .Text) {
+        let null_seen: bool = set.has_null
+        if try_build_int_set_with_key(set.keys.view_of(), set.hash_key, mut null_seen, mut retained) is .Some(iset) {
+            set.has_null = null_seen
+            set.int_set = move iset
+            set.keys.clear()
+            return
+        }
+    }
+    if set.index.len() != 0 { fail Error.Corrupt }
+    set.index = std.SecureMap.with_key<Vec<u8>, u64>(set.hash_key)
+    let buf: Buf = Buf { row: b"", lits, agg: b"" }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    // A scalar OFFSET is per outer equality class. The first entry for
+    // each key uses the payload length as a miss until its offset is met.
+    let skip = match lookup.kind { .Scalar(_, n) | .RowScalar(_, _, n) => n, _ => 0u64 }
+    let pending: Vec<u64> = []
+    for p in 0..set.poison_keys.len() {
+        let v: Val = set.poison_keys[p]
+        if v is .Null { continue }
+        set_key(v, key_mode, coll, buf, mut bytes)
+        if (try set.index.index_of_slice(bytes.view_of())) is .Ok { continue }
+        charge(mut retained, bytes.len() + 80)?
+        let ei: u64 = set.errs.len()
+        set.errs.push(set.poison_errs[p])
+        if skip != 0 {
+            charge(mut retained, 8)?
+            pending.push(0)
+        }
+        set.index.insert(own_bytes(bytes.view_of()), SET_ERR_BIT | ei)
+    }
+    set.poison_keys.clear()
+    set.poison_errs.clear()
+    let ei_cur: u64 = 0
+    for i in 0..set.keys.len() {
+        let rerr: Option<SetRowErr> = if ei_cur < set.row_errs.len() && set.row_errs[ei_cur].row == i {
+            let re = set.row_errs[ei_cur]
+            ei_cur += 1
+            .Some(re)
+        } else { .None }
+        let v: Val = set.keys[i]
+        if v is .Null { set.has_null = true; continue }
+        set_key(v, key_mode, coll, buf, mut bytes)
+        if (try set.index.index_of_slice(bytes.view_of())) is .Ok(at) {
+            if skip != 0 && pending[at] != 0 {
+                if rerr is .Some(re) && !re.skippable {
+                    charge(mut retained, 16)?
+                    let ei: u64 = set.errs.len()
+                    set.errs.push(re.err)
+                    pending[at] = 0
+                    let values = set.index.values_view_mut()
+                    values[at] = SET_ERR_BIT | ei
+                } else {
+                    pending[at] -= 1
+                    if pending[at] == 0 {
+                        let values = set.index.values_view_mut()
+                        if values[at] != set.payload.len() { fail Error.Corrupt }
+                        if rerr is .Some(re) {
+                            charge(mut retained, 16)?
+                            let ei: u64 = set.errs.len()
+                            set.errs.push(re.err)
+                            values[at] = SET_ERR_BIT | ei
+                        } else {
+                            values[at] = i
+                        }
+                    }
+                }
+            }
+        } else {
+            charge(mut retained, bytes.len() + 64)?
+            if rerr is .Some(re) && (skip == 0 || !re.skippable) {
+                charge(mut retained, 16)?
+                let ei: u64 = set.errs.len()
+                set.errs.push(re.err)
+                if skip != 0 {
+                    charge(mut retained, 8)?
+                    pending.push(0)
+                }
+                set.index.insert(own_bytes(bytes.view_of()), SET_ERR_BIT | ei)
+            } else if skip == 0 {
+                set.index.insert(own_bytes(bytes.view_of()), i)
+            } else {
+                charge(mut retained, 8)?
+                pending.push(skip)
+                set.index.insert(own_bytes(bytes.view_of()), set.payload.len())
+            }
+        }
+    }
+    set.keys.clear()
+    set.row_errs.clear()
+}
+
+/// Looks up a probe whose TEXT or BLOB bytes live at `tmp[lo..lo + n]`, encoding
+/// its key after `mark` without copying the probe out of scratch.
+priv fn lookup_tmp_bytes(set: Membership, lo: u64, n: u64, is_txt: bool, mark: u64, mut tmp: std.bytes.Bytes) -> Option<u64> {
+    let parsed: Option<Val> = if is_txt && set.probe_mode is .Number { parse_numeric(tmp.view_range(lo, lo + n), true) } else { .None }
+    if parsed is .Some(num) {
+        push_key(num, Buf { row: b"", lits: b"", agg: b"" }, mut tmp)
+    } else {
+        append_key_within(is_txt, lo, n, set.coll, mut tmp)
+    }
+    (try set.index.index_of_slice(tmp.view_range(mark, tmp.len()))).ok()
+}
+
+/// Where an integer set holds probe `v`: presence only, at position 0.
+@inline
+priv fn int_set_pos(set: Membership, v: Val, buf: Buf) -> Option<u64> {
+    let .Some(k) = int_probe_key(v, set.probe_mode is .Number, buf) else { return .None }
+    if int_set_has(set.int_set, k) { .Some(0) } else { .None }
+}
+
+priv fn eval_set(q: Query, row: RowView, lookup: SetTest, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    if lookup.kind is .DeferredErr(err) { fail err }
+    let set: Membership = q.sets[lookup.id]
+    if !(lookup.kind is .In | .SelfIn | .Exists | .Scalar) {
+        return eval_row_set(q, row, set, lookup, mut tmp)?
+    }
+    let v: Val = eval_expr(q, row, lookup.probe, mut tmp)?
+    let pos: Option<u64> = .None
+    if !(v is .Null) {
+        if set.int_set.active {
+            pos = int_set_pos(set, v, row.buf(q, tmp))
+        } else {
+            let mark: u64 = tmp.len()
+            pos = match v {
+                .AggText { off, len } | .JsonText { off, len } => {
+                    lookup_tmp_bytes(set, off.to_u64(), len.to_u64(), true, mark, mut tmp)
+                }
+                .AggBlob { off, len } => {
+                    lookup_tmp_bytes(set, off.to_u64(), len.to_u64(), false, mark, mut tmp)
+                }
+                _ => {
+                    set_key_append(v, set.probe_mode, set.coll, Buf { row: row.payload, lits: q.lits.view_of(), agg: b"" }, mut tmp)
+                    (try set.index.index_of_slice(tmp.view_range(mark, tmp.len()))).ok()
+                }
+            }
+            tmp.truncate(mark)
+        }
+    }
+    if lookup.kind is .Scalar && pos is .Some(i) && !set.int_set.active {
+        let at: u64 = set.index.values_view()[i]
+        if at >= SET_ERR_BIT { fail set.errs[at - SET_ERR_BIT] }
+    }
+    set_truth(set, lookup.kind, v, pos)
+}
+
+/// The value of a membership test whose probe `v` the set holds at `pos`.
+@inline
+priv fn set_truth(set: Membership, kind: TestKind, v: Val, pos: Option<u64>) -> Val {
+    let count: u64 = if set.int_set.active { set.int_set.len } else { set.index.len() }
+    match kind {
+        .Exists(negated) | .SelfIn(negated) => truth_int((pos is .Some) != negated),
+        .Scalar(fallback, _) => {
+            if pos is .Some(i) {
+                let at = set.index.values_view()[i]
+                if at < set.payload.len() { return set.payload[at] }
+            }
+            fallback
+        }
+        .In(negated) => {
+            if pos is .Some { return truth_int(!negated) }
+            if set.has_null || (v is .Null && count > 0) { return Val.Null }
+            truth_int(negated)
+        }
+        _ => Val.Null,
+    }
+}
+
+@derive(Copy)
+priv struct Correlation {
+    priv comparison: ExprId,
+    priv outer: ExprId,
+    priv inner: ExprId,
+    priv inner_first: bool,
+    priv kind: TestKind,
+}
+
+priv fn find_correlation(parent: Query, child: Query, e: ExprId, depth: u32) -> Option<Correlation> {
+    if depth >= MAX_EXPR_DEPTH { return .None }
+    let kind: ExprKind = child.exprs[e.raw].kind
+    if kind is .And(a, b) {
+        if find_correlation(parent, child, a, depth + 1) is .Some(c) { return .Some(c) }
+        return find_correlation(parent, child, b, depth + 1)
+    }
+    let .Bin(op) = kind else { return .None }
+    if op.op != CMP_EQ { return .None }
+    let a: ExprNode = child.exprs[op.lhs.raw]
+    let b: ExprNode = child.exprs[op.rhs.raw]
+    if !(a.kind is .Name) || !(b.kind is .Name) || a.collate is .Some || b.collate is .Some { return .None }
+    let .Some(qa) = a.qualifier else { return .None }
+    let .Some(qb) = b.qualifier else { return .None }
+    let first: str = span_str(child.lits.view_of(), qa)
+    let second: str = span_str(child.lits.view_of(), qb)
+    let inner_first: bool = qualifier_matches(child.sources[0], first)
+    if qualifier_matches(child.sources[0], second) == inner_first { return .None }
+    let outside: str = if inner_first { second } else { first }
+    for source in parent.sources {
+        if qualifier_matches(source, outside) {
+            return .Some(Correlation {
+                comparison: e, inner: if inner_first { op.lhs } else { op.rhs },
+                outer: if inner_first { op.rhs } else { op.lhs }, inner_first, kind: TestKind.Exists(false),
+            })
+        }
+    }
+    .None
+}
+
+priv fn same_inner_col(child: Query, proj_id: ExprId, inner_id: ExprId) -> bool {
+    let proj: ExprNode = child.exprs[proj_id.raw]
+    let inner: ExprNode = child.exprs[inner_id.raw]
+    if proj.collate is .Some || inner.collate is .Some { return false }
+    let .Name(ps) = proj.kind else { return false }
+    let .Name(ispan) = inner.kind else { return false }
+    if !name_eq(span_str(child.lits.view_of(), ps), span_str(child.lits.view_of(), ispan)) { return false }
+    if proj.qualifier is .Some(pq) {
+        if !qualifier_matches(child.sources[0], span_str(child.lits.view_of(), pq)) { return false }
+    }
+    true
+}
+
+priv fn same_outer_col(parent: Query, lhs_id: ExprId, child: Query, outer_id: ExprId) -> bool {
+    let lhs: ExprNode = parent.exprs[lhs_id.raw]
+    let outer: ExprNode = child.exprs[outer_id.raw]
+    if lhs.collate is .Some || outer.collate is .Some { return false }
+    let .Name(ls) = lhs.kind else { return false }
+    let .Name(os) = outer.kind else { return false }
+    let .Some(oq) = outer.qualifier else { return false }
+    if !name_eq(span_str(parent.lits.view_of(), ls), span_str(child.lits.view_of(), os)) { return false }
+    let out_qual: str = span_str(child.lits.view_of(), oq)
+    if lhs.qualifier is .Some(lq) {
+        return name_eq(span_str(parent.lits.view_of(), lq), out_qual)
+    }
+    parent.sources.len() == 1 && qualifier_matches(parent.sources[0], out_qual)
+}
+
+priv fn trigger_outer_covers_parent_refs(parent: Query, child: Query, outer: OuterScope) -> bool {
+    for node in child.exprs {
+        if node.kind is .Name(nspan) && node.qualifier is .Some(qa) {
+            let qname: str = span_str(child.lits.view_of(), qa)
+            let in_child: bool = for cs in child.sources {
+                if qualifier_matches(cs, qname) { break true }
+            } else { false }
+            if !in_child {
+                let in_parent: bool = for ps in parent.sources {
+                    if qualifier_matches(ps, qname) { break true }
+                } else { false }
+                if in_parent {
+                    let name: str = span_str(child.lits.view_of(), nspan)
+                    if node.in_main || !name_eq(qname, outer.name) || !outer_has_name(outer, name) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn references_outer(parent: Query, child: Query) -> bool {
+    for node in child.exprs {
+        if node.kind is .Name && node.qualifier is .Some(qa) {
+            let qname: str = span_str(child.lits.view_of(), qa)
+            let in_child: bool = for cs in child.sources {
+                if qualifier_matches(cs, qname) { break true }
+            } else { false }
+            if !in_child {
+                for ps in parent.sources {
+                    if qualifier_matches(ps, qname) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Lift one qualified equality from the inner WHERE. EXISTS becomes a set
+/// lookup. A single aggregate becomes a GROUP BY with the correct empty-set
+/// fallback; a single non-aggregate projection retains the first row per key.
+priv fn decorrelate(mut q: Query, probe: ExprId, how: SubqueryKind, s: Schema, mut child: Query) -> Option<Correlation> {
+    let row_sub: Option<u64> = find_sub_by_probe(q, probe)
+    let is_row_scalar: bool = false
+    let is_row_any: bool = false
+    let want_cols: u64 = 0
+    let row_op: u8 = 0
+    let row_swapped: bool = false
+    let is_row_pair_single: bool = false
+    if row_sub is .Some(si) {
+        let sub = q.subqueries[si]
+        if sub.row_pair == 1 || (sub.row_pair == 2 && sub.row_op != 0) {
+            is_row_pair_single = true
+            is_row_any = true
+        } else if sub.row_pair == 2 {
+            return .None
+        } else if sub.row_count >= 2 {
+            is_row_any = true
+            if sub.row_op != 0 {
+                is_row_scalar = true
+                want_cols = sub.row_count.to_u64()
+                row_op = sub.row_op
+                row_swapped = sub.row_swapped
+            } else {
+                return .None
+            }
+        }
+    }
+    if is_row_pair_single {
+        clamp_single_row(mut child)
+        return .None
+    }
+    let scalar_like: bool = (how is .ScalarValue) || is_row_scalar
+    let cap_single: bool = is_row_scalar && child.limit != .Some(0)
+    if child.offset != 0 && (!scalar_like || child.agg_args.len() != 0 || child.distinct) {
+        if cap_single { clamp_single_row(mut child) }
+        return .None
+    }
+    if (((how is .Exists) || scalar_like) && child.bad_limit_zero) ||
+       child.arms.len() != 0 || child.sources.len() != 1 ||
+       child.group_by.len() != 0 || child.having is .Some || has_win(child) {
+        if cap_single { clamp_single_row(mut child) }
+        return .None
+    }
+    let .Some(filter) = child.filter else {
+        if cap_single { clamp_single_row(mut child) }
+        return .None
+    }
+    let .Some(c) = find_correlation(q, child, filter, 0) else {
+        if cap_single { clamp_single_row(mut child) }
+        return .None
+    }
+    let grouped_agg: bool = false
+    let kind: TestKind = if how is .Exists && child.agg_args.len() == 0 && child.limit is .None {
+        TestKind.Exists(false)
+    } else if how is .ScalarValue && child.cols.len() == 1 && child.agg_args.len() == 1 &&
+        child.limit is .None && child.order.len() == 0 && !child.distinct {
+        if !(child.exprs[child.cols[0].expr.raw].kind is .Agg) { return .None }
+        let fallback: Val = match child.agg_args[0].func {
+            .Count => Val.Int(0), .Total => Val.Real(0.0), .Avg | .Min | .Max | .Sum | .Concat => Val.Null,
+        }
+        grouped_agg = true
+        TestKind.Scalar(fallback, 0)
+    } else if how is .ScalarValue && child.cols.len() == 1 && child.agg_args.len() == 0 {
+        // LIMIT 0 suppresses all evaluations, including projection errors.
+        // Otherwise each outer row wants at most one value after its skip.
+        let offset = child.offset
+        child.offset = 0
+        if child.limit != .Some(0) { child.limit = .None }
+        TestKind.Scalar(Val.Null, offset)
+    } else if is_row_scalar && row_op >= CMP_EQ && row_op <= CMP_IS_NOT && child.agg_args.len() == 0 &&
+        (child.cols.len() == want_cols || child_has_star(child)) &&
+        (child.limit == .Some(0) || !child_proj_may_fail(child, s)) {
+        let offset = child.offset
+        child.offset = 0
+        if child.limit != .Some(0) { child.limit = .None }
+        TestKind.RowScalar(row_op, row_swapped, offset)
+    } else if !is_row_any && how is .Membership(lhs, negated) && child.cols.len() == 1 && child.agg_args.len() == 0 &&
+        child.limit is .None && !child.distinct && same_inner_col(child, child.cols[0].expr, c.inner) &&
+        same_outer_col(q, lhs, child, c.outer) {
+        TestKind.SelfIn(negated)
+    } else {
+        if cap_single { clamp_single_row(mut child) }
+        return .None
+    }
+    let outer: ExprNode = child.exprs[c.outer.raw]
+    let .Name(col) = outer.kind else { return .None }
+    let .Some(qualifier) = outer.qualifier else { return .None }
+    // Verify no second correlated outer reference exists elsewhere in child.
+    let saved_kind: ExprKind = child.exprs[c.outer.raw].kind
+    child.exprs[c.outer.raw].kind = ExprKind.Lit(Val.Null)
+    if references_outer(q, child) {
+        child.exprs[c.outer.raw].kind = saved_kind
+        if cap_single { clamp_single_row(mut child) }
+        return .None
+    }
+    let name: StrSpan = intern(mut q, span_str(child.lits.view_of(), col))
+    let src: StrSpan = intern(mut q, span_str(child.lits.view_of(), qualifier))
+    q.exprs[probe.raw].kind = ExprKind.Name(name)
+    q.exprs[probe.raw].qualifier = .Some(src)
+    q.exprs[probe.raw].in_main = outer.in_main
+    lift_sites(mut q, probe, child, c.outer)
+    child.exprs[c.comparison.raw].kind = ExprKind.Lit(Val.Int(1))
+    if (kind is .Scalar | .RowScalar) && child.limit != .Some(0) {
+        child.defer_key_err = true
+    }
+    // DISTINCT cannot change non-emptiness, and the projection below is the
+    // correlation key: keep it from deduplicating matching rows under the
+    // key's own collation.
+    if !(kind is .SelfIn) && child.limit != .Some(0) { child.bad_limit = .None }
+    if kind is .Exists { child.distinct = false }
+    if kind is .Exists | .SelfIn { child.cols.clear() }
+    else if grouped_agg {
+        child.group_by.push(c.inner)
+        child.group_ord.push(Ordinal { is_ord: false, n: 0, at: 0 })
+    }
+    child.cols.push(ProjCol { expr: c.inner, alias: .None, is_star: false })
+    let result: Correlation = c
+    result.kind = kind
+    .Some(result)
+}
+
+/// A single unqualified result name can resolve in the outer scope. E.g.
+/// `x IN (SELECT y FROM empty)` does not fail if only the outer table owns y.
+/// No value from the inner row is needed in this case, only its existence.
+/// Report `true` when `child` has zero or one main-table source with no missing
+/// local references, yet at least one unqualified name (absent from `child` and
+/// its aliases) resolves against a main-table source of `parent`.
+priv fn parent_has_column(parent: Query, name: str, s: Schema, env: Scope) -> bool {
+    for psrc in parent.sources {
+        if psrc.sql.len > 0 || (!psrc.in_main && lookup_cte(env, psrc.name) is .Some) { continue }
+        let .Some(pi) = s.table_index(psrc.name) else { continue }
+        let ptbl: Table = s.tables[pi]
+        for pc in ptbl.cols {
+            if name_eq(pc.name, name) { return true }
+        }
+        if !ptbl.without_rowid &&
+            (name_eq(name, "rowid") || name_eq(name, "_rowid_") || name_eq(name, "oid")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn table_has_col_or_rowid(tbl: Table, name: str) -> bool {
+    for c in tbl.cols {
+        if name_eq(c.name, name) { return true }
+    }
+    !tbl.without_rowid && (name_eq(name, "rowid") || name_eq(name, "_rowid_") || name_eq(name, "oid"))
+}
+
+priv fn is_base_table_source(src: Source, env: Scope) -> bool {
+    src.sql.len == 0 && (src.in_main || lookup_cte(env, src.name) is .None)
+}
+
+priv fn resolve_single_source_col(child: Query, s: Schema, table_idx: Option<u64>, derived: [ColSpec],
+                             name: str, qualifier: Option<StrSpan>, in_main: bool) -> bool fails { Error } {
+    if table_idx is .Some(cidx) {
+        let ctbl: Table = s.tables[cidx]
+        let ct: TableRef = TableRef { cols: ctbl.cols.view_of(), without_rowid: ctbl.without_rowid, root: ctbl.root, rowid_alias: ctbl.rowid_alias, generated: .Some(ctbl.generated.view_of()) }
+        return resolve_column(child, ct, name, qualifier, in_main)? is .Some
+    }
+    let ct: TableRef = TableRef { cols: derived, without_rowid: true, root: 0, rowid_alias: .None }
+    resolve_column(child, ct, name, qualifier, in_main)? is .Some
+}
+
+priv fn inspect_single_source(mut p: Pager, s: Schema, mut env: Scope, src: Source, depth: u64) -> Option<(Option<u64>, Vec<ColSpec>, bool)> needs { std.sys.Fs } {
+    if is_base_table_source(src, env) && s.table_index(src.name) is .Some(ci) {
+        return .Some((.Some(ci), [], true))
+    }
+    let .Some((dc, dm)) = describe_source_cols(mut p, s, mut env, src, depth) else { return .None }
+    .Some((.None, move dc, dm))
+}
+
+priv fn parent_has_alias(parent: Query, probe: ExprId, name: str) -> bool {
+    probe.raw.to_u64() >= parent.projected && !parent.exprs[probe.raw].no_alias &&
+        find_select_alias(parent.cols.view_of(), name) is .Some
+}
+
+priv fn is_rowid_alias(name: str) -> bool {
+    name_eq(name, "rowid") || name_eq(name, "_rowid_") || name_eq(name, "oid")
+}
+
+priv fn outer_scope_bytes(outer: OuterScope) -> u64 {
+    let total: u64 = 0
+    for v in outer.vals { total += binding_bytes(v) }
+    total
+}
+
+priv fn charge_clone_outer(mut retained: u64, src: Option<OuterScope>, depth: u64) -> Option<(OuterScope, u64)> fails { Error } {
+    let .Some(o) = src else { return .None }
+    if depth > 16 { fail Error.ResourceLimit }
+    let ob: u64 = outer_scope_bytes(o)
+    if ob > 0 { charge(mut retained, ob)? }
+    .Some((o.clone(), ob))
+}
+
+priv fn outer_has_name(outer: OuterScope, name: str) -> bool {
+    for oi in 0..outer.cols.len() {
+        if name_eq(outer.cols[oi].name, name) { return true }
+    }
+    !outer.without_rowid && is_rowid_alias(name)
+}
+
+priv fn parent_shadows_outer(mut p: Pager, parent: Query, probe: ExprId, s: Schema, mut env: Scope,
+                        depth: u64, outer: OuterScope) -> bool needs { std.sys.Fs } {
+    // In SQLite resolve.c, trigger NEW./OLD. binds before any enclosing SELECT's FROM clause.
+    if outer.require_qualifier { return false }
+    for oi in 0..outer.cols.len() {
+        if parent_has_alias(parent, probe, outer.cols[oi].name) { return true }
+    }
+    if !outer.without_rowid && (parent_has_alias(parent, probe, "rowid") ||
+        parent_has_alias(parent, probe, "_rowid_") || parent_has_alias(parent, probe, "oid")) {
+        return true
+    }
+    for si in 0..parent.sources.len() {
+        let src: Source = parent.sources[si].clone()
+        if is_base_table_source(src, env) && s.table_index(src.name) is .Some(ci) {
+            let tbl: Table = s.tables[ci]
+            if !tbl.without_rowid &&
+                (outer_has_name(outer, "rowid") || outer_has_name(outer, "_rowid_") || outer_has_name(outer, "oid")) {
+                return true
+            }
+            for ti in 0..tbl.cols.len() {
+                if outer_has_name(outer, tbl.cols[ti].name) { return true }
+            }
+            continue
+        }
+        let .Some((dc, _)) = describe_source_cols(mut p, s, mut env, src, depth) else { return true }
+        for ci in 0..dc.len() {
+            if dc[ci].visibility is .Rowid &&
+                (outer_has_name(outer, "rowid") || outer_has_name(outer, "_rowid_") || outer_has_name(outer, "oid")) {
+                return true
+            }
+            if outer_has_name(outer, dc[ci].name) { return true }
+        }
+    }
+    false
+}
+
+priv fn has_unqualified_outer_ref(mut p: Pager, parent: Query, probe: ExprId, mut child: Query, s: Schema, mut env: Scope,
+                             depth: u64, lifted_alias: Option<str>) -> bool needs { std.sys.Fs } fails { Error } {
+    let has_alias_scope: bool = probe.raw.to_u64() >= parent.projected && !parent.exprs[probe.raw].no_alias && parent.cols.len() > 0
+    if (parent.sources.len() == 0 && !has_alias_scope) || child.sources.len() > 1 || child.arms.len() > 0 ||
+        child.ctes.len() > 0 || child.value_rows.len() > 0 { return false }
+    let has_local: bool = child.sources.len() == 1
+    let table_idx: Option<u64> = .None
+    let derived_cols: Vec<ColSpec> = []
+    let saved_main: bool = false
+    if has_local {
+        saved_main = child.sources[0].is_main_table
+        let .Some((ti, dc, dm)) = inspect_single_source(mut p, s, mut env, child.sources[0], depth) else { return false }
+        table_idx = ti
+        derived_cols = move dc
+        child.sources[0].is_main_table = dm
+    }
+    defer { if has_local { child.sources[0].is_main_table = saved_main } }
+    let saw_outer: bool = false
+    let bad: bool = for i in 0..child.exprs.len() {
+        let node: ExprNode = child.exprs[i]
+        let .Name(span) = node.kind else { continue }
+        let name: str = span_str(child.lits.view_of(), span)
+        if node.qualifier is .Some(qs) {
+            let qname: str = span_str(child.lits.view_of(), qs)
+            if has_local && qualifier_matches(child.sources[0], qname) &&
+                resolve_single_source_col(child, s, table_idx, derived_cols.view_of(), name, node.qualifier, node.in_main)? {
+                continue
+            }
+            let in_parent_qual: bool = for psrc in parent.sources {
+                if qualifier_matches(psrc, qname) { break true }
+            } else { false }
+            if !in_parent_qual && !(env.outer is .Some(o) && !(o.require_qualifier && node.in_main) && name_eq(o.name, qname) && outer_has_name(o, name)) {
+                break true
+            }
+            continue
+        }
+        if has_local && resolve_single_source_col(child, s, table_idx, derived_cols.view_of(), name, .None, node.in_main)? {
+            continue
+        }
+        if i >= child.projected && !node.no_alias && !node.in_main && find_select_alias(child.cols.view_of(), name) is .Some {
+            if lifted_alias is .Some(la) && name_eq(la, name) { saw_outer = true }
+            continue
+        }
+        if parent_has_column(parent, name, s, env) || (!node.in_main && parent_has_alias(parent, probe, name)) {
+            saw_outer = true
+            continue
+        }
+        if env.outer is .Some(o) && !o.require_qualifier && outer_has_name(o, name) { continue }
+        if !node.in_main && (node.hint & EXPR_HINT_QUOTED) == 0 && is_truth_name(name) { continue }
+        break true
+    } else { false }
+    !bad && saw_outer
+}
+
+@derive(Copy)
+priv enum OuterTruthCols { TrueOnly, FalseOnly, Both }
+
+priv fn outer_truth_matches(mask: OuterTruthCols, name: str) -> bool {
+    match mask {
+        .TrueOnly => name_eq(name, "true"),
+        .FalseOnly => name_eq(name, "false"),
+        .Both => name_eq(name, "true") || name_eq(name, "false"),
+    }
+}
+
+priv fn is_child_cte(outer_ctes: [CommonTable], inner_ctes: [CommonTable], src: Source) -> bool {
+    if src.in_main || src.sql.len > 0 { return false }
+    for cte in outer_ctes {
+        if name_eq(cte.name, src.name) { return true }
+    }
+    for cte in inner_ctes {
+        if name_eq(cte.name, src.name) { return true }
+    }
+    false
+}
+
+priv fn sources_have_truth_col(sources: [Source], s: Schema, env: Scope, outer_ctes: [CommonTable], inner_ctes: [CommonTable], name: str) -> bool {
+    for cs in sources {
+        if is_base_table_source(cs, env) && !is_child_cte(outer_ctes, inner_ctes, cs) {
+            if s.table_index(cs.name) is .Some(ci) && table_has_col_or_rowid(s.tables[ci], name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Guard multi-source, compound, CTE, derived, nested, or VALUES subqueries against
+/// silently turning an unqualified `true`/`false` column reference to `parent` into a literal.
+priv fn query_uses_outer_truth(child: Query, s: Schema, mut env: Scope, ctes: [CommonTable], mask: OuterTruthCols, depth: u64, nested_only: bool) -> bool fails { Error } {
+    if depth > 16 { return true }
+    let saved_frag: u64 = env.fragments.len()
+    defer { env.fragments.truncate(saved_frag) }
+    let all_ctes: Vec<CommonTable> = []
+    let has_all: bool = child.ctes.len() > 0
+    if has_all {
+        for c in ctes { all_ctes.push(c.clone()) }
+        for c in child.ctes { all_ctes.push(c.clone()) }
+    }
+    for ci in 0..child.ctes.len() {
+        let csql: str = child.ctes[ci].sql
+        let cbase: Option<u64> = child.ctes[ci].base
+        if (try { child_query(mut env, csql, cbase)? }) is .Ok(cq) {
+            let hit: bool = if has_all {
+                query_uses_outer_truth(cq, s, mut env, all_ctes.view_of(), mask, depth + 1, false)?
+            } else {
+                query_uses_outer_truth(cq, s, mut env, ctes, mask, depth + 1, false)?
+            }
+            if hit { return true }
+        }
+    }
+    if child.arms.len() > 0 {
+        for ai in 0..child.arms.len() {
+            let asql: str = child.arms[ai].sql
+            let abase: Option<u64> = child.arms[ai].base
+            if (try { child_query(mut env, asql, abase)? }) is .Ok(aq) {
+                let hit: bool = if has_all {
+                    query_uses_outer_truth(aq, s, mut env, all_ctes.view_of(), mask, depth + 1, false)?
+                } else {
+                    query_uses_outer_truth(aq, s, mut env, ctes, mask, depth + 1, false)?
+                }
+                if hit { return true }
+            }
+        }
+        return false
+    }
+    let local_true: bool = sources_have_truth_col(child.sources.view_of(), s, env, ctes, child.ctes.view_of(), "true")
+    let local_false: bool = sources_have_truth_col(child.sources.view_of(), s, env, ctes, child.ctes.view_of(), "false")
+    if !nested_only {
+        for i in 0..child.exprs.len() {
+            let node: ExprNode = child.exprs[i]
+            let .Name(span) = node.kind else { continue }
+            if node.qualifier is .Some || node.in_main || (node.hint & EXPR_HINT_QUOTED) != 0 { continue }
+            let name: str = span_str(child.lits.view_of(), span)
+            if !outer_truth_matches(mask, name) { continue }
+            if i >= child.projected && !node.no_alias && find_select_alias(child.cols.view_of(), name) is .Some { continue }
+            if name_eq(name, "true") && local_true { continue }
+            if name_eq(name, "false") && local_false { continue }
+            return true
+        }
+    }
+    for si in 0..child.sources.len() {
+        let ssql: str = child.sources[si].sql
+        if ssql.len > 0 {
+            let sbase: Option<u64> = child.sources[si].base
+            if (try { child_query(mut env, ssql, sbase)? }) is .Ok(sq) {
+                let hit: bool = if has_all {
+                    query_uses_outer_truth(sq, s, mut env, all_ctes.view_of(), mask, depth + 1, false)?
+                } else {
+                    query_uses_outer_truth(sq, s, mut env, ctes, mask, depth + 1, false)?
+                }
+                if hit { return true }
+            }
+            continue
+        }
+        if child.sources[si].in_main || is_child_cte(ctes, child.ctes.view_of(), child.sources[si]) { continue }
+        if lookup_cte(env, child.sources[si].name) is .Some(cid) {
+            let (csql, cbase, chead): (str, Option<u64>, CteId) = match env.bindings[cid.raw].state {
+                .Pending(body) | .Described(body) => (body.sql.clone(), body.base, body.head),
+                .Resolving | .Ready => return true,
+            }
+            let saved_vis = env.visible
+            env.visible = .Some(chead)
+            let hit_res = try {
+                if (try { child_query(mut env, csql, cbase)? }) is .Ok(cq) {
+                    query_uses_outer_truth(cq, s, mut env, [], mask, depth + 1, false)?
+                } else { false }
+            }
+            env.visible = saved_vis
+            match hit_res {
+                .Ok(hit) => if hit { return true },
+                .Err(e) => fail e,
+            }
+        }
+    }
+    if child.subqueries.len() > 0 {
+        let keep_true: bool = !local_true && (mask is .TrueOnly | .Both)
+        let keep_false: bool = !local_false && (mask is .FalseOnly | .Both)
+        let next_mask: Option<OuterTruthCols> = if keep_true && keep_false { .Some(.Both) }
+            else if keep_true { .Some(.TrueOnly) }
+            else if keep_false { .Some(.FalseOnly) }
+            else { .None }
+        if next_mask is .Some(sub_mask) {
+            for bi in 0..child.subqueries.len() {
+                let bsql: str = child.subqueries[bi].sql
+                let bbase: Option<u64> = child.subqueries[bi].base
+                if (try { child_query(mut env, bsql, bbase)? }) is .Ok(sq) {
+                    let hit: bool = if has_all {
+                        query_uses_outer_truth(sq, s, mut env, all_ctes.view_of(), sub_mask, depth + 1, false)?
+                    } else {
+                        query_uses_outer_truth(sq, s, mut env, ctes, sub_mask, depth + 1, false)?
+                    }
+                    if hit { return true }
+                }
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,1088 @@
+/// `bsqlite` B-tree node cell comparison, fit planning, and small-leaf packing.
+namespace bsqlite;
+
+priv fn ne_cell_eq(page: [u8], begin: u64, src: CellSrc, data: [u8]) -> bool {
+    match src {
+        .Raw => std.slice.cmp<u8>(page[begin..begin + data.len], data) is .Equal,
+        .Leaf(rowid) => {
+            let (t, p1) = page_varint(page, begin)
+            if p1 == 0 || t != data.len { return false }
+            let (r, p2) = page_varint(page, p1)
+            if p2 == 0 || r != rowid.to_u64() || p2 + data.len > page.len { return false }
+            std.slice.cmp<u8>(page[p2..p2 + data.len], data) is .Equal
+        }
+        .Index => {
+            let (t, p1) = page_varint(page, begin)
+            if p1 == 0 || t != data.len || p1 + data.len > page.len { return false }
+            std.slice.cmp<u8>(page[p1..p1 + data.len], data) is .Equal
+        }
+    }
+}
+
+@inline @overflow(trap)
+priv fn free_plan_ok(fp: FreePlan, low: u64, usable: u64, slab_len: u64, base: u64) -> bool {
+    if base + usable > slab_len || low + 8 > usable { return false }
+    if fp.write_frags && fp.frags.to_u64() > MAX_FRAG_BYTES { return false }
+    let after = fp.after.to_u64()
+    if after > 0xffff { return false }
+    if fp.size == 0 {
+        let end = fp.first.to_u64()
+        return end >= low && end <= usable && (end <= 0xffff || end == MAX_PAGE_SIZE) &&
+            (after == 0 || (after > end && after + 4 <= usable))
+    }
+    let (link, first, size) = (fp.link.to_u64(), fp.first.to_u64(), fp.size.to_u64())
+    let link_ok = link == low + 1 || (link >= low + 8 && (link == first || link + 4 <= first))
+    let after_ok = after == 0 || (after >= first + size && after + 4 <= usable)
+    link_ok && after_ok && first >= low + 8 && first <= 0xffff && size >= 4 && size <= 0xffff && first + size <= usable
+}
+
+@inline
+@overflow(wrap)
+priv fn slab_apply_free(mut b: std.bytes.Bytes, base: u64, low: u64, fp: FreePlan) {
+    if fp.write_frags { b.set(base + low + 7, fp.frags) }
+    if fp.size == 0 {
+        let end = fp.first.to_u64()
+        b.put_u16_be(base + low + 1, fp.after.to_u16())
+        b.put_u16_be(base + low + 5, (if end == MAX_PAGE_SIZE { 0u64 } else { end }).to_u16())
+        return
+    }
+    let (link, first) = (fp.link.to_u64(), fp.first.to_u64())
+    if first != link { b.put_u16_be(base + link, fp.first.to_u16()) }
+    // Single 4-byte store matches ne_fb_pair's load_u32_be to avoid STLF stalls.
+    b.put_u32_be(base + first, (fp.after << 16) | fp.size)
+}
+
+/// Read (next, size) of a freeblock header at `cur` where `cur + 4 <= page.len` is proved.
+@inline(always)
+priv fn ne_fb_pair(page: [u8], cur: u64) -> (u64, u64) {
+    let w = std.bytes.load_u32_be(page, cur).to_u64()
+    (w >> 16, w & 0xffff)
+}
+
+/// Read and validate one freeblock header `(next, size)` at `cur > prev` within `usable`.
+@inline(always) @overflow(wrap)
+priv fn ne_fb_read(page: [u8], cur: u64, prev: u64, usable: u64) -> (u64, u64) fails { Error } {
+    if cur <= prev || usable < 4 || cur > usable - 4 { fail Error.Corrupt }
+    let (nxt, sz) = ne_fb_pair(page, cur)
+    if sz < 4 || sz > usable - cur { fail Error.Corrupt }
+    if nxt != 0 && (nxt < cur + sz || nxt > usable - 4) { fail Error.Corrupt }
+    (nxt, sz)
+}
+
+/// Read and validate one freeblock header and enforce the chain-length cycle guard.
+@inline(always) @overflow(wrap)
+priv fn ne_fb_step(page: [u8], cur: u64, prev: u64, usable: u64, mut seen: u64, max_seen: u64) -> (u64, u64) fails { Error } {
+    let pair = ne_fb_read(page, cur, prev, usable)?
+    seen += 1
+    if seen > max_seen { fail Error.Corrupt }
+    pair
+}
+
+/// First-fit tracking for SQLite's `pageFindSlot` across ascending post-drop freeblocks:
+/// `Split` leaves >= 4 B (ignores `frags > MAX_FRAG_FAST`); `Small` leaves < 4 B.
+@derive(Copy, Eq)
+priv enum FirstFit { NoFit, Split, Small }
+
+@inline @overflow(wrap)
+priv fn ne_ff_step(ff: FirstFit, pc: u64, sz: u64, nbyte: u64, max_pc: u64) -> FirstFit {
+    if !(ff is .NoFit) || pc == 0 || pc > max_pc || sz < nbyte { return ff }
+    if sz - nbyte >= 4 { .Split } else { .Small }
+}
+
+@inline
+priv fn ne_ff_fits(ff: FirstFit, allow_small: bool) -> bool {
+    (ff is .Split) || ((ff is .Small) && allow_small)
+}
+
+/// Result of coalescing a freed span with its bracketing freeblocks.
+@derive(Copy)
+priv struct FreeMerge {
+    priv plan: FreePlan, priv top: u32, priv nfrag: u8, priv after_kept: bool, priv link_merged: bool,
+}
+
+/// Bracketed free-space walk, merge, and first-fit state up to the first block >= `start`.
+@derive(Copy)
+priv struct FreeWalkFf {
+    priv merge: FreeMerge, priv free_sum: u32, priv after: u32, priv after_nxt: u32, priv prev: u32, priv seen: u32,
+    priv ff: FirstFit, priv ff_self: bool,
+}
+
+/// Validate and build a `FreePlan` and resulting content top from a resolved span `[first, end)`.
+@inline(always) @overflow(trap)
+priv fn ne_free_plan_of(low: u64, usable: u64, content: u64, link: u64, first: u64, end: u64,
+                   next_after: u64, frags: u64, nfrag: u64) -> (FreePlan, u64) fails { Error } {
+    let rem_frags = (frags - nfrag).to_u8()
+    let write_frags = nfrag != 0
+    if first <= content {
+        if first < content || link != low + 1 || end > usable { fail Error.Corrupt }
+        return (FreePlan { link: 0, first: end.to_u32(), after: next_after.to_u32(), size: 0, frags: rem_frags, write_frags }, end)
+    }
+    let merged = end - first
+    if first < low + 8 || first + 4 > usable || merged < 4 || merged > 0xffff { fail Error.Corrupt }
+    (FreePlan { link: link.to_u32(), first: first.to_u32(), after: next_after.to_u32(), size: merged.to_u32(), frags: rem_frags, write_frags }, content)
+}
+
+/// Coalesce `[start, start + len)` with its adjacent `link` / `after` freeblocks
+/// (absorbing up to 3 fragment bytes on each side) and build the validated `FreePlan`.
+@inline(always) @overflow(wrap)
+priv fn ne_merge_free(low: u64, usable: u64, content: u64, frags: u64, start: u64, len: u64,
+                 link: u64, link_sz: u64, after: u64, after_sz: u64, after_nxt: u64) -> FreeMerge fails { Error } {
+    let (first, end) = (start, start + len)
+    let (nfrag, after_kept, link_merged) = (0u64, false, false)
+    if after != 0 && end + 3 >= after {
+        if end > after { fail Error.Corrupt }
+        nfrag = after - end; end = after + after_sz
+    } else if after != 0 {
+        after_kept = true
+    }
+    if link > low + 1 && link + link_sz + 3 >= first {
+        if link + link_sz > first { fail Error.Corrupt }
+        nfrag += first - (link + link_sz); first = link; link_merged = true
+    }
+    if nfrag > frags || frags - nfrag > MAX_FRAG_BYTES { fail Error.Corrupt }
+    let next_after = if after_kept { after } else { after_nxt }
+    let (plan, top) = ne_free_plan_of(low, usable, content, link, first, end, next_after, frags, nfrag)?
+    FreeMerge { plan, top: top.to_u32(), nfrag: nfrag.to_u8(), after_kept, link_merged }
+}
+
+/// Walk the freeblock chain from `head` through the first block >= `start`, coalesce
+/// `[start, start + len)`, and track ascending first-fit slack for `nbyte`.
+@inline
+@overflow(wrap)
+priv fn ne_free_walk_ff(page: [u8], low: u64, usable: u64, content: u64, frags: u64, head: u64,
+                   start: u64, len: u64, nbyte: u64, max_pc: u64) -> FreeWalkFf fails { Error } {
+    if usable > MAX_PAGE_SIZE || low > usable || head > usable || start > usable || len > usable || nbyte > usable { fail Error.Corrupt }
+    let (free_sum, link, link_sz, after, after_sz, after_nxt) = (0u64, low + 1, 0u64, 0u64, 0u64, 0u64)
+    let (prev, seen, max_seen) = (low + 1, 0u64, usable >> 2)
+    let ff_tag = 0u8
+    let cur = head
+    while cur != 0 && cur < start {
+        let (nxt, sz) = ne_fb_step(page, cur, prev, usable, mut seen, max_seen)?
+        free_sum += sz
+        if ff_tag == 0u8 && link > low + 1 && link_sz >= nbyte && link <= max_pc {
+            ff_tag = if link_sz - nbyte >= 4 { 1u8 } else { 2u8 }
+        }
+        link = cur; link_sz = sz; prev = cur; cur = nxt
+    }
+    if cur != 0 {
+        let (nxt, sz) = ne_fb_step(page, cur, prev, usable, mut seen, max_seen)?
+        after = cur; after_sz = sz; after_nxt = nxt; free_sum += sz; prev = cur
+    }
+    let merge = ne_merge_free(low, usable, content, frags, start, len, link, link_sz, after, after_sz, after_nxt)?
+    let ff: FirstFit = if ff_tag == 1u8 { .Split } else if ff_tag == 2u8 { .Small } else { .NoFit }
+    if link > low + 1 && !merge.link_merged { ff = ne_ff_step(ff, link, link_sz, nbyte, max_pc) }
+    let ff_self = false
+    if merge.plan.size != 0 && (ff is .NoFit) {
+        ff = ne_ff_step(.NoFit, merge.plan.first.to_u64(), merge.plan.size.to_u64(), nbyte, max_pc)
+        if !(ff is .NoFit) { ff_self = true }
+    }
+    if merge.after_kept { ff = ne_ff_step(ff, after, after_sz, nbyte, max_pc) }
+    FreeWalkFf {
+        merge, free_sum: free_sum.to_u32(), after: after.to_u32(),
+        after_nxt: after_nxt.to_u32(), prev: prev.to_u32(), seen: seen.to_u32(),
+        ff, ff_self,
+    }
+}
+
+/// Copy `src` into `b[dst..dst + src.len]`, avoiding a `memmove@plt` call for small cells.
+@inline
+priv fn slab_copy_bytes(mut b: std.bytes.Bytes, dst: u64, src: [u8]) {
+    let n = src.len
+    if n >= 8 && n <= 32 {
+        let i = 0u64
+        while i + 8 <= n {
+            b.put_u64_le(dst + i, std.bytes.load_u64_le(src, i))
+            i += 8
+        }
+        if i < n { b.put_u64_le(dst + n - 8, std.bytes.load_u64_le(src, n - 8)) }
+        return
+    }
+    if n == 4 { b.put_u32_be(dst, std.bytes.load_u32_be(src, 0)); return }
+    if n == 2 { b.put_u16_be(dst, std.bytes.load_u16_be(src, 0)); return }
+    if n == 1 { b.set(dst, src[0]); return }
+    if n == 0 { return }
+    b.copy_from_slice(dst, src, 0, n)
+}
+
+/// Read-only validation of node_free_space(start, len) over the freeblock chain,
+/// stopping right after validating the first block >= start (matching SQLite's
+/// freeSpace walk). Fails Corrupt before any slab byte changes.
+priv fn ne_check_free(page: [u8], low: u64, usable: u64, gap: u64, content: u64, start: u64, len: u64) -> SlabFree fails { Error } {
+    let end = start + len
+    if start < low || end > usable || usable > page.len || low + 8 > usable || content < gap { fail Error.Corrupt }
+    let (frags, head) = (page[low + 7].to_u64(), std.bytes.load_u16_be(page, low + 1).to_u64())
+    let free = content - gap + frags
+    if head == 0 {
+        let (plan, top) = ne_free_plan_of(low, usable, content, low + 1, start, end, 0, frags, 0)?
+        return SlabFree { top, nfrag: 0, merged: plan.size.to_u64(), max_fb: 0, free, cur: 0, prev: low + 1, seen: 0, after_kept: false, plan }
+    }
+    let (link, link_sz, after, after_sz, after_nxt) = (low + 1, 0u64, 0u64, 0u64, 0u64)
+    let (max_fb, prev, seen, max_seen) = (0u64, low + 1, 0u64, usable >> 2)
+    let cur = head
+    while cur != 0 && cur < start {
+        let (nxt, sz) = ne_fb_step(page, cur, prev, usable, mut seen, max_seen)?
+        free += sz
+        if link_sz > max_fb { max_fb = link_sz }
+        link = cur; link_sz = sz; prev = cur; cur = nxt
+    }
+    if cur != 0 {
+        let (nxt, sz) = ne_fb_step(page, cur, prev, usable, mut seen, max_seen)?
+        after = cur; after_sz = sz; after_nxt = nxt; free += sz; prev = cur
+    }
+    let m = ne_merge_free(low, usable, content, frags, start, len, link, link_sz, after, after_sz, after_nxt)?
+    if m.after_kept && after_sz > max_fb { max_fb = after_sz }
+    if !m.link_merged && link_sz > max_fb { max_fb = link_sz }
+    SlabFree { top: m.top.to_u64(), nfrag: m.nfrag.to_u64(), merged: m.plan.size.to_u64(), max_fb, free, cur: after_nxt, prev, seen, after_kept: m.after_kept, plan: m.plan }
+}
+
+/// Fused single-walk validation of a leaf Remove and (for non-root pages) SQLite's
+/// 2/3-free quiet threshold. When `known_free` is `.Some(f)` (already validated by
+/// an earlier full walk of this exact frame version), the tail past `first` is
+/// skipped. Writes the post-remove exact free-byte count into `out_free` whenever known.
+priv fn slab_check_remove_counted(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, node: Node,
+                             slot: u32, begin: u64, stored: u64, known_free: Option<u32>,
+                             mut out_free: Option<u32>) -> Option<FreePlan> fails { Error } {
+    out_free = .None
+    let (low, usable, width) = (page_header_off(id.raw), g.usable, ne_width(node.kind))
+    if low + width > usable || usable > page.len || slot >= node.count { fail Error.Corrupt }
+    let (count, content) = (node.count.to_u64(), node.content.to_u64())
+    if begin < content || stored < 4 || stored > usable || begin > usable - stored { fail Error.Corrupt }
+    if count == 1 {
+        let site: NodeSite = if spec.root == id { .Root(id) } else { .Child }
+        if !count_ok(site, node.kind, 0) || ((node.kind is .TableBranch) && !(spec.kind is .Schema)) { return .None }
+    }
+    let check_quiet = id != spec.root
+    let limit = std.u64.MAX
+    if check_quiet {
+        let cap = (usable * 2) / 3
+        if stored + 2 > cap { return .None }
+        limit = cap - stored - 1
+    }
+    let gap = low + width + 2 * count
+    if content < gap { fail Error.Corrupt }
+    let has_free = known_free is .Some
+    if check_quiet {
+        match known_free {
+            .Some(kf) => if kf.to_u64() >= limit { return .None },
+            .None => (),
+        }
+    }
+    let (frags, head) = (page[low + 7].to_u64(), std.bytes.load_u16_be(page, low + 1).to_u64())
+    let free = content - gap + frags
+    if check_quiet && free >= limit { return .None }
+    if head == 0 {
+        let (plan, _) = ne_free_plan_of(low, usable, content, low + 1, begin, begin + stored, 0, frags, 0)?
+        out_free = .Some((if count == 1 { usable - low - width } else { free + stored + 2 }).to_u32())
+        return .Some(plan)
+    }
+    let (link, link_sz, after, after_sz, after_nxt) = (low + 1, 0u64, 0u64, 0u64, 0u64)
+    let (prev, seen, max_seen) = (low + 1, 0u64, usable >> 2)
+    let cur = head
+    if has_free {
+        while cur != 0 && cur < begin {
+            let (nxt, sz) = ne_fb_step(page, cur, prev, usable, mut seen, max_seen)?
+            link = cur; link_sz = sz; prev = cur; cur = nxt
+        }
+    } else {
+        while cur != 0 && cur < begin {
+            let (nxt, sz) = ne_fb_read(page, cur, prev, usable)?
+            free += sz
+            if check_quiet && free >= limit { return .None }
+            link = cur; link_sz = sz; prev = cur; cur = nxt; seen += 1
+            if seen > max_seen { fail Error.Corrupt }
+        }
+    }
+    if cur != 0 {
+        let (nxt, sz) = ne_fb_step(page, cur, prev, usable, mut seen, max_seen)?
+        after = cur; after_sz = sz; after_nxt = nxt; free += sz; prev = cur
+    }
+    let plan = ne_merge_free(low, usable, content, frags, begin, stored, link, link_sz, after, after_sz, after_nxt)?.plan
+    if known_free is .Some(kf) {
+        out_free = .Some((if count == 1 { usable - low - width } else { kf.to_u64() + stored + 2 }).to_u32())
+        return .Some(plan)
+    }
+    if check_quiet {
+        if free >= limit { return .None }
+        let tail = after_nxt
+        while tail != 0 {
+            let (nxt, sz) = ne_fb_read(page, tail, prev, usable)?
+            free += sz
+            if free >= limit { return .None }
+            prev = tail; tail = nxt; seen += 1
+            if seen > max_seen { fail Error.Corrupt }
+        }
+        out_free = .Some((if count == 1 { usable - low - width } else { free + stored + 2 }).to_u32())
+    } else if after_nxt == 0 {
+        out_free = .Some((if count == 1 { usable - low - width } else { free + stored + 2 }).to_u32())
+    }
+    .Some(plan)
+}
+
+/// Validate a leaf Remove and (for non-root pages) SQLite's 2/3-free quiet
+/// threshold in one freeblock walk. Returns .None when the leaf must rebalance.
+priv fn slab_check_remove(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, node: Node,
+                     slot: u32, begin: u64, stored: u64) -> Option<FreePlan> fails { Error } {
+    let f: Option<u32> = .None
+    slab_check_remove_counted(page, id, g, spec, node, slot, begin, stored, .None, mut f)?
+}
+
+@derive(Copy)
+priv enum FitMode { Defrag, Gap, Freeblock, Both }
+
+priv const SWAP_NOOP: u8 = 0
+priv const SWAP_SAME: u8 = 1
+priv const SWAP_DIRECT: u8 = 2
+priv const SWAP_REJECT: u8 = 3
+priv const SWAP_FALLBACK: u8 = 4
+
+@derive(Copy)
+priv enum NeSelfFit { Other, Merged, Unmerged }
+
+@inline
+priv fn ne_set_alloc(mut plan: FreePlan, ff: FirstFit, allow_small: bool, fit: NeSelfFit) {
+    if ff is .Split {
+        if !(fit is .Other) { plan.alloc_kind = plan_alloc_tag(.SelfShrink) }
+    } else if (ff is .Small) && allow_small {
+        if fit is .Unmerged { plan.alloc_kind = plan_alloc_tag(.SelfUnlink) }
+    } else {
+        plan.alloc_kind = plan_alloc_tag(.Gap)
+    }
+}
+
+/// Fused swap check writing its 20-byte `FreePlan` (including fused self/gap allocation hint)
+/// into `out_fp` and returning a compact `SWAP_*` tag to avoid a 48-byte `SlabCheck` sret copy.
+@overflow(wrap)
+priv fn slab_check_swap_into(page: [u8], low: u64, usable: u64, width: u64, count: u64, content: u64,
+                        begin: u64, old_len: u64, src: CellSrc, data: [u8], cell_len: u64,
+                        mut out_fp: FreePlan) -> u8 fails { Error } {
+    if usable > MAX_PAGE_SIZE || count > 0xffff || low > usable || width > usable - low || cell_len > usable { fail Error.Corrupt }
+    let gap = low + width + (count << 1)
+    if low + width > usable || usable > page.len || low + 8 > usable || content < gap || content > usable ||
+       begin < content || old_len < 4 || old_len > usable || begin > usable - old_len ||
+       (src is .Raw && data.len > usable - begin) {
+        fail Error.Corrupt
+    }
+    let nbyte = std.num.max(4u64, cell_len)
+    if nbyte == old_len && cell_len == nbyte {
+        return if ne_cell_eq(page, begin, src, data) { SWAP_NOOP } else { SWAP_SAME }
+    }
+    let (frags, head) = (page[low + 7].to_u64(), std.bytes.load_u16_be(page, low + 1).to_u64())
+    if frags > MAX_FRAG_BYTES { fail Error.Corrupt }
+    let end = begin + old_len
+    let max_pc = if nbyte <= usable { usable - nbyte } else { 0u64 }
+    if head == 0 {
+        let (plan, _) = ne_free_plan_of(low, usable, content, low + 1, begin, end, 0, frags, 0)?
+        if count == 1 {
+            if low + width + 2 + nbyte <= usable { out_fp = plan; return SWAP_DIRECT }
+            return SWAP_REJECT
+        }
+        if plan.size == 0 {
+            if end - gap + frags < nbyte { return SWAP_REJECT }
+            if end >= nbyte && gap <= end - nbyte { plan.alloc_kind = plan_alloc_tag(.Gap); out_fp = plan; return SWAP_DIRECT }
+            return SWAP_FALLBACK
+        }
+        if content - gap + frags + old_len < nbyte { return SWAP_REJECT }
+        let can_gap = content >= nbyte && gap <= content - nbyte
+        let ff = ne_ff_step(.NoFit, begin, old_len, nbyte, max_pc)
+        let allow_small = frags <= MAX_FRAG_FAST
+        if can_gap || ne_ff_fits(ff, allow_small) {
+            ne_set_alloc(mut plan, ff, allow_small, .Unmerged)
+            out_fp = plan
+            return SWAP_DIRECT
+        }
+        return SWAP_FALLBACK
+    }
+    let w = ne_free_walk_ff(page, low, usable, content, frags, head, begin, old_len, nbyte, max_pc)?
+    let plan = w.merge.plan
+    if count == 1 {
+        if low + width + 2 + nbyte <= usable { out_fp = plan; return SWAP_DIRECT }
+        return SWAP_REJECT
+    }
+    let top = w.merge.top.to_u64()
+    let can_gap = top >= nbyte && gap <= top - nbyte
+    let allow_small = frags - w.merge.nfrag.to_u64() <= MAX_FRAG_FAST
+    let self_fit: NeSelfFit = if !w.ff_self { .Other } else if w.merge.link_merged { .Merged } else { .Unmerged }
+    let ff = w.ff
+    let total = content - gap + frags + w.free_sum.to_u64() + old_len
+    let max_seen = usable >> 2
+    let (tail, prev, seen, past) = (w.after_nxt.to_u64(), w.prev.to_u64(), w.seen.to_u64(), w.merge.after_kept)
+    loop {
+        if total >= nbyte {
+            if ne_ff_fits(ff, allow_small) {
+                ne_set_alloc(mut plan, ff, allow_small, self_fit)
+                out_fp = plan
+                return SWAP_DIRECT
+            }
+            if (ff is .Small) || (past && prev > max_pc) {
+                if can_gap { plan.alloc_kind = plan_alloc_tag(.Gap); out_fp = plan; return SWAP_DIRECT }
+                return SWAP_FALLBACK
+            }
+        }
+        if tail == 0 { break }
+        let (nxt, sz) = ne_fb_step(page, tail, prev, usable, mut seen, max_seen)?
+        total += sz
+        ff = ne_ff_step(ff, tail, sz, nbyte, max_pc)
+        prev = tail; tail = nxt; past = true
+    }
+    if total < nbyte { SWAP_REJECT }
+    else if can_gap || ne_ff_fits(ff, allow_small) {
+        ne_set_alloc(mut plan, ff, allow_small, self_fit)
+        out_fp = plan
+        SWAP_DIRECT
+    } else { SWAP_FALLBACK }
+}
+
+/// Fused swap check for an already-decoded wholly local cell (`begin`, `old_len`).
+/// Avoids re-decoding `ne_span` and returning a 96-byte `SlabFree` struct, and tracks
+/// exact first-fit slack so `frags > 57` still takes a `>= nbyte + 4` freeblock directly.
+priv fn slab_check_swap_known(page: [u8], low: u64, usable: u64, width: u64, count: u64, content: u64,
+                         begin: u64, old_len: u64, src: CellSrc, data: [u8], cell_len: u64) -> SlabCheck fails { Error } {
+    let fp = empty_free_plan()
+    let k = slab_check_swap_into(page, low, usable, width, count, content, begin, old_len, src, data, cell_len, mut fp)?
+    if k == SWAP_NOOP { .Noop }
+    else if k == SWAP_SAME { .Direct(begin, true, empty_free_plan()) }
+    else if k == SWAP_DIRECT { .Direct(begin, false, fp) }
+    else if k == SWAP_REJECT { .Reject }
+    else { .Fallback }
+}
+
+/// Walk the freeblock tail from (cur, prev) until Direct, Reject or Fallback is proved.
+priv fn ne_scan_fit(page: [u8], usable: u64, nbyte: u64, need: u64, mode: FitMode,
+               sf: SlabFree, free0: u64, max0: u64, begin: u64) -> SlabCheck fails { Error } {
+    let can_gap = mode is .Gap | .Both
+    let can_fb = mode is .Freeblock | .Both
+    let max_pc = if nbyte <= usable { usable - nbyte } else { 0u64 }
+    let max_seen = usable >> 2
+    let (cur, prev, seen, free, max_fb, past) = (sf.cur, sf.prev, sf.seen, free0, max0, sf.after_kept)
+    loop {
+        if free >= need {
+            if can_fb && max_fb >= nbyte { return .Direct(begin, false, sf.plan) }
+            if past && prev > max_pc { return if can_gap { .Direct(begin, false, sf.plan) } else { .Fallback } }
+            if mode is .Defrag { return .Fallback }
+        }
+        if cur == 0 { break }
+        let (nxt, sz) = ne_fb_step(page, cur, prev, usable, mut seen, max_seen)?
+        free += sz; if sz > max_fb { max_fb = sz }; prev = cur; cur = nxt; past = true
+    }
+    if free < need { .Reject } else if can_gap || (can_fb && max_fb >= nbyte) { .Direct(begin, false, sf.plan) } else { .Fallback }
+}
+
+/// Direct full-repack defragmentation outcome for `tr_defrag_patch`.
+@derive(Copy)
+priv enum DefragPlan { Packed, NoRoom, Slide }
+
+/// Stored cell end offset (including 4-byte minimum padding) for a table-leaf cell at `pc`.
+/// Falls back to `ne_span` on overflow or non-table-leaf nodes.
+@inline
+priv fn ne_repack_end(page: [u8], low: u64, usable: u64, is_table_leaf: bool, max_local: u64, pc: u64) -> u64 fails { Error } {
+    if is_table_leaf {
+        if pc + 4 <= usable && max_local >= 127 {
+            let w = std.bytes.load_u32_be(page, pc)
+            let b0 = (w >> 24).to_u64()
+            if b0 != 0 && b0 < 0x80 && (w & 0x0080_8080) != 0x0080_8080 {
+                let s1 = (w >> 23) & 1
+                let s2 = (w >> 15) & 1
+                let stop = pc + 2 + s1.to_u64() + (s1 & s2).to_u64() + b0
+                let last = if pc + 4 > stop { pc + 4 } else { stop }
+                if last <= usable { return last }
+            }
+        }
+        let (total, p1) = page_varint(page, pc)
+        if p1 != 0 && total != 0 && total <= max_local {
+            let (_, body) = page_varint(page, p1)
+            if body != 0 {
+                let stop = body + total
+                let last = if pc + 4 > stop { pc + 4 } else { stop }
+                if last <= usable { return last }
+            }
+        }
+    }
+    let (_, stop, _) = ne_span(page[low..usable], low, pc, usable)?
+    stop
+}
+
+/// Repack a full-defragment Insert/Swap directly from `page[low..usable]` into `out`
+/// (reusing `out`'s buffer with zero heap allocation and coalesced contiguous copies),
+/// producing bytes identical to `ne_defragment` + `ne_place` + `ne_insert_slot`.
+/// Returns `.Slide` when SQLite's <=2-freeblock fast slide applies (or `count == 1`),
+/// so the caller delegates to `plan_node`.
+@overflow(wrap)
+priv fn plan_defrag_image(page: [u8], id: PageId, g: Geometry, node: Node, edit: LocalEdit,
+                     src: CellSrc, data: [u8], mut out: std.bytes.Bytes) -> DefragPlan fails { Error } {
+    let (low, usable, width) = (page_header_off(id.raw), g.usable, ne_width(node.kind))
+    if usable > MAX_PAGE_SIZE || low + width > usable || usable > page.len || data.len == 0 || data.len > usable || node.count > 0xffff { fail Error.Corrupt }
+    let (slot, drops): (u64, bool) = match edit {
+        .Insert(s) => { if s > node.count { fail Error.Corrupt }; (s.to_u64(), false) }
+        .Swap(s) => { if s >= node.count { fail Error.Corrupt }; (s.to_u64(), true) }
+        .Remove(_) => return .Slide,
+    }
+    let (count, content) = (node.count.to_u64(), node.content.to_u64())
+    if drops && count <= 1 { return .Slide }
+    let cell_len = cell_src_len(src, data)
+    let nbyte = std.num.max(4u64, cell_len)
+    let gap = low + width + 2 * count
+    if content < gap { fail Error.Corrupt }
+    let frags = page[low + 7].to_u64()
+    let head = std.bytes.load_u16_be(page, low + 1).to_u64()
+    let max_seen = usable >> 2
+    let start = content
+    let nfree = content - gap + frags
+    let frags_after = frags
+    let ff: FirstFit = .NoFit
+    let max_pc = if nbyte <= usable { usable - nbyte } else { 0u64 }
+    let first = if drops { gap - 2 } else { gap }
+    let (cur, prev, seen) = (head, low + 1, 0u64)
+    let (fb_absorbed, fb_added) = (0u64, 0u64)
+    let (m_first, m_size, m_after) = (0u64, 0u64, 0u64)
+    let (m_link_merged, m_after_kept) = (false, false)
+    if drops {
+        let begin = std.bytes.load_u16_be(page, node.first.to_u64() + 2 * slot).to_u64()
+        if begin < content || begin >= usable { fail Error.Corrupt }
+        let is_tl = node.kind is .TableLeaf
+        let max_loc = if usable >= 35 { usable - 35 } else { 0u64 }
+        let old_len = ne_repack_end(page, low, usable, is_tl, max_loc, begin)? - begin
+        let w = ne_free_walk_ff(page, low, usable, content, frags, head, begin, old_len, nbyte, max_pc)?
+        nfree += w.free_sum.to_u64() + old_len + 2
+        frags_after = frags - w.merge.nfrag.to_u64()
+        start = w.merge.top.to_u64()
+        ff = w.ff
+        cur = w.after_nxt.to_u64(); prev = w.prev.to_u64(); seen = w.seen.to_u64()
+        m_first = w.merge.plan.first.to_u64()
+        m_size = w.merge.plan.size.to_u64()
+        m_after = w.after.to_u64()
+        m_link_merged = w.merge.link_merged
+        m_after_kept = w.merge.after_kept
+        if m_after != 0 && !m_after_kept { fb_absorbed += 1 }
+        if m_link_merged { fb_absorbed += 1 }
+        if m_size != 0 { fb_added = 1 }
+    }
+    while cur != 0 {
+        let (nxt, sz) = ne_fb_step(page, cur, prev, usable, mut seen, max_seen)?
+        nfree += sz; ff = ne_ff_step(ff, cur, sz, nbyte, max_pc); prev = cur; cur = nxt
+    }
+    let fb_after = seen - fb_absorbed + fb_added
+    if nfree < nbyte + 2 { return .NoRoom }
+    if start >= nbyte && first + 2 <= start - nbyte { return .Slide }
+    if ne_ff_fits(ff, frags_after <= MAX_FRAG_FAST) { return .Slide }
+    let spare = nfree - (nbyte + 2)
+    let nmax = if spare < 4 { spare } else { 4u64 }
+    if frags_after <= nmax && fb_after >= 1 && fb_after <= 2 {
+        let (f1, sz1, f2, sz2, fc) = (0u64, 0u64, 0u64, 0u64, 0u64)
+        let inserted = m_size == 0
+        let c = head
+        let ok_slide = true
+        while c != 0 {
+            let (nxt, sz) = ne_fb_pair(page, c)
+            if !inserted && m_first < c {
+                if fc == 0 { f1 = m_first; sz1 = m_size }
+                else if fc == 1 { f2 = m_first; sz2 = m_size }
+                else { ok_slide = false; break }
+                fc += 1
+                inserted = true
+            }
+            let skip = (drops && m_link_merged && c == m_first) || (drops && m_after != 0 && !m_after_kept && c == m_after)
+            if !skip {
+                if fc == 0 { f1 = c; sz1 = sz }
+                else if fc == 1 { f2 = c; sz2 = sz }
+                else { ok_slide = false; break }
+                fc += 1
+            }
+            c = nxt
+        }
+        if ok_slide && !inserted {
+            if fc == 0 { f1 = m_first; sz1 = m_size }
+            else if fc == 1 { f2 = m_first; sz2 = m_size }
+            else { ok_slide = false }
+            fc += 1
+        }
+        if ok_slide && fc == fb_after && f1 != 0 && f1 <= usable - 4 && start < f1 {
+            let bounds_ok = if f2 != 0 {
+                f2 <= usable - 4 && f1 + sz1 <= f2 && f2 + sz2 <= usable
+            } else {
+                f1 + sz1 <= usable
+            }
+            if bounds_ok {
+                let sz = if f2 != 0 { sz1 + sz2 } else { sz1 }
+                let brk = start + sz
+                if brk >= first && frags_after + brk >= first && frags_after + brk - first == nfree && brk >= nbyte {
+                    let at = brk - nbyte
+                    let left = if drops { count - 1 } else { count }
+                    let z = width + 2 * (left + 1)
+                    if at >= low && z <= at - low {
+                        let need = usable - low
+                        if out.len() < need { out.resize(need, 0) } else if out.len() > need { out.truncate(need) }
+                        let dst = out.slice_mut(0u64, need)
+                        let _ = std.slice.copy_bytes(mut dst[0u64..width], page[low..(low + width)])
+                        std.bytes.store_u16_be_slice(mut dst, 1u64, 0u16)
+                        dst[7u64] = frags_after.to_u8()
+                        let tail = f1 + sz1
+                        if f2 != 0 {
+                            let mid_len = f2 - tail
+                            if mid_len != 0 { let _ = std.slice.copy_bytes(mut dst[((tail + sz2) - low)..((tail + sz2) - low + mid_len)], page[tail..(tail + mid_len)]) }
+                            tail = f2 + sz2
+                        }
+                        let tail_len = usable - tail
+                        if tail_len != 0 { let _ = std.slice.copy_bytes(mut dst[(tail - low)..(tail - low + tail_len)], page[tail..(tail + tail_len)]) }
+                        let top_len = f1 - start
+                        if top_len != 0 { let _ = std.slice.copy_bytes(mut dst[(brk - low)..(brk - low + top_len)], page[start..(start + top_len)]) }
+                        let dir = low + width
+                        let out_i = 0u64
+                        for i in 0..count {
+                            if drops && i == slot { continue }
+                            if out_i == slot { out_i += 1 }
+                            let pc = std.bytes.load_u16_be(page, dir + (i << 1)).to_u64()
+                            if pc < start || pc > usable - 4 { return .Slide }
+                            let npc = if pc < f1 { pc + sz } else if f2 != 0 && pc < f2 { pc + sz2 } else { pc }
+                            if npc > usable - 4 { return .Slide }
+                            std.bytes.store_u16_be_slice(mut dst, width + (out_i << 1), npc.to_u16())
+                            out_i += 1
+                        }
+                        let zend = at - low
+                        while z + 8 <= zend { std.bytes.store_u64_le_slice(mut dst, z, 0u64); z += 8 }
+                        while z < zend { dst[z] = 0u8; z += 1 }
+                        slab_write_cell_slice(mut dst, at - low, src, data, cell_len)
+                        std.bytes.store_u16_be_slice(mut dst, width + (slot << 1), at.to_u16())
+                        std.bytes.store_u16_be_slice(mut dst, 3u64, (left + 1).to_u16())
+                        std.bytes.store_u16_be_slice(mut dst, 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
+                        return .Packed
+                    }
+                }
+            }
+        }
+        return .Slide
+    }
+    let need = usable - low
+    if out.len() < need { out.resize(need, 0) } else if out.len() > need { out.truncate(need) }
+    let dst = out.slice_mut(0u64, need)
+    let _ = std.slice.copy_bytes(mut dst[0u64..width], page[low..(low + width)])
+    std.bytes.store_u16_be_slice(mut dst, 1u64, 0u16)
+    dst[7u64] = 0u8
+    let left = if drops { count - 1 } else { count }
+    let is_tl = node.kind is .TableLeaf
+    let max_loc = if usable >= 35 { usable - 35 } else { 0u64 }
+    let (brk, run_src, run_len) = (usable, 0u64, 0u64)
+    let (bytes, dir, max_pc_cell) = (page[0..usable], low + width, usable - 4)
+    for i in 0..count {
+        if drops && i == slot { continue }
+        let out_slot = if !drops && i >= slot { i + 1 } else { i }
+        let pc = std.bytes.load_u16_be(bytes, dir + (i << 1)).to_u64()
+        if pc < start || pc > max_pc_cell { fail Error.Corrupt }
+        let stop = ne_repack_end(bytes, low, usable, is_tl, max_loc, pc)?
+        let size = stop - pc
+        if size > brk || brk - size < start { fail Error.Corrupt }
+        brk -= size
+        std.bytes.store_u16_be_slice(mut dst, width + (out_slot << 1), brk.to_u16())
+        if run_len != 0 && stop == run_src {
+            run_src = pc; run_len += size
+        } else {
+            if run_len != 0 { let o = (brk + size) - low; let _ = std.slice.copy_bytes(mut dst[o..(o + run_len)], bytes[run_src..(run_src + run_len)]) }
+            run_src = pc; run_len = size
+        }
+    }
+    if run_len != 0 { let o = brk - low; let _ = std.slice.copy_bytes(mut dst[o..(o + run_len)], page[run_src..(run_src + run_len)]) }
+    if brk < first || brk - first != nfree { fail Error.Corrupt }
+    let at = brk - nbyte
+    let (z, zend) = (width + ((left + 1) << 1), at - low)
+    if z > zend { fail Error.Corrupt }
+    while z + 8 <= zend { std.bytes.store_u64_le_slice(mut dst, z, 0u64); z += 8 }
+    while z < zend { dst[z] = 0u8; z += 1 }
+    slab_write_cell_slice(mut dst, at - low, src, data, cell_len)
+    std.bytes.store_u16_be_slice(mut dst, width + (slot << 1), at.to_u16())
+    std.bytes.store_u16_be_slice(mut dst, 3u64, (left + 1).to_u16())
+    std.bytes.store_u16_be_slice(mut dst, 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
+    .Packed
+}
+
+@derive(Copy, Eq)
+priv enum SlabAlloc { Gap, Unlink, Shrink }
+
+/// Direct `node_alloc_proved` over a frame slab (caller already validated `base + usable <= b.len()`,
+/// `low + width <= usable`, and `free >= nbyte + 2`). Uses single 32-bit loads for freeblock headers.
+@inline @overflow(wrap)
+priv fn slab_alloc_proved(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64, width: u64, count: u64, nbyte: u64) -> u64 fails { Error } {
+    if usable > MAX_PAGE_SIZE || base > b.len() || usable > b.len() - base || low > usable || width > usable - low || count > 0xffff || nbyte > usable { fail Error.Corrupt }
+    let gap = low + width + 2 * count
+    let kind: SlabAlloc = .Gap
+    let (at, w_pos, w_val, new_frags) = (0u64, 0u64, 0u64, 0u64)
+    {
+        let bv = b.view_range(base, base + usable)
+        let raw_top = std.bytes.load_u16_be(bv, low + 5).to_u64()
+        let top = if raw_top != 0 { raw_top } else if usable == MAX_PAGE_SIZE { MAX_PAGE_SIZE } else { fail Error.Corrupt }
+        let head = std.bytes.load_u16_be(bv, low + 1).to_u64()
+        if head != 0 && gap + 2 <= top {
+            let max_pc = usable - nbyte
+            let link = low + 1
+            let pc = head
+            while pc <= max_pc {
+                if pc < low || pc + 4 > usable { fail Error.Corrupt }
+                let (after, size) = ne_fb_pair(bv, pc)
+                if size >= nbyte {
+                    let x = size - nbyte
+                    if x < 4 {
+                        let frags = bv[low + 7].to_u64()
+                        if frags <= MAX_FRAG_FAST {
+                            if pc <= gap { fail Error.Corrupt }
+                            kind = .Unlink; at = pc; w_pos = link; w_val = after; new_frags = frags + x
+                        }
+                    } else {
+                        let pos = pc + x
+                        if pos > max_pc || pos <= gap { fail Error.Corrupt }
+                        kind = .Shrink; at = pos; w_pos = pc; w_val = (after << 16) | x
+                    }
+                    break
+                }
+                link = pc
+                if after <= link {
+                    if after != 0 { fail Error.Corrupt }
+                    break
+                }
+                pc = after
+            }
+            if (kind is .Gap) && pc > max_pc && pc + 4 > usable { fail Error.Corrupt }
+        }
+        if kind is .Gap {
+            if gap + 2 + nbyte > top { fail Error.Corrupt }
+            at = top - nbyte
+        }
+    }
+    let dst = b.slice_mut(base, base + usable)
+    match kind {
+        .Unlink => {
+            std.bytes.store_u16_be_slice(mut dst, w_pos, w_val.to_u16())
+            dst[low + 7u64] = new_frags.to_u8()
+        }
+        .Shrink => std.bytes.store_u32_be_slice(mut dst, w_pos, w_val.to_u32())
+        .Gap => std.bytes.store_u16_be_slice(mut dst, low + 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
+    }
+    at
+}
+
+/// Decide before writable_known whether edit runs directly on the slab.
+@overflow(wrap)
+priv fn slab_check_edit(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, node: Node, edit: LocalEdit,
+                   src: CellSrc, data: [u8]) -> SlabCheck fails { Error } {
+    let (low, usable, width) = (page_header_off(id.raw), g.usable, ne_width(node.kind))
+    if usable > MAX_PAGE_SIZE || low > usable || width > usable - low || usable > page.len || node.count > 0xffff || data.len > usable { fail Error.Corrupt }
+    let (count, content) = (node.count.to_u64(), node.content.to_u64())
+    let cell_len = if edit is .Remove { 0u64 } else { cell_src_len(src, data) }
+    let (gap, nbyte, frags) = (low + width + 2 * count, std.num.max(4u64, cell_len), page[low + 7].to_u64())
+    if edit is .Insert(s) {
+        if s > node.count || data.len == 0 { fail Error.Corrupt }
+        let head = std.bytes.load_u16_be(page, low + 1).to_u64()
+        let can_gap = nbyte <= content && gap + 2 <= content - nbyte
+        if head == 0 {
+            return if can_gap { .DirectGap(content - nbyte, cell_len) } else if frags == 0 { .Reject } else { .Fallback }
+        }
+        if content < gap { fail Error.Corrupt }
+        let sf = SlabFree { top: content, nfrag: 0, merged: 0, max_fb: 0, free: 0, cur: head, prev: low + 1, seen: 0, after_kept: false, plan: empty_free_plan() }
+        let mode: FitMode = match (can_gap, gap + 2 <= content && frags <= MAX_FRAG_FAST) { (true, true) => .Both, (true, false) => .Gap, (false, true) => .Freeblock, (false, false) => .Defrag }
+        return ne_scan_fit(page, usable, nbyte, nbyte + 2, mode, sf, content - gap + frags, 0, 0)?
+    }
+    let (s, is_swap) = match edit { .Remove(s) => (s, false), .Swap(s) => (s, true), _ => fail Error.Corrupt }
+    if s >= node.count || (is_swap && data.len == 0) { fail Error.Corrupt }
+    let site: NodeSite = if spec.root == id { .Root(id) } else { .Child }
+    if !is_swap && count == 1 && (!count_ok(site, node.kind, 0) || ((node.kind is .TableBranch) && !(spec.kind is .Schema))) { return .Reject }
+    let begin = be16(page, node.first.to_u64() + 2 * s.to_u64())?.to_u64()
+    if begin < content || begin >= usable { fail Error.Corrupt }
+    let (_, end, whole) = ne_span(page[low..usable], low, begin, usable)?
+    let old_len = end - begin
+    if is_swap && whole && nbyte == old_len && cell_len == nbyte {
+        return if ne_cell_eq(page, begin, src, data) { .Noop } else { .Direct(begin, true, empty_free_plan()) }
+    }
+    let sf = ne_check_free(page, low, usable, gap, content, begin, old_len)?
+    if !is_swap { return .Direct(begin, false, sf.plan) }
+    if count == 1 { return if low + width + 2 + nbyte <= usable { .Direct(begin, false, sf.plan) } else { .Reject } }
+    let mode: FitMode = match (sf.top >= nbyte && gap <= sf.top - nbyte, frags - sf.nfrag <= MAX_FRAG_FAST) { (true, true) => .Both, (true, false) => .Gap, (false, true) => .Freeblock, (false, false) => .Defrag }
+    ne_scan_fit(page, usable, nbyte, nbyte, mode, sf, sf.free + old_len, std.num.max(sf.max_fb, sf.merged), begin)?
+}
+
+@inline
+priv fn slab_put_varint(mut b: std.bytes.Bytes, at: u64, v: u64) -> u64 {
+    if v < 0x80 { b.set(at, v.to_u8()); return at + 1 }
+    if v < 0x4000 { b.put_u16_be(at, (((v >> 7) | 0x80) << 8 | (v & 0x7f)).to_u16()); return at + 2 }
+    let (buf, n) = encode_varint_wide(v)
+    b.copy_from_slice(at, buf[0..n], 0, n)
+    at + n
+}
+
+@inline
+priv fn slab_write_cell(mut b: std.bytes.Bytes, base: u64, at: u64, src: CellSrc, data: [u8], cell_len: u64) {
+    match src {
+        .Raw => slab_copy_bytes(mut b, base + at, data),
+        .Leaf(rowid) => {
+            let pos = slab_put_varint(mut b, base + at, data.len)
+            let pos2 = slab_put_varint(mut b, pos, rowid.to_u64())
+            slab_copy_bytes(mut b, pos2, data)
+        }
+        .Index => {
+            let pos = slab_put_varint(mut b, base + at, data.len)
+            slab_copy_bytes(mut b, pos, data)
+        }
+    }
+    for k in cell_len..4 { b.set(base + at + k, 0) }
+}
+
+/// Write a local table-leaf cell directly onto a frame slab from its raw payload
+/// (varint len, varint rowid, payload, 4-byte minimum pad) and update the header.
+@inline(always) @overflow(wrap)
+priv fn slice_put_varint(mut dst: [u8], pos: u64, v: u64) -> u64 {
+    if v < 0x80u64 { dst[pos] = v.to_u8(); return pos + 1u64 }
+    if v < 0x4000u64 {
+        std.bytes.store_u16_be_slice(mut dst, pos, (((v >> 7u64) | 0x80u64) << 8u64 | (v & 0x7fu64)).to_u16())
+        return pos + 2u64
+    }
+    if v < 0x20_0000u64 {
+        dst[pos] = ((v >> 14u64) | 0x80u64).to_u8()
+        dst[pos + 1u64] = (((v >> 7u64) & 0x7fu64) | 0x80u64).to_u8()
+        dst[pos + 2u64] = (v & 0x7fu64).to_u8()
+        return pos + 3u64
+    }
+    let (buf, n) = encode_varint_wide(v)
+    let _ = std.slice.copy_bytes(mut dst[pos..(pos + n)], buf[0..n])
+    pos + n
+}
+
+@inline(always) @overflow(wrap)
+priv fn slab_write_cell_slice(mut dst: [u8], at: u64, src: CellSrc, data: [u8], cell_len: u64) {
+    match src {
+        .Raw => copy_bytes_exact(mut dst[at..(at + data.len)], data),
+        .Leaf(rowid) => {
+            let p1 = slice_put_varint(mut dst, at, data.len)
+            let p2 = slice_put_varint(mut dst, p1, rowid.to_u64())
+            copy_bytes_exact(mut dst[p2..(p2 + data.len)], data)
+        }
+        .Index => {
+            let p1 = slice_put_varint(mut dst, at, data.len)
+            copy_bytes_exact(mut dst[p1..(p1 + data.len)], data)
+        }
+    }
+    let k = cell_len
+    while k < 4u64 { dst[at + k] = 0u8; k += 1u64 }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn slab_append_leaf(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
+                    at: u64, gap: u64, count: u64, rowid: i64, payload: [u8]) fails { Error } {
+    let total = payload.len
+    if usable > MAX_PAGE_SIZE || total == 0 || total > usable || base > b.len() || usable > b.len() - base || low != 0 || count > 0xffff {
+        fail Error.Corrupt
+    }
+    let cell_len = varint_len(total) + varint_len(rowid.to_u64()) + total
+    let nbyte = std.num.max(4u64, cell_len)
+    if nbyte > usable || at > usable - nbyte || at < 10 || gap < 8 || gap > at - 2 { fail Error.Corrupt }
+    let dst = b.slice_mut(base, base + usable)
+    slab_write_cell_slice(mut dst, at, .Leaf(rowid), payload, cell_len)
+    std.bytes.store_u16_be_slice(mut dst, gap, at.to_u16())
+    std.bytes.store_u16_be_slice(mut dst, 3u64, count.to_u16())
+    std.bytes.store_u16_be_slice(mut dst, 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
+}
+
+/// Insert one cell into an unfragmented gap at `at`, shifting the directory tail.
+@overflow(wrap)
+priv fn slab_insert_gap(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
+                   at: u64, width: u64, count: u64, slot: u64, cell_len: u64, src: CellSrc, data: [u8]) fails { Error } {
+    if usable > MAX_PAGE_SIZE || low > usable || width > usable - low || count >= 0xffff || slot > count ||
+       data.len == 0 || data.len > usable || base > b.len() || usable > b.len() - base || cell_len != cell_src_len(src, data) {
+        fail Error.Corrupt
+    }
+    let nbyte = std.num.max(4u64, cell_len)
+    let gap = low + width + (count << 1)
+    if nbyte > usable || at > usable - nbyte || gap + 2 > at { fail Error.Corrupt }
+    let ptr = low + width + (slot << 1)
+    if slot < count { b.copy_within(base + ptr + 2, base + ptr, (count - slot) << 1) }
+    let dst = b.slice_mut(base, base + usable)
+    slab_write_cell_slice(mut dst, at, src, data, cell_len)
+    std.bytes.store_u16_be_slice(mut dst, ptr, at.to_u16())
+    std.bytes.store_u16_be_slice(mut dst, low + 3u64, (count + 1u64).to_u16())
+    std.bytes.store_u16_be_slice(mut dst, low + 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
+}
+
+@inline
+priv fn slab_reset_empty(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64) {
+    b.put_u16_be(base + low + 1, 0)
+    b.put_u16_be(base + low + 3, 0)
+    b.set(base + low + 7, 0)
+    b.put_u16_be(base + low + 5, (if usable == MAX_PAGE_SIZE { 0u64 } else { usable }).to_u16())
+}
+
+/// Apply a pre-validated Remove using its FreePlan (zero freeblock walks).
+@overflow(wrap)
+priv fn slab_remove(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
+               width: u64, count: u64, slot: u64, fp: FreePlan) fails { Error } {
+    if usable > MAX_PAGE_SIZE || base > b.len() || usable > b.len() - base || low > usable || width > usable - low ||
+       !free_plan_ok(fp, low, usable, b.len(), base) || count == 0 || count > 0xffff || slot >= count || low + width + (count << 1) > usable {
+        fail Error.Corrupt
+    }
+    slab_apply_free(mut b, base, low, fp)
+    if count == 1 { slab_reset_empty(mut b, base, low, usable); return }
+    let left = count - 1
+    b.put_u16_be(base + low + 3, left.to_u16())
+    let ptr = low + width + 2 * slot
+    let n = 2 * (left - slot)
+    if n != 0 { b.copy_within(base + ptr, base + ptr + 2, n) }
+}
+
+/// Fused free + O(1) allocation when the newly freed block itself is reused (`SelfUnlink`/`SelfShrink`)
+/// or allocation comes directly from the unallocated gap (`Gap`), avoiding both a second
+/// freeblock-list walk and store-to-load forwarding stalls on the just-written header.
+@inline(always) @overflow(wrap)
+priv fn slab_apply_free_slice(mut dst: [u8], low: u64, fp: FreePlan) {
+    if fp.write_frags { dst[low + 7u64] = fp.frags }
+    if fp.size == 0u32 {
+        let end = fp.first.to_u64()
+        std.bytes.store_u16_be_slice(mut dst, low + 1u64, fp.after.to_u16())
+        std.bytes.store_u16_be_slice(mut dst, low + 5u64, (if end == MAX_PAGE_SIZE { 0u64 } else { end }).to_u16())
+        return
+    }
+    let (link, first) = (fp.link.to_u64(), fp.first.to_u64())
+    if first != link { std.bytes.store_u16_be_slice(mut dst, link, fp.first.to_u16()) }
+    std.bytes.store_u32_be_slice(mut dst, first, (fp.after << 16u32) | fp.size)
+}
+
+@inline @overflow(wrap)
+priv fn slab_free_and_alloc(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64, width: u64,
+                       left: u64, nbyte: u64, fp: FreePlan) -> u64 fails { Error } {
+    let kind = decode_plan_alloc(fp.alloc_kind)?
+    if usable > MAX_PAGE_SIZE || base > b.len() || usable > b.len() - base || low + 8 > usable || width > usable - low ||
+       left > 0xffff || nbyte > usable || (kind is .Walk) { fail Error.Corrupt }
+    if fp.write_frags && fp.frags.to_u64() > MAX_FRAG_BYTES { fail Error.Corrupt }
+    let gap = low + width + (left << 1)
+    if kind is .Gap {
+        if fp.size == 0 {
+            let top = fp.first.to_u64()
+            if top > usable || gap + 2 + nbyte > top { fail Error.Corrupt }
+            let at = top - nbyte
+            let dst = b.slice_mut(base, base + usable)
+            if fp.write_frags { dst[low + 7u64] = fp.frags }
+            std.bytes.store_u16_be_slice(mut dst, low + 1u64, fp.after.to_u16())
+            std.bytes.store_u16_be_slice(mut dst, low + 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
+            return at
+        }
+        let dst = b.slice_mut(base, base + usable)
+        slab_apply_free_slice(mut dst, low, fp)
+        let raw_top = std.bytes.load_u16_be(dst, low + 5u64).to_u64()
+        let top = if raw_top != 0 { raw_top } else if usable == MAX_PAGE_SIZE { MAX_PAGE_SIZE } else { fail Error.Corrupt }
+        if top > usable || gap + 2 + nbyte > top { fail Error.Corrupt }
+        let at = top - nbyte
+        std.bytes.store_u16_be_slice(mut dst, low + 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
+        return at
+    }
+    let (link, first, size) = (fp.link.to_u64(), fp.first.to_u64(), fp.size.to_u64())
+    let max_pc = usable - nbyte
+    if size == 0 || size < nbyte || first < low + 8 || first > max_pc || first + size > usable || first < gap + 2 {
+        fail Error.Corrupt
+    }
+    let x = size - nbyte
+    if kind is .SelfUnlink {
+        let dst = b.slice_mut(base, base + usable)
+        let cur_frags = if fp.write_frags { fp.frags.to_u64() } else { dst[low + 7u64].to_u64() }
+        if x >= 4 || cur_frags > MAX_FRAG_FAST || first == link || (link != low + 1 && (link < low + 8 || link + 4 > usable)) { fail Error.Corrupt }
+        std.bytes.store_u16_be_slice(mut dst, link, fp.after.to_u16())
+        if x != 0 || fp.write_frags { dst[low + 7u64] = (cur_frags + x).to_u8() }
+        return first
+    }
+    if x < 4 { fail Error.Corrupt }
+    let pos = first + x
+    if pos > max_pc || pos < gap + 2 || (first != link && link != low + 1 && (link < low + 8 || link + 4 > usable)) { fail Error.Corrupt }
+    let dst = b.slice_mut(base, base + usable)
+    if fp.write_frags { dst[low + 7u64] = fp.frags }
+    if first != link { std.bytes.store_u16_be_slice(mut dst, link, fp.first.to_u16()) }
+    std.bytes.store_u32_be_slice(mut dst, first, (fp.after << 16u32) | x.to_u32())
+    pos
+}
+
+/// Apply one pre-validated local SlabOp directly in place on the slab.
+@overflow(wrap)
+priv fn slab_apply(mut io: SlabBytes, low: u64, usable: u64, op: SlabOp, cell: [u8]) fails { Error } {
+    if usable > MAX_PAGE_SIZE || io.base > io.bytes.len() || usable > io.bytes.len() - io.base || low >= usable { fail Error.Corrupt }
+    match op {
+        .Append(at, gap, count, rowid) => slab_append_leaf(mut io.bytes, io.base, low, usable, at, gap, count, rowid, cell)?
+        .Remove(node, slot, fp) => slab_remove(mut io.bytes, io.base, low, usable, ne_width(node.kind), node.count.to_u64(), slot.to_u64(), fp)?
+        .InsertGap(at, width, count, slot, cell_len, src) => slab_insert_gap(mut io.bytes, io.base, low, usable, at, width, count, slot, cell_len, src, cell)?
+        .Local(node, edit, begin, same_span, fp, src) => {
+            if edit is .Remove(s) {
+                slab_remove(mut io.bytes, io.base, low, usable, ne_width(node.kind), node.count.to_u64(), s.to_u64(), fp)?
+                return
+            }
+            if cell.len == 0 { fail Error.Corrupt }
+            let cell_len = cell_src_len(src, cell)
+            let nbyte = std.num.max(4u64, cell_len)
+            if same_span {
+                if begin < low || nbyte > usable || begin > usable - nbyte { fail Error.Corrupt }
+                slab_write_cell(mut io.bytes, io.base, begin, src, cell, cell_len)
+                return
+            }
+            let (slot, drops): (u64, bool) = match edit { .Insert(s) => (s.to_u64(), false), .Swap(s) => (s.to_u64(), true), _ => fail Error.Corrupt }
+            let (width, count) = (ne_width(node.kind), node.count.to_u64())
+            if low + width + 2 * count > usable ||
+               (drops && (count == 0 || slot >= count || !free_plan_ok(fp, low, usable, io.bytes.len(), io.base))) ||
+               (!drops && slot > count) {
+                fail Error.Corrupt
+            }
+            let left = if drops { count - 1 } else { count }
+            let at = if drops && count != 1 && fp.alloc_kind != plan_alloc_tag(.Walk) {
+                slab_free_and_alloc(mut io.bytes, io.base, low, usable, width, left, nbyte, fp)?
+            } else {
+                if drops {
+                    slab_apply_free(mut io.bytes, io.base, low, fp)
+                    if count == 1 { slab_reset_empty(mut io.bytes, io.base, low, usable) }
+                }
+                slab_alloc_proved(mut io.bytes, io.base, low, usable, width, left, nbyte)?
+            }
+            if at < low + width || nbyte > usable || at > usable - nbyte || low + width + 2 * (left + 1) > usable { fail Error.Corrupt }
+            let ptr = ne_slot(low, width, slot)
+            slab_write_cell(mut io.bytes, io.base, at, src, cell, cell_len)
+            if !drops && slot < count { io.bytes.copy_within(io.base + ptr + 2, io.base + ptr, 2 * (count - slot)) }
+            io.bytes.put_u16_be(io.base + ptr, at.to_u16())
+            if !drops || count == 1 { io.bytes.put_u16_be(io.base + low + 3, (left + 1).to_u16()) }
+        }
+    }
+}
+
+/// Plan a whole-node compaction of a checked node: cells repacked in directory
+/// order from the usable end (cell 0 highest), no freeblocks, zero fragments and
+/// a zeroed gap between the directory and the content area.
+priv fn plan_defragment(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, mut tmp: LayoutScratch, mut out: Encoded) fails { Error } {
+    out.bytes.clear()
+    out.offsets.clear()
+    out.ops.clear()
+    let _ = check_node(page, id, g, spec, mut tmp)?
+    let low = page_header_off(id.raw)
+    let usable = g.usable
+    if low >= usable || usable > page.len { fail Error.Corrupt }
+    out.bytes.push_bytes(page[low..usable])
+    ne_defragment(mut out.bytes, low, usable, false, 0)?
+    ne_diff(page, low, usable, mut out)
+}
+/// The complete table-leaf cell for one row when its payload is wholly local
+/// (varint payload length, varint rowid, payload), or [] when it must overflow.
+/// slots: [] writes every value; -1 writes NULL; -2 writes the rowid; k >= 0 column k.
+priv fn pack_small_leaf(row: WriteRow, slots: Vec<i64>, usable: u64) -> Vec<u8> fails { Error } {
+    if usable < MIN_USABLE_SIZE || usable > MAX_PAGE_SIZE { fail Error.Usage }
+    let fields: Vec<Field> = []
+    let picks = slots.view_of()
+    for i in 0..picks.len {
+        let k = picks[i]
+        if k == -1 { fields.push(Field.NullAlias) }
+        else if k == -2 { fields.push(Field.Rowid) }
+        else if k < 0 { fail Error.Usage }
+        else {
+            if k > 0xffff_ffff { fail Error.Usage }
+            fields.push(Field.Column(ColumnId { raw: k.to_u32() }))
+        }
+    }
+    let record = std.bytes.Bytes.new()
+    put_record(row.vals.view_of(), row.id, fields.view_of(), mut record)?
+    let total = record.len()
+    if total > 2_147_483_647 { fail Error.ResourceLimit }
+    if total > usable - 35 {
+        let none: Vec<u8> = []
+        return none
+    }
+    let packed: Vec<u8> = []
+    push_varint(mut packed, total)
+    push_varint(mut packed, row.id.to_u64())
+    packed.push_bytes(record.view_of())
+    packed
+}

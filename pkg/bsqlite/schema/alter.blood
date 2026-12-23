@@ -1,0 +1,307 @@
+namespace bsqlite
+
+priv enum AlterOp {
+    RenameTable(str), RenameColumn(ColumnId, str), AddColumn(str), DropColumn(ColumnId),
+    AddCheck(str), DropConstraint(str), SetNotNull(ColumnId), DropNotNull(ColumnId),
+}
+
+/// Boundaries from the same grammar that admits a writable table. A column
+/// rule includes its optional CONSTRAINT name and ON CONFLICT clause. These
+/// coordinates always address the original (un-normalized) schema text.
+@derive(Copy)
+priv struct RuleSite {
+    priv column: Option<u64>, priv name: Option<Token>, priv keyword: Token,
+    priv start: u64, priv end: u64, priv next: u64, priv to: u64,
+}
+priv struct DefinitionSites {
+    priv references: Vec<ReferenceSite> = [],
+    priv collect: bool = false, priv table: Option<Token> = .None, priv close: u64 = 0,
+    priv segments: Vec<(u64, u64)> = [], priv rules: Vec<RuleSite> = [],
+}
+
+/// A failing runtime schema guard is different from invalid statement
+/// syntax. 3.55 also reports the guard's result column at prepare time,
+/// even though it never delivers a row.
+priv struct AlterRule {
+    priv table: TableId, priv dependencies: bool = false, priv rejected: bool = false,
+    priv label: Option<str> = .None, priv renamed: bool = false, priv reference_default: bool = false,
+    priv clock_default: bool = false, priv stored_added: bool = false,
+    priv rename_from: str = "", priv rename_to: str = "", priv drop_column: bool = false,
+}
+
+priv fn alter_table_empty(mut p: Pager, cat: Catalog, table: TableId) -> bool needs { std.sys.Fs } fails { Error } {
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let c = open_cursor(p, primary, .Current, .Asc)
+    first(mut p, primary, mut c)? is .None
+}
+
+priv fn shadows_rowid(t: Table, name: str) -> bool {
+    !t.without_rowid && (name_eq(name, "rowid") || name_eq(name, "oid") || name_eq(name, "_rowid_"))
+}
+
+priv fn alter_column(t: Table, mut d: Ddl) -> ColumnId fails { Error } {
+    let token = d.take_name()?
+    let .Some(i) = t.col_index(span_text(d.b, token)) else { fail Error.NotFound }
+    ColumnId { raw: i.to_u32() }
+}
+
+priv fn alter_body(mut d: Ddl) -> str fails { Error } {
+    let from = d.peek().off
+    let end = sql_extent(d.b, from)?.end
+    if from >= end { fail Error.Sql { at: from } }
+    d.at = end
+    ddl_slice(d.b, from, end)?
+}
+
+priv fn alter_op(t: Table, mut d: Ddl, mut suffix: str, mut quoted: bool) -> AlterOp fails { Error } {
+    if d.accept("ADD") {
+        if d.is_word("CHECK") || d.is_word("CONSTRAINT") { return .AddCheck(alter_body(mut d)?) }
+        let _ = d.accept("COLUMN")
+        return .AddColumn(alter_body(mut d)?)
+    }
+    if d.accept("DROP") {
+        if d.accept("CONSTRAINT") {
+            let tok = d.take_name()?
+            return .DropConstraint(span_text(d.b, tok))
+        }
+        let _ = d.accept("COLUMN")
+        return .DropColumn(alter_column(t, mut d)?)
+    }
+    if d.accept("ALTER") {
+        let _ = d.accept("COLUMN")
+        let col = alter_column(t, mut d)?
+        let add = d.accept("SET")
+        if !add { d.expect("DROP")? }
+        let start = d.peek().off
+        d.expect("NOT")?
+        d.expect("NULL")?
+        if !add { return .DropNotNull(col) }
+        ddl_conflict(mut d, d.b.len)?
+        suffix = ddl_slice(d.b, start, sql_extent(d.b, start)?.end)?
+        return .SetNotNull(col)
+    }
+    if d.accept("RENAME") {
+        if d.accept("TO") {
+            let token = d.take_name()?
+            let name = span_text(d.b, token)
+            ddl_reserved(name, token.off)?
+            return .RenameTable(name)
+        }
+        let _ = d.accept("COLUMN")
+        let col = alter_column(t, mut d)?
+        d.expect("TO")?
+        let token = d.take_name()?
+        quoted = token.kind != TK_IDENT
+        return .RenameColumn(col, span_text(d.b, token))
+    }
+    fail Error.Sql { at: d.peek().off }
+}
+
+priv fn sql_splice(sql: str, start: u64, end: u64, insert: str) -> str fails { Error } {
+    if end < start || end > sql.len { fail Error.Corrupt }
+    if sql.len - (end - start) + insert.len > 1_048_576 { fail Error.ResourceLimit }
+    let out = std.text.with_capacity(sql.len - (end - start) + insert.len)
+    out.push(sql[0..start])
+    out.push(insert)
+    out.push(sql[end..sql.len])
+    out
+}
+
+priv fn constraint_site(sql: str, sites: DefinitionSites, name: str) -> Option<RuleSite> {
+    for site in sites.rules {
+        if site.name is .Some(token) && name_eq(name, span_text(sql, token)) { return .Some(site) }
+    }
+    .None
+}
+
+priv fn remove_rule(sql: str, site: RuleSite) -> str fails { Error } {
+    if site.column is .None {
+        if site.start == 0 || sql.byte(site.start - 1) != ',' { fail Error.Corrupt }
+        return sql_splice(sql, site.start - 1, site.to, "")?
+    }
+    let gap = if site.next < site.to { " " } else { "" }
+    sql_splice(sql, site.start, site.next, gap)?
+}
+
+priv fn null_rule(t: Table, sites: DefinitionSites, col: ColumnId, suffix: str) -> str fails { Error } {
+    let end = sites.segments[col.raw].1
+    if end > t.sql.len { fail Error.Corrupt }
+    let add_len: u64 = if suffix.len > 0 { suffix.len + 1 } else { 0 }
+    if add_len > 1_048_576 { fail Error.ResourceLimit }
+    let target = col.raw.to_u64()
+    let out = std.text.with_capacity(t.sql.len + add_len)
+    let cursor: u64 = 0
+    let have_span = false
+    let span_start: u64 = 0
+    let span_next: u64 = 0
+    for site in sites.rules {
+        if site.column != .Some(target) || !tok_is(t.sql, site.keyword, "NOT") { continue }
+        let min_start = if have_span { span_start } else { cursor }
+        if site.start < min_start || site.next < site.start || site.next > end { fail Error.Corrupt }
+        // Adjacent column rules overlap on the separating gap (`prev.next > site.start`),
+        // so merge overlapping or touching spans before copying kept slices once.
+        if have_span && site.start <= span_next {
+            if site.next > span_next { span_next = site.next }
+            continue
+        }
+        if have_span {
+            out.push(t.sql[cursor..span_start])
+            out.push(" ")
+            cursor = span_next
+        }
+        have_span = true
+        span_start = site.start
+        span_next = site.next
+    }
+    if have_span {
+        out.push(t.sql[cursor..span_start])
+        if span_next < end { out.push(" ") }
+        cursor = span_next
+    }
+    out.push(t.sql[cursor..end])
+    if suffix.len > 0 {
+        out.push(" ")
+        out.push(suffix)
+    }
+    out.push(t.sql[end..t.sql.len])
+    if out.len > 1_048_576 { fail Error.ResourceLimit }
+    out
+}
+
+priv fn drop_segment(t: Table, sites: DefinitionSites, col: ColumnId) -> str fails { Error } {
+    let i = col.raw.to_u64()
+    if t.cols.len() == 1 || t.cols[i].pk { fail Error.Sql { at: sites.segments[i].0 } }
+    let remaining: u64 = 0
+    for j in 0..t.cols.len() {
+        if j != i && !t.cols[j].generated { remaining += 1 }
+    }
+    if remaining == 0 { fail Error.Sql { at: sites.segments[i].0 } }
+    for site in sites.rules {
+        if site.column == .Some(i) && tok_is(t.sql, site.keyword, "UNIQUE") { fail Error.Sql { at: site.keyword.off } }
+    }
+    let (start, end) = sites.segments[i]
+    if i + 1 == t.cols.len() { return sql_splice(t.sql, start - 1, end, "")? }
+    let next = lex_at(t.sql, sites.segments[i + 1].0)
+    sql_splice(t.sql, lex_at(t.sql, start).off, next.off, "")?
+}
+
+priv fn add_definition(t: Table, sites: DefinitionSites, text: str, mut rule: AlterRule,
+                  mut rewrite: RowRewrite, hash_key: std.crypto.SipKey) -> str fails { Error } {
+    let n = t.cols.len()
+    let end = sites.segments[n - 1].1
+    let next = sql_splice(t.sql, end, end, ", $text")?
+    // A single column, not a splice of multiple definitions or a tail.
+    let cols: Vec<ColDdl> = []
+    let keys: Vec<KeyDef> = []
+    let checks: Vec<str> = []
+    let discard = DefinitionSites {}
+    ddl_column(text, 0, text.len, n, mut cols, mut keys, mut checks, mut discard)?
+    if keys.len() != 0 { fail Error.Sql { at: keys[0].at } }
+    if shadows_rowid(t, cols[0].name) || t.col_index(cols[0].name) is .Some { fail Error.Sql { at: end } }
+    let desc = false
+    let .Some(added) = parse_column_def(text, 0, text.len, mut desc) else { fail Error.Sql { at: end } }
+    rule.reference_default = discard.references.len() != 0 && !(added.dflt is .Null | .None)
+    rule.clock_default = added.dflt is .CurrentDate | .CurrentTime | .CurrentTimestamp
+    rule.stored_added = added.generated && !added.generated_virtual
+    if cols[0].not_null && (added.dflt is .Null | .None) {
+        rule.label = .Some("sqlite_fail('Cannot add a NOT NULL column with default value NULL', 1)")
+        rewrite = .Validate(rule.table)
+    }
+    if table_option(t.sql, "STRICT") && (try ddl_strict_type(added.decl, end)) is .Err {
+        rule.rejected = true
+        return next
+    }
+    let def = write_table_with_key(next, hash_key)?
+    if def.table.cols.len() != n + 1 { fail Error.Sql { at: end } }
+    if checks.len() > 0 || def.strict.len() > 0 { rewrite = .Validate(rule.table) }
+    next
+}
+
+priv fn add_check(t: Table, sites: DefinitionSites, text: str, mut rule: AlterRule, hash_key: std.crypto.SipKey) -> str fails { Error } {
+    let d = Ddl { b: text, at: 0 }
+    rule.label = .Some("sqlite_fail('constraint failed', 19)")
+    if d.accept("CONSTRAINT") {
+        let tok = d.take_name()?
+        let name = span_text(text, tok)
+        let escaped = std.text.replace(name, "'", "''")
+        rule.label = .Some("sqlite_fail('constraint $escaped already exists', 1)")
+        rule.rejected = constraint_site(t.sql, sites, name) is .Some
+    }
+    d.expect("CHECK")?
+    let keys: Vec<KeyDef> = []
+    let checks: Vec<str> = []
+    let discard = DefinitionSites {}
+    ddl_table_constraint(text, 0, text.len, [], mut keys, mut checks, mut discard)?
+    let retained = 0u64
+    let _ = ss_check_exprs(t, checks.view_of(), mut retained)?
+    let next = sql_splice(t.sql, sites.close, sites.close, ", $text")?
+    let _ = write_table_with_key(next, hash_key)?
+    next
+}
+
+priv fn drop_constraint(t: Table, sites: DefinitionSites, name: str, mut rule: AlterRule) -> str fails { Error } {
+    if constraint_site(t.sql, sites, name) is .Some(site) {
+        if tok_is(t.sql, site.keyword, "CHECK") || tok_is(t.sql, site.keyword, "NOT") {
+            return remove_rule(t.sql, site)?
+        }
+        if tok_is(t.sql, site.keyword, "DEFAULT") || tok_is(t.sql, site.keyword, "COLLATE") {
+            return sql_splice(t.sql, site.start, site.keyword.off, " ")?
+        }
+    }
+    rule.rejected = true
+    t.sql.clone()
+}
+
+priv fn plan_alter(cat: Catalog, rows: [SchemaLine], sql: str) -> SchemaDelta fails { Error } {
+    let d = Ddl { b: sql, at: 0 }
+    d.expect("ALTER")?
+    d.expect("TABLE")?
+    let name = object_name(mut d)?
+    if name_eq(span_text(sql, name), "sqlite_sequence") { fail Error.Unsupported }
+    let .Some(ti) = cat.schema.table_index(span_text(sql, name)) else { fail Error.NotFound }
+    let t = cat.schema.tables[ti]
+    let suffix = ""
+    let quoted = false
+    let op = alter_op(t, mut d, mut suffix, mut quoted)?
+    ddl_finish(sql, d.at)?
+    let table = TableId { raw: ti.to_u32() }
+    if op is .RenameTable(next) { return plan_rename(cat, rows, table, .Object, next, true)? }
+    if op is .RenameColumn(col, next) { return plan_rename(cat, rows, table, .Column(col), next, quoted)? }
+    let sites = DefinitionSites { collect: true }
+    let _ = table_definition_with_key(t.sql, mut sites, cat.schema.hash_key)?
+    let rule = AlterRule { table }
+    let rewrite: RowRewrite = .Metadata
+    let changed = match op {
+        .AddColumn(text) => add_definition(t, sites, text, mut rule, mut rewrite, cat.schema.hash_key)?,
+        .AddCheck(text) => {
+            rewrite = .Validate(rule.table)
+            add_check(t, sites, text, mut rule, cat.schema.hash_key)?
+        }
+        .DropConstraint(key) => drop_constraint(t, sites, key, mut rule)?,
+        .SetNotNull(col) => {
+            rule.label = .Some("sqlite_fail('constraint failed', 19)")
+            rewrite = .Validate(rule.table)
+            null_rule(t, sites, col, suffix)?
+        }
+        .DropNotNull(col) => null_rule(t, sites, col, "")?,
+        .DropColumn(col) => {
+            rule.drop_column = true
+            let mapping: Vec<ColumnId> = []
+            for i in 0..t.cols.len() { if i != col.raw.to_u64() { mapping.push(ColumnId { raw: i.to_u32() }) } }
+            rule.dependencies = true
+            rewrite = .Rebuild(rule.table, mapping)
+            drop_segment(t, sites, col)?
+        }
+        .RenameTable | .RenameColumn => fail Error.Corrupt,
+    }
+    let edits: Vec<LineEdit> = []
+    for row in rows {
+        if !name_eq(row.kind, "table") || !name_eq(row.name, t.name) { continue }
+        let line = row.clone()
+        line.sql = .Some(move changed)
+        edits.push(.Replace(row.id, move line))
+        break
+    }
+    if edits.len() != 1 { fail Error.Corrupt }
+    SchemaDelta { stamp: cat.epoch, edits, rewrite, alter: .Some(move rule) }
+}

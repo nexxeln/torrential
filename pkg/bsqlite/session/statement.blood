@@ -1,0 +1,886 @@
+namespace bsqlite
+
+@derive(Copy, Eq)
+pub enum StepResult { Row, Done }
+
+@derive(Copy, Eq)
+priv enum DrainBufKind { Int2, IndexInt2, OrderInt2, Range, Index }
+
+/// Whether `kind` stores pre-decoded 2-column non-NULL integer rows in `rb_vals` guarded by
+/// `rb_gate` (eligible for lock-free `try_pop_range_buf` and `drain_child` consumption).
+/// Exhaustive match so any new variant fails compilation until classified.
+@inline
+priv fn drain_buf_is_int2(kind: DrainBufKind) -> bool {
+    match kind {
+        .Int2 | .IndexInt2 | .OrderInt2 => true,
+        .Range | .Index => false,
+    }
+}
+
+/// A statement owns its SQL, program, bindings and current row. The shared
+/// word identifies its owner, never a pointer to the file or the database.
+pub linear struct Statement {
+    priv life: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv gate: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv owner: u64,
+    priv serial: u64,
+    priv retained: u64,
+    priv state: StatementPhase,
+    priv failed_ext: i32 = 0,
+    priv values: Vec<OwnedVal>,
+    priv cells: Vec<OwnedVal>,
+    priv single: OwnedVal = .Null,
+    priv active_kind: ActiveKind = .None,
+    // Deferred-advance batch buffer state. For `.Int2`, `.IndexInt2`, and
+    // `.OrderInt2`, `rb_vals` holds pre-decoded 2-column non-NULL integer rows
+    // valid while `gate == rb_gate`.
+    // For `.IndexInt2`, `rb_rowids[k]` stores the index leaf `next_at` when
+    // `!rb_has_keys` or `at | (off << 16) | (len << 40)` into `rb_keys` when
+    // `rb_has_keys`. For `.OrderInt2`, the rows come from
+    // `st.reading[0].cursor.order_rows` (when `.Flat`), leaving at least one row
+    // before both `end` and `remaining == 0` for `pull_flat`; `flush_range_buf`
+    // advances `order_rows.pos` and decrements `remaining` by `rb_pos` (outside
+    // the `s.frame_owner` check because `.Flat` lives in `st.reading[0]`). For
+    // `.Range` and `.Index`, `rb_gate` stays 1 (never matching the atomic gate)
+    // and the rows themselves were written straight to the caller's batch
+    // buffer; `rb_pos` rows have been consumed and `flush_range_buf` reconciles
+    // the cursor before any subsequent read.
+    priv rb_gate: u64 = 1,
+    priv rb_pos: u32 = 0,
+    priv rb_len: u32 = 0,
+    priv res_miss: u8 = 0,
+    priv res_skip: u8 = 0,
+    priv rb_kind: DrainBufKind = .Int2,
+    priv rb_has_keys: bool = false,
+    priv eager_done: bool = false,
+    priv rb_start_rem: u64 = 0,
+    priv rb_start_last: Option<i64> = .None,
+    priv rb_start_leaf: Option<CursorLeaf> = .None,
+    priv rb_start_at: u64 = 0,
+    priv rb_vals: Vec<i64> = [],
+    priv rb_rowids: Vec<i64> = [],
+    priv rb_keys: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv rb_segs: Vec<RangeLeafSeg> = [],
+    priv rb_popped: Vec<PgNode> = [],
+    // Overflow cursor and general-read state when this statement runs concurrently
+    // with a sibling owning `Session.frame`.
+    priv frame: Vec<ReadCursor> = [],
+    priv reading: Vec<PendingRead> = [],
+    priv clock: Option<SqlClock> = .None,
+    priv plan: PreparedSql,
+}
+
+pub enum StatementEnd { Closed, Failed(Error), WrongOwner(Statement) }
+
+@derive(Copy)
+priv struct ConnectionTag { priv marker: u8 }
+priv struct StatementFamily {
+    priv tag: u64,
+    priv life: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv gate: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv last_serial: u64,
+    priv children: u64,
+}
+
+@derive(Copy, Eq)
+priv struct SchemaStamp { priv layout: Epoch, priv semantics: Epoch }
+
+// Keep the large immutable programs in place across handle claims. Match
+// the tag directly and borrow only the selected payload (#296). A read the
+// frame can serve is bound once as a `Select`; others rebind per execution.
+priv enum PreparedBody {
+    Single(FastSelect), Point(Box<FastPoint>), Select(Box<SelectPlan>), Join(Vec<JoinPlan>), Data(Box<Program>), Command(Control), Schema(Box<SchemaEdit>),
+}
+priv const EXPIRED_EPOCH: Epoch = Epoch { raw: 0 }
+priv const EXPIRED_STAMP: SchemaStamp = SchemaStamp { layout: EXPIRED_EPOCH, semantics: EXPIRED_EPOCH }
+
+@derive(Copy, Eq)
+priv enum PrepareMode { Normal, Quiet, QuietExpired }
+
+priv struct PreparedSql {
+    priv arity: u32, priv page_access: bool, priv writes: bool, priv uses_clock: bool, priv trusted_snapshot: bool,
+    priv stamp: SchemaStamp, priv expire: Epoch, priv body: PreparedBody,
+    priv source: str, priv single_name: str, priv single_decl: str, priv columns: Vec<ColSpec>, priv fragments: Vec<ReadFragment>,
+    priv fast: Option<FastDml>,
+    priv range_sum: FastRangeSum = FastRangeSum {},
+    priv hash_key: std.crypto.SipKey,
+}
+
+@derive(Copy)
+priv enum StatementPhase { Ready, Pull, SingleRow, BoundRow(u32), Done, Failed(Error), Spent }
+
+@derive(Copy, Eq)
+priv enum ActiveKind { None, Reader, Writer }
+
+/// Zero means closed. A live hot tag always has a nonzero generation, so
+/// 1 can mark a close-only family without impersonating another owner.
+/// Retain the original handle separately for reset and finish on poison.
+priv const CLOSE_ONLY: u64 = 1
+
+priv fn signal_poison(mut db: Database) needs { std.sys.Fs } {
+    if !(db.session.pager.phase is .Poisoned) { return }
+    release_tx_locks(mut db.session.pager)
+    drop_db_maps(mut db)
+    if db.family is .Some(f) {
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(f.life, |word: std.sync.Atomic<u64>| {
+            std.sync.Atomic.store(word, CLOSE_ONLY, .Release)
+        })
+        gate_store(f.gate, GATE_BUSY | GATE_NO_FAST | GATE_STEP_SLOW)
+    }
+}
+
+@inline
+priv fn statement_dead_err(tag: u64) -> Error {
+    if tag == CLOSE_ONLY { .Io } else { .Usage }
+}
+
+@inline
+priv fn live_statement(st: Statement) fails { Error } {
+    let tag = family_tag(st)
+    if tag == st.owner { return }
+    fail statement_dead_err(tag)
+}
+
+@inline
+priv fn check_watch_lease(p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    if p.lease.guard is .Watch | .Absent { watch_lease(p)? }
+}
+
+@inline
+priv fn family_tag(st: Statement) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(st.life, |word: std.sync.Atomic<u64>| -> u64 {
+        std.sync.Atomic.load(word, .Acquire)
+    })
+}
+
+priv fn retire_family(move family: Option<StatementFamily>) {
+    match move family {
+        .None => (),
+        .Some(f) => {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(f.life, |word: std.sync.Atomic<u64>| {
+                std.sync.Atomic.store(word, 0, .Release)
+            })
+            gate_store(f.gate, GATE_BUSY | GATE_NO_FAST | GATE_STEP_SLOW)
+            let _ = std.hot.try_box_drop<ConnectionTag>(f.tag)
+            let StatementFamily { life, gate, .. } = move f
+            std.sync.Shared.release_atomic(move life)
+            std.sync.Shared.release_atomic(move gate)
+        }
+    }
+}
+
+@inline
+priv fn statement_owner(st: Statement, db: Database) -> bool {
+    let tag = family_tag(st)
+    if tag == 0 || (tag != CLOSE_ONLY && tag != st.owner) { return false }
+    let .Some(f) = db.family else { return false }
+    f.tag == st.owner && st.serial != 0 && st.serial <= f.last_serial && f.children > 0
+}
+
+@inline
+pub fn bsqlite.internal.release_statement(move st: Statement) {
+    release_statement_inner(move st)
+}
+
+@inline
+priv fn release_statement(move st: Statement) {
+    release_statement_inner(move st)
+}
+
+@inline
+priv fn release_statement_inner(move st: Statement) {
+    let Statement { life, gate, .. } = move st
+    std.sync.Shared.release_atomic(move life)
+    std.sync.Shared.release_atomic(move gate)
+}
+
+/// An orphan has no pager or file resource. A live child must go back to
+/// the owner, since completing its execution can still fail.
+pub fn Statement.release_closed(move st: Statement) -> Option<Statement> {
+    if family_tag(st) != 0 { return .Some(move st) }
+    release_statement(move st)
+    .None
+}
+
+priv fn schema_stamp(s: Session) -> SchemaStamp {
+    SchemaStamp { layout: s.layout, semantics: s.semantics }
+}
+
+@derive(Copy)
+priv enum ReadForm { Compact, Framed }
+
+priv const EMPTY_SPAN: StrSpan = StrSpan { off: 0, len: 0 }
+
+@derive(Copy)
+priv struct PointSyntax {
+    priv once: bool = false,
+    priv star: bool = false,
+    priv arity: u32 = 0,
+    priv ncols: u8 = 0,
+    priv table: StrSpan = EMPTY_SPAN,
+    priv key: StrSpan = EMPTY_SPAN,
+    priv cols: [StrSpan; 8] = [EMPTY_SPAN; 8],
+}
+
+priv enum PointPlan {
+    Single { fast: FastSelect, name: str, decl: str, arity: u32 },
+    Point { point: Box<FastPoint>, cols: Vec<ColSpec>, arity: u32 },
+}
+
+@inline
+priv fn tok_span(t: Token) -> StrSpan { StrSpan { off: t.off.to_u32(), len: t.len.to_u32() } }
+
+@inline
+priv fn span_eq_ci(b: [u8], sp: StrSpan, s: str) -> bool {
+    let len = sp.len.to_u64()
+    if len != s.len { return false }
+    let off = sp.off.to_u64()
+    for i in 0..len {
+        if std.text.ascii_upper(b[off + i]) != std.text.ascii_upper(s.byte(i)) { return false }
+    }
+    true
+}
+
+@inline
+priv fn is_point_reserved(b: [u8], t: Token) -> bool {
+    if t.len < 3 { return false }
+    tok_is(b, t, "NOT") || tok_is(b, t, "NULL") || tok_is(b, t, "CASE") ||
+        tok_is(b, t, "EXISTS") || tok_is(b, t, "UNION") ||
+        tok_is(b, t, "EXCEPT") || tok_is(b, t, "INTERSECT") ||
+        tok_is(b, t, "CURRENT_DATE") || tok_is(b, t, "CURRENT_TIME") ||
+        tok_is(b, t, "CURRENT_TIMESTAMP")
+}
+
+@inline
+priv fn point_stmt_end(b: [u8], after: u64) -> Option<u64> {
+    let tail = lex_at(b, after)
+    if tok_punct(b, tail, ';') {
+        if lex_at(b, tail.off + 1).kind != TK_END { return .None }
+        return .Some(tail.off)
+    }
+    if tail.kind == TK_END { return .Some(tail.off) }
+    .None
+}
+
+/// Single-pass parse for `SELECT ?[N]` and `SELECT <1..8 bare cols | *> FROM
+/// [main.]<table> WHERE <col> = ?[N]` (either operand order). Any other form
+/// or error returns `false` so the full parser runs unchanged.
+priv fn parse_point_syntax(b: [u8], first: Token, mut out: PointSyntax) -> bool {
+    let t = lex_at(b, tok_after(first))
+    if tok_punct(b, t, '?') {
+        let .Some((arity, after_q)) = try_slot_number(b, t, 0) else { return false }
+        let .Some(stmt_end) = point_stmt_end(b, after_q) else { return false }
+        if stmt_end > MAX_SQL_BYTES { return false }
+        let end = stmt_end
+        while end > after_q && is_space(b[end - 1]) { end -= 1 }
+        out.once = true
+        out.arity = arity
+        out.key = StrSpan { off: t.off.to_u32(), len: (end - t.off).to_u32() }
+        return true
+    }
+    let from_tok = Token { kind: TK_END, off: 0, len: 0 }
+    if tok_punct(b, t, '*') {
+        from_tok = lex_at(b, tok_after(t))
+        if !tok_is(b, from_tok, "FROM") { return false }
+        out.star = true
+    } else {
+        if t.kind != TK_IDENT || tok_is(b, t, "DISTINCT") || tok_is(b, t, "ALL") || is_point_reserved(b, t) {
+            return false
+        }
+        let count = 0u64
+        let cur = t
+        loop {
+            out.cols[count] = tok_span(cur)
+            count += 1
+            let sep = lex_at(b, tok_after(cur))
+            if tok_punct(b, sep, ',') {
+                if count == 8 { return false }
+                cur = lex_at(b, tok_after(sep))
+                if cur.kind != TK_IDENT || is_point_reserved(b, cur) { return false }
+                continue
+            }
+            if !tok_is(b, sep, "FROM") { return false }
+            from_tok = sep
+            break
+        }
+        out.ncols = count.to_u8()
+    }
+    let tbl = lex_at(b, tok_after(from_tok))
+    if tbl.kind != TK_IDENT { return false }
+    let after_tbl = lex_at(b, tok_after(tbl))
+    if tok_punct(b, after_tbl, '.') {
+        if !tok_is(b, tbl, "MAIN") { return false }
+        tbl = lex_at(b, tok_after(after_tbl))
+        if tbl.kind != TK_IDENT { return false }
+        after_tbl = lex_at(b, tok_after(tbl))
+    }
+    if is_point_reserved(b, tbl) { return false }
+    if !tok_is(b, after_tbl, "WHERE") { return false }
+    let lhs = lex_at(b, tok_after(after_tbl))
+    let (key, arity, after_pred) = if tok_punct(b, lhs, '?') {
+        let .Some((n, aq)) = try_slot_number(b, lhs, 0) else { return false }
+        let eq = lex_at(b, aq)
+        if !tok_punct(b, eq, '=') { return false }
+        let rhs = lex_at(b, tok_after(eq))
+        if rhs.kind != TK_IDENT || is_point_reserved(b, rhs) { return false }
+        (rhs, n, tok_after(rhs))
+    } else if lhs.kind == TK_IDENT && !is_point_reserved(b, lhs) {
+        let eq = lex_at(b, tok_after(lhs))
+        if !tok_punct(b, eq, '=') { return false }
+        let rhs = lex_at(b, tok_after(eq))
+        if !tok_punct(b, rhs, '?') { return false }
+        let .Some((n, aq)) = try_slot_number(b, rhs, 0) else { return false }
+        (lhs, n, aq)
+    } else { return false }
+    let .Some(stmt_end) = point_stmt_end(b, after_pred) else { return false }
+    if stmt_end > MAX_SQL_BYTES { return false }
+    out.table = tok_span(tbl)
+    out.key = tok_span(key)
+    out.arity = arity
+    true
+}
+
+priv fn find_point_col(b: [u8], sp: StrSpan, table: Table) -> Option<u32> {
+    let found: Option<u32> = .None
+    for i in 0..table.cols.len() {
+        if span_eq_ci(b, sp, table.cols[i].name) {
+            if found is .Some { return .None }
+            found = .Some(i.to_u32())
+        }
+    }
+    if found is .Some { return found }
+    if span_eq_ci(b, sp, "rowid") || span_eq_ci(b, sp, "oid") || span_eq_ci(b, sp, "_rowid_") {
+        return .Some(ROWID_COL)
+    }
+    .None
+}
+
+priv fn point_col_label(table: Table, ci: u32) -> str {
+    if ci == ROWID_COL {
+        if table.rowid_alias is .Some(a) { table.cols[a].name.clone() } else { "rowid" }
+    } else { table.cols[ci].name.clone() }
+}
+
+priv fn point_col_decl(table: Table, ci: u32) -> str {
+    if ci == ROWID_COL {
+        if table.rowid_alias is .Some(a) { table.cols[a].decl.clone() } else { "INTEGER" }
+    } else { table.cols[ci].decl.clone() }
+}
+
+/// Bind and plan a fresh [[PointSyntax]] directly into `FastSelect` or
+/// `FastPoint` without constructing a `Query` arena. Returns `.None` for any
+/// schema detail the general planner must inspect (defaults, views, errors).
+priv fn bind_point_syntax(pages: u64, cat: Catalog, b: [u8], syn: PointSyntax) -> Option<PointPlan> {
+    let arity = syn.arity
+    let slot = arity - 1
+    if syn.once {
+        let name = raw_text(b, Token { kind: TK_PUNCT, off: syn.key.off.to_u64(), len: syn.key.len.to_u64() })
+        return .Some(.Single { fast: FastSelect { slot, budget: MAX_BUFFERED_RECORD, source: .Once }, name: move name, decl: "", arity })
+    }
+    if span_eq_ci(b, syn.table, "sqlite_schema") || span_eq_ci(b, syn.table, "sqlite_master") { return .None }
+    let found_ti: Option<u64> = for ti in 0u64..cat.schema.tables.len() {
+        if span_eq_ci(b, syn.table, cat.schema.tables[ti].name) { break .Some(ti) }
+    } else { .None }
+    let .Some(ti) = found_ti else { return .None }
+    let table = cat.schema.tables[ti]
+    let ntable = table.cols.len()
+    if ntable == 0 || table.root < 2 || table.root.to_u64() > pages { return .None }
+    for dc in 0..ntable {
+        if !(table.cols[dc].dflt is .None | .Null) || !(table.cols[dc].visibility is .Visible) { return .None }
+    }
+    let .Some(ki) = find_point_col(b, syn.key, table) else { return .None }
+    let idxs = [0u32; 8]
+    let ncols = 0u64
+    let intern_bytes = syn.key.len.to_u64()
+    if syn.star {
+        if ntable > 8 { return .None }
+        ncols = ntable
+        for k in 0..ncols { idxs[k] = k.to_u32() }
+    } else {
+        ncols = syn.ncols.to_u64()
+        if ncols == 0 || ncols > 8 { return .None }
+        for k in 0..ncols {
+            let .Some(ci) = find_point_col(b, syn.cols[k], table) else { return .None }
+            idxs[k] = ci
+            intern_bytes += syn.cols[k].len.to_u64()
+        }
+    }
+    let budget = MAX_BUFFERED_RECORD - std.num.min(intern_bytes, MAX_BUFFERED_RECORD)
+    if table.without_rowid {
+        if ki == ROWID_COL || ti >= cat.tables.len() { return .None }
+        let .Some(cl) = table.cluster else { return .None }
+        if !cl.ordered || cl.terms.len() != 1 { return .None }
+        let term = cl.terms[0]
+        if term.column != ki || !(term.coll is .Binary) || !(table.cols[ki].coll is .Binary) { return .None }
+        if !(table.cols[ki].affinity is .Text) || table.cols[ki].generated_virtual { return .None }
+        let primary = cat.trees[cat.tables[ti].primary.raw]
+        let pslots = primary.slots.view_of()
+        let fields = [PointField.Rowid; 8]
+        let need = 0u64
+        let columns: Vec<ColSpec> = Vec.with_capacity(ncols)
+        for k in 0..ncols {
+            let ci = idxs[k]
+            if ci == ROWID_COL { return .None }
+            let col = table.cols[ci]
+            if col.coll is .Unknown || col.generated_virtual || !(col.dflt is .None | .Null) { return .None }
+            let found_fs: Option<u64> = for fs in 0u64..pslots.len() {
+                if pslots[fs] is .Column(c) && c.raw == ci { break .Some(fs) }
+            } else { .None }
+            let .Some(fs) = found_fs else { return .None }
+            if fs >= LOCAL_FIELDS { return .None }
+            fields[k] = .Stored { slot: fs, affinity: col.affinity }
+            if fs + 1 > need { need = fs + 1 }
+            let spec = result_column(col.name.clone(), col.affinity, col.coll, k)
+            spec.decl = col.decl.clone()
+            spec.has_coll = true
+            columns.push(move spec)
+        }
+        let point = Box.new(FastPoint { slot, root: table.root, table: ti, budget, count: ncols, need, fields, key: .ClusterTextBin(term.desc) })
+        return .Some(.Point { point: move point, cols: move columns, arity })
+    }
+    if ki != ROWID_COL && (table.rowid_alias != .Some(ki) || table.cols[ki].coll is .Unknown) { return .None }
+    if ncols == 1 {
+        let ci = idxs[0]
+        let field: PointField = if ci == ROWID_COL || table.rowid_alias == .Some(ci) {
+            if ci != ROWID_COL && table.cols[ci].coll is .Unknown { return .None }
+            .Rowid
+        } else {
+            let col = table.cols[ci]
+            if col.coll is .Unknown || col.slot < 0 || col.generated_virtual || !(col.dflt is .None) { return .None }
+            .Stored { slot: col.slot.to_u64(), affinity: col.affinity }
+        }
+        let fast = FastSelect { slot, budget, source: .Point { root: table.root, table: ti, field } }
+        return .Some(.Single { fast, name: point_col_label(table, ci), decl: point_col_decl(table, ci), arity })
+    }
+    let fields = [PointField.Rowid; 8]
+    let need = 0u64
+    let columns: Vec<ColSpec> = Vec.with_capacity(ncols)
+    for k in 0..ncols {
+        let ci = idxs[k]
+        if ci == ROWID_COL || table.rowid_alias == .Some(ci) {
+            if ci != ROWID_COL && table.cols[ci].coll is .Unknown { return .None }
+            let coll = if ci == ROWID_COL { Collation.Binary } else { table.cols[ci].coll }
+            let spec = result_column(point_col_label(table, ci), .Integer, coll, k)
+            spec.decl = point_col_decl(table, ci)
+            spec.has_coll = ci != ROWID_COL
+            columns.push(move spec)
+        } else {
+            let col = table.cols[ci]
+            if col.coll is .Unknown || col.slot < 0 || col.slot.to_u64() >= LOCAL_FIELDS ||
+                col.generated_virtual || !(col.dflt is .None | .Null) { return .None }
+            let fs = col.slot.to_u64()
+            fields[k] = .Stored { slot: fs, affinity: col.affinity }
+            if fs + 1 > need { need = fs + 1 }
+            let spec = result_column(col.name.clone(), col.affinity, col.coll, k)
+            spec.decl = col.decl.clone()
+            spec.has_coll = true
+            columns.push(move spec)
+        }
+    }
+    let point = Box.new(FastPoint { slot, root: table.root, table: ti, budget, count: ncols, need, fields })
+    .Some(.Point { point: move point, cols: move columns, arity })
+}
+
+priv fn query_uses_clock(q: Query) -> bool {
+    for node in q.exprs {
+        if node.kind is .Call(call) && call.func is .Date { return true }
+    }
+    false
+}
+
+priv fn fragments_use_clock(fragments: [ReadFragment]) -> bool {
+    for frag in fragments {
+        if query_uses_clock(frag.query) { return true }
+    }
+    false
+}
+
+priv fn target_uses_clock(cat: Catalog, target: ChangeTarget) -> bool {
+    let .Table(tid) = target else { return true }
+    let t = cat.schema.tables[tid.raw]
+    for col in t.cols {
+        if col.dflt is .CurrentDate | .CurrentTime | .CurrentTimestamp { return true }
+    }
+    for chk in cat.tables[tid.raw].checks {
+        if query_uses_clock(chk) { return true }
+    }
+    if cat.objects is .Some(objects) {
+        for rule in objects.triggers {
+            if name_eq(rule.owner, t.name) { return true }
+        }
+        for ref_rule in objects.references {
+            if ref_rule.resolved is .Some(key) && key.table.raw == tid.raw &&
+                (!(ref_rule.remove is .Restrict | .NoAction) || !(ref_rule.update is .Restrict | .NoAction)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn program_uses_clock(cat: Catalog, prog: Program, fragments: [ReadFragment]) -> bool {
+    if fragments_use_clock(fragments) { return true }
+    match prog.body {
+        .Select(q) => query_uses_clock(q),
+        .Update(m) | .Delete(m) => {
+            if m.deferred || target_uses_clock(cat, m.target) || query_uses_clock(m.query) { return true }
+            m.returning is .Some(rq) && query_uses_clock(rq)
+        }
+        .Insert(ins) => {
+            if target_uses_clock(cat, ins.target) { return true }
+            if ins.returning is .Some(rq) && query_uses_clock(rq) { return true }
+            if ins.input is .Select(sq) && query_uses_clock(sq) { return true }
+            for eq in ins.tuples.expressions {
+                if query_uses_clock(eq) { return true }
+            }
+            if ins.upsert is .Some(up) {
+                for arm in up.arms {
+                    if arm.effect is .Assign(_, terms, _) && query_uses_clock(terms.arena) { return true }
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn prepare_sql(mut s: Session, text: str, form: ReadForm) -> PreparedSql needs { std.sys.Fs } fails { Error } {
+    if until_nul(text).len != text.len { fail Error.Usage }
+    if text.len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    prepare_sql_checked(mut s, text, form)?
+}
+
+priv struct PreparedNext { priv plan: Option<PreparedSql>, priv end: u64, priv tail: u64 }
+
+/// Scan and prepare the first statement in `text`, returning `plan = .None` for
+/// whitespace/comment-only input or an empty `;` statement.
+priv fn prepare_sql_next(mut s: Session, text: str, form: ReadForm) -> PreparedNext needs { std.sys.Fs } fails { Error } {
+    if until_nul(text).len != text.len { fail Error.Usage }
+    let first = lex_at(text, 0)
+    if first.kind == TK_BAD { fail Error.Sql { at: first.off } }
+    if first.kind == TK_END { return PreparedNext { plan: .None, end: text.len, tail: text.len } }
+    let extent = sql_extent(text, 0)?
+    let next_tail = if extent.end < text.len { extent.end + 1 } else { text.len }
+    if first.off >= extent.end { return PreparedNext { plan: .None, end: extent.end, tail: next_tail } }
+    if extent.end > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    let plan = prepare_sql_checked(mut s, text[0..extent.end], form)?
+    PreparedNext { plan: .Some(move plan), end: extent.end, tail: next_tail }
+}
+
+@inline
+priv fn has_fast_plan(plan: PreparedSql) -> bool {
+    if plan.fast is .Some || plan.range_sum.root != 0 { return true }
+    match plan.body {
+        .Single(_) | .Point(_) | .Join(_) => true,
+        .Select(rp) => rp.view().range.count != 0,
+        _ => false,
+    }
+}
+
+@inline
+priv fn select_program_body(epoch: Epoch, arity: u32, move query: Query) -> PreparedBody {
+    .Data(Box.new(Program {
+        epoch, key: std.bytes.Bytes.new(), holes: [],
+        parameter_count: arity, body: .Select(move query),
+    }))
+}
+
+priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> PreparedSql needs { std.sys.Fs } fails { Error } {
+    let saved_real_clock = s.pager.real_clock
+    s.pager.real_clock = false
+    defer { s.pager.real_clock = saved_real_clock }
+    let first = lex_at(text, 0)
+    if s.pager.fast_paths && form is .Compact && tok_is(text, first, "SELECT") {
+        let syn = PointSyntax {}
+        if parse_point_syntax(text, first, mut syn) {
+            fresh_catalog(mut s)?
+            let built: Option<PointPlan> = {
+                let .Some(cat) = s.catalog else { fail Error.Corrupt }
+                bind_point_syntax(page_count(s.pager), cat, text, syn)
+            }
+            if built is .Some(hit) {
+                stamp_sql_clock_if(mut s.pager, false)
+                check_watch_lease(s.pager)?
+                s.pager.observed.compiles += 1
+                let stamp = schema_stamp(s)
+                let expire = s.expire
+                return match move hit {
+                    .Single { fast, name, decl, arity } => PreparedSql {
+                        arity, page_access: false, writes: false, uses_clock: false, trusted_snapshot: false, stamp, expire, body: .Single(fast),
+                        source: "", single_name: move name, single_decl: move decl, columns: [], fragments: [], fast: .None, hash_key: s.hash_key,
+                    }
+                    .Point { point, cols, arity } => PreparedSql {
+                        arity, page_access: false, writes: false, uses_clock: false, trusted_snapshot: false, stamp, expire, body: .Point(move point),
+                        source: "", single_name: "", single_decl: "", columns: move cols, fragments: [], fast: .None, hash_key: s.hash_key,
+                    }
+                }
+            }
+        }
+    }
+    let read_stmt = is_read(text, first)
+    // Only a read parses the scanned tokens; other statements lex their own pieces.
+    let scanned = TokenSink.new(text, read_stmt)
+    let extent = scan_extent(text, first, mut scanned)?
+    if extent.end < text.len && lex_at(text, extent.end + 1).kind != TK_END { fail Error.Usage }
+    if first.off >= extent.end { fail Error.Usage }
+    let raw: [u8] = text
+    let sql = raw[0..extent.end]
+    let TokenSink { keep: has_tokens, toks: tokens } = move scanned
+    let columns: Vec<ColSpec> = []
+    let fragments: Vec<ReadFragment> = []
+    if read_stmt {
+        let params = if has_tokens { inline_slots_from_tokens_with_key(sql, tokens.view_of(), s.hash_key)? } else { inline_number_slots_with_key(sql, s.hash_key)? }
+        let arity = params.count
+        fresh_catalog(mut s)?
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        let slots = SlotSource { uses: params.view(), base: .Some(0) }
+        let q = empty_query()
+        if has_tokens { read_syntax_into(sql, move tokens, [], .Some(slots), .Direct, mut q)? }
+        else { read_syntax_into(sql, tokenize(sql)?, [], .Some(slots), .Direct, mut q)? }
+        let uses_clock = query_uses_clock(q)
+        let range_sum = FastRangeSum {}
+        let body: PreparedBody = if !may_pull_plan(q) {
+            if s.pager.fast_paths && may_join_plan(q, cat.schema) {
+                let CompiledJoin { columns: described, plan } = compile_join_read(s.pager, cat.schema, move q)?
+                columns = move described
+                match move plan {
+                    .Some(jp) => .Join([move jp]),
+                    .None => select_program_body(cat.epoch, arity, parse_read(sql, [], .Some(slots))?),
+                }
+            } else {
+                if s.pager.fast_paths && form is .Compact && q.agg_args.len() == 1 && q.cols.len() == 1 && q.sources.len() == 1 {
+                    let bq = q.clone()
+                    columns = describe_bound_read(mut s.pager, cat.schema, mut bq, slots.uses, true, mut fragments)?
+                    if fragments.len() == 0 {
+                        range_sum = range_sum_projection(bq, cat.schema)
+                    }
+                } else {
+                    columns = describe_read_with(mut s.pager, cat.schema, q, slots.uses, true, mut fragments)?
+                }
+                if !uses_clock { uses_clock = fragments_use_clock(fragments.view_of()) }
+                select_program_body(cat.epoch, arity, move q)
+            }
+        } else {
+            let CompiledRead { columns: described, plan } = compile_read(mut s.pager, cat.schema, mut q, slots.uses, mut fragments)?
+            if !uses_clock { uses_clock = fragments_use_clock(fragments.view_of()) }
+            columns = move described
+            match move plan {
+                .Some(bound) => {
+                    let BoundPlan { head, storage } = move bound
+                    if s.pager.fast_paths && form is .Compact && single_projection(q, head.narrow, head.source, cat.schema) is .Some(fast) {
+                        uses_clock = false
+                        .Single(fast)
+                    } else if s.pager.fast_paths && form is .Compact && point_projection(q, head.narrow, head.source, cat.schema) is .Some(point) {
+                        uses_clock = false
+                        .Point(Box.new(point))
+                    } else {
+                        let range = if s.pager.fast_paths { range_projection(q, head.source, cat.schema) } else { FastRange {} }
+                        strip_plan_query(mut q)
+                        .Select(Box.new(SelectPlan {
+                            query: move q, narrow: head.narrow, source: head.source,
+                            storage: move storage, access: head.access, range,
+                        }))
+                    }
+                }
+                .None => select_program_body(cat.epoch, arity, parse_read(sql, [], .Some(slots))?),
+            }
+        }
+        // The compact projection exposes a name and decltype, not a full schema column.
+        let (single_name, single_decl) = if body is .Single {
+            if columns.len() != 1 { fail Error.Corrupt }
+            let .Ok(c) = try columns.pop() else { fail Error.Corrupt }
+            let ColSpec { name, decl, .. } = move c
+            columns = []
+            (move name, move decl)
+        } else { ("", "") }
+        s.pager.observed.compiles += 1
+        return PreparedSql { arity, page_access: false, writes: false, uses_clock, trusted_snapshot: false, stamp: schema_stamp(s), expire: s.expire, body, source: "", single_name, single_decl, columns, fragments, fast: .None, range_sum, hash_key: s.hash_key }
+    }
+    let params = number_slots_with_key(sql, s.hash_key)?
+    fresh_catalog(mut s)?
+    if tok_is(sql, first, "ALTER") { require_writer(mut s)?; prepare_names(mut s, text[0..extent.end])? }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    let page_access = false
+    let writes = false
+    let uses_clock = false
+    let trusted_snapshot = false
+    let fast: Option<FastDml> = .None
+    let body: PreparedBody = if is_dml(sql, first) {
+        require_writer(mut s)?
+        page_access = true
+        writes = true
+        prepare_target(mut s.pager, cat, sql, mut s.rules.cache)?
+        let prog = prepare_change(mut s.pager, cat, sql, first, insert_tail(extent, 0), params,
+                                  s.rules.cache.views.view_of(), mut columns, mut fragments)?
+        if s.rules.foreign_keys { validate_references(cat, prog, b"")? }
+        prepare_triggers(mut s.pager, cat, mut s.rules, prog)?
+        uses_clock = program_uses_clock(cat, prog, fragments.view_of())
+        if s.pager.fast_paths { fast = fast_dml_plan(cat, prog, s.rules.cache.units.view_of()) }
+        .Data(Box.new(move prog))
+    } else if tok_is(sql, first, "CREATE") || tok_is(sql, first, "DROP") || tok_is(sql, first, "ALTER") {
+        require_writer(mut s)?
+        if params.count != 0 { fail Error.Usage }
+        page_access = true
+        writes = true
+        uses_clock = true
+        // #231: the schema plan owns its replacement SQL, not a slice of text.
+        let text_ddl = text[0..extent.end].clone()
+        let edit = try { schema_edit(cat, s.layout, text_ddl)? } catch {
+            e => { if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }; fail e }
+        }
+        if edit is .Delta(delta) && delta.alter is .Some(rule) {
+            if rule.reference_default && s.rules.foreign_keys {
+                let message = "sqlite_fail('Cannot add a REFERENCES column with non-NULL default value', 1)"
+                columns.push(result_column(message, .None, .Binary, 0))
+            } else if rule.clock_default && !alter_table_empty(mut s.pager, cat, rule.table)? {
+                let message = "sqlite_fail('Cannot add a column with non-constant default', 1)"
+                columns.push(result_column(message, .None, .Binary, 0))
+            } else if rule.stored_added && !alter_table_empty(mut s.pager, cat, rule.table)? {
+                let message = "sqlite_fail('cannot add a STORED column', 1)"
+                columns.push(result_column(message, .None, .Binary, 0))
+            } else if rule.label is .Some(label) { columns.push(result_column(label.clone(), .None, .Binary, 0)) }
+        }
+        .Schema(Box.new(move edit))
+    } else {
+        let op = parse_control(sql)?
+        if params.count != 0 { fail Error.Usage }
+        page_access = ss_reads_pages(op, sql, first)
+        uses_clock = op is .Reindex | .Schema | .Vacuum
+        if op is .Pragma(request) {
+            if request is .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList {
+                prepare_foreign_report(mut s, request)?
+            } else if request is .TrustedSchema {
+                trusted_snapshot = s.trusted_schema
+            }
+            columns = pragma_columns(request)
+        }
+        .Command(move op)
+    }
+    s.pager.observed.compiles += 1
+    PreparedSql { arity: params.count, page_access, writes, uses_clock, trusted_snapshot, stamp: schema_stamp(s), expire: s.expire, body, source: "", single_name: "", single_decl: "", columns, fragments, fast, hash_key: s.hash_key }
+}
+
+@inline
+priv fn prepare_check_lease(db: Database, will_refresh: bool) needs { std.sys.Fs } fails { Error } {
+    if will_refresh && !in_transaction(db.session.pager) &&
+        rollback_deferred_lease_check(db.session.pager) {
+        if db.session.pager.phase is .Poisoned || db.session.pager.files.main is .None {
+            fail Error.Io
+        }
+        return
+    }
+    db_check_lease(db)?
+}
+
+@inline
+priv fn prepare_unpinned_writer(db: Database, active: bool) -> bool {
+    let p = db.session.pager
+    if !active || db.active_writer == 0 || db.active_readers != 0 || in_transaction(p) { return false }
+    if p.read_lock_held || p.tx_write_lock { return false }
+    if is_rollback_dynamic(p) && p.files.main is .Some { return p.main_lock is .None }
+    (p.lease.access is .Reader || p.lease.access is .SharedWriter) && p.lease.guard is .Live
+}
+
+/// What `prepare_enter` saw before compiling, so `prepare_leave` can restore the
+/// connection SQL state and release the locks the prepare took.
+priv struct PrepareEntry {
+    priv active: bool,
+    priv unpinned_writer: bool,
+    priv will_refresh: bool,
+    priv saved_sql: SqlState,
+    priv saved_live: Option<SqlState>,
+}
+
+@inline
+priv fn prepare_enter(mut db: Database) -> PrepareEntry needs { std.sys.Fs } fails { Error } {
+    clear_pager_err(mut db.session.pager)
+    if db_synthetic_busy(db) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
+    let active = db.active_readers != 0 || db.active_writer != 0
+    let saved_sql = db.session.pager.sql
+    let saved_live = db.session.pager.live_sql
+    if active {
+        if db.session.pager.phase is .Poisoned { fail Error.Io }
+        if !catalog_current(db.session) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
+    }
+    let unpinned_writer = prepare_unpinned_writer(db, active)
+    let will_refresh = !active || unpinned_writer
+    prepare_check_lease(db, will_refresh)?
+    PrepareEntry { active, unpinned_writer, will_refresh, saved_sql, saved_live }
+}
+
+@inline
+priv fn prepare_leave(mut db: Database, entry: PrepareEntry) needs { std.sys.Fs } {
+    if entry.active {
+        db.session.pager.sql = entry.saved_sql
+        db.session.pager.live_sql = entry.saved_live
+    }
+    if entry.will_refresh && (db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager)) {
+        if entry.unpinned_writer && db.active_readers == 0 {
+            release_tx_locks(mut db.session.pager)
+        } else {
+            release_session_locks(mut db.session)
+        }
+    }
+}
+
+/// Refreshes the session when `prepare_enter` asked for it; while another
+/// statement is active, ALTER and PRAGMA fail Busy against the pinned catalog.
+@inline
+priv fn prepare_refresh(mut db: Database, entry: PrepareEntry, sql: str) needs { std.sys.Fs } fails { Error } {
+    if entry.will_refresh {
+        ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+        if db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None {
+            sync_shm_map(mut db)
+        }
+    }
+    if entry.active {
+        let first = lex_at(sql, 0)
+        if tok_is(sql, first, "ALTER") || tok_is(sql, first, "PRAGMA") { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
+    }
+}
+
+@inline
+priv fn prepare_owned_with(mut db: Database, move sql: str, checked: bool) -> Statement needs { std.sys.Fs } fails { Error } {
+    errdefer signal_poison(mut db)
+    let entry = prepare_enter(mut db)?
+    defer prepare_leave(mut db, entry)
+    prepare_refresh(mut db, entry, sql)?
+    let plan = if checked { prepare_sql_checked(mut db.session, sql, .Compact)? }
+        else { prepare_sql(mut db.session, sql, .Compact)? }
+    plan.source = move sql
+    let values: Vec<OwnedVal> = if plan.arity == 0 { [] } else {
+        let v: Vec<OwnedVal> = Vec.with_capacity(plan.arity.to_u64())
+        for _ in 0..plan.arity.to_u64() { v.push(.Null) }
+        move v
+    }
+    let st = new_statement(mut db, move plan, move values)?
+    apply_prepared_trusted_schema(mut db.session, st.plan)
+    st
+}
+
+priv fn is_trusted_schema_plan(plan: PreparedSql) -> bool {
+    plan.body is .Command(.Pragma(.TrustedSchema)) ||
+        plan.body is .Command(.Pragma(.SetTrustedSchema(_)))
+}
+
+priv fn prepared_trusted_schema(plan: PreparedSql) -> Option<bool> {
+    if plan.body is .Command(.Pragma(.SetTrustedSchema(on))) { return .Some(on) }
+    .None
+}
+
+priv fn statement_trusted_schema(st: Statement) -> Option<bool> {
+    prepared_trusted_schema(st.plan)
+}
+
+priv fn apply_prepared_trusted_schema(mut s: Session, plan: PreparedSql) {
+    if prepared_trusted_schema(plan) is .Some(on) { s.trusted_schema = on }
+}
+
+priv fn prepare_owned(mut db: Database, move sql: str) -> Statement needs { std.sys.Fs } fails { Error } {
+    prepare_owned_with(mut db, move sql, false)?
+}
+
+@inline
+priv fn prepare_owned_checked(mut db: Database, move sql: str) -> Statement needs { std.sys.Fs } fails { Error } {
+    prepare_owned_with(mut db, move sql, true)?
+}

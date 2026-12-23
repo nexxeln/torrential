@@ -1,0 +1,306 @@
+namespace bsqlite
+
+/// Borrow one cell or one joined tuple. The only values surviving this step are
+/// aggregate winners, group samples and admitted result rows. Offsets in computed
+/// values refer to the caller's reusable expression scratch, never to a moved view.
+@derive(Copy)
+struct RowView {
+    table: TableRef,
+    payload: [u8],
+    types: [u64],
+    offsets: [u64],
+    rowid: i64,
+    values: [Val],
+    aggs: [Val],
+    wins: Option<[Val]> = .None,
+    missing: bool = false,
+    sql: SqlState = SqlState {},
+}
+
+@inline
+fn RowView.buf(row: RowView, q: Query, scratch: std.bytes.Bytes) -> Buf {
+    Buf { row: row.payload, lits: q.lits.view_of(), agg: scratch.view_of() }
+}
+
+priv fn read_generated(row: RowView, ci: u32, col: ColSpec, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let r = row
+    r.sql.schema = true
+    if row.table.generated is .Some(gens) {
+        for g in gens {
+            if g.col == ci {
+                let typed = eval_generated(g.query, r, col.affinity, mut tmp)?
+                return lend_owned(typed, .Computed, mut tmp)?
+            }
+        }
+    }
+    let gq = bind_generated_text(row.table, col.generated_expr)?
+    let typed = eval_generated(gq, r, col.affinity, mut tmp)?
+    lend_owned(typed, .Computed, mut tmp)?
+}
+
+@inline
+priv fn read_col(q: Query, row: RowView, ci: u32, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    if row.missing { return Val.Null }
+    if ci == ROWID_COL || is_rowid_col(row.table, ci) { return Val.Int(row.rowid) }
+    if ci.to_u64() >= row.table.cols.len { fail Error.Corrupt }
+    let col: ColSpec = row.table.cols[ci]
+    if row.values.len > 0 {
+        if ci.to_u64() >= row.values.len { fail Error.Corrupt }
+        return row.values[ci]
+    }
+    if col.generated_virtual { return read_generated(row, ci, col, mut tmp)? }
+    if col.slot < 0 { fail Error.Unsupported }
+    let slot: u64 = col.slot.to_u64()
+    if slot >= row.types.len {
+        if col.dflt is .Unsupported { fail Error.Unsupported }
+        return col_default(q, ci)
+    }
+    real_affinity(val_from_serial(row.payload, row.types[slot], row.offsets[slot])?, col.affinity)
+}
+
+priv fn truth_int(b: bool) -> Val { if b { Val.Int(1) } else { Val.Int(0) } }
+
+priv fn predicate(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Bytes) -> Tri fails { Error } {
+    let v: Val = eval_expr(q, row, e, mut tmp)?
+    truth(v, row.buf(q, tmp))
+}
+
+/// SQLite shifts signed 64-bit integers. Negative counts reverse direction.
+/// Counts outside the word size saturate, never mask or overflow on MIN.
+priv fn bitwise(op: u8, a: Val, b: Val, buf: Buf) -> Val {
+    if a is .Null || b is .Null { return Val.Null }
+    let left: i64 = integer_value(a, buf)
+    let right: i64 = integer_value(b, buf)
+    if op == OP_AND { return Val.Int(left & right) }
+    if op == OP_OR { return Val.Int(left | right) }
+    let down: bool = (op == OP_SHR) != (right < 0)
+    if right >= 64 || right <= -64 { return Val.Int(if down && left < 0 { -1 } else { 0 }) }
+    let n: i64 = if right < 0 { 0 - right } else { right }
+    Val.Int(if down { left >> n } else { left << n })
+}
+
+@inline
+priv fn eval_leaf(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    match q.exprs[e.raw].kind {
+        .Lit(v) => v,
+        .Col(ci) => read_col(q, row, ci, mut tmp)?,
+        .Rowid => if row.missing { Val.Null } else { Val.Int(row.rowid) },
+        _ => eval_expr(q, row, e, mut tmp)?,
+    }
+}
+
+priv fn eval_like_fast(q: Query, row: RowView, x: LikeArg, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let .Lit(.LitText { off, len }) = q.exprs[x.pattern.raw].kind else { return eval_like(q, row, x, mut tmp)? }
+    let p0 = x.fast_p0.to_u64()
+    let nlen = x.fast_len.to_u64()
+    let lits = q.lits.view_of()
+    let start = off.to_u64() + p0
+    if p0 > len.to_u64() || nlen > len.to_u64() - p0 || start > lits.len || nlen > lits.len - start {
+        return eval_like(q, row, x, mut tmp)?
+    }
+    let a: Val = eval_leaf(q, row, x.operand, mut tmp)?
+    if a is .Null { return Val.Null }
+    let buf: Buf = row.buf(q, tmp)
+    let needle: [u8] = lits[start..(start + nlen)]
+    let hit: bool = if !is_num(a) {
+        like_ascii_match_raw(val_bytes(a, buf), needle, x.fast_mode)
+    } else if x.fast_mode == LIKE_FAST_ANY {
+        true
+    } else if a is .Int(ia) {
+        let sb: [u8; 24] = [0u8; 24]
+        let slen: u64 = std.text.write_i64(mut sb, 0u64, ia)
+        like_ascii_match_raw(sb[0u64..slen], needle, x.fast_mode)
+    } else {
+        let rendered = std.bytes.Bytes.with_capacity(32)
+        push_val(a, buf, mut rendered)
+        like_ascii_match_raw(rendered.view_of(), needle, x.fast_mode)
+    }
+    truth_int(hit != x.negated)
+}
+
+priv fn eval_bin(q: Query, row: RowView, x: ExprBin, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let a: Val = eval_leaf(q, row, x.lhs, mut tmp)?
+    let b: Val = eval_leaf(q, row, x.rhs, mut tmp)?
+    if x.op >= OP_ADD && x.op <= OP_MUL {
+        if a is .Int(ia) && b is .Int(ib) { return arith_int_fast(x.op, ia, ib) }
+        if a is .Null || b is .Null { return Val.Null }
+        return arith(x.op, a, b, row.buf(q, tmp))
+    }
+    if x.op == OP_ARROW || x.op == OP_ARROW2 { return eval_json_arrow(q, row, x.op, a, b, mut tmp)? }
+    let buf: Buf = row.buf(q, tmp)
+    if x.op == OP_DIV || x.op == OP_MOD { return arith(x.op, a, b, buf) }
+    if x.op == OP_AND || x.op == OP_OR || x.op == OP_SHL || x.op == OP_SHR {
+        return bitwise(x.op, a, b, buf)
+    }
+    if x.op == OP_CONCAT {
+        if a is .Null || b is .Null { return Val.Null }
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_val(a, buf, mut bytes)
+        push_val(b, buf, mut bytes)
+        return computed(bytes.view_of(), true, mut tmp)?
+    }
+    let coll: Collation = comparison_coll(q, x.lhs, x.rhs)
+    let ord: Option<Ordering> = compare(a, q.facts[x.lhs.raw].aff, b, q.facts[x.rhs.raw].aff, coll, buf)
+    if x.op == CMP_IS || x.op == CMP_IS_NOT {
+        let same: bool = if expr_truth_literal(q, x.rhs) is .Some(want) {
+            let t: Tri = truth(a, buf)
+            !(t is .Unknown) && (t is .True) == want
+        } else if ord is .Some(o) { o is .Equal }
+        else { a is .Null && b is .Null }
+        return truth_int(same == (x.op == CMP_IS))
+    }
+    cmp_result(x.op, ord)
+}
+
+priv fn expr_truth_literal(q: Query, e: ExprId) -> Option<bool> {
+    let cur: ExprId = e
+    let steps: u32 = 0
+    while steps < MAX_EXPR_DEPTH {
+        let node: ExprNode = q.exprs[cur.raw]
+        if steps > 0 && node.collate is .Some { return .None }
+        match node.kind {
+            .Truth(want) => return .Some(want),
+            .Alias(inner) => {
+                if (node.hint & EXPR_HINT_STRIP_DECL_COLL) != 0 { return .None }
+                cur = inner
+            }
+            _ => return .None,
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn eval_in(q: Query, row: RowView, x: InList, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    if x.count == 0 { return truth_int(x.negated) }
+    let v: Val = eval_expr(q, row, x.operand, mut tmp)?
+    let aff: Affinity = q.facts[x.operand.raw].aff
+    let coll: Collation = expr_coll(q, x.operand)
+    let unknown: bool = false
+    for i in 0..x.count.to_u64() {
+        let item: Val = eval_expr(q, row, q.args[x.first.to_u64() + i], mut tmp)?
+        match compare(v, aff, item, .None, coll, row.buf(q, tmp)) {
+            .None => unknown = true,
+            .Some(ord) => if ord is .Equal { return truth_int(!x.negated) },
+        }
+    }
+    if unknown { Val.Null } else { truth_int(x.negated) }
+}
+
+priv fn eval_between(q: Query, row: RowView, x: BetweenArg, hint: u8, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let val: Val = eval_expr(q, row, x.operand, mut tmp)?
+    let lo: Val = eval_expr(q, row, x.lo, mut tmp)?
+    let aff: Affinity = q.facts[x.operand.raw].aff
+    let low: Option<Ordering> = compare(val, aff, lo, q.facts[x.lo.raw].aff, comparison_coll(q, x.operand, x.lo), row.buf(q, tmp))
+    let is_true: bool = (hint & EXPR_HINT_BET_TRUE) != 0
+    let is_false: bool = (hint & EXPR_HINT_BET_FALSE) != 0
+    if is_true || is_false {
+        if low == .Some(Ordering.Less) { return truth_int(x.negated) }
+        let skip_null: bool = if is_true { !x.negated } else { x.negated }
+        if skip_null && low is .None { return Val.Null }
+    }
+    let hi: Val = eval_expr(q, row, x.hi, mut tmp)?
+    let high: Option<Ordering> = compare(val, aff, hi, q.facts[x.hi.raw].aff, comparison_coll(q, x.operand, x.hi), row.buf(q, tmp))
+    if low == .Some(Ordering.Less) || high == .Some(Ordering.Greater) { return truth_int(x.negated) }
+    if low is .None || high is .None { return Val.Null }
+    truth_int(!x.negated)
+}
+
+priv fn eval_expr(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let node_hint: u8 = q.exprs[e.raw].hint
+    match q.exprs[e.raw].kind {
+        .Lit(v) => v,
+        .Truth(b) => truth_int(b),
+        .Rowid => if row.missing { Val.Null } else { Val.Int(row.rowid) },
+        .Col(ci) => read_col(q, row, ci, mut tmp)?,
+        .Alias(inner) => eval_expr(q, row, inner, mut tmp)?,
+        .Positive(inner) => eval_expr(q, row, inner, mut tmp)?,
+        .Neg(inner) => {
+            let v: Val = eval_expr(q, row, inner, mut tmp)?
+            arith_neg(v, row.buf(q, tmp))
+        }
+        .Not(inner) => match predicate(q, row, inner, mut tmp)? {
+            .True => Val.Int(0), .False => Val.Int(1), .Unknown => Val.Null,
+        }
+        .CmpCol(x) => {
+            let left: Val = read_col(q, row, x.col, mut tmp)?
+            cmp_result(x.op, compare(left, x.aff, x.lit, .None, x.coll, row.buf(q, tmp)))
+        }
+        .Bin(x) => eval_bin(q, row, x, mut tmp)?,
+        .And(x, y) => {
+            let a: Tri = predicate(q, row, x, mut tmp)?
+            if a is .False { return Val.Int(0) }
+            tri_value(and_tri(a, predicate(q, row, y, mut tmp)?))
+        }
+        .Or(x, y) => {
+            let a: Tri = predicate(q, row, x, mut tmp)?
+            if a is .True { return Val.Int(1) }
+            tri_value(or_tri(a, predicate(q, row, y, mut tmp)?))
+        }
+        .IsNull(x) => {
+            let v: Val = eval_expr(q, row, x.operand, mut tmp)?
+            truth_int((v is .Null) != x.negated)
+        }
+        .Between(x) => eval_between(q, row, x, node_hint, mut tmp)?,
+        .SetTest(x) => eval_set(q, row, x, mut tmp)?,
+        .InList(x) => eval_in(q, row, x, mut tmp)?,
+        .Like(x) => if x.fast_mode != LIKE_FAST_NONE { eval_like_fast(q, row, x, mut tmp)? } else { eval_like(q, row, x, mut tmp)? },
+        .Call(x) => eval_call(q, row, x, mut tmp)?,
+        .Agg(i) => {
+            if i.to_u64() >= row.aggs.len { fail Error.Unsupported }
+            row.aggs[i]
+        }
+        .Win(i) => {
+            let .Some(ws) = row.wins else { fail Error.Unsupported }
+            if i.to_u64() >= ws.len { fail Error.Unsupported }
+            ws[i]
+        }
+        .Name | .Star => fail Error.NotFound,
+        .Extension(_) => fail Error.Corrupt,
+    }
+}
+
+/// A REAL column stores integral values as integers but reads them back as REAL.
+priv fn real_affinity(v: Val, aff: Affinity) -> Val {
+    if aff is .Real {
+        if v is .Int(n) { return Val.Real(n.to_f64()) }
+    }
+    v
+}
+
+priv fn tri_value(t: Tri) -> Val {
+    match t {
+        .True => Val.Int(1)
+        .False => Val.Int(0)
+        .Unknown => Val.Null
+    }
+}
+
+priv fn and_tri(a: Tri, b: Tri) -> Tri {
+    if a is .False || b is .False { return .False }
+    if a is .Unknown || b is .Unknown { return .Unknown }
+    .True
+}
+
+priv fn or_tri(a: Tri, b: Tri) -> Tri {
+    if a is .True || b is .True { return .True }
+    if a is .Unknown || b is .Unknown { return .Unknown }
+    .False
+}
+
+/// Turns a comparison ordering into SQLite's integer truth value.
+priv fn cmp_result(op: u8, ord: Option<Ordering>) -> Val {
+    match ord {
+        .None => Val.Null
+        .Some(o) => {
+            let hit: bool = if op == CMP_EQ { o is Ordering.Equal }
+                else if op == CMP_NE { !(o is Ordering.Equal) }
+                else if op == CMP_LT { o is Ordering.Less }
+                else if op == CMP_LE { !(o is Ordering.Greater) }
+                else if op == CMP_GT { o is Ordering.Greater }
+                else if op == CMP_GE { !(o is Ordering.Less) }
+                else { false }
+            if hit { Val.Int(1) } else { Val.Int(0) }
+        }
+    }
+}

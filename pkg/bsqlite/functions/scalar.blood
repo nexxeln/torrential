@@ -1,0 +1,1064 @@
+namespace bsqlite
+
+priv fn computed(bytes: [u8], text: bool, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let at: u64 = tmp.len()
+    if at + bytes.len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    tmp.push_bytes(bytes)
+    byte_value(text, at.to_u32(), bytes.len.to_u32(), .Computed)
+}
+
+priv fn computed_json(bytes: [u8], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let at: u64 = tmp.len()
+    if at + bytes.len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    tmp.push_bytes(bytes)
+    Val.JsonText { off: at.to_u32(), len: bytes.len.to_u32() }
+}
+
+priv fn storage_name(v: Val) -> str {
+    match v {
+        .Null => "null", .Int => "integer", .Real => "real",
+        .Text | .LitText | .AggText | .JsonText => "text",
+        .Blob | .LitBlob | .AggBlob => "blob",
+    }
+}
+
+priv fn cast_integer(b: [u8]) -> i64 {
+    let i: u64 = 0
+    while i < b.len && (is_space(b[i]) || b[i] == 11) { i += 1 }
+    let neg: bool = i < b.len && b[i] == '-'
+    if i < b.len && (neg || b[i] == '+') { i += 1 }
+    let n: i64 = 0
+    while i < b.len && is_digit(b[i]) {
+        let digit: i64 = b[i].to_i64() - 48
+        if n > (std.i64.MAX - digit) / 10 { return if neg { std.i64.MIN } else { std.i64.MAX } }
+        n = n * 10 + digit
+        i += 1
+    }
+    if neg { 0 - n } else { n }
+}
+
+priv fn cast_value(v: Val, aff: Affinity, buf: Buf, mut bytes: std.bytes.Bytes) -> Val {
+    if aff is .Integer {
+        return Val.Int(integer_value(v, buf))
+    }
+    if aff is .Real { return Val.Real(real_of(numeric(v, buf))) }
+    if aff is .Numeric {
+        if is_num(v) { return v }
+        let n: Val = numeric(v, buf)
+        if n is .Real(f) && f >= -2251799813685248.0 && f < 2251799813685248.0 {
+            if real_as_exact_int(f) is .Some(i) { return Val.Int(i) }
+        }
+        return n
+    }
+    push_val(v, buf, mut bytes)
+    byte_value(aff is .Text, 0, bytes.len().to_u32(), .Computed)
+}
+
+@inline @overflow(wrap)
+priv fn u8x32_to_ascii_upper(v: simd<u8, 32>) -> simd<u8, 32> {
+    let va = std.simd.u8x32.splat('a')
+    let vz = std.simd.u8x32.splat('z')
+    let v32 = std.simd.u8x32.splat(32u8)
+    std.simd.u8x32.select((v >= va) & (v <= vz), v - v32, v)
+}
+
+@inline @overflow(wrap)
+priv fn u8x16_to_ascii_upper(v: simd<u8, 16>) -> simd<u8, 16> {
+    let va = std.simd.u8x16.splat('a')
+    let vz = std.simd.u8x16.splat('z')
+    let v32 = std.simd.u8x16.splat(32u8)
+    std.simd.u8x16.select((v >= va) & (v <= vz), v - v32, v)
+}
+
+/// Writes ASCII-uppercased or ASCII-lowercased `src` into `dst` (leaving non-ASCII bytes verbatim).
+/// Caller ensures `dst.len >= src.len` and `src` does not alias `dst`.
+@overflow(wrap)
+priv fn fold_ascii_case_into(src: [u8], mut dst: [u8], to_upper: bool) {
+    let n: u64 = src.len
+    assert dst.len >= n
+    if n >= 32u64 {
+        let lim: u64 = n - 32u64
+        let i: u64 = 0u64
+        if to_upper {
+            while i <= lim {
+                std.simd.u8x32.store(u8x32_to_ascii_upper(std.simd.u8x32.load(src, i)), mut dst, i)
+                i += 32u64
+            }
+            if i < n { std.simd.u8x32.store(u8x32_to_ascii_upper(std.simd.u8x32.load(src, lim)), mut dst, lim) }
+        } else {
+            while i <= lim {
+                std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i)), mut dst, i)
+                i += 32u64
+            }
+            if i < n { std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, lim)), mut dst, lim) }
+        }
+        return
+    }
+    if n >= 16u64 {
+        let tail: u64 = n - 16u64
+        if to_upper {
+            std.simd.u8x16.store(u8x16_to_ascii_upper(std.simd.u8x16.load(src, 0u64)), mut dst, 0u64)
+            std.simd.u8x16.store(u8x16_to_ascii_upper(std.simd.u8x16.load(src, tail)), mut dst, tail)
+        } else {
+            std.simd.u8x16.store(std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load(src, 0u64)), mut dst, 0u64)
+            std.simd.u8x16.store(std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load(src, tail)), mut dst, tail)
+        }
+        return
+    }
+    let i: u64 = 0u64
+    if to_upper {
+        while i < n { dst[i] = std.text.ascii_upper(src[i]); i += 1u64 }
+    } else {
+        while i < n { dst[i] = std.text.ascii_lower(src[i]); i += 1u64 }
+    }
+}
+
+priv fn push_hex_upper_bytes(src: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = src.len
+    if n == 0u64 { return }
+    let lut: [u8] = "0123456789ABCDEF"
+    let _: u64 = out.write_spare(n * 2u64, |mut w: std.bytes.SpareWriter| -> () {
+        let i: u64 = 0u64
+        while i < n {
+            let b: u8 = src[i]
+            w.push(lut[(b >> 4u8).to_u64()])
+            w.push(lut[(b & 15u8).to_u64()])
+            i += 1u64
+        }
+    })
+}
+
+priv fn eval_unary(func: Scalar, v: Val, buf: Buf, mut bytes: std.bytes.Bytes) -> Val fails { Error } {
+    if func is .TypeOf {
+        bytes.push_str(storage_name(v))
+        return byte_value(true, 0, bytes.len().to_u32(), .Computed)
+    }
+    if v is .Null && !(func is .Hex) { return Val.Null }
+    if func is .BitNot { return Val.Int(integer_value(v, buf) ^ -1i64) }
+    if func is .Cast(aff) { return cast_value(v, aff, buf, mut bytes) }
+    if func is .Abs {
+        if v is .Int(n) {
+            if n == std.i64.MIN { fail Error.IntegerOverflow }
+            return Val.Int(if n < 0 { 0 - n } else { n })
+        }
+        return Val.Real(std.f64.abs(real_of(numeric(v, buf))))
+    }
+    let ibuf: [u8; 24] = [0u8; 24]
+    let repr: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = if v is .Int(iv) {
+        let ilen: u64 = std.text.write_i64(mut ibuf, 0u64, iv)
+        ibuf[0u64..ilen]
+    } else if is_num(v) {
+        push_val(v, buf, mut repr)
+        repr.view_of()
+    } else {
+        val_bytes(v, buf)
+    }
+    if func is .Octets || (func is .Length && !is_text(v)) { return Val.Int(b.len.to_i64()) }
+    if func is .Length { return Val.Int(text_len_fast(b)) }
+    if func is .Hex {
+        if b.len > MAX_BUFFERED_RECORD / 2 { fail Error.ResourceLimit }
+        push_hex_upper_bytes(b, mut bytes)
+    } else if b.len > 0u64 {
+        let start: u64 = bytes.len()
+        bytes.push_bytes(b)
+        let dst: [u8] = bytes.slice_mut(start, start + b.len)
+        fold_ascii_case_into(b, mut dst, func is .Upper)
+    }
+    byte_value(true, 0, bytes.len().to_u32(), .Computed)
+}
+
+priv fn eval_case(q: Query, row: RowView, simple: bool, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let base: Val = if simple { eval_expr(q, row, args[0], mut tmp)? } else { Val.Null }
+    let i: u64 = if simple { 1 } else { 0 }
+    while i + 1 < args.len {
+        let when: ExprId = args[i]
+        let v: Val = eval_expr(q, row, when, mut tmp)?
+        let buf: Buf = row.buf(q, tmp)
+        let hit: bool = if simple {
+            let first: ExprId = args[0]
+            compare(base, q.facts[first.raw].aff, v, q.facts[when.raw].aff, comparison_coll(q, first, when), buf) == .Some(Ordering.Equal)
+        } else { truth(v, buf) is .True }
+        if hit { return eval_expr(q, row, args[i + 1], mut tmp)? }
+        i += 2
+    }
+    eval_expr(q, row, args[i], mut tmp)?
+}
+
+priv fn extremum(q: Query, row: RowView, args: [ExprId], min: bool, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let coll: Collation = .Binary
+    for arg in args {
+        let f: ExprFacts = q.facts[arg.raw]
+        if f.explicit is .Some || f.declared is .Some { coll = expr_coll(q, arg); break }
+    }
+    let best: Val = eval_expr(q, row, args[0], mut tmp)?
+    for i in 1..args.len {
+        let v: Val = eval_expr(q, row, args[i], mut tmp)?
+        let .Some(ord) = compare(best, .None, v, .None, coll, row.buf(q, tmp)) else { return Val.Null }
+        // SQLite keeps the last equal argument to min, the first equal one to max.
+        if (ord is .Less) != min { best = v }
+    }
+    best
+}
+
+priv fn chars(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    for e in args {
+        let v: Val = eval_expr(q, row, e, mut tmp)?
+        let cp: i64 = integer_value(v, row.buf(q, tmp))
+        if cp >= 0xd800 && cp <= 0xdfff {
+            // char() accepts UTF-16 surrogate numbers as three literal bytes.
+            bytes.push_byte(0xedu8)
+            bytes.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+            bytes.push_byte((0x80 | (cp & 63)).to_u8())
+        } else {
+            let _ = bytes.push_scalar(if cp < 0 || cp > 0x10ffff { 0xfffdu32 } else { cp.to_u32() })
+        }
+    }
+    computed(bytes.view_of(), true, mut tmp)?
+}
+
+priv fn eval_call(q: Query, row: RowView, x: Call, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let start: u64 = x.first.to_u64()
+    let args: [ExprId] = q.args.view_of()[start..(start + x.count.to_u64())]
+    if x.func is .Core(f) { return eval_core(q, row, f, args, mut tmp)? }
+    if x.func is .Math(f) { return eval_math(q, row, f, args, mut tmp)? }
+    if x.func is .Date(f) { return eval_date(q, row, f, args, mut tmp)? }
+    if x.func is .Json(f) { return eval_json(q, row, f, args, mut tmp)? }
+    if x.func is .SimpleCase | .SearchedCase | .If {
+        return eval_case(q, row, x.func is .SimpleCase, args, mut tmp)?
+    }
+    if x.func is .Char { return chars(q, row, args, mut tmp)? }
+    if x.func is .Least | .Greatest { return extremum(q, row, args, x.func is .Least, mut tmp)? }
+    if x.func is .Coalesce {
+        for e in args {
+            let v: Val = eval_expr(q, row, e, mut tmp)?
+            if !(v is .Null) { return v }
+        }
+        return Val.Null
+    }
+    let v: Val = eval_expr(q, row, args[0], mut tmp)?
+    if x.func is .NullIf {
+        let b: Val = eval_expr(q, row, args[1], mut tmp)?
+        let coll: Collation = comparison_coll(q, args[0], args[1])
+        if compare(v, .None, b, .None, coll, row.buf(q, tmp)) == .Some(Ordering.Equal) { return Val.Null }
+        return v
+    }
+    if x.func is .TypeOf { return computed(storage_name(v), true, mut tmp)? }
+    if !(v is .Null) && !is_num(v) && (x.func is .Upper | .Lower) {
+        let raw: [u8] = val_bytes(v, row.buf(q, tmp))
+        if raw.len <= 64u64 {
+            let sb: [u8; 64] = [0u8; 64]
+            fold_ascii_case_into(raw, mut sb[0u64..raw.len], x.func is .Upper)
+            return computed(sb[0u64..raw.len], true, mut tmp)?
+        }
+    }
+    let result: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: Val = eval_unary(x.func, v, row.buf(q, tmp), mut result)?
+    if out is .AggText | .AggBlob { return computed(result.view_of(), is_text(out), mut tmp)? }
+    out
+}
+
+/// Advances `i` past one UTF-8 scalar in `t` (1..4 bytes, clamped to `t.len`).
+priv fn utf8_step(t: [u8], i: u64) -> u64 {
+    let lead: u8 = t[i]
+    let w: u64 = if lead < 0x80u8 { 1 }
+        else if (lead & 0xE0u8) == 0xC0u8 { 2 }
+        else if (lead & 0xF0u8) == 0xE0u8 { 3 }
+        else if (lead & 0xF8u8) == 0xF0u8 { 4 }
+        else { 1 }
+    if w > t.len - i { t.len } else { i + w }
+}
+
+/// ASCII case-insensitive equality of `text[off..off+needle.len]` against `needle`.
+@inline @overflow(wrap)
+priv fn like_eq_ci(text: [u8], off: u64, needle: [u8]) -> bool {
+    let n: u64 = needle.len
+    let i: u64 = 0
+    while i + 32 <= n {
+        let a = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(text, off + i))
+        let b = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(needle, i))
+        if (a != b).bitmask() != 0u32 { return false }
+        i += 32
+    }
+    if i + 16 <= n {
+        let a = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load(text, off + i))
+        let b = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load(needle, i))
+        if (a != b).bitmask() != 0u32 { return false }
+        i += 16
+    }
+    while i < n {
+        if std.text.ascii_lower(text[off + i]) != std.text.ascii_lower(needle[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+/// ASCII case-insensitive equality of `text[off..off+needle.len]` against `needle`,
+/// deducting each compared byte from `rem` and returning `.None` if `rem` runs out.
+@inline @overflow(wrap)
+priv fn like_eq_ci_budget(text: [u8], off: u64, needle: [u8], mut rem: u64) -> Option<bool> {
+    let n: u64 = needle.len
+    let i: u64 = 0
+    while i + 32 <= n && rem >= 32 {
+        let a = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(text, off + i))
+        let b = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(needle, i))
+        let diff: u32 = (a != b).bitmask()
+        if diff != 0u32 {
+            rem -= diff.trailing_zeros().to_u64() + 1
+            return .Some(false)
+        }
+        rem -= 32
+        i += 32
+    }
+    if i + 16 <= n && rem >= 16 {
+        let a = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load(text, off + i))
+        let b = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load(needle, i))
+        let diff: u32 = (a != b).bitmask()
+        if diff != 0u32 {
+            rem -= diff.trailing_zeros().to_u64() + 1
+            return .Some(false)
+        }
+        rem -= 16
+        i += 16
+    }
+    while i < n {
+        if rem == 0 { return .None }
+        rem -= 1
+        if std.text.ascii_lower(text[off + i]) != std.text.ascii_lower(needle[i]) { return .Some(false) }
+        i += 1
+    }
+    .Some(true)
+}
+
+/// ASCII case-insensitive substring search using first-and-last-byte SIMD filtering.
+/// Caller guarantees `needle.len >= 1` and either a pure-ASCII `needle` or valid UTF-8
+/// `text` and `needle` (so every hit aligns with SQLite's UTF-8 scalar boundaries).
+/// Deducts scanned positions and inner byte comparisons from `rem`, returning `.None`
+/// if `rem` runs out.
+@overflow(wrap)
+priv fn like_contains_ci(text: [u8], needle: [u8], mut rem: u64) -> Option<bool> {
+    let n: u64 = needle.len
+    if text.len < n { return .Some(false) }
+    let f: u8 = std.text.ascii_lower(needle[0])
+    let f_mask: u8 = if f - 97u8 < 26u8 { 0x20u8 } else { 0u8 }
+    if n == 1 {
+        if text.len > rem { return .None }
+        rem -= text.len
+        if f_mask == 0 { return .Some(std.bytes.find_byte(text, 0, text.len, f) < text.len) }
+        return .Some(std.bytes.find_byte2(text, 0, text.len, f, f - 32u8) < text.len)
+    }
+    let last_off: u64 = n - 1
+    let limit: u64 = text.len - last_off
+    if limit > rem { return .None }
+    rem -= limit
+    let l: u8 = std.text.ascii_lower(needle[last_off])
+    let l_mask: u8 = if l - 97u8 < 26u8 { 0x20u8 } else { 0u8 }
+    let mid: [u8] = needle[1..last_off]
+    let i: u64 = 0
+    if limit >= 32 {
+        let vf = std.simd.u8x32.splat(f)
+        let vfm = std.simd.u8x32.splat(f_mask)
+        let vl = std.simd.u8x32.splat(l)
+        let vlm = std.simd.u8x32.splat(l_mask)
+        while i + 32 <= limit {
+            let mf = (std.simd.u8x32.load(text, i) | vfm) == vf
+            let ml = (std.simd.u8x32.load(text, i + last_off) | vlm) == vl
+            let m: u32 = (mf & ml).bitmask()
+            while m != 0u32 {
+                let pos = i + m.trailing_zeros().to_u64()
+                if mid.len == 0 { return .Some(true) }
+                let .Some(eq) = like_eq_ci_budget(text, pos + 1, mid, mut rem) else { return .None }
+                if eq { return .Some(true) }
+                m &= m - 1u32
+            }
+            i += 32
+        }
+    }
+    if i + 16 <= limit {
+        let vf = std.simd.u8x16.splat(f)
+        let vfm = std.simd.u8x16.splat(f_mask)
+        let vl = std.simd.u8x16.splat(l)
+        let vlm = std.simd.u8x16.splat(l_mask)
+        let mf = (std.simd.u8x16.load(text, i) | vfm) == vf
+        let ml = (std.simd.u8x16.load(text, i + last_off) | vlm) == vl
+        let m: u32 = (mf & ml).bitmask()
+        while m != 0u32 {
+            let pos = i + m.trailing_zeros().to_u64()
+            if mid.len == 0 { return .Some(true) }
+            let .Some(eq) = like_eq_ci_budget(text, pos + 1, mid, mut rem) else { return .None }
+            if eq { return .Some(true) }
+            m &= m - 1u32
+        }
+        i += 16
+    }
+    while i < limit {
+        if ((text[i] | f_mask) == f) && ((text[i + last_off] | l_mask) == l) {
+            if mid.len == 0 { return .Some(true) }
+            let .Some(eq) = like_eq_ci_budget(text, i + 1, mid, mut rem) else { return .None }
+            if eq { return .Some(true) }
+        }
+        i += 1
+    }
+    .Some(false)
+}
+
+/// Byte length of `pat` before its first NUL, using an inline loop for short patterns.
+@inline @overflow(wrap)
+priv fn like_pat_len_inline(pat: [u8]) -> u64 {
+    if pat.len > 64 { return until_nul(pat).len }
+    let i: u64 = 0
+    while i < pat.len && pat[i] != 0u8 { i += 1 }
+    i
+}
+
+/// Fast path for unescaped `LIKE` patterns with no internal wildcards.
+/// Pure-ASCII needles match bytewise even on malformed input because SQLite's
+/// UTF-8 reader never decodes a non-ASCII sequence below `0x80`. Valid RFC 3629
+/// non-ASCII needles use the same bytewise matching when the input cannot fuse
+/// or alias through malformed UTF-8.
+@inline @overflow(wrap)
+priv fn like_fast_raw(raw_text: [u8], pat: [u8]) -> Option<bool> fails { Error } {
+    let p0: u64 = 0
+    while p0 < pat.len && pat[p0] == '%' { p0 += 1 }
+    let lead_pct: bool = p0 > 0
+    if p0 == pat.len { return .Some(lead_pct || raw_text.len == 0 || raw_text[0] == 0u8) }
+    let p1: u64 = pat.len
+    while p1 > p0 && pat[p1 - 1] == '%' { p1 -= 1 }
+    let trail_pct: bool = p1 < pat.len
+    let wild: u64 = p0
+    let hi: u8 = 0u8
+    if p1 - p0 <= 64 {
+        while wild < p1 {
+            let b: u8 = pat[wild]
+            if b == '%' || b == '_' { break }
+            hi |= b
+            wild += 1
+        }
+    } else {
+        wild = std.bytes.find_byte2(pat, p0, p1, '%', '_')
+        if wild == p1 {
+            let j: u64 = p0
+            while j < p1 {
+                hi |= pat[j]
+                j += 1
+            }
+        }
+    }
+    if wild != p1 { return .None }
+    let needle: [u8] = pat[p0..p1]
+    if (hi & 0x80u8) != 0u8 {
+        if !std.bytes.is_valid_utf8(needle) { return .None }
+        if !lead_pct {
+            if raw_text.len >= needle.len && like_eq_ci(raw_text, 0, needle) {
+                let at_end: bool = raw_text.len == needle.len || raw_text[needle.len] == 0u8
+                if !trail_pct {
+                    if at_end { return .Some(true) }
+                } else if at_end || needle[needle.len - 1] < 0x80u8 || (raw_text[needle.len] & 0xC0u8) != 0x80u8 {
+                    return .Some(true)
+                }
+            }
+            return .None
+        }
+        let text = until_nul(raw_text)
+        if !trail_pct {
+            if text.len >= needle.len && like_eq_ci(text, text.len - needle.len, needle) {
+                return .Some(true)
+            }
+            return if std.bytes.is_valid_utf8(text) { .Some(false) } else { .None }
+        }
+        if !std.bytes.is_valid_utf8(text) { return .None }
+        let rem: u64 = pattern_step_limit(text.len, pat.len)
+        let .Some(hit) = like_contains_ci(text, needle, mut rem) else {
+            fail Error.ResourceLimit
+        }
+        return .Some(hit)
+    }
+    if !lead_pct {
+        if raw_text.len < needle.len || !like_eq_ci(raw_text, 0, needle) { return .Some(false) }
+        // `pat` is NUL-free, so matching bytes in `raw_text[0..needle.len]` are NUL-free too.
+        if trail_pct { return .Some(true) }
+        return .Some(raw_text.len == needle.len || raw_text[needle.len] == 0u8)
+    }
+    if !trail_pct {
+        if raw_text.len < needle.len { return .Some(false) }
+        let text = until_nul(raw_text)
+        return .Some(text.len >= needle.len && like_eq_ci(text, text.len - needle.len, needle))
+    }
+    let raw_limit: u64 = pattern_step_limit(raw_text.len, pat.len)
+    let rem: u64 = raw_limit
+    let hit_raw: Option<bool> = like_contains_ci(raw_text, needle, mut rem)
+    let used: u64 = raw_limit - rem
+    // Post-NUL padding inflates `raw_limit`; skip `until_nul` on a miss only when
+    // the pre-NUL slice cannot exceed `pattern_step_limit(text.len, pat.len)`.
+    if hit_raw is .Some(false) &&
+       (needle.len <= LIKE_FAST_CONTAINS_MAX_NEEDLE || used <= pattern_step_limit(0u64, pat.len)) {
+        return .Some(false)
+    }
+    let text = until_nul(raw_text)
+    if text.len == raw_text.len {
+        let .Some(hit) = hit_raw else { fail Error.ResourceLimit }
+        return .Some(hit)
+    }
+    let text_rem: u64 = pattern_step_limit(text.len, pat.len)
+    let .Some(hit) = like_contains_ci(text, needle, mut text_rem) else {
+        fail Error.ResourceLimit
+    }
+    .Some(hit)
+}
+
+priv const MAX_PATTERN_BYTES: u64 = 50_000
+priv const PATTERN_STEP_BASE: u64 = 1_000_000
+priv const PATTERN_STEP_PER_BYTE: u64 = 8
+/// Longest contains needle guaranteed to stay within `pattern_step_limit` for any text length
+/// (`(T - n + 1) * (n - 1) <= PATTERN_STEP_PER_BYTE * T`).
+priv const LIKE_FAST_CONTAINS_MAX_NEEDLE: u64 = PATTERN_STEP_PER_BYTE + 1
+
+priv fn check_pattern_len(len: u64) fails { Error } {
+    if len > MAX_PATTERN_BYTES { fail Error.ResourceLimit }
+}
+
+priv fn pattern_step_limit(text_len: u64, pat_len: u64) -> u64 {
+    PATTERN_STEP_BASE + PATTERN_STEP_PER_BYTE * (text_len + pat_len)
+}
+
+/// Match `text` against `pat` using SQLite's `LIKE` rules with an optional escape scalar.
+/// Unescaped patterns without internal wildcards (`%`, `a`, `a%`, `%a`, `%a%`)
+/// take a direct SIMD-assisted path while bounding contains scans by `pattern_step_limit`.
+priv fn like_match(text: [u8], pat: [u8], escape: [u8]) -> bool fails { Error } {
+    check_pattern_len(pat.len)?
+    if escape.len == 0 && until_nul(text).len == text.len && until_nul(pat).len == pat.len {
+        if like_fast_raw(text, pat)? is .Some(hit) { return hit }
+    }
+    like_match_general(text, pat, escape)?
+}
+
+/// Only the most recent `%` needs a retry point. A retry always consumes one
+/// UTF-8 scalar: no recursive calls, exponential branches or growth with depth.
+priv fn like_match_general(text: [u8], pat: [u8], escape: [u8]) -> bool fails { Error } {
+    let has_esc: bool = escape.len > 0
+    let esc_cp: u32 = if has_esc { sqlite_utf8_read(escape, 0).0 } else { 0u32 }
+    let t: u64 = 0
+    let p: u64 = 0
+    if !has_esc {
+        let pref: u64 = 0
+        while pref < pat.len && pat[pref] < 0x80u8 && pat[pref] != '%' && pat[pref] != '_' {
+            pref += 1
+        }
+        if pref > 0 {
+            if text.len < pref || !like_eq_ci(text, 0, pat[0..pref]) { return false }
+            t = pref
+            p = pref
+        }
+    }
+    let retry: Option<u64> = .None
+    let skip: u64 = 0
+    let steps: u64 = 0
+    let limit: u64 = pattern_step_limit(text.len, pat.len)
+    while p < pat.len || t < text.len {
+        steps += 1
+        if steps > limit { fail Error.ResourceLimit }
+        if p < pat.len {
+            let (pc, next_p): (u32, u64) = if pat[p] < 0x80u8 { (pat[p].to_u32(), p + 1) } else { sqlite_utf8_read(pat, p) }
+            let escaped: bool = has_esc && pc == esc_cp
+            if escaped {
+                p = next_p
+                if p >= pat.len { return false }
+                let (epc, enext): (u32, u64) = if pat[p] < 0x80u8 { (pat[p].to_u32(), p + 1) } else { sqlite_utf8_read(pat, p) }
+                pc = epc
+                next_p = enext
+            }
+            if !escaped && pc == 37u32 {
+                p = next_p
+                if !has_esc {
+                    while p < pat.len && pat[p] == '%' { p += 1 }
+                }
+                if p == pat.len { return true }
+                retry = .Some(p)
+                skip = t
+                continue
+            }
+            if t < text.len {
+                if !escaped && pc == 95u32 {
+                    t = sqlite_utf8_step(text, t)
+                    p = next_p
+                    continue
+                }
+                let tb: u8 = text[t]
+                if pc < 0x80u32 && tb < 0x80u8 {
+                    if std.text.ascii_lower(pc.to_u8()) == std.text.ascii_lower(tb) {
+                        t += 1
+                        p = next_p
+                        continue
+                    }
+                } else if pc >= 0x80u32 && tb >= 0x80u8 {
+                    let (tc, next_t): (u32, u64) = sqlite_utf8_read(text, t)
+                    if tc == pc {
+                        t = next_t
+                        p = next_p
+                        continue
+                    }
+                }
+            }
+        }
+        let .Some(again) = retry else { return false }
+        if skip == text.len { return false }
+        skip = sqlite_utf8_step(text, skip)
+        t = skip
+        p = again
+    }
+    true
+}
+
+priv fn like_bytes(v: Val, buf: Buf, mut rendered: std.bytes.Bytes) -> [u8] {
+    if is_num(v) {
+        push_val(v, buf, mut rendered)
+        return rendered.view_of()
+    }
+    val_bytes(v, buf)
+}
+
+priv fn eval_like(q: Query, row: RowView, x: LikeArg, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let a: Val = match q.exprs[x.operand.raw].kind {
+        .Col(ci) => read_col(q, row, ci, mut tmp)?,
+        _ => eval_expr(q, row, x.operand, mut tmp)?,
+    }
+    let b: Val = match q.exprs[x.pattern.raw].kind {
+        .Lit(v) => v,
+        _ => eval_expr(q, row, x.pattern, mut tmp)?,
+    }
+    if x.escape is .None {
+        if b is .Null { return Val.Null }
+        let buf: Buf = row.buf(q, tmp)
+        if !is_num(a) && !is_num(b) {
+            let raw_pat: [u8] = val_bytes(b, buf)
+            check_pattern_len(raw_pat.len)?
+            if a is .Null { return Val.Null }
+            let pat: [u8] = raw_pat[0..like_pat_len_inline(raw_pat)]
+            let raw: [u8] = val_bytes(a, buf)
+            if like_fast_raw(raw, pat)? is .Some(hit) { return truth_int(hit != x.negated) }
+            return truth_int(like_match_general(until_nul(raw), pat, b"")? != x.negated)
+        }
+    }
+    eval_like_slow(q, row, x, a, b, mut tmp)?
+}
+
+priv fn eval_like_slow(q: Query, row: RowView, x: LikeArg, a: Val, b: Val, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let esc: Val = if x.escape is .Some(e) { eval_expr(q, row, e, mut tmp)? } else { Val.Null }
+    let b2: Buf = row.buf(q, tmp)
+    let right: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pat: [u8] = if b is .Null { b"" } else { like_bytes(b, b2, mut right) }
+    check_pattern_len(pat.len)?
+    let extra: std.bytes.Bytes = std.bytes.Bytes.new()
+    let e: [u8] = if x.escape is .Some {
+        if esc is .Null { return Val.Null }
+        until_nul(like_bytes(esc, b2, mut extra))
+    } else { b"" }
+    if x.escape is .Some && (e.len == 0 || sqlite_utf8_step(e, 0) != e.len) { fail Error.Unsupported }
+    if a is .Null || b is .Null { return Val.Null }
+    let left: std.bytes.Bytes = std.bytes.Bytes.new()
+    let text: [u8] = like_bytes(a, b2, mut left)
+    truth_int(like_match(until_nul(text), until_nul(pat), e)? != x.negated)
+}
+
+// ---- SQL scalar helpers -------------------------------------------------------
+
+priv fn arg_at(q: Query, row: RowView, args: [ExprId], i: u64, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    if i >= args.len { return Val.Null }
+    eval_expr(q, row, args[i], mut tmp)?
+}
+
+priv fn arg_text(v: Val, buf: Buf, mut rendered: std.bytes.Bytes) -> [u8] {
+    if v is .Null { return b"" }
+    if is_num(v) {
+        push_val(v, buf, mut rendered)
+        return rendered.view_of()
+    }
+    val_bytes(v, buf)
+}
+
+priv fn utf8_count(b: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = 0u64
+    while i < b.len {
+        let stop: u64 = std.bytes.find_non_ascii(b, i, b.len)
+        n += stop - i
+        i = stop
+        if i < b.len {
+            i = utf8_step(b, i)
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn utf8_offset(b: [u8], chars: u64) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = 0u64
+    while i < b.len && n < chars {
+        let rem: u64 = chars - n
+        let lim: u64 = if rem < b.len - i { i + rem } else { b.len }
+        let stop: u64 = std.bytes.find_non_ascii(b, i, lim)
+        n += stop - i
+        i = stop
+        if i < b.len && n < chars {
+            i = utf8_step(b, i)
+            n += 1u64
+        }
+    }
+    i
+}
+
+priv fn utf8_prev(b: [u8], end: u64) -> u64 {
+    if end == 0 { return 0 }
+    let i: u64 = end - 1
+    while i > 0 && (b[i] & 0xC0u8) == 0x80u8 { i -= 1 }
+    i
+}
+
+priv fn utf8_code_at(b: [u8], i: u64) -> i64 {
+    let lead: u8 = b[i]
+    let w: u64 = utf8_step(b, i) - i
+    if w <= 1 { return lead.to_i64() }
+    let mut_cp: i64 = (lead & (0x7fu8 >> w.to_u8())).to_i64()
+    let j: u64 = 1
+    let lim: u64 = if i + w > b.len { b.len - i } else { w }
+    while j < lim {
+        mut_cp = (mut_cp << 6) | (b[i + j] & 0x3fu8).to_i64()
+        j += 1
+    }
+    mut_cp
+}
+
+@inline
+priv fn bytes_match_at(b: [u8], at: u64, p: [u8]) -> bool {
+    if at > b.len || p.len > b.len - at { return false }
+    std.bytes.eq(b[at..at + p.len], p)
+}
+
+priv fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0 { return .Some(from) }
+    if from > hay.len || needle.len > hay.len - from { return .None }
+    let pos = std.bytes.find(hay, from, hay.len, needle)
+    if pos == hay.len { .None } else { .Some(pos) }
+}
+
+priv fn val_real_whole(v: Val, buf: Buf) -> Option<f64> {
+    if v is .Null { return .None }
+    if v is .Int(i) { return .Some(i.to_f64()) }
+    if v is .Real(f) { return .Some(f) }
+    let parsed: Option<Val> = parse_numeric(val_bytes(v, buf), true)
+    match parsed {
+        .Some(.Int(i)) => .Some(i.to_f64()),
+        .Some(.Real(f)) => .Some(f),
+        _ => .None,
+    }
+}
+
+priv fn wrap_add_i64(a: i64, b: i64) -> i64 {
+    a.to_u64().wrapping_add(b.to_u64()).to_i64()
+}
+
+priv fn wrap_sub_i64(a: i64, b: i64) -> i64 {
+    a.to_u64().wrapping_sub(b.to_u64()).to_i64()
+}
+
+priv fn push_bounded(mut out: std.bytes.Bytes, chunk: [u8]) fails { Error } {
+    if chunk.len > MAX_BUFFERED_RECORD || out.len() > MAX_BUFFERED_RECORD - chunk.len {
+        fail Error.ResourceLimit
+    }
+    out.push_bytes(chunk)
+}
+
+priv fn eval_substr(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let x: Val = arg_at(q, row, args, 0, mut tmp)?
+    let y: Val = arg_at(q, row, args, 1, mut tmp)?
+    let z: Val = arg_at(q, row, args, 2, mut tmp)?
+    if x is .Null || y is .Null || (args.len > 2 && z is .Null) { return Val.Null }
+    let buf: Buf = row.buf(q, tmp)
+    let blob: bool = class_rank(x) == 3
+    let rendered: std.bytes.Bytes = std.bytes.Bytes.new()
+    let data: [u8] = if blob { val_bytes(x, buf) } else { until_nul(arg_text(x, buf, mut rendered)) }
+    let first_non_ascii: u64 = if blob { data.len } else { std.bytes.find_non_ascii(data, 0u64, data.len) }
+    let byte_indexed: bool = first_non_ascii == data.len
+    let n: i64 = if byte_indexed { data.len.to_i64() } else { (first_non_ascii + utf8_count(data[first_non_ascii..data.len])).to_i64() }
+    let mut_p1: i64 = integer_value(y, buf)
+    let mut_p2: i64 = if args.len > 2 { integer_value(z, buf) } else { n + 1 }
+    let neg_p2: bool = mut_p2 < 0
+    if mut_p1 < 0 {
+        mut_p1 = wrap_add_i64(mut_p1, n)
+        if mut_p1 < 0 {
+            if args.len > 2 {
+                if neg_p2 {
+                    mut_p2 = 0
+                } else {
+                    mut_p2 = wrap_add_i64(mut_p2, mut_p1)
+                    if mut_p2 < 0 { mut_p2 = 0 }
+                }
+            }
+            mut_p1 = 0
+        }
+    } else if mut_p1 > 0 {
+        mut_p1 -= 1
+    } else if mut_p2 > 0 {
+        mut_p2 -= 1
+    }
+    if neg_p2 {
+        mut_p1 = wrap_add_i64(mut_p1, mut_p2)
+        if mut_p1 < 0 {
+            mut_p2 = wrap_sub_i64(mut_p2, mut_p1)
+            mut_p1 = 0
+        }
+        mut_p2 = wrap_sub_i64(0, mut_p2)
+    }
+    if mut_p1 < 0 { mut_p1 = 0 }
+    if mut_p1 > n { mut_p1 = n }
+    if mut_p2 > n - mut_p1 { mut_p2 = n - mut_p1 }
+    if mut_p2 < 0 { mut_p2 = 0 }
+    let take: u64 = mut_p2.to_u64()
+    if take == 0u64 { return computed(b"", !blob, mut tmp)? }
+    let start: u64 = if byte_indexed { mut_p1.to_u64() } else { utf8_offset(data, mut_p1.to_u64()) }
+    let end: u64 = if byte_indexed { start + take } else { start + utf8_offset(data[start..data.len], take) }
+    if start == 0u64 && (x is .Text | .LitText | .AggText | .Blob | .LitBlob | .AggBlob) && end == val_bytes(x, buf).len {
+        return x
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(data[start..end])
+    computed(out.view_of(), !blob, mut tmp)?
+}
+
+/// Counts non-continuation UTF-8 bytes, matching SQLite's character step in `instr` and `printf("%!...")`.
+priv fn utf8_noncont_count(b: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = 0u64
+    while i < b.len {
+        let stop: u64 = std.bytes.find_non_ascii(b, i, b.len)
+        n += stop - i
+        i = stop
+        while i < b.len && b[i] >= 0x80u8 {
+            if (b[i] & 0xC0u8) != 0x80u8 { n += 1u64 }
+            i += 1u64
+        }
+    }
+    n
+}
+
+priv fn eval_instr(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let a: Val = arg_at(q, row, args, 0, mut tmp)?
+    let b: Val = arg_at(q, row, args, 1, mut tmp)?
+    if a is .Null || b is .Null { return Val.Null }
+    let buf: Buf = row.buf(q, tmp)
+    if class_rank(a) == 3 && class_rank(b) == 3 {
+        let hay: [u8] = val_bytes(a, buf)
+        let needle: [u8] = val_bytes(b, buf)
+        let .Some(at) = find_bytes(hay, needle, 0) else { return Val.Int(0) }
+        return Val.Int((at + 1).to_i64())
+    }
+    let ra: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hay: [u8] = arg_text(a, buf, mut ra)
+    let needle: [u8] = arg_text(b, buf, mut rb)
+    let from: u64 = 0
+    loop {
+        let .Some(at) = find_bytes(hay, needle, from) else { return Val.Int(0) }
+        if at == 0 { return Val.Int(1) }
+        if (hay[at] & 0xC0u8) != 0x80u8 {
+            return Val.Int((2 + utf8_noncont_count(hay[1..at])).to_i64())
+        }
+        from = at + 1
+    }
+}
+
+priv fn eval_replace(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let x: Val = arg_at(q, row, args, 0, mut tmp)?
+    let y: Val = arg_at(q, row, args, 1, mut tmp)?
+    let z: Val = arg_at(q, row, args, 2, mut tmp)?
+    if x is .Null || y is .Null || z is .Null { return Val.Null }
+    let buf: Buf = row.buf(q, tmp)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ry: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rz: std.bytes.Bytes = std.bytes.Bytes.new()
+    let src: [u8] = until_nul(arg_text(x, buf, mut rx))
+    let pat: [u8] = until_nul(arg_text(y, buf, mut ry))
+    let rep: [u8] = until_nul(arg_text(z, buf, mut rz))
+    let first_hit: Option<u64> = if pat.len == 0u64 { .None } else { find_bytes(src, pat, 0u64) }
+    let .Some(first) = first_hit else {
+        if (x is .Text | .LitText | .AggText) && src.len == val_bytes(x, buf).len { return x }
+        if src.len == 0u64 { return computed(b"", true, mut tmp)? }
+        let cp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len)
+        cp.push_bytes(src)
+        return computed(cp.view_of(), true, mut tmp)?
+    }
+    let cap: u64 = if rep.len < pat.len {
+        first + rep.len
+    } else {
+        let extra: u64 = rep.len - pat.len
+        if src.len <= MAX_BUFFERED_RECORD && extra <= MAX_BUFFERED_RECORD - src.len { src.len + extra } else { src.len }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    let at: u64 = 0u64
+    let hit: u64 = first
+    loop {
+        if hit > at { push_bounded(mut out, src[at..hit])? }
+        push_bounded(mut out, rep)?
+        at = hit + pat.len
+        if at >= src.len { break }
+        if find_bytes(src, pat, at) is .Some(next) {
+            hit = next
+        } else {
+            push_bounded(mut out, src[at..src.len])?
+            break
+        }
+    }
+    computed(out.view_of(), true, mut tmp)?
+}
+
+priv fn in_char_set(cand: [u8], set: [u8]) -> bool {
+    let i: u64 = 0
+    while i < set.len {
+        let next: u64 = utf8_step(set, i)
+        let w: u64 = next - i
+        if w == cand.len && bytes_match_at(set, i, cand) { return true }
+        i = next
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum TrimSides { Both, Left, Right }
+
+priv fn eval_trim(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes, side: TrimSides) -> Val fails { Error } {
+    let x: Val = arg_at(q, row, args, 0, mut tmp)?
+    if x is .Null { return Val.Null }
+    let y: Val = if args.len > 1 { arg_at(q, row, args, 1, mut tmp)? } else { Val.Null }
+    if args.len > 1 && y is .Null { return Val.Null }
+    let buf: Buf = row.buf(q, tmp)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ry: std.bytes.Bytes = std.bytes.Bytes.new()
+    let src: [u8] = until_nul(arg_text(x, buf, mut rx))
+    let set: [u8] = if args.len > 1 { until_nul(arg_text(y, buf, mut ry)) } else { b" " }
+    let blob: bool = class_rank(x) == 3
+    let start: u64 = 0
+    let end: u64 = src.len
+    let do_left: bool = if side is .Right { false } else { true }
+    let do_right: bool = if side is .Left { false } else { true }
+    if set.len == 1u64 && set[0u64] < 0x80u8 {
+        let tb: u8 = set[0u64]
+        if do_left { while start < end && src[start] == tb { start += 1u64 } }
+        if do_right { while end > start && src[end - 1u64] == tb { end -= 1u64 } }
+    } else if set.len > 0u64 {
+        if do_left {
+            while start < end {
+                let next: u64 = if blob { start + 1 } else { utf8_step(src, start) }
+                if in_char_set(src[start..next], set) { start = next } else { break }
+            }
+        }
+        if do_right {
+            while end > start {
+                let prev: u64 = if blob { end - 1 } else { utf8_prev(src, end) }
+                if in_char_set(src[prev..end], set) { end = prev } else { break }
+            }
+        }
+    }
+    if start == 0u64 && (x is .Text | .LitText | .AggText | .Blob | .LitBlob | .AggBlob) && end == val_bytes(x, buf).len {
+        return x
+    }
+    let n: u64 = end - start
+    if n == 0u64 { return computed(b"", !blob, mut tmp)? }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(src[start..end])
+    computed(out.view_of(), !blob, mut tmp)?
+}
+
+priv fn eval_round(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let x: Val = arg_at(q, row, args, 0, mut tmp)?
+    let y: Val = if args.len > 1 { arg_at(q, row, args, 1, mut tmp)? } else { Val.Int(0) }
+    if x is .Null || (args.len > 1 && y is .Null) { return Val.Null }
+    let buf: Buf = row.buf(q, tmp)
+    let xf: f64 = real_of(numeric(x, buf))
+    let mut_places: i64 = if args.len > 1 { integer_value(y, buf) } else { 0 }
+    if mut_places < 0 { mut_places = 0 }
+    if std.f64.is_nan(xf) { return Val.Null }
+    if std.f64.is_infinite(xf) { return Val.Real(xf) }
+    if mut_places > 30 { return Val.Real(xf) }
+    let p: u64 = if mut_places.to_u64() > 18 { 18 } else { mut_places.to_u64() }
+    let fixed: str = std.text.fmt_f64_fixed(xf, p)
+    let r: Option<f64> = parse_f64_opt(fixed)
+    match r {
+        .Some(v) => Val.Real(v),
+        .None => Val.Real(xf),
+    }
+}
+
+priv fn eval_sign(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let x: Val = arg_at(q, row, args, 0, mut tmp)?
+    let buf: Buf = row.buf(q, tmp)
+    let .Some(f) = val_real_whole(x, buf) else { return Val.Null }
+    if std.f64.is_nan(f) { return Val.Null }
+    if f > 0.0 { return Val.Int(1) }
+    if f < 0.0 { return Val.Int(-1) }
+    Val.Int(0)
+}
+
+@inline
+priv fn push_repeat_byte(mut out: std.bytes.Bytes, b: u8, count: u64) {
+    if count == 0u64 { return }
+    let _: u64 = out.write_spare(count, |mut w: std.bytes.SpareWriter| -> () { w.fill(b, count) })
+}
+
+priv fn eval_quote(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let x: Val = arg_at(q, row, args, 0, mut tmp)?
+    if x is .Null { return computed("NULL", true, mut tmp)? }
+    if x is .Int(iv) {
+        let sb: [u8; 24] = [0u8; 24]
+        let n: u64 = std.text.write_i64(mut sb, 0u64, iv)
+        return computed(sb[0u64..n], true, mut tmp)?
+    }
+    if x is .Real(f) {
+        if std.f64.is_nan(f) { return computed("NULL", true, mut tmp)? }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        fmt_real_literal(f, mut out)
+        return computed(out.view_of(), true, mut tmp)?
+    }
+    let buf: Buf = row.buf(q, tmp)
+    if class_rank(x) == 3 {
+        let b: [u8] = val_bytes(x, buf)
+        if b.len == 0u64 { return computed("X''", true, mut tmp)? }
+        if b.len > (MAX_BUFFERED_RECORD - 3) / 2 { fail Error.ResourceLimit }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len * 2u64 + 3u64)
+        out.push_str("X'")
+        push_hex_upper_bytes(b, mut out)
+        out.push_byte('\'')
+        return computed(out.view_of(), true, mut tmp)?
+    }
+    let b: [u8] = until_nul(val_bytes(x, buf))
+    let n: u64 = b.len
+    if n > (MAX_BUFFERED_RECORD - 3) / 2 { fail Error.ResourceLimit }
+    let first: u64 = std.bytes.find_byte(b, 0u64, n, 39u8)
+    if first == n {
+        if n <= 62u64 {
+            let sb: [u8; 64] = [39u8; 64]
+            let i: u64 = 0u64
+            while i < n { sb[i + 1u64] = b[i]; i += 1u64 }
+            return computed(sb[0u64..n + 2u64], true, mut tmp)?
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 2u64)
+        out.push_byte('\'')
+        out.push_bytes(b)
+        out.push_byte('\'')
+        return computed(out.view_of(), true, mut tmp)?
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 3u64)
+    out.push_byte('\'')
+    let at: u64 = 0u64
+    let hit: u64 = first
+    loop {
+        if hit > at { out.push_bytes(b[at..hit]) }
+        if hit >= n { break }
+        out.push_str("''")
+        at = hit + 1u64
+        hit = std.bytes.find_byte(b, at, n, 39u8)
+    }
+    out.push_byte('\'')
+    computed(out.view_of(), true, mut tmp)?
+}

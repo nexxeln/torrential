@@ -1,0 +1,42 @@
+namespace bsqlite
+
+priv fn abi_open(name: str, flags: u32) -> Database needs { std.sys.Fs } fails { Error } {
+    if flags == ABI_READER { Database.open(name)? } else { Database.open_writer(name, "")? }
+}
+
+/// A private database over `image` (empty: a new writer's). Its handle's
+/// calls step it directly: there is no volume to mount.
+@inline
+pub fn bsqlite.internal.abi_open_volume(image: [u8], flags: u32, mut db: u64) -> i32 needs { std.sys.Fs } {
+    abi_open_volume_inner(image, flags, mut db)
+}
+
+@inline
+priv fn abi_open_volume(image: [u8], flags: u32, mut db: u64) -> i32 needs { std.sys.Fs } {
+    abi_open_volume_inner(image, flags, mut db)
+}
+
+priv fn abi_open_volume_inner(image: [u8], flags: u32, mut db: u64) -> i32 needs { std.sys.Fs } {
+    if flags != ABI_READER && flags != ABI_WRITER { return abi_code(.Usage) }
+    let access: Access = if flags == ABI_READER { .Reader } else { .Exclusive }
+    match (try Database.open_memory(image, access)) {
+        .Ok(c) => publish_db(move c, mut db),
+        .Err(e) => abi_code(e),
+    }
+}
+
+/// The committed image of a private database, or just its prefix when `out`
+/// is short. Always answers the full size; an empty database is zero bytes.
+priv fn export_volume(mut db: Database, mut out: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    if !(db.session.pager.lease.scope is .PrivateVolume) { fail Error.Usage }
+    db_idle(db)?
+    if in_transaction(db.session.pager) { fail Error.Transaction }
+    flush_memory(mut db.session.pager)?
+    if db.session.pager.snap.base is .Main {
+        let total = extent_pages(db.session.pager.snap.head) * db.session.pager.pool.geometry.size
+        if db.session.pager.memory.bytes.len() != total {
+            db.session.pager.memory.bytes.resize(total, 0)
+        }
+    }
+    abi_copy(db.session.pager.memory.bytes.view_of(), mut out)
+}

@@ -1,0 +1,1047 @@
+/// `bsqlite` FTS5 DML application, query lookup, and posting intersection.
+namespace bsqlite
+
+// ---- DML application (INSERT & 'delete' command) ------------------------------
+
+priv fn fts_val_text_bytes(v: OwnedVal) -> Vec<u8> {
+    match v {
+        .Null => [],
+        .Text(b) => b.clone(),
+        .Blob(b) => b.clone(),
+        .Int(n) => {
+            let buf = std.bytes.Bytes.with_capacity(24)
+            buf.push_i64(n)
+            buf.into_vec()
+        }
+        .Real(r) => {
+            let buf = std.bytes.Bytes.with_capacity(32)
+            fmt_real(r, mut buf)
+            buf.into_vec()
+        }
+    }
+}
+
+priv fn fts_cmp_doc_tok(a: FtsDocTok, b: FtsDocTok) -> std.Ordering {
+    match std.slice.cmp<u8>(a.term.view_of(), b.term.view_of()) {
+        .Equal => match a.col.cmp(b.col) {
+            .Equal => a.pos.cmp(b.pos),
+            ord => ord,
+        },
+        ord => ord,
+    }
+}
+
+priv fn fts_build_doc_terms(tok_cfg: FtsTokenizer, rowid: i64, vals: [OwnedVal], ncols: u64, is_delete: bool, mut lens: Vec<u64>) -> Vec<FtsTermPostings> fails { Error } {
+    let occs: Vec<FtsDocTok> = []
+    let retained: u64 = 0
+    let ci: u64 = 0
+    while ci < ncols {
+        let raw = if ci < vals.len { fts_val_text_bytes(vals[ci]) } else { [] }
+        let toks: Vec<Vec<u8>> = []
+        if raw.len() > 0 { fts_tokenize_with(tok_cfg, raw.view_of(), mut toks, mut retained)? }
+        lens.push(toks.len())
+        let pi: u64 = 0
+        for tok in move toks {
+            charge(mut retained, 40)?
+            if retained > MAX_RETAINED { fail Error.ResourceLimit }
+            occs.push(FtsDocTok { term: tok, col: ci.to_u32(), pos: pi.to_u32() })
+            pi += 1
+        }
+        ci += 1
+    }
+    if occs.len() == 0 { return [] }
+    occs.sort_by(fts_cmp_doc_tok)
+    let out: Vec<FtsTermPostings> = []
+    let i: u64 = 0
+    while i < occs.len() {
+        let j = i + 1
+        while j < occs.len() && (std.slice.cmp<u8>(occs[j].term.view_of(), occs[i].term.view_of()) is .Equal) {
+            j += 1
+        }
+        let poslist: Vec<u8> = if is_delete {
+            []
+        } else {
+            let pb = std.bytes.Bytes.new()
+            let cur_col: u32 = 0
+            let cur_pos: u32 = 0
+            let k = i
+            while k < j {
+                let c = occs[k].col
+                let ps = occs[k].pos
+                if c != cur_col {
+                    pb.push_byte(1u8)
+                    put_varint(mut pb, c.to_u64())
+                    cur_col = c
+                    cur_pos = 0
+                }
+                put_varint(mut pb, (ps - cur_pos).to_u64() + 2u64)
+                cur_pos = ps
+                k += 1
+            }
+            pb.into_vec()
+        }
+        charge(mut retained, 64 + occs[i].term.len() + poslist.len())?
+        if retained > MAX_RETAINED { fail Error.ResourceLimit }
+        out.push(FtsTermPostings {
+            term: occs[i].term.clone(),
+            entries: [FtsPosting { rowid, delete: is_delete, poslist }],
+        })
+        i = j
+    }
+    out
+}
+
+priv fn fts_next_rowid_spec(mut p: Pager, spec: TreeSpec) -> i64 needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, .Desc)
+    match first(mut p, spec, mut c)? {
+        .None => 1i64,
+        .Some(pos) => {
+            let last = place_rowid(mut p, spec, c, pos)?
+            if last == std.i64.MAX { fail Error.Full }
+            last + 1i64
+        }
+    }
+}
+
+priv fn fts_next_rowid(mut p: Pager, sh: FtsShadows) -> i64 needs { std.sys.Fs } fails { Error } {
+    let spec = match sh.content {
+        .Some(cs) => cs,
+        .None => sh.docsize,
+    }
+    fts_next_rowid_spec(mut p, spec)?
+}
+
+priv fn fts_advance_facts(cat: Catalog, sh: FtsShadows, before_rev: Epoch, after_rev: Epoch, mut facts: Evidence) {
+    let content_ok = match sh.content_ti {
+        .Some(ci) => cat.tables[ci].secondaries.len() == 0,
+        .None => true,
+    }
+    if content_ok &&
+        cat.tables[sh.data_ti].secondaries.len() == 0 &&
+        cat.tables[sh.idx_ti].secondaries.len() == 0 &&
+        cat.tables[sh.docsize_ti].secondaries.len() == 0 &&
+        cat.tables[sh.config_ti].secondaries.len() == 0 {
+        mu_advance(mut facts, cat.epoch, before_rev, after_rev)
+    }
+}
+
+/// Apply one `INSERT` (normal row insert, `'delete'`, or `'pgsz'` command) to an
+/// FTS5 virtual table. Returns the rowid for counter updates (`0` for commands).
+priv fn fts_apply_insert(
+    mut p: Pager,
+    cat: Catalog,
+    ft: FtsTable,
+    row: WriteRow,
+    automatic: bool,
+    mut facts: Evidence,
+    mut tmp: TreeWork,
+) -> i64 needs { std.sys.Fs } fails { Error } {
+    let sh = fts_open_shadows_cat(cat, ft)?
+    let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
+    let ncols = ft.cols.len()
+    let cmd = if ncols < row.vals.len() { row.vals[ncols].clone() } else { OwnedVal.Null }
+    let before_rev = p.mutation
+
+    let rid: i64 = match cmd {
+        .Null => {
+            let id = if automatic { fts_next_rowid(mut p, sh)? } else { row.id }
+            if fts_rowid_exists(mut p, sh.docsize, id, mut tmp.decode)? {
+                fail Error.Constraint
+            }
+            if sh.content is .Some(cs) && fts_rowid_exists(mut p, cs, id, mut tmp.decode)? {
+                fail Error.Constraint
+            }
+            let lens: Vec<u64> = Vec.with_capacity(ncols)
+            let terms = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, false, mut lens)?
+            let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+            if avg.n_row >= std.i64.MAX.to_u64() { fail Error.Full }
+            avg.n_row += 1
+            let ci: u64 = 0
+            while ci < ncols {
+                if avg.sums[ci] > std.u64.MAX - lens[ci] { fail Error.Corrupt }
+                avg.sums[ci] += lens[ci]
+                ci += 1
+            }
+            let sz_buf = std.bytes.Bytes.new()
+            for l in lens { put_varint(mut sz_buf, l) }
+            if ft.content is .ContentlessDelete {
+                let st = fts_read_struct(mut p, sh, mut tmp.decode)?
+                if !st.is_v2 || st.origin_cntr == 0 { fail Error.Corrupt }
+                if st.origin_cntr > std.i64.MAX.to_u64() { fail Error.Full }
+                fts_add_docsize_cd(mut p, sh.docsize, id, sz_buf.view_of(), st.origin_cntr.to_i64(), mut tmp)?
+            } else {
+                if sh.content is .Some(cs) {
+                    fts_add_content_row(mut p, cs, id, row.vals.view_of(), ncols, mut tmp)?
+                }
+                fts_add_blob(mut p, sh.docsize, id, sz_buf.view_of(), mut tmp)?
+            }
+            fts_write_avg(mut p, sh, avg, mut tmp)?
+            fts_append_terms(mut p, sh, cfg, terms.view_of(), mut tmp)?
+            id
+        }
+        .Text(cb) => {
+            let cs = std.text.from_utf8_slice(cb.view_of()) ?? ""
+            if name_eq(cs, "pgsz") {
+                if ncols + 1 >= row.vals.len() { fail Error.Sql { at: 0 } }
+                let .Int(v) = row.vals[ncols + 1] else { fail Error.Sql { at: 0 } }
+                if v < FTS_MIN_PGSZ.to_i64() || v > FTS_MAX_PGSZ.to_i64() { fail Error.Sql { at: 0 } }
+                let st = fts_read_struct(mut p, sh, mut tmp.decode)?
+                st.cookie = st.cookie.wrapping_add(1u32)
+                fts_write_config_int(mut p, sh, "pgsz", v, mut tmp)?
+                fts_write_struct(mut p, sh, st, mut tmp)?
+                0i64
+            } else if name_eq(cs, "delete") {
+                if ft.content is .Normal | .ContentlessDelete { fail Error.Sql { at: 0 } }
+                if !automatic {
+                    let id = row.id
+                    if !fts_rowid_exists(mut p, sh.docsize, id, mut tmp.decode)? {
+                        fail Error.Corrupt
+                    }
+                    let lens: Vec<u64> = Vec.with_capacity(ncols)
+                    let terms = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, true, mut lens)?
+                    let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+                    if avg.n_row < 1 { fail Error.Corrupt }
+                    let ci: u64 = 0
+                    while ci < ncols {
+                        if avg.sums[ci] < lens[ci] { fail Error.Corrupt }
+                        avg.sums[ci] -= lens[ci]
+                        ci += 1
+                    }
+                    avg.n_row -= 1
+                    fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
+                    fts_write_avg(mut p, sh, avg, mut tmp)?
+                    fts_append_terms(mut p, sh, cfg, terms.view_of(), mut tmp)?
+                }
+                0i64
+            } else {
+                fail Error.Unsupported
+            }
+        }
+        _ => fail Error.Sql { at: 0 },
+    }
+
+    fts_advance_facts(cat, sh, before_rev, p.mutation, mut facts)
+    rid
+}
+
+/// Apply one `DELETE` by rowid to a default content-bearing or
+/// `contentless_delete=1` FTS5 virtual table. Returns `true` if a row existed.
+priv fn fts_apply_delete(
+    mut p: Pager,
+    cat: Catalog,
+    ft: FtsTable,
+    id: i64,
+    mut facts: Evidence,
+    mut tmp: TreeWork,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if ft.content is .External | .Contentless { fail Error.Sql { at: 0 } }
+    let sh = fts_open_shadows_cat(cat, ft)?
+    let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
+    let ncols = ft.cols.len()
+    let before_rev = p.mutation
+    match ft.content {
+        .ContentlessDelete => {
+            let .Some((sz_raw, origin)) = fts_get_docsize_cd(mut p, sh.docsize, id, mut tmp.decode)? else {
+                return false
+            }
+            let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+            let b = sz_raw.view_of()
+            let at: u64 = 0
+            let ci: u64 = 0
+            while ci < ncols {
+                if at >= b.len { fail Error.Corrupt }
+                let (len_v, next) = varint(b, at)?
+                at = next
+                if avg.sums[ci] < len_v { fail Error.Corrupt }
+                avg.sums[ci] -= len_v
+                ci += 1
+            }
+            if at != b.len { fail Error.Corrupt }
+            if origin != 0i64 {
+                if origin < 0i64 { fail Error.Corrupt }
+                if avg.n_row < 1 { fail Error.Corrupt }
+                fts_contentless_delete_origin(mut p, sh, cfg, origin.to_u64(), id, mut tmp)?
+                avg.n_row -= 1
+            }
+            fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
+            fts_write_avg(mut p, sh, avg, mut tmp)?
+        }
+        .Normal => {
+            let .Some(cs) = sh.content else { fail Error.Corrupt }
+            let .Some(vals) = fts_get_content_row(mut p, cs, id, ncols, mut tmp.decode)? else {
+                return false
+            }
+            let lens: Vec<u64> = Vec.with_capacity(ncols)
+            let terms = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, true, mut lens)?
+            let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+            if avg.n_row < 1 { fail Error.Corrupt }
+            let ci: u64 = 0
+            while ci < ncols {
+                if avg.sums[ci] < lens[ci] { fail Error.Corrupt }
+                avg.sums[ci] -= lens[ci]
+                ci += 1
+            }
+            avg.n_row -= 1
+            fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
+            fts_del_rowid(mut p, cs, id, mut tmp)?
+            fts_write_avg(mut p, sh, avg, mut tmp)?
+            fts_append_terms(mut p, sh, cfg, terms.view_of(), mut tmp)?
+        }
+        _ => fail Error.Sql { at: 0 },
+    }
+    fts_advance_facts(cat, sh, before_rev, p.mutation, mut facts)
+    true
+}
+
+// ---- MATCH query parser & evaluator -------------------------------------------
+
+priv fn fts_is_q_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12u8 || c == 11u8
+}
+
+priv fn fts_is_q_bare(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == 26u8 || c >= 0x80u8
+}
+
+/// Parse an FTS5 `MATCH` query (quoted/bare space- or `AND`-separated terms with
+/// optional trailing `*` prefix marker). Empty/malformed queries fail `Sql`;
+/// `OR`/`NOT`/`NEAR` and unsupported syntax fail `Unsupported`.
+priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> (Vec<FtsPhrase>, bool) fails { Error } {
+    let phrases: Vec<FtsPhrase> = []
+    let saw_any = false
+    let pending_and = false
+    let prev_empty = false
+    let force_empty = false
+    let i: u64 = 0
+    while i < raw.len {
+        while i < raw.len && fts_is_q_space(raw[i]) { i += 1 }
+        if i >= raw.len { break }
+        let c = raw[i]
+        if c == '"' {
+            i += 1
+            let inner: Vec<u8> = []
+            let closed = false
+            while i < raw.len {
+                if raw[i] == '"' {
+                    if i + 1 < raw.len && raw[i + 1] == '"' {
+                        if retained > MAX_RETAINED || inner.len() >= MAX_RETAINED - retained {
+                            fail Error.ResourceLimit
+                        }
+                        inner.push('"')
+                        i += 2
+                    } else {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                } else {
+                    if retained > MAX_RETAINED || inner.len() >= MAX_RETAINED - retained {
+                        fail Error.ResourceLimit
+                    }
+                    inner.push(raw[i])
+                    i += 1
+                }
+            }
+            if !closed { fail Error.Sql { at: 0 } }
+            while i < raw.len && fts_is_q_space(raw[i]) { i += 1 }
+            let prefix = false
+            if i < raw.len && raw[i] == '*' {
+                prefix = true
+                i += 1
+            }
+            let toks: Vec<Vec<u8>> = []
+            if inner.len() > 0 { fts_tokenize_with(tok_cfg, inner.view_of(), mut toks, mut retained)? }
+            if toks.len() > 0 {
+                charge(mut retained, 32)?
+                if retained > MAX_RETAINED { fail Error.ResourceLimit }
+                phrases.push(FtsPhrase { tokens: move toks, prefix })
+                prev_empty = false
+            } else {
+                if pending_and { force_empty = true }
+                prev_empty = true
+            }
+            saw_any = true
+            pending_and = false
+        } else if c == '*' {
+            fail Error.Sql { at: 0 }
+        } else if c == '(' || c == ')' || c == '{' || c == '}' || c == '^' || c == ':' || c == '+' || c == '-' {
+            fail Error.Unsupported
+        } else if fts_is_q_bare(c) {
+            let start = i
+            while i < raw.len && fts_is_q_bare(raw[i]) { i += 1 }
+            let word = raw[start..i]
+            while i < raw.len && fts_is_q_space(raw[i]) { i += 1 }
+            let prefix = false
+            if i < raw.len && raw[i] == '*' {
+                prefix = true
+                i += 1
+            }
+            let ws = std.text.from_utf8_slice(word) ?? ""
+            if ws == "AND" {
+                if prefix || !saw_any || pending_and { fail Error.Sql { at: 0 } }
+                if prev_empty { force_empty = true }
+                pending_and = true
+                continue
+            }
+            if ws == "OR" || ws == "NOT" {
+                if prefix { fail Error.Sql { at: 0 } }
+                fail Error.Unsupported
+            }
+            if !prefix && ws == "NEAR" { fail Error.Unsupported }
+            let toks: Vec<Vec<u8>> = []
+            fts_tokenize_with(tok_cfg, word, mut toks, mut retained)?
+            if toks.len() > 0 {
+                charge(mut retained, 32)?
+                if retained > MAX_RETAINED { fail Error.ResourceLimit }
+                phrases.push(FtsPhrase { tokens: move toks, prefix })
+                prev_empty = false
+            } else {
+                if pending_and { force_empty = true }
+                prev_empty = true
+            }
+            saw_any = true
+            pending_and = false
+        } else {
+            fail Error.Sql { at: 0 }
+        }
+    }
+    if !saw_any || pending_and { fail Error.Sql { at: 0 } }
+    (phrases, force_empty || phrases.len() == 0)
+}
+
+priv fn fts_cmp_hit(a: FtsTokenHit, b: FtsTokenHit) -> std.Ordering { a.rowid.cmp(b.rowid) }
+priv fn fts_cmp_u64(a: u64, b: u64) -> std.Ordering { a.cmp(b) }
+
+priv fn fts_lookup_token(
+    mut p: Pager,
+    sh: FtsShadows,
+    segs: [FtsSeg],
+    key: [u8],
+    is_prefix: bool,
+    col_filter: Option<u32>,
+    want_pos: bool,
+    mut d: Decode,
+) -> Vec<FtsTokenHit> needs { std.sys.Fs } fails { Error } {
+    let keep_pos = want_pos || col_filter is .Some
+    let raw: Vec<FtsRawPosting> = []
+    let retained: u64 = 0
+    let si: u64 = 0
+    while si < segs.len {
+        fts_scan_segment(mut p, sh, segs[si], si.to_u32(), key, is_prefix, keep_pos, mut retained, mut raw, mut d)?
+        si += 1
+    }
+    if raw.len() == 0 { return [] }
+    raw.sort_by(fts_cmp_raw)
+    let hits: Vec<FtsTokenHit> = []
+    let has_prev = false
+    let prev_term: Vec<u8> = []
+    let prev_rowid: i64 = 0
+    for r in move raw {
+        let same_key = has_prev && r.rowid == prev_rowid &&
+            (std.slice.cmp<u8>(r.term.view_of(), prev_term.view_of()) is .Equal)
+        if same_key { continue }
+        has_prev = true
+        prev_term = r.term
+        prev_rowid = r.rowid
+        // In FTS5 v4, bit 0 marks an override/delete of older segments; an entry
+        // is live whenever its position list is non-empty (e.g. merged UPDATEs).
+        if !r.has_pos { continue }
+        let positions: Vec<u64> = []
+        if keep_pos {
+            let ok = fts_decode_poslist(r.poslist.view_of(), col_filter, want_pos, mut retained, mut positions)?
+            if !ok { continue }
+        }
+        charge(mut retained, 48)?
+        if retained > MAX_RETAINED { fail Error.ResourceLimit }
+        hits.push(FtsTokenHit { rowid: r.rowid, positions })
+    }
+    if hits.len() <= 1 { return hits }
+    hits.sort_by(fts_cmp_hit)
+    let merged: Vec<FtsTokenHit> = []
+    for h in move hits {
+        if merged.len() > 0 && merged[merged.len() - 1].rowid == h.rowid {
+            if want_pos {
+                for ps in h.positions { merged[merged.len() - 1].positions.push(ps) }
+            }
+        } else {
+            merged.push(move h)
+        }
+    }
+    if want_pos {
+        let mi: u64 = 0
+        while mi < merged.len() {
+            merged[mi].positions.sort_by(fts_cmp_u64)
+            mi += 1
+        }
+    }
+    merged
+}
+
+priv fn fts_has_pos(sorted: [u64], target: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] < target { lo = mid + 1 }
+        else if sorted[mid] > target { hi = mid }
+        else { return true }
+    }
+    false
+}
+
+priv fn fts_eval_phrase(
+    mut p: Pager,
+    sh: FtsShadows,
+    segs: [FtsSeg],
+    phrase: FtsPhrase,
+    col_filter: Option<u32>,
+    mut d: Decode,
+) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let m = phrase.tokens.len()
+    if m == 0 { return [] }
+    let want_pos = m > 1
+    let cur = fts_lookup_token(mut p, sh, segs, phrase.tokens[0].view_of(), m == 1 && phrase.prefix, col_filter, want_pos, mut d)?
+    let ti: u64 = 1
+    while ti < m && cur.len() > 0 {
+        let is_pref = ti + 1 == m && phrase.prefix
+        let nxt = fts_lookup_token(mut p, sh, segs, phrase.tokens[ti].view_of(), is_pref, col_filter, true, mut d)?
+        let joined: Vec<FtsTokenHit> = []
+        let keep_ret: u64 = 0
+        let a: u64 = 0
+        let b: u64 = 0
+        while a < cur.len() && b < nxt.len() {
+            if cur[a].rowid < nxt[b].rowid { a += 1 }
+            else if cur[a].rowid > nxt[b].rowid { b += 1 }
+            else {
+                let keep: Vec<u64> = []
+                let npos = nxt[b].positions.view_of()
+                for sp in cur[a].positions {
+                    let col = sp >> 32u64
+                    let ps = sp & 0xffff_ffffu64
+                    if ps < 0xffff_ffffu64 {
+                        let want = (col << 32u64) | (ps + 1u64)
+                        if fts_has_pos(npos, want) {
+                            charge(mut keep_ret, 8)?
+                            keep.push(want)
+                        }
+                    }
+                }
+                if keep.len() > 0 {
+                    joined.push(FtsTokenHit { rowid: cur[a].rowid, positions: move keep })
+                }
+                a += 1
+                b += 1
+            }
+        }
+        cur = move joined
+        ti += 1
+    }
+    let out: Vec<i64> = Vec.with_capacity(cur.len())
+    for h in cur { out.push(h.rowid) }
+    out
+}
+
+priv fn fts_intersect_ids(a: [i64], b: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len && j < b.len {
+        if a[i] < b[j] { i += 1 }
+        else if a[i] > b[j] { j += 1 }
+        else { out.push(a[i]); i += 1; j += 1 }
+    }
+    out
+}
+
+priv fn fts_eval_constraints(
+    mut p: Pager,
+    s: Schema,
+    ft: FtsTable,
+    constraints: [FtsConstraint],
+    queries: [Vec<u8>],
+    base_retained: u64,
+) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let sh = fts_open_shadows_read(p, s, ft)?
+    let d = decode_new()
+    let _ = fts_read_config(mut p, sh, mut d)?
+    // Parse every distinct query once under one shared retention budget so syntax/unsupported
+    // errors still surface on empty indexes without multiplying memory across repeated MATCH terms.
+    let retained: u64 = base_retained
+    let parsed_map: Vec<Option<u64>> = Vec.filled(queries.len, .None)
+    let parsed_pool: Vec<(Vec<FtsPhrase>, bool)> = []
+    let empty_all = false
+    for con in constraints {
+        if con.query_idx >= queries.len { fail Error.Corrupt }
+        let slot: u64 = match parsed_map[con.query_idx] {
+            .Some(idx) => idx,
+            .None => {
+                let (phrases, is_empty) = fts_parse_match(ft.tokenizer, queries[con.query_idx].view_of(), mut retained)?
+                let idx = parsed_pool.len()
+                parsed_pool.push((move phrases, is_empty))
+                parsed_map[con.query_idx] = .Some(idx)
+                idx
+            }
+        }
+        if parsed_pool[slot].1 { empty_all = true }
+    }
+    if empty_all { return [] }
+    let st = fts_read_struct(mut p, sh, mut d)?
+    if (ft.content is .ContentlessDelete) && !st.is_v2 { fail Error.Corrupt }
+    let segs: Vec<FtsSeg> = []
+    for lvl in st.levels {
+        let k = lvl.segs.len()
+        while k > 0 {
+            k -= 1
+            let seg = lvl.segs[k]
+            if seg.pgno_first != 0 && seg.pgno_first <= seg.pgno_last {
+                segs.push(seg)
+            }
+        }
+    }
+    if segs.len() == 0 { return [] }
+    let acc: Option<Vec<i64>> = .None
+    for con in constraints {
+        let .Some(slot) = parsed_map[con.query_idx] else { fail Error.Corrupt }
+        for phrase in parsed_pool[slot].0 {
+            let ids = fts_eval_phrase(mut p, sh, segs.view_of(), phrase, con.col_filter, mut d)?
+            acc = match move acc {
+                .None => .Some(move ids),
+                .Some(prev) => .Some(fts_intersect_ids(prev.view_of(), ids.view_of())),
+            }
+            if acc is .Some(v) && v.len() == 0 { return [] }
+        }
+    }
+    acc ?? []
+}
+
+// ---- Query planning & source materialization ----------------------------------
+
+priv fn fts_neutralize_expr(mut q: Query, e: ExprId, depth: u32) {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return }
+    let node = q.exprs[e.raw]
+    match node.kind {
+        .Neg(a) | .Not(a) | .Alias(a) | .Positive(a) => fts_neutralize_expr(mut q, a, depth + 1),
+        .Bin(bn) => {
+            fts_neutralize_expr(mut q, bn.lhs, depth + 1)
+            fts_neutralize_expr(mut q, bn.rhs, depth + 1)
+        }
+        .And(a, b) | .Or(a, b) => {
+            fts_neutralize_expr(mut q, a, depth + 1)
+            fts_neutralize_expr(mut q, b, depth + 1)
+        }
+        .IsNull(ba) => fts_neutralize_expr(mut q, ba.operand, depth + 1),
+        .Between(bt) => {
+            fts_neutralize_expr(mut q, bt.operand, depth + 1)
+            fts_neutralize_expr(mut q, bt.lo, depth + 1)
+            fts_neutralize_expr(mut q, bt.hi, depth + 1)
+        }
+        .Like(lk) => {
+            fts_neutralize_expr(mut q, lk.operand, depth + 1)
+            fts_neutralize_expr(mut q, lk.pattern, depth + 1)
+            if lk.escape is .Some(es) { fts_neutralize_expr(mut q, es, depth + 1) }
+        }
+        .InList(il) => {
+            fts_neutralize_expr(mut q, il.operand, depth + 1)
+            let k: u64 = 0
+            while k < il.count.to_u64() {
+                fts_neutralize_expr(mut q, q.args[il.first.to_u64() + k], depth + 1)
+                k += 1
+            }
+        }
+        .Call(c) => {
+            let k: u64 = 0
+            while k < c.count.to_u64() {
+                fts_neutralize_expr(mut q, q.args[c.first.to_u64() + k], depth + 1)
+                k += 1
+            }
+        }
+        _ => (),
+    }
+    q.exprs[e.raw].kind = .Truth(true)
+    q.exprs[e.raw].qualifier = .None
+}
+
+priv fn fts_query_has_match(q: Query) -> bool {
+    for node in q.exprs {
+        if node.kind is .Call(c) && c.func is .Core(.FtsMatch) { return true }
+    }
+    false
+}
+
+priv struct FtsSrcCols {
+    names: Vec<str>,
+    has_rowid: bool,
+    is_fts: bool,
+}
+
+priv fn fts_is_magic_rowid(name: str) -> bool {
+    name_eq(name, "rowid") || name_eq(name, "_rowid_") || name_eq(name, "oid")
+}
+
+priv fn fts_visible_col_names(mut p: Pager, s: Schema, mut env: Scope, src: Source, depth: u64) -> Option<FtsSrcCols> needs { std.sys.Fs } {
+    if src.sql.len == 0 && (src.in_main || lookup_cte(env, src.name) is .None) {
+        if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") {
+            let names: Vec<str> = []
+            for c in schema_columns() {
+                if c.visibility is .Visible { names.push(c.name.clone()) }
+            }
+            return .Some(FtsSrcCols { names: move names, has_rowid: true, is_fts: false })
+        }
+        if s.table_index(src.name) is .Some(ti) {
+            let names: Vec<str> = []
+            for c in s.tables[ti].cols {
+                if c.visibility is .Visible { names.push(c.name.clone()) }
+            }
+            return .Some(FtsSrcCols { names: move names, has_rowid: !s.tables[ti].without_rowid, is_fts: false })
+        }
+        if s.fts_index(src.name) is .Some(fi) {
+            let names: Vec<str> = [s.fts[fi].name.clone()]
+            for cname in s.fts[fi].cols { names.push(cname.clone()) }
+            return .Some(FtsSrcCols { names: move names, has_rowid: true, is_fts: true })
+        }
+    }
+    if describe_source_cols(mut p, s, mut env, src, depth) is .Some((cols, _)) {
+        let names: Vec<str> = []
+        for c in cols {
+            if c.visibility is .Visible { names.push(c.name.clone()) }
+        }
+        return .Some(FtsSrcCols { names: move names, has_rowid: false, is_fts: false })
+    }
+    .None
+}
+
+priv fn fts_inner_has_col(q: Query, src_cols: [Option<FtsSrcCols>], name: str, qual: Option<StrSpan>, allow_rowid: bool) -> bool {
+    let qstr: Option<str> = match qual {
+        .Some(qs) => .Some(span_str(q.lits.view_of(), qs)),
+        .None => .None,
+    }
+    let magic = allow_rowid && fts_is_magic_rowid(name)
+    let is_rank = name_eq(name, "rank")
+    let si: u64 = 0
+    while si < q.sources.len() && si < src_cols.len {
+        if qstr is .Some(qs) && !qualifier_matches(q.sources[si], qs) { si += 1; continue }
+        if src_cols[si] is .Some(sc) {
+            if (magic && sc.has_rowid) || (is_rank && sc.is_fts) { return true }
+            for cname in sc.names {
+                if name_eq(name, cname) { return true }
+            }
+        }
+        si += 1
+    }
+    false
+}
+
+priv fn fts_expr_has_bad_rhs(q: Query, src_cols: [Option<FtsSrcCols>], e: ExprId, depth: u32, mut used_outer: bool) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
+    let node = q.exprs[e.raw]
+    if (node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, e) is .Some { return true }
+    match node.kind {
+        .Lit | .Truth | .Extension => false,
+        .Name(span) => {
+            let name = span_str(q.lits.view_of(), span)
+            let trig_qual = is_trigger_qual(q, node.qualifier, node.in_main)
+            if fts_inner_has_col(q, src_cols, name, node.qualifier, !trig_qual) { return true }
+            if outer_matches_name(q, name, node.qualifier, node.in_main) {
+                used_outer = true
+                return false
+            }
+
+            if node.qualifier is .None && !node.in_main && (node.hint & EXPR_HINT_QUOTED) == 0 &&
+                (name_eq(name, "true") || name_eq(name, "false")) { return false }
+            true
+        }
+        .Neg(a) | .Not(a) | .Alias(a) | .Positive(a) => fts_expr_has_bad_rhs(q, src_cols, a, depth + 1, mut used_outer),
+        .Bin(bn) => fts_expr_has_bad_rhs(q, src_cols, bn.lhs, depth + 1, mut used_outer) ||
+            fts_expr_has_bad_rhs(q, src_cols, bn.rhs, depth + 1, mut used_outer),
+        .And(a, b) | .Or(a, b) => fts_expr_has_bad_rhs(q, src_cols, a, depth + 1, mut used_outer) ||
+            fts_expr_has_bad_rhs(q, src_cols, b, depth + 1, mut used_outer),
+        .IsNull(ba) => fts_expr_has_bad_rhs(q, src_cols, ba.operand, depth + 1, mut used_outer),
+        .Call(c) => {
+            if c.func is .Core(.FtsMatch) { return true }
+            let k: u64 = 0
+            while k < c.count.to_u64() {
+                if fts_expr_has_bad_rhs(q, src_cols, q.args[c.first.to_u64() + k], depth + 1, mut used_outer) { return true }
+                k += 1
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+priv fn fts_intern_query_bytes(
+    bytes: [u8],
+    lit_key: Option<(u32, u32)>,
+    mut queries: Vec<Vec<u8>>,
+    mut lit_cache: Vec<(u32, u32, u64)>,
+    mut retained: u64,
+    limit: u64,
+) -> u64 fails { Error } {
+    let qi: u64 = 0
+    while qi < queries.len() {
+        if queries[qi].len() == bytes.len && std.bytes.eq(queries[qi].view_of(), bytes) {
+            if lit_key is .Some((off, len)) { lit_cache.push((off, len, qi)) }
+            return qi
+        }
+        qi += 1
+    }
+    charge(mut retained, 32)?
+    charge(mut retained, bytes.len)?
+    if retained > limit { fail Error.ResourceLimit }
+    let b = std.bytes.Bytes.with_capacity(bytes.len)
+    b.push_bytes(bytes)
+    let idx = queries.len()
+    queries.push(b.into_vec())
+    if lit_key is .Some((off, len)) { lit_cache.push((off, len, idx)) }
+    idx
+}
+
+priv fn fts_intern_val(
+    v: Val,
+    buf: Buf,
+    allow_lit_cache: bool,
+    mut queries: Vec<Vec<u8>>,
+    mut lit_cache: Vec<(u32, u32, u64)>,
+    mut retained: u64,
+    limit: u64,
+) -> u64 fails { Error } {
+    match v {
+        .Null => fail Error.Sql { at: 0 },
+        .LitText { off, len } | .LitBlob { off, len } => {
+            if allow_lit_cache {
+                for entry in lit_cache {
+                    if entry.0 == off && entry.1 == len { return entry.2 }
+                }
+                return fts_intern_query_bytes(val_bytes(v, buf), .Some((off, len)), mut queries, mut lit_cache, mut retained, limit)?
+            }
+            fts_intern_query_bytes(val_bytes(v, buf), .None, mut queries, mut lit_cache, mut retained, limit)?
+        }
+        .Text | .Blob | .AggText | .JsonText | .AggBlob => {
+            fts_intern_query_bytes(val_bytes(v, buf), .None, mut queries, mut lit_cache, mut retained, limit)?
+        }
+        .Int | .Real => {
+            let vb = fts_val_text_bytes(owned_of(v, buf))
+            fts_intern_query_bytes(vb.view_of(), .None, mut queries, mut lit_cache, mut retained, limit)?
+        }
+    }
+}
+
+priv fn fts_eval_rhs(
+    q: Query,
+    src_cols: [Option<FtsSrcCols>],
+    rhs: ExprId,
+    mut used_outer: bool,
+    mut queries: Vec<Vec<u8>>,
+    mut lit_cache: Vec<(u32, u32, u64)>,
+    mut retained: u64,
+    limit: u64,
+) -> u64 fails { Error } {
+    if rhs.raw.to_u64() >= q.exprs.len() { fail Error.Corrupt }
+    let rhs_uses_outer: bool = false
+    if fts_expr_has_bad_rhs(q, src_cols, rhs, 0, mut rhs_uses_outer) { fail Error.Unsupported }
+    if rhs_uses_outer { used_outer = true }
+    let node = q.exprs[rhs.raw]
+    if node.kind is .Lit(lv) {
+        let buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
+        fts_intern_val(lv, buf, true, mut queries, mut lit_cache, mut retained, limit)?
+    } else {
+        let eq = empty_query()
+        eq.exprs = q.exprs.clone()
+        eq.args = q.args.clone()
+        eq.lits = q.lits.clone()
+        let outer_charge: u64 = 0
+        defer { retained -= outer_charge }
+        if rhs_uses_outer {
+            if q.outer is .Some(o) {
+                let ob: u64 = outer_scope_bytes(o)
+                if ob > limit || retained > limit - ob { fail Error.ResourceLimit }
+                retained += ob
+                outer_charge = ob
+                eq.outer = .Some(o.clone())
+            }
+        }
+        eq.sql = q.sql
+        // Replace unrelated nodes outside `rhs` so `bind_query` doesn't trip on table columns.
+        let reach = Vec.filled(eq.exprs.len(), false)
+        let stack: Vec<u64> = [rhs.raw.to_u64()]
+        while stack.len() > 0 {
+            let .Ok(idx) = try stack.pop() else { break }
+            if idx >= reach.len() || reach[idx] { continue }
+            reach[idx] = true
+            match eq.exprs[idx].kind {
+                .Neg(a) | .Not(a) | .Alias(a) | .Positive(a) => stack.push(a.raw.to_u64()),
+                .Bin(bn) => { stack.push(bn.lhs.raw.to_u64()); stack.push(bn.rhs.raw.to_u64()) }
+                .And(a, b) | .Or(a, b) => { stack.push(a.raw.to_u64()); stack.push(b.raw.to_u64()) }
+                .IsNull(ba) => stack.push(ba.operand.raw.to_u64()),
+                .Call(c) => {
+                    let k: u64 = 0
+                    while k < c.count.to_u64() {
+                        stack.push(eq.args[c.first.to_u64() + k].raw.to_u64())
+                        k += 1
+                    }
+                }
+                _ => (),
+            }
+        }
+        let ri: u64 = 0
+        while ri < reach.len() {
+            if !reach[ri] {
+                eq.exprs[ri].kind = .Truth(true)
+                eq.exprs[ri].qualifier = .None
+            }
+            ri += 1
+        }
+        eq.cols.push(ProjCol { expr: rhs, alias: .None, is_star: false })
+        eq.projected = eq.exprs.len()
+        let empty_t = TableRef { cols: [], rowid_alias: .None, root: 0 }
+        bind_query(mut eq, empty_t)?
+        eq.outer = .None
+        retained -= outer_charge
+        outer_charge = 0
+        let tmp = std.bytes.Bytes.new()
+        let empty_vals: [Val] = []
+        let row = RowView { table: empty_t, payload: b"", types: [], offsets: [], values: empty_vals, aggs: empty_vals, rowid: 0, sql: eq.sql }
+        let ev = eval_expr(eq, row, rhs, mut tmp)?
+        let buf = Buf { row: b"", lits: eq.lits.view_of(), agg: tmp.view_of() }
+        fts_intern_val(ev, buf, false, mut queries, mut lit_cache, mut retained, limit)?
+    }
+}
+
+priv fn fts_collect_and_matches(
+    mut q: Query,
+    s: Schema,
+    fts_srcs: [(u64, u64)],
+    src_cols: [Option<FtsSrcCols>],
+    owner_src: Option<u64>,
+    describe: bool,
+    e: ExprId,
+    depth: u32,
+    mut plans: Vec<FtsSourcePlan>,
+    mut queries: Vec<Vec<u8>>,
+    mut lit_cache: Vec<(u32, u32, u64)>,
+    mut retained: u64,
+    limit: u64,
+) fails { Error } {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return }
+    let node = q.exprs[e.raw]
+    match node.kind {
+        .And(a, b) => {
+            fts_collect_and_matches(mut q, s, fts_srcs, src_cols, owner_src, describe, a, depth + 1, mut plans, mut queries, mut lit_cache, mut retained, limit)?
+            fts_collect_and_matches(mut q, s, fts_srcs, src_cols, owner_src, describe, b, depth + 1, mut plans, mut queries, mut lit_cache, mut retained, limit)?
+            return
+        }
+        .Alias(inner) => {
+            fts_collect_and_matches(mut q, s, fts_srcs, src_cols, owner_src, describe, inner, depth + 1, mut plans, mut queries, mut lit_cache, mut retained, limit)?
+            return
+        }
+        .Call(c) => {
+            if !(c.func is .Core(.FtsMatch)) || c.count != 2u32 { return }
+            let lhs = q.args[c.first.to_u64()]
+            let rhs = q.args[c.first.to_u64() + 1]
+            let lnode = q.exprs[lhs.raw]
+            let .Name(span) = lnode.kind else { return }
+            let name = span_str(q.lits.view_of(), span)
+            let qual: Option<str> = match lnode.qualifier {
+                .Some(qs) => .Some(span_str(q.lits.view_of(), qs)),
+                .None => .None,
+            }
+            // Resolve against all visible sources first (including earlier ON-clause
+            // sources, CTEs, derived tables, and views) before applying placement rules.
+            let vis_end = match owner_src {
+                .Some(osi) => osi + 1,
+                .None => q.sources.len(),
+            }
+            let hit_si: Option<u64> = .None
+            let hit_pi: Option<u64> = .None
+            let hit_col: Option<u32> = .None
+            let si: u64 = 0
+            while si < vis_end && si < q.sources.len() {
+                if qual is .Some(qs) && !qualifier_matches(q.sources[si], qs) { si += 1; continue }
+                let fts_pi: Option<u64> = .None
+                let pi: u64 = 0
+                while pi < fts_srcs.len {
+                    if fts_srcs[pi].0 == si { fts_pi = .Some(pi); break }
+                    pi += 1
+                }
+                if fts_pi is .Some(pi) {
+                    let ft = s.fts[fts_srcs[pi].1]
+                    let matched = false
+                    let col_opt: Option<u32> = .None
+                    if name_eq(name, ft.name) {
+                        matched = true
+                    } else {
+                        let ci: u64 = 0
+                        while ci < ft.cols.len() {
+                            if name_eq(name, ft.cols[ci]) {
+                                matched = true
+                                col_opt = .Some(ci.to_u32())
+                                break
+                            }
+                            ci += 1
+                        }
+                    }
+                    if matched {
+                        if hit_si is .Some { fail Error.Ambiguous }
+                        hit_si = .Some(si)
+                        hit_pi = .Some(pi)
+                        hit_col = col_opt
+                    }
+                } else if si < src_cols.len {
+                    if src_cols[si] is .Some(sc) {
+                        let found = for cname in sc.names {
+                            if name_eq(name, cname) { break true }
+                        } else { false }
+                        if found {
+                            if hit_si is .Some { fail Error.Ambiguous }
+                            hit_si = .Some(si)
+                            hit_pi = .None
+                            hit_col = .None
+                        }
+                    }
+                }
+                si += 1
+            }
+            let .Some(chosen) = hit_pi else { return }
+            let chosen_si = fts_srcs[chosen].0
+            if owner_src is .Some(want_si) && chosen_si != want_si { return }
+            let used_outer = false
+            if describe {
+                if fts_expr_has_bad_rhs(q, src_cols, rhs, 0, mut used_outer) { fail Error.Unsupported }
+            } else {
+                let qidx = fts_eval_rhs(q, src_cols, rhs, mut used_outer, mut queries, mut lit_cache, mut retained, limit)?
+                let dup = for existing in plans[chosen].constraints {
+                    let same_col = match (existing.col_filter, hit_col) {
+                        (.None, .None) => true,
+                        (.Some(a), .Some(b)) => a == b,
+                        _ => false,
+                    }
+                    if same_col && existing.query_idx == qidx { break true }
+                } else { false }
+                if !dup {
+                    plans[chosen].constraints.push(FtsConstraint { col_filter: hit_col, query_idx: qidx })
+                }
+            }
+            if used_outer { q.uses_outer = true }
+            fts_neutralize_expr(mut q, lhs, 0)
+            fts_neutralize_expr(mut q, rhs, 0)
+            if owner_src is .None && (q.sources[chosen_si].join is .Left) {
+                let qlabel = match q.sources[chosen_si].alias { .Some(a) => a.clone(), .None => q.sources[chosen_si].name.clone() }
+                let qoff = q.lits.len().to_u32()
+                q.lits.push_bytes(qlabel)
+                let qspan = StrSpan { off: qoff, len: qlabel.len.to_u32() }
+                let roff = q.lits.len().to_u32()
+                q.lits.push_bytes("rowid")
+                let rspan = StrSpan { off: roff, len: 5u32 }
+                q.exprs[lhs.raw].kind = .Name(rspan)
+                q.exprs[lhs.raw].qualifier = .Some(qspan)
+                q.exprs[lhs.raw].in_main = true
+                q.exprs[e.raw].kind = .IsNull(BoolArg { operand: lhs, negated: true })
+                q.exprs[e.raw].qualifier = .None
+            } else {
+                q.exprs[e.raw].kind = .Truth(true)
+                q.exprs[e.raw].qualifier = .None
+            }
+        }
+        _ => (),
+    }
+}

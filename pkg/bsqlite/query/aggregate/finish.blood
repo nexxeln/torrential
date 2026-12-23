@@ -1,0 +1,794 @@
+/// `bsqlite` aggregate post-group expression checks, text-run sorting, and `finish_groups`.
+namespace bsqlite
+
+/// Whether `e` (outside `.Agg` nodes, whose values are already finalized in
+/// `row.aggs`) references only table columns present in `cols[0..count]`.
+priv fn expr_only_cols(q: Query, e: ExprId, cols: [u32; 8], count: u64, depth: u32) -> bool {
+    if depth >= 64 { return false }
+    match q.exprs[e.raw].kind {
+        .Lit(_) | .Truth(_) | .Agg(_) => true,
+        .Win(_) => false,
+        .Col(ci) => key_col_index(cols, count, ci) >= 0,
+        .CmpCol(x) => key_col_index(cols, count, x.col) >= 0,
+        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => expr_only_cols(q, x, cols, count, depth + 1),
+        .IsNull(x) => expr_only_cols(q, x.operand, cols, count, depth + 1),
+        .Bin(x) => expr_only_cols(q, x.lhs, cols, count, depth + 1) && expr_only_cols(q, x.rhs, cols, count, depth + 1),
+        .And(a, b) | .Or(a, b) => expr_only_cols(q, a, cols, count, depth + 1) && expr_only_cols(q, b, cols, count, depth + 1),
+        .Between(x) => expr_only_cols(q, x.operand, cols, count, depth + 1) && expr_only_cols(q, x.lo, cols, count, depth + 1) && expr_only_cols(q, x.hi, cols, count, depth + 1),
+        .Like(x) => {
+            if !expr_only_cols(q, x.operand, cols, count, depth + 1) || !expr_only_cols(q, x.pattern, cols, count, depth + 1) { return false }
+            if x.escape is .Some(esc) { expr_only_cols(q, esc, cols, count, depth + 1) } else { true }
+        }
+        .InList(x) => {
+            if !expr_only_cols(q, x.operand, cols, count, depth + 1) { return false }
+            for k in 0..x.count.to_u64() {
+                if !expr_only_cols(q, q.args[x.first.to_u64() + k], cols, count, depth + 1) { return false }
+            }
+            true
+        }
+        .Call(x) => {
+            for k in 0..x.count.to_u64() {
+                if !expr_only_cols(q, q.args[x.first.to_u64() + k], cols, count, depth + 1) { return false }
+            }
+            true
+        }
+        .Rowid | .Star | .Name(_) | .Extension(_) | .SetTest(_) => false,
+    }
+}
+
+/// Enable skipping representative-row samples when every projected, `HAVING`, and
+/// `ORDER BY` reference outside aggregates belongs to the `GROUP BY` columns:
+/// - `ng == 1` (`KEY_ONLY_YES`): one non-numeric, non-virtual `BINARY` column;
+///   only runtime `KEY_NULL` / `KEY_TEXT` groups skip `save_sample`.
+/// - `2 <= ng <= KEY_ONLY_MAX_COLS` (`KEY_ONLY_MULTI`): bare non-rowid,
+///   non-virtual `BINARY` columns with no `MIN`/`MAX` aggregate; groups whose
+///   runtime key values contain no `Val.Real` skip `save_sample`.
+priv fn init_key_only(q: Query, t: TableRef, mut buckets: Buckets) {
+    buckets.key_only = KEY_ONLY_NO
+    let ng: u64 = q.group_by.len()
+    if !q.needs_sample || has_win(q) || ng == 0 || ng > KEY_ONLY_MAX_COLS { return }
+    let cols: [u32; 8] = [0; 8]
+    if ng == 1 {
+        let g: ExprId = q.group_by[0]
+        if !(expr_coll(q, g) is .Binary) { return }
+        let .Col(gc) = q.exprs[gs_target(q, g).raw].kind else { return }
+        if gc == ROWID_COL || is_rowid_col(t, gc) || gc.to_u64() >= t.cols.len { return }
+        if t.cols[gc].generated_virtual || t.cols[gc].affinity is .Integer | .Real | .Numeric { return }
+        cols[0] = gc
+    } else {
+        for i in 0..q.agg_args.len() {
+            if q.agg_args[i].func is .Min | .Max { return }
+        }
+        for k in 0..ng {
+            let g: ExprId = q.group_by[k]
+            if !(expr_coll(q, g) is .Binary) { return }
+            let .Col(gc) = q.exprs[gs_target(q, g).raw].kind else { return }
+            if gc == ROWID_COL || is_rowid_col(t, gc) || gc.to_u64() >= t.cols.len { return }
+            if t.cols[gc].generated_virtual { return }
+            cols[k] = gc
+        }
+    }
+    for i in 0..q.cols.len() { if !expr_only_cols(q, q.cols[i].expr, cols, ng, 0) { return } }
+    if q.having is .Some(e) && !expr_only_cols(q, e, cols, ng, 0) { return }
+    for i in 0..q.order.len() { if !expr_only_cols(q, q.order[i].expr, cols, ng, 0) { return } }
+    buckets.key_cols = cols
+    buckets.key_col_count = ng.to_u8()
+    if ng == 1 {
+        buckets.key_col = cols[0]
+        buckets.key_only = KEY_ONLY_YES
+    } else {
+        buckets.key_only = KEY_ONLY_MULTI
+    }
+}
+
+/// Fast single-column BINARY TEXT/NULL key lookup directly from `row.types`/`offsets`.
+/// Returns `.None` whenever the row is synthetic, short, or holds another storage class.
+@inline
+priv fn emit_single_text_key(q: Query, row: RowView, mut buckets: Buckets) -> Option<u64> fails { Error } {
+    if row.missing || row.values.len > 0 { return .None }
+    let slot_i: i64 = row.table.cols[buckets.key_col].slot
+    if slot_i < 0 { return .None }
+    let slot: u64 = slot_i.to_u64()
+    if slot >= row.types.len { return .None }
+    let serial: u64 = row.types[slot]
+    let off: u64 = row.offsets[slot]
+    if serial >= 13 && (serial & 1) == 1 {
+        let w: u64 = (serial - 13) / 2
+        if off > row.payload.len || w > row.payload.len - off || off > 4294967295 || w > 4294967295 {
+            return .None
+        }
+        if w <= 55 {
+            let kbuf: [u8; 64] = [0; 64]
+            kbuf[0] = KEY_TEXT
+            std.bytes.store_u64_le_slice(mut kbuf, 1, w)
+            if w > 0 { copy_small_key(mut kbuf, 9, row.payload[off..(off + w)]) }
+            return .Some(group_for_key_slice(q, kbuf[0..(9 + w)], mut buckets)?)
+        }
+        if w > MAX_RETAINED || 9 > MAX_RETAINED - w { fail Error.ResourceLimit }
+        buckets.key.clear()
+        push_key_bytes(KEY_TEXT, row.payload[off..(off + w)], mut buckets.key)
+        return .Some(group_for_key_grouped(q, mut buckets)?)
+    }
+    if serial == 0 && off <= row.payload.len {
+        let k1: [u8; 1] = [KEY_NULL]
+        return .Some(group_for_key_slice(q, k1[0..1], mut buckets)?)
+    }
+    .None
+}
+
+priv fn emit_group_aggs(q: Query, row: RowView, gi: u64, grouped: bool, raw_row: bool,
+                        mut tmp: std.bytes.Bytes, mut buckets: Buckets, mut sample: bool) fails { Error } {
+    let n_aggs: u64 = q.agg_args.len()
+    let base: u64 = gi * n_aggs
+    for i in 0..n_aggs {
+        let spec: AggArg = q.agg_args[i]
+        if grouped && spec.filter is .None && spec.separator is .None && !spec.distinct {
+            if spec.arg is .None {
+                if spec.func is .Count {
+                    buckets.aggs[base + i].count += 1
+                    continue
+                }
+            } else if spec.arg is .Some(ae) && (spec.func is .Count | .Sum | .Avg | .Total) {
+                let target: ExprId = gs_target(q, ae)
+                if raw_row && q.exprs[target.raw].kind is .Col(ci) && !is_rowid_col(row.table, ci) && ci.to_u64() < row.table.cols.len {
+                    let col: ColSpec = row.table.cols[ci]
+                    if col.slot >= 0 && col.slot.to_u64() < row.types.len && !(col.affinity is .Real) {
+                        let slot: u64 = col.slot.to_u64()
+                        let serial: u64 = row.types[slot]
+                        let off: u64 = row.offsets[slot]
+                        if serial == 0 && off <= row.payload.len { continue }
+                        if serial_is_int(serial) {
+                            let w: u64 = int_width(serial.to_u8())
+                            if off <= row.payload.len && w <= row.payload.len - off {
+                                if spec.func is .Count {
+                                    buckets.aggs[base + i].count += 1
+                                    continue
+                                }
+                                if exact_term(mut buckets.aggs[base + i], page_int(row.payload, off, serial.to_u8())) {
+                                    buckets.aggs[base + i].count += 1
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                let v: Val = eval_leaf(q, row, target, mut tmp)?
+                if v is .Null { continue }
+                if spec.func is .Count {
+                    buckets.aggs[base + i].count += 1
+                    continue
+                }
+                if v is .Int(iv) && exact_term(mut buckets.aggs[base + i], iv) {
+                    buckets.aggs[base + i].count += 1
+                    continue
+                }
+                let _ = add_agg(spec, v, Val.Null, row.buf(q, tmp), .Binary, mut buckets.aggs[base + i], mut buckets.aux, mut buckets.retained)?
+                continue
+            }
+        }
+        if spec.filter is .Some(e) && !(predicate(q, row, e, mut tmp)? is .True) { continue }
+        let sep: Val = if spec.separator is .Some(e) { eval_expr(q, row, e, mut tmp)? } else { Val.Null }
+        let v: Val = if spec.arg is .Some(e) { eval_expr(q, row, e, mut tmp)? } else { Val.Int(1) }
+        let coll: Collation = if spec.arg is .Some(e) { expr_coll(q, e) } else { .Binary }
+        let won: bool = if grouped {
+            add_agg(spec, v, sep, row.buf(q, tmp), coll, mut buckets.aggs[base + i], mut buckets.aux, mut buckets.retained)?
+        } else {
+            add_agg(spec, v, sep, row.buf(q, tmp), coll, mut buckets.groups[0].aggs[i], mut buckets.aux, mut buckets.retained)?
+        }
+        if won && is_last_minmax_agg(q, i) { sample = true }
+    }
+}
+
+priv fn emit_group(q: Query, row: RowView, mut tmp: std.bytes.Bytes, mut buckets: Buckets) fails { Error } {
+    if buckets.key_only == KEY_ONLY_UNKNOWN {
+        if q.defer_key_err { buckets.key_only = KEY_ONLY_NO }
+        else { init_key_only(q, row.table, mut buckets) }
+    }
+    let tmp_mark: u64 = tmp.len()
+    let defer_key: OwnedVal = OwnedVal.Null
+    let has_defer_key: bool = q.defer_key_err && q.group_by.len() == 1
+    if has_defer_key {
+        let kv: Val = eval_expr(q, row, q.group_by[0], mut tmp)?
+        if val_is_null(kv) {
+            tmp.truncate(tmp_mark)
+            return
+        }
+        defer_key = owned_of(kv, row.buf(q, tmp))
+        tmp.truncate(tmp_mark)
+        if q.defer_filter is .Some(fe) {
+            let fres = try { predicate(q, row, fe, mut tmp)? }
+            tmp.truncate(tmp_mark)
+            match fres {
+                .Ok(.True) => (),
+                .Ok(_) => return,
+                .Err(err) => {
+                    if !is_deferrable_sub_err(err) { fail err }
+                    record_poison_err(mut buckets.poison_errs, mut buckets.retained, move defer_key, err)?
+                    return
+                }
+            }
+        }
+    }
+    let gi: u64 = 0
+    let all_exact: bool = false
+    let single_fast_exact: bool = false
+    if buckets.key_only == KEY_ONLY_YES && emit_single_text_key(q, row, mut buckets)? is .Some(id) {
+        gi = id
+        single_fast_exact = true
+    } else {
+        let (id, ex) = group_index_exact(q, row, mut tmp, mut buckets)?
+        gi = id
+        all_exact = ex
+    }
+    let grouped: bool = q.group_by.len() > 0
+    let sample: bool = buckets.groups[gi].missing
+    let raw_row: bool = !row.missing && row.values.len == 0
+    if has_defer_key {
+        let ares = try { emit_group_aggs(q, row, gi, grouped, raw_row, mut tmp, mut buckets, mut sample)? }
+        if ares is .Err(err) {
+            tmp.truncate(tmp_mark)
+            if !is_deferrable_sub_err(err) { fail err }
+            record_poison_err(mut buckets.poison_errs, mut buckets.retained, move defer_key, err)?
+            return
+        }
+    } else {
+        emit_group_aggs(q, row, gi, grouped, raw_row, mut tmp, mut buckets, mut sample)?
+    }
+    if sample {
+        buckets.groups[gi].rowid = row.rowid
+        buckets.groups[gi].missing = false
+        if q.needs_sample {
+            let exact_key: bool = if buckets.key_only == KEY_ONLY_YES {
+                single_fast_exact || (buckets.key.len() > 0 &&
+                    ((buckets.key.byte(0) == KEY_NULL && buckets.key.len() == 1) ||
+                     (buckets.key.byte(0) == KEY_TEXT && buckets.key.len() >= 9)))
+            } else {
+                buckets.key_only == KEY_ONLY_MULTI && all_exact
+            }
+            if exact_key {
+                buckets.groups[gi].sampled = false
+            } else {
+                save_sample(row, gi, mut buckets)?
+                buckets.groups[gi].sampled = true
+            }
+        }
+    }
+}
+
+priv const GROUP_PACK_BITS: u64 = 24
+priv const GROUP_IDX_MASK: u64 = (1u64 << GROUP_PACK_BITS) - 1
+
+@inline(always)
+priv fn group_key_body(arena: [u8], offs: [u32], i: u64) -> [u8] {
+    arena[(offs[i].to_u64() + 9)..offs[i + 1].to_u64()]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_key5(b: [u8], d: u64) -> u64 {
+    if d + 8 <= b.len { return std.bytes.load_u64_le(b, d).swap_bytes() >> 24 }
+    let v: u64 = 0
+    for k in 0..5u64 {
+        let byte: u64 = if d + k < b.len { b[d + k].to_u64() } else { 0 }
+        v = (v << 8) | byte
+    }
+    v
+}
+
+priv fn ins_sort_text_run(arena: [u8], offs: [u32], mut packed: Vec<u64>, lo: u64, hi: u64) {
+    for i in (lo + 1)..hi {
+        let cur: u64 = packed[i]
+        let cb: [u8] = group_key_body(arena, offs, cur & GROUP_IDX_MASK)
+        let j: u64 = i
+        while j > lo {
+            let prev: u64 = packed[j - 1]
+            if std.bytes.cmp(cb, group_key_body(arena, offs, prev & GROUP_IDX_MASK)) is .Less {
+                packed[j] = prev
+                j -= 1
+            } else { break }
+        }
+        packed[j] = cur
+    }
+}
+
+/// MSD radix sort on packed `(40-bit prefix, 24-bit group index)` entries,
+/// skipping each run's shared prefix and finishing small runs via insertion sort.
+priv fn radix_sort_text_run(arena: [u8], offs: [u32], mut packed: Vec<u64>, lo: u64, hi: u64, d: u64, depth: u64) {
+    if hi - lo <= 1 { return }
+    if hi - lo <= 32 {
+        ins_sort_text_run(arena, offs, mut packed, lo, hi)
+        return
+    }
+    if depth >= 64 {
+        let sub: [u64] = packed.slice_mut(lo, hi)
+        std.slice.sort_unstable_by(mut sub, |a: u64, b: u64| -> Ordering {
+            std.bytes.cmp(group_key_body(arena, offs, a & GROUP_IDX_MASK), group_key_body(arena, offs, b & GROUP_IDX_MASK))
+        })
+        return
+    }
+    let first: [u8] = group_key_body(arena, offs, packed[lo] & GROUP_IDX_MASK)
+    let lcp: u64 = first.len
+    for i in (lo + 1)..hi {
+        let cur: [u8] = group_key_body(arena, offs, packed[i] & GROUP_IDX_MASK)
+        let lim: u64 = if lcp < cur.len { lcp } else { cur.len }
+        if lim <= d { lcp = d; break }
+        lcp = d + std.bytes.common_prefix_len(first[d..lim], cur[d..lim])
+        if lcp <= d { break }
+    }
+    for i in lo..hi {
+        let idx: u64 = packed[i] & GROUP_IDX_MASK
+        packed[i] = (pack_key5(group_key_body(arena, offs, idx), lcp) << GROUP_PACK_BITS) | idx
+    }
+    let sub: [u64] = packed.slice_mut(lo, hi)
+    std.slice.sort_u64(mut sub)
+    let i: u64 = lo
+    while i < hi {
+        let tag: u64 = packed[i] >> GROUP_PACK_BITS
+        let j: u64 = i + 1
+        while j < hi && (packed[j] >> GROUP_PACK_BITS) == tag { j += 1 }
+        if j - i > 1 {
+            let has_more: bool = for k in i..j {
+                if group_key_body(arena, offs, packed[k] & GROUP_IDX_MASK).len > lcp + 5 { break true }
+            } else { false }
+            if has_more {
+                radix_sort_text_run(arena, offs, mut packed, i, j, lcp + 5, depth + 1)
+            } else {
+                ins_sort_text_run(arena, offs, mut packed, i, j)
+            }
+        }
+        i = j
+    }
+}
+
+priv fn order_matches_group(q: Query) -> bool {
+    if q.group_by.len() != 1 || q.order.len() != 1 { return false }
+    let g: ExprId = q.group_by[0]
+    let o: ExprId = q.order[0].expr
+    if !(expr_coll(q, g) is .Binary) || !(expr_coll(q, o) is .Binary) { return false }
+    if g.raw == o.raw { return true }
+    let gk: ExprKind = q.exprs[gs_target(q, g).raw].kind
+    let ok: ExprKind = q.exprs[gs_target(q, o).raw].kind
+    match gk {
+        .Col(a) => match ok { .Col(b) => a == b, _ => false },
+        _ => false,
+    }
+}
+
+/// When a single BINARY TEXT/NULL `GROUP BY` feeds an unbounded matching `ORDER BY`,
+/// emit groups in radix-sorted key order so downstream `sort_results` hits its linear
+/// already-sorted check instead of sorting materialized `OutRow` records.
+priv fn sorted_text_group_order(q: Query, arena: [u8], offs: [u32]) -> Vec<u32> {
+    let n: u64 = group_offs_len(offs)
+    if n < 2 || n >= (1u64 << GROUP_PACK_BITS) || !order_matches_group(q) { return [] }
+    let packed: Vec<u64> = []
+    let null_id: Option<u32> = .None
+    for i in 0..n {
+        let ks: u64 = offs[i].to_u64()
+        let ke: u64 = offs[i + 1].to_u64()
+        if ks > ke || ke > arena.len { return [] }
+        let kb: [u8] = arena[ks..ke]
+        if kb.len == 1 && kb[0] == KEY_NULL {
+            if null_id is .Some { return [] }
+            null_id = .Some(i.to_u32())
+        } else if kb.len >= 9 && kb[0] == KEY_TEXT {
+            if packed.len() == 0 { packed.reserve(n) }
+            packed.push(i)
+        } else {
+            return []
+        }
+    }
+    let m: u64 = packed.len()
+    if m > 1 {
+        radix_sort_text_run(arena, offs, mut packed, 0, m, 0, 0)
+    }
+    let o: OrderKey = q.order[0]
+    let null_first: bool = match o.nulls { .First => true, .Last => false, .Native => !o.desc }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    if null_first { if null_id is .Some(ni) { out.push(ni) } }
+    if o.desc {
+        for r in 0..m { out.push((packed[m - 1 - r] & GROUP_IDX_MASK).to_u32()) }
+    } else {
+        for r in 0..m { out.push((packed[r] & GROUP_IDX_MASK).to_u32()) }
+    }
+    if !null_first { if null_id is .Some(ni) { out.push(ni) } }
+    out
+}
+
+/// Validate that `arena[ks..ke]` holds exactly `m` packed lossless key entries
+/// (`KEY_NULL`, `KEY_INT`, `KEY_TEXT`, `KEY_BLOB`).
+priv fn valid_multi_key(arena: [u8], ks: u64, ke: u64, m: u64) -> bool {
+    let at: u64 = ks
+    for _ in 0..m {
+        if at >= ke { return false }
+        let tag: u8 = arena[at]
+        if tag == KEY_NULL {
+            at += 1
+        } else if tag == KEY_INT {
+            if ke - at < 9 { return false }
+            at += 9
+        } else if tag == KEY_TEXT || tag == KEY_BLOB {
+            if ke - at < 9 { return false }
+            let n: u64 = std.bytes.load_u64_le(arena, at + 1)
+            at += 9
+            if n > ke - at { return false }
+            at += n
+        } else {
+            return false
+        }
+    }
+    at == ke
+}
+
+/// Decode `m` previously validated lossless key entries starting at `arena[ks]`
+/// into `vals[0..m]`. `Text`/`Blob` offsets refer directly to `arena`.
+@inline
+priv fn decode_multi_key(arena: [u8], ks: u64, m: u64, mut vals: [Val; 8]) {
+    let at: u64 = ks
+    for k in 0..m {
+        let tag: u8 = arena[at]
+        if tag == KEY_NULL {
+            vals[k] = Val.Null
+            at += 1
+        } else if tag == KEY_INT {
+            vals[k] = Val.Int((std.bytes.load_u64_le(arena, at + 1) ^ 0x8000_0000_0000_0000u64).to_i64())
+            at += 9
+        } else {
+            let n: u64 = std.bytes.load_u64_le(arena, at + 1)
+            let off: u32 = (at + 9).to_u32()
+            let len: u32 = n.to_u32()
+            vals[k] = if tag == KEY_TEXT { Val.Text { off, len } } else { Val.Blob { off, len } }
+            at += 9 + n
+        }
+    }
+}
+
+/// Build direct column descriptors (`-(k + 1)` for group-key slot `k` in
+/// `key_cols[0..key_count]`, `>= 0` for `.Agg(ai)`) when every projected column
+/// is a bare key or aggregate ref.
+priv fn build_fast_group_cols(q: Query, key_cols: [u32; 8], key_count: u64, mut cols: Vec<i64>) -> bool {
+    cols.clear()
+    cols.reserve(q.cols.len())
+    for j in 0..q.cols.len() {
+        match q.exprs[gs_target(q, q.cols[j].expr).raw].kind {
+            .Col(ci) => {
+                let ki: i64 = key_col_index(key_cols, key_count, ci)
+                if ki < 0 { return false }
+                cols.push(-(ki + 1))
+            }
+            .Agg(ai) => {
+                if ai.to_u64() >= q.agg_args.len() { return false }
+                cols.push(ai.to_i64())
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+@inline
+priv fn push_fast_key_val(kv: Val, arena: [u8], stepped: bool, mult: u64, mut data: u64, mut out: OutRow) fails { Error } {
+    match kv {
+        .Null => {
+            account_proj_mult(stepped, 0, mult, mut data, mut out.bytes)?
+            out.vals.push(OwnedVal.Null)
+        }
+        .Int(iv) => {
+            account_proj_mult(stepped, 0, mult, mut data, mut out.bytes)?
+            out.vals.push(OwnedVal.Int(iv))
+        }
+        .Text { off, len } => {
+            let kn: u64 = len.to_u64()
+            let ko: u64 = off.to_u64()
+            account_proj_mult(stepped, kn, mult, mut data, mut out.bytes)?
+            out.vals.push(OwnedVal.Text(own_bytes(arena[ko..(ko + kn)])))
+        }
+        .Blob { off, len } => {
+            let kn: u64 = len.to_u64()
+            let ko: u64 = off.to_u64()
+            account_proj_mult(stepped, kn, mult, mut data, mut out.bytes)?
+            out.vals.push(OwnedVal.Blob(own_bytes(arena[ko..(ko + kn)])))
+        }
+        _ => fail Error.Corrupt,
+    }
+}
+
+priv fn finish_groups(q: Query, t: TableRef, mut buckets: Buckets, mut results: Results) fails { Error } {
+    if buckets.groups.len() == 0 && q.group_by.len() == 0 { push_group(q, mut buckets) }
+    let grouped: bool = q.group_by.len() > 0
+    let n_aggs: u64 = q.agg_args.len()
+    let n_groups: u64 = buckets.groups.len()
+    let order: Vec<u32> = if grouped && results.cap == 0 && !q.distinct && group_index_len(buckets.index) == n_groups {
+        sorted_text_group_order(q, buckets.index.key_arena.view_of(), buckets.index.key_offs.view_of())
+    } else { [] }
+    let is_single_key: bool = grouped && n_groups > 0 && buckets.key_only == KEY_ONLY_YES
+    let is_multi_key: bool = grouped && n_groups > 0 && buckets.key_only == KEY_ONLY_MULTI
+    let use_keys: bool = is_single_key || is_multi_key
+    let gc: u32 = buckets.key_col
+    let key_cols: [u32; 8] = buckets.key_cols
+    let key_m: u64 = buckets.key_col_count.to_u64()
+    // Release scan-only hash slots before allocating projected output rows.
+    // Unsampled key-only groups read encoded keys straight out of `key_arena`.
+    let key_arena: std.bytes.Bytes = if use_keys {
+        std.mem.replace(mut buckets.index.key_arena, std.bytes.Bytes.new())
+    } else {
+        buckets.index.key_arena = std.bytes.Bytes.new()
+        std.bytes.Bytes.new()
+    }
+    let key_offs: Vec<u32> = if use_keys {
+        let empty_offs: Vec<u32> = []
+        std.mem.replace(mut buckets.index.key_offs, move empty_offs)
+    } else {
+        buckets.index.key_offs = []
+        []
+    }
+    buckets.index.slots = []
+    buckets.key = std.bytes.Bytes.new()
+    buckets.aux.seen = []
+    let arena_v: [u8] = key_arena.view_of()
+    let offs_v: [u32] = key_offs.view_of()
+    let any_sampled: bool = false
+    if use_keys {
+        if offs_v.len != n_groups + 1 { fail Error.Corrupt }
+        if is_multi_key && (key_m < 2 || key_m > KEY_ONLY_MAX_COLS) { fail Error.Corrupt }
+        let alen: u64 = arena_v.len
+        for i in 0..n_groups {
+            if buckets.groups[i].sampled {
+                any_sampled = true
+            } else {
+                let ks: u64 = offs_v[i].to_u64()
+                let ke: u64 = offs_v[i + 1].to_u64()
+                if ks > ke || ke > alen { fail Error.Corrupt }
+                if is_multi_key {
+                    if !valid_multi_key(arena_v, ks, ke, key_m) { fail Error.Corrupt }
+                } else {
+                    let kl: u64 = ke - ks
+                    if !((kl == 1 && arena_v[ks] == KEY_NULL) || (kl >= 9 && arena_v[ks] == KEY_TEXT)) {
+                        fail Error.Corrupt
+                    }
+                }
+            }
+        }
+    }
+    let tmp: std.bytes.Bytes = std.mem.replace(mut buckets.aux.scratch, std.bytes.Bytes.new())
+    tmp.clear()
+    ensure_order_aliases(q, t, mut results)
+    if q.having is .None && !q.distinct && n_groups > 0 {
+        let want: u64 = if results.cap > 0 { std.num.min(n_groups, results.cap) } else { n_groups }
+        let max_rows: u64 = (MAX_RETAINED - results.retained) / 80
+        let reserve_n: u64 = std.num.min(want, max_rows)
+        if reserve_n > results.rows.len() { results.rows.reserve(reserve_n - results.rows.len()) }
+    }
+    let fast_cols: Vec<i64> = []
+    let use_fast: bool = !q.defer_key_err && !has_win(q) && use_keys && !any_sampled && results.alias_all && results.cap == 0 && !q.distinct &&
+        build_fast_group_cols(q, key_cols, key_m, mut fast_cols)
+    let all_scalar_aggs: bool = for a in 0..n_aggs {
+        if !(q.agg_args[a].func is .Count | .Sum | .Avg | .Total) {
+            break false
+        }
+    } else { true }
+    let fast_scalar: bool = use_fast && all_scalar_aggs && n_aggs <= 8 && q.having is .None
+    let synth_vals: Vec<Val> = if use_keys && (!use_fast || q.having is .Some) {
+        Vec.filled(t.cols.len, Val.Null)
+    } else { [] }
+    let ncols: u64 = q.cols.len()
+    let has_order: bool = order.len() == n_groups
+    let ord_v: [u32] = order.view_of()
+    let fcols_v: [i64] = fast_cols.view_of()
+    let syms: Vec<Val> = if fast_scalar { [] } else { Vec.with_capacity(n_aggs) }
+    let kvals: [Val; 8] = [Val.Null; 8]
+    let svals: [Val; 8] = [Val.Null; 8]
+    for pos in 0..n_groups {
+        let i: u64 = if has_order { ord_v[pos].to_u64() } else { pos }
+        let unsampled: bool = use_keys && !buckets.groups[i].sampled
+        let key_is_null: bool = false
+        let ko_u32: u32 = 0
+        let kl: u32 = 0
+        if unsampled {
+            let ks: u64 = offs_v[i].to_u64()
+            let ke: u64 = offs_v[i + 1].to_u64()
+            if is_multi_key {
+                decode_multi_key(arena_v, ks, key_m, mut kvals)
+            } else if ke - ks == 1 {
+                key_is_null = true
+            } else {
+                ko_u32 = (ks + 9).to_u32()
+                kl = (ke - ks - 9).to_u32()
+            }
+        }
+        if fast_scalar {
+            let base: u64 = i * n_aggs
+            for a in 0..n_aggs {
+                svals[a] = scalar_group_result(buckets.aggs[base + a], q.agg_args[a].func)?
+            }
+            let out: OutRow = OutRow { vals: Vec.with_capacity(ncols), keys: [], bytes: 80, ord: i }
+            let data: u64 = 0
+            for j in 0..ncols {
+                let tag: i64 = fcols_v[j]
+                let mult: u64 = results.col_mult[j]
+                if tag < 0 {
+                    if is_multi_key {
+                        push_fast_key_val(kvals[(-tag - 1).to_u64()], arena_v, q.stepped, mult, mut data, mut out)?
+                    } else if key_is_null {
+                        account_proj_mult(q.stepped, 0, mult, mut data, mut out.bytes)?
+                        out.vals.push(OwnedVal.Null)
+                    } else {
+                        let kn: u64 = kl.to_u64()
+                        let ko: u64 = ko_u32.to_u64()
+                        account_proj_mult(q.stepped, kn, mult, mut data, mut out.bytes)?
+                        out.vals.push(OwnedVal.Text(own_bytes(arena_v[ko..(ko + kn)])))
+                    }
+                } else {
+                    let v: Val = svals[tag.to_u64()]
+                    account_proj_mult(q.stepped, 0, mult, mut data, mut out.bytes)?
+                    out.vals.push(match v {
+                        .Int(iv) => OwnedVal.Int(iv),
+                        .Real(fv) => OwnedVal.Real(fv),
+                        _ => OwnedVal.Null,
+                    })
+                }
+            }
+            charge(mut results.retained, out.bytes)?
+            results.rows.push(move out)
+            if results.rows.len() > results.peak { results.peak = results.rows.len() }
+            continue
+        }
+        if q.defer_key_err && grouped && buckets.groups[i].missing { continue }
+        tmp.clear()
+        syms.clear()
+        let group_failed: bool = false
+        if grouped {
+            let base: u64 = i * n_aggs
+            for a in 0..n_aggs {
+                let ares = try {
+                    if all_scalar_aggs {
+                        scalar_group_result(buckets.aggs[base + a], q.agg_args[a].func)?
+                    } else {
+                        group_result(buckets.aggs[base + a], q.agg_args[a].func, buckets.aux, mut tmp)?
+                    }
+                }
+                match ares {
+                    .Ok(v) => syms.push(v),
+                    .Err(err) => {
+                        if !q.defer_key_err || q.group_by.len() != 1 || !is_deferrable_sub_err(err) { fail err }
+                        tmp.clear()
+                        let ks_off: u64 = buckets.groups[i].sample_off.to_u64()
+                        let ks_len: u64 = buckets.groups[i].sample_len.to_u64()
+                        let kr_off: u64 = buckets.groups[i].rec_off.to_u64()
+                        let kr_len: u64 = buckets.groups[i].rec_len.to_u64()
+                        let kv_off: u64 = buckets.groups[i].val_off.to_u64()
+                        let kv_len: u64 = buckets.groups[i].val_len.to_u64()
+                        let krow: RowView = RowView {
+                            table: t,
+                            payload: buckets.sample_bytes.view_range(ks_off, ks_off + ks_len),
+                            types: buckets.sample_types.view_of()[kr_off..(kr_off + kr_len)],
+                            offsets: buckets.sample_offs.view_of()[kr_off..(kr_off + kr_len)],
+                            rowid: buckets.groups[i].rowid,
+                            values: buckets.sample_vals.view_of()[kv_off..(kv_off + kv_len)],
+                            aggs: [],
+                            missing: false,
+                            sql: q.sql,
+                        }
+                        let kv: Val = eval_expr(q, krow, q.group_by[0], mut tmp)?
+                        if !val_is_null(kv) {
+                            let ko: OwnedVal = owned_of(kv, krow.buf(q, tmp))
+                            record_poison_err(mut results.poison_errs, mut results.retained, move ko, err)?
+                        }
+                        group_failed = true
+                        break
+                    }
+                }
+            }
+        } else {
+            for a in 0..n_aggs { syms.push(group_result(buckets.groups[i].aggs[a], q.agg_args[a].func, buckets.aux, mut tmp)?) }
+        }
+        if group_failed { continue }
+        if use_fast {
+            if q.having is .Some(he) {
+                if is_multi_key {
+                    for k in 0..key_m { synth_vals[key_cols[k].to_u64()] = kvals[k] }
+                } else {
+                    synth_vals[gc.to_u64()] = if key_is_null { Val.Null } else { Val.Text { off: ko_u32, len: kl } }
+                }
+                let hrow: RowView = RowView {
+                    table: t,
+                    payload: arena_v,
+                    types: [],
+                    offsets: [],
+                    rowid: buckets.groups[i].rowid,
+                    values: synth_vals.view_of(),
+                    aggs: syms.view_of(),
+                    missing: buckets.groups[i].missing,
+                    sql: q.sql,
+                }
+                if !(predicate(q, hrow, he, mut tmp)? is .True) { continue }
+            }
+            let out: OutRow = OutRow { vals: Vec.with_capacity(ncols), keys: [], bytes: 80, ord: i }
+            let data: u64 = 0
+            let abuf: Buf = Buf { row: b"", lits: q.lits.view_of(), agg: tmp.view_of() }
+            for j in 0..ncols {
+                let tag: i64 = fcols_v[j]
+                let mult: u64 = results.col_mult[j]
+                if tag < 0 {
+                    if is_multi_key {
+                        push_fast_key_val(kvals[(-tag - 1).to_u64()], arena_v, q.stepped, mult, mut data, mut out)?
+                    } else if key_is_null {
+                        account_proj_mult(q.stepped, 0, mult, mut data, mut out.bytes)?
+                        out.vals.push(OwnedVal.Null)
+                    } else {
+                        let kn: u64 = kl.to_u64()
+                        let ko: u64 = ko_u32.to_u64()
+                        account_proj_mult(q.stepped, kn, mult, mut data, mut out.bytes)?
+                        out.vals.push(OwnedVal.Text(own_bytes(arena_v[ko..(ko + kn)])))
+                    }
+                } else {
+                    let v: Val = syms[tag.to_u64()]
+                    let vn: u64 = val_bytes(v, abuf).len
+                    account_proj_mult(q.stepped, vn, mult, mut data, mut out.bytes)?
+                    out.vals.push(owned_of(v, abuf))
+                }
+            }
+            charge(mut results.retained, out.bytes)?
+            results.rows.push(move out)
+            if results.rows.len() > results.peak { results.peak = results.rows.len() }
+            continue
+        }
+        let row: RowView = if unsampled {
+            if is_multi_key {
+                for k in 0..key_m { synth_vals[key_cols[k].to_u64()] = kvals[k] }
+            } else {
+                synth_vals[gc.to_u64()] = if key_is_null { Val.Null } else { Val.Text { off: ko_u32, len: kl } }
+            }
+            RowView {
+                table: t,
+                payload: arena_v,
+                types: [],
+                offsets: [],
+                rowid: buckets.groups[i].rowid,
+                values: synth_vals.view_of(),
+                aggs: syms.view_of(),
+                missing: buckets.groups[i].missing,
+                sql: q.sql,
+            }
+        } else {
+            let s_off: u64 = buckets.groups[i].sample_off.to_u64()
+            let s_len: u64 = buckets.groups[i].sample_len.to_u64()
+            let r_off: u64 = buckets.groups[i].rec_off.to_u64()
+            let r_len: u64 = buckets.groups[i].rec_len.to_u64()
+            let v_off: u64 = buckets.groups[i].val_off.to_u64()
+            let v_len: u64 = buckets.groups[i].val_len.to_u64()
+            RowView {
+                table: t,
+                payload: buckets.sample_bytes.view_range(s_off, s_off + s_len),
+                types: buckets.sample_types.view_of()[r_off..(r_off + r_len)],
+                offsets: buckets.sample_offs.view_of()[r_off..(r_off + r_len)],
+                rowid: buckets.groups[i].rowid,
+                values: buckets.sample_vals.view_of()[v_off..(v_off + v_len)],
+                aggs: syms.view_of(),
+                missing: buckets.groups[i].missing,
+                sql: q.sql,
+            }
+        }
+        if q.having is .Some(e) && !(predicate(q, row, e, mut tmp)? is .True) { continue }
+        if has_win(q) {
+            win_push_row(row, row.buf(q, tmp), i, mut results.win)?
+        } else {
+            project(q, row, i, mut tmp, mut results)?
+        }
+    }
+    // Release aggregate and sample arenas before `sort_results` and `deliver` run;
+    // keep `buckets.groups` length intact for `peak_rows` reporting.
+    buckets.aggs = []
+    buckets.aux.texts = []
+    buckets.aux.bests = []
+    buckets.sample_bytes = std.bytes.Bytes.new()
+    buckets.sample_types = []
+    buckets.sample_offs = []
+    buckets.sample_vals = []
+    if q.defer_key_err {
+        for pe in buckets.poison_errs {
+            charge(mut results.retained, 48 + binding_bytes(pe.key))?
+        }
+        let empty_errs: Vec<KeyErr> = []
+        results.poison_errs.append_move(std.mem.replace(mut buckets.poison_errs, move empty_errs))
+    }
+}

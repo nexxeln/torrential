@@ -1,0 +1,166 @@
+namespace bsqlite;
+
+priv const ADMIT_INDEX_MIN: u64 = 16u64
+priv const ADMIT_NONE: u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+priv struct AutoLoc {
+    priv ti: u64,
+    priv ji: u64,
+}
+
+priv const AUTO_DUP: AutoLoc = AutoLoc { ti: std.u64.MAX, ji: std.u64.MAX }
+
+/// ASCII-uppercase folding matching `name_eq` (`upper` per byte). Returns a clone without building
+/// a fresh buffer when `s` already has no ASCII lowercase letters.
+priv fn admit_fold_name(s: str) -> str {
+    let has_lower: bool = for i: u64 in 0u64..s.len {
+        let b: u8 = s.byte(i)
+        if b >= 97u8 && b <= 122u8 { break true }
+    } else { false }
+    if !has_lower { return s.clone() }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(s.len)
+    for i: u64 in 0u64..s.len {
+        buf.push(std.text.ascii_upper(s.byte(i)))
+    }
+    std.bytes.to_str(buf.view_of()) ?? s.clone()
+}
+
+priv fn admit_class_key(table: TableId, column: ColumnId) -> u64 {
+    (table.raw.to_u64() << 32u64) | column.raw.to_u64()
+}
+
+priv fn admit_build_table_index(tables: [Table], hash_key: std.crypto.SipKey) -> std.SecureMap<str, u64> {
+    if tables.len < ADMIT_INDEX_MIN { return std.SecureMap.with_key<str, u64>(hash_key) }
+    let idx: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(hash_key, tables.len)
+    for i: u64 in 0u64..tables.len {
+        let k = admit_fold_name(tables[i].name)
+        if !idx.contains_str(k) { idx.insert(k, i) }
+    }
+    idx
+}
+
+priv fn admit_find_table(schema: Schema, idx: std.SecureMap<str, u64>, name: str) -> Option<u64> {
+    if !idx.is_empty() {
+        idx.get_cloned_str(admit_fold_name(name))
+    } else {
+        schema.table_index(name)
+    }
+}
+
+priv fn admit_build_class_index(base: [Classes], hash_key: std.crypto.SipKey) -> std.SecureMap<u64, u64> {
+    if base.len < ADMIT_INDEX_MIN { return std.SecureMap.with_key<u64, u64>(hash_key) }
+    let idx: std.SecureMap<u64, u64> = std.SecureMap.with_key_and_capacity<u64, u64>(hash_key, base.len)
+    for i: u64 in 0u64..base.len {
+        let k = admit_class_key(base[i].table, base[i].column)
+        if !idx.contains(k) { idx.insert(k, i) }
+    }
+    idx
+}
+
+priv fn admit_find_class(base: [Classes], idx: std.SecureMap<u64, u64>, table: TableId, column: ColumnId) -> Option<u64> {
+    if !idx.is_empty() {
+        return idx.get_cloned(admit_class_key(table, column))
+    }
+    for i: u64 in 0u64..base.len {
+        if base[i].table == table && base[i].column == column { return .Some(i) }
+    }
+    .None
+}
+
+priv fn admit_lookup_owner(defs: [WriteDef], def_idx: std.SecureMap<str, u64>, use_idx: bool, name: str) -> Option<u64> {
+    if use_idx { def_idx.get_cloned_str(admit_fold_name(name)) } else { admit_owner(defs, name) }
+}
+
+priv fn admit_has_fts_name(fts: [FtsTable], fts_set: std.SecureMap<str, ()>, use_idx: bool, name: str) -> bool {
+    if use_idx { return fts_set.contains_str(admit_fold_name(name)) }
+    for ft in fts { if name_eq(ft.name, name) { return true } }
+    false
+}
+
+priv fn admit_has_index_name(indexes: [DbIndex], idx_set: std.SecureMap<str, ()>, use_idx: bool, name: str) -> bool {
+    if use_idx { return idx_set.contains_str(admit_fold_name(name)) }
+    for ix in indexes { if name_eq(ix.name, name) { return true } }
+    false
+}
+
+/// Builds a folded-name -> `AutoLoc` map over all remaining `autos` across `defs`. Any name
+/// appearing more than once maps to `AUTO_DUP` so lookup fails `Corrupt`, matching the linear scan.
+priv fn admit_build_auto_index(defs: [WriteDef], hash_key: std.crypto.SipKey) -> std.SecureMap<str, AutoLoc> {
+    let m: std.SecureMap<str, AutoLoc> = std.SecureMap.with_key<str, AutoLoc>(hash_key)
+    for i: u64 in 0u64..defs.len {
+        for j: u64 in 0u64..defs[i].autos.len() {
+            let k = admit_fold_name(defs[i].autos[j].name)
+            if m.contains_str(k) { m.insert(k, AUTO_DUP) }
+            else { m.insert(k, AutoLoc { ti: i, ji: j }) }
+        }
+    }
+    m
+}
+
+priv fn admit_take_auto(
+    mut defs: Vec<WriteDef>, mut auto_idx: std.SecureMap<str, AutoLoc>, use_idx: bool, ti: u64, name: str,
+) -> DbIndex fails { Error } {
+    if use_idx {
+        let k = admit_fold_name(name)
+        let .Some(loc) = auto_idx.get_cloned_str(k) else { fail Error.Unsupported }
+        if loc.ti != ti || loc == AUTO_DUP { fail Error.Corrupt }
+        let _ = auto_idx.remove(k)
+        let removed = try { defs[ti].autos.swap_remove(loc.ji)? } catch { _ => fail Error.Corrupt }
+        if loc.ji < defs[ti].autos.len() {
+            let sk = admit_fold_name(defs[ti].autos[loc.ji].name)
+            if auto_idx.get_cloned_str(sk) is .Some(sl) && sl != AUTO_DUP {
+                auto_idx.insert(sk, AutoLoc { ti, ji: loc.ji })
+            }
+        }
+        return move removed
+    }
+    let at: Option<u64> = .None
+    for i: u64 in 0u64..defs.len() {
+        for j: u64 in 0u64..defs[i].autos.len() {
+            if name_eq(defs[i].autos[j].name, name) {
+                if i != ti || at is .Some { fail Error.Corrupt }
+                at = .Some(j)
+            }
+        }
+    }
+    let .Some(j) = at else { fail Error.Unsupported }
+    try { defs[ti].autos.swap_remove(j)? } catch { _ => fail Error.Corrupt }
+}
+
+/// Groups index ordinals `0..indexes.len` by owning table ordinal (first matching ASCII-folded name)
+/// into intrusive singly-linked lists preserving ascending schema order.
+priv fn admit_group_indexes_by_table_with_key(
+    defs: [WriteDef], indexes: [DbIndex], hash_key: std.crypto.SipKey,
+) -> (Vec<u64>, Vec<u64>) {
+    let by_name: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(hash_key, defs.len)
+    for ti: u64 in 0u64..defs.len {
+        let k = admit_fold_name(defs[ti].table.name)
+        if !by_name.contains_str(k) { by_name.insert(k, ti) }
+    }
+    let head: Vec<u64> = Vec.filled(defs.len, ADMIT_NONE)
+    let tail: Vec<u64> = Vec.filled(defs.len, ADMIT_NONE)
+    let next: Vec<u64> = Vec.filled(indexes.len, ADMIT_NONE)
+    for ii: u64 in 0u64..indexes.len {
+        if by_name.get_cloned_str(admit_fold_name(indexes[ii].table)) is .Some(ti) {
+            let prev = tail[ti]
+            if prev == ADMIT_NONE { head[ti] = ii } else { next[prev] = ii }
+            tail[ti] = ii
+        }
+    }
+    (head, next)
+}
+
+priv fn writer_attach_index(
+    p: Pager, def: WriteDef, mut indexes: Vec<DbIndex>, ii: u64,
+    mut trees: Vec<TreeSpec>, mut secondaries: Vec<TreeId>,
+) fails { Error } {
+    let ix = indexes[ii]
+    let unique = if ix.unique { UniquePrefix.Terms(ix.layout.keys.len().to_u32()) } else { UniquePrefix.None }
+    let id = TreeId { raw: trees.len().to_u32() }
+    let layout = primary_layout(def, ix)
+    let pred: Option<Query> = if ix.predicate.len > 0 { .Some(bind_partial_expr(def.table, ix.predicate)?) } else { .None }
+    trees.push(secondary_spec(def.table, layout.keys, unique, IndexId { raw: ii.to_u32() }, id, catalog_root(p, ix.root)?, pred))
+    indexes[ii].layout = move layout
+    secondaries.push(id)
+}

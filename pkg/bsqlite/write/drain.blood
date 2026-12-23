@@ -1,0 +1,158 @@
+namespace bsqlite
+
+priv struct ResultDrain {
+    priv rows: Spool, priv boundary: WriteBoundary, priv floor: u64, priv left: u64,
+    priv changes: i64 = 0, priv total_changes: i64 = 0, priv aborted_total: i64 = 0, priv last_insert_rowid: i64 = 0,
+}
+
+/// Check the exact encoded length, including serial types, *before*
+/// forming a buffered DML record. Repeated indexed columns count again.
+priv fn record_budget(vals: [OwnedVal], id: i64, slots: [Field]) fails { Error } {
+    let n = if slots.len == 0 { vals.len } else { slots.len }
+    let serials = 0u64
+    let body = 0u64
+    for i in 0..n {
+        let code = tr_code(vals, id, tr_field(vals, slots, i)?)?
+        serials += varint_len(code)
+        body += serial_len(code)?
+        if body > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    }
+    let h = serials + 1
+    while varint_len(h) + serials != h { h += 1 }
+    if h + body > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+}
+
+priv fn buffer_record(vals: [OwnedVal], mut bytes: std.bytes.Bytes) fails { Error } {
+    record_budget(vals, 0, [])?
+    put_record(vals, 0, [], mut bytes)?
+}
+
+priv fn write_budget(cat: Catalog, rules: Rules, row: WriteRow, indexes: IndexSet) fails { Error } {
+    record_budget(row.vals.view_of(), row.id, cat.trees[rules.primary.raw].slots.view_of())?
+    for tree in mu_indexes(rules, indexes) {
+        record_budget(row.vals.view_of(), row.id, cat.trees[tree.raw].slots.view_of())?
+    }
+}
+
+/// Changes, targets and immediate checks are complete before publishing
+/// even the first row. A drain keeps its own range above the frozen targets.
+priv fn start_change(mut s: Session, prog: Program, values: [OwnedVal], fragments: [ReadFragment], fast: Option<FastDml>) needs { std.sys.Fs } fails { Error } {
+    if s.draining.len() != 0 || values.len != prog.parameter_count.to_u64() { fail Error.Corrupt }
+    let boundary = begin_statement(mut s)?
+    seed_attempt(mut s.pager)
+    let floor = s.pager.work.spool_top
+    defer trim_execution(mut s.exec)
+    let out = Output { destination: .Typed, buf: std.bytes.Bytes.new() }
+    let ran = try {
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        s.exec.values.clear()
+        let quick: Option<Outcome> = if s.pager.fast_paths { fast_auto(mut s, boundary, fast, prog, values)? } else { .None }
+        let tried = if quick is .Some || !s.pager.fast_paths { quick } else { try_bound_update_scan(mut s, cat, prog, values)? }
+        let done = match tried {
+            .Some(done) => done,
+            .None => execute_dml(mut s.pager, cat, prog, b"", .Prepared(values, fragments), mut s.exec, mut s.facts, mut s.rules,
+                    mut s.work, mut s.tree, false, mut out)?,
+        }
+        check_session(mut s, .Statement)?
+        done
+    }
+    let pending = match ran {
+        .Ok(done) => done,
+        .Err(e) => {
+            reset_work_to(mut s.pager.work, mut s.work, floor)
+            let _ = finish_failed_attempt(mut s, boundary)?
+            fail e
+        }
+    }
+    let top = if out.returning.span is .Some { s.pager.work.spool_top } else { floor }
+    reset_work_to(mut s.pager.work, mut s.work, top)
+    s.draining.push(ResultDrain {
+        rows: move out.returning, boundary, floor, left: pending.rows,
+        changes: pending.changes, total_changes: pending.total_changes,
+        aborted_total: s.pager.attempt.aborted_total, last_insert_rowid: pending.last_insert_rowid,
+    })
+}
+
+/// An open transaction tried the fast plan before its statement mark; an
+/// automatic one tries a single-row plan here, once its boundary holds the
+/// write lock (a scan keeps try_bound_update_scan, which never poisons). The
+/// counts publish only after the commit (complete_change), as ordinary DML's do.
+priv fn fast_auto(mut s: Session, boundary: WriteBoundary, fast: Option<FastDml>, prog: Program, values: [OwnedVal]) -> Option<Outcome> needs { std.sys.Fs } fails { Error } {
+    let .Some(plan) = fast else { return .None }
+    if !(boundary is .Automatic) || plan is .UpdateScan { return .None }
+    let kept = s.pager.sql
+    if !fast_dml(mut s, plan, prog, values)? { return .None }
+    let a = s.pager.attempt
+    s.pager.sql.changes = kept.changes
+    s.pager.sql.total_changes = kept.total_changes
+    s.pager.sql.last_insert_rowid = kept.last_insert_rowid
+    .Some(Outcome { rows: 0, peak_rows: 0, plan: .NoTable, changes: a.changes, total_changes: a.total_changes, last_insert_rowid: a.last_insert_rowid })
+}
+
+priv fn drain_row(mut s: Session, mut cells: Vec<OwnedVal>, width: u64) -> StepResult needs { std.sys.Fs } fails { Error } {
+    if s.draining.len() != 1 { fail Error.Corrupt }
+    let more = spool_take(mut s.pager.work, mut s.draining[0].rows, mut s.exec.row, MAX_BUFFERED_RECORD)?
+    if !more {
+        if s.draining[0].left != 0 { fail Error.Corrupt }
+        complete_change(mut s)?
+        return .Done
+    }
+    if s.draining[0].left == 0 { fail Error.Corrupt }
+    s.draining[0].left -= 1
+    decode_owned(s.exec.row.view_of(), width + 1, mut cells)?
+    if cells.len() != width { fail Error.Corrupt }
+    .Row
+}
+
+priv fn take_boundary(mut s: Session) -> WriteBoundary {
+    let boundary = s.draining[0].boundary
+    rewind_spool(mut s.pager.work, s.draining[0].floor)
+    s.draining.clear()
+    trim_execution(mut s.exec)
+    boundary
+}
+
+priv fn trim_execution(mut e: ExecScratch) {
+    if e.row.cap() > SS_KEEP_BYTES { e.row = std.bytes.Bytes.new() }
+    if e.result.cap() > SS_KEEP_BYTES { e.result = std.bytes.Bytes.new() }
+    if e.decode.bytes.cap() > SS_KEEP_BYTES { e.decode = decode_new() }
+}
+
+priv fn cancel_change(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    let pending = DmlAttempt {
+        changes: s.draining[0].changes,
+        total_changes: s.draining[0].total_changes,
+        aborted_total: s.draining[0].aborted_total,
+        last_insert_rowid: s.draining[0].last_insert_rowid,
+    }
+    let boundary = take_boundary(mut s)
+    cancel_statement(mut s, boundary)?
+    publish_aborted(mut s.pager, pending)
+}
+
+/// Consume the pending boundary before accepting it: a failed final sync
+/// is reported once and is never retried by reset or close.
+priv fn complete_change(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    let pending = DmlAttempt {
+        changes: s.draining[0].changes,
+        total_changes: s.draining[0].total_changes,
+        aborted_total: s.draining[0].aborted_total,
+        last_insert_rowid: s.draining[0].last_insert_rowid,
+    }
+    let boundary = take_boundary(mut s)
+    // accept_statement(.Automatic) calls verify_commit_names (check_lease for
+    // exclusive_wal) first and cancels the boundary on error, so skip repeating it.
+    if !(s.pager.lease.scope is .PrivateVolume && !(s.pager.phase is .Poisoned)) &&
+        !(boundary is .Automatic && exclusive_wal(s.pager)) {
+        let valid = try check_lease(s.pager)
+        if valid is .Err(e) { cancel_statement(mut s, boundary)?; s.pager.sql.changes = 0; fail e }
+    }
+    let accepted = try accept_statement(mut s, boundary)
+    if accepted is .Err(e) {
+        if e is .Constraint { publish_aborted(mut s.pager, pending) } else { s.pager.sql.changes = 0 }
+        fail e
+    }
+    s.pager.sql.changes = pending.changes
+    s.pager.sql.total_changes = pending.total_changes
+    s.pager.sql.last_insert_rowid = pending.last_insert_rowid
+}

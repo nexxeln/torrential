@@ -1,0 +1,402 @@
+namespace bsqlite
+
+enum PragmaOp {
+    JournalMode,
+    SetJournalMode(MainMode),
+    Synchronous,
+    SetSynchronous(SyncPolicy),
+    WalAutocheckpoint,
+    SetWalAutocheckpoint(u64),
+    WalCheckpoint(Checkpoint),
+    PageSize,
+    SetPageSize(u64),
+    PageCount,
+    FreelistCount,
+    SchemaVersion,
+    UserVersion,
+    SetUserVersion(u32),
+    ApplicationId,
+    SetApplicationId(u32),
+    Encoding,
+    ForeignKeys, SetForeignKeys(bool),
+    DeferForeignKeys, SetDeferForeignKeys(bool),
+    RecursiveTriggers, SetRecursiveTriggers(bool),
+    ForeignKeyCheck,
+    ForeignKeyCheckTable(str),
+    ForeignKeyList(Option<str>),
+    CacheSize, SetCacheSize(i64),
+    TableInfo(Option<str>),
+    TableXInfo(Option<str>),
+    IndexList(Option<str>),
+    IndexInfo(Option<str>),
+    IndexXInfo(Option<str>),
+    DatabaseList,
+    BusyTimeout, SetBusyTimeout(i64),
+    IntegrityCheck,
+    LockingMode, SetLockingMode(bool),
+    Fullfsync, SetFullfsync(bool),
+    TempStore, SetTempStore(u8),
+    MmapSize,
+    Threads,
+    TrustedSchema, SetTrustedSchema(bool),
+    BsqliteFastPaths, SetBsqliteFastPaths(bool),
+}
+
+fn PragmaOp.writes(op: PragmaOp) -> bool {
+    op is .SetJournalMode | .WalCheckpoint | .SetUserVersion | .SetApplicationId | .SetPageSize
+}
+
+// Parse the shared PRAGMA name [= value | (value)] grammar once, including
+// the end-of-statement check. A trailing token must not turn into a setter.
+@inline
+pub fn bsqlite.internal.parse_pragma(sql: [u8]) fails { Error } {
+    let _ = parse_pragma_inner(sql)?
+}
+
+@inline
+priv fn parse_pragma(sql: [u8]) -> PragmaOp fails { Error } {
+    parse_pragma_inner(sql)?
+}
+
+priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
+    let tokens = tokenize(sql)?
+    let p = Parser { b: sql, toks: tokens, params: [], pos: 0 }
+    p.expect("PRAGMA")?
+    let name = p.ident()?
+    if p.punct('.') {
+        p.pos += 1
+        if !name_eq(name, "main") { fail Error.Unsupported }
+        name = p.ident()?
+    }
+    let paren = p.punct('(')
+    if !paren && !p.punct('=') {
+        end_statement(p)?
+        if name_eq(name, "journal_mode") { return .JournalMode }
+        if name_eq(name, "synchronous") { return .Synchronous }
+        if name_eq(name, "wal_autocheckpoint") { return .WalAutocheckpoint }
+        if name_eq(name, "wal_checkpoint") { return .WalCheckpoint(.Passive) }
+        if name_eq(name, "page_size") { return .PageSize }
+        if name_eq(name, "page_count") { return .PageCount }
+        if name_eq(name, "freelist_count") { return .FreelistCount }
+        if name_eq(name, "schema_version") { return .SchemaVersion }
+        if name_eq(name, "user_version") { return .UserVersion }
+        if name_eq(name, "application_id") { return .ApplicationId }
+        if name_eq(name, "encoding") { return .Encoding }
+        if name_eq(name, "recursive_triggers") { return .RecursiveTriggers }
+        if name_eq(name, "foreign_keys") { return .ForeignKeys }
+        if name_eq(name, "defer_foreign_keys") { return .DeferForeignKeys }
+        if name_eq(name, "foreign_key_check") { return .ForeignKeyCheck }
+        if name_eq(name, "foreign_key_list") { return .ForeignKeyList(.None) }
+        if name_eq(name, "cache_size") { return .CacheSize }
+        if name_eq(name, "table_info") { return .TableInfo(.None) }
+        if name_eq(name, "table_xinfo") { return .TableXInfo(.None) }
+        if name_eq(name, "index_list") { return .IndexList(.None) }
+        if name_eq(name, "index_info") { return .IndexInfo(.None) }
+        if name_eq(name, "index_xinfo") { return .IndexXInfo(.None) }
+        if name_eq(name, "database_list") { return .DatabaseList }
+        if name_eq(name, "busy_timeout") { return .BusyTimeout }
+        if name_eq(name, "integrity_check") { return .IntegrityCheck }
+        if name_eq(name, "locking_mode") { return .LockingMode }
+        if name_eq(name, "fullfsync") { return .Fullfsync }
+        if name_eq(name, "temp_store") { return .TempStore }
+        if name_eq(name, "mmap_size") { return .MmapSize }
+        if name_eq(name, "threads") { return .Threads }
+        if name_eq(name, "trusted_schema") { return .TrustedSchema }
+        if name_eq(name, "bsqlite_fast_paths") { return .BsqliteFastPaths }
+        fail Error.Unsupported
+    }
+    p.pos += 1
+    let negative = p.punct('-')
+    let signed = negative || p.punct('+')
+    if signed { p.pos += 1 }
+    let tok = p.take()
+    if tok.kind != TK_NUM && (signed || (!is_ident_token(tok) && tok.kind != TK_STR)) {
+        fail Error.Sql { at: tok.off }
+    }
+    if tok.kind == TK_NUM && std.bytes.find_byte(sql, tok.off, tok_after(tok), '_') < tok_after(tok) {
+        fail Error.Sql { at: tok.off }
+    }
+    if tok.kind == TK_IDENT && is_reserved_pragma_word(sql, tok) {
+        fail Error.Sql { at: tok.off }
+    }
+    let text = span_text(p.b, tok)
+    if paren { p.expect_punct(')')? }
+    end_statement(p)?
+    if name_eq(name, "foreign_keys") || name_eq(name, "defer_foreign_keys") || name_eq(name, "recursive_triggers") ||
+        name_eq(name, "fullfsync") || name_eq(name, "trusted_schema") || name_eq(name, "bsqlite_fast_paths") {
+        let on = !negative && pragma_bool(text)
+        if name_eq(name, "bsqlite_fast_paths") { return .SetBsqliteFastPaths(on) }
+        if name_eq(name, "fullfsync") { return .SetFullfsync(on) }
+        if name_eq(name, "trusted_schema") { return .SetTrustedSchema(on) }
+        if name_eq(name, "foreign_keys") { return .SetForeignKeys(on) }
+        if name_eq(name, "recursive_triggers") { return .SetRecursiveTriggers(on) }
+        return .SetDeferForeignKeys(on)
+    }
+    if !signed && name_eq(name, "foreign_key_check") { return .ForeignKeyCheckTable(text) }
+    if !signed && name_eq(name, "foreign_key_list") { return .ForeignKeyList(.Some(text)) }
+    if !signed && name_eq(name, "table_info") { return .TableInfo(.Some(text)) }
+    if !signed && name_eq(name, "table_xinfo") { return .TableXInfo(.Some(text)) }
+    if !signed && name_eq(name, "index_list") { return .IndexList(.Some(text)) }
+    if !signed && name_eq(name, "index_info") { return .IndexInfo(.Some(text)) }
+    if !signed && name_eq(name, "index_xinfo") { return .IndexXInfo(.Some(text)) }
+    if name_eq(name, "journal_mode") {
+        if name_eq(text, "wal") { return .SetJournalMode(.Wal) }
+        if name_eq(text, "delete") { return .SetJournalMode(.Rollback) }
+    } else if name_eq(name, "synchronous") && !negative {
+        if name_eq(text, "extra") || text == "3" { return .SetSynchronous(.Extra) }
+        if name_eq(text, "full") || text == "2" { return .SetSynchronous(.Full) }
+        if name_eq(text, "normal") || text == "1" { return .SetSynchronous(.Normal) }
+        // In WAL mode OFF skips the commit drain like NORMAL (checkpoints still
+        // drain); in DELETE mode NORMAL keeps 3 syncs and OFF skips all syncs.
+        if name_eq(text, "off") || text == "0" { return .SetSynchronous(.Off) }
+    } else if name_eq(name, "locking_mode") {
+        // SQLite answers the current mode for any other word.
+        if name_eq(text, "exclusive") { return .SetLockingMode(true) }
+        if name_eq(text, "normal") { return .SetLockingMode(false) }
+        return .LockingMode
+    } else if name_eq(name, "mmap_size") {
+        // Pages are read through the buffer pool, never a mapping: like SQLite
+        // built with SQLITE_MAX_MMAP_SIZE=0, any request answers the effective 0.
+        let _ = pragma_number(text, negative, tok.off)?
+        return .MmapSize
+    } else if name_eq(name, "threads") {
+        // Single-threaded execution: like SQLite built with
+        // SQLITE_MAX_WORKER_THREADS=0, any valid pragma argument leaves the
+        // worker-thread limit at 0 and returns it without failing.
+        return .Threads
+    } else if name_eq(name, "temp_store") {
+        // sqlite3 getTempStore: 0..2 by number or name; anything else is DEFAULT.
+        // Large sorts spill to an unlinked file, so MEMORY would be a lie.
+        if !negative && (text == "1" || name_eq(text, "file")) { return .SetTempStore(1) }
+        if !negative && (text == "2" || name_eq(text, "memory")) { fail Error.Unsupported }
+        return .SetTempStore(0)
+    } else if name_eq(name, "wal_checkpoint") {
+        if name_eq(text, "truncate") { return .WalCheckpoint(.Truncate) }
+        if name_eq(text, "passive") { return .WalCheckpoint(.Passive) }
+        if name_eq(text, "full") { return .WalCheckpoint(.Full) }
+        if name_eq(text, "restart") { return .WalCheckpoint(.Restart) }
+    } else if name_eq(name, "cache_size") {
+        return .SetCacheSize(pragma_number(text, negative, tok.off)?)
+    } else if name_eq(name, "busy_timeout") {
+        let n = pragma_number(text, negative, tok.off)?
+        return .SetBusyTimeout(if n < 0 { 0 } else { n })
+    } else if name_eq(name, "wal_autocheckpoint") || name_eq(name, "user_version") ||
+        name_eq(name, "application_id") || name_eq(name, "page_size") {
+        let n = pragma_number(text, negative, tok.off)?
+        if name_eq(name, "page_size") {
+            if !page_size_valid(n.to_u64()) { fail Error.Unsupported }
+            return .SetPageSize(n.to_u64())
+        }
+        if name_eq(name, "wal_autocheckpoint") {
+            return .SetWalAutocheckpoint(if n < 0 { 0 } else { n.to_u64() })
+        }
+        let word = (n.to_u64() & 0xffff_ffff).to_u32()
+        if name_eq(name, "user_version") { return .SetUserVersion(word) }
+        return .SetApplicationId(word)
+    }
+    fail Error.Unsupported
+}
+
+// Unquoted SQLite 3.55.0 keywords excluded from the PRAGMA `nmnum` grammar.
+priv const PRAGMA_RESERVED: [str; 55] = [
+    "ADD", "ALL", "ALTER", "AND", "AS", "AUTOINCREMENT", "BETWEEN", "CASE", "CHECK", "COLLATE",
+    "COMMIT", "CONSTRAINT", "CREATE", "DEFERRABLE", "DISTINCT", "DROP", "ELSE", "ESCAPE",
+    "EXCEPT", "EXISTS", "FOREIGN", "FROM", "GROUP", "HAVING", "IN", "INDEX", "INSERT",
+    "INTERSECT", "INTO", "IS", "ISNULL", "JOIN", "LIMIT", "NOT", "NOTHING", "NOTNULL", "NULL",
+    "OR", "ORDER", "PRIMARY", "REFERENCES", "RETURNING", "SELECT", "SET", "TABLE", "THEN",
+    "TO", "TRANSACTION", "UNION", "UNIQUE", "UPDATE", "USING", "VALUES", "WHEN", "WHERE",
+]
+
+priv fn is_reserved_pragma_word(sql: [u8], tok: Token) -> bool {
+    for kw in PRAGMA_RESERVED {
+        if tok_is(sql, tok, kw) { return true }
+    }
+    false
+}
+
+priv fn pragma_bool(text: str) -> bool {
+    if name_eq(text, "on") || name_eq(text, "true") || name_eq(text, "yes") { return true }
+    if text.len() > 2 && text.byte(0) == '0' && std.text.ascii_upper(text.byte(1)) == 'X' {
+        let i: u64 = 2
+        while i < text.len() && text.byte(i) == '0' { i += 1 }
+        let v: u64 = 0
+        while i < text.len() {
+            let b = text.byte(i)
+            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+                else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u64() }
+                else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u64() }
+                else { break }
+            v = (v << 4) | d
+            if v > 0x7fff_ffffu64 { return false }
+            i += 1
+        }
+        return v != 0
+    }
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) == '0' { i += 1 }
+    let v: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { break }
+        v = v * 10 + (b - '0').to_u64()
+        if v > 2_147_483_647u64 { return false }
+        i += 1
+    }
+    v != 0
+}
+
+// sqlite3Atoi accepts an unsigned hex spelling (notably for application_id).
+// An integer outside the signed 32-bit range yields zero, not a wrapped word.
+priv fn pragma_number(text: str, negative: bool, at: u64) -> i64 fails { Error } {
+    if text.len() > 2 && text.byte(0) == '0' && std.text.ascii_upper(text.byte(1)) == 'X' {
+        let word = try { std.num.parse_u64_radix(text[2..text.len()], 16)? } catch {
+            std.Overflow {} => return 0,
+            _ => fail Error.Sql { at },
+        }
+        if negative || word > 0x7fff_ffff { return 0 }
+        return word.to_i64()
+    }
+    let arg = if negative { "-$text" } else { text.clone() }
+    let n = try { std.num.parse_i64(arg)? } catch {
+        std.Overflow {} => return 0,
+        _ => fail Error.Sql { at },
+    }
+    if n < -2_147_483_648 || n > 2_147_483_647 { 0 } else { n }
+}
+
+priv fn settings(mode: MainMode) -> Settings {
+    // Apple's SQLite opens an existing WAL with synchronous=1. Keep
+    // the stronger stable flush until NORMAL is requested explicitly.
+    if std.os.macos() && mode == .Wal { return Settings { sync: .AppleWal } }
+    Settings {}
+}
+
+/// Metadata is available before step, including on a read-only connection.
+priv fn pragma_labels(op: PragmaOp) -> Vec<str> {
+    match op {
+        .JournalMode | .SetJournalMode => ["journal_mode"],
+        .Synchronous => ["synchronous"],
+        .WalAutocheckpoint | .SetWalAutocheckpoint => ["wal_autocheckpoint"],
+        .WalCheckpoint => ["busy", "log", "checkpointed"],
+        .PageSize => ["page_size"],
+        .PageCount => ["page_count"],
+        .FreelistCount => ["freelist_count"],
+        .SchemaVersion => ["schema_version"],
+        .UserVersion => ["user_version"],
+        .ApplicationId => ["application_id"],
+        .Encoding => ["encoding"],
+        .ForeignKeys => ["foreign_keys"],
+        .DeferForeignKeys => ["defer_foreign_keys"],
+        .RecursiveTriggers => ["recursive_triggers"],
+        .SetForeignKeys | .SetDeferForeignKeys | .SetRecursiveTriggers => [],
+        .ForeignKeyCheck | .ForeignKeyCheckTable => ["table", "rowid", "parent", "fkid"],
+        .ForeignKeyList => ["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"],
+        .CacheSize => ["cache_size"],
+        .TableInfo => ["cid", "name", "type", "notnull", "dflt_value", "pk"],
+        .TableXInfo => ["cid", "name", "type", "notnull", "dflt_value", "pk", "hidden"],
+        .IndexList => ["seq", "name", "unique", "origin", "partial"],
+        .IndexInfo => ["seqno", "cid", "name"],
+        .IndexXInfo => ["seqno", "cid", "name", "desc", "coll", "key"],
+        .DatabaseList => ["seq", "name", "file"],
+        .BusyTimeout | .SetBusyTimeout => ["timeout"],
+        .IntegrityCheck => ["integrity_check"],
+        .LockingMode | .SetLockingMode => ["locking_mode"],
+        .Fullfsync => ["fullfsync"],
+        .TempStore => ["temp_store"],
+        .MmapSize => ["mmap_size"],
+        .Threads => ["threads"],
+        .TrustedSchema => ["trusted_schema"],
+        .BsqliteFastPaths | .SetBsqliteFastPaths => ["bsqlite_fast_paths"],
+        .SetSynchronous | .SetUserVersion | .SetApplicationId | .SetPageSize | .SetCacheSize |
+            .SetFullfsync | .SetTempStore | .SetTrustedSchema => [],
+    }
+}
+
+priv fn pragma_columns(op: PragmaOp) -> Vec<ColSpec> {
+    let cols: Vec<ColSpec> = []
+    for name in pragma_labels(op) {
+        cols.push(result_column(name.clone(), .None, .Binary, cols.len()))
+    }
+    cols
+}
+
+priv fn pragma_output(op: PragmaOp, move values: Vec<OwnedVal>, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if out.destination is .Typed { out.cells = move values; return }
+    if out.destination is .Discard { return }
+    if header {
+        let names = pragma_labels(op)
+        for k in 0..names.len() {
+            if k > 0 { put_byte(mut out, '\t')? }
+            put_bytes(mut out, names[k])?
+        }
+        put_byte(mut out, '\n')?
+    }
+    for k in 0..values.len() {
+        if k > 0 { put_byte(mut out, '\t')? }
+        push_owned(values[k], mut out)?
+    }
+    put_byte(mut out, '\n')?
+}
+
+// Connection-local setters use the snapshot reader too. Only a real
+// database edit or a checkpoint needs an exclusive database descriptor.
+priv fn local_pragma(op: PragmaOp, h: DbHeader, pages: u64, mut cfg: Settings, header: bool, mut out: Output)
+    needs { std.sys.Fs } fails { Error } {
+    let value: OwnedVal = match op {
+        .JournalMode => .Text(std.bytes.of_str(if journal_mode(h) == .Wal { "wal" } else { "delete" })),
+        .Synchronous => .Int(match cfg.sync {
+            .Off => 0,
+            .AppleWal | .Normal => 1,
+            .Full | .Default | .WalPending => 2,
+            .Extra => 3,
+        }),
+        .SetSynchronous(policy) => { cfg.sync = policy; return }
+        // fullfsync defaults to OFF (ordered drain); ON uses F_FULLFSYNC / fsync.
+        .Fullfsync => .Int(if cfg.fullfsync { 1 } else { 0 }),
+        .SetFullfsync(on) => { cfg.fullfsync = on; return }
+        // DEFAULT and FILE both spill large sorts to an unlinked file.
+        .TempStore => .Int(cfg.temp_store.to_i64()),
+        .SetTempStore(n) => { cfg.temp_store = n; return }
+        .LockingMode => .Text(std.bytes.of_str(if cfg.exclusive { "exclusive" } else { "normal" })),
+        .MmapSize => .Int(0),
+        .Threads => .Int(0),
+        .SetWalAutocheckpoint(n) => { cfg.threshold = n; OwnedVal.Int(n.to_i64()) }
+        .WalAutocheckpoint => .Int(cfg.threshold.to_i64()),
+        .PageSize => .Int(h.page_size.to_i64()),
+        .PageCount => .Int(pages.to_i64()),
+        .FreelistCount => .Int(h.freelist_pages.to_i64()),
+        .SchemaVersion => .Int(h.schema_cookie.to_i32().to_i64()),
+        .UserVersion => .Int(h.user_version.to_i32().to_i64()),
+        .ApplicationId => .Int(h.application_id.to_i32().to_i64()),
+        .Encoding => .Text(std.bytes.of_str("UTF-8")),
+        _ => fail Error.Unsupported,
+    }
+    pragma_output(op, [move value], header, mut out)?
+}
+
+/// SQLite never keeps fewer page buffers than this, whatever the setting.
+priv const MIN_CACHE_FRAMES: u64 = 10
+
+/// N pages, or -N KiB of page buffers, within MIN_CACHE_FRAMES..32768.
+priv fn cache_frames(n: i64, page: u64) -> u64 {
+    let want = if n >= 0 {
+        n.to_u64()
+    } else {
+        let kib = 0u64.wrapping_sub(n.to_u64())
+        let cap_kib = (32768 * page) / 1024
+        if kib >= cap_kib { 32768 } else { (kib * 1024) / page }
+    }
+    std.num.min(32768, std.num.max(MIN_CACHE_FRAMES, want))
+}
+
+// The getter answers the last setting, or the default budget in KiB. A
+// lower setting evicts at once; a private page spills rather than drops.
+priv fn cache_pragma(mut p: Pager, op: PragmaOp, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if op is .SetCacheSize(n) {
+        resize_pool(mut p, cache_frames(n, p.pool.geometry.size))?
+        p.cache_size = .Some(n)
+        return
+    }
+    let n = p.cache_size ?? (0 - (data_budget(p.lease.access) / 1024).to_i64())
+    pragma_output(op, [.Int(n)], header, mut out)?
+}

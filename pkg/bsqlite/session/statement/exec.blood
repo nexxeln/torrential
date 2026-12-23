@@ -1,0 +1,971 @@
+/// `bsqlite` statement preparation, join start, stepping, and `Statement.cancel`.
+namespace bsqlite
+
+/// Prepare the first statement in `sql`, setting `tail` to the offset right
+/// past its terminating `;` (or `sql.len`). Returns `.None` for empty input.
+/// Permits preparing against the pinned catalog while another statement is
+/// active (except ALTER/PRAGMA, which fail Busy).
+priv fn prepare_owned_next_in(mut db: Database, move sql: str, mut tail: u64, mode: PrepareMode) -> Option<Statement> needs { std.sys.Fs } fails { Error } {
+    errdefer signal_poison(mut db)
+    let entry = prepare_enter(mut db)?
+    defer prepare_leave(mut db, entry)
+    prepare_refresh(mut db, entry, sql)?
+    let next = prepare_sql_next(mut db.session, sql, .Compact)?
+    tail = next.tail
+    let .Some(plan) = move next.plan else { return .None }
+    plan.source = if next.end == sql.len { move sql } else { sql[0..next.end].clone() }
+    if mode == .QuietExpired {
+        plan.stamp = EXPIRED_STAMP
+        plan.expire = EXPIRED_EPOCH
+    }
+    let values: Vec<OwnedVal> = if plan.arity == 0 { [] } else {
+        let v: Vec<OwnedVal> = Vec.with_capacity(plan.arity.to_u64())
+        for _ in 0..plan.arity.to_u64() { v.push(.Null) }
+        move v
+    }
+    let st = new_statement(mut db, move plan, move values)?
+    if mode == .Normal { apply_prepared_trusted_schema(mut db.session, st.plan) }
+    .Some(move st)
+}
+
+priv fn prepare_owned_next(mut db: Database, move sql: str, mut tail: u64) -> Option<Statement> needs { std.sys.Fs } fails { Error } {
+    prepare_owned_next_in(mut db, move sql, mut tail, .Normal)?
+}
+
+pub fn Database.prepare(mut db: Database, sql: str) -> Statement needs { std.sys.Fs } fails { Error } {
+    prepare_owned(mut db, sql.clone())?
+}
+
+priv fn acquire_statement_id(mut family: Option<StatementFamily>) -> (u64, u64, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>) fails { Error } {
+    let f = match move family {
+        .None => {
+            let tag = match std.hot.try_box_new_shared<ConnectionTag>(ConnectionTag { marker: 1 }) {
+                .Ok(raw) => raw,
+                .Err(_) => {
+                    family = .None
+                    fail Error.ResourceLimit
+                }
+            }
+            StatementFamily {
+                tag,
+                life: std.sync.Shared.new_atomic<u64>(tag),
+                gate: std.sync.Shared.new_atomic<u64>(GATE_BUSY),
+                last_serial: 0,
+                children: 0,
+            }
+        }
+        .Some(existing) => move existing,
+    }
+    if f.last_serial == std.u64.MAX {
+        family = .Some(move f)
+        fail Error.ResourceLimit
+    }
+    f.last_serial += 1
+    f.children += 1
+    let owner = f.tag
+    let serial = f.last_serial
+    let life = std.sync.Shared.share(f.life)
+    let gate = std.sync.Shared.share(f.gate)
+    family = .Some(move f)
+    (owner, serial, life, gate)
+}
+
+@inline
+priv fn new_statement(mut db: Database, move plan: PreparedSql, move values: Vec<OwnedVal>) -> Statement fails { Error } {
+    let (owner, serial, life, gate) = acquire_statement_id(mut db.family)?
+    Statement { life, gate, owner, serial, retained: 0, state: .Ready, values, cells: [], plan }
+}
+
+pub fn Statement.parameter_count(st: Statement) -> u32 { st.plan.arity }
+@inline
+pub fn Statement.column_count(st: Statement) -> u32 {
+    if st.plan.body is .Single { 1 } else { st.plan.columns.len().to_u32() }
+}
+
+pub fn Statement.column_name(st: Statement, column: u32) -> [u8] from { st } fails { Error } {
+    live_statement(st)?
+    if column >= st.column_count() { fail Error.Usage }
+    if st.plan.body is .Single { return st.plan.single_name }
+    st.plan.columns[column].name
+}
+
+pub fn Statement.column_decltype(st: Statement, column: u32) -> [u8] from { st } fails { Error } {
+    live_statement(st)?
+    if column >= st.column_count() { fail Error.Usage }
+    if st.plan.body is .Single { return st.plan.single_decl }
+    st.plan.columns[column].decl
+}
+
+@inline
+pub fn Statement.column(st: Statement, column: u32) -> view OwnedVal from { st } fails { Error } {
+    live_statement(st)?
+    if st.state is .BoundRow(slot) {
+        if column != 0 { fail Error.Usage }
+        return st.values[slot]
+    }
+    if st.state is .SingleRow {
+        if column != 0 { fail Error.Usage }
+        return st.single
+    }
+    if !(st.state is .Pull) || column.to_u64() >= st.cells.len() { fail Error.Usage }
+    st.cells[column]
+}
+
+@inline
+priv fn binding_bytes(value: OwnedVal) -> u64 {
+    match value { .Text(b) | .Blob(b) => b.len(), _ => 0 }
+}
+
+pub fn Statement.bind(mut st: Statement, index: u32, value: OwnedVal) fails { Error } {
+    let binding: Binding = match value {
+        .Null => Binding.Null, .Int(x) => .Int(x), .Real(x) => .Real(x),
+        .Text(t) => .Text(t.view_of()), .Blob(b) => .Blob(b.view_of()),
+    }
+    set_binding(mut st, index, binding)?
+}
+
+/// Borrow the input until state, range and total budget are known good.
+/// This lets both the Blood and foreign entry points copy exactly once.
+@derive(Copy)
+priv enum Binding { Null, Int(i64), Real(f64), Text([u8]), Blob([u8]) }
+
+priv fn write_binding_int64_slow(mut st: Statement, slot: u32, value: i64) {
+    let old = binding_bytes(st.values[slot])
+    if old != 0 { st.retained -= old }
+    st.values[slot] = .Int(value)
+}
+
+@inline
+priv fn set_owned_int(mut slot: OwnedVal, value: i64) {
+    slot = .Int(value)
+}
+
+@inline
+priv fn clear_owned_val(mut slot: OwnedVal) {
+    if !(slot is .Null) { slot = .Null }
+}
+
+@inline
+priv fn write_binding_int64(mut st: Statement, slot: u32, value: i64) {
+    if st.values[slot] is .Text | .Blob {
+        write_binding_int64_slow(mut st, slot, value)
+        return
+    }
+    st.values[slot] = .Int(value)
+}
+
+@inline
+priv fn set_binding(mut st: Statement, index: u32, value: Binding) fails { Error } {
+    live_statement(st)?
+    if !(st.state is .Ready) || index == 0 || index > st.parameter_count() { fail Error.Usage }
+    let n = match value { .Text(b) | .Blob(b) => b.len, _ => 0u64 }
+    if n > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    let slot = index - 1
+    let bytes = st.retained - binding_bytes(st.values[slot])
+    charge(mut bytes, n)?
+    match value {
+        .Null => st.values[slot] = .Null,
+        .Int(i) => st.values[slot] = .Int(i),
+        .Real(x) => st.values[slot] = if std.f64.is_nan(x) { .Null } else { .Real(x) },
+        .Text(t) => write_binding_bytes_slot(mut st.values[slot], t, true),
+        .Blob(b) => write_binding_bytes_slot(mut st.values[slot], b, false),
+    }
+    st.retained = bytes
+}
+
+@inline
+priv fn write_binding_bytes_slot(mut dst: OwnedVal, src: [u8], is_text: bool) {
+    let prev = move dst
+    dst = .Null
+    let buf: Vec<u8> = match move prev {
+        .Text(v) | .Blob(v) if v.len() == src.len() && src.len() <= 4096 => {
+            if src.len() != 0 { copy_bytes_exact(mut v.view_of_mut(), src) }
+            dst = if is_text { .Text(move v) } else { .Blob(move v) }
+            return
+        }
+        .Text(v) | .Blob(v) if v.len() <= 4096 && src.len() <= 4096 => {
+            v.clear()
+            v
+        }
+        _ => [],
+    }
+    if src.len() != 0 { buf.push_bytes(src) }
+    dst = if is_text { .Text(move buf) } else { .Blob(move buf) }
+}
+
+pub fn Statement.clear_bindings(mut st: Statement) fails { Error } {
+    live_statement(st)?
+    if !(st.state is .Ready) { fail Error.Usage }
+    for v in mut st.values { v = .Null }
+    st.retained = 0
+}
+
+@inline
+priv fn plan_is_writer(plan: PreparedSql) -> bool {
+    if plan.writes { return true }
+    if plan.body is .Command(op) {
+        return !(op is .Pragma(req) && is_read_only_pragma(req))
+    }
+    false
+}
+
+priv fn plan_allowed_while_active(plan: PreparedSql, access: ActiveAccess) -> bool {
+    match plan.body {
+        .Single(_) | .Point(_) | .Select(_) | .Join(_) => true,
+        .Schema(_) => access is .Idle,
+        .Command(op) => control_allowed_while_active(op, access),
+        .Data(prog) => if prog.view().body is .Select { true } else { !(access is .Writer) },
+    }
+}
+
+/// Fast-path reader entry when the connection is already known idle.
+@inline
+priv fn enter_reader_unchecked(mut db: Database, mut st: Statement) {
+    db.active_readers = 1
+    db.session.active_readers = 1
+    db.active_serial = st.serial
+    st.active_kind = .Reader
+}
+
+@inline
+priv fn enter_activity(mut db: Database, mut st: Statement, kind: ActiveKind) {
+    if kind == .Writer {
+        db.active_writer = st.serial
+        db.session.active_writer = st.serial
+        db.active_serial = st.serial
+        st.active_kind = .Writer
+        return
+    }
+    db.active_readers += 1
+    db.session.active_readers = db.active_readers
+    if db.active_writer == 0 && db.active_serial == 0 { db.active_serial = st.serial }
+    st.active_kind = .Reader
+}
+
+/// Idempotent exit: decrements the exact counter `st` entered with, never
+/// underflowing and never releasing an active sibling's count.
+@inline
+priv fn leave_activity(mut db: Database, mut st: Statement) {
+    match st.active_kind {
+        .None => return,
+        .Writer => {
+            if db.active_writer == st.serial {
+                db.active_writer = 0
+                db.session.active_writer = 0
+            }
+            st.active_kind = .None
+            if db.active_writer == 0 {
+                db.active_serial = if db.active_readers != 0 { 1 } else { 0 }
+            }
+        }
+        .Reader => {
+            if db.active_readers > 0 {
+                db.active_readers -= 1
+                db.session.active_readers = db.active_readers
+            }
+            st.active_kind = .None
+            if db.active_writer != 0 {
+                db.active_serial = db.active_writer
+            } else if db.active_readers == 0 {
+                db.active_serial = 0
+            } else if db.active_serial == st.serial {
+                db.active_serial = 1
+            }
+        }
+    }
+}
+
+priv fn start_stmt_join(mut s: Session, mut st: Statement) needs { std.sys.Fs } fails { Error } {
+    if st.reading.len() != 0 || !(st.plan.body is .Join) { fail Error.Corrupt }
+    let prev = std.mem.replace(mut st.plan.body, .Join([]))
+    let .Join(plans) = move prev else { fail Error.Corrupt }
+    defer { st.plan.body = .Join(move plans) }
+    if plans.len() != 1 { fail Error.Corrupt }
+    errdefer st.reading.clear()
+    start_join(mut s, mut plans[0], st.values.view_of(), mut st.reading)?
+}
+
+priv fn start_stmt_plan(mut s: Session, mut st: Statement) -> u32 fails { Error } {
+    let .Select(plan) = st.plan.body else { fail Error.Corrupt }
+    let root = plan.view().source.root
+    if s.frame_owner == 0 {
+        start_plan(mut s, plan.view(), st.values.view_of())?
+        s.frame_owner = st.serial
+        return root
+    }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if s.reading.len() != 0 { fail Error.Corrupt }
+    start_plan_in(mut s.pager, cat, plan.view(), st.values.view_of(), mut st.frame)?
+    root
+}
+
+@inline
+priv fn resume_stmt_plan_checked(mut s: Session, mut st: Statement) -> StepResult needs { std.sys.Fs } fails { Error } {
+    let .Select(plan) = st.plan.body else { fail Error.Corrupt }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if s.frame_owner == st.serial {
+        return resume_plan_in(mut s.pager, cat, plan.view(), st.values.view_of(), mut s.frame, mut st.cells)?
+    }
+    resume_plan_in(mut s.pager, cat, plan.view(), st.values.view_of(), mut st.frame, mut st.cells)?
+}
+
+@inline
+priv fn resume_stmt_plan(mut s: Session, mut st: Statement) -> StepResult needs { std.sys.Fs } fails { Error } {
+    if !catalog_current(s) { s.pager.err_primary = ABI_BUSY; fail Error.Busy }
+    resume_stmt_plan_checked(mut s, mut st)?
+}
+
+priv fn flush_range_buf_slow(mut s: Session, mut st: Statement, consumed: u64) {
+    match st.rb_kind {
+        .Int2 | .OrderInt2 => (),
+        .Range => {
+            if consumed < st.rb_len.to_u64() {
+                s.frame[0].walk.last = if consumed == 0 {
+                    st.rb_start_last
+                } else if consumed <= st.rb_rowids.len() {
+                    .Some(st.rb_rowids[consumed - 1])
+                } else {
+                    st.rb_start_last
+                }
+                let rem = if consumed <= st.rb_start_rem { st.rb_start_rem - consumed } else { 0 }
+                s.frame[0].remaining = rem
+                s.frame[0].resume = if rem == 0 { .End } else { .Ordered }
+                let restored = false
+                if rem > 0 && s.frame[0].mutation == .Some(s.pager.mutation) {
+                    let i = 0u64
+                    while i < st.rb_segs.len() {
+                        let s_start = st.rb_segs[i].start_n.to_u64()
+                        let s_end = st.rb_segs[i].end_n.to_u64()
+                        if consumed >= s_start && consumed < s_end {
+                            let s_pops = if consumed == s_start {
+                                if i == 0 { 0u64 } else { st.rb_segs[i - 1].pop_count }
+                            } else {
+                                st.rb_segs[i].pop_count
+                            }
+                            let total_pops = st.rb_popped.len()
+                            if s_pops <= total_pops {
+                                let k = total_pops
+                                while k > s_pops {
+                                    k -= 1
+                                    s.frame[0].walk.pending.push(st.rb_popped[k])
+                                }
+                                let undo_pops = total_pops - s_pops
+                                s.frame[0].walk.remaining += undo_pops
+                                if s.pager.requests >= undo_pops { s.pager.requests -= undo_pops }
+                                if consumed == s_start {
+                                    if i == 0 {
+                                        s.frame[0].leaf = st.rb_start_leaf
+                                        s.frame[0].at = st.rb_start_at
+                                    } else {
+                                        s.frame[0].leaf = .None
+                                        s.frame[0].at = 0
+                                    }
+                                } else {
+                                    s.frame[0].leaf = .Some(st.rb_segs[i].leaf)
+                                    s.frame[0].at = st.rb_segs[i].first_at + (consumed - s_start)
+                                }
+                                restored = true
+                            }
+                            break
+                        }
+                        i += 1
+                    }
+                }
+                if !restored {
+                    s.frame[0].leaf = .None
+                    s.frame[0].at = 0
+                    s.frame[0].mutation = .None
+                }
+            }
+            st.rb_start_leaf = .None
+        }
+        .Index => {
+            if consumed != 0 && consumed <= st.rb_vals.len() && s.frame[0].ordered.len() > 0 {
+                let depth = s.frame[0].ordered[0].frames.len()
+                if depth > 0 {
+                    s.frame[0].ordered[0].frames[depth - 1].at = st.rb_vals[consumed - 1].to_u64()
+                    s.frame[0].ordered[0].has_seek = false
+                }
+                let rem = if consumed <= st.rb_start_rem { st.rb_start_rem - consumed } else { 0 }
+                s.frame[0].remaining = rem
+                if st.rb_has_keys && consumed <= st.rb_rowids.len() {
+                    let packed = st.rb_rowids[consumed - 1].to_u64()
+                    let off = packed >> 32
+                    let len = packed & 0xffff_ffffu64
+                    if off + len <= st.rb_keys.len() {
+                        s.frame[0].idx_key.clear()
+                        s.frame[0].idx_key.push_bytes(st.rb_keys.view_range(off, off + len))
+                    }
+                }
+            }
+        }
+        .IndexInt2 => {
+            if consumed != 0 && consumed <= st.rb_rowids.len() && s.frame[0].ordered.len() > 0 {
+                let packed = st.rb_rowids[consumed - 1].to_u64()
+                let at = if st.rb_has_keys { packed & 0xffffu64 } else { packed }
+                let depth = s.frame[0].ordered[0].frames.len()
+                if depth > 0 {
+                    s.frame[0].ordered[0].frames[depth - 1].at = at
+                    s.frame[0].ordered[0].has_seek = false
+                }
+                let rem = if consumed <= st.rb_start_rem { st.rb_start_rem - consumed } else { 0 }
+                s.frame[0].remaining = rem
+                if rem == 0 { s.frame[0].resume = .End }
+                if st.rb_has_keys && rem > 0 {
+                    let off = (packed >> 16) & 0xff_ffffu64
+                    let len = (packed >> 40) & 0x1_ffffu64
+                    if off + len <= st.rb_keys.len() {
+                        s.frame[0].idx_key.clear()
+                        s.frame[0].idx_key.push_bytes(st.rb_keys.view_range(off, off + len))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn flush_range_buf(mut s: Session, mut st: Statement) {
+    if st.rb_len == 0 { return }
+    let consumed = st.rb_pos.to_u64()
+    if st.rb_kind is .OrderInt2 {
+        if consumed != 0 && st.reading.len() == 1 && st.reading[0].cursor.resume is .Flat {
+            let c_pos = st.reading[0].cursor.order_rows.pos
+            let c_end = st.reading[0].cursor.order_rows.end
+            let c_rem = st.reading[0].cursor.remaining
+            if c_pos <= c_end && consumed <= c_end - c_pos && consumed <= c_rem {
+                st.reading[0].cursor.order_rows.pos = c_pos + consumed
+                st.reading[0].cursor.remaining = c_rem - consumed
+            }
+        }
+    } else if s.frame_owner == st.serial && s.frame.len() == 1 {
+        if st.rb_kind is .Int2 {
+            if consumed != 0 && consumed <= st.rb_rowids.len() {
+                s.frame[0].at += consumed
+                s.frame[0].remaining -= consumed
+                s.frame[0].walk.last = .Some(st.rb_rowids[consumed - 1])
+            }
+        } else if !(st.rb_kind is .Range && consumed == st.rb_len.to_u64()) {
+            flush_range_buf_slow(mut s, mut st, consumed)
+        }
+    }
+    st.rb_pos = 0
+    st.rb_len = 0
+    st.rb_kind = .Int2
+    st.rb_has_keys = false
+}
+
+@inline
+priv fn resume_guards_ok(s: Session) -> Option<Epoch> {
+    if !s.pager.fast_paths || s.pager.phase is .Opening | .Poisoned { return .None }
+    if s.pager.lease.guard is .Watch | .Absent || s.pager.live_sql is .Some || s.pager.real_now_ns is .Some {
+        return .None
+    }
+    if s.active_readers == 0 { return .None }
+    let .Some(cat) = s.catalog else { return .None }
+    if cat.epoch != s.pager.schema_epoch { return .None }
+    .Some(cat.epoch)
+}
+
+/// Resume one pre-sorted 2-column non-NULL integer row from a `.Flat` cursor
+/// and prefetch up to `RANGE_BUF_CAP` subsequent rows into `st.rb_vals`,
+/// leaving at least one row before both `end` and `remaining == 0` so
+/// `pull_flat` / `resume_cursor` own the transition to `.End` and `.Done`.
+/// Returns `false` with `st` untouched if fewer than 2 rows remain or the next
+/// row is not `(Int, Int)`.
+@overflow(wrap)
+priv fn resume_order_int2(mut st: Statement) -> bool {
+    if st.reading.len() != 1 || st.cells.len() != 2 || !(st.reading[0].cursor.resume is .Flat) { return false }
+    if st.reading[0].cursor.order_rows.width != 2 { return false }
+    let pos = st.reading[0].cursor.order_rows.pos
+    let end = st.reading[0].cursor.order_rows.end
+    let rem = st.reading[0].cursor.remaining
+    let slots_len = st.reading[0].cursor.order_rows.slots.len()
+    if end > slots_len || pos >= end || rem < 2 { return false }
+    let avail = std.num.min(end - pos, rem)
+    if avail < 2 { return false }
+    let max_idx2 = st.reading[0].cursor.order_rows.vals.len() >> 1
+    let idx0 = st.reading[0].cursor.order_rows.slots[pos].idx.to_u64()
+    if idx0 >= max_idx2 { return false }
+    let b0 = idx0 << 1
+    let c0 = st.reading[0].cursor.order_rows.vals[b0]
+    let c1 = st.reading[0].cursor.order_rows.vals[b0 + 1]
+    if !(c0.tag == KEY_INT && c1.tag == KEY_INT) { return false }
+    let a0 = c0.data.to_i64()
+    let a1 = c1.data.to_i64()
+    set_owned_int(mut st.cells[0], a0)
+    set_owned_int(mut st.cells[1], a1)
+    st.reading[0].cursor.order_rows.pos = pos + 1
+    st.reading[0].cursor.remaining = rem - 1
+    let extra = std.num.min(avail - 2, RANGE_BUF_CAP)
+    if extra > 0 {
+        if st.rb_vals.len() < RANGE_BUF_CAP * 2 { st.rb_vals = Vec.filled(RANGE_BUF_CAP * 2, 0i64) }
+        let n = 0u64
+        while n < extra {
+            let idx = st.reading[0].cursor.order_rows.slots[pos + 1 + n].idx.to_u64()
+            if idx >= max_idx2 { break }
+            let base = idx << 1
+            let c0 = st.reading[0].cursor.order_rows.vals[base]
+            let c1 = st.reading[0].cursor.order_rows.vals[base + 1]
+            if !(c0.tag == KEY_INT && c1.tag == KEY_INT) { break }
+            let dst = n << 1
+            st.rb_vals[dst] = c0.data.to_i64()
+            st.rb_vals[dst + 1] = c1.data.to_i64()
+            n += 1
+        }
+        if n > 0 {
+            st.rb_pos = 0
+            st.rb_len = n.to_u32()
+            st.rb_kind = .OrderInt2
+            st.rb_has_keys = false
+        }
+    }
+    true
+}
+
+/// Resume one resident `FastRange`, `.Index`, or `.Flat` 2-column integer row
+/// directly without entering `step_owned` or `step_checked`, optionally
+/// pre-decoding subsequent interior 2-column non-NULL integer rows into
+/// `st.rb_vals`. Returns `false` untouched (after flushing any previously
+/// consumed buffered rows) if any precondition misses.
+priv fn try_resume_range(mut db: Database, mut st: Statement) -> bool {
+    flush_range_buf(mut db.session, mut st)
+    if !(st.state is .Pull) || st.active_kind != .Reader { return false }
+    let .Select(plan_box) = st.plan.body else {
+        if st.plan.body is .Point || st.eager_done || st.plan.columns.len() != 2 || st.cells.len() != 2 ||
+            st.reading.len() != 1 || db.session.draining.len() != 0 {
+            return false
+        }
+        if resume_guards_ok(db.session) is .None { return false }
+        return resume_order_int2(mut st)
+    }
+    let count = plan_box.view().range.count
+    if count == 0 || st.plan.columns.len() != count || st.cells.len() != count { return false }
+    let .Some(cat_epoch) = resume_guards_ok(db.session) else { return false }
+    if db.session.frame_owner != st.serial || db.session.frame.len() != 1 { return false }
+    if db.session.frame[0].resume is .Index {
+        return count == 2 && db.session.draining.len() == 0 && resume_index_int2(mut db, mut st, cat_epoch, plan_box.view())
+    }
+    resume_range_cursor(
+        db.session.pager, cat_epoch, plan_box.view().range, mut db.session.frame[0], mut st.cells,
+        mut st.rb_len, mut st.rb_vals, mut st.rb_rowids,
+    )
+}
+
+priv fn stop_stmt_read(mut s: Session, mut st: Statement) {
+    flush_range_buf(mut s, mut st)
+    st.reading.clear()
+    if s.frame_owner == st.serial {
+        if s.frame.len() == 1 { stop_frame(mut s.frame[0]) }
+        s.frame_owner = 0
+    } else if st.frame.len() == 1 {
+        stop_frame(mut st.frame[0])
+    }
+}
+
+@inline
+priv fn retire_statement(mut family: Option<StatementFamily>) {
+    match move family {
+        .None => { family = .None }
+        .Some(f) => { f.children -= 1; family = .Some(move f) }
+    }
+}
+
+priv fn rebind(mut s: Session, mut st: Statement, form: ReadForm) needs { std.sys.Fs } fails { Error } {
+    let saved_clock = save_sql_clock(s.pager)
+    defer restore_sql_clock(mut s.pager, saved_clock)
+    let next = prepare_sql_checked(mut s, st.plan.source, form)?
+    if next.arity != st.parameter_count() { fail Error.Corrupt }
+    apply_prepared_trusted_schema(mut s, next)
+    next.source = std.mem.replace(mut st.plan.source, "")
+    st.plan = move next
+}
+
+/// The read rules have run. Only an overflow or an unclassified key needs
+/// the full bound cursor; retain it for subsequent resets under this stamp.
+priv fn promote_read(mut s: Session, mut st: Statement) -> StepResult needs { std.sys.Fs } fails { Error } {
+    rebind(mut s, mut st, .Framed)?
+    let _ = start_stmt_plan(mut s, mut st)?
+    resume_stmt_plan(mut s, mut st)?
+}
+
+/// Keep `.Command`/`.Data`/`.Schema` setup (and its large `Output` stack slot)
+/// out of the per-row resumed pull path.
+priv fn start_on_owner(mut s: Session, mut st: Statement, kind: ActiveKind, skip_fast_dml: bool) -> StepResult needs { std.sys.Fs } fails { Error } {
+    match st.plan.body {
+        .Single(_) | .Point(_) => fail Error.Corrupt,
+        .Select(_) => {
+            let root = start_stmt_plan(mut s, mut st)?
+            plan_rules(mut s, root)?
+        }
+        .Join(_) => start_stmt_join(mut s, mut st)?,
+        .Schema(edit) => { run_schema_edit(mut s, edit.view())?; return .Done }
+        .Command(op) => {
+            if op is .Pragma(.SetTrustedSchema(_)) {
+                watch_lease(s.pager)?
+                tick_semantics(mut s)?
+                return .Done
+            }
+            if op is .Pragma(.TrustedSchema) {
+                watch_lease(s.pager)?
+                let snap = st.plan.trusted_snapshot
+                st.plan.stamp = EXPIRED_STAMP
+                st.plan.expire = EXPIRED_EPOCH
+                st.cells = [.Int(if snap { 1 } else { 0 })]
+                return .Row
+            }
+            let out = Output { buf: std.bytes.Bytes.new(), destination: .Typed }
+            if st.plan.page_access { end_read_rules(mut s) }
+            errdefer { if s.reading.len() != 0 { s.reading.clear() } }
+            control(mut s, op.clone(), false, mut out)?
+            if s.reading.len() != 0 {
+                st.reading = std.mem.replace(mut s.reading, [])
+                return resume_read_in(mut s, mut st.reading, mut st.cells)?
+            }
+            if out.cells.len() == 0 { return .Done }
+            st.cells = move out.cells
+            return .Row
+        }
+        .Data(program) => {
+            let prog = program.view()
+            if prog.body is .Select {
+                errdefer { if s.reading.len() != 0 { s.reading.clear() } }
+                start_read(mut s, prog, st.values.view_of(), st.plan.fragments.view_of())?
+                st.reading = std.mem.replace(mut s.reading, [])
+            } else {
+                if !skip_fast_dml && s.pager.fast_paths && st.plan.fast is .Some(fast) {
+                    if is_rollback_dynamic(s.pager) && writer_access(s.pager.lease.access) &&
+                        !(s.pager.main_lock is .Exclusive) && s.pager.files.main is .Some && in_transaction(s.pager) {
+                        upgrade_rollback_write_lock(mut s.pager)?
+                    }
+                    if fast_dml(mut s, fast, prog, st.values.view_of())? { return .Done }
+                }
+                start_change(mut s, prog, st.values.view_of(), st.plan.fragments.view_of(), st.plan.fast)?
+            }
+        }
+    }
+    if kind == .Writer && s.draining.len() != 0 { return drain_row(mut s, mut st.cells, st.plan.columns.len())? }
+    if st.plan.body is .Select { return resume_stmt_plan(mut s, mut st)? }
+    resume_read_in(mut s, mut st.reading, mut st.cells)?
+}
+
+@inline
+priv fn resume_on_owner(mut s: Session, mut st: Statement, was_pull_read: bool) -> StepResult needs { std.sys.Fs } fails { Error } {
+    st.cells.clear()
+    if !was_pull_read { return drain_row(mut s, mut st.cells, st.plan.columns.len())? }
+    if st.plan.body is .Select { return resume_stmt_plan_checked(mut s, mut st)? }
+    resume_read_in(mut s, mut st.reading, mut st.cells)?
+}
+
+@inline
+priv fn read_ended(s: Session, st: Statement) -> bool {
+    if st.active_kind == .Writer && s.draining.len() != 0 { return false }
+    if st.plan.body is .Point { return true }
+    if st.plan.body is .Select {
+        if s.frame_owner == st.serial { return s.frame.len() == 1 && s.frame[0].resume is .End }
+        return st.frame.len() == 1 && st.frame[0].resume is .End
+    }
+    (st.active_kind == .Reader && st.eager_done && st.reading.len() == 0) || (st.reading.len() == 1 && st.reading[0].cursor.resume is .End)
+}
+
+@inline
+priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: [ShmMap], skip_fast_dml_in: bool) -> StepResult needs { std.sys.Fs } fails { Error } {
+    s.pager.stepped = true
+    let active = session_has_active(s)
+    let saved_clock = save_sql_clock(s.pager)
+    let saved_real_clock = s.pager.real_clock
+    if !st.plan.uses_clock { s.pager.real_clock = false }
+    defer {
+        if active { restore_sql_clock(mut s.pager, saved_clock) }
+        s.pager.real_clock = saved_real_clock
+        s.pager.stepped = false
+    }
+    let pre_locked = false
+    defer {
+        if s.pager.phase is .Poisoned { release_tx_locks(mut s.pager) }
+        else if pre_locked && !in_transaction(s.pager) { release_session_locks(mut s) }
+    }
+    // A resumed step crosses a client boundary, even after the last row.
+    // End has no work between that check and returning Done.
+    if st.state is .SingleRow | .BoundRow {
+        check_watch_lease(s.pager)?
+        return .Done
+    }
+    let was_pull_read = false
+    if st.state is .Pull {
+        check_watch_lease(s.pager)?
+        was_pull_read = !(kind == .Writer && s.draining.len() != 0)
+        if was_pull_read && st.eager_done && !catalog_current(s) {
+            st.eager_done = false
+            s.pager.err_primary = ABI_BUSY
+            fail Error.Busy
+        }
+        if read_ended(s, st) {
+            st.eager_done = false
+            return .Done
+        }
+        if was_pull_read && (st.plan.body is .Select || st.reading.len() != 0) && !catalog_current(s) {
+            s.pager.err_primary = ABI_BUSY
+            fail Error.Busy
+        }
+        if st.clock is .Some(clk) { restore_sql_clock(mut s.pager, clk) }
+    }
+    let result = if st.state is .Ready {
+        // A prepared write outside a transaction takes the write lock before
+        // refreshing and recompiling, so a schema change that won the wait is
+        // observed and the plan is rebound against it.
+        if !in_transaction(s.pager) {
+            let eager_rb = st.plan.writes || (st.plan.body is .Command(op) && control_needs_exclusive_start(op))
+            if st.plan.writes && s.pager.lease.access is .SharedWriter {
+                acquire_wal_write_lock(mut s.pager)?
+                pre_locked = true
+            } else if eager_rb && is_rollback_dynamic(s.pager) && writer_access(s.pager.lease.access) && s.pager.files.main is .Some {
+                ensure_rollback_write_in(mut s, maps)?
+                pre_locked = true
+            }
+        }
+        ensure_fresh_session_in(mut s, maps)?
+        let skip_fast_dml = skip_fast_dml_in
+        let stale = if is_trusted_schema_plan(st.plan) {
+            st.plan.expire != s.expire
+        } else {
+            st.plan.stamp != schema_stamp(s)
+        }
+        if stale || (!s.pager.fast_paths && has_fast_plan(st.plan)) {
+            let form = if s.pager.fast_paths { ReadForm.Compact } else { ReadForm.Framed }
+            rebind(mut s, mut st, form)?
+            skip_fast_dml = false
+            if st.plan.uses_clock { s.pager.real_clock = saved_real_clock }
+        }
+        fresh_catalog(mut s)?
+        if st.plan.page_access { ss_page_access(mut s) }
+        if s.pager.fast_paths && st.plan.body is .Single(fast) {
+            let direct = start_single(mut s, fast, st.values.view_of(), mut st.single, mut st.state)?
+            if direct is .Some(row) { row } else { promote_read(mut s, mut st)? }
+        } else if s.pager.fast_paths && st.plan.body is .Point(point) {
+            let direct = start_point(mut s, point.view(), st.values.view_of(), mut st.cells, mut st.state)?
+            if direct is .Some(row) { row } else { promote_read(mut s, mut st)? }
+        } else { start_on_owner(mut s, mut st, kind, skip_fast_dml)? }
+    } else { resume_on_owner(mut s, mut st, was_pull_read)? }
+    // A resumed non-draining pull already checked the watch lease at entry;
+    // resume_plan_in/resume_read_in never change lease.guard, and every physical
+    // page fill calls check_read_lease (check_lease for Watch/Absent).
+    if !was_pull_read { check_watch_lease(s.pager)? }
+    else if s.pager.phase is .Poisoned { fail Error.Io }
+    if result is .Row {
+        if was_pull_read {
+            if st.cells.len() != st.column_count().to_u64() { fail Error.Corrupt }
+        } else {
+            let width = if st.state is .BoundRow | .SingleRow { 1u64 } else { st.cells.len() }
+            if width != st.column_count().to_u64() { fail Error.Corrupt }
+            if st.state is .Ready {
+                st.state = .Pull
+                st.clock = .Some(save_sql_clock(s.pager))
+            }
+        }
+    }
+    result
+}
+
+@inline
+pub fn Statement.step(mut st: Statement, mut db: Database) -> StepResult needs { std.sys.Fs } fails { Error } {
+    step_statement(mut st, mut db)?
+}
+
+@inline
+priv fn step_statement(mut st: Statement, mut db: Database) -> StepResult needs { std.sys.Fs } fails { Error } {
+    if !statement_owner(st, db) { clear_pager_err(mut db.session.pager); fail Error.Usage }
+    step_owned(mut st, mut db)?
+}
+
+/// A step whose caller has already proved that `db` owns `st`.
+@inline
+priv fn step_owned(mut st: Statement, mut db: Database) -> StepResult needs { std.sys.Fs } fails { Error } {
+    step_owned_in(mut st, mut db, false)?
+}
+
+priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) -> StepResult needs { std.sys.Fs } fails { Error } {
+    errdefer signal_poison(mut db)
+    clear_pager_err(mut db.session.pager)
+    flush_range_buf(mut db.session, mut st)
+    if st.state is .Failed(e) {
+        if e is .Constraint { db.session.pager.err_ext = st.failed_ext }
+        if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
+            release_session_locks(mut db.session)
+        }
+        fail e
+    }
+    if db.session.pager.phase is .Poisoned || st.state is .Spent {
+        release_tx_locks(mut db.session.pager)
+        fail Error.Io
+    }
+    if st.state is .Done {
+        if !session_has_active(db.session) && !in_transaction(db.session.pager) { release_read_lock(mut db.session.pager) }
+        return .Done
+    }
+    let was_ready = st.state is .Ready
+    let kind: ActiveKind = if was_ready {
+        if !st.plan.writes && !(st.plan.body is .Command) &&
+            !in_transaction(db.session.pager) && active_access(db.session) is .Idle &&
+            rollback_deferred_lease_check(db.session.pager) {
+            if db_synthetic_busy(db) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
+            if db.session.pager.files.main is .None { fail Error.Io }
+        } else {
+            if (st.plan.writes || st.plan.body is .Command) && writer_access(db.session.pager.lease.access) && pinned_rollback_read(db.session.pager) {
+                check_lease(db.session.pager)?
+            }
+            step_idle(mut db, st.plan)?
+        }
+        if plan_is_writer(st.plan) { .Writer } else {
+            if db.active_readers == std.u32.MAX { fail Error.ResourceLimit }
+            .Reader
+        }
+    } else {
+        if st.active_kind == .None { fail Error.Usage }
+        st.active_kind
+    }
+    // Register a fresh statement only once it parks on `.Row`, so internal
+    // refresh/lock-release calls inside `step_checked` observe strictly other
+    // already-active statements.
+    let result = try step_checked(mut db.session, mut st, kind, db.shm.view_linear(), skip_fast_dml)
+    if ((st.plan.body is .Command || st.plan.writes) &&
+        (db.shm.len_linear() != 0 || db.session.pager.files.shm is .Some || db.shm_tried is .Some)) ||
+        (db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None) {
+        sync_shm_map(mut db)
+    }
+    if result is .Ok(.Row) {
+        if was_ready { enter_activity(mut db, mut st, kind) }
+        clear_pager_err(mut db.session.pager)
+        return .Row
+    }
+    if !(st.state is .SingleRow | .BoundRow) &&
+        (st.reading.len() != 0 || db.session.frame_owner == st.serial || st.frame.len() == 1) {
+        stop_stmt_read(mut db.session, mut st)
+    }
+    if st.state is .SingleRow { st.single = .Null }
+    if st.cells.len() != 0 { st.cells.clear() }
+    st.clock = .None
+    st.eager_done = false
+    if !was_ready { leave_activity(mut db, mut st) }
+    if result is .Err(e) {
+        let ext = if e is .Constraint { db.session.pager.err_ext } else { 0i32 }
+        st.state = .Failed(e)
+        st.failed_ext = ext
+        if kind == .Writer && db.session.draining.len() != 0 {
+            if (try cancel_change(mut db.session)) is .Err(undo) {
+                if !(undo is .Constraint) { clear_pager_err(mut db.session.pager) }
+                st.state = .Failed(undo)
+                st.failed_ext = if undo is .Constraint { db.session.pager.err_ext } else { 0i32 }
+                if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
+                    release_session_locks(mut db.session)
+                }
+                fail undo
+            }
+            if e is .Constraint { db.session.pager.err_ext = ext }
+        }
+        if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
+            release_session_locks(mut db.session)
+        }
+        fail e
+    }
+    if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
+        release_session_locks(mut db.session)
+    }
+    if db.session.pager.phase is .Poisoned {
+        st.state = .Spent
+        fail Error.Io
+    }
+    clear_pager_err(mut db.session.pager)
+    st.state = .Done
+    .Done
+}
+
+@inline
+pub fn Statement.reset(mut st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
+    reset_statement(mut st, mut db)?
+}
+
+@inline
+priv fn reset_statement(mut st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
+    if !statement_owner(st, db) { clear_pager_err(mut db.session.pager); fail Error.Usage }
+    if st.state is .Done && !(db.session.pager.phase is .Poisoned) { clear_pager_err(mut db.session.pager); st.clock = .None; st.eager_done = false; st.state = .Ready; return }
+    reset_on_owner(mut st, mut db)?
+}
+
+priv fn reset_on_owner(mut st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
+    flush_range_buf(mut db.session, mut st)
+    let previous = st.state
+    let prev_ext = st.failed_ext
+    st.failed_ext = 0i32
+    clear_pager_err(mut db.session.pager)
+    if st.state is .SingleRow { st.single = .Null }
+    if st.cells.len() != 0 { st.cells.clear() }
+    st.clock = .None
+    st.eager_done = false
+    let completed = try {
+        if previous is .Pull | .SingleRow | .BoundRow {
+            let is_writer = st.active_kind == .Writer
+            if previous is .Pull { stop_stmt_read(mut db.session, mut st) }
+            leave_activity(mut db, mut st)
+            if is_writer && db.session.draining.len() != 0 { complete_change(mut db.session)? }
+            watch_lease(db.session.pager)?
+        }
+    }
+    if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
+        release_session_locks(mut db.session)
+    }
+    if db.session.pager.phase is .Poisoned {
+        st.state = .Spent
+        signal_poison(mut db)
+    } else { st.state = .Ready }
+    if previous is .Failed(e) {
+        if e is .Constraint { db.session.pager.err_ext = prev_ext }
+        fail e
+    }
+    if completed is .Err(e) { fail e }
+    if st.state is .Spent { fail Error.Io }
+}
+
+@inline
+priv fn finish_on_owner(mut st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
+    defer {
+        if st.active_kind != .None {
+            stop_stmt_read(mut db.session, mut st)
+            leave_activity(mut db, mut st)
+        }
+        retire_statement(mut db.family)
+    }
+    if !(st.state is .Ready | .Done) || db.session.pager.phase is .Poisoned { reset_on_owner(mut st, mut db)? }
+    if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
+        release_session_locks(mut db.session)
+    }
+}
+
+pub fn Statement.finish(move st: Statement, mut db: Database) -> StatementEnd needs { std.sys.Fs } {
+    if !statement_owner(st, db) { clear_pager_err(mut db.session.pager); return .WrongOwner(move st) }
+    let result = try finish_on_owner(mut st, mut db)
+    release_statement(move st)
+    if result is .Err(e) { return .Failed(e) }
+    .Closed
+}
+
+priv fn cancel_draining_on_owner(st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
+    if st.active_kind == .Writer && db.session.draining.len() != 0 {
+        errdefer signal_poison(mut db)
+        cancel_change(mut db.session)?
+    }
+}
+
+/// Finalize `st`, cancelling any pending draining `RETURNING` write boundary before closing
+/// instead of committing it (unlike `Statement.finish`). Safe on idle, done, or read-only
+/// statements; consumes `st` on `Closed` and `Failed`, returning `WrongOwner(st)` if `db` does
+/// not own `st`.
+pub fn Statement.cancel(move st: Statement, mut db: Database) -> StatementEnd needs { std.sys.Fs } {
+    if !statement_owner(st, db) { clear_pager_err(mut db.session.pager); return .WrongOwner(move st) }
+    let cancelled = try cancel_draining_on_owner(st, mut db)
+    let result = try finish_on_owner(mut st, mut db)
+    release_statement(move st)
+    if cancelled is .Err(e) { return .Failed(e) }
+    if result is .Err(e) { return .Failed(e) }
+    .Closed
+}

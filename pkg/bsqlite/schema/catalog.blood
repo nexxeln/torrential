@@ -1,0 +1,172 @@
+namespace bsqlite
+
+/// Catalog edits address sqlite_schema's physical integer keys. In
+/// particular neither vector position nor root page identifies an object:
+/// deletes leave holes, compaction moves roots, and all views have root 0.
+@derive(Copy, Eq)
+priv struct ObjectRef { priv rowid: i64 }
+@derive(Copy, Eq)
+priv enum RefPart { Object, Column(ColumnId) }
+@derive(Copy)
+priv struct NameUse { priv source: ObjectRef, priv span: StrSpan, priv target: ObjectRef, priv part: RefPart }
+@derive(Copy)
+priv enum ObjectSlot { Table(TableId), Index(IndexId), View(u32), Trigger(u32), Virtual(u32) }
+@derive(Copy)
+priv struct CatalogEntry { priv id: ObjectRef, priv slot: ObjectSlot }
+@derive(Copy)
+priv enum BindingState { Deferred, Resolved, InvalidView }
+priv struct SqlObjects {
+    priv triggers: Vec<TriggerRule> = [],
+    priv references: Vec<ReferenceRule> = [],
+    priv order: Vec<CatalogEntry>, priv names: Vec<NameUse> = [],
+    priv joins: Vec<(ObjectRef, ColumnId)> = [], priv state: BindingState = .Deferred,
+}
+priv struct SchemaLine { priv id: ObjectRef, priv kind: str, priv name: str, priv owner: str, priv root: u32, priv sql: Option<str> }
+priv enum LineEdit { Insert(SchemaLine), Replace(ObjectRef, SchemaLine), Remove(ObjectRef) }
+priv enum RowRewrite { Metadata, Validate(TableId), Rebuild(TableId, Vec<ColumnId>) }
+priv struct SchemaDelta {
+    priv stamp: Epoch, priv edits: Vec<LineEdit>, priv rewrite: RowRewrite,
+    priv alter: Option<AlterRule> = .None,
+}
+
+/// The schema binder enumerates each kind in physical order, even when
+/// secondary trees are later proved in owner order. Keep the same indices.
+priv fn catalog_slot(mut counts: [u64; 5], kind: str, is_virtual: bool) -> ObjectSlot fails { Error } {
+    if name_eq(kind, "table") && is_virtual {
+        counts[4] += 1
+        .Virtual((counts[4] - 1).to_u32())
+    } else if name_eq(kind, "table") {
+        counts[0] += 1
+        .Table(TableId { raw: (counts[0] - 1).to_u32() })
+    } else if name_eq(kind, "index") {
+        counts[1] += 1
+        .Index(IndexId { raw: (counts[1] - 1).to_u32() })
+    } else if name_eq(kind, "view") {
+        counts[2] += 1
+        .View((counts[2] - 1).to_u32())
+    } else if name_eq(kind, "trigger") {
+        counts[3] += 1
+        .Trigger((counts[3] - 1).to_u32())
+    } else { fail Error.Unsupported }
+}
+
+priv fn validate_objects(cat: Catalog, counts: [u64; 5]) fails { Error } {
+    if counts[0] != cat.schema.tables.len() || counts[1] != cat.schema.indexes.len() ||
+        counts[2] != cat.schema.views.len() || counts[4] != cat.schema.fts.len() { fail Error.Corrupt }
+}
+
+priv fn physical_catalog(p: Pager, rows: [Vec<OwnedVal>], ids: [i64]) -> Catalog fails { Error } {
+    physical_catalog_with_key(p, rows, ids, default_hash_key())?
+}
+
+/// Reconstitute an editable image on demand, not on a point read or an
+/// ordinary write. The live schema is the sole owner of definition text.
+priv fn catalog_lines(cat: Catalog) -> Vec<SchemaLine> fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    let lines: Vec<SchemaLine> = []
+    for entry in objects.order {
+        let id = entry.id
+        let line = match entry.slot {
+            .Table(table) => {
+                let t = cat.schema.tables[table.raw]
+                SchemaLine { id, kind: "table", name: t.name.clone(), owner: t.name.clone(), root: t.root, sql: .Some(t.sql.clone()) }
+            }
+            .Index(index) => {
+                let ix = cat.schema.indexes[index.raw]
+                let sql: Option<str> = if ix.sql.len == 0 { .None } else { .Some(ix.sql.clone()) }
+                SchemaLine { id, kind: "index", name: ix.name.clone(), owner: ix.table.clone(), root: ix.root, sql }
+            }
+            .Trigger(i) => {
+                let r = objects.triggers[i]
+                if r.line != id { fail Error.Corrupt }
+                SchemaLine { id, kind: "trigger", name: r.name.clone(), owner: r.owner.clone(), root: 0, sql: .Some(r.definition.clone()) }
+            }
+            .View(i) => {
+                let v = cat.schema.views[i]
+                SchemaLine { id, kind: "view", name: v.name.clone(), owner: v.name.clone(), root: 0, sql: .Some(v.definition.clone()) }
+            }
+            .Virtual(i) => {
+                let ft = cat.schema.fts[i]
+                SchemaLine { id, kind: "table", name: ft.name.clone(), owner: ft.name.clone(), root: 0, sql: .Some(ft.sql.clone()) }
+            }
+        }
+        lines.push(move line)
+    }
+    lines
+}
+
+priv fn new_object(rows: [SchemaLine]) -> ObjectRef fails { Error } {
+    if rows.len == 0 { return ObjectRef { rowid: 1 } }
+    let last = rows[rows.len - 1].id.rowid
+    if last == std.i64.MAX { fail Error.ResourceLimit }
+    ObjectRef { rowid: last + 1 }
+}
+
+priv fn line_values(line: SchemaLine) -> Vec<OwnedVal> {
+    let text: OwnedVal = if line.sql is .Some(sql) { ss_text(sql) } else { .Null }
+    [ss_text(line.kind), ss_text(line.name), ss_text(line.owner), .Int(line.root.to_i64()), text]
+}
+
+priv fn edit_catalog_rows(mut p: Pager, edits: [LineEdit], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let spec = schema_tree()
+    let bytes = std.bytes.Bytes.new()
+    for edit in edits {
+        match edit {
+            .Insert(line) => {
+                let vals = line_values(line)
+                put_record(vals.view_of(), line.id.rowid, [], mut bytes)?
+                change_cell(mut p, spec, .Add(.Rowid(line.id.rowid), bytes.view_of()), mut tmp)?
+            }
+            .Replace(id, line) => {
+                if line.id != id { fail Error.Corrupt }
+                let vals = line_values(line)
+                put_record(vals.view_of(), id.rowid, [], mut bytes)?
+                change_cell(mut p, spec, .Replace(.Rowid(id.rowid), bytes.view_of()), mut tmp)?
+            }
+            .Remove(id) => change_cell(mut p, spec, .Remove(.Rowid(id.rowid)), mut tmp)?
+        }
+    }
+}
+
+/// The layout stamp belongs to this connection, not the transient pager
+/// epoch, which can change on a data-only commit. Edits, the new cookie and
+/// a full bind of the edited schema are one statement or nothing.
+priv fn execute_delta(mut s: Session, move delta: SchemaDelta) needs { std.sys.Fs } fails { Error } {
+    if delta.stamp != s.layout { fail Error.Corrupt }
+    let projected: Option<Catalog> = if delta.alter is .Some(rule) {
+        if rule.rejected { fail Error.Sql { at: 0 } }
+        let .Some(before) = s.catalog else { fail Error.Corrupt }
+        if rule.clock_default && !alter_table_empty(mut s.pager, before, rule.table)? { fail Error.Sql { at: 0 } }
+        if rule.stored_added && !alter_table_empty(mut s.pager, before, rule.table)? { fail Error.Sql { at: 0 } }
+        .Some(project_alter(mut s.pager, before, delta.edits.view_of(), rule, s.hash_key)?)
+    } else { .None }
+    if delta.edits.len() == 0 {
+        if !(delta.rewrite is .Metadata) { fail Error.Corrupt }
+        return
+    }
+    let boundary = begin_statement(mut s)?
+    let floor = s.pager.work.spool_top
+    let changed = try {
+        ss_format_schema(mut s.pager)?
+        if projected is .Some(after) {
+            let .Some(before) = s.catalog else { fail Error.Corrupt }
+            if s.rules.foreign_keys && delta.alter is .Some(rule) {
+                alter_debt(mut s.pager, before, after, rule, delta.rewrite, mut s.rules.log)?
+            }
+            alter_rows(mut s.pager, before, after, delta.rewrite, mut s.work, mut s.tree, s.hash_key)?
+            if delta.alter is .Some(rule2) && rule2.rename_from.len > 0 {
+                seq_rename(mut s.pager, before, rule2.rename_from, rule2.rename_to)?
+            }
+        } else if !(delta.rewrite is .Metadata) { fail Error.Corrupt }
+        edit_catalog_rows(mut s.pager, delta.edits.view_of(), mut s.tree)?
+        let next = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+        ss_bump_cookie(mut s.pager)?
+        next.epoch = s.pager.schema_epoch
+        advance_layout(mut s)?
+        s.catalog = .Some(move next)
+        s.facts.current = .Unavailable
+    }
+    reset_work_to(mut s.pager.work, mut s.work, floor)
+    if changed is .Err(e) { cancel_statement(mut s, boundary)?; fail e }
+    accept_statement(mut s, boundary)?
+}

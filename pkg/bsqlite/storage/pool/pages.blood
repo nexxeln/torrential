@@ -1,0 +1,659 @@
+/// `bsqlite` private-slot tracking, `ScanPage`, and `edit_slab_page`.
+namespace bsqlite;
+
+/// Remember a slot that now holds a private frame, so the transaction's
+/// teardown visits only these. Past twice the pool's size (spill churn), the
+/// list is rebuilt from the frames that still hold private tags: amortized O(1).
+priv fn note_private(mut pool: BufferPool, slot: FrameId) {
+    if pool.private_slots.len() >= 2 * pool.frames.len() + 16 {
+        pool.private_slots.clear()
+        for i in 0..pool.frames.len() {
+            if pool.frames[i] is .Some(f) && f.tag.version is .Private { pool.private_slots.push(i.to_u32()) }
+        }
+    }
+    pool.private_slots.push(slot.raw)
+}
+
+priv fn load_bytes(mut pool: BufferPool, slot: FrameId, tag: Tag, stamp: Epoch, data: [u8]) -> Ticket fails { Error } {
+    if data.len != pool.geometry.size { fail Error.Corrupt }
+    pool.slabs[slot.raw].copy_from_slice(0, data, 0, data.len)
+    assign_frame(mut pool, slot, tag, stamp)?
+}
+
+/// Lower or raise the frame ceiling in place. Frames at or past a lower
+/// ceiling are evicted (a private version spills first), so every
+/// surviving ticket stays valid and no dirty page is lost.
+priv fn resize_pool(mut p: Pager, frames: u64) needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    if frames < 4 || frames > 32768 { fail Error.ResourceLimit }
+    let have = p.pool.frames.len()
+    if frames < have {
+        for i in frames..have { evict(mut p, std.arena.Ordinal.of(i))? }
+        p.pool.free -= have - frames
+        p.pool.frames.truncate(frames)
+        p.pool.slabs.truncate(frames)
+        if p.pool.hand.to_u64() >= frames { p.pool.hand = 0 }
+    }
+    p.pool.ceiling = frames.to_u32()
+    if p.pool.recent.len() != 0 { reset_ghosts(mut p.pool) }
+    memo_after_resize(mut p, frames < have)
+}
+
+priv fn require_edit(p: Pager) fails { Error } {
+    let .Closed(lease, snap) = p.proof else { fail Error.Corrupt }
+    if !(p.phase is .Editing) || p.edits.live is .None || lease != p.lease.id || snap != p.snap.id {
+        fail Error.Corrupt
+    }
+}
+
+/// The source borrow ends before eviction. Only a clean tag with durable
+/// backing may be stolen at capacity. A private predecessor must spill.
+priv fn fork_frame(mut p: Pager, from: Ticket, version: VersionId) -> Ticket needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    require_current(p.pool, from)?
+    let tag = Tag { page: from.tag.page, version: .Private(version) }
+    if version.raw == 0 || resident(p.pool, tag) is .Some { fail Error.Corrupt }
+    let stamp = tick(mut p.clock)?
+    if !(from.tag.version is .Private) && p.pool.frames.len() == p.pool.ceiling.to_u64() && vacancy(p.pool) is .None {
+        if p.lease.scope is .PrivateVolume && p.pool.memory_dirty_count != 0 {
+            match p.pool.frames[from.slot.raw] {
+                .Some(sf) => if sf.memory_dirty { flush_memory_frame(mut p, from.slot)? },
+                .None => (),
+            }
+        }
+        invalidate(mut p.pool, from.tag)
+        return assign_frame(mut p.pool, from.slot, tag, stamp)?
+    }
+    // One copy: the page goes to the fork buffer before eviction can touch
+    // its source, then that buffer becomes the reserved frame's slab.
+    p.io.fork.clear()
+    p.io.fork.push_bytes(frame_view(p.pool, from)?)
+    let slot = reserve_frame(mut p)?
+    std.mem.swap(mut p.pool.slabs[slot.raw], mut p.io.fork)
+    assign_frame(mut p.pool, slot, tag, stamp)?
+}
+
+priv fn fault_private(mut p: Pager, tag: Tag, v: VersionId) -> Ticket needs { std.sys.Fs } fails { Error } {
+    let node = get_version(mut p.work, v)?
+    if node.page != tag.page { fail Error.Corrupt }
+    let .Spilled(body) = node.body else { fail Error.Corrupt }
+    p.io.proof_run = .None
+    read_body(mut p.work, body, tag.page, p.pool.geometry.size, mut p.io.read)?
+    let slot = reserve_frame(mut p)?
+    let stamp = tick(mut p.clock)?
+    let hit = load_bytes(mut p.pool, slot, tag, stamp, p.io.read.view_of())?
+    node.body = .Resident(.Some(body))
+    put_version(mut p.work, v, node)?
+    hit
+}
+
+// A contiguous physical read can include inter-frame headers, but never
+// more than one origin. Resolve every prospective member before extending.
+@derive(Copy)
+priv struct Lookahead { priv direction: i32, priv pages: u64 }
+
+priv fn lookahead(pool: BufferPool, id: PageId, hint: ReadHint) -> Lookahead {
+    let single = Lookahead { direction: 0, pages: 1 }
+    // A point lookup never speculates: a neighbour would evict a live leaf.
+    if hint is .Branch || hint is .ProofStream || hint is .Seek { return single }
+    let (edge, old, width) = match pool.prior {
+        .Start => return single
+        .Last(last) => (last, 0i32, 1u32)
+        .Run(last, dir, count) => (last, dir, count)
+    }
+    let gap = id.raw.to_i64() - edge.raw.to_i64()
+    if gap == 0 || gap < -2 || gap > 2 { return single }
+    let dir = gap.to_i32()
+    if old != 0 && (old < 0) != (dir < 0) { return single }
+    let limit = WINDOW_BYTES / pool.geometry.size
+    if hint is .Chain(step, wanted) {
+        if wanted == 0 || (step != 0 && (step < 0) != (dir < 0)) { return single }
+        if step == 2 || step == -2 { dir = step }
+        let links = 1 + (wanted - 1) / (pool.geometry.usable - 4)
+        limit = std.num.min(limit, if dir == 2 || dir == -2 { 2 * links - 1 } else { links })
+    }
+    if dir == 2 || dir == -2 { limit = std.num.min(limit, CHAIN_WINDOW_BYTES / pool.geometry.size) }
+    let n = std.num.min(pool.ceiling.to_u64(), std.num.min(limit, width.to_u64() * 4))
+    Lookahead { direction: dir, pages: std.num.max(1, n) }
+}
+
+priv fn source_stride(g: Geometry, tag: Tag) -> u64 {
+    match tag.version {
+        .Hot(_, _) => g.size + 8
+        .Wal(_, _) => g.size + WAL_FRAME_HEADER_LEN
+        _ => g.size
+    }
+}
+
+// Committed reads use bounded u64 arithmetic. A gap, including the lock
+// page, ends a run; no physical seek may bridge that gap.
+priv fn adjacent(g: Geometry, t: Tag, back: bool, k: u64) -> Option<Tag> {
+    if k == 0 { return .Some(t) }
+    let n = t.page.raw.to_u64()
+    if k > WINDOW_BYTES / g.size || (back && k >= n) || (!back && k > MAX_DB_PAGES - n) { return .None }
+    let pg = if back { n - k } else { n + k }
+    if pg == lock_page(g) { return .None }
+    let v: VersionKey = match t.version {
+        .Main(e) => .Main(e)
+        .Wal(e, f) => {
+            let frame = f.raw.to_u64()
+            if (back && frame <= k) || (!back && k > MAX_DB_PAGES - frame) { return .None }
+            let pos = if back { frame - k } else { frame + k }
+            VersionKey.Wal(e, WalFrame { raw: pos.to_u32() })
+        }
+        .Hot(e, off) => {
+            let delta = k * source_stride(g, t)
+            if off > std.sys.MAX_FILE_LEN || (back && off <= delta) || (!back && delta > std.sys.MAX_FILE_LEN - off) {
+                return .None
+            }
+            VersionKey.Hot(e, if back { off - delta } else { off + delta })
+        }
+        _ => return .None
+    }
+    .Some(Tag { page: PageId { raw: pg.to_u32() }, version: v })
+}
+
+priv fn read_run(mut p: Pager, tag: Tag, at: VisibilityAt, ahead: Lookahead) -> ProofRun needs { std.sys.Fs } fails { Error } {
+    p.io.proof_run = .None
+    let g = p.pool.geometry
+    let stride = source_stride(g, tag)
+    let limit = std.num.min(ahead.pages, 1 + (WINDOW_BYTES - g.size) / stride)
+    let back = ahead.direction < 0
+    let first = tag
+    let count = 1u64
+    while count < limit {
+        let .Some(next) = adjacent(g, tag, back, count) else { break }
+        if next.page.raw.to_u64() > visible_count(p, at) { break }
+        let origin = source_of(mut p, next.page, at)?
+        if tag_for(p, next.page, origin)? != next { break }
+        if back { first = next }
+        count += 1
+    }
+    let len = (count - 1) * stride + g.size
+    if first.version is .Virtual {
+        let stamp = tick(mut p.clock)?
+        if first.page.raw != 1 || count != 1 { fail Error.Corrupt }
+        make_virtual_page(p.snap.head, mut p.io.read)?
+        return ProofRun { first, offset: 0, stride: stride.to_u32(), count: count.to_u32(), stamp }
+    }
+    let stored = stored_at(p, first)?
+    if stored.file is .None && p.pool.memory_dirty_count != 0 { flush_memory(mut p)? }
+    let stamp = tick(mut p.clock)?
+    if len > std.u64.MAX - p.bytes_read { fail Error.ResourceLimit }
+    read_stored(p.memory, stored, len, mut p.io.read)?
+    p.bytes_read += len
+    if !(p.lease.guard is .Private && (p.phase is .Editing | .Armed || (is_rollback_dynamic(p) && !(p.main_lock is .None)))) { check_read_lease(p)? }
+    ProofRun { first, offset: stored.offset, stride: stride.to_u32(), count: count.to_u32(), stamp }
+}
+
+/// A stored committed version: a byte offset into a private volume's
+/// memory (no file) or into an open descriptor.
+@derive(Copy)
+priv struct Stored { priv file: Option<FileRef>, priv offset: u64 }
+
+// The descriptor and byte offset of a stored committed version. The open
+// descriptor keeps its identity; unpinned fills recheck the lease after a read.
+priv fn stored_at(p: Pager, tag: Tag) -> Stored fails { Error } {
+    let g = p.pool.geometry
+    if p.lease.scope is .PrivateVolume && tag.version is .Main {
+        return Stored { file: .None, offset: page_offset(g, tag.page)? }
+    }
+    let (slot, offset): (Option<FileRef>, u64) = match tag.version {
+        .Main(_) => (p.files.main, page_offset(g, tag.page)?)
+        .Hot(_, off) => (p.files.journal, off)
+        .Wal(_, frame) => (p.files.wal, frame_offset(g, frame)? + WAL_FRAME_HEADER_LEN)
+        _ => fail Error.Corrupt
+    }
+    if slot is .None { fail Error.Io }
+    Stored { file: slot, offset }
+}
+
+/// Replace `dst` with `len` stored bytes.
+priv fn read_stored(memory: MemoryBase, at: Stored, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    match at.file {
+        .Some(file) => read_slot(file, at.offset, len, mut dst)?,
+        .None => memory.read(at.offset, len, mut dst)?,
+    }
+}
+
+priv fn fill_single_into(mut p: Pager, slot: FrameId, tag: Tag, at: Stored, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
+    if at.file is .None && p.pool.memory_dirty_count != 0 { flush_memory(mut p)? }
+    let size = p.pool.geometry.size
+    try { read_stored(p.memory, at, size, mut p.pool.slabs[slot.raw])? } catch {
+        e => { p.pool.slabs[slot.raw].resize(size, 0); fail e }
+    }
+    p.bytes_read += size
+    if !(p.lease.guard is .Private && (p.phase is .Editing | .Armed || (is_rollback_dynamic(p) && !(p.main_lock is .None)))) { check_read_lease(p)? }
+    if !(hint is .Branch) { p.pool.prior = .Last(tag.page) }
+    let stamp = tick(mut p.clock)?
+    let hit = assign_frame(mut p.pool, slot, tag, stamp)?
+    touch_frame(mut p.pool, slot, hint)
+    hit
+}
+
+/// One committed page, read into the buffer of the frame it will occupy.
+/// A failed read or lease check leaves that frame vacant.
+priv fn fill_single(mut p: Pager, tag: Tag, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
+    p.io.proof_run = .None
+    let at = stored_at(p, tag)?
+    if p.pool.geometry.size > std.u64.MAX - p.bytes_read { fail Error.ResourceLimit }
+    let slot = reserve_frame(mut p)?
+    fill_single_into(mut p, slot, tag, at, hint)?
+}
+
+/// Reserve a vacant or newly grown frame without evicting any resident page.
+priv fn spare_slot(mut pool: BufferPool) -> Option<FrameId> fails { Error } {
+    if vacancy(pool) is .Some(free) { return .Some(free) }
+    if pool.frames.len() < pool.ceiling.to_u64() { return .Some(grow_pool(mut pool)?) }
+    .None
+}
+
+/// Choose a frame for a committed scan miss. Uses any spare slot first; when
+/// full, leaves resident pages untouched on first touch and admits only pages
+/// that repeat in `pool.recent` (never while private dirty frames are live, so
+/// scans cannot force spill I/O).
+priv fn scan_slot(mut p: Pager, page: PageId) -> Option<FrameId> needs { std.sys.Fs } fails { Error } {
+    if spare_slot(mut p.pool)? is .Some(slot) { return .Some(slot) }
+    if p.edits.heads.count != 0 || p.pool.private_slots.len() != 0 || p.pool.recent.len() == 0 { return .None }
+    let j = page.raw.to_u64() & (p.pool.recent.len() - 1)
+    match p.pool.recent[j] {
+        .Some(seen) => if seen.raw == page.raw { return .Some(reserve_frame(mut p)?) }
+        .None => ()
+    }
+    p.pool.recent[j] = .Some(page)
+    .None
+}
+
+priv fn note_scan_hit(mut p: Pager, edit_hit: bool, gen: u64, t: Ticket) {
+    if edit_hit { edit_memo_note(mut p, t) }
+    else if gen != 0 { memo_note(mut p, gen, t) }
+}
+
+priv fn admit_scan_span(mut p: Pager, tag: Tag, span: std.bytes.Span, edit_hit: bool, gen: u64) -> ScanPage needs { std.sys.Fs } fails { Error } {
+    let .Some(slot) = scan_slot(mut p, tag.page)? else { return .Window(span) }
+    let stamp = tick(mut p.clock)?
+    let hit = load_bytes(mut p.pool, slot, tag, stamp, p.io.read.view_span(span))?
+    touch_frame(mut p.pool, slot, .Scan)
+    note_scan_hit(mut p, edit_hit, gen, hit)
+    .Pooled(hit)
+}
+
+priv fn scan_read_run(mut p: Pager, tag: Tag, ahead: Lookahead) -> std.bytes.Span needs { std.sys.Fs } fails { Error } {
+    let run = read_run(mut p, tag, .Current, ahead)?
+    remember_run(mut p.pool, tag, ahead, run.count)?
+    let .Some(span) = window_span(p, run, tag) else { fail Error.Corrupt }
+    p.io.proof_run = .Some(run)
+    span
+}
+
+/// A scanned page, borrowed from a pool frame or the read-ahead window.
+@derive(Copy)
+priv enum ScanPage { Pooled(Ticket), Window(std.bytes.Span) }
+
+priv fn scan_into(mut p: Pager, id: PageId, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let page: ScanPage = scan_page(mut p, id)?
+    out.push_bytes(scan_view(p, page)?)
+}
+
+priv fn scan_view(p: Pager, page: ScanPage) -> [u8] from { p } fails { Error } {
+    match page {
+        .Pooled(t) => page_view(p, t)?
+        .Window(span) => p.io.read.view_span(span)
+    }
+}
+
+/// Resolve each scan request (including private versions). Committed misses
+/// populate spare pool slots with `.Stream` heat and, when the pool is full
+/// with no live private frames, admit only pages that repeat in `pool.recent`
+/// so repeated scans hit the buffer pool while one-shot scans spare a hot
+/// working set. Unadmitted misses borrow the shared read-ahead window until a
+/// physical refill or private fault retires it.
+priv fn scan_page(mut p: Pager, id: PageId) -> ScanPage needs { std.sys.Fs } fails { Error } {
+    if id.raw == 0 || id.raw.to_u64() > page_count(p) { fail Error.Truncated }
+    let gen = 0u64
+    let edit_hit = p.edits.heads.count != 0
+    if edit_hit {
+        if p.fast_paths && p.phase is .Editing {
+            if edit_memo_fetch(mut p, id.raw, .Scan)? is .Some(t) { return .Pooled(t) }
+        }
+    } else {
+        gen = memo_gen(mut p)
+        if memo_fetch(mut p, id.raw, gen, .Scan)? is .Some(t) { return .Pooled(t) }
+    }
+    if p.phase is .Poisoned { fail Error.Io }
+    let tag = resolve_tag(mut p, id, .Current)?
+    count_request(mut p)?
+    if resident(p.pool, tag) is .Some(t) {
+        touch_frame(mut p.pool, t.slot, .Scan)
+        note_scan_hit(mut p, edit_hit, gen, t)
+        return .Pooled(t)
+    }
+    if tag.version is .Private || p.proof is .Checking {
+        return .Pooled(fill_resolved(mut p, tag, .Current, .Scan)?)
+    }
+    if p.io.proof_run is .Some(run) && window_span(p, run, tag) is .Some(span) {
+        return admit_scan_span(mut p, tag, span, edit_hit, gen)?
+    }
+    let ahead = lookahead(p.pool, id, .Scan)
+    // Readers have no writer proof window to reuse. Limit read-ahead to
+    // 32 KiB, or one page for larger geometries.
+    if p.lease.access is .Reader {
+        ahead.pages = std.num.min(ahead.pages, std.num.max(1, CHAIN_WINDOW_BYTES / p.pool.geometry.size))
+    }
+    if ahead.pages == 1 && !(tag.version is .Virtual) {
+        p.io.proof_run = .None
+        let at = stored_at(p, tag)?
+        if p.pool.geometry.size > std.u64.MAX - p.bytes_read { fail Error.ResourceLimit }
+        if scan_slot(mut p, id)? is .Some(slot) {
+            let hit = fill_single_into(mut p, slot, tag, at, .Scan)?
+            note_scan_hit(mut p, edit_hit, gen, hit)
+            return .Pooled(hit)
+        }
+        return .Window(scan_read_run(mut p, tag, ahead)?)
+    }
+    let span = scan_read_run(mut p, tag, ahead)?
+    admit_scan_span(mut p, tag, span, edit_hit, gen)?
+}
+
+priv fn remember_run(mut pool: BufferPool, tag: Tag, ahead: Lookahead, count: u32) fails { Error } {
+    let .Some(edge) = adjacent(pool.geometry, tag, ahead.direction < 0, count.to_u64() - 1) else { fail Error.Corrupt }
+    pool.prior = if count == 1 { .Last(tag.page) } else { .Run(edge.page, ahead.direction, count) }
+}
+
+priv fn fill_resolved(mut p: Pager, tag: Tag, at: VisibilityAt, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
+    if tag.version is .Private(v) {
+        return try { fault_private(mut p, tag, v)? } catch { e => { p.phase = .Poisoned; fail e } }
+    }
+    let ahead = if p.proof is .Checking { Lookahead { direction: 0, pages: 1 } }
+        else { lookahead(p.pool, tag.page, hint) }
+    if ahead.pages == 1 && !(tag.version is .Virtual) { return fill_single(mut p, tag, hint)? }
+    let run = read_run(mut p, tag, at, ahead)?
+    let g = p.pool.geometry
+    let n = run.count.to_u64()
+    let back = ahead.direction < 0
+    if !(hint is .Branch) {
+        remember_run(mut p.pool, tag, ahead, run.count)?
+    }
+    // Install the demanded page last. A speculative insertion must never
+    // hand the caller an already evicted ticket, even with just four frames.
+    for j in 0..n {
+        let k = if back { j } else { n - 1 - j }
+        let .Some(next) = adjacent(g, run.first, false, k) else { fail Error.Corrupt }
+        if resident(p.pool, next) is .Some { continue }
+        let off = k * run.stride.to_u64()
+        let slot = reserve_frame(mut p)?
+        let stamp = tick(mut p.clock)?
+        let hit = load_bytes(mut p.pool, slot, next, stamp, p.io.read.view_range(off, off + g.size))?
+        if next == tag {
+            touch_frame(mut p.pool, slot, hint)
+            return hit
+        }
+    }
+    fail Error.Corrupt
+}
+
+priv fn fill(mut p: Pager, tag: Tag, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
+    let src = resolve(mut p, tag.page, .Current)?
+    if tag_for(p, tag.page, src)? != tag || resident(p.pool, tag) is .Some { fail Error.Corrupt }
+    fill_resolved(mut p, tag, .Current, hint)?
+}
+
+priv fn proof_ready(p: Pager) -> bool {
+    p.proof is .Checking && p.phase is .Snapshot && writer_access(p.lease.access) &&
+        p.edits.live is .None && p.edits.heads.count == 0
+}
+
+priv fn window_span(p: Pager, run: ProofRun, tag: Tag) -> Option<std.bytes.Span> {
+    let g = p.pool.geometry
+    if tag.page.raw < run.first.page.raw || run.stride.to_u64() != source_stride(g, tag) { return .None }
+    let index = tag.page.raw - run.first.page.raw
+    if index >= run.count || adjacent(g, run.first, false, index.to_u64()) != .Some(tag) { return .None }
+    let start = run.stride.to_u64() * index.to_u64()
+    if start > WINDOW_BYTES - g.size || start + g.size > p.io.read.len() { return .None }
+    .Some(std.bytes.Span { off: start.to_u32(), len: g.size.to_u32() })
+}
+
+/// Start with a full proof window. Adjacent misses continue the run in
+/// either direction; a jump (notably the next free trunk) reads just one
+/// page before growing again. read_run still resolves every prospective tag.
+priv fn proof_lookahead(p: Pager, id: PageId) -> Lookahead {
+    let size = p.pool.geometry.size
+    let .Some(old) = p.io.proof_run else {
+        return Lookahead { direction: 1, pages: WINDOW_BYTES / size }
+    }
+    let first = old.first.page.raw.to_i64()
+    let last = first + old.count.to_i64() - 1
+    let n = id.raw.to_i64()
+    let delta = if n < first { n - first } else { n - last }
+    if (first <= n && n <= last) || delta < -2 || delta > 2 {
+        return Lookahead { direction: 0, pages: 1 }
+    }
+    let limit = if delta == -2 || delta == 2 { CHAIN_WINDOW_BYTES } else { WINDOW_BYTES }
+    let grow = std.num.min(limit / size, 4 * old.count.to_u64())
+    Lookahead { direction: delta.to_i32(), pages: std.num.max(1, grow) }
+}
+
+/// This handle never pins a slab. A new run retires it before the first
+/// read, including a failed read. Proof never warms a one-shot leaf.
+priv fn proof_page(mut p: Pager, id: PageId) -> ProofPage needs { std.sys.Fs } fails { Error } {
+    if !proof_ready(p) { fail Error.Corrupt }
+    p.observed.visits += 1
+    errdefer { p.io.proof_run = .None }
+    // The protected proof borrows one physical read across many pages.
+    // Resolve every logical owner, but check names at the read boundaries
+    // and at close_admission, rather than once per span of that same read.
+    let source = source_of(mut p, id, .Committed)?
+    let tag = requested(mut p, id, source)?
+    if resident(p.pool, tag) is .Some(t) { return .Pooled(t) }
+    if p.io.proof_run is .Some(r) && window_span(p, r, tag) is .Some(span) {
+        return .Window(tag, r.stamp, span)
+    }
+    let want = proof_lookahead(p, id)
+    check_lease(p)?
+    let run = read_run(mut p, tag, .Committed, want)?
+    let .Some(span) = window_span(p, run, tag) else { fail Error.Corrupt }
+    p.io.proof_run = .Some(run)
+    .Window(tag, run.stamp, span)
+}
+
+priv fn still_pinned(p: Pager, tag: Tag) -> bool {
+    if tag.page.raw.to_u64() > extent_pages(p.snap.head) { return false }
+    match tag.version {
+        .Virtual(e) => e == p.snap.id && (p.snap.base is .Virtual),
+        .Main(e) => e == p.snap.main_epoch,
+        .Hot(e, _) => e == p.snap.id && (p.snap.base is .Recovered),
+        .Wal(e, f) => {
+            let .Wal(log) = p.snap.base else { return false }
+            let .Some(gen) = log.generation else { return false }
+            e == gen.id && f.raw != 0 && f.raw <= log.committed.frames
+        }
+        .Private(_) => false
+    }
+}
+
+priv fn proof_view(p: Pager, hit: ProofPage) -> [u8] from { p } fails { Error } {
+    if !proof_ready(p) { fail Error.Corrupt }
+    match hit {
+        .Pooled(t) => {
+            if !still_pinned(p, t.tag) { fail Error.Corrupt }
+            page_view(p, t)?
+        }
+        .Window(tag, stamp, span) => {
+            let .Some(r) = p.io.proof_run else { fail Error.Corrupt }
+            if !still_pinned(p, tag) || r.stamp != stamp || window_span(p, r, tag) != .Some(span) { fail Error.Corrupt }
+            p.io.read.view_span(span)
+        }
+    }
+}
+
+priv fn checked_range(off: u64, len: u64, low: u64, end: u64) fails { Error } {
+    if off < low || off > end || len > end - off { fail Error.Corrupt }
+}
+
+priv fn check_op(op: Op, src_len: u64, low: u64, end: u64) fails { Error } {
+    match op {
+        .Copy(dst, start, n) => {
+            checked_range(dst.to_u64(), n.to_u64(), low, end)?
+            checked_range(start.to_u64(), n.to_u64(), 0, src_len)?
+        }
+        .Shift(dst, start, n) => {
+            checked_range(dst.to_u64(), n.to_u64(), low, end)?
+            checked_range(start.to_u64(), n.to_u64(), low, end)?
+        }
+        .Fill(dst, n, _) => checked_range(dst.to_u64(), n.to_u64(), low, end)?
+    }
+}
+
+@inline
+priv fn copy_patch_bytes(mut b: std.bytes.Bytes, at: u64, src: [u8], from: u64, n: u64) {
+    if n == 4 { b.put_u32_le(at, std.bytes.load_u32_le(src, from)) }
+    else if n == 8 { b.put_u64_le(at, std.bytes.load_u64_le(src, from)) }
+    else if n == 2 { b.put_u16_le(at, std.bytes.load_u16_le(src, from)) }
+    else if n == 1 { b.copy_from_slice(at, src, from, 1) }
+    else { b.copy_from_slice(at, src, from, n) }
+}
+
+priv fn run_fill(mut b: std.bytes.Bytes, at_in: u64, n: u64, x: u8) {
+    let at = at_in
+    let end = at + n
+    let word = x.to_u64() * 0x0101_0101_0101_0101
+    while at + 8 <= end {
+        b.put_u64_le(at, word)
+        at += 8
+    }
+    while at < end {
+        b.set(at, x)
+        at += 1
+    }
+}
+
+@inline
+priv fn run_op(mut b: std.bytes.Bytes, base: u64, op: Op, src: [u8]) {
+    match op {
+        .Copy(dst, start, n) => copy_patch_bytes(mut b, base + dst.to_u64(), src, start.to_u64(), n.to_u64())
+        .Shift(dst, start, n) => b.copy_within(base + dst.to_u64(), base + start.to_u64(), n.to_u64())
+        .Fill(dst, n, x) => run_fill(mut b, base + dst.to_u64(), n.to_u64(), x)
+    }
+}
+
+/// Validate the entire plan against the page, not just the slab. An
+/// invalid second operation cannot expose a partially executed first one.
+priv fn patch_page(mut p: Pager, move w: WriteTicket, patch: Patch) fails { Error } {
+    let WriteTicket { frame, version } = move w
+    errdefer { p.phase = .Poisoned }
+    require_edit(p)?
+    let f = require_private_frame(p.pool, frame, version)?
+    let (slab, base) = slab_address(p.pool.geometry, frame.slot)
+    let low = page_header_off(frame.tag.page.raw)
+    let end = p.pool.geometry.usable
+    let stamp = tick(mut p.clock)?
+    match patch {
+        .Replace(dst, bytes) => {
+            checked_range(dst.to_u64(), bytes.len, low, end)?
+            copy_patch_bytes(mut p.pool.slabs[slab.raw], base + dst.to_u64(), bytes, 0, bytes.len)
+        }
+        .Shift(dst, start, n) => {
+            let op = Op.Shift(dst, start, n)
+            check_op(op, 0, low, end)?
+            run_op(mut p.pool.slabs[slab.raw], base, op, b"")
+        }
+        .Fill(dst, n, x) => {
+            let op = Op.Fill(dst, n, x)
+            check_op(op, 0, low, end)?
+            run_op(mut p.pool.slabs[slab.raw], base, op, b"")
+        }
+        .Program(ops, src) => {
+            for op in ops { check_op(op, src.len, low, end)? }
+            if ops.len == 1 {
+                run_op(mut p.pool.slabs[slab.raw], base, ops[0], src)
+            } else if ops.len > 1 {
+                if p.pool.slabs[slab.raw].len() < base + end { fail Error.Corrupt }
+                let buf = std.mem.replace(mut p.pool.slabs[slab.raw], std.bytes.Bytes.new())
+                for op in ops { run_op(mut buf, base, op, src) }
+                let _ = std.mem.replace(mut p.pool.slabs[slab.raw], move buf)
+            }
+        }
+    }
+    f.layout = .Unchecked
+    f.layout_local = false
+    f.content = stamp
+    p.pool.frames[frame.slot.raw] = .Some(f)
+    p.mutation = stamp
+}
+
+/// Check whether ticket t still names id's live top-level private frame;
+/// returns the slab slot index (>= 0) or -1 without mutating p.
+@inline(always)
+priv fn private_known_slot(p: Pager, id: PageId, t: Ticket) -> i64 {
+    if !(p.phase is .Editing) || id.raw == 0u32 || id.raw.to_u64() > MAX_DB_PAGES || t.tag.page.raw != id.raw { return -1i64 }
+    let .Closed(lease, snap) = p.proof else { return -1i64 }
+    if lease != p.lease.id || snap != p.snap.id || !valid_geometry(p.pool.geometry) { return -1i64 }
+    let .Some(live) = p.edits.live else { return -1i64 }
+    if live.extent is .Virtual || id.raw.to_u64() > extent_pages(live) || is_lock_page(p.pool.geometry, id.raw.to_u64()) { return -1i64 }
+    let nlev = p.edits.levels.len()
+    if nlev == 0u64 { return -1i64 }
+    let .Private(v) = t.tag.version else { return -1i64 }
+    let sidx = t.slot.raw.to_u64()
+    if sidx >= p.pool.frames.len() || v.raw == 0u64 || v.raw > p.work.limits.hot_versions.to_u64() || v.raw > p.work.nodes.len() { return -1i64 }
+    let .Some(f0) = p.pool.frames[sidx] else { return -1i64 }
+    if f0.incarnation.raw != t.incarnation.raw || f0.content.raw != t.content.raw || f0.tag.page.raw != id.raw || !is_private_version(f0.tag.version, v) { return -1i64 }
+    let .Live(node) = p.work.nodes[v.raw - 1u64] else { return -1i64 }
+    if node.page.raw != id.raw || node.owner.raw != (nlev - 1u64).to_u32() { return -1i64 }
+    sidx.to_i64()
+}
+
+/// Advance the pager clock (matching writable_known + edit_slab_page) and
+/// finalize the frame header after an in-place edit on a claimed private slot.
+@inline(always)
+priv fn commit_private_slot(mut p: Pager, sidx: u64, t: Ticket, stamp: Epoch) -> Ticket fails { Error } {
+    if sidx >= p.pool.frames.len() { fail Error.Corrupt }
+    let .Some(f0) = p.pool.frames[sidx] else { fail Error.Corrupt }
+    if t.tag.version is .Private(v) { clear_proven_changed(mut p.work, v) }
+    let f = f0
+    f.layout = .Unchecked
+    f.layout_local = false
+    f.content = stamp
+    p.pool.frames[sidx] = .Some(f)
+    p.mutation = stamp
+    Ticket { slot: t.slot, tag: t.tag, incarnation: t.incarnation, content: stamp }
+}
+
+/// Apply a pre-validated local B-tree edit directly onto a private frame's
+/// slab through patch_page's write-barrier checks and stamping, returning the
+/// ticket at the new content stamp.
+priv fn edit_slab_page(mut p: Pager, move w: WriteTicket, id: PageId, op: SlabOp, cell: [u8]) -> Ticket fails { Error } {
+    let WriteTicket { frame, version } = move w
+    errdefer { p.phase = .Poisoned }
+    require_edit(p)?
+    if frame.tag.page.raw != id.raw { fail Error.Corrupt }
+    let f = require_private_frame(p.pool, frame, version)?
+    let (slab, base) = slab_address(p.pool.geometry, frame.slot)
+    let stamp = tick(mut p.clock)?
+    let low = page_header_off(id.raw)
+    let usable = p.pool.geometry.usable
+    match op {
+        .Append(at, gap, count, rowid) => slab_append_leaf(mut p.pool.slabs[slab.raw], base, low, usable, at, gap, count, rowid, cell)?
+        .Remove(node, slot, fp) => slab_remove(mut p.pool.slabs[slab.raw], base, low, usable, ne_width(node.kind), node.count.to_u64(), slot.to_u64(), fp)?
+        .InsertGap(at, width, count, slot, cell_len, src) => slab_insert_gap(mut p.pool.slabs[slab.raw], base, low, usable, at, width, count, slot, cell_len, src, cell)?
+        .Local(_, _, begin, true, _, src) => {
+            let cell_len = cell_src_len(src, cell)
+            let nbyte = std.num.max(4u64, cell_len)
+            if cell.len == 0 || base + usable > p.pool.slabs[slab.raw].len() || low >= usable || begin < low || nbyte > usable || begin > usable - nbyte {
+                fail Error.Corrupt
+            }
+            slab_write_cell(mut p.pool.slabs[slab.raw], base, begin, src, cell, cell_len)
+        }
+        .Local(_, _, _, false, _, _) => {
+            let io = SlabBytes { bytes: std.mem.replace(mut p.pool.slabs[slab.raw], std.bytes.Bytes.new()), base }
+            let ran = try slab_apply(mut io, low, usable, op, cell)
+            let _ = std.mem.replace(mut p.pool.slabs[slab.raw], move io.bytes)
+            if ran is .Err(e) { fail e }
+        }
+    }
+    f.layout = .Unchecked
+    f.layout_local = false
+    f.content = stamp
+    p.pool.frames[frame.slot.raw] = .Some(f)
+    p.mutation = stamp
+    Ticket { slot: frame.slot, tag: frame.tag, incarnation: frame.incarnation, content: stamp }
+}

@@ -1,0 +1,100 @@
+namespace bsqlite
+
+/// Stored views and unused WITH bodies still require a complete parse,
+/// including nested SELECTs. Only the latter can refer to bind slots.
+@derive(Copy)
+priv enum SyntaxSource { Stored, Direct([OwnedVal]), Prepared([SlotUse]) }
+
+priv fn check_read_tree(sql: str, base: Option<u64>, source: SyntaxSource, depth: u64, mut statements: u64) fails { Error } {
+    if depth > 16 || statements >= 128 { fail Error.ResourceLimit }
+    statements += 1
+    let q = match source {
+        .Stored => read_syntax(sql, [], .Some(SlotSource { uses: [], base: .None }), .StoredRead)?,
+        .Direct(params) => parse_bound(sql, params)?,
+        .Prepared(uses) => parse_read(sql, [], .Some(SlotSource { uses, base }))?,
+    }
+    for cte in q.ctes { check_read_tree(cte.sql, cte.base, source, depth + 1, mut statements)? }
+    for sub in q.subqueries { check_read_tree(sub.sql, sub.base, source, depth + 1, mut statements)? }
+    for arm in q.arms { check_read_tree(arm.sql, arm.base, source, depth + 1, mut statements)? }
+    for src in q.sources {
+        if src.sql.len > 0 { check_read_tree(src.sql, src.base, source, depth + 1, mut statements)? }
+    }
+}
+
+priv fn object_name(mut d: Ddl) -> Token fails { Error } {
+    let q = ddl_qualified(mut d)?
+    if q.schema is .Some(s) && !name_eq(span_text(d.b, s), "main") { fail Error.Unsupported }
+    q.name
+}
+
+priv fn bind_view(sql: str) -> CommonTable fails { Error } {
+    if sql.len > 1_048_576 { fail Error.Unsupported }
+    let d = Ddl { b: sql, at: 0 }
+    d.expect("CREATE")?
+    d.expect("VIEW")?
+    ddl_if_clause(mut d, true)?
+    let token = object_name(mut d)?
+    let name = span_text(sql, token)
+    ddl_reserved(name, token.off)?
+    let columns: Vec<str> = []
+    if d.punct('(') {
+        let _ = d.take()
+        loop {
+            let tok = d.take_name()?
+            if columns.len() >= 2000 { fail Error.ResourceLimit }
+            columns.push(span_text(sql, tok))
+            if !d.punct(',') { break }
+            let _ = d.take()
+        }
+        if !d.punct(')') { fail Error.Sql { at: d.peek().off } }
+        let _ = d.take()
+    }
+    d.expect("AS")?
+    let extent = sql_extent(sql, d.at)?
+    ddl_finish(sql, extent.end)?
+    let body = ddl_slice(sql, d.at, extent.end)?
+    let statements = 0u64
+    check_read_tree(body, .None, .Stored, 0, mut statements)?
+    CommonTable { name, columns, sql: body, definition: sql.clone(), body_at: d.at.to_u32() }
+}
+
+priv fn plan_view(cat: Catalog, rows: [SchemaLine], sql: str) -> SchemaDelta fails { Error } {
+    let d = Ddl { b: sql, at: 0 }
+    let create = d.accept("CREATE")
+    if !create { d.expect("DROP")? }
+    d.expect("VIEW")?
+    let optional = d.is_word("IF")
+    ddl_if_clause(mut d, create)?
+    let token = object_name(mut d)?
+    let name = span_text(sql, token)
+    let delta = SchemaDelta { stamp: cat.epoch, edits: [], rewrite: .Metadata }
+    let table = cat.schema.table_index(name)
+    let view = cat.schema.view_index(name)
+    if create {
+        let _ = bind_view(sql)?
+        let fts = cat.schema.fts_index(name)
+        let same = if table is .Some { table } else if view is .Some { view } else { fts }
+        if ss_index_of(cat, name) is .Some || (!optional && same is .Some) { fail Error.Sql { at: token.off } }
+        if same is .Some { return delta }
+        let extent = sql_extent(sql, d.at)?
+        let canonical = ddl_canonical("CREATE VIEW ", raw_text(sql, token), d.b[tok_after(token)..extent.end])?
+        delta.edits.push(.Insert(SchemaLine {
+            id: new_object(rows)?, kind: "view", name: name.clone(), owner: name.clone(), root: 0, sql: .Some(move canonical),
+        }))
+    } else {
+        ddl_finish(sql, d.at)?
+        if table is .Some || cat.schema.fts_index(name) is .Some { fail Error.Sql { at: token.off } }
+        if view is .None {
+            if optional { return delta }
+            fail Error.NotFound
+        }
+        for row in rows {
+            if name_eq(row.kind, "view") && name_eq(row.name, name) { delta.edits.push(.Remove(row.id)) }
+        }
+        if delta.edits.len() != 1 { fail Error.Corrupt }
+        for row in rows {
+            if name_eq(row.kind, "trigger") && name_eq(row.owner, name) { delta.edits.push(.Remove(row.id)) }
+        }
+    }
+    delta
+}

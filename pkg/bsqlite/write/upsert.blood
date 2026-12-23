@@ -1,0 +1,677 @@
+namespace bsqlite
+
+// A conflict target is a tree identity, not an index name or a predicate
+// to re-evaluate on the conflicting row. A missing identity is the final
+// catch-all clause only.
+priv enum UpsertEffect { Nothing, Assign(Vec<Target>, BoundTerms, Option<ExprId>) }
+priv struct UpsertArm {
+    priv unique: Option<TreeId>,
+    priv effect: UpsertEffect,
+    priv mentioned: Vec<str>,
+    priv indexes: Vec<TreeId> = [],
+    priv touches_pk: bool = false,
+    priv fast_terms: bool = false,
+}
+priv struct UpsertPlan { priv arms: Vec<UpsertArm>, priv order: Vec<TreeId>, priv reads_proposed_rowid: bool = false }
+priv struct UniqueHit { priv tree: TreeId, priv victim: SavedKey }
+priv enum UpsertChoice { Insert, Ignore, Update(WriteRow) }
+
+priv const UPSERT_ROW_CACHE_CAP: u64 = 4096
+
+@derive(Copy, Eq)
+priv enum RegisterSide { Target, Proposed, Old, New }
+@derive(Copy)
+priv struct RegisterRead { priv side: RegisterSide, priv target: Target }
+priv struct BoundTerms {
+    priv arena: Query, priv roots: Vec<ExprId>, priv reads: Vec<RegisterRead>,
+    priv affinities: Vec<Affinity>, priv rowid_alias: Option<u32>,
+}
+
+priv fn upsert_bytes(plan: UpsertPlan) -> u64 {
+    let n = plan.arms.len() * 1024 + plan.order.len() * 4
+    for arm in plan.arms {
+        n += arm.indexes.len() * 4
+        for name in arm.mentioned { n += name.len + 32 }
+        if arm.effect is .Assign(targets, terms, _) {
+            n += ss_query_bytes(terms.arena) + targets.len() * 16 + terms.reads.len() * 24
+            n += terms.arena.operands.len() * 8 + terms.arena.args.len() * 4
+            for src in terms.arena.sources { n += src.name.len }
+        }
+    }
+    n
+}
+
+priv fn tail_slots(src: Option<SlotSource>, stop: u64, ret: u64) -> SlotPlan {
+    let plan = SlotPlan { count: 0, uses: [] }
+    if src is .Some(s) {
+        for site in s.uses {
+            if site.at >= stop && site.at < ret {
+                plan.uses.push(SlotUse { at: site.at - stop, end: site.end - stop, slot: site.slot })
+                if site.slot.raw >= plan.count { plan.count = site.slot.raw + 1 }
+            }
+        }
+    }
+    plan
+}
+
+/// In INSERT SELECT, a trailing FROM term still permits an ON join
+/// constraint. SQLite shifts ON rather than reducing to an upsert.
+priv fn ambiguous_join(b: [u8]) -> bool {
+    let t = lex_at(b, 0)
+    let depth = 0u64
+    let open = false
+    while t.kind != TK_END && t.kind != TK_BAD {
+        if tok_punct(b, t, '(') { depth += 1 }
+        else if tok_punct(b, t, ')') && depth > 0 { depth -= 1 }
+        else if depth == 0 && t.kind == TK_IDENT {
+            if tok_is(b, t, "FROM") || tok_is(b, t, "JOIN") { open = true }
+            if tok_is(b, t, "SELECT") || tok_is(b, t, "WHERE") || tok_is(b, t, "GROUP") ||
+                tok_is(b, t, "ORDER") || tok_is(b, t, "LIMIT") || tok_is(b, t, "HAVING") ||
+                tok_is(b, t, "ON") || tok_is(b, t, "USING") { open = false }
+            else if tok_is(b, t, "WINDOW") {
+                let t1 = lex_at(b, tok_after(t))
+                let t2 = lex_at(b, tok_after(t1))
+                let t3 = lex_at(b, tok_after(t2))
+                if is_win_name_token(b, t1) && tok_is(b, t2, "AS") && tok_punct(b, t3, '(') { open = false }
+            }
+        }
+        t = lex_at(b, tok_after(t))
+    }
+    open
+}
+
+/// A rowid table checks its integer key first. Secondary UNIQUE indexes
+/// are linked newest first. The clustered primary occupies its original
+/// declaration position even though it has no sqlite_schema index row.
+priv fn unique_order(cat: Catalog, table: TableId) -> Vec<TreeId> {
+    let rules = cat.tables[table.raw]
+    let ids: Vec<TreeId> = []
+    let t = cat.schema.tables[table.raw]
+    let cluster: Option<u64> = if t.cluster is .Some(k) { k.number } else { .None }
+    if !t.without_rowid { ids.push(rules.primary) }
+    let remaining = rules.secondaries.len()
+    while remaining > 0 {
+        if t.without_rowid && cluster == .Some(remaining + 1) { ids.push(rules.primary) }
+        remaining -= 1
+        let id = rules.secondaries[remaining]
+        if cat.trees[id.raw].unique is .Terms { ids.push(id) }
+    }
+    if t.without_rowid && (cluster is .None || cluster == .Some(1)) { ids.push(rules.primary) }
+    ids
+}
+
+priv fn str_bytes_same(a: str, b: str) -> bool { a == b }
+
+priv fn owned_same(a: OwnedVal, b: OwnedVal) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            _ => false,
+        },
+        .Real(x) => match b {
+            .Real(y) => std.f64.to_bits(x) == std.f64.to_bits(y),
+            _ => false,
+        },
+        .Text(x) => match b {
+            .Text(y) => std.bytes.eq(x.view_of(), y.view_of()),
+            _ => false,
+        },
+        .Blob(x) => match b {
+            .Blob(y) => std.bytes.eq(x.view_of(), y.view_of()),
+            _ => false,
+        },
+    }
+}
+
+priv fn same_lit(a: Query, av: Val, b: Query, bv: Val) -> bool {
+    let abuf = Buf { row: b"", lits: a.lits.view_of(), agg: b"" }
+    let bbuf = Buf { row: b"", lits: b.lits.view_of(), agg: b"" }
+    owned_same(owned_of(av, abuf), owned_of(bv, bbuf))
+}
+
+priv fn same_arg(a: Query, ai: u32, b: Query, bi: u32) -> bool {
+    let ax = a.args[ai.to_u64()]
+    let bx = b.args[bi.to_u64()]
+    same_expr(a, ax, b, bx)
+}
+
+priv fn same_expr(a: Query, ae: ExprId, b: Query, be: ExprId) -> bool {
+    let x = a.exprs[ae.raw]
+    let y = b.exprs[be.raw]
+    if x.collate != y.collate { return false }
+    match x.kind {
+        .Lit(v) => match y.kind {
+            .Lit(w) => same_lit(a, v, b, w),
+            _ => false,
+        },
+        .Col(ci) => match y.kind {
+            .Col(cj) => ci == cj,
+            _ => false,
+        },
+        .Rowid => y.kind is .Rowid,
+        .Star => y.kind is .Star,
+        .Neg(e) => match y.kind {
+            .Neg(f) => same_expr(a, e, b, f),
+            _ => false,
+        },
+        .Not(e) => match y.kind {
+            .Not(f) => same_expr(a, e, b, f),
+            _ => false,
+        },
+        .Positive(e) => match y.kind {
+            .Positive(f) => same_expr(a, e, b, f),
+            _ => false,
+        },
+        .Alias(e) => match y.kind {
+            .Alias(f) => same_expr(a, e, b, f),
+            _ => false,
+        },
+        .Bin(xb) => match y.kind {
+            .Bin(yb) => xb.op == yb.op && same_expr(a, xb.lhs, b, yb.lhs) && same_expr(a, xb.rhs, b, yb.rhs),
+            _ => false,
+        },
+        .CmpCol(xc) => match y.kind {
+            .CmpCol(yc) => xc.col == yc.col && xc.op == yc.op &&
+                xc.aff == yc.aff && xc.coll == yc.coll && same_lit(a, xc.lit, b, yc.lit),
+            _ => false,
+        },
+        .And(l, r) => match y.kind {
+            .And(yl, yr) => same_expr(a, l, b, yl) && same_expr(a, r, b, yr),
+            _ => false,
+        },
+        .Or(l, r) => match y.kind {
+            .Or(yl, yr) => same_expr(a, l, b, yl) && same_expr(a, r, b, yr),
+            _ => false,
+        },
+        .IsNull(xa) => match y.kind {
+            .IsNull(ya) => xa.negated == ya.negated && same_expr(a, xa.operand, b, ya.operand),
+            _ => false,
+        },
+        .InList(xa) => match y.kind {
+            .InList(ya) => {
+                if xa.negated != ya.negated || xa.count != ya.count ||
+                    !same_expr(a, xa.operand, b, ya.operand) { return false }
+                for k in 0..xa.count.to_u64() {
+                    if !same_arg(a, xa.first + k.to_u32(), b, ya.first + k.to_u32()) { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Between(xa) => match y.kind {
+            .Between(ya) => xa.negated == ya.negated && same_expr(a, xa.operand, b, ya.operand) &&
+                same_expr(a, xa.lo, b, ya.lo) && same_expr(a, xa.hi, b, ya.hi),
+            _ => false,
+        },
+        .Like(xa) => match y.kind {
+            .Like(ya) => {
+                if xa.negated != ya.negated || !same_expr(a, xa.operand, b, ya.operand) ||
+                    !same_expr(a, xa.pattern, b, ya.pattern) { return false }
+                match xa.escape {
+                    .None => ya.escape is .None,
+                    .Some(xe) => match ya.escape {
+                        .Some(ye) => same_expr(a, xe, b, ye),
+                        .None => false,
+                    },
+                }
+            }
+            _ => false,
+        },
+        .Truth(xb) => match y.kind {
+            .Truth(yb) => xb == yb,
+            _ => false,
+        },
+        .Call(xc) => match y.kind {
+            .Call(yc) => {
+                if xc.func != yc.func || xc.count != yc.count { return false }
+                for k in 0..xc.count.to_u64() {
+                    if !same_arg(a, xc.first + k.to_u32(), b, yc.first + k.to_u32()) { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Name(xs) => match y.kind {
+            .Name(ys) => str_bytes_same(span_str(a.lits.view_of(), xs), span_str(b.lits.view_of(), ys)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn partial_target_matches(q: Query, spec: TreeSpec) -> bool {
+    match spec.partial {
+        .None => true,
+        .Some(pq) => match q.filter {
+            .None => false,
+            .Some(filter) => same_expr(pq, pq.cols[0].expr, q, filter),
+        },
+    }
+}
+
+priv fn matches_unique(q: Query, t: Table, spec: TreeSpec) -> bool {
+    if !partial_target_matches(q, spec) { return false }
+    if spec.kind is .Rowids {
+        if q.cols.len() != 1 { return false }
+        let node = q.exprs[q.cols[0].expr.raw]
+        return node.collate is .None && (node.kind is .Rowid ||
+            (node.kind is .Col(ci) && t.rowid_alias == .Some(ci)))
+    }
+    let n = if spec.unique is .Terms(k) { k.to_u64() } else { spec.order.len() }
+    if n == 0 || n != q.cols.len() { return false }
+    // An omitted COLLATE matches any collation. Consume explicitly
+    // collated terms first so a wildcard cannot starve a later term.
+    let used = Vec.filled(n, false)
+    for pass in 0..2 {
+        for col in q.cols {
+            let node = q.exprs[col.expr.raw]
+            if (node.collate is .None) != (pass == 1) { continue }
+            let .Col(ci) = node.kind else { return false }
+            let found = for j in 0..n {
+                if used[j] || spec.slots[j] != .Column(ColumnId { raw: ci }) { continue }
+                if node.collate is .Some(coll) && coll != spec.order[j].coll { continue }
+                used[j] = true
+                break true
+            } else { false }
+            if !found { return false }
+        }
+    }
+    true
+}
+
+priv fn upsert_source(mut q: Query, alias: str) fails { Error } {
+    if q.agg_args.len() != 0 || has_win_syntax(q) || q.subqueries.len() != 0 { fail Error.Unsupported }
+    q.sources.push(Source { name: alias.clone(), alias: .None, sql: "", join: .First, on: .None, using_cols: [], is_main_table: true })
+}
+
+priv fn conflict_target(mut p: Parser, cat: Catalog, table: TableId, alias: str, order: [TreeId]) -> TreeId fails { Error } {
+    let q = empty_query()
+    p.expect_punct('(')?
+    loop {
+        let e = parse_expr(mut p, mut q, 0)?
+        q.cols.push(ProjCol { expr: e, alias: .None, is_star: false })
+        let _ = p.consume("ASC") || p.consume("DESC")
+        if !p.punct(',') { break }
+        p.pos += 1
+    }
+    p.expect_punct(')')?
+    q.projected = q.exprs.len()
+    // Resolve even a redundant predicate. A full unique key implies
+    // uniqueness over every subset, not just the named subset.
+    if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
+    let t = cat.schema.tables[table.raw]
+    upsert_source(mut q, alias)?
+    bind_query(mut q, writable_ref(t))?
+    for tree in order {
+        if matches_unique(q, t, cat.trees[tree.raw]) { return tree }
+    }
+    fail Error.NotFound
+}
+
+priv fn register_id(mut reads: Vec<RegisterRead>, side: RegisterSide, target: Target) -> u64 {
+    for j in 0..reads.len() {
+        if reads[j].side == side && reads[j].target == target { return j }
+    }
+    reads.push(RegisterRead { side, target })
+    reads.len() - 1
+}
+
+/// Bind both scopes against real columns. Compute affinity and collation
+/// before substituting the register operand. In particular, do not let a
+/// comparison fast path turn excluded.c into a read of the stored row.
+priv fn bind_upsert(move q: Query, t: Table, alias: str, targets: [Target]) -> BoundTerms fails { Error } {
+    upsert_source(mut q, alias)?
+    let tab = writable_ref(t)
+    let reads: Vec<RegisterRead> = []
+    for i in 0..q.exprs.len() {
+        let node = q.exprs[i]
+        let side = RegisterSide.Target
+        if node.kind is .Name(span) {
+            let name = span_str(q.lits.view_of(), span)
+            let qualifier = node.qualifier
+            if qualifier is .Some(a) && name_eq(span_str(q.lits.view_of(), a), "excluded") && !name_eq(alias, "excluded") {
+                if node.in_main { fail Error.NotFound }
+                side = .Proposed
+                qualifier = .None
+            }
+            let .Some(kind) = resolve_name(q, tab, name, qualifier, node.in_main)? else { fail Error.NotFound }
+            if side == .Proposed && kind is .Truth { fail Error.NotFound }
+            // An actual column of a target named excluded wins a name
+            // collision. Its implicit rowid has lower priority.
+            if kind is .Rowid && qualifier is .Some && name_eq(alias, "excluded") && !node.in_main {
+                side = .Proposed
+            }
+            node.kind = kind
+        }
+        let facts = expression_facts(q, tab, node)?
+        q.facts.push(facts)
+        let target: Option<Target> = match node.kind {
+            .Col(ci) => .Some(.Column(ColumnId { raw: ci }))
+            .Rowid => .Some(.Rowid)
+            _ => .None
+        }
+        if target is .Some(dest) {
+            let id = q.operands.len() + register_id(mut reads, side, dest)
+            node.kind = .Extension(id.to_u32())
+            node.from_outer = true
+        }
+        q.exprs[i] = node
+    }
+    let roots: Vec<ExprId> = []
+    let affinities: Vec<Affinity> = []
+    for i in 0..targets.len {
+        roots.push(q.cols[i].expr)
+        affinities.push(assignment_affinity(t, targets[i]))
+    }
+    BoundTerms { arena: move q, roots, reads, affinities, rowid_alias: t.rowid_alias }
+}
+
+priv fn plan_upsert(cat: Catalog, table: TableId, alias: str, tail: [u8], slots: SlotPlan) -> UpsertPlan fails { Error } {
+    let p = Parser {
+        b: tail, toks: tokenize(tail)?, params: [], pos: 0,
+        slots: .Some(SlotSource { uses: slots.uses.view_of(), base: .Some(0) }),
+    }
+    let t = cat.schema.tables[table.raw]
+    let plan = UpsertPlan { arms: [], order: [] }
+    let order = unique_order(cat, table)
+    let bytes = 0u64
+    loop {
+        p.expect("ON")?
+        p.expect("CONFLICT")?
+        let unique: Option<TreeId> = if p.punct('(') {
+            .Some(conflict_target(mut p, cat, table, alias, order.view_of())?)
+        } else { .None }
+        p.expect("DO")?
+        charge(mut bytes, 1024)?
+        let mentioned: Vec<str> = []
+        let indexes: Vec<TreeId> = []
+        let touches_pk = false
+        let fast_terms = false
+        let effect: UpsertEffect = if p.consume("NOTHING") { .Nothing } else {
+            p.expect("UPDATE")?
+            let q = empty_query()
+            let targets: Vec<Target> = []
+            assignments(mut p, t, mut q, mut targets, mut mentioned)?
+            q.projected = q.exprs.len()
+            if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
+            let filter = q.filter
+            charge(mut bytes, ss_query_bytes(q) + alias.len)?
+            let terms = bind_upsert(move q, t, alias, targets.view_of())?
+            indexes = dependent_indexes(cat, table.raw.to_u64(), targets.view_of())?
+            charge(mut bytes, indexes.len() * 4)?
+            touches_pk = targets_touch_pk(t, cat.trees[cat.tables[table.raw].primary.raw], targets.view_of())
+            fast_terms = fast_terms_ok(t, terms, filter)
+            for read in terms.reads {
+                if read.side is .Proposed && (read.target is .Rowid ||
+                    (t.rowid_alias is .Some(ci) && read.target == .Column(ColumnId { raw: ci }))) {
+                    plan.reads_proposed_rowid = true
+                }
+            }
+            .Assign(move targets, move terms, filter)
+        }
+        plan.arms.push(UpsertArm { unique, effect, mentioned, indexes, touches_pk, fast_terms })
+        if unique is .None || p.peek().kind == TK_END { break }
+    }
+    end_statement(p)?
+    plan.order = move order
+    plan
+}
+
+priv fn targets_touch_pk(t: Table, primary: TreeSpec, targets: [Target]) -> bool {
+    if t.generated.len() != 0 { return true }
+    for target in targets {
+        match target {
+            .Rowid => return true,
+            .Column(c) => {
+                let ci = c.raw.to_u64()
+                if t.rowid_alias == .Some(c.raw) { return true }
+                if ci < t.cols.len() && t.cols[ci].pk { return true }
+                for j in 0..primary.order.len() {
+                    if primary.slots[j] == .Column(c) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn fast_expr_ok(q: Query, e: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
+    match q.exprs[e.raw].kind {
+        .Lit(v) => !(v is .Text | .Blob | .AggText | .AggBlob | .JsonText),
+        .Truth(_) => true,
+        .Extension(_) => true,
+        .Alias(inner) => fast_expr_ok(q, inner, depth + 1),
+        .Positive(inner) => fast_expr_ok(q, inner, depth + 1),
+        .Neg(inner) => fast_expr_ok(q, inner, depth + 1),
+        .Not(inner) => fast_expr_ok(q, inner, depth + 1),
+        .IsNull(x) => fast_expr_ok(q, x.operand, depth + 1),
+        .And(l, r) => fast_expr_ok(q, l, depth + 1) && fast_expr_ok(q, r, depth + 1),
+        .Or(l, r) => fast_expr_ok(q, l, depth + 1) && fast_expr_ok(q, r, depth + 1),
+        .Bin(x) => {
+            let ok = (x.op >= OP_ADD && x.op <= OP_MOD) ||
+                x.op == OP_AND || x.op == OP_OR || x.op == OP_SHL || x.op == OP_SHR ||
+                (x.op >= CMP_EQ && x.op <= CMP_GE) ||
+                x.op == CMP_IS || x.op == CMP_IS_NOT
+            ok && fast_expr_ok(q, x.lhs, depth + 1) && fast_expr_ok(q, x.rhs, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+priv fn fast_terms_ok(t: Table, terms: BoundTerms, filter: Option<ExprId>) -> bool {
+    let q = terms.arena
+    if q.bounds.len() != 0 || q.subqueries.len() != 0 || q.agg_args.len() != 0 || has_win_syntax(q) { return false }
+    if q.facts.len() != q.exprs.len() { return false }
+    let n_ops = q.operands.len()
+    for i in 0..n_ops {
+        let site = q.operands[i]
+        if site.node.raw.to_u64() >= q.exprs.len() { return false }
+        if !(q.exprs[site.node.raw].kind is .Extension(id) && id.to_u64() == i) { return false }
+    }
+    for i in 0..q.exprs.len() {
+        if q.exprs[i].kind is .Extension(id) {
+            let k = id.to_u64()
+            if k < n_ops {
+                if q.operands[k].node.raw.to_u64() != i { return false }
+            } else if k - n_ops >= terms.reads.len() {
+                return false
+            }
+        }
+    }
+    for read in terms.reads {
+        if !(read.side is .Target | .Proposed) { return false }
+        if read.target is .Column(c) && c.raw.to_u64() >= t.cols.len() { return false }
+    }
+    if filter is .Some(e) && !fast_expr_ok(q, e, 0) { return false }
+    for root in terms.roots {
+        if !fast_expr_ok(q, root, 0) { return false }
+    }
+    true
+}
+
+priv fn select_upsert_tree(plan: UpsertPlan, tree: TreeId) -> Option<u32> {
+    for i in 0..plan.arms.len() {
+        let unique = plan.arms[i].unique
+        if unique is .None || unique == .Some(tree) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn select_upsert(plan: UpsertPlan, hits: [UniqueHit]) -> Option<u32> {
+    if hits.len == 0 { return .None }
+    for i in 0..plan.arms.len() {
+        let unique = plan.arms[i].unique
+        if unique is .None { return .Some(i.to_u32()) }
+        for hit in hits { if unique == .Some(hit.tree) { return .Some(i.to_u32()) } }
+    }
+    .None
+}
+
+@inline
+priv fn arm_beats(best: Option<u32>, cand: u32) -> bool {
+    match best { .None => true, .Some(cur) => cand < cur }
+}
+
+priv fn upsert_row_bytes(row: WriteRow) -> u64 {
+    let cols = row.vals.len()
+    if cols > MAX_RETAINED / 32 { return MAX_RETAINED }
+    let n = cols * 32
+    for val in row.vals {
+        let b = binding_bytes(val)
+        if b > MAX_RETAINED - n { return MAX_RETAINED }
+        n += b
+    }
+    n
+}
+
+@inline
+priv fn trim_upsert_cache(bytes: u64, mut best_row: Option<WriteRow>, mut best_bytes: u64,
+                     mut saved_idx: Option<u64>, mut saved_payload: std.bytes.Bytes) {
+    let room = MAX_RETAINED - bytes
+    if best_bytes > room { best_row = .None; best_bytes = 0 }
+    if saved_payload.len() > room { saved_idx = .None; saved_payload.clear() }
+}
+
+priv fn cache_upsert_winner(plan: UpsertPlan, tree: TreeId, idx: u64, bytes: u64,
+                       move candidate: WriteRow, mut best_arm: Option<u32>,
+                       mut best_hit: u64, mut best_row: Option<WriteRow>,
+                       mut best_bytes: u64) -> bool {
+    let .Some(a) = select_upsert_tree(plan, tree) else { return false }
+    if !arm_beats(best_arm, a) { return false }
+    best_arm = .Some(a)
+    best_hit = idx
+    if plan.arms[a].effect is .Assign {
+        let rb = upsert_row_bytes(candidate)
+        if rb <= UPSERT_ROW_CACHE_CAP && rb <= MAX_RETAINED - bytes {
+            best_row = .Some(move candidate)
+            best_bytes = rb
+            return true
+        }
+    }
+    best_row = .None
+    best_bytes = 0
+    true
+}
+
+priv fn register_value(row: WriteRow, target: Target, mut data: std.bytes.Bytes) -> Val fails { Error } {
+    match target {
+        .Rowid => .Int(row.id)
+        .Column(c) => lend_owned(row.vals[c.raw], .Row, mut data)?
+    }
+}
+
+@inline
+priv fn owned_norm_val(v: OwnedVal, aff: Affinity) -> OwnedVal {
+    match v {
+        .Null => .Null,
+        .Int(n) => if aff is .Real { .Real(n.to_f64()) } else { .Int(n) },
+        .Real(f) => if std.f64.is_nan(f) { .Null } else { .Real(f) },
+        .Text(b) => .Text(b.clone()),
+        .Blob(b) => .Blob(b.clone()),
+    }
+}
+
+@inline
+priv fn fast_lend(v: OwnedVal, mut scratch: std.bytes.Bytes) -> Option<Val> {
+    match v {
+        .Null => .Some(Val.Null),
+        .Int(n) => .Some(Val.Int(n)),
+        .Real(f) => .Some(number_result(f)),
+        .Text(b) => {
+            let at = scratch.len()
+            if b.len() > MAX_BUFFERED_RECORD - at { return .None }
+            scratch.push_bytes(b.view_of())
+            .Some(Val.Text { off: at.to_u32(), len: b.len().to_u32() })
+        }
+        .Blob(b) => {
+            let at = scratch.len()
+            if b.len() > MAX_BUFFERED_RECORD - at { return .None }
+            scratch.push_bytes(b.view_of())
+            .Some(Val.Blob { off: at.to_u32(), len: b.len().to_u32() })
+        }
+    }
+}
+
+priv fn fast_eval_bin(terms: BoundTerms, stored: WriteRow, proposed: WriteRow, bindings: [OwnedVal],
+                 x: ExprBin, mut scratch: std.bytes.Bytes) -> Option<Val> {
+    let q = terms.arena
+    let .Some(a) = fast_eval_val(terms, stored, proposed, bindings, x.lhs, mut scratch) else { return .None }
+    let .Some(b) = fast_eval_val(terms, stored, proposed, bindings, x.rhs, mut scratch) else { return .None }
+    let buf = Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" }
+    if x.op >= OP_ADD && x.op <= OP_MOD { return .Some(arith(x.op, a, b, buf)) }
+    if x.op == OP_AND || x.op == OP_OR || x.op == OP_SHL || x.op == OP_SHR {
+        return .Some(bitwise(x.op, a, b, buf))
+    }
+    let coll = comparison_coll(q, x.lhs, x.rhs)
+    let ord = compare(a, q.facts[x.lhs.raw].aff, b, q.facts[x.rhs.raw].aff, coll, buf)
+    if x.op == CMP_IS || x.op == CMP_IS_NOT {
+        let same: bool = if expr_truth_literal(q, x.rhs) is .Some(want) {
+            let tr = truth(a, buf)
+            !(tr is .Unknown) && (tr is .True) == want
+        } else if ord is .Some(o) { o is .Equal }
+        else { a is .Null && b is .Null }
+        return .Some(truth_int(same == (x.op == CMP_IS)))
+    }
+    .Some(cmp_result(x.op, ord))
+}
+
+priv fn fast_eval_val(terms: BoundTerms, stored: WriteRow, proposed: WriteRow, bindings: [OwnedVal],
+                 e: ExprId, mut scratch: std.bytes.Bytes) -> Option<Val> {
+    let q = terms.arena
+    match q.exprs[e.raw].kind {
+        .Lit(v) => .Some(v),
+        .Truth(b) => .Some(truth_int(b)),
+        .Extension(id) => {
+            let k = id.to_u64()
+            let n_ops = q.operands.len()
+            if k < n_ops {
+                return fast_lend(bindings[q.operands[k].slot.raw], mut scratch)
+            }
+            let read = terms.reads[k - n_ops]
+            let raw: Val = match read.target {
+                .Rowid => Val.Int(if read.side is .Target { stored.id } else { proposed.id }),
+                .Column(c) => {
+                    let .Some(lv) = (if read.side is .Target { fast_lend(stored.vals[c.raw], mut scratch) }
+                        else { fast_lend(proposed.vals[c.raw], mut scratch) }) else { return .None }
+                    lv
+                }
+            }
+            .Some(real_affinity(raw, q.facts[e.raw].aff))
+        }
+        .Alias(inner) => fast_eval_val(terms, stored, proposed, bindings, inner, mut scratch),
+        .Positive(inner) => fast_eval_val(terms, stored, proposed, bindings, inner, mut scratch),
+        .Neg(inner) => {
+            let .Some(v) = fast_eval_val(terms, stored, proposed, bindings, inner, mut scratch) else { return .None }
+            .Some(arith_neg(v, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" }))
+        }
+        .Not(inner) => {
+            let .Some(v) = fast_eval_val(terms, stored, proposed, bindings, inner, mut scratch) else { return .None }
+            let tr = truth(v, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            .Some(match tr { .True => Val.Int(0), .False => Val.Int(1), .Unknown => Val.Null })
+        }
+        .IsNull(x) => {
+            let .Some(v) = fast_eval_val(terms, stored, proposed, bindings, x.operand, mut scratch) else { return .None }
+            .Some(truth_int((v is .Null) != x.negated))
+        }
+        .And(l, r) => {
+            let .Some(lv) = fast_eval_val(terms, stored, proposed, bindings, l, mut scratch) else { return .None }
+            let a = truth(lv, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            if a is .False { return .Some(Val.Int(0)) }
+            let .Some(rv) = fast_eval_val(terms, stored, proposed, bindings, r, mut scratch) else { return .None }
+            let b = truth(rv, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            .Some(tri_value(and_tri(a, b)))
+        }
+        .Or(l, r) => {
+            let .Some(lv) = fast_eval_val(terms, stored, proposed, bindings, l, mut scratch) else { return .None }
+            let a = truth(lv, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            if a is .True { return .Some(Val.Int(1)) }
+            let .Some(rv) = fast_eval_val(terms, stored, proposed, bindings, r, mut scratch) else { return .None }
+            let b = truth(rv, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            .Some(tri_value(or_tri(a, b)))
+        }
+        .Bin(x) => fast_eval_bin(terms, stored, proposed, bindings, x, mut scratch),
+        _ => .None,
+    }
+}

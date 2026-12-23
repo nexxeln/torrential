@@ -1,0 +1,1002 @@
+/// `bsqlite` FTS5 query preparation, content mapping, and rowid predicate filtering.
+namespace bsqlite
+
+/// Extract top-level `AND` `MATCH` constraints for any FTS5 sources in `q`.
+priv fn fts_prepare_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64) -> Vec<FtsSourcePlan> needs { std.sys.Fs } fails { Error } {
+    if s.fts.len() == 0 || q.arms.len() > 0 || q.sources.len() == 0 { return [] }
+    let fts_srcs: Vec<(u64, u64)> = []
+    let plans: Vec<FtsSourcePlan> = []
+    let si: u64 = 0
+    while si < q.sources.len() {
+        let src = q.sources[si]
+        if src.sql.len == 0 && (src.in_main || lookup_cte(env, src.name) is .None) &&
+            s.table_index(src.name) is .None {
+            if s.fts_index(src.name) is .Some(fi) {
+                fts_srcs.push((si, fi))
+                plans.push(FtsSourcePlan {
+                    source_idx: si,
+                    constraints: [],
+                    need_cols: Vec.filled(s.fts[fi].cols.len(), false),
+                })
+            }
+        }
+        si += 1
+    }
+    if fts_srcs.len() == 0 { return [] }
+    let describe = (env.pass is .Describe) || env.describe_only
+    let plan_retained: u64 = 0
+    if fts_query_has_match(q) {
+        let src_cols: Vec<Option<FtsSrcCols>> = Vec.with_capacity(q.sources.len())
+        let ci: u64 = 0
+        while ci < q.sources.len() {
+            src_cols.push(fts_visible_col_names(mut p, s, mut env, q.sources[ci], depth))
+            ci += 1
+        }
+        let queries: Vec<Vec<u8>> = []
+        let lit_cache: Vec<(u32, u32, u64)> = []
+        let budget_limit: u64 = if env.retained >= MAX_RETAINED { 0u64 } else { MAX_RETAINED - env.retained }
+        if q.filter is .Some(fe) {
+            fts_collect_and_matches(mut q, s, fts_srcs.view_of(), src_cols.view_of(), .None, describe, fe, 0, mut plans, mut queries, mut lit_cache, mut plan_retained, budget_limit)?
+        }
+        let fi_i: u64 = 0
+        while fi_i < fts_srcs.len() {
+            let pair = fts_srcs[fi_i]
+            if q.sources[pair.0].on is .Some(oe) {
+                fts_collect_and_matches(mut q, s, fts_srcs.view_of(), src_cols.view_of(), .Some(pair.0), describe, oe, 0, mut plans, mut queries, mut lit_cache, mut plan_retained, budget_limit)?
+            }
+            fi_i += 1
+        }
+        if plans.len() > 0 { plans[0].queries = move queries }
+    }
+    if describe { return plans }
+    // Determine which declared FTS5 columns are actually referenced so JOIN queries
+    // that only read `f.rowid` skip reading the external content table.
+    let pi: u64 = 0
+    while pi < fts_srcs.len() {
+        let (src_i, fi) = fts_srcs[pi]
+        let src = q.sources[src_i]
+        let ft = s.fts[fi]
+        let all_needed = q.subqueries.len() > 0
+        for col in q.cols {
+            if !col.is_star { continue }
+            match q.exprs[col.expr.raw].qualifier {
+                .None => all_needed = true,
+                .Some(qs) => if qualifier_matches(src, span_str(q.lits.view_of(), qs)) { all_needed = true },
+            }
+        }
+        if all_needed {
+            let ci: u64 = 0
+            while ci < ft.cols.len() { plans[pi].need_cols[ci] = true; ci += 1 }
+        } else {
+            for node in q.exprs {
+                let .Name(span) = node.kind else { continue }
+                if node.qualifier is .Some(qs) && !qualifier_matches(src, span_str(q.lits.view_of(), qs)) { continue }
+                let name = span_str(q.lits.view_of(), span)
+                let ci: u64 = 0
+                while ci < ft.cols.len() {
+                    if name_eq(name, ft.cols[ci]) { plans[pi].need_cols[ci] = true }
+                    ci += 1
+                }
+            }
+            for s_any in q.sources {
+                for uc in s_any.using_cols {
+                    let ci: u64 = 0
+                    while ci < ft.cols.len() {
+                        if name_eq(uc, ft.cols[ci]) { plans[pi].need_cols[ci] = true }
+                        ci += 1
+                    }
+                }
+            }
+        }
+        let has_con = plans[pi].constraints.len() > 0
+        if has_con || !(ft.content is .External) {
+            let preds: Vec<FtsRowidPred> = []
+            let key_budget: u64 = 0
+            let all_pushed = true
+            let null_reject_only = src.join is .Left
+            if q.filter is .Some(fe) {
+                if !fts_collect_rowid_preds(q, src_i, ft, fe, 0, null_reject_only, mut key_budget, mut preds) {
+                    all_pushed = false
+                }
+            }
+            if src.on is .Some(oe) {
+                let _ = fts_collect_rowid_preds(q, src_i, ft, oe, 0, false, mut key_budget, mut preds)
+            }
+            plans[pi].rowid_preds = move preds
+            if has_con && all_pushed && q.sources.len() == 1 && src.on is .None && q.agg_args.len() == 0 && !has_win(q) &&
+                !q.distinct && q.group_by.len() == 0 && q.group_ord.len() == 0 &&
+                q.having is .None && q.bad_limit is .None && !q.bad_limit_zero &&
+                q.skip_proj == 0 && (q.limit is .Some || q.offset > 0) {
+                let slice_desc: Option<bool> = if q.order.len() == 0 {
+                    .Some(false)
+                } else {
+                    let ok = q.order[0]
+                    if ok.expr.raw.to_u64() < q.exprs.len() && q.exprs[ok.expr.raw].collate is .None {
+                        let onode = q.exprs[ok.expr.raw]
+                        let ord_expr: Option<ExprId> = if ok.is_ord {
+                            let found: Option<ExprId> = .None
+                            if ok.ord >= 1i64 {
+                                let want = ok.ord.to_u64()
+                                let pos: u64 = 1
+                                for c in q.cols {
+                                    if c.is_star {
+                                        if c.expr.raw.to_u64() >= q.exprs.len() { break }
+                                        if q.exprs[c.expr.raw].qualifier is .Some(qs) &&
+                                            !qualifier_matches(src, span_str(q.lits.view_of(), qs)) { break }
+                                        let w = ft.cols.len()
+                                        if want < pos + w { break }
+                                        pos += w
+                                    } else if pos == want {
+                                        found = .Some(c.expr)
+                                        break
+                                    } else {
+                                        pos += 1
+                                    }
+                                }
+                            }
+                            found
+                        } else if onode.kind is .Name(span) && onode.qualifier is .None &&
+                            (onode.hint & EXPR_HINT_SCALAR_SUB) == 0 && find_sub_by_target(q, ok.expr) is .None {
+                            match find_select_alias(q.cols.view_of(), span_str(q.lits.view_of(), span)) {
+                                .Some(target) => .Some(target),
+                                .None => .Some(ok.expr),
+                            }
+                        } else {
+                            .Some(ok.expr)
+                        }
+                        if ord_expr is .Some(target) && target.raw.to_u64() < q.exprs.len() &&
+                            q.exprs[target.raw].collate is .None &&
+                            fts_is_rowid_ref(q, src_i, ft, target) {
+                            .Some(ok.desc)
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                if slice_desc is .Some(desc) {
+                    plans[pi].rowid_slice = .Some((q.offset, q.limit, desc))
+                    q.offset = 0
+                }
+            }
+        }
+        pi += 1
+    }
+    // Charge once right before returning so any earlier error unwinds without leaking env.retained.
+    if plans.len() > 0 && plan_retained > 0 {
+        charge(mut env.retained, plan_retained)?
+        plans[0].query_retained = plan_retained
+    }
+    plans
+}
+
+/// Before `bind_query`, reject unlowered `MATCH` whose LHS targets an FTS5 table
+/// (e.g. inside `NOT` or `OR`) or when the query has no FTS5 source at all, while
+/// letting unresolved aliases like `WHERE alias MATCH ?` reach `NotFound`.
+priv fn fts_reject_unlowered_pre(q: Query, s: Schema, env: Scope) fails { Error } {
+    let has_fts = for src in q.sources {
+        if src.sql.len == 0 && (src.in_main || lookup_cte(env, src.name) is .None) &&
+            s.table_index(src.name) is .None && s.fts_index(src.name) is .Some {
+            break true
+        }
+    } else { false }
+    for node in q.exprs {
+        let .Call(c) = node.kind else { continue }
+        if !(c.func is .Core(.FtsMatch)) || c.count != 2u32 { continue }
+        if !has_fts { fail Error.Unsupported }
+        let lhs = q.args[c.first.to_u64()]
+        let lnode = q.exprs[lhs.raw]
+        let .Name(span) = lnode.kind else { fail Error.Unsupported }
+        let name = span_str(q.lits.view_of(), span)
+        let qual: Option<str> = match lnode.qualifier {
+            .Some(qs) => .Some(span_str(q.lits.view_of(), qs)),
+            .None => .None,
+        }
+        for src in q.sources {
+            if src.sql.len != 0 || (!src.in_main && lookup_cte(env, src.name) is .Some) || s.table_index(src.name) is .Some { continue }
+            let .Some(fi) = s.fts_index(src.name) else { continue }
+            if qual is .Some(qs) && !qualifier_matches(src, qs) { continue }
+            let ft = s.fts[fi]
+            if name_eq(name, ft.name) { fail Error.Unsupported }
+            for cname in ft.cols { if name_eq(name, cname) { fail Error.Unsupported } }
+        }
+    }
+}
+
+/// Fail closed if any `MATCH` node was not lowered to an FTS5 source constraint.
+priv fn fts_reject_unlowered(q: Query) fails { Error } {
+    for node in q.exprs {
+        if node.kind is .Call(c) && c.func is .Core(.FtsMatch) {
+            fail Error.Unsupported
+        }
+    }
+}
+
+priv fn fts_describe_rel(ft: FtsTable) -> Relation {
+    let rel = relation()
+    let id = result_column("rowid", .Integer, .Binary, 0)
+    id.decl = "INTEGER"
+    id.visibility = .Rowid
+    id.has_coll = false
+    rel.cols.push(move id)
+    rel.set_coll.push(.None)
+    rel.in_coll.push(.Binary)
+    let i: u64 = 0
+    while i < ft.cols.len() {
+        let col = result_column(ft.cols[i].clone(), .None, .Binary, i + 1)
+        rel.cols.push(move col)
+        rel.set_coll.push(.Some(.Binary))
+        rel.in_coll.push(.Binary)
+        i += 1
+    }
+    rel
+}
+
+priv fn fts_push_rel_row(mut rel: Relation, move vals: Vec<OwnedVal>) fails { Error } {
+    let bytes: u64 = 64
+    for v in vals { charge(mut bytes, 32 + binding_bytes(v))? }
+    charge(mut rel.retained, bytes)?
+    if rel.retained > MAX_RETAINED { fail Error.ResourceLimit }
+    let r = bare_row()
+    r.vals = move vals
+    r.bytes = bytes
+    rel.rows.push(move r)
+}
+
+priv fn fts_content_map(ct: Table, ft: FtsTable) -> Vec<u64> fails { Error } {
+    let map: Vec<u64> = Vec.with_capacity(ft.cols.len())
+    for cname in ft.cols {
+        let .Some(ci) = ct.col_index(cname) else { fail Error.Sql { at: 0 } }
+        map.push(ci)
+    }
+    map
+}
+
+priv fn fts_content_is_rowid(ct: Table, name: str) -> bool {
+    if ct.without_rowid { return false }
+    if ct.col_index(name) is .Some(ci) {
+        return ct.rowid_alias == .Some(ci.to_u32())
+    }
+    fts_is_magic_rowid(name)
+}
+
+priv fn fts_owned_bytes(v: OwnedVal) -> [u8] {
+    match v { .Text(b) | .Blob(b) => b.view_of(), _ => b"" }
+}
+
+/// Matches SQLite FTS5's full-scan filter `WHERE <content_rowid> BETWEEN i64::MIN AND i64::MAX`
+/// and `CAST(<content_rowid> AS INTEGER)`.
+priv fn fts_content_rowid_scan(v: OwnedVal, aff: Affinity, coll: Collation) -> Option<i64> {
+    if v is .Null { return .None }
+    let buf = Buf { row: fts_owned_bytes(v), lits: b"", agg: b"" }
+    let lv = owned_ref(v, 0, .Row)
+    let .Some(lo) = compare(lv, aff, Val.Int(std.i64.MIN), .None, coll, buf) else { return .None }
+    let .Some(hi) = compare(lv, aff, Val.Int(std.i64.MAX), .None, coll, buf) else { return .None }
+    if (lo is .Less) || (hi is .Greater) { return .None }
+    .Some(integer_value(lv, buf))
+}
+
+/// Matches SQLite FTS5's `MATCH` content lookup `WHERE <content_rowid> = ?` for a bound `i64`.
+priv fn fts_content_rowid_match(v: OwnedVal, aff: Affinity, coll: Collation) -> Option<i64> {
+    let cand: i64 = match v {
+        .Int(n) => n,
+        .Real(f) => real_as_exact_int(f)?,
+        .Text(b) => {
+            let slice = b.view_of()
+            if numeric_affinity(aff) {
+                match parse_numeric(slice, true) {
+                    .Some(.Int(n)) => n,
+                    .Some(.Real(f)) => real_as_exact_int(f)?,
+                    _ => return .None,
+                }
+            } else if aff is .Text {
+                let trimmed = if coll is .RTrim { slice[0..rtrim_len(slice)] } else { slice }
+                let s = std.text.from_utf8_slice(trimmed) ?? ""
+                if s.len != trimmed.len { return .None }
+                parse_i64_opt(s)?
+            } else {
+                return .None
+            }
+        }
+        _ => return .None,
+    }
+    let buf = Buf { row: fts_owned_bytes(v), lits: b"", agg: b"" }
+    let lv = owned_ref(v, 0, .Row)
+    if compare(lv, aff, Val.Int(cand), .None, coll, buf) is .Some(.Equal) {
+        .Some(cand)
+    } else {
+        .None
+    }
+}
+
+priv fn fts_is_rowid_ref(q: Query, src_i: u64, ft: FtsTable, e: ExprId) -> bool {
+    if e.raw.to_u64() >= q.exprs.len() { return false }
+    let node = q.exprs[e.raw]
+    if (node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, e) is .Some { return false }
+    let .Name(span) = node.kind else { return false }
+    let name = span_str(q.lits.view_of(), span)
+    if !fts_is_magic_rowid(name) { return false }
+    if is_trigger_qual(q, node.qualifier, node.in_main) { return false }
+    for cname in ft.cols {
+        if name_eq(cname, name) { return false }
+    }
+    match node.qualifier {
+        .None => q.sources.len() == 1,
+        .Some(qs) => {
+            let qname = span_str(q.lits.view_of(), qs)
+            if !qualifier_matches(q.sources[src_i], qname) { return false }
+            let i: u64 = 0
+            while i < q.sources.len() {
+                if i != src_i && qualifier_matches(q.sources[i], qname) { return false }
+                i += 1
+            }
+            true
+        }
+    }
+}
+
+priv const FTS_MAX_ROWID_PRED_KEYS: u64 = 4096
+priv const FTS_MAX_ROWID_TEXT_BYTES: u64 = 4096
+
+priv fn fts_val_to_rowid_key(v: Val, buf: Buf) -> Option<FtsRowidKey> {
+    match v {
+        .Null => .Some(.Null),
+        .Int(n) => .Some(.Int(n)),
+        .Real(f) => .Some(if std.f64.is_nan(f) { .Null } else { .Real(f) }),
+        .Text | .LitText | .AggText | .JsonText => {
+            let bytes = val_bytes(v, buf)
+            if bytes.len > FTS_MAX_ROWID_TEXT_BYTES { return .None }
+            match parse_numeric(bytes, true) {
+                .Some(.Int(n)) => .Some(.Int(n)),
+                .Some(.Real(f)) => .Some(if std.f64.is_nan(f) { .Null } else { .Real(f) }),
+                _ => .Some(.AboveInt),
+            }
+        }
+        .Blob | .LitBlob | .AggBlob => .Some(.AboveInt),
+    }
+}
+
+priv fn fts_extract_rowid_key(q: Query, e: ExprId) -> Option<FtsRowidKey> {
+    if e.raw.to_u64() >= q.exprs.len() { return .None }
+    let node = q.exprs[e.raw]
+    if node.collate is .Some { return .None }
+    if (node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, e) is .Some { return .None }
+    let buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
+    match node.kind {
+        .Lit(lv) => fts_val_to_rowid_key(lv, buf),
+        .Truth(b) => .Some(.Int(if b { 1i64 } else { 0i64 })),
+        .Neg(inner) => {
+            if inner.raw.to_u64() >= q.exprs.len() { return .None }
+            let inode = q.exprs[inner.raw]
+            if inode.collate is .Some { return .None }
+            if (inode.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, inner) is .Some { return .None }
+            match inode.kind {
+                .Lit(.Int(n)) => if n != std.i64.MIN { .Some(.Int(0 - n)) } else { .None },
+                .Lit(.Real(f)) => .Some(if std.f64.is_nan(f) { .Null } else { .Real(-f) }),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn fts_flip_cmp(op: u8) -> u8 {
+    if op == CMP_LT { CMP_GT }
+    else if op == CMP_LE { CMP_GE }
+    else if op == CMP_GT { CMP_LT }
+    else if op == CMP_GE { CMP_LE }
+    else { op }
+}
+
+priv fn fts_const_truth(q: Query, e: ExprId, depth: u32) -> Option<Tri> {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return .None }
+    let node = q.exprs[e.raw]
+    match node.kind {
+        .Truth(b) => .Some(if b { .True } else { .False }),
+        .Lit(lv) => {
+            // prepare_nested_mode folds uncorrelated EXISTS/scalar subqueries into .Lit;
+            // keep unresolved/correlated/deferred-error (.SetTest) and lifted-IN guards rejected.
+            if (node.hint & (EXPR_HINT_LIFTED_IN | EXPR_HINT_EMPTY_IN_SUB)) != 0 { return .None }
+            let buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
+            if (is_text(lv) || class_rank(lv) == 3) && val_bytes(lv, buf).len > FTS_MAX_ROWID_TEXT_BYTES {
+                return .None
+            }
+            .Some(truth(lv, buf))
+        }
+        .Not(inner) => match fts_const_truth(q, inner, depth + 1) {
+            .Some(.True) => .Some(.False),
+            .Some(.False) => .Some(.True),
+            .Some(.Unknown) => .Some(.Unknown),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn fts_collect_rowid_preds(
+    q: Query,
+    src_i: u64,
+    ft: FtsTable,
+    e: ExprId,
+    depth: u32,
+    null_reject_only: bool,
+    mut key_budget: u64,
+    mut out: Vec<FtsRowidPred>,
+) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
+    if fts_const_truth(q, e, depth) is .Some(tv) {
+        if !(tv is .True) { out.push(.AlwaysFalse) }
+        return true
+    }
+    let node = q.exprs[e.raw]
+    if (node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, e) is .Some { return false }
+    match node.kind {
+        .And(a, b) => {
+            let la = fts_collect_rowid_preds(q, src_i, ft, a, depth + 1, null_reject_only, mut key_budget, mut out)
+            let lb = fts_collect_rowid_preds(q, src_i, ft, b, depth + 1, null_reject_only, mut key_budget, mut out)
+            la && lb
+        }
+        .IsNull(ba) => {
+            if !fts_is_rowid_ref(q, src_i, ft, ba.operand) { return false }
+            if !ba.negated {
+                if null_reject_only { return false }
+                out.push(.AlwaysFalse)
+            }
+            true
+        }
+        .Bin(bn) => {
+            let is_cmp = (bn.op >= CMP_EQ && bn.op <= CMP_GE) || bn.op == CMP_IS || bn.op == CMP_IS_NOT
+            if !is_cmp || key_budget >= FTS_MAX_ROWID_PRED_KEYS { return false }
+            if null_reject_only && (bn.op == CMP_IS || bn.op == CMP_IS_NOT) { return false }
+            if fts_is_rowid_ref(q, src_i, ft, bn.lhs) && q.exprs[bn.lhs.raw].collate is .None {
+                if fts_extract_rowid_key(q, bn.rhs) is .Some(v) {
+                    key_budget += 1
+                    out.push(.Cmp(bn.op, v))
+                    return true
+                }
+            } else if fts_is_rowid_ref(q, src_i, ft, bn.rhs) && q.exprs[bn.rhs.raw].collate is .None {
+                if fts_extract_rowid_key(q, bn.lhs) is .Some(v) {
+                    key_budget += 1
+                    out.push(.Cmp(fts_flip_cmp(bn.op), v))
+                    return true
+                }
+            }
+            false
+        }
+        .Between(bt) => {
+            if !fts_is_rowid_ref(q, src_i, ft, bt.operand) || q.exprs[bt.operand.raw].collate is .Some { return false }
+            if key_budget + 2 > FTS_MAX_ROWID_PRED_KEYS { return false }
+            if fts_extract_rowid_key(q, bt.lo) is .Some(lo) {
+                if fts_extract_rowid_key(q, bt.hi) is .Some(hi) {
+                    key_budget += 2
+                    out.push(.Between(lo, hi, bt.negated))
+                    return true
+                }
+            }
+            false
+        }
+        .InList(il) => {
+            if !fts_is_rowid_ref(q, src_i, ft, il.operand) || q.exprs[il.operand.raw].collate is .Some { return false }
+            if null_reject_only && il.negated && il.count == 0u32 { return false }
+            let cnt = il.count.to_u64()
+            if cnt > FTS_MAX_ROWID_PRED_KEYS - key_budget { return false }
+            let vals: Vec<FtsRowidKey> = Vec.with_capacity(cnt)
+            let k: u64 = 0
+            while k < cnt {
+                let .Some(v) = fts_extract_rowid_key(q, q.args[il.first.to_u64() + k]) else { return false }
+                vals.push(v)
+                k += 1
+            }
+            key_budget += cnt
+            out.push(.InVals(move vals, il.negated))
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn fts_cmp_rowid_key(rid: i64, key: FtsRowidKey) -> Option<Ordering> {
+    match key {
+        .Null => .None,
+        .Int(n) => .Some(rid.cmp(n)),
+        .Real(f) => cmp_int_real(rid, f),
+        .AboveInt => .Some(Ordering.Less),
+    }
+}
+
+priv fn fts_rowid_cmp_key(rid: i64, op: u8, key: FtsRowidKey) -> bool {
+    if op == CMP_IS || op == CMP_IS_NOT {
+        let eq = !(key is .Null) && (fts_cmp_rowid_key(rid, key) is .Some(.Equal))
+        return if op == CMP_IS { eq } else { !eq }
+    }
+    match fts_cmp_rowid_key(rid, key) {
+        .None => false,
+        .Some(o) => {
+            if op == CMP_EQ { o is .Equal }
+            else if op == CMP_NE { !(o is .Equal) }
+            else if op == CMP_LT { o is .Less }
+            else if op == CMP_LE { !(o is .Greater) }
+            else if op == CMP_GT { o is .Greater }
+            else if op == CMP_GE { !(o is .Less) }
+            else { false }
+        }
+    }
+}
+
+priv fn fts_rowid_matches_preds(rid: i64, preds: [FtsRowidPred]) -> bool {
+    for pr in preds {
+        let ok = match pr {
+            .AlwaysFalse => false,
+            .Cmp(op, key) => fts_rowid_cmp_key(rid, op, key),
+            .Between(lo, hi, negated) => {
+                let lt: Tri = match fts_cmp_rowid_key(rid, lo) {
+                    .None => .Unknown,
+                    .Some(.Less) => .False,
+                    .Some(_) => .True,
+                }
+                let ht: Tri = match fts_cmp_rowid_key(rid, hi) {
+                    .None => .Unknown,
+                    .Some(.Greater) => .False,
+                    .Some(_) => .True,
+                }
+                let both = and_tri(lt, ht)
+                if negated { both is .False } else { both is .True }
+            }
+            .InVals(items, negated) => {
+                let saw_null = false
+                let matched = for item in items {
+                    match fts_cmp_rowid_key(rid, item) {
+                        .Some(.Equal) => break true,
+                        .None => saw_null = true,
+                        .Some(_) => (),
+                    }
+                } else { false }
+                if negated { !matched && !saw_null } else { matched }
+            }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Filter sorted ascending `ids` by `preds` and slice the exact `(skip, limit, desc)`
+/// window while keeping the returned `Vec<i64>` sorted ascending.
+priv fn fts_filter_ids(ids: [i64], preds: [FtsRowidPred], slice: Option<(u64, Option<u64>, bool)>) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(ids.len)
+    for rid in ids {
+        if fts_rowid_matches_preds(rid, preds) { out.push(rid) }
+    }
+    if slice is .Some((skip, lim, desc)) {
+        let n = out.len()
+        if skip >= n {
+            out.clear()
+            return out
+        }
+        let (start, end): (u64, u64) = if !desc {
+            let rem = n - skip
+            let take = match lim { .Some(k) => if k < rem { k } else { rem }, .None => rem }
+            (skip, skip + take)
+        } else {
+            let e = n - skip
+            let s = match lim { .Some(k) => if k >= e { 0 } else { e - k }, .None => 0 }
+            (s, e)
+        }
+        if start == 0 {
+            if end < n { out.truncate(end) }
+        } else {
+            let kept: Vec<i64> = Vec.with_capacity(end - start)
+            let i = start
+            while i < end { kept.push(out[i]); i += 1 }
+            return kept
+        }
+    }
+    out
+}
+
+priv fn fts_push_guarded_expr(mut q: Query, orig_idx: u64, rid_ci: u32, blob_lit: Val) {
+    let orig = q.exprs[orig_idx]
+    let orig_fact = q.facts[orig_idx]
+    let rid_id = push_node(mut q, ExprKind.Col(rid_ci))
+    q.facts.push(ExprFacts { aff: .Integer, need: rid_ci.to_u64() + 1 })
+    let val_id = expr_id(q.exprs.len())
+    q.exprs.push(orig)
+    q.facts.push(orig_fact)
+    let blob_id = push_node(mut q, ExprKind.Lit(blob_lit))
+    q.facts.push(ExprFacts {})
+    let first = q.args.len().to_u32()
+    q.args.push(rid_id)
+    q.args.push(val_id)
+    q.args.push(blob_id)
+    q.exprs[orig_idx] = ExprNode {
+        kind: ExprKind.Call(Call { func: Scalar.Core(CoreFn.FtsCheck), first, count: 3u32 }),
+        collate: orig.collate,
+        register_coll: orig.register_coll,
+        affinity: orig.affinity,
+    }
+}
+
+/// Lazily guard declared-column reads for any FTS5 source that encountered missing
+/// external-content rows so filtered-out rows and skipped `CASE` branches do not fail,
+/// while reading a column of a drifted row fails `Error.Corrupt` (matching SQLite `xColumn`).
+priv fn fts_guard_missing(mut q: Query, tables: [Relation], ids: [u64]) fails { Error } {
+    let any = for id in ids {
+        if id < tables.len && tables[id].fts_missing.len() > 0 { break true }
+    } else { false }
+    if !any { return }
+    let ranges: Vec<(u64, u64, u32, Val)> = []
+    let start: u64 = 0
+    for id in ids {
+        if id >= tables.len { continue }
+        let rel = tables[id]
+        let w = rel.cols.len()
+        if rel.fts_missing.len() > 0 && w > 1 {
+            let nbytes = rel.fts_missing.len() * 8u64
+            if q.lits.len() > std.u32.MAX.to_u64() || nbytes > std.u32.MAX.to_u64() - q.lits.len() {
+                fail Error.ResourceLimit
+            }
+            let off = q.lits.len().to_u32()
+            let packed = std.bytes.Bytes.with_capacity(nbytes)
+            for rid in rel.fts_missing { packed.push_u64_le(rid.to_u64()) }
+            q.lits.push_bytes(packed.view_of())
+            ranges.push((start + 1, start + w, start.to_u32(), Val.LitBlob { off, len: nbytes.to_u32() }))
+        }
+        start += w
+    }
+    if ranges.len() == 0 { return }
+    let orig_n = q.exprs.len()
+    let i: u64 = 0
+    while i < orig_n {
+        let col_opt: Option<u32> = match q.exprs[i].kind {
+            .Col(ci) => .Some(ci),
+            .CmpCol(x) => .Some(x.col),
+            _ => .None,
+        }
+        if col_opt is .Some(ci) && ci != ROWID_COL {
+            let cu = ci.to_u64()
+            for r in ranges {
+                if cu >= r.0 && cu < r.1 {
+                    fts_push_guarded_expr(mut q, i, r.2, r.3)
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Evaluate an internal `CoreFn.FtsCheck(rowid, expr, sorted_missing_le64_blob)` node.
+priv fn fts_check_missing(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    if args.len != 3 { fail Error.Corrupt }
+    let rid_v = eval_expr(q, row, args[0], mut tmp)?
+    if rid_v is .Int(rid) {
+        let .Lit(.LitBlob { off, len }) = q.exprs[args[2].raw].kind else { fail Error.Corrupt }
+        let start = off.to_u64()
+        let nbytes = len.to_u64()
+        let lits = q.lits.view_of()
+        if start > lits.len || nbytes > lits.len - start || (nbytes & 7u64) != 0u64 {
+            fail Error.Corrupt
+        }
+        let lo: u64 = 0
+        let hi: u64 = nbytes / 8u64
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let cur = std.bytes.load_u64_le(lits, start + mid * 8u64).to_i64()
+            if cur < rid { lo = mid + 1 }
+            else if cur > rid { hi = mid }
+            else { fail Error.Corrupt }
+        }
+    }
+    eval_expr(q, row, args[1], mut tmp)?
+}
+
+priv fn fts_has_i64(sorted: [i64], target: i64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] < target { lo = mid + 1 }
+        else if sorted[mid] > target { hi = mid }
+        else { return true }
+    }
+    false
+}
+
+priv fn fts_cmp_by_id(a: (i64, Vec<OwnedVal>), b: (i64, Vec<OwnedVal>)) -> std.Ordering { a.0.cmp(b.0) }
+
+/// Materialize one FTS5 virtual table source for `source_data`.
+priv fn fts_preds_bounds(preds: [FtsRowidPred]) -> Option<(i64, i64)> {
+    let lo = std.i64.MIN
+    let hi = std.i64.MAX
+    for pr in preds {
+        match pr {
+            .AlwaysFalse => return .None,
+            .Cmp(op, key) => {
+                if op == CMP_EQ || op == CMP_IS {
+                    let iv: Option<i64> = match key {
+                        .Int(v) => .Some(v),
+                        .Real(f) => real_as_exact_int(f),
+                        _ => .None,
+                    }
+                    let .Some(v) = iv else { return .None }
+                    if v > lo { lo = v }
+                    if v < hi { hi = v }
+                } else if op == CMP_GE {
+                    if key is .Int(v) && v > lo { lo = v }
+                    else if key is .Null | .AboveInt { return .None }
+                } else if op == CMP_GT {
+                    if key is .Int(v) {
+                        if v == std.i64.MAX { return .None }
+                        if v + 1 > lo { lo = v + 1 }
+                    } else if key is .Null | .AboveInt { return .None }
+                } else if op == CMP_LE {
+                    if key is .Int(v) && v < hi { hi = v }
+                    else if key is .Null { return .None }
+                } else if op == CMP_LT {
+                    if key is .Int(v) {
+                        if v == std.i64.MIN { return .None }
+                        if v - 1 < hi { hi = v - 1 }
+                    } else if key is .Null { return .None }
+                }
+            }
+            _ => (),
+        }
+    }
+    if lo > hi { .None } else { .Some((lo, hi)) }
+}
+
+priv fn fts_source_relation(mut p: Pager, s: Schema, env: Scope, fi: u64, src_idx: u64) -> Relation needs { std.sys.Fs } fails { Error } {
+    let ft = s.fts[fi]
+    let rel = fts_describe_rel(ft)
+    if (env.pass is .Describe) || env.describe_only { return rel }
+    let plan_idx: Option<u64> = .None
+    let pi: u64 = 0
+    while pi < env.fts_plans.len() {
+        if env.fts_plans[pi].source_idx == src_idx { plan_idx = .Some(pi); break }
+        pi += 1
+    }
+    let has_match = plan_idx is .Some(idx) && env.fts_plans[idx].constraints.len() > 0
+    let any_col = if plan_idx is .Some(idx) {
+        for need in env.fts_plans[idx].need_cols { if need { break true } } else { false }
+    } else { true }
+    let ncols = ft.cols.len()
+    if !has_match {
+        let ext_name: str = match ft.content {
+            .External(name) => name,
+            .Contentless | .ContentlessDelete | .Normal => {
+                let sh = fts_open_shadows_read(p, s, ft)?
+                let d = decode_new()
+                let _ = fts_read_config(mut p, sh, mut d)?
+                let (lo, hi): (i64, i64) = if plan_idx is .Some(pidx) && env.fts_plans[pidx].rowid_preds.len() > 0 {
+                    let .Some(b) = fts_preds_bounds(env.fts_plans[pidx].rowid_preds.view_of()) else { return rel }
+                    b
+                } else { (std.i64.MIN, std.i64.MAX) }
+                let scan_spec = match sh.content {
+                    .Some(cs) => cs,
+                    .None => sh.docsize,
+                }
+                let is_normal = ft.content is .Normal
+                let c = open_cursor(p, scan_spec, .Current, .Asc)
+                let at = if lo == std.i64.MIN {
+                    first(mut p, scan_spec, mut c)?
+                } else {
+                    seek(mut p, scan_spec, mut c, .Rowid(lo), .Lower, mut d)?
+                }
+                while at is .Some(pos) {
+                    let rid = place_rowid(mut p, scan_spec, c, pos)?
+                    if rid > hi { break }
+                    let ok = if plan_idx is .Some(pidx) && env.fts_plans[pidx].rowid_preds.len() > 0 {
+                        fts_rowid_matches_preds(rid, env.fts_plans[pidx].rowid_preds.view_of())
+                    } else { true }
+                    if ok {
+                        let vals: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
+                        vals.push(.Int(rid))
+                        if is_normal && any_col {
+                            let data = payload_at(mut p, scan_spec, c, pos)?
+                            load_payload(mut p, .Current, data, mut d.bytes)?
+                            let decoded: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
+                            decode_owned(d.bytes.view_of(), ncols + 2, mut decoded)?
+                            if decoded.len() < ncols + 1 { fail Error.Corrupt }
+                            let ci: u64 = 0
+                            while ci < ncols {
+                                vals.push(decoded[ci + 1].clone())
+                                ci += 1
+                            }
+                        } else {
+                            let ci: u64 = 0
+                            while ci < ncols { vals.push(.Null); ci += 1 }
+                        }
+                        fts_push_rel_row(mut rel, move vals)?
+                    }
+                    if rid == hi { break }
+                    at = advance(mut p, scan_spec, mut c, mut d)?
+                }
+                return rel
+            }
+        }
+        // Full scan without MATCH reads the external content table directly.
+        let .Some(cti) = s.table_index(ext_name) else { fail Error.Sql { at: 0 } }
+        let ct = s.tables[cti]
+        if ct.root < 2 || ct.root.to_u64() > page_count(p) { fail Error.Corrupt }
+        let cmap = if any_col { fts_content_map(ct, ft)? } else { [] }
+        let is_rid = fts_content_is_rowid(ct, ft.content_rowid)
+        let rid_col: Option<u64> = if is_rid { .None } else {
+            let .Some(rc) = ct.col_index(ft.content_rowid) else { fail Error.Sql { at: 0 } }
+            .Some(rc)
+        }
+        let spec = reader_primary(ct, TableId { raw: cti.to_u32() }, TreeId { raw: 5u32 }, catalog_root(p, ct.root)?)?
+        let defaults = ss_defaults_at(ct, p.sql.now_ns)?
+        let c = open_cursor(p, spec, .Current, .Asc)
+        let d = decode_new()
+        let at = first(mut p, spec, mut c)?
+        while at is .Some(pos) {
+            let phys_id = if ct.without_rowid { 0i64 } else { place_rowid(mut p, spec, c, pos)? }
+            let vals: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
+            if any_col || !is_rid {
+                let data = payload_at(mut p, spec, c, pos)?
+                load_payload(mut p, .Current, data, mut d.bytes)?
+                let decoded = mu_decode(spec, ct, defaults.view_of(), phys_id, mut d)?
+                let out_id = match rid_col {
+                    .None => phys_id,
+                    .Some(rc) => {
+                        let rcol = ct.cols[rc]
+                        let .Some(id) = fts_content_rowid_scan(decoded.vals[rc], rcol.affinity, rcol.coll) else {
+                            at = advance(mut p, spec, mut c, mut d)?
+                            continue
+                        }
+                        id
+                    }
+                }
+                vals.push(.Int(out_id))
+                let ci: u64 = 0
+                while ci < ncols {
+                    vals.push(if any_col { decoded.vals[cmap[ci]].clone() } else { .Null })
+                    ci += 1
+                }
+            } else {
+                vals.push(.Int(phys_id))
+                let ci: u64 = 0
+                while ci < ncols { vals.push(.Null); ci += 1 }
+            }
+            fts_push_rel_row(mut rel, move vals)?
+            at = advance(mut p, spec, mut c, mut d)?
+        }
+        return rel
+    }
+
+    let .Some(pidx) = plan_idx else { fail Error.Corrupt }
+    let fp = env.fts_plans[pidx]
+    // env.retained already includes env.fts_plans[0].query_retained for this query's lifetime.
+    let qpool = env.fts_plans[0].queries.view_of()
+    let ids = fts_eval_constraints(mut p, s, ft, fp.constraints.view_of(), qpool, env.retained)?
+    if ids.len() == 0 { return rel }
+    if !any_col || (ft.content is .Contentless | .ContentlessDelete) {
+        if fp.rowid_preds.len() > 0 || (fp.rowid_slice is .Some) {
+            ids = fts_filter_ids(ids.view_of(), fp.rowid_preds.view_of(), fp.rowid_slice)
+        }
+        for rid in ids {
+            let vals: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
+            vals.push(.Int(rid))
+            let ci: u64 = 0
+            while ci < ncols { vals.push(.Null); ci += 1 }
+            fts_push_rel_row(mut rel, move vals)?
+        }
+        return rel
+    }
+    if ft.content is .Normal {
+        if fp.rowid_preds.len() > 0 || (fp.rowid_slice is .Some) {
+            ids = fts_filter_ids(ids.view_of(), fp.rowid_preds.view_of(), fp.rowid_slice)
+            if ids.len() == 0 { return rel }
+        }
+        let sh = fts_open_shadows_read(p, s, ft)?
+        let .Some(cs) = sh.content else { fail Error.Corrupt }
+        let d = decode_new()
+        let path: Vec<Step> = []
+        for rid in ids {
+            let vals: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
+            vals.push(.Int(rid))
+            if tr_rowid_path(mut p, cs, rid, mut path)? is .Some(data) {
+                load_payload(mut p, .Current, data, mut d.bytes)?
+                let decoded: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
+                decode_owned(d.bytes.view_of(), ncols + 2, mut decoded)?
+                if decoded.len() < ncols + 1 { fail Error.Corrupt }
+                let ci: u64 = 0
+                while ci < ncols {
+                    vals.push(if fp.need_cols[ci] { decoded[ci + 1].clone() } else { .Null })
+                    ci += 1
+                }
+            } else {
+                fail Error.Corrupt
+            }
+            fts_push_rel_row(mut rel, move vals)?
+        }
+        return rel
+    }
+    let .External(ext_name) = ft.content else { fail Error.Corrupt }
+    let .Some(cti) = s.table_index(ext_name) else { fail Error.Sql { at: 0 } }
+    let ct = s.tables[cti]
+    if ct.root < 2 || ct.root.to_u64() > page_count(p) { fail Error.Corrupt }
+    let cmap = fts_content_map(ct, ft)?
+    let is_rid = fts_content_is_rowid(ct, ft.content_rowid)
+    if !is_rid && (ct.col_index(ft.content_rowid) is .None) { fail Error.Sql { at: 0 } }
+    if fp.rowid_preds.len() > 0 || (fp.rowid_slice is .Some) {
+        ids = fts_filter_ids(ids.view_of(), fp.rowid_preds.view_of(), fp.rowid_slice)
+        if ids.len() == 0 { return rel }
+    }
+    let spec = reader_primary(ct, TableId { raw: cti.to_u32() }, TreeId { raw: 5u32 }, catalog_root(p, ct.root)?)?
+    let defaults = ss_defaults_at(ct, p.sql.now_ns)?
+    let d = decode_new()
+    if is_rid {
+        let path: Vec<Step> = []
+        for rid in ids {
+            let vals: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
+            vals.push(.Int(rid))
+            if tr_rowid_path(mut p, spec, rid, mut path)? is .Some(data) {
+                load_payload(mut p, .Current, data, mut d.bytes)?
+                let decoded = mu_decode(spec, ct, defaults.view_of(), rid, mut d)?
+                let ci: u64 = 0
+                while ci < ncols {
+                    vals.push(if fp.need_cols[ci] { decoded.vals[cmap[ci]].clone() } else { .Null })
+                    ci += 1
+                }
+            } else {
+                charge(mut rel.retained, 8)?
+                if rel.retained > MAX_RETAINED { fail Error.ResourceLimit }
+                rel.fts_missing.push(rid)
+                let ci: u64 = 0
+                while ci < ncols { vals.push(.Null); ci += 1 }
+            }
+            fts_push_rel_row(mut rel, move vals)?
+        }
+    } else {
+        let .Some(rc) = ct.col_index(ft.content_rowid) else { fail Error.Sql { at: 0 } }
+        let rcol = ct.cols[rc]
+        let by_id: Vec<(i64, Vec<OwnedVal>)> = []
+        let retained: u64 = 0
+        let c = open_cursor(p, spec, .Current, .Asc)
+        let at = first(mut p, spec, mut c)?
+        while at is .Some(pos) {
+            let phys_id = if ct.without_rowid { 0i64 } else { place_rowid(mut p, spec, c, pos)? }
+            let data = payload_at(mut p, spec, c, pos)?
+            load_payload(mut p, .Current, data, mut d.bytes)?
+            let decoded = mu_decode(spec, ct, defaults.view_of(), phys_id, mut d)?
+            if fts_content_rowid_match(decoded.vals[rc], rcol.affinity, rcol.coll) is .Some(k) && fts_has_i64(ids.view_of(), k) {
+                let projected: Vec<OwnedVal> = Vec.with_capacity(ncols)
+                let ci: u64 = 0
+                while ci < ncols {
+                    let v: OwnedVal = if fp.need_cols[ci] { decoded.vals[cmap[ci]].clone() } else { OwnedVal.Null }
+                    charge(mut retained, 32 + binding_bytes(v))?
+                    projected.push(move v)
+                    ci += 1
+                }
+                charge(mut retained, 64)?
+                if retained > MAX_RETAINED { fail Error.ResourceLimit }
+                by_id.push((k, move projected))
+            }
+            at = advance(mut p, spec, mut c, mut d)?
+        }
+        by_id.sort_by(fts_cmp_by_id)
+        for rid in ids {
+            let vals: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
+            vals.push(.Int(rid))
+            let lo: u64 = 0
+            let hi: u64 = by_id.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if by_id[mid].0 < rid { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < by_id.len() && by_id[lo].0 == rid {
+                let ci: u64 = 0
+                while ci < ncols { vals.push(by_id[lo].1[ci].clone()); ci += 1 }
+            } else {
+                charge(mut rel.retained, 8)?
+                if rel.retained > MAX_RETAINED { fail Error.ResourceLimit }
+                rel.fts_missing.push(rid)
+                let ci: u64 = 0
+                while ci < ncols { vals.push(.Null); ci += 1 }
+            }
+            fts_push_rel_row(mut rel, move vals)?
+        }
+    }
+    rel
+}

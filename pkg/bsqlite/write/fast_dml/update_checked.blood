@@ -1,0 +1,1088 @@
+/// `bsqlite` fast DML unique upsert and checked update planning/execution.
+namespace bsqlite
+
+priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
+    if !fd_ready_kind(s, fast.table, .Rowid) { return false }
+    s.rules.schema_used = true
+    let .Some(cat) = s.catalog else { return false }
+    let epoch = cat.epoch
+    let t = cat.schema.tables[fast.table.raw]
+    let rules = cat.tables[fast.table.raw]
+    let primary = cat.trees[rules.primary.raw]
+    let ncols = fast.defaults.len()
+    if t.cols.len() != ncols || ncols > FD_MAX_COLS { return false }
+    if rules.secondaries.len() != 1 || rules.secondaries[0] != fast.unique_tree { return false }
+    if rules.strict.len() != 0 && rules.strict.len() != ncols { return false }
+    let sec = cat.trees[fast.unique_tree.raw]
+    let .Terms(n_terms) = sec.unique else { return false }
+    if sec.partial is .Some || !mu_coverage_exact(cat, s.pager, s.facts, sec) { return false }
+    let usable = s.pager.pool.geometry.usable
+    let sec_max = tr_index_max_local(s.pager.pool.geometry)
+    if usable < 35 || sec_max == 0 { return false }
+    let pri_max = usable - 35
+    let args = [FastArg.Null; 32]
+    let hidden: Option<i64> = .None
+    if !fd_coerce_insert(t, plan, ncols, values, mut args, mut hidden, mut s.insert.row.vals) || hidden is .Some { return false }
+    if t.rowid_alias is .Some(ci) {
+        if !(args[ci] is .Default) { return false }
+        args[ci] = .Int(1)
+    }
+    let defaults = fast.defaults.view_of()
+    let fields = plan.tuples.fields.view_of()
+    let codes = [0u64; 32]
+    if !fd_col_codes(ncols, args, defaults, values, fields, s.insert.row.vals.view_of(), rules, mut codes) { return false }
+    if !fd_slots_within_budget(primary.slots.view_of(), ncols, codes, 6u64) ||
+        !fd_slots_within_budget(sec.slots.view_of(), ncols, codes, 6u64) { return false }
+    for k in 0..n_terms.to_u64() {
+        let .Column(c) = sec.slots[k] else { return false }
+        if codes[c.raw] == 0 { return false }
+    }
+    let before = s.pager.mutation
+    errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
+    let probed: Option<(bool, Node, Ticket)> = .None
+    let tried_int = false
+    if n_terms == 1 && sec.order.len() >= 1 && sec.order[0].field == 0 {
+        if sec.slots[0] is .Column(c0) {
+            let c0_code = codes[c0.raw]
+            let flags = if sec.order[0].direction is .Desc { 2u8 } else { 0u8 }
+            if c0_code >= 1 && c0_code <= 9 && c0_code != 7 {
+                if fd_arg_int(args[c0.raw], defaults, values, fields) is .Some(.Some(ki)) {
+                    tried_int = true
+                    probed = fd_find_index_int1(mut s.pager, sec, ki, flags, mut s.tree)?
+                }
+            } else if c0_code >= 13 && c0_code < 0x80 && (c0_code & 1) == 1 && (sec.order[0].coll is .Binary) {
+                if args[c0.raw] is .Slot(si) {
+                    if values[si] is .Text(tb) {
+                        tried_int = true
+                        probed = fd_find_index_text1(mut s.pager, sec, tb.view_of(), flags, mut s.tree)?
+                    }
+                }
+            }
+        }
+    }
+    let (hit, snode, sticket) = match probed {
+        .Some(found) => found,
+        .None => {
+            let prefix = sec.slots.view_of()[0..n_terms.to_u64()]
+            if !fd_encode_slots(prefix, ncols, args, codes, 0, 0, defaults, values, fields, s.insert.row.vals.view_of(), sec_max, mut s.work.key_buf.bytes) {
+                return false
+            }
+            if tried_int {
+                tr_find_record(mut s.pager, sec, s.work.key_buf.bytes.view_of(), n_terms, mut s.tree)?
+            } else {
+                fd_find_record_fast_inner(mut s.pager, sec, s.work.key_buf.bytes.view_of(), n_terms, true, mut s.tree)?
+            }
+        }
+    }
+    if hit {
+        if s.tree.path.len() == 0 { fail Error.Corrupt }
+        let top = s.tree.path[s.tree.path.len() - 1]
+        let (_, sdata) = tr_cell_view(s.pager, sticket, top.page, snode, top.child)?
+        let .Some(sd) = sdata else { fail Error.Corrupt }
+        if sd.first is .Some || sd.total > MAX_BUFFERED_RECORD { return false }
+        let victim_id = {
+            let spage = page_view(s.pager, sticket)?
+            let soff = sd.off.to_u64()
+            let slen = sd.local.to_u64()
+            if soff > spage.len || slen > spage.len - soff { fail Error.Corrupt }
+            fd_sec_trailing_rowid(spage[soff..soff + slen], sec.slots.len(), mut s.exec.decode.right)?
+        }
+        let rhit = empty_rowid_hit()
+        let .Some(rticket) = tr_rowid_lookup(mut s.pager, primary, victim_id, mut s.tree, mut rhit)? else {
+            fail Error.Corrupt
+        }
+        // Ordinary upsert_unique_hit / mu_unique_hit resolves the primary row before
+        // returning .Ignore for DO NOTHING; delegate overflowed or >64 MiB victims.
+        if rhit.has_overflow || rhit.total > MAX_BUFFERED_RECORD { return false }
+        match fast.action {
+            .Nothing => {
+                s.pager.err_ext = 0
+                fd_finish(mut s, epoch, before, 0)
+                return true
+            }
+            .Assign(sets) => {
+                if fast.has_do_update_ops && !fd_upsert_within_arena(plan, values) { return false }
+                let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
+                let cached_edge = fast_edge(s, fast.table, epoch)
+                let res = fd_upsert_patch_rowid(mut s, fast.table, t, rules, primary, sets.view_of(), victim_id,
+                                                rhit, rticket, args, defaults, values, fields)?
+                if res is .Reject { return false }
+                if s.pager.mutation != before {
+                    s.insert.mark = .None
+                    if (res is .Applied) && !was_virtual {
+                        if cached_edge is .Some(edge) { fd_keep_edge(mut s, fast.table, epoch, edge, rhit.leaf, before) }
+                    }
+                }
+                fd_finish(mut s, epoch, before, 1)
+                return true
+            }
+        }
+    }
+    if !fd_slots_fit(primary.slots.view_of(), ncols, codes, 6, pri_max) { return false }
+    if !(snode.kind is .IndexLeaf) || s.tree.path.len() == 0 { fail Error.Corrupt }
+    let sleaf = s.tree.path[s.tree.path.len() - 1].page
+    let cached_edge = fast_edge(s, fast.table, epoch)
+    let last_opt = match cached_edge {
+        .Some(e) => e.last,
+        .None => tr_max_rowid(mut s.pager, primary)?,
+    }
+    let new_id = match last_opt {
+        .Some(last) => if last == std.i64.MAX { return false } else { last + 1 },
+        .None => 1i64,
+    }
+    let rowid_code = serial_int(new_id)
+    if t.rowid_alias is .Some(ci) { args[ci] = .Int(new_id); codes[ci] = rowid_code }
+    if !fd_encode_slots(sec.slots.view_of(), ncols, args, codes, new_id, rowid_code,
+                        defaults, values, fields, s.insert.row.vals.view_of(), sec_max, mut s.work.key_buf.bytes) {
+        return false
+    }
+    if !fd_encode_slots(primary.slots.view_of(), ncols, args, codes, new_id, rowid_code,
+                        defaults, values, fields, s.insert.row.vals.view_of(), pri_max, mut s.insert.record.bytes) {
+        return false
+    }
+    let live_sticket = if cached_edge is .None && !tr_ticket_live(s.pager, sticket, sleaf) {
+        fetch(mut s.pager, sleaf, .Current, .Seek)?
+    } else { sticket }
+    let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
+    let lc_hot = !was_virtual && s.tree.lc_gen != 0 && s.tree.lc_mutation == before
+    s.insert.mark = .None
+    let sec_nt: Option<Ticket> = .None
+    let sec_local = fd_insert_index_landed_next(mut s.pager, sec, snode, live_sticket, s.work.key_buf.bytes.view_of(), mut s.tree, mut sec_nt)?
+    let edge = if cached_edge is .Some(e) && sec_local && !was_virtual && sleaf != e.page && e.initial == e.count {
+        let live_et: Option<Ticket> = match e.ticket {
+            .Some(et) => if tr_ticket_live(s.pager, et, e.page) { .Some(et) } else { .None },
+            .None => .None,
+        }
+        RightEdge { page: e.page, initial: e.count, count: e.count, last: e.last, revision: s.pager.mutation, ticket: live_et }
+    } else {
+        tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?
+    }
+    let next_edge = fd_append_rowid(mut s, fast.table, epoch, primary, edge, new_id)?
+    if lc_hot && sec_local {
+        if next_edge is .Some(ne) {
+            match sec_nt {
+                .Some(st) => tr_lc_update(mut s.tree, sleaf, st, false, 0, s.pager.mutation),
+                .None => tr_lc_drop(mut s.tree, sleaf, s.pager.mutation),
+            }
+            match ne.ticket {
+                .Some(nt) => tr_lc_update(mut s.tree, ne.page, nt, false, 0, s.pager.mutation),
+                .None => tr_lc_drop(mut s.tree, ne.page, s.pager.mutation),
+            }
+        }
+    }
+    fd_finish_rowid_insert(mut s, fast.table, epoch, before, ncols, new_id, args, defaults, values, fields)
+    true
+}
+
+priv fn fast_upsert_wr(mut s: Session, fast: FastUpsert, plan: InsertProgram, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
+    if !fd_ready_kind(s, fast.table, .Clustered) { return false }
+    s.rules.schema_used = true
+    let .Some(cat) = s.catalog else { return false }
+    let epoch = cat.epoch
+    let t = cat.schema.tables[fast.table.raw]
+    let rules = cat.tables[fast.table.raw]
+    let primary = cat.trees[rules.primary.raw]
+    let ncols = fast.defaults.len()
+    if t.cols.len() != ncols || ncols > FD_MAX_COLS || rules.secondaries.len() != 0 { return false }
+    if rules.strict.len() != 0 && rules.strict.len() != ncols { return false }
+    let max_local = tr_index_max_local(s.pager.pool.geometry)
+    if max_local == 0 { return false }
+    let args = [FastArg.Null; 32]
+    let hidden: Option<i64> = .None
+    if !fd_coerce_insert(t, plan, ncols, values, mut args, mut hidden, mut s.insert.row.vals) || hidden is .Some { return false }
+    let defaults = fast.defaults.view_of()
+    let fields = plan.tuples.fields.view_of()
+    let codes = [0u64; 32]
+    if !fd_col_codes(ncols, args, defaults, values, fields, s.insert.row.vals.view_of(), rules, mut codes) { return false }
+    for term in primary.order {
+        let .Column(c) = primary.slots[term.field] else { return false }
+        if codes[c.raw] == 0 { return false }
+    }
+    if !fd_encode_slots(primary.slots.view_of(), ncols, args, codes, 0, 0,
+                        defaults, values, fields, s.insert.row.vals.view_of(), max_local, mut s.insert.record.bytes) {
+        return false
+    }
+    let before = s.pager.mutation
+    errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
+    let (hit, node, ticket) = fd_find_record_fast_inner(mut s.pager, primary, s.insert.record.bytes.view_of(), primary.order.len().to_u32(), true, mut s.tree)?
+    if !hit {
+        let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
+        let lc_hot = !was_virtual && s.tree.lc_gen != 0 && s.tree.lc_mutation == before
+        let pleaf = if s.tree.path.len() != 0 { s.tree.path[s.tree.path.len() - 1].page } else { PageId { raw: 0 } }
+        s.insert.mark = .None
+        let next_t: Option<Ticket> = .None
+        let local = fd_insert_index_landed_next(mut s.pager, primary, node, ticket, s.insert.record.bytes.view_of(), mut s.tree, mut next_t)?
+        if lc_hot && local { fd_lc_finish(mut s.tree, pleaf, next_t, false, .None, s.pager.mutation) }
+        if fd_stage_insert_classes(mut s, fast.table, ncols, 0, args, defaults, values, fields) {
+            mu_account(mut s.facts, fast.table, s.insert.row, true)
+        }
+        fd_finish(mut s, epoch, before, 1)
+        return true
+    }
+    match fast.action {
+        .Nothing => {
+            s.pager.err_ext = 0
+            fd_finish(mut s, epoch, before, 0)
+            true
+        }
+        .Assign(sets) => {
+            if fast.has_do_update_ops && !fd_upsert_within_arena(plan, values) { return false }
+            if s.tree.path.len() == 0 { fail Error.Corrupt }
+            let depth = s.tree.path.len() - 1
+            let top = s.tree.path[depth]
+            let (_, data) = tr_cell_view(s.pager, ticket, top.page, node, top.child)?
+            let .Some(d) = data else { fail Error.Corrupt }
+            if d.first is .Some { return false }
+            if !fd_upsert_patch_record(mut s, fast.table, t, rules, primary, sets.view_of(), top.page, top.child,
+                                       depth.to_u32(), node, ticket, d.off.to_u64(), d.total, max_local,
+                                       args, defaults, values, fields)? {
+                return false
+            }
+            fd_finish(mut s, epoch, before, 1)
+            true
+        }
+    }
+}
+
+// ---- Fast checked rowid UPDATE (CHECK, secondary index, rowid FK, trigger) --
+
+@inline
+priv fn fd_is_cmp_op(op: u8) -> bool {
+    op == CMP_EQ || op == CMP_NE || op == CMP_LT || op == CMP_LE || op == CMP_GT || op == CMP_GE
+}
+
+@inline
+priv fn fd_flip_cmp(op: u8) -> u8 {
+    if op == CMP_LT { CMP_GT }
+    else if op == CMP_LE { CMP_GE }
+    else if op == CMP_GT { CMP_LT }
+    else if op == CMP_GE { CMP_LE }
+    else { op }
+}
+
+@inline
+priv fn fd_eval_cmp_i64(a: i64, op: u8, b: i64) -> bool {
+    if op == CMP_EQ { a == b }
+    else if op == CMP_NE { a != b }
+    else if op == CMP_LT { a < b }
+    else if op == CMP_LE { a <= b }
+    else if op == CMP_GT { a > b }
+    else { a >= b }
+}
+
+priv fn fd_check_int_lit(q: Query, e: ExprId) -> Option<i64> {
+    match q.exprs[e.raw].kind {
+        .Lit(.Int(n)) => .Some(n),
+        .Neg(inner) => match q.exprs[inner.raw].kind {
+            .Lit(.Int(n)) => if n == std.i64.MIN { .None } else { .Some(-n) },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn fd_collect_checks(q: Query, e: ExprId, ncols: u64, rowid_alias: Option<u32>,
+                     mut checks: [FastCheck; 4], mut nchecks: u8) -> bool {
+    match q.exprs[e.raw].kind {
+        .And(a, b) => fd_collect_checks(q, a, ncols, rowid_alias, mut checks, mut nchecks) &&
+            fd_collect_checks(q, b, ncols, rowid_alias, mut checks, mut nchecks),
+        .CmpCol(cmp) => {
+            if nchecks.to_u64() >= FD_MAX_CHECKS || !fd_is_cmp_op(cmp.op) { return false }
+            let .Int(rhs) = cmp.lit else { return false }
+            if cmp.col.to_u64() >= ncols || rowid_alias == .Some(cmp.col) { return false }
+            checks[nchecks] = FastCheck { col: cmp.col, op: cmp.op, rhs }
+            nchecks += 1
+            true
+        }
+        .Bin(bn) => {
+            if nchecks.to_u64() >= FD_MAX_CHECKS || !fd_is_cmp_op(bn.op) { return false }
+            if q.exprs[bn.lhs.raw].kind is .Col(c) {
+                if c.to_u64() >= ncols || rowid_alias == .Some(c) { return false }
+                let .Some(rhs) = fd_check_int_lit(q, bn.rhs) else { return false }
+                checks[nchecks] = FastCheck { col: c, op: bn.op, rhs }
+                nchecks += 1
+                return true
+            }
+            if q.exprs[bn.rhs.raw].kind is .Col(c) {
+                if c.to_u64() >= ncols || rowid_alias == .Some(c) { return false }
+                let .Some(rhs) = fd_check_int_lit(q, bn.lhs) else { return false }
+                checks[nchecks] = FastCheck { col: c, op: fd_flip_cmp(bn.op), rhs }
+                nchecks += 1
+                return true
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn fd_compile_trig_insert(cat: Catalog, owner_id: TableId, owner: Table, step: TriggerStep) -> Option<FastTrigInsert> {
+    if step.verb != .Insert || trigger_single_values_kind(step) != 1 { return .None }
+    if !(step.mode is .None || step.mode == .Some(.Abort)) { return .None }
+    let .Some(.Table(ti)) = step.target else { return .None }
+    if ti == owner_id || ti.raw.to_u64() >= cat.tables.len() || ti.raw.to_u64() >= cat.schema.tables.len() { return .None }
+    let at = cat.schema.tables[ti.raw]
+    let arules = cat.tables[ti.raw]
+    let ancols = at.cols.len()
+    if ancols == 0 || ancols > FD_MAX_TRIG_COLS || at.without_rowid || at.generated.len() != 0 || at.generated_order.len() != 0 {
+        return .None
+    }
+    if arules.secondaries.len() != 0 || arules.checks.len() != 0 || arules.has_references { return .None }
+    if arules.strict.len() != 0 && arules.strict.len() != ancols { return .None }
+    let .Some(at_obj) = (try table_object(cat, ti)).ok() else { return .None }
+    if trigger_target_has_trigger(cat, at_obj) { return .None }
+    let aprim = cat.trees[arules.primary.raw]
+    if !(aprim.kind is .Rowids) { return .None }
+    let aslots = aprim.slots.view_of()
+    if aslots.len() != ancols { return .None }
+    for i in 0..ancols {
+        let col = at.cols[i]
+        if !(col.dflt is .None | .Null) || !(col.visibility is .Visible) || col.generated { return .None }
+        if aslots.len() != 0 {
+            match aslots[i] {
+                .Column(c) => if c.raw.to_u64() != i { return .None },
+                .NullAlias => if at.rowid_alias != .Some(i.to_u32()) { return .None },
+                .Rowid => return .None,
+            }
+        }
+    }
+    let q = step.arena
+    if q.value_rows.len() != 1 || q.value_rows[0].len() != step.width || step.targets.len() != step.width { return .None }
+    let args = [FastTrigArg.Null; 16]
+    let seen = [false; 16]
+    let exprs = q.value_rows[0].view_of()
+    for k in 0..step.width {
+        let .Column(dst) = step.targets[k] else { return .None }
+        let di = dst.raw.to_u64()
+        if di >= ancols || at.rowid_alias == .Some(dst.raw) || seen[di] { return .None }
+        seen[di] = true
+        let arg: FastTrigArg = match q.exprs[exprs[k].raw].kind {
+            .Extension(site) => {
+                if site.to_u64() >= q.operands.len() { return .None }
+                let rslot = q.operands[site].slot.raw.to_u64()
+                if rslot >= step.reads.len() { return .None }
+                let rd = step.reads[rslot]
+                match rd.target {
+                    .Rowid => if rd.side is .Old { .OldRowid } else if rd.side is .New { .NewRowid } else { return .None },
+                    .Column(sc) => {
+                        if sc.raw.to_u64() >= owner.cols.len() { return .None }
+                        if owner.rowid_alias == .Some(sc.raw) {
+                            if rd.side is .Old { .OldRowid } else if rd.side is .New { .NewRowid } else { return .None }
+                        } else if rd.side is .Old {
+                            .OldCol(sc.raw)
+                        } else if rd.side is .New {
+                            .NewCol(sc.raw)
+                        } else { return .None }
+                    }
+                }
+            }
+            .Lit(.Null) => .Null,
+            .Lit(.Int(v)) => .Int(v),
+            .Truth(b) => .Int(if b { 1 } else { 0 }),
+            _ => return .None,
+        }
+        args[di] = arg
+    }
+    for i in 0..ancols {
+        if arules.required[i] && at.rowid_alias != .Some(i.to_u32()) && !seen[i] { return .None }
+    }
+    .Some(FastTrigInsert {
+        active: true,
+        target: ti,
+        ncols: ancols,
+        autoinc: at.autoincrement is .Some,
+        args,
+    })
+}
+
+/// Prepared single-row `UPDATE t SET ... WHERE rowid = k` supporting simple
+/// integer CHECKs, at most one non-partial secondary index, up to four
+/// immediate rowid parent FKs (no incoming FKs), and at most one unconditional
+/// single-INSERT AFTER UPDATE trigger into a leaf table.
+priv fn fast_update_checked_plan(cat: Catalog, m: Mutation, units: [TriggerUnit]) -> Option<FastDml> {
+    let .Table(table) = m.target else { return .None }
+    if table.raw.to_u64() >= cat.tables.len() || table.raw.to_u64() >= cat.schema.tables.len() { return .None }
+    if m.returning is .Some || m.deferred || m.query.subqueries.len() != 0 { return .None }
+    if !(m.policy is .None || m.policy == .Some(.Abort)) { return .None }
+    let t = cat.schema.tables[table.raw]
+    let rules = cat.tables[table.raw]
+    let primary = cat.trees[rules.primary.raw]
+    let ncols = t.cols.len()
+    if t.without_rowid || !(primary.kind is .Rowids) || t.generated.len() != 0 || t.autoincrement is .Some { return .None }
+    if ncols == 0 || ncols > FD_MAX_COLS { return .None }
+    if rules.strict.len() != 0 && rules.strict.len() != ncols { return .None }
+    let q = m.query
+    if m.targets.len() == 0 || m.targets.len() > FD_MAX_SETS || q.cols.len() != m.targets.len() { return .None }
+    if m.indexes.len() > 1 { return .None }
+    let .Some(key) = fd_key(q, t) else { return .None }
+    let sets: Vec<FastSet> = []
+    for i in 0..m.targets.len() {
+        let .Column(col) = m.targets[i] else { return .None }
+        if col.raw.to_u64() >= ncols || t.rowid_alias == .Some(col.raw) || t.cols[col.raw].generated { return .None }
+        for prev in 0..i {
+            if sets[prev].col == col.raw { return .None }
+        }
+        let .Some(field) = fd_field(primary, col.raw) else { return .None }
+        let .Some(rhs) = fd_rhs(q, t, primary, q.cols[i].expr) else { return .None }
+        sets.push(FastSet { col: col.raw, field, rhs })
+    }
+    let checks = [FastCheck {}; 4]
+    let nchecks = 0u8
+    for cq in rules.checks {
+        if cq.cols.len() != 1 { return .None }
+        if !fd_collect_checks(cq, cq.cols[0].expr, ncols, t.rowid_alias, mut checks, mut nchecks) { return .None }
+    }
+    for ci in 0..nchecks {
+        if t.cols[checks[ci].col].affinity is .Real { return .None }
+    }
+    let has_sec = false
+    let sec_tree = TreeId { raw: 0 }
+    let sec_unique_terms = 0u32
+    let sec_ncols = 0u8
+    let sec_cols = [0u32; 8]
+    if m.indexes.len() == 1 {
+        let sid = m.indexes[0]
+        if sid.raw.to_u64() >= cat.trees.len() { return .None }
+        let in_rules = for rs in rules.secondaries { if rs == sid { break true } } else { false }
+        if !in_rules { return .None }
+        let sec = cat.trees[sid.raw]
+        if !(sec.kind is .Secondary) || sec.partial is .Some { return .None }
+        let sslots = sec.slots.view_of()
+        if sslots.len() < 2 || sslots.len() - 1 > FD_MAX_SEC_COLS { return .None }
+        if !(sslots[sslots.len() - 1] is .Rowid) { return .None }
+        let nc = sslots.len() - 1
+        for k in 0..nc {
+            let .Column(c) = sslots[k] else { return .None }
+            if c.raw.to_u64() >= ncols { return .None }
+            sec_cols[k] = c.raw
+        }
+        let ut = match sec.unique {
+            .Terms(nt) => {
+                if nt == 0 || nt.to_u64() > nc { return .None }
+                nt
+            }
+            _ => 0u32,
+        }
+        has_sec = true
+        sec_tree = sid
+        sec_unique_terms = ut
+        sec_ncols = nc.to_u8()
+    }
+    let fks = [FastFk {}; 4]
+    let nfks = 0u8
+    let trig = FastTrigInsert {}
+    if cat.objects is .Some(objects) {
+        for r in objects.references {
+            if r.resolved is .Some(pk) && pk.table == table { return .None }
+            if r.owner == table {
+                let .Some(pk) = r.resolved else { return .None }
+                if r.timing != .Immediate || pk.table == table || pk.pairs.len() != 1 { return .None }
+                if pk.tree.raw.to_u64() >= cat.trees.len() { return .None }
+                if !(cat.trees[pk.tree.raw].kind is .Rowids) { return .None }
+                let child_col = pk.pairs[0].child.raw
+                for si in 0..sets.len() {
+                    if sets[si].col == child_col {
+                        if nfks.to_u64() >= FD_MAX_FKS { return .None }
+                        fks[nfks] = FastFk { set_idx: si.to_u8(), parent_tree: pk.tree }
+                        nfks += 1
+                    }
+                }
+            }
+        }
+        if objects.triggers.len() != 0 {
+            let .Some(obj) = (try table_object(cat, table)).ok() else { return .None }
+            let trig_count = 0u64
+            for rule in objects.triggers {
+                if !fires_for(rule, obj, .Update, m.mentioned.view_of()) { continue }
+                if rule.timing != .After || rule.guard.len() != 0 || rule.body.len() != 1 || trig_count != 0 {
+                    return .None
+                }
+                let matched_unit = for unit in units {
+                    if unit.line == rule.line {
+                        if unit.condition is .Some || unit.steps.len() != 1 { return .None }
+                        let .Some(compiled) = fd_compile_trig_insert(cat, table, t, unit.steps[0]) else { return .None }
+                        trig = move compiled
+                        break true
+                    }
+                } else { false }
+                if !matched_unit { return .None }
+                trig_count += 1
+            }
+        }
+    }
+    if nchecks == 0 && !has_sec && nfks == 0 && !trig.active { return .None }
+    .Some(.UpdateChecked(Box.new(FastUpdateChecked {
+        table, key, sets: move sets, nchecks, checks,
+        has_sec, sec_tree, sec_unique_terms, sec_ncols, sec_cols,
+        nfks, fks, trig: move trig,
+    })))
+}
+
+@inline
+priv fn fd_find_set(sets: [FastSet], col: u32) -> u8 {
+    for i in 0..sets.len() {
+        if sets[i].col == col { return i.to_u8() }
+    }
+    255u8
+}
+
+/// Read an integer or NULL column from either `cells[set_idx]` (when `is_new`
+/// and present in `sets`) or the decoded `record`. Returns `.None` for any
+/// non-integer, non-NULL value.
+@inline
+priv fn fd_col_int_or_null(record: [u8], rec: Rec, sets: [FastSet], cells: [FastCell],
+                      primary: TreeSpec, col: u32, is_new: bool) -> Option<Option<i64>> fails { Error } {
+    if is_new {
+        let si = fd_find_set(sets, col)
+        if si != 255u8 {
+            return match cells[si] {
+                .Null => .Some(.None),
+                .Int(v) => .Some(.Some(v)),
+                _ => .None,
+            }
+        }
+    }
+    let .Some(f) = fd_field(primary, col) else { return .None }
+    fd_stored(record, rec, f)?
+}
+
+priv fn fd_encode_sec_from(sec_cols: [u32; 8], sec_ncols: u64, id: i64, record: [u8], rec: Rec,
+                      sets: [FastSet], cells: [FastCell], values: [OwnedVal], lits: [u8], t: Table, primary: TreeSpec,
+                      is_new: bool, max_local: u64, non_null_terms: u64,
+                      mut out: std.bytes.Bytes) -> bool fails { Error } {
+    let tys = [0u64; 9]
+    let srcs = [255u8; 8]
+    let fields = [0u32; 8]
+    let serials = 0u64
+    let body = 0u64
+    let id_ty = serial_int(id)
+    for k in 0..sec_ncols {
+        let c = sec_cols[k]
+        let ty = if is_new && fd_find_set(sets, c) != 255u8 {
+            let si = fd_find_set(sets, c)
+            srcs[k] = si
+            fd_serial(cells[si], values)?
+        } else if t.rowid_alias == .Some(c) {
+            srcs[k] = 254u8
+            id_ty
+        } else {
+            let .Some(f) = fd_field(primary, c) else { return false }
+            if f.to_u64() >= rec.types.len() { return false }
+            fields[k] = f
+            rec.types[f]
+        }
+        if k < non_null_terms && ty == 0 { return false }
+        if ty == 10 || ty == 11 { return false }
+        tys[k] = ty
+        serials += varint_len(ty)
+        let w = serial_len(ty)?
+        if w > max_local - body { return false }
+        body += w
+    }
+    tys[sec_ncols] = id_ty
+    serials += varint_len(id_ty)
+    let id_w = tr_int_width(id_ty)
+    if id_w > max_local - body { return false }
+    body += id_w
+    let h = serial_header_len(serials)
+    if h > max_local - body || h + body == 0 { return false }
+    out.clear()
+    out.reserve(h + body)
+    put_varint(mut out, h)
+    for k in 0..(sec_ncols + 1) { put_varint(mut out, tys[k]) }
+    for k in 0..sec_ncols {
+        let tag = srcs[k]
+        if tag < 254u8 {
+            fd_put_with(cells[tag], tys[k], values, lits, mut out)
+        } else if tag == 254u8 {
+            tr_put_int(mut out, id, id_w)
+        } else {
+            let w = serial_len(tys[k])?
+            if w != 0 {
+                let off = rec.offs[fields[k]]
+                if off > record.len() || w > record.len() - off { fail Error.Corrupt }
+                fd_append_small(mut out, record[off..(off + w)])
+            }
+        }
+    }
+    tr_put_int(mut out, id, id_w)
+    true
+}
+
+priv fn fd_aff_allows_serial(aff: Affinity, ty: u64) -> bool {
+    if ty == 0 { return true }
+    if aff is .Blob | .None { return true }
+    if aff is .Integer | .Numeric { return serial_is_int(ty) }
+    if aff is .Real { return ty == 7 }
+    if aff is .Text { return ty >= 13 && (ty & 1) == 1 }
+    false
+}
+
+@overflow(wrap)
+priv fn fd_encode_trig_rec(trig: FastTrigInsert, owner: Table, at: Table, arules: Rules, id: i64, record: [u8], rec: Rec,
+                      sets: [FastSet], cells: [FastCell], values: [OwnedVal], lits: [u8], primary: TreeSpec,
+                      max_local: u64, mut out: std.bytes.Bytes) -> bool fails { Error } {
+    if trig.ncols > 16 || max_local > MAX_PAGE_SIZE || record.len() > MAX_PAGE_SIZE { return false }
+    let tys = [0u64; 16]
+    let kinds = [0u8; 16] // 0=null, 1=int(iv), 2=cell(si), 3=raw(rf)
+    let ivs = [0i64; 16]
+    let rfs = [0u32; 16]
+    let serials = 0u64
+    let body = 0u64
+    let has_strict = arules.strict.len() != 0
+    for i in 0..trig.ncols {
+        if at.rowid_alias == .Some(i.to_u32()) {
+            tys[i] = 0
+            serials += 1
+            continue
+        }
+        let aff = at.cols[i].affinity
+        let ty = match trig.args[i] {
+            .Null => 0u64,
+            .Int(v) => { kinds[i] = 1; ivs[i] = v; serial_int(v) }
+            .OldRowid | .NewRowid => { kinds[i] = 1; ivs[i] = id; serial_int(id) }
+            .OldCol(c) => {
+                let .Some(f) = fd_field(primary, c) else { return false }
+                if c.to_u64() >= owner.cols.len() || f.to_u64() >= rec.types.len() { return false }
+                let raw_ty = rec.types[f]
+                if raw_ty == 7 || (owner.cols[c].affinity is .Real && serial_is_int(raw_ty)) { return false }
+                kinds[i] = 3; rfs[i] = f
+                raw_ty
+            }
+            .NewCol(c) => {
+                let si = fd_find_set(sets, c)
+                if si != 255u8 {
+                    if c.to_u64() >= owner.cols.len() { return false }
+                    if cells[si] is .Real(fv) && fv != fv { return false }
+                    let set_ty = fd_serial(cells[si], values)?
+                    if owner.cols[c].affinity is .Real && serial_is_int(set_ty) { return false }
+                    kinds[i] = 2; rfs[i] = si.to_u32()
+                    set_ty
+                } else {
+                    let .Some(f) = fd_field(primary, c) else { return false }
+                    if c.to_u64() >= owner.cols.len() || f.to_u64() >= rec.types.len() { return false }
+                    let raw_ty = rec.types[f]
+                    if raw_ty == 7 || (owner.cols[c].affinity is .Real && serial_is_int(raw_ty)) { return false }
+                    kinds[i] = 3; rfs[i] = f
+                    raw_ty
+                }
+            }
+        }
+        if ty == 0 && arules.required[i] { return false }
+        if ty == 10 || ty == 11 { return false }
+        if !fd_aff_allows_serial(aff, ty) { return false }
+        if has_strict && !strict_admits(arules.strict[i], ty) { return false }
+        tys[i] = ty
+        let w = if ty < 0x80u64 {
+            serials += 1u64
+            fast_serial_len(ty.to_u8())
+        } else {
+            serials += varint_len(ty)
+            serial_len(ty)?
+        }
+        if w > max_local - body { return false }
+        body += w
+    }
+    let h = serial_header_len(serials)
+    if h > max_local - body || h + body == 0 { return false }
+    out.clear()
+    out.reserve(h + body)
+    put_varint(mut out, h)
+    for i in 0..trig.ncols { put_varint(mut out, tys[i]) }
+    for i in 0..trig.ncols {
+        let kd = kinds[i]
+        if kd == 0 { continue }
+        let ty = tys[i]
+        if kd == 1 {
+            tr_put_int(mut out, ivs[i], tr_int_width(ty))
+        } else if kd == 2 {
+            fd_put_with(cells[rfs[i]], ty, values, lits, mut out)
+        } else {
+            let w = if ty < 0x80u64 { fast_serial_len(ty.to_u8()) } else { serial_len(ty)? }
+            if w != 0 {
+                let off = rec.offs[rfs[i]]
+                if off > record.len() || w > record.len() - off { fail Error.Corrupt }
+                fd_append_small(mut out, record[off..(off + w)])
+            }
+        }
+    }
+    true
+}
+
+/// Check whether either adjacent slot (`uslot - 1` or `uslot`) on index leaf `uleaf`
+/// holds a wholly local payload byte-identical to `old_sec`. Returns its page-relative
+/// payload byte offset when found.
+priv fn fd_find_adj_index_cell(p: Pager, ticket: Ticket, uleaf: PageId, unode: Node,
+                          uslot: u32, old_sec: [u8]) -> Option<u64> {
+    if !(unode.kind is .IndexLeaf) || old_sec.len() == 0u64 { return .None }
+    let .Ok(page) = try page_view(p, ticket) else { return .None }
+    let plen = page.len()
+    let target_len = old_sec.len()
+    if uslot > 0u32 && uslot - 1u32 < unode.count {
+        let .Ok((_, data_opt)) = try tr_cell_view(p, ticket, uleaf, unode, uslot - 1u32) else { return .None }
+        if data_opt is .Some(d) && d.first is .None && d.local.to_u64() == target_len {
+            let off = d.off.to_u64()
+            if off <= plen && target_len <= plen - off && mu_bytes(page[off..(off + target_len)], old_sec) {
+                return .Some(off)
+            }
+        }
+    }
+    if uslot < unode.count {
+        let .Ok((_, data_opt)) = try tr_cell_view(p, ticket, uleaf, unode, uslot) else { return .None }
+        if data_opt is .Some(d) && d.first is .None && d.local.to_u64() == target_len {
+            let off = d.off.to_u64()
+            if off <= plen && target_len <= plen - off && mu_bytes(page[off..(off + target_len)], old_sec) {
+                return .Some(off)
+            }
+        }
+    }
+    .None
+}
+
+priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8], values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
+    if s.draining.len() != 0 || !in_transaction(s.pager) || !(s.pager.phase is .Editing) { return false }
+    let pinned_excl = exclusive_wal(s.pager) && s.pager.files.main is .Some &&
+        s.pager.files.shm is .Some && s.pager.files.wal is .Some
+    if !writer_access(s.pager.lease.access) || !(s.pager.lease.guard is .Private | .Live || pinned_excl) { return false }
+    if s.pager.lease.access is .SharedWriter && !s.pager.tx_write_lock { return false }
+    if s.rules.foreign_keys && s.rules.log.live.len() != 0 { return false }
+    let .Some(cat) = s.catalog else { return false }
+    let epoch = cat.epoch
+    if epoch != s.pager.schema_epoch { return false }
+    if fast.table.raw.to_u64() >= cat.tables.len() || fast.table.raw.to_u64() >= cat.schema.tables.len() { return false }
+    let t = cat.schema.tables[fast.table.raw]
+    let rules = cat.tables[fast.table.raw]
+    let primary = cat.trees[rules.primary.raw]
+    if t.without_rowid || !(primary.kind is .Rowids) || t.generated.len() != 0 { return false }
+    let sets = fast.sets.view_of()
+    let child_tracked = fd_tracked(s.facts, fast.table, sets, false)
+    let usable = s.pager.pool.geometry.usable
+    if usable < 35 { return false }
+    let max_local = usable - 35
+    if fast.has_sec {
+        let sec = cat.trees[fast.sec_tree.raw]
+        if sec.partial is .Some || !mu_coverage_exact(cat, s.pager, s.facts, sec) { return false }
+        if tr_index_max_local(s.pager.pool.geometry) == 0 { return false }
+    }
+    let none_sets: [FastSet; 0] = []
+    let audit_tracked = fast.trig.active && fd_tracked(s.facts, fast.trig.target, none_sets, true)
+    defer {
+        if s.work.key_buf.bytes.len() != 0 { s.work.key_buf.bytes.clear() }
+        if s.work.val_buf.bytes.len() != 0 { s.work.val_buf.bytes.clear() }
+        if s.exec.decode.bytes.len() != 0 { s.exec.decode.bytes.clear() }
+    }
+    s.rules.schema_used = true
+    let .Some(key_opt) = fd_integer(fast.key, values) else { return false }
+    let before = s.pager.mutation
+    let .Some(id) = key_opt else {
+        fd_finish(mut s, epoch, before, 0)
+        return true
+    }
+    let hit = empty_rowid_hit()
+    let .Some(cticket) = tr_rowid_lookup(mut s.pager, primary, id, mut s.tree, mut hit)? else {
+        fd_finish(mut s, epoch, before, 0)
+        return true
+    }
+    if hit.has_overflow { return false }
+    let off = hit.off.to_u64()
+    let total = hit.total
+    let pslots_len = primary.slots.len()
+    let leaf = hit.leaf
+    let slot = hit.slot
+    let node = hit.node
+    let fk_vals: [Option<i64>; 4] = [.None; 4]
+    let plan: FdPlan = .Reject
+    {
+        let page = page_view(s.pager, cticket)?
+        if off > page.len() || total > page.len() - off { fail Error.Corrupt }
+        let record = page[off..(off + total)]
+        checked_record(record, total, mut s.exec.decode.left)?
+        if s.exec.decode.left.types.len() != pslots_len { return false }
+        plan = fd_splice(sets, t, rules, record, s.exec.decode.left, values, lits, max_local, true,
+                         mut s.insert.cells, mut s.insert.record.bytes)?
+        if plan is .Reject { return false }
+        let cells = s.insert.cells.view_of()
+        for ci in 0..fast.nchecks.to_u64() {
+            let ck = fast.checks[ci]
+            let .Some(vo) = fd_col_int_or_null(record, s.exec.decode.left, sets, cells, primary, ck.col, true)? else { return false }
+            if vo is .Some(v) && !fd_eval_cmp_i64(v, ck.op, ck.rhs) { return false }
+        }
+        if s.rules.foreign_keys {
+            for fi in 0..fast.nfks.to_u64() {
+                let si = fast.fks[fi].set_idx
+                match cells[si] {
+                    .Null => fk_vals[fi] = .None,
+                    .Int(pid) => fk_vals[fi] = .Some(pid),
+                    _ => return false,
+                }
+            }
+        }
+        if fast.has_sec {
+            let sec_max = tr_index_max_local(s.pager.pool.geometry)
+            let nc = fast.sec_ncols.to_u64()
+            if !fd_encode_sec_from(fast.sec_cols, nc, id, record, s.exec.decode.left, sets, cells, values, lits, t, primary,
+                                   false, sec_max, 0, mut s.work.val_buf.bytes)? { return false }
+            if !fd_encode_sec_from(fast.sec_cols, nc, id, record, s.exec.decode.left, sets, cells, values, lits, t, primary,
+                                   true, sec_max, fast.sec_unique_terms.to_u64(), mut s.work.key_buf.bytes)? { return false }
+        }
+        if fast.trig.active {
+            let at = cat.schema.tables[fast.trig.target.raw]
+            let arules = cat.tables[fast.trig.target.raw]
+            if !fd_encode_trig_rec(fast.trig, t, at, arules, id, record, s.exec.decode.left, sets, cells, values, lits,
+                                   primary, max_local, mut s.exec.decode.bytes)? { return false }
+        }
+        if child_tracked && !fd_class_row(s.facts, t, primary, fast.table, id, record, s.exec.decode.left, mut s.insert.row)? { return false }
+    }
+    let sec_changed = fast.has_sec && !mu_bytes(s.work.val_buf.bytes.view_of(), s.work.key_buf.bytes.view_of())
+    let u_land: Option<(Node, Ticket, PageId, u32)> = .None
+    if sec_changed && fast.sec_unique_terms != 0 {
+        let sec = cat.trees[fast.sec_tree.raw]
+        let (uhit, unode, uticket) = fd_find_record_fast(mut s.pager, sec, s.work.key_buf.bytes.view_of(), fast.sec_unique_terms, mut s.tree)?
+        if uhit { return false }
+        let plen = s.tree.path.len()
+        if plen != 0 && unode.kind is .IndexLeaf && s.tree.path[plen - 1].page != leaf {
+            let st = s.tree.path[plen - 1]
+            u_land = .Some((unode, uticket, st.page, st.child))
+        }
+    }
+    if s.rules.foreign_keys {
+        for fi in 0..fast.nfks.to_u64() {
+            if fk_vals[fi] is .Some(pid) {
+                let ptree = cat.trees[fast.fks[fi].parent_tree.raw]
+                let fhit = empty_rowid_hit()
+                if fd_fk_lookup_rowid(mut s.pager, ptree, pid, primary.root.raw, mut s.tree, mut fhit)? is .None { return false }
+            }
+        }
+    }
+    let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
+    let audit_cached: Option<RightEdge> = if fast.trig.active { fast_edge(s, fast.trig.target, epoch) } else { .None }
+    let audit_edge_ok = !was_virtual && audit_cached is .Some(ae) && ae.initial == ae.count && ae.page != leaf
+    let audit_id = 0i64
+    let seq_cache: SeqCache = .Unknown
+    let seq_fast: Option<(PageId, u64, u32, u64)> = .None
+    if fast.trig.active {
+        let at = cat.schema.tables[fast.trig.target.raw]
+        let aprim = cat.trees[cat.tables[fast.trig.target.raw].primary.raw]
+        let last_opt = match audit_cached {
+            .Some(e) => e.last,
+            .None => tr_max_rowid(mut s.pager, aprim)?,
+        }
+        if fast.trig.autoinc {
+            let .Some(si) = seq_table(cat) else { return false }
+            if si >= cat.tables.len() { return false }
+            let seq_root = cat.trees[cat.tables[si].primary.raw].root
+            let .Some(old_seq) = seq_cached(mut s.pager, cat, at.name, mut seq_cache)? else { return false }
+            let base_id = match last_opt {
+                .Some(l) => if l > old_seq.seq { l } else { old_seq.seq },
+                .None => if old_seq.seq > 0 { old_seq.seq } else { 0 },
+            }
+            if base_id == std.i64.MAX { return false }
+            audit_id = base_id + 1
+            if audit_cached is .Some(ae) && ae.page == seq_root { audit_edge_ok = false }
+            let want_serial = serial_int(audit_id)
+            if seq_cache_can_use(s.pager, cat, seq_root) && seq_cache_matches(s.pager, cat, seq_root) &&
+                s.pager.edits.seq.complete {
+                if seq_cache_find(s.pager.edits.seq, at.name) is .Some(ei) {
+                    let entry = s.pager.edits.seq.entries[ei]
+                    if entry.rowid == old_seq.rowid && entry.seq_off != 0 && entry.serial.to_u64() == want_serial {
+                        seq_fast = .Some((seq_root, ei, entry.seq_off, tr_int_width(want_serial)))
+                    }
+                }
+            }
+            if audit_edge_ok && seq_fast is .None { audit_edge_ok = false }
+        } else {
+            audit_id = match last_opt {
+                .Some(l) => if l == std.i64.MAX { return false } else { l + 1 },
+                .None => 1i64,
+            }
+        }
+        if s.exec.decode.bytes.len() > max_local { return false }
+    }
+    // All constraints, checks, FKs, unique keys, and trigger limits succeeded.
+    let live_ct = if tr_ticket_live(s.pager, cticket, leaf) { cticket } else { fetch(mut s.pager, leaf, .Current, .Seek)? }
+    let keep_free: Option<u32> = if hit.has_free { .Some(hit.free_bytes) } else { .None }
+    errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
+    s.insert.mark = .None
+    if !(plan is .Spliced) {
+        s.tree.out.ops.clear()
+        s.tree.out.bytes.clear()
+        {
+            let page = page_view(s.pager, live_ct)?
+            if off > page.len() || total > page.len() - off { fail Error.Corrupt }
+            let record = page[off..(off + total)]
+            fd_emit_same(sets, s.insert.cells.view_of(), s.exec.decode.left, record, off, plan, values, lits, mut s.tree.out)?
+        }
+        if s.tree.out.ops.len() != 0 {
+            tr_maybe_materialize(mut s.pager)?
+            let w = writable_known(mut s.pager, permit_page(s.pager, leaf, .Existing)?, live_ct)?
+            let (ws, wt, wi) = (w.frame.slot, w.frame.tag, w.frame.incarnation)
+            patch_page(mut s.pager, move w, .Program(s.tree.out.ops.view_of(), s.tree.out.bytes.view_of()))?
+            if !was_virtual {
+                match tr_ticket_after_patch(s.pager, ws, wt, wi) {
+                    .Some(nt) => tr_lc_update(mut s.tree, leaf, nt, hit.has_free, hit.free_bytes, s.pager.mutation),
+                    .None => tr_lc_drop(mut s.tree, leaf, s.pager.mutation),
+                }
+            }
+        }
+    } else if s.insert.record.bytes.len() == total {
+        let diff_opt: Option<(u64, u64)> = {
+            let page = page_view(s.pager, live_ct)?
+            if off > page.len() || total > page.len() - off { fail Error.Corrupt }
+            fd_diff(page[off..(off + total)], s.insert.record.bytes.view_of())
+        }
+        if diff_opt is .Some((first, last)) {
+            let next = s.insert.record.bytes.view_of()
+            let nt = fd_replace_page(mut s.pager, leaf, live_ct, (off + first).to_u32(), next[first..(last + 1)])?
+            fd_lc_finish(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
+        }
+    } else {
+        let payload = s.insert.record.bytes.view_of()
+        let next_t: Option<Ticket> = .None
+        if tr_local_leaf_swap(mut s.pager, primary, leaf, live_ct, node, slot,
+                              hit.begin.to_u64(), (hit.end - hit.begin).to_u64(),
+                              id, payload, mut s.tree, mut next_t)? {
+            fd_lc_finish(mut s.tree, leaf, next_t, was_virtual, .None, s.pager.mutation)
+        } else {
+            audit_edge_ok = false
+            u_land = .None
+            change_cell(mut s.pager, primary, .Replace(.Rowid(id), payload), mut s.tree)?
+        }
+    }
+    if sec_changed {
+        let sec = cat.trees[fast.sec_tree.raw]
+        let old_sec = s.work.val_buf.bytes.view_of()
+        let new_sec = s.work.key_buf.bytes.view_of()
+        let swapped_in_place = false
+        if fast.sec_unique_terms != 0u32 && old_sec.len() == new_sec.len() && old_sec.len() != 0u64 {
+            if u_land is .Some((unode, uticket, uleaf, uslot)) {
+                if uleaf != leaf && unode.kind is .IndexLeaf && tr_ticket_live(s.pager, uticket, uleaf) {
+                    if fd_find_adj_index_cell(s.pager, uticket, uleaf, unode, uslot, old_sec) is .Some(poff) {
+                        if fd_diff(old_sec, new_sec) is .Some((first, last)) {
+                            let sec_mut = s.pager.mutation
+                            let nt = fd_replace_page(mut s.pager, uleaf, uticket, (poff + first).to_u32(), new_sec[first..(last + 1u64)])?
+                            if s.tree.lc_mutation == sec_mut {
+                                fd_lc_finish(mut s.tree, uleaf, nt, was_virtual, .None, s.pager.mutation)
+                            }
+                            if audit_edge_ok && audit_cached is .Some(ae) && uleaf == ae.page {
+                                audit_edge_ok = false
+                            }
+                            swapped_in_place = true
+                        }
+                    }
+                }
+            }
+        }
+        if !swapped_in_place {
+            let rem_mut = s.pager.mutation
+            remove_certified(mut s.pager, t, sec, old_sec, mut s.tree)?
+            let rem_single = s.pager.mutation.raw == rem_mut.raw + 1 && s.tree.path.len() != 0
+            let rem_page = if rem_single { s.tree.path[s.tree.path.len() - 1].page } else { PageId { raw: 0 } }
+            if audit_edge_ok {
+                if !rem_single {
+                    audit_edge_ok = false
+                } else if audit_cached is .Some(ae) && rem_page == ae.page {
+                    audit_edge_ok = false
+                }
+            }
+            let inserted = false
+            let ileaf = PageId { raw: 0 }
+            let sec_local = false
+            if rem_single {
+                if u_land is .Some((unode, uticket, uleaf, uslot)) {
+                    if rem_page != uleaf && tr_ticket_live(s.pager, uticket, uleaf) {
+                        if tr_local_index_add(mut s.pager, sec, uleaf, uticket, unode, uslot, new_sec, mut s.tree)? {
+                            inserted = true
+                            ileaf = uleaf
+                            sec_local = true
+                        }
+                    }
+                }
+            }
+            if !inserted {
+                let terms = sec.order.len().to_u32()
+                let (ihit, inode, iticket) = tr_find_record(mut s.pager, sec, new_sec, terms, mut s.tree)?
+                if ihit || s.tree.path.len() == 0 { fail Error.Corrupt }
+                ileaf = s.tree.path[s.tree.path.len() - 1].page
+                sec_local = fd_insert_index_landed(mut s.pager, sec, inode, iticket, new_sec, mut s.tree)?
+            }
+            if audit_edge_ok {
+                if !sec_local { audit_edge_ok = false }
+                else if audit_cached is .Some(ae) && ileaf == ae.page { audit_edge_ok = false }
+            }
+        }
+    }
+    let nested = 0i64
+    if fast.trig.active {
+        let at = cat.schema.tables[fast.trig.target.raw]
+        let aprim = cat.trees[cat.tables[fast.trig.target.raw].primary.raw]
+        if fast.trig.autoinc {
+            let patched = false
+            if audit_id > 0 {
+                if seq_fast is .Some((seq_root, ei, seq_off, w)) {
+                    if seq_cache_can_use(s.pager, cat, seq_root) && seq_cache_matches(s.pager, cat, seq_root) &&
+                        s.pager.edits.seq.complete && ei < s.pager.edits.seq.entries.len() {
+                        let t_opt: Option<Ticket> = match s.pager.edits.seq.ticket {
+                            .Some(st) => if tr_ticket_live(s.pager, st, seq_root) { .Some(st) } else { .None },
+                            .None => .None,
+                        }
+                        let buf: [u8; 8] = [0u8; 8]
+                        let bits = audit_id.to_u64()
+                        for k in 0..w {
+                            buf[k] = ((bits >> ((w - 1 - k) * 8)) & 0xff).to_u8()
+                        }
+                        let seq_mut = s.pager.mutation
+                        let next_t = seq_patch_value(mut s.pager, seq_root, t_opt, seq_off, buf[0..w])?
+                        if s.tree.lc_mutation == seq_mut {
+                            fd_lc_finish(mut s.tree, seq_root, next_t, was_virtual, .None, s.pager.mutation)
+                        }
+                        s.pager.edits.seq.entries[ei].seq = audit_id
+                        s.pager.edits.seq.ticket = next_t
+                        s.pager.edits.seq.complete = true
+                        s.pager.edits.seq.root = seq_root.raw
+                        patched = true
+                    }
+                }
+            }
+            if !patched {
+                audit_edge_ok = false
+                seq_advance_cached(mut s.pager, cat, at.name, audit_id, mut seq_cache)?
+            }
+        }
+        s.insert.record.bytes.clear()
+        s.insert.record.bytes.push_bytes(s.exec.decode.bytes.view_of())
+        let edge = if audit_edge_ok {
+            if audit_cached is .Some(ae) {
+                let live_et: Option<Ticket> = match ae.ticket {
+                    .Some(et) => if tr_ticket_live(s.pager, et, ae.page) { .Some(et) } else { .None },
+                    .None => .None,
+                }
+                RightEdge { page: ae.page, initial: ae.count, count: ae.count, last: ae.last, revision: s.pager.mutation, ticket: live_et }
+            } else {
+                tr_right_lazy(mut s.pager, aprim, mut s.insert.image, mut s.tree)?
+            }
+        } else {
+            tr_right_lazy(mut s.pager, aprim, mut s.insert.image, mut s.tree)?
+        }
+        let aud_mut = s.pager.mutation
+        let next_aud = fd_append_rowid(mut s, fast.trig.target, epoch, aprim, edge, audit_id)?
+        if audit_edge_ok && s.tree.lc_mutation == aud_mut {
+            if next_aud is .Some(ne) {
+                fd_lc_finish(mut s.tree, ne.page, ne.ticket, was_virtual, .None, s.pager.mutation)
+            }
+        }
+        nested = 1i64
+    }
+    if child_tracked { fd_account(mut s.facts, fast.table, sets, s.insert.cells.view_of(), mut s.insert.row) }
+    if audit_tracked {
+        let at = cat.schema.tables[fast.trig.target.raw]
+        let aprim = cat.trees[cat.tables[fast.trig.target.raw].primary.raw]
+        let abytes = s.exec.decode.bytes.view_of()
+        checked_record(abytes, abytes.len(), mut s.exec.decode.right)?
+        if !fd_class_row(s.facts, at, aprim, fast.trig.target, audit_id, abytes, s.exec.decode.right, mut s.insert.row)? {
+            fail Error.Corrupt
+        }
+        mu_account(mut s.facts, fast.trig.target, s.insert.row, true)
+    }
+    fd_finish_nested(mut s, epoch, before, 1, nested)
+    true
+}

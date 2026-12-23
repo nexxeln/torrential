@@ -1,0 +1,424 @@
+namespace bsqlite
+
+priv struct ActionJob { priv rule: RuleKey, priv child: SavedKey, priv change: Option<WriteRow> }
+
+priv fn assigned_field(t: Table, assigned: [Target], col: ColumnId) -> bool {
+    for target in assigned {
+        if target == .Column(col) || (target is .Rowid && t.rowid_alias == .Some(col.raw)) { return true }
+    }
+    false
+}
+
+priv fn assigned_reference(t: Table, assigned: [Target], rule: ReferenceRule) -> bool {
+    let changed = generated_closure(t, assigned)
+    for col in rule.columns {
+        if col.raw.to_u64() < changed.len() && changed[col.raw.to_u64()] { return true }
+    }
+    false
+}
+
+priv fn assigned_parent(t: Table, assigned: [Target], rule: ReferenceRule) -> bool {
+    let changed = generated_closure(t, assigned)
+    for i in 0..t.cols.len() {
+        if i >= changed.len() || !changed[i] { continue }
+        if rule.parent_columns.len() == 0 && t.cols[i].pk { return true }
+        for name in rule.parent_columns { if name_eq(name, t.cols[i].name) { return true } }
+    }
+    false
+}
+
+/// Cross-table mismatches are DML errors, not database-open or CREATE
+/// errors. Do not bind an unrelated column update to a missing parent.
+priv fn validate_event(cat: Catalog, table: TableId, verb: RowVerb, assigned: [Target], multi_write: bool) fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    let t = cat.schema.tables[table.raw]
+    for rule in objects.references {
+        if rule.resolved is .Some { continue }
+        if rule.owner == table && (verb != .Update || assigned_reference(t, assigned, rule)) {
+            fail Error.Sql { at: 0 }
+        }
+        if !name_eq(t.name, rule.parent_name) { continue }
+        if verb == .Insert && !multi_write && rule.timing != .Deferred { continue }
+        if verb == .Update && !assigned_parent(t, assigned, rule) { continue }
+        fail Error.Sql { at: 0 }
+    }
+}
+
+/// A single INSERT without a possible delete need not look up the
+/// immediate children of the target. A multi-row INSERT does. Cacheable
+/// text programs share their header across VALUES lists of different sizes.
+priv fn multiple_tuples(sql: [u8], ins: InsertProgram) -> bool {
+    if !(ins.input is .Values) { return ins.input is .Select }
+    if sql.len == 0 { return ins.tuples.fields.len() > ins.targets.len() }
+    let t = lex_at(sql, tok_after(ss_source(sql)))
+    let depth = 0u64
+    while t.kind != TK_END && t.kind != TK_BAD {
+        if tok_punct(sql, t, '(') { depth += 1 }
+        if tok_punct(sql, t, ')') {
+            if depth == 0 { return true }
+            depth -= 1
+            if depth == 0 { return tok_punct(sql, lex_at(sql, tok_after(t)), ',') }
+        }
+        t = lex_at(sql, tok_after(t))
+    }
+    true
+}
+
+/// The possible DELETE edge depends on the assigned keys, not merely the
+/// presence of a REPLACE clause. A non-key UPDATE must not be rejected for
+/// an unrelated broken DELETE trigger or foreign key. INSERT supplies
+/// defaults for omitted fields; only an omitted rowid is always fresh.
+priv fn may_replace(cat: Catalog, table: TableId, verb: RowVerb, assigned: [Target]) -> bool {
+    if verb == .Delete { return false }
+    let t = cat.schema.tables[table.raw]
+    if verb == .Insert && t.without_rowid { return true }
+    for target in assigned {
+        if target is .Rowid || (target is .Column(ci) && t.without_rowid && t.cols[ci.raw].pk) { return true }
+    }
+    let changed = generated_closure(t, assigned)
+    for id in cat.tables[table.raw].secondaries {
+        let ix = cat.trees[id.raw]
+        let .Terms(n) = ix.unique else { continue }
+        if verb == .Insert { return true }
+        for i in 0..n.to_u64() {
+            if ix.slots[i] is .Column(ci) && changed[ci.raw.to_u64()] { return true }
+        }
+        if ix.partial is .Some(pq) {
+            for c in 0..t.cols.len() {
+                if changed[c] && query_reads_col(pq, c.to_u32()) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn validate_references(cat: Catalog, prog: Program, sql: [u8]) fails { Error } {
+    match prog.body {
+        .Select => (),
+        .Insert(ins) => {
+            let .Table(table) = ins.target else { return }
+            let needs_delete = ins.policy == .Some(.Replace) && may_replace(cat, table, .Insert, ins.targets.view_of())
+            validate_event(cat, table, .Insert, [], needs_delete || multiple_tuples(sql, ins))?
+            if ins.upsert is .Some(plan) {
+                for arm in plan.arms {
+                    if arm.effect is .Assign(cols, _, _) {
+                        validate_event(cat, table, .Update, cols.view_of(), false)?
+                    }
+                }
+            }
+        }
+        .Update(m) => {
+            let .Table(t) = m.target else { return }
+            validate_event(cat, t, .Update, m.targets.view_of(), false)?
+            if m.policy == .Some(.Replace) && may_replace(cat, t, .Update, m.targets.view_of()) {
+                validate_event(cat, t, .Delete, [], false)?
+            }
+        }
+        .Delete(m) => { if m.target is .Table(t) { validate_event(cat, t, .Delete, [], false)? } }
+    }
+}
+
+priv fn parent_value(t: Table, row: WriteRow, target: Target) -> OwnedVal {
+    match target {
+        .Rowid => .Int(row.id),
+        .Column(ci) => reference_value(t, row, ci),
+    }
+}
+
+priv fn same_parent(t: Table, key: ParentKey, old: WriteRow, next: WriteRow) -> bool {
+    for pair in key.pairs {
+        let a = parent_value(t, old, pair.parent)
+        let b = parent_value(t, next, pair.parent)
+        if !(compare_owned(a, b, pair.coll) is .Equal) { return false }
+    }
+    true
+}
+
+priv fn matches_parent(cat: Catalog, rule: ReferenceRule, key: ParentKey, parent: WriteRow, child: WriteRow) -> bool {
+    if exempt(rule, child) { return false }
+    for pair in key.pairs {
+        let a = parent_value(cat.schema.tables[key.table.raw], parent, pair.parent)
+        let b = reference_operand(cat.schema.tables[rule.owner.raw], child, pair)
+        if !(compare_owned(a, b, pair.coll) is .Equal) { return false }
+    }
+    true
+}
+
+/// Four typed fields, never a page coordinate or a borrowed record. A
+/// clustered child has a BLOB prefix and its exact term count instead
+/// of an integer rowid. Every nested span starts above its caller's.
+priv fn queue_action(mut w: Workspace, mut jobs: ScopedRows, id: RuleKey, move saved: SavedKey) needs { std.sys.Fs } fails { Error } {
+    let fields: Vec<OwnedVal> = [.Int(id.owner.rowid), .Int(id.ordinal.to_i64())]
+    match move saved {
+        .Rowid(n) => { fields.push(.Int(0)); fields.push(.Int(n)) }
+        .Record(b, n) => { fields.push(.Int(n.to_i64())); fields.push(.Blob(b.into_vec())) }
+    }
+    let buf = std.bytes.Bytes.new()
+    buffer_record(fields.view_of(), mut buf)?
+    spool_row(mut w, mut jobs.spool, buf.view_of())?
+    jobs.count += 1
+}
+
+priv fn next_action(mut p: Pager, cat: Catalog, mut jobs: ScopedRows) -> Option<ActionJob> needs { std.sys.Fs } fails { Error } {
+    let buf = std.bytes.Bytes.new()
+    if !spool_take(mut p.work, mut jobs.spool, mut buf, MAX_BUFFERED_RECORD)? {
+        if jobs.count != 0 { fail Error.Corrupt }
+        return .None
+    }
+    if jobs.count == 0 || jobs.width != 4 { fail Error.Corrupt }
+    jobs.count -= 1
+    let fields: Vec<OwnedVal> = []
+    decode_owned(buf.view_of(), 5, mut fields)?
+    if fields.len() != 4 { fail Error.Corrupt }
+    let .Int(rowid) = fields[0] else { fail Error.Corrupt }
+    let .Int(ordinal) = fields[1] else { fail Error.Corrupt }
+    let .Int(terms) = fields[2] else { fail Error.Corrupt }
+    if ordinal < 0 || ordinal > 0xffff_ffff || terms < 0 { fail Error.Corrupt }
+    let rule = RuleKey { owner: ObjectRef { rowid }, ordinal: ordinal.to_u32() }
+    let table = object_table(cat, rule.owner)?
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let child: SavedKey = if primary.kind is .Rowids {
+        if terms != 0 { fail Error.Corrupt }
+        let .Int(n) = fields[3] else { fail Error.Corrupt }
+        .Rowid(n)
+    } else {
+        if terms.to_u64() != primary.order.len() { fail Error.Corrupt }
+        let .Blob(raw) = std.mem.replace<OwnedVal>(mut fields[3], .Null) else { fail Error.Corrupt }
+        .Record(std.bytes.Bytes.from_vec(move raw), terms.to_u32())
+    }
+    .Some(ActionJob { rule, child, change: .None })
+}
+
+priv fn reference_action_for(verb: RowVerb, rule: ReferenceRule) -> RefAction {
+    if verb == .Delete { rule.remove } else { rule.update }
+}
+
+priv fn same_locator(primary: TreeSpec, a: WriteRow, b: WriteRow) -> bool fails { Error } {
+    if primary.kind is .Rowids { return a.id == b.id }
+    let x = std.bytes.Bytes.new()
+    let y = std.bytes.Bytes.new()
+    mu_locator(primary, a, mut x)?
+    mu_locator(primary, b, mut y)?
+    mu_bytes(x.view_of(), y.view_of())
+}
+
+/// Walk the authoritative child primary. The absence of a matching
+/// secondary entry is *not* evidence of absence here. For self-references
+/// the affected record will either be gone or have its new locator when
+/// the jobs run; compare that new image to the disappearing parent key.
+priv fn collect_actions(mut p: Pager, cat: Catalog, event: EventFrame, rule: ReferenceRule, facts: Evidence,
+                   mut jobs: ScopedRows) needs { std.sys.Fs } fails { Error } {
+    let .Some(old) = event.old else { return }
+    let .Some(key) = rule.resolved else { return }
+    if table_object(cat, key.table)? != event.target { return }
+    let t = cat.schema.tables[rule.owner.raw]
+    let parent = cat.schema.tables[key.table.raw]
+    if event.new is .Some(next) && same_parent(parent, key, old, next) { return }
+    let id = rule_key(cat, rule)?
+    let primary = cat.trees[cat.tables[rule.owner.raw].primary.raw]
+    let d = decode_new()
+    if facts.trusted && key.pairs.len() > 0 {
+        for pair in key.pairs {
+            if parent_value(parent, old, pair.parent) is .Null { return }
+        }
+        let p0 = key.pairs[0]
+        let pv = parent_value(parent, old, p0.parent)
+        let caff = column_affinity(writable_ref(t), p0.child.raw)
+        let ok_aff = (pv is .Text && caff is .Text && p0.affinity is .Text) ||
+            (pv is .Int && caff is .Integer && p0.affinity is .Integer)
+        if ok_aff {
+            for tree in cat.tables[rule.owner.raw].secondaries {
+                let ix = cat.trees[tree.raw]
+                if ix.partial is .Some || ix.slots.len() == 0 || ix.order.len() == 0 { continue }
+                if ix.order[0].field != 0 || ix.order[0].coll is .Unknown { continue }
+                if ix.slots[0] != .Column(p0.child) || ix.order[0].coll != p0.coll { continue }
+                let ordered = mu_index_rowid_ordered(primary, ix)
+                // An external sort cannot spill above an already-spilled jobs spool.
+                if !ordered && jobs.spool.span is .Some { continue }
+                if mu_trusted_has_mixed_affinity(mut p, ix, pv, mut d)? { continue }
+                let self_next = rule.owner == key.table && match event.new {
+                    .Some(next) => matches_parent(cat, rule, key, old, next),
+                    .None => false,
+                }
+                let self_queued = false
+                let vals: Vec<OwnedVal> = [move pv]
+                let prefix = std.bytes.Bytes.new()
+                put_record(vals.view_of(), 0, [], mut prefix)?
+                let ic = open_cursor(p, ix, .Current, .Asc)
+                let iat = seek(mut p, ix, mut ic, .Record(prefix.view_of(), 1), .Lower, mut d)?
+                let ebuf = std.bytes.Bytes.new()
+                let sort_floor = p.work.spool_top
+                let sorter = sort_new(.BuildKeys)
+                let kbuf = std.bytes.Bytes.new()
+                let sorted_count = 0u64
+                while iat is .Some(pos) {
+                    let data = payload_at(mut p, ix, ic, pos)?
+                    load_payload(mut p, .Current, data, mut ebuf)?
+                    let ord = compare_record(ix, ebuf.view_of(), prefix.view_of(), 1, mut d)?
+                    if ord is .Greater { break }
+                    if ord is .Less { fail Error.Corrupt }
+                    let child = mu_resolve(mut p, primary, t, ix, ebuf.view_of(), mut d)?
+                    if rule.owner == key.table && same_locator(primary, old, child)? {
+                        if ordered && self_next && !self_queued {
+                            if event.new is .Some(next) {
+                                queue_action(mut p.work, mut jobs, id, child_locator(primary, next)?)?
+                            }
+                            self_queued = true
+                        }
+                    } else if ordered {
+                        if self_next && !self_queued && child.id > old.id {
+                            if event.new is .Some(next) {
+                                queue_action(mut p.work, mut jobs, id, child_locator(primary, next)?)?
+                            }
+                            self_queued = true
+                        }
+                        if matches_parent(cat, rule, key, old, child) {
+                            queue_action(mut p.work, mut jobs, id, child_locator(primary, child)?)?
+                        }
+                    } else if matches_parent(cat, rule, key, old, child) {
+                        mu_locator(primary, child, mut kbuf)?
+                        sort_add(mut p.work, mut sorter, cat, primary.id, .Add, sorted_count, kbuf.view_of())?
+                        sorted_count += 1
+                    }
+                    iat = advance(mut p, ix, mut ic, mut d)?
+                }
+                if ordered {
+                    if self_next && !self_queued {
+                        if event.new is .Some(next) {
+                            queue_action(mut p.work, mut jobs, id, child_locator(primary, next)?)?
+                        }
+                    }
+                } else {
+                    // Match primary-scan order by sorting on each child's original primary locator,
+                    // placing a self-referencing replacement at `old`'s locator (tagged `.Replace`).
+                    if self_next {
+                        mu_locator(primary, old, mut kbuf)?
+                        sort_add(mut p.work, mut sorter, cat, primary.id, .Replace, sorted_count, kbuf.view_of())?
+                        sorted_count += 1
+                    }
+                    if sorted_count > 0 {
+                        let left = sorted_count
+                        sort_seal(mut p.work, mut sorter, cat)?
+                        while sort_next(mut p.work, mut sorter, mut kbuf)? is .Some(item) {
+                            if left == 0 { fail Error.Corrupt }
+                            left -= 1
+                            if item.kind is .Replace {
+                                if event.new is .Some(next) {
+                                    queue_action(mut p.work, mut jobs, id, child_locator(primary, next)?)?
+                                }
+                            } else {
+                                let saved = save_key(mu_key(primary, kbuf.view_of())?)
+                                queue_action(mut p.work, mut jobs, id, move saved)?
+                            }
+                        }
+                        if left != 0 { fail Error.Corrupt }
+                        if jobs.spool.span is .None { rewind_spool(mut p.work, sort_floor) }
+                    }
+                }
+                return
+            }
+        }
+    }
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let c = open_cursor(p, primary, .Current, .Asc)
+    let at = first(mut p, primary, mut c)?
+    while at is .Some(pos) {
+        let child = mu_at(mut p, primary, t, defaults.view_of(), c, pos, mut d)?
+        if rule.owner == key.table && same_locator(primary, old, child)? {
+            if event.new is .Some(next) && matches_parent(cat, rule, key, old, next) {
+                queue_action(mut p.work, mut jobs, id, child_locator(primary, next)?)?
+            }
+        } else if matches_parent(cat, rule, key, old, child) {
+            queue_action(mut p.work, mut jobs, id, child_locator(primary, child)?)?
+        }
+        at = advance(mut p, primary, mut c, mut d)?
+    }
+}
+
+/// Pay an existing obligation on delete or rekey, and transfer it if
+/// the child remains invalid. An unrelated update of a pre-existing bad
+/// row does not create a new obligation.
+priv fn child_effect(mut p: Pager, cat: Catalog, table: TableId, event: EventFrame, facts: Evidence,
+                mut state: RuleState, mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    let t = cat.schema.tables[table.raw]
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    for rule in objects.references {
+        if rule.resolved is .Some(key) && key.table == table && state.log.live.len() > 0 {
+            if event.new is .Some(next) {
+                note_parent_repair(cat, rule, key, event.old, next, mut state)?
+            }
+        }
+        if rule.owner != table { continue }
+        let id = RuleKey { owner: event.target, ordinal: rule.ordinal }
+        let recheck = event.verb == .Insert || assigned_reference(t, event.assigned.view_of(), rule)
+        if event.old is .Some(old) && state.log.live.len() > 0 {
+            let prev = Violation { rule: id, child: child_locator(primary, old)? }
+            if debt_active(state.log, prev) {
+                if rule.timing == .Immediate && !state.defer_all {
+                    let key = violation_key(prev)
+                    let .Some(pos) = (try state.log.live.index_of_slice(key.view_of())).ok() else { fail Error.Corrupt }
+                    let at = state.log.live.values_view()[pos]
+                    if state.log.changes[at] is .Open(item) && item.overridden { fail_constraint(mut p, EXT_CONSTRAINT_FOREIGNKEY)? }
+                }
+                resolve_debt(mut state.log, move prev)?
+                recheck = true
+            }
+        }
+        if recheck && event.new is .Some(row) && foreign_missing(mut p, cat, rule, row, facts, mut d, true)? {
+            let overridden = state.defer_all && rule.timing == .Immediate
+            let immediate = !state.defer_all && rule.timing == .Immediate
+            open_debt_at(mut state.log, Violation { rule: id, child: child_locator(primary, row)?, overridden }, immediate, cat.epoch)?
+        }
+    }
+}
+
+/// An earlier cascade can have removed or redirected this child. Check
+/// the actual row again, then use normal assignment and index maintenance.
+priv fn action_event(mut p: Pager, cat: Catalog, event: EventFrame, job: ActionJob, facts: Evidence,
+                mut state: RuleState, mut d: Decode) -> Option<EventFrame> needs { std.sys.Fs } fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    let rule = rule_by_key(objects, job.rule)?
+    let .Some(key) = rule.resolved else { fail Error.Corrupt }
+    let .Some(old) = event.old else { fail Error.Corrupt }
+    let .Some(child) = current_child(mut p, cat, rule.owner, job.child, mut d)? else { return .None }
+    if !matches_parent(cat, rule, key, old, child) { return .None }
+    let action = reference_action_for(event.verb, rule)
+    if action is .NoAction | .Restrict {
+        if foreign_missing(mut p, cat, rule, child, facts, mut d, true)? {
+            let primary = cat.trees[cat.tables[rule.owner.raw].primary.raw]
+            let overridden = state.defer_all && rule.timing == .Immediate
+            let immediate = !state.defer_all && rule.timing == .Immediate
+            open_debt_at(mut state.log, Violation { rule: job.rule, child: child_locator(primary, child)?, overridden }, immediate, cat.epoch)?
+        }
+        return .None
+    }
+    let target = job.rule.owner
+    if action == .Cascade && event.verb == .Delete {
+        return .Some(EventFrame { target, verb: .Delete, assigned: [], old: .Some(move child), new: .None, caller: .None })
+    }
+    let t = cat.schema.tables[rule.owner.raw]
+    let next = child.clone()
+    let assigned: Vec<Target> = []
+    let mentioned: Vec<str> = []
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let bytes = 0u64
+    for pair in key.pairs {
+        let col = pair.child
+        if t.cols[col.raw].generated { fail Error.Sql { at: 0 } }
+        let operand: OwnedVal = if action == .SetNull { .Null }
+            else if action == .SetDefault { defaults[col.raw].clone() }
+            else {
+                let .Some(parent) = event.new else { fail Error.Corrupt }
+                parent_value(cat.schema.tables[key.table.raw], parent, pair.parent)
+            }
+        let field: Target = if t.rowid_alias == .Some(col.raw) { .Rowid } else { .Column(col) }
+        mu_assign(mut next, field, move operand, assignment_affinity(t, field), t.rowid_alias, p.stepped, mut bytes)?
+        assigned.push(field)
+        mentioned.push(t.cols[col.raw].name.clone())
+    }
+    let gtmp = std.bytes.Bytes.new()
+    compute_generated_row(t, mut next, mut gtmp, live_sql(p))?
+    if p.stepped { write_budget(cat, cat.tables[rule.owner.raw], next, .All)? }
+    .Some(EventFrame { target, verb: .Update, assigned, mentioned, old: .Some(move child), new: .Some(move next), caller: .None })
+}

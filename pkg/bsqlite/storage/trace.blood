@@ -1,0 +1,157 @@
+namespace bsqlite;
+
+/// Diagnostic disk for publication order. TraceDisk is a std.sim.Disk over
+/// one std.sim.SimFs that also keeps an ordered log of every durable
+/// effect, each descriptor named by the path it was opened at:
+///   write PATH AT LEN | sync PATH | trunc PATH LEN | remove PATH |
+///   rename FROM TO | replace PATH LEN | crash | EIO <event>
+/// Reading TRACE_PATH returns the log. Faults count from the moment they are
+/// set: eio_at, read_eio_at, meta_eio_at, and short_write_at are rebased from
+/// the current operation counts, and eintr_mask restarts its bit position.
+priv const TRACE_PATH: str = "/@trace"
+
+priv struct TraceState { pub sim: std.sim.SimFs, pub names: Vec<str>, pub log: std.bytes.Bytes }
+
+priv fn trace_state() -> TraceState {
+    TraceState {
+        sim: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }),
+        names: [], log: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn trace_fd(mut s: TraceState, fd: i32) {
+    if fd >= 0 && fd.to_u64() < s.names.len() {
+        s.log.push_str(s.names[fd.to_u64()])
+    } else {
+        s.log.push_str("?")
+    }
+}
+
+/// Stage the event line for op, or return false for a pure read.
+priv fn trace_begin(mut s: TraceState, op: std.sim.SimOp) -> bool {
+    match op {
+        std.sim.SimOp.WriteAt { fd, at, bytes } => {
+            s.log.push_str("write ")
+            trace_fd(mut s, fd)
+            s.log.push_str(" $at ${bytes.len()}")
+        }
+        std.sim.SimOp.WriteFd { fd, bytes } => {
+            s.log.push_str("write ")
+            trace_fd(mut s, fd)
+            s.log.push_str(" - ${bytes.len()}")
+        }
+        std.sim.SimOp.Write { path, bytes } => s.log.push_str("replace $path ${bytes.len()}")
+        std.sim.SimOp.Sync { fd } => {
+            s.log.push_str("sync ")
+            trace_fd(mut s, fd)
+        }
+        std.sim.SimOp.Truncate { fd, len } => {
+            s.log.push_str("trunc ")
+            trace_fd(mut s, fd)
+            s.log.push_str(" $len")
+        }
+        std.sim.SimOp.Remove { path } => s.log.push_str("remove $path")
+        std.sim.SimOp.Rename { from, to } => s.log.push_str("rename $from $to")
+        _ => return false
+    }
+    true
+}
+
+priv fn trace_run(mut s: TraceState, op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+    if op is std.sim.SimOp.Read { path } && path == TRACE_PATH {
+        let out: Vec<u8> = []
+        out.push_bytes(s.log.view_of())
+        return std.sim.SimOut.Bytes { bytes: out }
+    }
+    let mark = s.log.len()
+    let durable = trace_begin(mut s, op)
+    let opened = match op {
+        std.sim.SimOp.Open { path, how } => path.clone()
+        _ => ""
+    }
+    let got = try { std.sim.sim_fs_run(mut s.sim, op)? } catch {
+        e => {
+            if durable {
+                let line = std.bytes.Bytes.new()
+                line.push_str("EIO ")
+                line.push_bytes(s.log.view_range(mark, s.log.len()))
+                s.log.truncate(mark)
+                s.log.push_bytes(line.view_of())
+                s.log.push_byte(10)
+            }
+            fail e
+        }
+    }
+    if durable { s.log.push_byte(10) }
+    if got is std.sim.SimOut.Fd { raw } && raw >= 0 {
+        while s.names.len() <= raw.to_u64() { s.names.push("") }
+        s.names[raw.to_u64()] = opened
+    }
+    got
+}
+
+priv fn trace_note(mut s: TraceState, event: str) {
+    s.log.push_str(event)
+    s.log.push_byte(10)
+}
+
+priv fn trace_faults(mut s: TraceState, f: std.sim.SimFsFaults) {
+    let next = f
+    next.eio_at = if f.eio_at == 0 { 0u64 } else { s.sim.ops + f.eio_at }
+    next.read_eio_at = if f.read_eio_at == 0 { 0u64 } else { s.sim.read_ops + f.read_eio_at }
+    next.meta_eio_at = if f.meta_eio_at == 0 { 0u64 } else { s.sim.meta_ops + f.meta_eio_at }
+    next.short_write_at = if f.short_write_at == 0 { 0u64 } else { s.sim.write_ops + f.short_write_at }
+    if f.eintr_mask != 0 || f.eintr_mask != s.sim.faults.eintr_mask { s.sim.eintr_ops = 0 }
+    s.sim.faults = next
+}
+
+pub layer TraceDisk(): std.sim.Disk {
+    let st: std.sync.Shared<std.sync.Mutex<TraceState>> = std.sync.Shared.new_mutex<TraceState>(trace_state())
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Err(std.sys.io(std.sys.IoKind.Invalid, ""))
+        std.sync.Shared.with_mutex<TraceState, ()>(st, |mut m: TraceState| {
+            got = try trace_run(mut m, op)
+        })
+        match got {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<TraceState, ()>(st, |mut m: TraceState| {
+            std.sim.sim_fs_crash(mut m.sim, seed)
+            m.names.clear()
+            trace_note(mut m, "crash")
+        })
+    }
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<TraceState, ()>(st, |mut m: TraceState| {
+            std.sim.sim_fs_crash_from(mut m.sim, mut t)
+            m.names.clear()
+            trace_note(mut m, "crash")
+        })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<TraceState, ()>(st, |mut m: TraceState| { trace_faults(mut m, f) })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex<TraceState, ()>(st, |mut m: TraceState| { trace_faults(mut m, f) })
+    }
+}
+
+/// The durable events since the trace began, one per line.
+priv fn trace_lines() -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let raw = try { std.sys.Fs.read(TRACE_PATH)? } catch { e => fail Error.Io }
+    let out: Vec<str> = []
+    let start = 0u64
+    for i in 0..raw.len() {
+        if raw[i] == 10 {
+            let line = std.bytes.Bytes.new()
+            line.push_bytes(raw.view_of()[start..i])
+            out.push(try { line.to_str()? } catch { e => fail Error.Io })
+            start = i + 1
+        }
+    }
+    out
+}

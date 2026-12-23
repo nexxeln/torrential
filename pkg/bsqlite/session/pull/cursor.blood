@@ -1,0 +1,870 @@
+/// `bsqlite` index-cursor stepping, ordered leaf spill, and `pull_flat`/`pull_next_clocked`.
+namespace bsqlite
+
+priv fn index_cursor_keys(schema: Schema, src: ScanSpec) -> Option<Vec<IndexKey>> {
+    let keys: Vec<IndexKey> = []
+    if src.index is .Some(plan) && !(plan.tail is .Clustered) {
+        let found = for ix in schema.indexes {
+            if ix.root == plan.root {
+                // Expression, partial, or unparsed indexes omit layout keys; refuse
+                // to reposition without a complete, known-collation key order.
+                if ix.layout.keys.len() == 0 || ix.layout.keys.len() != ix.layout.arity { return .None }
+                for k in ix.layout.keys {
+                    if k.coll is .Unknown { return .None }
+                    keys.push(k)
+                }
+                break true
+            }
+        } else { false }
+        if !found { return .None }
+        if plan.tail is .Rowid { keys.push(IndexKey { column: 0, coll: .Binary, desc: false }) }
+        return .Some(move keys)
+    }
+    let .Some(ti) = src.table else { return .None }
+    if ti >= schema.tables.len() { return .None }
+    let .Some(cluster) = schema.tables[ti].cluster else { return .None }
+    if !cluster.ordered || cluster.terms.len() == 0 { return .None }
+    for k in cluster.terms {
+        if k.coll is .Unknown { return .None }
+        keys.push(k)
+    }
+    .Some(move keys)
+}
+
+priv fn index_frames_current(mut p: Pager, frames: [IndexFrame]) -> bool needs { std.sys.Fs } {
+    for i in 0..frames.len {
+        let .Some(tk) = frames[i].ticket else { return false }
+        let cur = match (try fetch(mut p, PageId { raw: frames[i].pgno }, .Current, .Seek)) {
+            .Ok(t) => t,
+            .Err(_) => return false,
+        }
+        if cur.tag != tk.tag || cur.content != tk.content { return false }
+    }
+    true
+}
+
+@inline
+priv fn phase_seek(index: Option<IndexPlan>, phase: u8) -> Option<IndexPlan> {
+    match index {
+        .Some(plan) => .Some(plan_for_phase(plan, phase)),
+        .None => .None,
+    }
+}
+
+priv fn cursor_next_lits(mut ic: IndexCursor, mut p: Pager, use_bound: bool, bound: std.bytes.Bytes, q_lits: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if use_bound { ic.next(mut p, bound.view_of())? } else { ic.next(mut p, q_lits)? }
+}
+
+priv fn read_cursor_entry(mut ic: IndexCursor, mut p: Pager, u: u64, i: u64, eff: IndexPlan,
+                          use_bound: bool, bound: std.bytes.Bytes, q_lits: [u8],
+                          save_key: bool, mut idx_key: std.bytes.Bytes, mut rec: Rec,
+                          slots: [u64], mut target: Vec<OwnedVal>) -> (Ordering, Option<i64>) needs { std.sys.Fs } fails { Error } {
+    let lits = if use_bound { bound.view_of() } else { q_lits }
+    let top = ic.frames.len() - 1
+    let h = ic.frames[top].layout
+    if ic.frames[top].bytes.len() == 0 {
+        let hint: ReadHint = if !(eff.access is .All) { .Seek } else { .Scan }
+        let tk = ensure_ticket(mut p, mut ic.frames[top], hint)?
+        let page = page_view(p, tk)?[0..u]
+        let cell = index_cell(page, h, i)?
+        if cell.local == cell.total {
+            let payload = page[cell.payload_off..(cell.payload_off + cell.local)]
+            let (ord, id) = index_entry(payload, eff, lits, mut rec)?
+            if ord is .Equal {
+                if slots.len > 0 { index_locator(slots, payload, rec, mut target)? }
+                if save_key {
+                    idx_key.clear()
+                    idx_key.push_bytes(payload)
+                }
+            }
+            return (ord, id)
+        }
+        ic.frames[top].bytes = take_page(p, tk, mut ic.spare)?
+    }
+    let page = ic.frames[top].bytes.view_range(0, u)
+    let (ord, id) = index_at(mut p, h, page, i, eff, lits, mut idx_key, mut rec)?
+    if ord is .Equal && slots.len > 0 { index_locator(slots, idx_key.view_of(), rec, mut target)? }
+    (ord, id)
+}
+
+/// Revalidate or reposition an active index cursor after a same-connection
+/// mutation. Unmodified index paths pay only O(depth) ticket comparisons; a
+/// modified tree re-opens and scans strictly past the last visited entry.
+priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u8], mut c: ReadCursor) needs { std.sys.Fs } fails { Error } {
+    if c.mutation == .Some(p.mutation) || c.ordered.len() == 0 { return }
+    let ph = c.ordered[0].phase
+    let was_borrowed = c.ordered[0].borrowed
+    if c.ordered[0].frames.len() == 0 {
+        c.ordered[0].reopen(p, root, phase_seek(c.source.index, ph), was_borrowed, ph)
+        c.mutation = .Some(p.mutation)
+        return
+    }
+    if index_frames_current(mut p, c.ordered[0].frames.view_of()) {
+        c.ordered[0].refresh_budget(p)
+        c.mutation = .Some(p.mutation)
+        return
+    }
+    let top = c.ordered[0].frames.len() - 1
+    let last_at = c.ordered[0].frames[top].at
+    if last_at == 0 {
+        c.ordered[0].reopen(p, root, phase_seek(c.source.index, ph), was_borrowed, ph)
+        c.mutation = .Some(p.mutation)
+        return
+    }
+    let .Some(keys) = index_cursor_keys(schema, c.source) else { p.err_primary = ABI_BUSY; fail Error.Busy }
+    let u = usable(p)
+    let prev_vals: Vec<OwnedVal> = []
+    if c.ordered[0].frames[top].bytes.len() > 0 {
+        let page = c.ordered[0].frames[top].bytes.view_range(0, u)
+        let cell = index_cell(page, c.ordered[0].frames[top].layout, last_at - 1)?
+        let is_clustered: bool = c.source.index is .Some(ip) && ip.tail is .Clustered
+        if cell.local == cell.total {
+            decode_owned(page[cell.payload_off..(cell.payload_off + cell.local)], keys.len(), mut prev_vals)?
+        } else if c.idx_key.len() == cell.total || (is_clustered && c.idx_key.len() > 0 && c.idx_key.len() <= cell.total) {
+            decode_owned(c.idx_key.view_of(), keys.len(), mut prev_vals)?
+        } else {
+            p.err_primary = ABI_BUSY
+            fail Error.Busy
+        }
+    } else if c.idx_key.len() > 0 {
+        decode_owned(c.idx_key.view_of(), keys.len(), mut prev_vals)?
+    } else {
+        p.err_primary = ABI_BUSY
+        fail Error.Busy
+    }
+    if c.idx_key.len() != 0 { c.idx_key.clear() }
+    if prev_vals.len() < keys.len() { fail Error.Corrupt }
+    c.ordered[0].reopen(p, root, phase_seek(c.source.index, ph), was_borrowed, ph)
+    c.ordered[0].no_shortcut = true
+    defer { c.ordered[0].no_shortcut = false }
+    let rec = Rec { types: [], offs: [], body: 0 }
+    loop {
+        let .Some(i) = cursor_next_lits(mut c.ordered[0], mut p, c.use_bound_lits, c.bound_lits, q_lits)? else {
+            if c.source.index is .Some(plan) && c.ordered[0].advance_phase(p, plan) { continue }
+            c.resume = .End
+            break
+        }
+        let d = c.ordered[0].frames.len() - 1
+        let h = c.ordered[0].frames[d].layout
+        if c.ordered[0].frames[d].bytes.len() == 0 {
+            let tk = ensure_ticket(mut p, mut c.ordered[0].frames[d], .Seek)?
+            let spill = {
+                let page = page_view(p, tk)?[0..u]
+                let cell = index_cell(page, h, i)?
+                if cell.local == cell.total {
+                    let ord = index_record_cmp(page[cell.payload_off..(cell.payload_off + cell.local)], keys.view_of(), prev_vals.view_of(), mut rec)?
+                    if ord is .Greater {
+                        c.ordered[0].frames[d].at = i
+                        c.ordered[0].frames[d].child_next = false
+                        break
+                    }
+                    false
+                } else { true }
+            }
+            if !spill { continue }
+            c.ordered[0].frames[d].bytes = take_page(p, tk, mut c.ordered[0].spare)?
+        }
+        let ord: Ordering = {
+            let page = c.ordered[0].frames[d].bytes.view_range(0, u)
+            let cell = index_cell(page, h, i)?
+            if cell.local == cell.total {
+                index_record_cmp(page[cell.payload_off..(cell.payload_off + cell.local)], keys.view_of(), prev_vals.view_of(), mut rec)?
+            } else if c.source.index is .Some(ip) && ip.tail is .Clustered {
+                if cell.total > reachable_pages(p) * u { fail Error.Corrupt }
+                let head: [u8] = page[cell.payload_off..(cell.payload_off + cell.local)]
+                let cap: u64 = std.num.min(c.cap, MAX_BUFFERED_RECORD)
+                let res: Ordering = .Equal
+                for k in 1u64..(keys.len() + 1) {
+                    let step: Ordering = if local_key_prefix_len(head, cell.total, k)? is .Some(need) {
+                        index_record_cmp(head[0..need], keys.view_of()[0..k], prev_vals.view_of()[0..k], mut rec)?
+                    } else {
+                        if (try varint(head, 0)) is .Ok((h_len, first)) && h_len >= first && h_len <= cell.local && h_len <= cell.total && h_len <= 98_307 {
+                            if key_prefix_end(head, cell.total, k)? > cap { p.err_primary = ABI_BUSY; fail Error.Busy }
+                        }
+                        if (try assemble_key_prefix(mut p, page, cell.payload_off, cell.total, cell.local, k, mut c.tmp)) is .Err(e) {
+                            if e is .Unsupported { p.err_primary = ABI_BUSY; fail Error.Busy }
+                            fail e
+                        }
+                        if c.tmp.len() > cap { p.err_primary = ABI_BUSY; fail Error.Busy }
+                        index_record_cmp(c.tmp.view_of(), keys.view_of()[0..k], prev_vals.view_of()[0..k], mut rec)?
+                    }
+                    if !(step is .Equal) { res = step; break }
+                }
+                res
+            } else {
+                assemble_upto(mut p, page, cell.payload_off, cell.total, cell.local, cell.total, mut c.tmp)?
+                index_record_cmp(c.tmp.view_of(), keys.view_of(), prev_vals.view_of(), mut rec)?
+            }
+        }
+        if ord is .Greater {
+            c.ordered[0].frames[d].at = i
+            c.ordered[0].frames[d].child_next = false
+            break
+        }
+    }
+    c.mutation = .Some(p.mutation)
+}
+
+priv fn pull_index(mut p: Pager, schema: Schema, q: Query, args: RowArgs, t: TableRef, mut c: ReadCursor, mut cells: Vec<OwnedVal>, sql: SqlState) -> bool needs { std.sys.Fs } fails { Error } {
+    if c.remaining == 0 || c.resume is .End {
+        c.resume = .End
+        return false
+    }
+    let q_lits = q.lits.view_of()
+    let idx_root = if c.source.index is .Some(plan) { plan.root } else { t.root }
+    ensure_index_current(mut p, schema, idx_root, q_lits, mut c)?
+    if c.resume is .End { return false }
+    let .Some(i) = cursor_next_lits(mut c.ordered[0], mut p, c.use_bound_lits, c.bound_lits, q_lits)? else {
+        if c.source.index is .Some(plan) {
+            if c.ordered[0].advance_phase(p, plan) {
+                c.idx_key.clear()
+                return false
+            }
+            c.resume = .End
+            return false
+        }
+        c.resume = .End
+        return false
+    }
+    let u = c.usable
+    let .Some(plan) = c.source.index else {
+        let depth = c.ordered[0].frames.len()
+        let frame = c.ordered[0].frames[depth - 1]
+        let page = frame.bytes.view_range(0, u)
+        let cell = index_cell(page, frame.layout, i)?
+        if cell.local < cell.total {
+            if cell.total <= c.cap {
+                if (try assemble_upto(mut p, page, cell.payload_off, cell.total, cell.local, cell.total, mut c.idx_key)) is .Err(_) {
+                    c.idx_key.clear()
+                }
+            } else if c.idx_key.len() != 0 {
+                c.idx_key.clear()
+            }
+        } else if c.idx_key.len() != 0 {
+            c.idx_key.clear()
+        }
+        let record = TableCell { rowid: 0, payload_off: cell.payload_off, total: cell.total, local: cell.local }
+        return pull_record(mut p, q, args, t, page, record, mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, sql)?
+    }
+    let eff = plan_for_phase(plan, c.ordered[0].phase)
+    let save_key = c.skip == 0 && c.remaining > 1
+    if plan.tail is .Clustered {
+        let unique_eq = is_full_clustered_eq(plan)
+        let top = c.ordered[0].frames.len() - 1
+        let h = c.ordered[0].frames[top].layout
+        if c.ordered[0].frames[top].bytes.len() == 0 {
+            let hint: ReadHint = if !(eff.access is .All) { .Seek } else { .Scan }
+            let tk = ensure_ticket(mut p, mut c.ordered[0].frames[top], hint)?
+            let spill = {
+                let page = page_view(p, tk)?[0..u]
+                let cell = index_cell(page, h, i)?
+                if cell.local == cell.total {
+                    let payload = page[cell.payload_off..(cell.payload_off + cell.local)]
+                    let lits = if c.use_bound_lits { c.bound_lits.view_of() } else { q_lits }
+                    let ord = clustered_order(payload, eff, lits)?
+                    if ord is .Greater {
+                        if c.ordered[0].advance_phase(p, plan) { c.idx_key.clear() }
+                        else { c.resume = .End }
+                        return false
+                    }
+                    if ord is .Less { fail Error.Corrupt }
+                    let emitted = pull_local(q, args, t, 0, payload, mut c.buf.rec, mut c.fields, mut c.skip, mut c.tmp, mut cells, sql)?
+                    if unique_eq { c.resume = .End }
+                    else if emitted && c.remaining > 1 {
+                        c.idx_key.clear()
+                        c.idx_key.push_bytes(payload)
+                    }
+                    return emitted
+                }
+                true
+            }
+            if spill {
+                c.ordered[0].frames[top].bytes = take_page(p, tk, mut c.ordered[0].spare)?
+            }
+        }
+        let page = c.ordered[0].frames[top].bytes.view_range(0, u)
+        let cell = index_cell(page, h, i)?
+        let lits = if c.use_bound_lits { c.bound_lits.view_of() } else { q_lits }
+        let head: [u8] = page[cell.payload_off..(cell.payload_off + cell.local)]
+        let cmp_cols: u64 = access_cols(eff.access)
+        let local_need: Option<u64> = .None
+        let ord: Ordering = if cell.local == cell.total {
+            clustered_order(head, eff, lits)?
+        } else {
+            if cell.total > reachable_pages(p) * u { fail Error.Corrupt }
+            local_need = local_key_prefix_len(head, cell.total, cmp_cols)?
+            if local_need is .Some(need) {
+                clustered_order_prefix(head[0..need], cell.total, eff, lits)?
+            } else {
+                assemble_key_prefix(mut p, page, cell.payload_off, cell.total, cell.local, cmp_cols, mut c.ordered[0].scratch)?
+                clustered_order_prefix(c.ordered[0].scratch.view_of(), cell.total, eff, lits)?
+            }
+        }
+        if ord is .Greater {
+            if c.ordered[0].advance_phase(p, plan) { c.idx_key.clear() }
+            else { c.resume = .End }
+            return false
+        }
+        if ord is .Less { fail Error.Corrupt }
+        if cell.local < cell.total && save_key && !unique_eq {
+            let cap: u64 = std.num.min(c.cap, MAX_BUFFERED_RECORD)
+            let (avail, full_need): (u64, u64) = if local_need is .Some {
+                (cell.local, key_prefix_end(head, cell.total, eff.arity)?)
+            } else {
+                let src: [u8] = c.ordered[0].scratch.view_of()
+                let n: u64 = if eff.arity <= cmp_cols { src.len } else { key_prefix_end(src, cell.total, eff.arity)? }
+                (src.len, n)
+            }
+            if full_need <= cap {
+                if full_need <= avail {
+                    c.idx_key.clear()
+                    if local_need is .Some {
+                        c.idx_key.push_bytes(head[0..full_need])
+                    } else {
+                        c.idx_key.push_bytes(c.ordered[0].scratch.view_range(0, full_need))
+                    }
+                } else {
+                    assemble_upto(mut p, page, cell.payload_off, cell.total, cell.local, full_need, mut c.idx_key)?
+                }
+            } else if c.idx_key.len() != 0 {
+                c.idx_key.clear()
+            }
+        } else if c.idx_key.len() != 0 {
+            c.idx_key.clear()
+        }
+        let record = TableCell { rowid: 0, payload_off: cell.payload_off, total: cell.total, local: cell.local }
+        let emitted = pull_record(mut p, q, args, t, page, record, mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, sql)?
+        if unique_eq { c.resume = .End }
+        return emitted
+    }
+    let slots_view: [u64] = if plan.tail is .Primary { c.slots.view_of() } else { [] }
+    let (ord, id) = read_cursor_entry(
+        mut c.ordered[0], mut p, u, i, eff, c.use_bound_lits, c.bound_lits, q_lits,
+        save_key, mut c.idx_key, mut c.buf.rec, slots_view, mut c.target,
+    )?
+    if ord is .Greater {
+        if c.ordered[0].advance_phase(p, plan) { c.idx_key.clear() }
+        else { c.resume = .End }
+        return false
+    }
+    if ord is .Less { fail Error.Corrupt }
+    if id is .Some(key) {
+        // A plan may have dropped a rowid bound from its filter; its range enforces it.
+        if key < c.walk.range.lo || key > c.walk.range.hi { return false }
+        let allow_fast = p.fast_paths
+        return match seek_local_rowid(mut p, t.root, key)? {
+            .Missing => fail Error.Corrupt,
+            .Local(payload) => {
+                if allow_fast && c.fast.count != 0 && c.skip == 0 {
+                    emit_range_fields(c.fast, payload, key, c.cap, mut c.fields, mut cells)?
+                    true
+                } else {
+                    pull_local(q, args, t, key, payload, mut c.buf.rec, mut c.fields, mut c.skip, mut c.tmp, mut cells, sql)?
+                }
+            },
+            .Overflow(hit) => {
+                c.buf.page.clear()
+                c.buf.page.push_bytes(page_view(p, hit.ticket)?)
+                pull_record(mut p, q, args, t, c.buf.page.view_range(0, u), hit.cell,
+                            mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, sql)?
+            }
+        }
+    }
+    let record = primary_hit(mut p, t, c.primary, c.target, mut c.buf)?
+    pull_record(mut p, q, args, t, c.buf.page.view_range(0, u), record, mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, sql)?
+}
+
+priv fn pull_index_plan(mut p: Pager, schema: Schema, plan: SelectPlan, ix: IndexPlan,
+                   values: [OwnedVal], mut c: ReadCursor, mut cells: Vec<OwnedVal>) -> StepResult needs { std.sys.Fs } fails { Error } {
+    if c.remaining == 0 || c.resume is .End {
+        c.resume = .End
+        return .Done
+    }
+    let q_lits = plan.query.lits.view_of()
+    let u = c.usable
+    ensure_index_current(mut p, schema, ix.root, q_lits, mut c)?
+    if c.resume is .End { return .Done }
+    while c.remaining > 0 {
+        let .Some(i) = cursor_next_lits(mut c.ordered[0], mut p, c.use_bound_lits, c.bound_lits, q_lits)? else {
+            if c.ordered[0].advance_phase(p, ix) {
+                c.idx_key.clear()
+                continue
+            }
+            c.resume = .End
+            return .Done
+        }
+        let eff = plan_for_phase(ix, c.ordered[0].phase)
+        let (ord, id) = read_cursor_entry(
+            mut c.ordered[0], mut p, u, i, eff, c.use_bound_lits, c.bound_lits, q_lits,
+            c.remaining > 1, mut c.idx_key, mut c.buf.rec, [], mut c.target,
+        )?
+        if ord is .Greater {
+            if c.ordered[0].advance_phase(p, ix) {
+                c.idx_key.clear()
+                continue
+            }
+            c.resume = .End
+            return .Done
+        }
+        if ord is .Less { fail Error.Corrupt }
+        let .Some(key) = id else { fail Error.Corrupt }
+        if key < c.walk.range.lo || key > c.walk.range.hi { continue }
+        match seek_local_rowid(mut p, plan.range.root, key)? {
+            .Missing => fail Error.Corrupt,
+            .Local(payload) => {
+                emit_range_fields(plan.range, payload, key, c.cap, mut c.fields, mut cells)?
+                c.remaining -= 1
+                if c.remaining == 0 { c.resume = .End }
+                return .Row
+            }
+            .Overflow(hit) => {
+                c.buf.page.clear()
+                c.buf.page.push_bytes(page_view(p, hit.ticket)?)
+                let t = cursor_table(schema, plan.source, plan.storage.view_of())?
+                let args = RowArgs { values, line: .None, cap: c.cap }
+                if pull_record(mut p, plan.query, args, t, c.buf.page.view_range(0, u), hit.cell,
+                               mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, live_sql(p))? {
+                    c.remaining -= 1
+                    if c.remaining == 0 { c.resume = .End }
+                    return .Row
+                }
+            }
+        }
+    }
+    c.resume = .End
+    .Done
+}
+
+/// Fast borrowed-leaf point read: zero 4 KiB page copy on local hits, and
+/// zero Rec vector churn on single-column non-default local projections.
+priv fn pull_point(mut p: Pager, q: Query, args: RowArgs, t: TableRef, key: i64, mut c: ReadCursor, mut cells: Vec<OwnedVal>, sql: SqlState) -> bool needs { std.sys.Fs } fails { Error } {
+    let allow_fast = p.fast_paths
+    match seek_local_rowid(mut p, t.root, key)? {
+        .Missing => false,
+        .Local(payload) => {
+            if allow_fast && q.filter is .None && c.skip == 0 && q.cols.len() == 1 {
+                let kind = q.exprs[q.cols[0].expr.raw].kind
+                if kind is .Col(ci) {
+                    if ci == ROWID_COL || is_rowid_col(t, ci) {
+                        cells.push(OwnedVal.Int(key))
+                        return true
+                    }
+                    if ci.to_u64() < t.cols.len {
+                        let col = t.cols[ci]
+                        if col.slot >= 0 && col.dflt is .None {
+                            let v = decode_local_col(payload, col.slot.to_u64(), col.affinity, Val.Null)?
+                            let buf = Buf { row: payload, lits: q.lits.view_of(), agg: [] }
+                            let vn = val_bytes(v, buf).len
+                            if vn > args.cap { fail Error.ResourceLimit }
+                            let bytes = 0u64
+                            charge(mut bytes, 32 + vn)?
+                            cells.push(owned_of(v, buf))
+                            return true
+                        }
+                    }
+                }
+            }
+            pull_local(q, args, t, key, payload, mut c.buf.rec, mut c.fields, mut c.skip, mut c.tmp, mut cells, sql)?
+        }
+        .Overflow(hit) => {
+            c.buf.page.clear()
+            c.buf.page.push_bytes(page_view(p, hit.ticket)?)
+            pull_record(mut p, q, args, t, c.buf.page.view_range(0, usable(p)), hit.cell,
+                        mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, sql)?
+        }
+    }
+}
+
+priv fn next_ordered_leaf(mut p: Pager, u: u64, mut c: ReadCursor) -> Option<CursorLeaf> needs { std.sys.Fs } fails { Error } {
+    c.usable = u
+    if c.resume is .End { return .None }
+    if c.mutation != .Some(p.mutation) {
+        c.leaf = .None
+        c.at = 0
+        let rev = c.walk.reverse
+        let range = c.walk.range
+        let prev = c.walk.last
+        if prev is .Some(last) {
+            if !rev {
+                if last == std.i64.MAX || last + 1 > range.hi {
+                    c.mutation = .Some(p.mutation)
+                    c.resume = .End
+                    return .None
+                }
+                if last + 1 > range.lo { range.lo = last + 1 }
+            } else {
+                if last == std.i64.MIN || last - 1 < range.lo {
+                    c.mutation = .Some(p.mutation)
+                    c.resume = .End
+                    return .None
+                }
+                if last - 1 < range.hi { range.hi = last - 1 }
+            }
+        }
+        c.walk = TableCursor.open(p, c.source.root, rev)
+        c.walk.range = range
+        c.mutation = .Some(p.mutation)
+    }
+    loop {
+        if c.leaf is .Some(cur) && c.at >= cur.end {
+            if cur.proven && cur.layout.count > 0 { c.walk.last = .Some(cur.high) }
+            c.leaf = .None
+        }
+        if c.leaf is .Some(cur) {
+            let stale: Option<u32> = match cur.src {
+                .Owned => .None,
+                .Pooled(tk) => if (try require_current(p.pool, tk)) is .Ok { .None } else { .Some(tk.tag.page.raw) },
+                .Window(pg, stamp, span) => match p.io.proof_run {
+                    .Some(run) if run.stamp == stamp && span.len.to_u64() >= u &&
+                        span.off.to_u64() + span.len.to_u64() <= p.io.read.len() => .None,
+                    _ => .Some(pg),
+                },
+            }
+            if stale is .Some(pg) {
+                page_into(mut p, pg, mut c.buf.page)?
+                let next = CursorLeaf { layout: cur.layout, src: .Owned, end: cur.layout.count, proven: false, high: 0 }
+                c.leaf = .Some(next)
+                return .Some(next)
+            }
+            return .Some(cur)
+        }
+        let .Some(got) = next_leaf(mut c.walk, mut p)? else { c.resume = .End; return .None }
+        let src: LeafBytes = match got.page {
+            .Pooled(tk) => .Pooled(tk),
+            .Window(span) => match p.io.proof_run {
+                .Some(run) if run.stride != 0 && span.off % run.stride == 0 && span.off / run.stride < run.count =>
+                    .Window(run.first.page.raw + span.off / run.stride, run.stamp, span),
+                _ => {
+                    c.buf.page.clear()
+                    c.buf.page.push_bytes(scan_view(p, got.page)?)
+                    .Owned
+                }
+            },
+        }
+        let start = 0u64
+        let end = got.layout.count
+        let proven = false
+        let high = 0i64
+        if p.fast_paths && src is .Pooled(tk) && !c.walk.reverse && got.layout.count > 0 && u == p.pool.geometry.usable {
+            let bounded = c.walk.range.lo != std.i64.MIN || c.walk.range.hi != std.i64.MAX
+            let sl: Option<SeekLayout> = if bounded { .Some(seek_layout(mut p.pool, tk)?) } else { cached_seek_layout(p.pool, tk) }
+            if sl is .Some(s) {
+                if c.walk.last is .Some(prev) && s.low <= prev { fail Error.Corrupt }
+                let page = slot_bytes(p.pool, tk.slot)[0..u]
+                start = if c.walk.range.lo == std.i64.MIN { 0 } else { leaf_floor(page, got.layout, s, c.walk.range.lo)? }
+                end = if c.walk.range.hi == std.i64.MAX { got.layout.count } else { leaf_floor(page, got.layout, s, c.walk.range.hi + 1)? }
+                proven = true
+                high = s.high
+            }
+        }
+        if start >= end {
+            if proven && got.layout.count > 0 { c.walk.last = .Some(high) }
+            continue
+        }
+        let next = CursorLeaf { layout: got.layout, src, end, proven, high }
+        c.leaf = .Some(next)
+        c.at = start
+        return .Some(next)
+    }
+}
+
+priv fn spill_ordered_leaf(p: Pager, leaf: CursorLeaf, mut c: ReadCursor) {
+    if leaf.src is .Owned { return }
+    c.buf.page.clear()
+    match leaf.src {
+        .Owned => (),
+        .Pooled(tk) => c.buf.page.push_bytes(slot_bytes(p.pool, tk.slot)),
+        .Window(_, _, span) => c.buf.page.push_bytes(p.io.read.view_span(span)),
+    }
+    c.leaf = .Some(CursorLeaf { layout: leaf.layout, src: .Owned, end: leaf.layout.count, proven: false, high: 0 })
+}
+
+priv fn pull_ordered(mut p: Pager, q: Query, args: RowArgs, t: TableRef, mut c: ReadCursor, mut cells: Vec<OwnedVal>, sql: SqlState) -> bool needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Opening || p.phase is .Poisoned { fail Error.Corrupt }
+    let u = usable(p)
+    let .Some(leaf) = next_ordered_leaf(mut p, u, mut c)? else { return false }
+    let spill: Option<TableCell> = {
+        let page = match leaf.src {
+            .Owned => c.buf.page.view_range(0, u),
+            .Pooled(tk) => slot_bytes(p.pool, tk.slot)[0..u],
+            .Window(_, _, span) => p.io.read.view_span(span)[0..u],
+        }
+        let found_spill: Option<TableCell> = .None
+        while c.at < leaf.end {
+            let i = if c.walk.reverse { leaf.layout.count - c.at - 1 } else { c.at }
+            c.at += 1
+            let cell = c.walk.cell(page, leaf.layout, i)?
+            if cell.rowid < c.walk.range.lo || cell.rowid > c.walk.range.hi { continue }
+            if cell.local == cell.total {
+                if pull_local(q, args, t, cell.rowid, page[cell.payload_off..(cell.payload_off + cell.total)],
+                              mut c.buf.rec, mut c.fields, mut c.skip, mut c.tmp, mut cells, sql)? {
+                    return true
+                }
+                continue
+            }
+            found_spill = .Some(cell)
+            break
+        }
+        found_spill
+    }
+    let .Some(cell) = spill else { return false }
+    spill_ordered_leaf(p, leaf, mut c)
+    pull_record(mut p, q, args, t, c.buf.page.view_range(0, u), cell,
+                mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, sql)?
+}
+
+@inline
+priv fn pull_range_plan(mut p: Pager, cat: Catalog, plan: SelectPlan,
+                   values: [OwnedVal], mut c: ReadCursor, mut cells: Vec<OwnedVal>) -> StepResult needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Opening || p.phase is .Poisoned { fail Error.Corrupt }
+    if c.schema_epoch != .Some(cat.epoch) {
+        if plan.range.table >= cat.schema.tables.len() || cat.schema.tables[plan.range.table].root != plan.range.root { fail Error.Corrupt }
+        c.schema_epoch = .Some(cat.epoch)
+    }
+    if c.remaining > 0 && c.mutation == .Some(p.mutation) && c.leaf is .Some(cur) && cur.proven && c.at < cur.end {
+        if cur.src is .Pooled(tk) && (try require_current(p.pool, tk)) is .Ok {
+            let u = c.usable
+            let page = slot_bytes(p.pool, tk.slot)[0..u]
+            let ptr = cur.layout.first + 2 * c.at
+            let off = (page[ptr].to_u64() << 8) | page[ptr + 1].to_u64()
+            let (total, key_at) = page_varint(page, off)
+            let (raw_id, body) = page_varint(page, key_at)
+            if key_at != 0 && body != 0 && total > 0 && u >= MIN_USABLE_SIZE && total <= u - 35 && body <= u && total <= u - body {
+                let rowid = raw_id.to_i64()
+                c.at += 1
+                c.walk.last = .Some(rowid)
+                emit_range_fields(plan.range, page[body..(body + total)], rowid, c.cap, mut c.fields, mut cells)?
+                c.remaining -= 1
+                if c.remaining == 0 {
+                    c.leaf = .None
+                    c.resume = .End
+                } else if c.at >= cur.end {
+                    c.leaf = .None
+                }
+                return .Row
+            }
+        }
+    }
+    pull_range_slow(mut p, cat.schema, plan, values, mut c, mut cells)?
+}
+
+priv fn pull_range_slow(mut p: Pager, schema: Schema, plan: SelectPlan,
+                   values: [OwnedVal], mut c: ReadCursor, mut cells: Vec<OwnedVal>) -> StepResult needs { std.sys.Fs } fails { Error } {
+    let u = usable(p)
+    while c.remaining > 0 {
+        let .Some(leaf) = next_ordered_leaf(mut p, u, mut c)? else { return .Done }
+        if c.at >= leaf.end { continue }
+        let i = if c.walk.reverse { leaf.layout.count - c.at - 1 } else { c.at }
+        c.at += 1
+        let spill: Option<TableCell> = {
+            let page = match leaf.src {
+                .Owned => c.buf.page.view_range(0, u),
+                .Pooled(tk) => slot_bytes(p.pool, tk.slot)[0..u],
+                .Window(_, _, span) => p.io.read.view_span(span)[0..u],
+            }
+            let cell = c.walk.cell(page, leaf.layout, i)?
+            if cell.rowid >= c.walk.range.lo && cell.rowid <= c.walk.range.hi {
+                if cell.local == cell.total {
+                    let payload = page[cell.payload_off..(cell.payload_off + cell.total)]
+                    emit_range_fields(plan.range, payload, cell.rowid, c.cap, mut c.fields, mut cells)?
+                    c.remaining -= 1
+                    return .Row
+                }
+                .Some(cell)
+            } else { .None }
+        }
+        let .Some(cell) = spill else { continue }
+        spill_ordered_leaf(p, leaf, mut c)
+        let t = cursor_table(schema, plan.source, plan.storage.view_of())?
+        let args = RowArgs { values, line: .None, cap: c.cap }
+        if pull_record(mut p, plan.query, args, t, c.buf.page.view_range(0, u), cell,
+                       mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, live_sql(p))? {
+            c.remaining -= 1
+            return .Row
+        }
+    }
+    .Done
+}
+
+/// Emit one pre-sorted row, materializing each compact cell from `order_rows.arena`.
+@inline
+priv fn pull_flat(mut c: ReadCursor, mut cells: Vec<OwnedVal>) -> bool {
+    if c.order_rows.pos >= c.order_rows.end { c.resume = .End; return false }
+    let w = c.order_rows.width
+    let base = c.order_rows.slots[c.order_rows.pos].idx.to_u64() * w
+    c.order_rows.pos += 1
+    if c.order_rows.pos == c.order_rows.end { c.resume = .End }
+    let arena = c.order_rows.arena.view_of()
+    for j in 0..w {
+        let cell = order_cell_to_owned(c.order_rows.vals[base + j], arena)
+        cells.push(move cell)
+    }
+    true
+}
+
+priv fn pull_next_clocked(mut p: Pager, schema: Schema, q0: Query, values: [OwnedVal], t: TableRef, mut c: ReadCursor, mut cells: Vec<OwnedVal>, live: SqlState) -> StepResult needs { std.sys.Fs } fails { Error } {
+    let cq: Vec<Query> = std.mem.replace<Vec<Query>>(mut c.clocked_query, [])
+    defer { c.clocked_query = move cq }
+    let fresh: bool = cq.len() == 0
+    if fresh {
+        cq.reserve(1)
+        cq.push(q0.clone())
+    }
+    let prev_ns: i64 = cq[0].sql.now_ns
+    cq[0].sql = live
+    if fresh || prev_ns != live.now_ns {
+        refresh_defaults(mut cq[0], t, live.now_ns)
+    }
+    pull_next_live(mut p, schema, cq[0], values, t, mut c, mut cells, live)?
+}
+
+priv fn pull_next(mut p: Pager, schema: Schema, q0: Query, values: [OwnedVal], t: TableRef, mut c: ReadCursor, mut cells: Vec<OwnedVal>) -> StepResult needs { std.sys.Fs } fails { Error } {
+    let live = live_sql(p)
+    if has_clock_defaults(q0, t) { return pull_next_clocked(mut p, schema, q0, values, t, mut c, mut cells, live)? }
+    pull_next_live(mut p, schema, q0, values, t, mut c, mut cells, live)?
+}
+
+priv fn pull_next_live(mut p: Pager, schema: Schema, q: Query, values: [OwnedVal], t: TableRef, mut c: ReadCursor, mut cells: Vec<OwnedVal>, live: SqlState) -> StepResult needs { std.sys.Fs } fails { Error } {
+    let args = RowArgs { values, line: .None, cap: c.cap }
+    while c.remaining > 0 {
+        let visible = match c.resume {
+            .End => return .Done,
+            .Stored => {
+                let .Some(r) = (try c.rows.pop()).ok() else { return .Done }
+                cells = move r.vals
+                true
+            }
+            .Flat => if pull_flat(mut c, mut cells) { true } else { return .Done },
+            .Singleton => {
+                let line: Option<u64> = if q.value_rows.len() > 0 {
+                    if c.at == q.value_rows.len() { return .Done }
+                    c.at += 1
+                    .Some(c.at - 1)
+                } else {
+                    c.resume = .End
+                    .None
+                }
+                let row = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql: live }
+                pull_row(q, row, RowArgs { values, line, cap: c.cap }, mut c.skip, mut c.tmp, mut cells)?
+            }
+            .Index => pull_index(mut p, schema, q, args, t, mut c, mut cells, live)?,
+            .Point(key) => {
+                c.resume = .End
+                pull_point(mut p, q, args, t, key, mut c, mut cells, live)?
+            }
+            .Ordered => pull_ordered(mut p, q, args, t, mut c, mut cells, live)?,
+        }
+        if visible { c.remaining -= 1; return .Row }
+    }
+    .Done
+}
+
+priv fn resume_read_in(mut s: Session, mut reading: Vec<PendingRead>, mut cells: Vec<OwnedVal>) -> StepResult needs { std.sys.Fs } fails { Error } {
+    if reading.len() == 0 { return .Done }
+    if !catalog_current(s) { s.pager.err_primary = ABI_BUSY; fail Error.Busy }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    resume_cursor(mut s.pager, cat.schema, mut reading[0], mut cells)?
+}
+
+priv fn resume_cursor(mut p: Pager, schema: Schema, mut active: PendingRead, mut cells: Vec<OwnedVal>) -> StepResult needs { std.sys.Fs } fails { Error } {
+    if active.cursor.resume is .End || active.cursor.remaining == 0 { return .Done }
+    if active.cursor.resume is .Flat {
+        if !pull_flat(mut active.cursor, mut cells) { return .Done }
+        active.cursor.remaining -= 1
+        return .Row
+    }
+    if active.cursor.resume is .Stored {
+        let .Some(r) = (try active.cursor.rows.pop()).ok() else { return .Done }
+        cells = move r.vals
+        active.cursor.remaining -= 1
+        return .Row
+    }
+    let .Some(qb) = active.query else { fail Error.Corrupt }
+    let t = cursor_table(schema, active.cursor.source, active.columns.view_of())?
+    pull_next(mut p, schema, qb.view(), [], t, mut active.cursor, mut cells)?
+}
+// ---- batched FFI drain helpers ------------------------------------------------
+
+priv const DRAIN_ROW_OK: u8 = 0
+priv const DRAIN_ROW_FULL: u8 = 1
+priv const DRAIN_ROW_TOO_BIG: u8 = 2
+priv const DRAIN_ROW_BAIL: u8 = 3
+priv const DRAIN_BATCH_MAX: u64 = 129
+priv const DRAIN_MAX_BYTES: u64 = 0x07ff_0000
+
+@inline(always) @overflow(wrap)
+priv fn drain_read_int(page: [u8], u: u64, body: u64, total: u64, off: u64, st: u8) -> i64 {
+    if st >= 8 { return (st - 8).to_i64() }
+    if body + off + 8 <= u {
+        return fast_page_int8(page, body + off, st)
+    }
+    page_int(page[body..(body + total)], off, st)
+}
+
+@inline @overflow(wrap)
+priv fn drain_emit_packed_col(rf: RangeField, rowid: i64, page: [u8], u: u64, body: u64, total: u64,
+                         fcount: u64, types: u64, offs: u64, out_idx: u64,
+                         mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                         byte_cap: u64, mut bp: u64, mut row_bytes: u64) -> u8 {
+    if rf.slot == RANGE_ROWID {
+        tags[out_idx] = ABI_INTEGER.to_u8()
+        vals[out_idx] = rowid.to_u64()
+        return DRAIN_ROW_OK
+    }
+    let si = rf.slot.to_u64()
+    if si >= fcount {
+        tags[out_idx] = ABI_NULL.to_u8()
+        vals[out_idx] = 0u64
+        return DRAIN_ROW_OK
+    }
+    let sh = (si & 7) << 3
+    let st = ((types >> sh) & 0xff).to_u8()
+    if st == 0 {
+        tags[out_idx] = ABI_NULL.to_u8()
+        vals[out_idx] = 0u64
+        return DRAIN_ROW_OK
+    }
+    let off = (offs >> sh) & 0xff
+    if st <= 9 && st != 7 {
+        let iv = drain_read_int(page, u, body, total, off, st)
+        if rf.affinity is .Real {
+            tags[out_idx] = ABI_FLOAT.to_u8()
+            vals[out_idx] = iv.to_f64().to_bits()
+        } else {
+            tags[out_idx] = ABI_INTEGER.to_u8()
+            vals[out_idx] = iv.to_u64()
+        }
+        return DRAIN_ROW_OK
+    }
+    if st == 7 {
+        if off + 8 > total { return DRAIN_ROW_BAIL }
+        let bits = std.bytes.load_u64_le(page, body + off).swap_bytes()
+        if std.f64.is_nan(std.f64.from_bits(bits)) {
+            tags[out_idx] = ABI_NULL.to_u8()
+            vals[out_idx] = 0u64
+        } else {
+            tags[out_idx] = ABI_FLOAT.to_u8()
+            vals[out_idx] = bits
+        }
+        return DRAIN_ROW_OK
+    }
+    let slen = (st - 12).to_u64() >> 1
+    let tag = if (st & 1) != 0 { ABI_TEXT.to_u8() } else { ABI_BLOB.to_u8() }
+    if slen == 0 {
+        tags[out_idx] = tag
+        vals[out_idx] = 0u64
+        return DRAIN_ROW_OK
+    }
+    row_bytes += slen + 1
+    if slen >= byte_cap - bp {
+        return if row_bytes > byte_cap { DRAIN_ROW_TOO_BIG } else { DRAIN_ROW_FULL }
+    }
+    let end_b = bp + slen
+    let src_off = body + off
+    copy_bytes_exact(mut bytes[bp..end_b], page[src_off..(src_off + slen)])
+    bytes[end_b] = 0u8
+    tags[out_idx] = tag
+    vals[out_idx] = (bp << 32) | slen
+    bp = end_b + 1
+    DRAIN_ROW_OK
+}

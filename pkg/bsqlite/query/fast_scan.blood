@@ -1,0 +1,1292 @@
+namespace bsqlite
+
+// Fast reads over borrowed local records: bound multi-column point projections
+// and aggregate scans. Both specialize only how rows are reached and decoded.
+// Values, aggregate states, group identities, finishing, ordering and delivery
+// stay with the general executor, so a row the specialization cannot read
+// exactly hands the whole statement back before any output.
+
+// ---- point projections ---------------------------------------------------------
+
+/// A bound `SELECT a, b, ... FROM t WHERE rowid = ?` of one to eight bare
+/// columns. Column slots are valid only under the statement's schema stamp.
+@derive(Copy, Eq)
+priv enum PointKey { Rowid, ClusterTextBin(bool) }
+
+priv struct FastPoint {
+    priv slot: u32, priv root: u32, priv table: u64, priv budget: u64, priv count: u64, priv need: u64,
+    priv fields: [PointField; 8],
+    priv key: PointKey = .Rowid,
+}
+
+priv fn point_projection(q: Query, narrow: Option<ExprId>, src: ScanSpec, schema: Schema) -> Option<FastPoint> {
+    if q.cols.len() < 2 || q.cols.len() > 8 || q.operands.len() != 1 { return .None }
+    if q.filter is .Some || q.offset != 0 || q.limit is .Some(0) || q.value_rows.len() != 0 || src.root == 0 { return .None }
+    let .Some(table) = src.table else { return .None }
+    let .Some(e) = narrow else { return .None }
+    let .Ok(t) = try cursor_table(schema, src, []) else { return .None }
+    if !(rowid_operand(q, t, e) is .Some(0)) { return .None }
+    let fields = [PointField.Rowid; 8]
+    let need = 0u64
+    for k in 0..q.cols.len() {
+        let .Some((col, affinity)) = local_expr(q, t, q.cols[k].expr) else { return .None }
+        if col is .Field(slot) { fields[k] = .Stored { slot, affinity } }
+        need = std.num.max(need, col.need())
+    }
+    let budget = MAX_BUFFERED_RECORD - std.num.min(q.lits.len(), MAX_BUFFERED_RECORD)
+    .Some(FastPoint { slot: q.operands[0].slot.raw, root: src.root, table, budget, count: q.cols.len(), need, fields })
+}
+
+priv const RANGE_ROWID: u8 = 255
+
+@derive(Copy)
+priv struct RangeField { priv slot: u8 = RANGE_ROWID, priv affinity: Affinity = .Integer }
+
+/// A prepared bare-column table scan whose residual filter is empty and offset
+/// is zero. `count == 0` means inactive. Stored directly inside [[SelectPlan]]
+/// so callers borrow it without copying an `Option` payload per row.
+@derive(Copy)
+priv struct FastRange {
+    priv table: u64 = 0,
+    priv root: u32 = 0,
+    priv count: u64 = 0,
+    priv need: u64 = 0,
+    priv fields: [RangeField; 32] = [RangeField {}; 32],
+}
+
+priv fn range_projection(q: Query, src: ScanSpec, schema: Schema) -> FastRange {
+    if q.cols.len() == 0 || q.cols.len() > LOCAL_FIELDS { return FastRange {} }
+    if q.filter is .Some || q.offset != 0 || q.value_rows.len() != 0 || src.root == 0 { return FastRange {} }
+    if q.distinct || q.has_agg || q.order.len() != 0 || q.sources.len() != 1 { return FastRange {} }
+    let .Some(base_need) = fast_scan_need(q) else { return FastRange {} }
+    if q.sources[0].on is .Some || q.sources[0].hint is .Force { return FastRange {} }
+    let .Some(table) = src.table else { return FastRange {} }
+    let .Ok(t) = try cursor_table(schema, src, []) else { return FastRange {} }
+    if t.without_rowid || has_clock_defaults(q, t) { return FastRange {} }
+    let fields = [RangeField {}; 32]
+    let need = base_need
+    for k in 0..q.cols.len() {
+        let .Some((col, affinity)) = local_expr(q, t, q.cols[k].expr) else { return FastRange {} }
+        if col is .Field(slot) { fields[k] = RangeField { slot: slot.to_u8(), affinity } }
+        need = std.num.max(need, col.need())
+    }
+    FastRange { table, root: src.root, count: q.cols.len(), need, fields }
+}
+
+priv fn push_local_other(f: LocalFields, payload: [u8], rowid: i64, col: LocalCol, affinity: Affinity,
+                    cap: u64, mut data: u64, mut bytes: u64, mut cells: Vec<OwnedVal>) fails { Error } {
+    f.own(payload, rowid, col, affinity, cap, mut data, mut bytes, mut cells)?
+}
+
+@inline
+priv fn push_local_stored(f: LocalFields, payload: [u8], rowid: i64, slot: u64, affinity: Affinity,
+                     cap: u64, mut data: u64, mut bytes: u64, mut cells: Vec<OwnedVal>) fails { Error } {
+    let col = LocalCol.Field(slot)
+    match f.num(payload, rowid, col) {
+        .Int(i) => {
+            charge(mut bytes, 32)?
+            cells.push(if affinity is .Real { .Real(i.to_f64()) } else { .Int(i) })
+        }
+        .Null => {
+            charge(mut bytes, 32)?
+            cells.push(.Null)
+        }
+        .Other => push_local_other(f, payload, rowid, col, affinity, cap, mut data, mut bytes, mut cells)?,
+    }
+}
+
+/// Length in bytes of a 1-byte SQLite serial type (`s < 0x80`, `s != 10`, `s != 11`).
+/// Nibbles of `0x0088_6432_10` hold lengths for `s = 0..9`: 0,1,2,3,4,6,8,8,0,0.
+@inline @overflow(wrap)
+priv fn fast_serial_len(s: u8) -> u64 {
+    if s < 10 { (0x0088_6432_10u64 >> (s.to_u64() << 2)) & 0xf } else { (s - 12).to_u64() >> 1 }
+}
+
+/// Sign-extended big-endian SQLite integer (`t` in `1..=6, 8, 9`) when 8 bytes
+/// remain at `at`. Callers check `at + 8 <= page.len()` up front.
+@inline(always) @overflow(wrap)
+priv fn fast_page_int8(page: [u8], at: u64, t: u8) -> i64 {
+    if t >= 8 { return (t - 8).to_i64() }
+    let w = (0x0864_3210u64 >> (t.to_u64() << 2)) & 0xf
+    std.bytes.load_u64_le(page, at).swap_bytes().to_i64() >> ((8 - w) << 3).to_i64()
+}
+
+/// Sign-extended big-endian SQLite integer (`t` in `1..=6, 8, 9`) from
+/// `page[..u]` when `8 <= u <= page.len()` and `at + int_width(t) <= u`.
+/// Uses `fast_page_int8` when 8 bytes remain at `at`, and a tail-aligned
+/// 8-byte load ending at `u` otherwise (for exact-length payload slices and
+/// rows near a page end). Non-integer serial types (`0`, `7`, or `> 9`)
+/// return `0`.
+@inline(always) @overflow(wrap)
+priv fn fast_page_int_short(page: [u8], u: u64, at: u64, t: u8) -> i64 {
+    if t >= 8 { return if t == 9 { 1 } else { 0 } }
+    let w = int_width(t)
+    if w == 0 { return 0 }
+    let base = u - 8
+    if at <= base { return fast_page_int8(page, at, t) }
+    let raw = std.bytes.load_u64_le(page, base).swap_bytes() << ((at - base) << 3)
+    raw.to_i64() >> ((8 - w) << 3).to_i64()
+}
+
+/// Fast common-case equality for `VersionKey` (no jump table, no out-of-line
+/// derived `Eq`). Rare `Virtual`/`Hot` variants fall back to `pull_range_plan`.
+@inline
+priv fn version_key_eq_fast(a: VersionKey, b: VersionKey) -> bool {
+    if a is .Main(x) { return b is .Main(y) && x == y }
+    if a is .Wal(x, fx) { return b is .Wal(y, fy) && x == y && fx == fy }
+    if a is .Private(x) { return b is .Private(y) && x == y }
+    false
+}
+
+/// Exact subset of `require_current` without copying `Frame`/`Ticket`.
+@inline
+priv fn ticket_current_fast(pool: BufferPool, t: Ticket) -> bool {
+    let slot = t.slot.raw.to_u64()
+    if slot >= pool.frames.len() { return false }
+    let .Some(f) = pool.frames[slot] else { return false }
+    f.incarnation == t.incarnation && f.content == t.content &&
+        f.tag.page == t.tag.page && version_key_eq_fast(f.tag.version, t.tag.version)
+}
+
+priv const RANGE_BUF_CAP: u64 = 128
+
+priv const HDR_CACHE_SHIFT: u64 = 61
+
+/// Masked `1..=8`-byte record header in little-endian order, or `0` when the
+/// leading header-length byte is outside `1..=8`. Byte 0 holds `hdr_len >= 1`,
+/// so `0` is never a valid key and distinct short headers yield distinct keys.
+@inline(always) @overflow(wrap)
+priv fn hdr_cache_key(raw: u64) -> u64 {
+    let hlen = raw & 0xffu64
+    if hlen == 0 || hlen > 8 { return 0u64 }
+    raw & (std.u64.MAX >> ((8 - hlen) << 3))
+}
+
+@inline(always) @overflow(wrap)
+priv fn hdr_cache_slot(key: u64) -> u64 {
+    (key * SHORT_CACHE_MUL) >> HDR_CACHE_SHIFT
+}
+
+/// Validate remaining 1-byte serial types in a short header and confirm their
+/// widths end at `total`. Caller guarantees `body + hdr_len <= body + total <= u <= page.len()`, `at <= hdr_len`, and `boff <= total`. 
+@inline(always) @overflow(wrap)
+priv fn hdr_tail_matches(page: [u8], body: u64, total: u64, hdr_len: u64, at: u64, boff: u64) -> bool {
+    let tail_at = at
+    let tail_off = boff
+    while tail_at < hdr_len {
+        let s = page[body + tail_at]
+        if s >= 0x80 || s == 10 || s == 11 { return false }
+        let fw = fast_serial_len(s)
+        if fw > total - tail_off { return false }
+        tail_off += fw
+        tail_at += 1
+    }
+    tail_off == total
+}
+
+/// 8-slot direct-mapped cache of proven short (`hdr_len <= 8`, `total < 128`)
+/// record header shapes for `decode_local_int2`. `keys[i]` holds the masked
+/// little-endian header bytes (`0` = empty); `meta[i]` packs `tot` (0..7),
+/// `off0` (8..15), `st0` (16..23), `off1` (24..31), `st1` (32..39), and
+/// `need_end` (40..47, `max(8, total, end0, end1)`).
+priv struct Int2HdrCache {
+    priv keys: [u64; 8] = [0u64; 8],
+    priv meta: [u64; 8] = [0u64; 8],
+}
+
+/// Decode one `< 128`-byte 2-column non-NULL integer record at
+/// `page[body..body+total]` (`u <= page.len()`), leaving `v0`/`v1` untouched
+/// on `false`. The caller guarantees `need <= 8` and keeps `s0`, `s1`, `need`
+/// constant across one `hc`; a cached slot's `need_end = max(8, total, end0, end1)`
+/// proves the 8-byte header load and both wide `fast_page_int8` loads stay
+/// within `page[..u]` on cache hits, while shorter tails use
+/// `fast_page_int_short`.
+@inline(always) @overflow(wrap)
+priv fn decode_local_int2(page: [u8], u: u64, body: u64, total: u64, rowid: i64, s0: u8, s1: u8, need: u64, mut hc: Int2HdrCache, mut v0: i64, mut v1: i64) -> bool {
+    if total == 0 || total >= 128 || body >= u || total > u - body || u > page.len() { return false }
+    let rem = u - body
+    if rem >= 8 {
+        let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
+        if key != 0 {
+            let idx = hdr_cache_slot(key)
+            if hc.keys[idx] == key {
+                let m = hc.meta[idx]
+                if total == (m & 0xffu64) {
+                    let off0 = (m >> 8) & 0xffu64
+                    let st0 = ((m >> 16) & 0xffu64).to_u8()
+                    let off1 = (m >> 24) & 0xffu64
+                    let st1 = ((m >> 32) & 0xffu64).to_u8()
+                    let need_end = m >> 40
+                    if rem >= need_end {
+                        v0 = if s0 == RANGE_ROWID { rowid } else { fast_page_int8(page, body + off0, st0) }
+                        v1 = if s1 == RANGE_ROWID { rowid } else { fast_page_int8(page, body + off1, st1) }
+                    } else {
+                        v0 = if s0 == RANGE_ROWID { rowid } else { fast_page_int_short(page, u, body + off0, st0) }
+                        v1 = if s1 == RANGE_ROWID { rowid } else { fast_page_int_short(page, u, body + off1, st1) }
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    decode_local_int2_miss(page, u, body, total, rowid, s0, s1, need, mut hc, mut v0, mut v1)
+}
+
+@cold @overflow(wrap)
+priv fn decode_local_int2_miss(page: [u8], u: u64, body: u64, total: u64, rowid: i64, s0: u8, s1: u8, need: u64, mut hc: Int2HdrCache, mut v0: i64, mut v1: i64) -> bool {
+    let hdr = PackedHdr8 {}
+    if !fast_pack_hdr8(page, body, total, need, mut hdr) { return false }
+    let r0 = rowid
+    let st0 = 0u8
+    let off0 = 0u64
+    let end0 = 0u64
+    if s0 != RANGE_ROWID {
+        let si = s0.to_u64()
+        if si >= hdr.fcount { return false }
+        let sh = (si & 7) << 3
+        st0 = ((hdr.types >> sh) & 0xff).to_u8()
+        if st0 == 0 || st0 == 7 || st0 > 9 { return false }
+        off0 = (hdr.offs >> sh) & 0xff
+        end0 = if st0 < 8 { off0 + 8 } else { 0u64 }
+        r0 = drain_read_int(page, u, body, total, off0, st0)
+    }
+    let r1 = rowid
+    let st1 = 0u8
+    let off1 = 0u64
+    let end1 = 0u64
+    if s1 != RANGE_ROWID {
+        let si = s1.to_u64()
+        if si >= hdr.fcount { return false }
+        let sh = (si & 7) << 3
+        st1 = ((hdr.types >> sh) & 0xff).to_u8()
+        if st1 == 0 || st1 == 7 || st1 > 9 { return false }
+        off1 = (hdr.offs >> sh) & 0xff
+        end1 = if st1 < 8 { off1 + 8 } else { 0u64 }
+        r1 = drain_read_int(page, u, body, total, off1, st1)
+    }
+    if hdr.hdr_len <= 8 && u - body >= 8 &&
+        hdr_tail_matches(page, body, total, hdr.hdr_len, hdr.at, hdr.boff) {
+        let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
+        let idx = hdr_cache_slot(key)
+        let need_end = std.num.max(8, std.num.max(total, std.num.max(end0, end1)))
+        hc.keys[idx] = key
+        hc.meta[idx] = total | (off0 << 8) | (st0.to_u64() << 16) | (off1 << 24) | (st1.to_u64() << 32) | (need_end << 40)
+    }
+    v0 = r0
+    v1 = r1
+    true
+}
+
+/// Pre-decode up to `limit` (`<= RANGE_BUF_CAP`) strictly interior 2-column
+/// non-NULL integer rows from one proven leaf page into `vals` (pairs of
+/// `v0, v1`) and `rowids`. Stops immediately before any row that does not
+/// fit the fast 1..3-byte rowid / `< 128`-byte payload / non-NULL integer
+/// layout so the caller serves that row on the normal path.
+@overflow(wrap)
+priv fn fill_range_buf2_slices(page: [u8], first: u64, start: u64, limit: u64, s0: u8, s1: u8, need: u64,
+                          mut out_vals: [i64], mut out_ids: [i64]) -> u32 {
+    let u = page.len
+    if limit > out_ids.len || (limit << 1) > out_vals.len { return 0 }
+    if first + ((start + limit) << 1) > u { return 0 }
+    let hc = Int2HdrCache {}
+    let out = 0u64
+    let ptr = first + (start << 1)
+    while out < limit {
+        let off = (page[ptr].to_u64() << 8) | page[ptr + 1].to_u64()
+        if off + 4 > u { break }
+        let tb = page[off]
+        if tb == 0 || tb >= 0x80 { break }
+        let total = tb.to_u64()
+        let b0 = page[off + 1]
+        let raw_id = 0u64
+        let body = 0u64
+        if b0 < 0x80 {
+            raw_id = b0.to_u64()
+            body = off + 2
+        } else {
+            let b1 = page[off + 2]
+            let v1 = ((b0 & 0x7f).to_u64() << 7) | (b1 & 0x7f).to_u64()
+            if b1 < 0x80 {
+                raw_id = v1
+                body = off + 3
+            } else {
+                let b2 = page[off + 3]
+                if b2 >= 0x80 { break }
+                raw_id = (v1 << 7) | b2.to_u64()
+                body = off + 4
+            }
+        }
+        let rowid = raw_id.to_i64()
+        let v0 = 0i64
+        let v1 = 0i64
+        if !decode_local_int2(page, u, body, total, rowid, s0, s1, need, mut hc, mut v0, mut v1) { break }
+        let base = out << 1
+        out_vals[base] = v0
+        out_vals[base + 1] = v1
+        out_ids[out] = rowid
+        out += 1
+        ptr += 2
+    }
+    out.to_u32()
+}
+
+@overflow(wrap)
+priv fn fill_range_buf2(page: [u8], first: u64, start: u64, limit: u64, s0: u8, s1: u8, need: u64,
+                   mut vals: Vec<i64>, mut rowids: Vec<i64>) -> u32 {
+    if vals.len() < RANGE_BUF_CAP * 2 { vals = Vec.filled(RANGE_BUF_CAP * 2, 0i64) }
+    if rowids.len() < RANGE_BUF_CAP { rowids = Vec.filled(RANGE_BUF_CAP, 0i64) }
+    fill_range_buf2_slices(page, first, start, limit, s0, s1, need, mut vals.view_of_mut(), mut rowids.view_of_mut())
+}
+
+/// Decode one interior resident proven pooled `FastRange` row whose payload is
+/// under 128 bytes, rowid fits in 1..3 varint bytes, and projected columns are
+/// integer or NULL (`count <= 8`, `need <= 8`). Because `total < 128`, all 8
+/// serial types and all 8 body offsets pack into one `u64` each. Boundary rows
+/// (`remaining == 1`, `at + 1 == end`, or integer reads within 8 bytes of the
+/// page end) return `false` untouched so `pull_range_plan` handles them, keeping
+/// leaf-clear stores and cold fallbacks off the per-row path.
+@inline @overflow(wrap)
+priv fn resume_range_cursor(p: Pager, cat_epoch: Epoch, fast: FastRange, mut c: ReadCursor, mut cells: Vec<OwnedVal>,
+                       mut rb_len: u32, mut rb_vals: Vec<i64>, mut rb_rowids: Vec<i64>) -> bool {
+    if !(c.resume is .Ordered) || c.remaining <= 1 { return false }
+    if !(c.schema_epoch is .Some(se) && se == cat_epoch) { return false }
+    if !(c.mutation is .Some(mu) && mu == p.mutation) { return false }
+    let .Some(cur) = c.leaf else { return false }
+    if !cur.proven || c.at >= cur.end || cur.end - c.at <= 1 { return false }
+    let .Pooled(tk) = cur.src else { return false }
+    if !ticket_current_fast(p.pool, tk) { return false }
+    let u = c.usable
+    if u < MIN_USABLE_SIZE || u > p.pool.geometry.size || u > 65_536 { return false }
+    let page = slot_bytes(p.pool, tk.slot)[0..u]
+    if c.at > 32_768 || cur.layout.first > u { return false }
+    let ptr = cur.layout.first + (c.at << 1)
+    if ptr >= u - 1 { return false }
+    let off = (page[ptr].to_u64() << 8) | page[ptr + 1].to_u64()
+    if off >= u { return false }
+    let tb = page[off]
+    if tb == 0 || tb >= 0x80 { return false }
+    let total = tb.to_u64()
+    let key_at = off + 1
+    if key_at >= u { return false }
+    let b0 = page[key_at]
+    let raw_id = 0u64
+    let body = 0u64
+    if b0 < 0x80 {
+        raw_id = b0.to_u64()
+        body = key_at + 1
+    } else {
+        if key_at + 1 >= u { return false }
+        let b1 = page[key_at + 1]
+        let v1 = ((b0 & 0x7f).to_u64() << 7) | (b1 & 0x7f).to_u64()
+        if b1 < 0x80 {
+            raw_id = v1
+            body = key_at + 2
+        } else {
+            if key_at + 2 >= u { return false }
+            let b2 = page[key_at + 2]
+            if b2 >= 0x80 { return false }
+            raw_id = (v1 << 7) | b2.to_u64()
+            body = key_at + 3
+        }
+    }
+    if body >= u || total > u - body { return false }
+    let rowid = raw_id.to_i64()
+    let count = fast.count
+    if count > 8 || fast.need > 8 { return false }
+    let hdr_b = page[body]
+    if hdr_b == 0 || hdr_b >= 0x80 { return false }
+    let hdr_len = hdr_b.to_u64()
+    if hdr_len > total { return false }
+    let types = 0u64
+    let offs = 0u64
+    let at = 1u64
+    let boff = hdr_len
+    let fcount = 0u64
+    while at < hdr_len && fcount < fast.need {
+        let s = page[body + at]
+        if s >= 0x80 || s == 10 || s == 11 { return false }
+        let w = fast_serial_len(s)
+        if w > total - boff { return false }
+        let sh = fcount << 3
+        offs |= boff << sh
+        types |= s.to_u64() << sh
+        boff += w
+        at += 1
+        fcount += 1
+    }
+    if at == hdr_len && boff != total { return false }
+    if count == 2 {
+        let f0 = fast.fields[0]
+        let f1 = fast.fields[1]
+        let v0 = rowid
+        let n0 = false
+        if f0.slot != RANGE_ROWID {
+            let si = f0.slot.to_u64()
+            if si >= fcount { n0 = true } else {
+                let sh = (si & 7) << 3
+                let st = ((types >> sh) & 0xff).to_u8()
+                if st == 0 { n0 = true } else {
+                    if st > 9 || st == 7 || f0.affinity is .Real { return false }
+                    let pos = body + ((offs >> sh) & 0xff)
+                    if st < 8 && pos + 8 > u { return false }
+                    v0 = fast_page_int8(page, pos, st)
+                }
+            }
+        }
+        let v1 = rowid
+        let n1 = false
+        if f1.slot != RANGE_ROWID {
+            let si = f1.slot.to_u64()
+            if si >= fcount { n1 = true } else {
+                let sh = (si & 7) << 3
+                let st = ((types >> sh) & 0xff).to_u8()
+                if st == 0 { n1 = true } else {
+                    if st > 9 || st == 7 || f1.affinity is .Real { return false }
+                    let pos = body + ((offs >> sh) & 0xff)
+                    if st < 8 && pos + 8 > u { return false }
+                    v1 = fast_page_int8(page, pos, st)
+                }
+            }
+        }
+        let next_at = c.at + 1
+        let next_rem = c.remaining - 1
+        c.at = next_at
+        c.walk.last = .Some(rowid)
+        c.remaining = next_rem
+        if n0 { clear_owned_val(mut cells[0]) } else { set_owned_int(mut cells[0], v0) }
+        if n1 { clear_owned_val(mut cells[1]) } else { set_owned_int(mut cells[1], v1) }
+        if !n0 && !n1 && !(f0.affinity is .Real) && !(f1.affinity is .Real) &&
+            next_rem > 1 && cur.end > next_at + 1 && cur.end <= 32_768 {
+            let limit = std.num.min(RANGE_BUF_CAP, std.num.min(next_rem - 1, cur.end - next_at - 1))
+            rb_len = fill_range_buf2(page, cur.layout.first, next_at, limit, f0.slot, f1.slot, fast.need, mut rb_vals, mut rb_rowids)
+        }
+        return true
+    }
+    resume_range_many(page, u, body, rowid, fast, fcount, types, offs, mut c, mut cells)
+}
+
+@overflow(wrap)
+priv fn resume_range_many(page: [u8], u: u64, body: u64, rowid: i64, fast: FastRange,
+                     fcount: u64, types: u64, offs: u64, mut c: ReadCursor, mut cells: Vec<OwnedVal>) -> bool {
+    let count = fast.count
+    for k in 0..count {
+        let rf = fast.fields[k]
+        if rf.slot != RANGE_ROWID {
+            let si = rf.slot.to_u64()
+            if si < fcount {
+                let sh = (si & 7) << 3
+                let st = ((types >> sh) & 0xff).to_u8()
+                if st != 0 {
+                    if st > 9 || st == 7 || rf.affinity is .Real { return false }
+                    if st < 8 && body + ((offs >> sh) & 0xff) + 8 > u { return false }
+                }
+            }
+        }
+    }
+    c.at += 1
+    c.walk.last = .Some(rowid)
+    c.remaining -= 1
+    for k in 0..count {
+        let rf = fast.fields[k]
+        let out: OwnedVal = if rf.slot == RANGE_ROWID {
+            .Int(rowid)
+        } else {
+            let si = rf.slot.to_u64()
+            if si >= fcount {
+                .Null
+            } else {
+                let sh = (si & 7) << 3
+                let st = ((types >> sh) & 0xff).to_u8()
+                if st == 0 { .Null } else { .Int(fast_page_int8(page, body + ((offs >> sh) & 0xff), st)) }
+            }
+        }
+        cells[k] = move out
+    }
+    true
+}
+
+/// Project bare local columns for a [[FastRange]], charged as `freeze_cells` charges them.
+@inline
+priv fn emit_range_fields(fast: FastRange, payload: [u8], rowid: i64, cap: u64, mut f: LocalFields, mut cells: Vec<OwnedVal>) fails { Error } {
+    if fast.count > LOCAL_FIELDS { fail Error.Corrupt }
+    if fast.need == 0 {
+        for _ in 0..fast.count { cells.push(.Int(rowid)) }
+        return
+    }
+    f.read(payload, fast.need)?
+    let bytes = 0u64
+    let data = 0u64
+    for k in 0..fast.count {
+        let rf = fast.fields[k]
+        if rf.slot == RANGE_ROWID {
+            if data == 0 { bytes += 32 } else { charge(mut bytes, 32)? }
+            cells.push(.Int(rowid))
+        } else {
+            push_local_stored(f, payload, rowid, rf.slot.to_u64(), rf.affinity, cap, mut data, mut bytes, mut cells)?
+        }
+    }
+}
+
+/// The projected cells of one local record, charged as `freeze_cells` charges them.
+/// Fast path for `point_cells` when `plan.need <= 8` and the record uses a
+/// 1-byte header with 1-byte non-REAL serial types, avoiding zero-initializing
+/// the 648-byte `LocalFields` struct. Returns `false` with `cells` untouched on
+/// any other record shape or error so `point_cells` runs the general path.
+@overflow(wrap)
+priv fn point_cells_fast(plan: FastPoint, payload: [u8], rowid: i64, mut cells: Vec<OwnedVal>) -> bool fails { Error } {
+    if plan.count > 8u64 || plan.need > 8u64 { return false }
+    if plan.need == 0u64 {
+        let bytes = 0u64
+        for k in 0..plan.count {
+            match plan.fields[k] {
+                .Rowid => { charge(mut bytes, 32u64)?; cells.push(.Int(rowid)) }
+                .Stored { slot: _, affinity: _ } => { charge(mut bytes, 32u64)?; cells.push(.Null) }
+            }
+        }
+        return true
+    }
+    let plen = payload.len()
+    if plen == 0u64 || plen > MAX_PAGE_SIZE { return false }
+    let hb = payload[0]
+    if hb < 2u8 || hb >= 0x80u8 { return false }
+    let hlen = hb.to_u64()
+    if hlen > plen { return false }
+    let types = 0u64
+    let offs = [0u32; 8]
+    let at = 1u64
+    let boff = hlen
+    let fcount = 0u64
+    while at < hlen && fcount < plan.need {
+        let s = payload[at]
+        if s >= 0x80u8 || s == 7u8 || s == 10u8 || s == 11u8 { return false }
+        let w = fast_serial_len(s)
+        if w > plen - boff { return false }
+        types |= s.to_u64() << (fcount << 3u64)
+        offs[fcount] = boff.to_u32()
+        boff += w
+        at += 1u64
+        fcount += 1u64
+    }
+    if at == hlen && boff != plen { return false }
+    let bytes = 0u64
+    let data = 0u64
+    for k in 0..plan.count {
+        match plan.fields[k] {
+            .Rowid => { charge(mut bytes, 32u64)?; cells.push(.Int(rowid)) }
+            .Stored { slot, affinity } => {
+                if slot >= fcount {
+                    charge(mut bytes, 32u64)?
+                    cells.push(.Null)
+                } else {
+                    let st = ((types >> (slot << 3u64)) & 0xffu64).to_u8()
+                    let off = offs[slot].to_u64()
+                    if st == 0u8 {
+                        charge(mut bytes, 32u64)?
+                        cells.push(.Null)
+                    } else if st >= 12u8 {
+                        let w = (st - 12u8).to_u64() >> 1u64
+                        if w > MAX_BUFFERED_RECORD - data { fail Error.ResourceLimit }
+                        data += w
+                        charge(mut bytes, 32u64 + w)?
+                        let raw = own_bytes(payload[off..(off + w)])
+                        cells.push(if (st & 1u8) == 1u8 { .Text(move raw) } else { .Blob(move raw) })
+                    } else {
+                        let w = (0x0088_6432_10u64 >> (st.to_u64() << 2u64)) & 0xfu64
+                        let v = page_int_inline(payload, off, st, w)
+                        charge(mut bytes, 32u64)?
+                        cells.push(if affinity is .Real { .Real(v.to_f64()) } else { .Int(v) })
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn point_cells(plan: FastPoint, payload: [u8], rowid: i64, mut cells: Vec<OwnedVal>) fails { Error } {
+    if point_cells_fast(plan, payload, rowid, mut cells)? { return }
+    let f = LocalFields { count: 0, types: [0u64; 32], offs: [0u64; 32] }
+    if plan.need > 0 { f.read(payload, plan.need)? }
+    let bytes = 0u64
+    let data = 0u64
+    for k in 0..plan.count {
+        match plan.fields[k] {
+            .Rowid => { charge(mut bytes, 32)?; cells.push(.Int(rowid)) }
+            .Stored { slot, affinity } =>
+                push_local_stored(f, payload, rowid, slot, affinity, MAX_BUFFERED_RECORD, mut data, mut bytes, mut cells)?,
+        }
+    }
+}
+
+/// Serve a bound point projection from its landing leaf. `.None` hands a
+/// record that spills past the leaf to the full cursor.
+priv fn start_point(mut s: Session, plan: FastPoint, values: [OwnedVal], mut cells: Vec<OwnedVal>,
+               mut phase: StatementPhase) -> Option<StepResult> needs { std.sys.Fs } fails { Error } {
+    stamp_sql_clock(mut s.pager)
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if s.reading.len() != 0 || plan.slot.to_u64() >= values.len { fail Error.Corrupt }
+    if !point_root_current(s.pager, cat.schema, plan.root, plan.table) { fail Error.Corrupt }
+    if binding_bytes(values[plan.slot]) > plan.budget { fail Error.ResourceLimit }
+    plan_rules(mut s, plan.root)?
+    match plan.key {
+        .Rowid => {
+            let key = rowid_seek(values[plan.slot])
+            let .Some(k) = key else { phase = .SingleRow; return .Some(.Done) }
+            match seek_local_rowid(mut s.pager, plan.root, k)? {
+                .Missing => { phase = .SingleRow; .Some(.Done) }
+                .Overflow(_) => .None,
+                .Local(payload) => {
+                    point_cells(plan, payload, k, mut cells)?
+                    .Some(.Row)
+                }
+            }
+        }
+        .ClusterTextBin(desc) => {
+            match values[plan.slot] {
+                .Null => {
+                    phase = .SingleRow
+                    .Some(.Done)
+                }
+                .Text(b) => {
+                    let mark = seek_mark(s.pager)
+                    match seek_local_index_text(mut s.pager, plan.root, b.view_of(), desc)? {
+                        .Some(.Missing) => { phase = .SingleRow; .Some(.Done) }
+                        .Some(.Local(payload)) => {
+                            point_cells(plan, payload, 0, mut cells)?
+                            .Some(.Row)
+                        }
+                        _ => {
+                            seek_undo(mut s.pager, mark)
+                            .None
+                        }
+                    }
+                }
+                _ => .None,
+            }
+        }
+    }
+}
+
+
+// ---- resident range sums -------------------------------------------------------
+
+priv const RS_FLAG_COUNT: u8 = 1
+priv const RS_FLAG_LO_PARAM: u8 = 2
+priv const RS_FLAG_HI_PARAM: u8 = 4
+priv const RS_FLAG_LO_SET: u8 = 8
+priv const RS_FLAG_HI_SET: u8 = 16
+
+/// A bound ungrouped SELECT SUM(col) or SELECT COUNT(*) over one plain
+/// main-schema rowid table, with no filter or exact rowid bounds. root == 0
+/// means inactive.
+@derive(Copy)
+priv struct FastRangeSum {
+    priv table: u64 = 0,
+    priv lo_lit: i64 = std.i64.MIN,
+    priv hi_lit: i64 = std.i64.MAX,
+    priv root: u32 = 0,
+    priv lo_slot: u32 = 0,
+    priv hi_slot: u32 = 0,
+    priv slot: u8 = RANGE_ROWID,
+    priv need: u8 = 0,
+    priv flags: u8 = 0,
+}
+
+priv fn rs_set_lo(q: Query, e: ExprId, mut rs: FastRangeSum) -> bool {
+    if (rs.flags & RS_FLAG_LO_SET) != 0 || !exact_edge(q, e) { return false }
+    match q.exprs[e.raw].kind {
+        .Extension(site) => {
+            if site.to_u64() >= q.operands.len() { return false }
+            rs.lo_slot = q.operands[site].slot.raw
+            rs.flags = rs.flags | RS_FLAG_LO_PARAM | RS_FLAG_LO_SET
+            true
+        }
+        .Lit(.Int(v)) => {
+            rs.lo_lit = v
+            rs.flags = rs.flags | RS_FLAG_LO_SET
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn rs_set_hi(q: Query, e: ExprId, mut rs: FastRangeSum) -> bool {
+    if (rs.flags & RS_FLAG_HI_SET) != 0 || !exact_edge(q, e) { return false }
+    match q.exprs[e.raw].kind {
+        .Extension(site) => {
+            if site.to_u64() >= q.operands.len() { return false }
+            rs.hi_slot = q.operands[site].slot.raw
+            rs.flags = rs.flags | RS_FLAG_HI_PARAM | RS_FLAG_HI_SET
+            true
+        }
+        .Lit(.Int(v)) => {
+            rs.hi_lit = v
+            rs.flags = rs.flags | RS_FLAG_HI_SET
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn rs_extract_filter(q: Query, t: TableRef, e: ExprId, mut rs: FastRangeSum) -> bool {
+    match q.exprs[e.raw].kind {
+        .And(a, b) => {
+            if !rs_extract_filter(q, t, a, mut rs) { return false }
+            rs_extract_filter(q, t, b, mut rs)
+        }
+        .Between(b) => {
+            if b.negated || !is_rowid_expr(q, t, b.operand) { return false }
+            if !rs_set_lo(q, b.lo, mut rs) { return false }
+            rs_set_hi(q, b.hi, mut rs)
+        }
+        .Bin(_) => {
+            let .Some((op, site)) = rowid_cmp_operand(q, t, e) else { return false }
+            if op == CMP_GE {
+                if (rs.flags & RS_FLAG_LO_SET) != 0 || site.to_u64() >= q.operands.len() { return false }
+                rs.lo_slot = q.operands[site].slot.raw
+                rs.flags = rs.flags | RS_FLAG_LO_PARAM | RS_FLAG_LO_SET
+                return true
+            }
+            if op == CMP_LE {
+                if (rs.flags & RS_FLAG_HI_SET) != 0 || site.to_u64() >= q.operands.len() { return false }
+                rs.hi_slot = q.operands[site].slot.raw
+                rs.flags = rs.flags | RS_FLAG_HI_PARAM | RS_FLAG_HI_SET
+                return true
+            }
+            false
+        }
+        .CmpCol(x) => {
+            if !is_rowid_col(t, x.col) || !(x.aff is .Integer) { return false }
+            let .Int(v) = x.lit else { return false }
+            if x.op == CMP_GE {
+                if (rs.flags & RS_FLAG_LO_SET) != 0 { return false }
+                rs.lo_lit = v
+                rs.flags = rs.flags | RS_FLAG_LO_SET
+                return true
+            }
+            if x.op == CMP_LE {
+                if (rs.flags & RS_FLAG_HI_SET) != 0 { return false }
+                rs.hi_lit = v
+                rs.flags = rs.flags | RS_FLAG_HI_SET
+                return true
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn range_sum_projection(q: Query, schema: Schema) -> FastRangeSum {
+    if !q.has_agg || q.defer_key_err || q.defer_filter is .Some || q.distinct || has_win_syntax(q) {
+        return FastRangeSum {}
+    }
+    if q.cols.len() != 1 || q.agg_args.len() != 1 || q.sources.len() != 1 || q.group_by.len() != 0 ||
+        q.group_ord.len() != 0 || q.having is .Some || q.order.len() != 0 || q.limit is .Some ||
+        q.offset != 0 || q.bad_limit is .Some || q.bad_limit_zero {
+        return FastRangeSum {}
+    }
+    if q.arms.len() != 0 || q.ctes.len() != 0 || q.subqueries.len() != 0 || q.sets.len() != 0 ||
+        q.value_rows.len() != 0 || q.bounds.len() != 0 || q.outer is .Some || q.uses_outer ||
+        q.has_ordered_agg || q.needs_sample || q.row_order is .Some || q.skip_proj != 0 ||
+        q.values_no_merge_from != std.u64.MAX || q.windows.len() != 0 || q.window_defs.len() != 0 ||
+        q.win_parts.len() != 0 || q.win_orders.len() != 0 {
+        return FastRangeSum {}
+    }
+    let src = q.sources[0]
+    if src.sql.len() != 0 || src.on is .Some || src.using_cols.len() != 0 || src.hint is .Force ||
+        src.base is .Some || src.uses.len() != 0 || src.values.len() != 0 || !(src.join is .First) ||
+        src.after_with || !src.is_main_table {
+        return FastRangeSum {}
+    }
+    let .Some(tid) = schema.table_index(src.name) else { return FastRangeSum {} }
+    if tid >= schema.tables.len() { return FastRangeSum {} }
+    let tbl = schema.tables[tid]
+    if tbl.root < 2 || tbl.without_rowid { return FastRangeSum {} }
+    let tref = TableRef {
+        cols: tbl.cols.view_of(), root: tbl.root, without_rowid: tbl.without_rowid,
+        rowid_alias: tbl.rowid_alias, generated: .Some(tbl.generated.view_of()),
+    }
+    if has_clock_defaults(q, tref) { return FastRangeSum {} }
+    let pe = q.cols[0].expr
+    if pe.raw.to_u64() >= q.exprs.len() { return FastRangeSum {} }
+    let guard = 0u64
+    while guard < 8 && pe.raw.to_u64() < q.exprs.len() && q.exprs[pe.raw].kind is .Alias(inner) {
+        pe = inner
+        guard += 1
+    }
+    if pe.raw.to_u64() >= q.exprs.len() { return FastRangeSum {} }
+    let .Agg(ai) = q.exprs[pe.raw].kind else { return FastRangeSum {} }
+    if ai != 0 { return FastRangeSum {} }
+    let aa = q.agg_args[0]
+    if aa.distinct || aa.filter is .Some || aa.separator is .Some { return FastRangeSum {} }
+    let flags = 0u8
+    let slot = RANGE_ROWID
+    let need = 0u8
+    if aa.func is .Count {
+        if aa.arg is .Some { return FastRangeSum {} }
+        flags = RS_FLAG_COUNT
+    } else if aa.func is .Sum {
+        let .Some(ae) = aa.arg else { return FastRangeSum {} }
+        let .Some((col, aff)) = local_expr(q, tref, ae) else { return FastRangeSum {} }
+        if aff is .Real { return FastRangeSum {} }
+        match col {
+            .Rowid => { slot = RANGE_ROWID; need = 0u8 }
+            .Field(si) => {
+                if si >= 8u64 { return FastRangeSum {} }
+                for k in 0..tbl.cols.len() {
+                    let c = tbl.cols[k]
+                    if c.slot >= 0 && c.slot.to_u64() == si && c.generated { return FastRangeSum {} }
+                }
+                slot = si.to_u8()
+                need = (si + 1).to_u8()
+            }
+        }
+    } else { return FastRangeSum {} }
+    let rs = FastRangeSum { table: tid, root: tbl.root, slot, need, flags }
+    if q.filter is .Some(fe) {
+        if !rs_extract_filter(q, tref, fe, mut rs) { return FastRangeSum {} }
+        if !(src.hint is .Table) {
+            for ix in schema.indexes {
+                if !name_eq(ix.table, src.name) || ix.predicate.len() > 0 || ix.root < 2 ||
+                    ix.layout.arity == 0 || ix.layout.keys.len() == 0 {
+                    continue
+                }
+                if is_rowid_col(tref, ix.layout.keys[0].column) { return FastRangeSum {} }
+            }
+        }
+    } else if flags == RS_FLAG_COUNT && !(src.hint is .Table) {
+        if pick_count_index(schema, q, tref) >= 2 { return FastRangeSum {} }
+    }
+    rs
+}
+
+/// 8-slot direct-mapped cache of proven short (`hdr_len <= 8`, `total < 128`)
+/// record header shapes for `sum_leaf_int_range`. `keys[i]` holds the masked
+/// little-endian header bytes (`0` = empty); `meta[i]` packs `tot` (0..7),
+/// `off` (8..15), `st` (16..23, always in `1..=6, 8, 9`), and `need_end`
+/// (24..31, `max(8, total, end)`). Callers must keep `slot` and `need`
+/// (`<= 8`) constant across one cache.
+priv struct Int1HdrCache {
+    priv keys: [u64; 8] = [0u64; 8],
+    priv meta: [u32; 8] = [0u32; 8],
+}
+
+@derive(Copy)
+priv struct PackedHdr8 {
+    priv hdr_len: u64 = 0,
+    priv types: u64 = 0,
+    priv offs: u64 = 0,
+    priv at: u64 = 0,
+    priv boff: u64 = 0,
+    priv fcount: u64 = 0,
+}
+
+/// Decode a short (`1..=127`-byte) table-leaf cell header at `page[off..u]`,
+/// using `page_varint` for 4..9-byte rowids. Leaves `total`, `raw_id`, and
+/// `body` untouched on `false`. Caller guarantees `u <= page.len`.
+@inline(always) @overflow(wrap)
+priv fn fast_short_leaf_cell(page: [u8], u: u64, off: u64, mut total: u64, mut raw_id: u64, mut body: u64) -> bool {
+    if off >= u || u - off < 4 { return false }
+    let tb = page[off]
+    if tb == 0 || tb >= 0x80 { return false }
+    let tot = tb.to_u64()
+    let rv = 0u64
+    let b = 0u64
+    let b0 = page[off + 1]
+    if b0 < 0x80 {
+        rv = b0.to_u64()
+        b = off + 2
+    } else {
+        let b1 = page[off + 2]
+        let v1 = ((b0 & 0x7f).to_u64() << 7) | (b1 & 0x7f).to_u64()
+        if b1 < 0x80 {
+            rv = v1
+            b = off + 3
+        } else {
+            let b2 = page[off + 3]
+            if b2 < 0x80 {
+                rv = (v1 << 7) | b2.to_u64()
+                b = off + 4
+            } else {
+                let (p_rv, next) = page_varint(page, off + 1)
+                if next == 0 || next > u { return false }
+                rv = p_rv
+                b = next
+            }
+        }
+    }
+    if b > u || tot > u - b { return false }
+    total = tot
+    raw_id = rv
+    body = b
+    true
+}
+
+/// Pack up to `need` (`<= 8`) 1-byte serial types and body offsets of a
+/// short (`1..=127`-byte) record header at `page[body..body+total]` into
+/// `out`. Rejects zero/multi-byte header lengths, `hdr_len > total`,
+/// multi-byte/reserved serial types (`>= 0x80`, `10`, `11`), overflowing
+/// field widths, and mismatched exact totals when the full header is read.
+@inline(always) @overflow(wrap)
+priv fn fast_pack_hdr8(page: [u8], body: u64, total: u64, need: u64, mut out: PackedHdr8) -> bool {
+    let hdr_b = page[body]
+    if hdr_b == 0 || hdr_b >= 0x80 { return false }
+    let hdr_len = hdr_b.to_u64()
+    if hdr_len > total { return false }
+    let types = 0u64
+    let offs = 0u64
+    let at = 1u64
+    let boff = hdr_len
+    let fcount = 0u64
+    while at < hdr_len && fcount < need {
+        let s = page[body + at]
+        if s >= 0x80 || s == 10 || s == 11 { return false }
+        let fw = fast_serial_len(s)
+        if fw > total - boff { return false }
+        let sh = (fcount & 7) << 3
+        offs = offs | (boff << sh)
+        types = types | (s.to_u64() << sh)
+        boff += fw
+        at += 1
+        fcount += 1
+    }
+    if at == hdr_len && boff != total { return false }
+    out = PackedHdr8 { hdr_len, types, offs, at, boff, fcount }
+    true
+}
+
+@cold @overflow(wrap)
+priv fn sum_leaf_int_miss(page: [u8], u: u64, body: u64, total: u64, slot: u8, need: u64, mut hc: Int1HdrCache, mut acc: i64, mut seen: u64) -> bool {
+    let hdr = PackedHdr8 {}
+    if !fast_pack_hdr8(page, body, total, need, mut hdr) { return false }
+    let si = slot.to_u64()
+    if si >= hdr.fcount { return false }
+    let sh = (si & 7) << 3
+    let st = ((hdr.types >> sh) & 0xff).to_u8()
+    if st == 0 { return true }
+    if st == 7 || st > 9 { return false }
+    let foff = (hdr.offs >> sh) & 0xff
+    let v = drain_read_int(page, u, body, total, foff, st)
+    let next = acc + v
+    if ((acc ^ next) & (v ^ next)) < 0i64 { return false }
+    acc = next
+    seen += 1
+    if hdr.hdr_len <= 8 && u - body >= 8 &&
+        hdr_tail_matches(page, body, total, hdr.hdr_len, hdr.at, hdr.boff) {
+        let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
+        let idx = hdr_cache_slot(key)
+        let end_off = if st < 8 { foff + 8 } else { 0u64 }
+        let need_end = std.num.max(8, std.num.max(total, end_off))
+        hc.keys[idx] = key
+        hc.meta[idx] = (total | (foff << 8) | (st.to_u64() << 16) | (need_end << 24)).to_u32()
+    }
+    true
+}
+
+/// Sum non-NULL integer values (or rowids when `slot == RANGE_ROWID`) across
+/// `start..end` of one table leaf page. Caller guarantees `need <= 8` and keeps
+/// `slot` and `need` constant across one `hc`. Returns `false` on any shape it
+/// cannot prove or on signed `i64` overflow.
+@inline @overflow(wrap)
+priv fn sum_leaf_int_range(page: [u8], u: u64, first: u64, content: u64, start: u64, end: u64, slot: u8, need: u64,
+                     mut hc: Int1HdrCache, mut acc: i64, mut seen: u64) -> bool {
+    if start > end || u > page.len() || first > u || content > u { return false }
+    if end > (u - first) >> 1 { return false }
+    let ptr = first + (start << 1)
+    for _ in start..end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < content { return false }
+        let total = 0u64
+        let raw_id = 0u64
+        let body = 0u64
+        if !fast_short_leaf_cell(page, u, off, mut total, mut raw_id, mut body) { return false }
+        if slot == RANGE_ROWID {
+            let v = raw_id.to_i64()
+            let next = acc + v
+            if ((acc ^ next) & (v ^ next)) < 0i64 { return false }
+            acc = next
+            seen += 1
+            ptr += 2
+            continue
+        }
+        let rem = u - body
+        if rem >= 8 {
+            let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
+            if key != 0 {
+                let idx = hdr_cache_slot(key)
+                if hc.keys[idx] == key {
+                    let m = hc.meta[idx].to_u64()
+                    if total == (m & 0xffu64) {
+                        let foff = (m >> 8) & 0xffu64
+                        let st = ((m >> 16) & 0xffu64).to_u8()
+                        let need_end = m >> 24
+                        let v = if rem >= need_end { fast_page_int8(page, body + foff, st) } else { fast_page_int_short(page, u, body + foff, st) }
+                        let next = acc + v
+                        if ((acc ^ next) & (v ^ next)) < 0i64 { return false }
+                        acc = next
+                        seen += 1
+                        ptr += 2
+                        continue
+                    }
+                }
+            }
+        }
+        if !sum_leaf_int_miss(page, u, body, total, slot, need, mut hc, mut acc, mut seen) { return false }
+        ptr += 2
+    }
+    true
+}
+
+priv fn rs_interior_first_ge(page: [u8], u: u64, h: PageLayout, lo: i64) -> Option<u64> {
+    let a = 0u64
+    let b = h.count
+    while a < b {
+        let mid = (a + b) >> 1
+        let at = h.first + (mid << 1)
+        if at + 2 > u { return .None }
+        let off = std.bytes.load_u16_be(page, at).to_u64()
+        if off < h.content || off + 4 > u { return .None }
+        let (raw, next) = page_varint(page, off + 4)
+        if next == 0 || next > u { return .None }
+        if raw.to_i64() < lo { a = mid + 1 } else { b = mid }
+    }
+    .Some(a)
+}
+
+@inline @overflow(wrap)
+priv fn count_leaf_local_only(page: [u8], u: u64, first: u64, content: u64, start: u64, end: u64) -> bool {
+    if start > end || u > page.len || u < 35 || first > u || content > u || end > (u - first) >> 1 { return false }
+    let max_local = u - 35u64
+    let span = u - content
+    let ptr = first + (start << 1)
+    for _ in start..end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off - content >= span { return false }
+        let tb = page[off]
+        if tb.to_u64() - 1u64 >= 127u64 {
+            if tb == 0 { return false }
+            let (total, next) = page_varint(page, off)
+            if next == 0 || next > u || total == 0 || total > max_local { return false }
+        }
+        ptr += 2
+    }
+    true
+}
+
+priv fn resident_range_sum(mut s: Session, rs: FastRangeSum, values: [OwnedVal], mut out_val: OwnedVal) -> ResidentStep {
+    let .Some(cat) = s.catalog else { return .NeedFs }
+    if s.pager.edits.heads.count != 0 { return .NeedFs }
+    if !point_root_current(s.pager, cat.schema, rs.root, rs.table) { return .NeedFs }
+    let is_count = (rs.flags & RS_FLAG_COUNT) != 0
+    let lo = rs.lo_lit
+    let hi = rs.hi_lit
+    let has_null = false
+    if (rs.flags & RS_FLAG_LO_PARAM) != 0 {
+        if rs.lo_slot.to_u64() >= values.len { return .NeedFs }
+        match values[rs.lo_slot.to_u64()] {
+            .Int(v) => lo = v
+            .Null => has_null = true
+            _ => return .NeedFs,
+        }
+    }
+    if (rs.flags & RS_FLAG_HI_PARAM) != 0 {
+        if rs.hi_slot.to_u64() >= values.len { return .NeedFs }
+        match values[rs.hi_slot.to_u64()] {
+            .Int(v) => hi = v
+            .Null => has_null = true
+            _ => return .NeedFs,
+        }
+    }
+    if has_null || lo > hi {
+        out_val = if is_count { .Int(0) } else { .Null }
+        return .Row
+    }
+    let u = s.pager.pool.geometry.usable
+    if u < MIN_USABLE_SIZE || u > s.pager.pool.geometry.size || u > 65_536 { return .NeedFs }
+    let gen = memo_gen(mut s.pager)
+    if gen == 0 { return .NeedFs }
+    let limit = main_seek_limit(s.pager)
+    let mark = seek_mark(s.pager)
+    let rem_pages = reachable_pages(s.pager)
+    if rem_pages == 0 { return .NeedFs }
+    let queued = 1u64
+    let st_slot = [0u32; 32]
+    let st_first = [0u64; 32]
+    let st_count = [0u64; 32]
+    let st_content = [0u64; 32]
+    let st_idx = [0u64; 32]
+    let st_bhi = [0i64; 32]
+    let st_clo = [0i64; 32]
+    let st_done = [false; 32]
+    let st_pgno = [0u32; 32]
+    let sp = 0u64
+    let cur = rs.root
+    let cur_lo = std.i64.MIN
+    let cur_hi = std.i64.MAX
+    let cur_depth = 0u64
+    let visited = 0u64
+    let has_prev = false
+    let prev_high = 0i64
+    let acc = 0i64
+    let seen = 0u64
+    let hc = Int1HdrCache {}
+    let ok = true
+    while ok {
+        if cur < 2 || visited >= rem_pages || cur_depth >= MAX_BTREE_DEPTH { ok = false; break }
+        visited += 1
+        let .Ok(.Some((slot, sl, inc))) = (try seek_resident_slot(mut s.pager, cur, gen, limit)) else { ok = false; break }
+        let h = sl.header
+        if h.kind == PAGE_LEAF_TABLE {
+            if h.count == 0 {
+                if cur_depth != 0 { ok = false; break }
+            } else {
+                if sl.low < cur_lo || sl.high > cur_hi || (has_prev && sl.low <= prev_high) { ok = false; break }
+                if sl.high >= lo && sl.low <= hi {
+                    let sidx = slot.to_u64()
+                    let local_ok = is_count && sidx < s.pager.pool.frames.len() && match s.pager.pool.frames[sidx] {
+                        .Some(fr) => fr.layout_local && fr.incarnation.raw == inc.raw && !(fr.tag.version is .Private) &&
+                            fr.layout is .Table(ep, _) && ep.raw == fr.content.raw,
+                        .None => false,
+                    }
+                    if local_ok && lo <= sl.low && hi >= sl.high {
+                        seen += h.count
+                    } else {
+                        let mark_local = false
+                        {
+                            let page = s.pager.pool.slabs[sidx].view_range(0, u)
+                            let start = 0u64
+                            if lo > sl.low {
+                                let .Ok(v) = (try leaf_floor(page, h, sl, lo)) else { ok = false; break }
+                                start = v
+                            }
+                            let end = h.count
+                            if hi < sl.high {
+                                let .Ok(v) = (try leaf_floor(page, h, sl, hi + 1i64)) else { ok = false; break }
+                                end = v
+                            }
+                            if end < start || end > h.count { ok = false; break }
+                            if start < end {
+                                if is_count {
+                                    if !local_ok {
+                                        if !count_leaf_local_only(page, u, h.first, h.content, start, end) {
+                                            ok = false
+                                            break
+                                        }
+                                        if start == 0 && end == h.count { mark_local = true }
+                                    }
+                                    seen += end - start
+                                } else if !sum_leaf_int_range(page, u, h.first, h.content, start, end, rs.slot, rs.need.to_u64(), mut hc, mut acc, mut seen) {
+                                    ok = false
+                                    break
+                                }
+                            }
+                        }
+                        if mark_local && sidx < s.pager.pool.frames.len() {
+                            if s.pager.pool.frames[sidx] is .Some(fr0) &&
+                                fr0.incarnation.raw == inc.raw && !(fr0.tag.version is .Private) &&
+                                fr0.layout is .Table(ep, _) && ep.raw == fr0.content.raw {
+                                let fr = fr0
+                                fr.layout_local = true
+                                s.pager.pool.frames[sidx] = .Some(fr)
+                            }
+                        }
+                    }
+                }
+                has_prev = true
+                prev_high = sl.high
+            }
+        } else if h.kind == PAGE_INTERIOR_TABLE {
+            if h.count == 0 || h.first < 12 || sp >= 32 || sp >= MAX_BTREE_DEPTH || cur_depth + 1 >= MAX_BTREE_DEPTH { ok = false; break }
+            if sl.low < cur_lo || sl.high > cur_hi { ok = false; break }
+            let page = s.pager.pool.slabs[slot.to_u64()].view_range(0, u)
+            let fi = 0u64
+            if lo <= sl.low { fi = 0 } else if lo > sl.high { fi = h.count } else {
+                let .Some(v) = rs_interior_first_ge(page, u, h, lo) else { ok = false; break }
+                fi = v
+            }
+            if fi > h.count { ok = false; break }
+            let clo = cur_lo
+            if fi != 0 {
+                let at = h.first + ((fi - 1) << 1)
+                if at + 2 > u { ok = false; break }
+                let off = std.bytes.load_u16_be(page, at).to_u64()
+                if off < h.content || off + 4 > u { ok = false; break }
+                let (raw, next) = page_varint(page, off + 4)
+                if next == 0 || next > u { ok = false; break }
+                let pk = raw.to_i64()
+                if pk < cur_lo || pk > cur_hi || pk == std.i64.MAX { ok = false; break }
+                clo = pk + 1i64
+            }
+            let children = h.count + 1
+            if children > rem_pages - queued { ok = false; break }
+            queued += children
+            st_pgno[sp] = cur
+            st_slot[sp] = slot
+            st_first[sp] = h.first
+            st_count[sp] = h.count
+            st_content[sp] = h.content
+            st_idx[sp] = fi
+            st_bhi[sp] = cur_hi
+            st_clo[sp] = clo
+            st_done[sp] = false
+            sp += 1
+        } else { ok = false; break }
+        let found = false
+        while sp > 0 {
+            let ti = sp - 1
+            if st_done[ti] { sp -= 1; continue }
+            let idx = st_idx[ti]
+            let cnt = st_count[ti]
+            if idx > cnt { sp -= 1; continue }
+            let page = s.pager.pool.slabs[st_slot[ti].to_u64()].view_range(0, u)
+            let fh = st_first[ti]
+            if idx < cnt {
+                let at = fh + (idx << 1)
+                if at + 2 > u { ok = false; break }
+                let off = std.bytes.load_u16_be(page, at).to_u64()
+                if off < st_content[ti] || off + 4 > u { ok = false; break }
+                let .Ok(child_pg) = (try be32(page, off)) else { ok = false; break }
+                if child_pg < 2 || child_pg == st_pgno[ti] { ok = false; break }
+                let (raw, next) = page_varint(page, off + 4)
+                if next == 0 || next > u { ok = false; break }
+                let key = raw.to_i64()
+                let clo_t = st_clo[ti]
+                let bhi_t = st_bhi[ti]
+                if key < clo_t || key > bhi_t || key == std.i64.MAX { ok = false; break }
+                cur = child_pg
+                cur_lo = clo_t
+                cur_hi = key
+                cur_depth = sp
+                st_idx[ti] = idx + 1
+                if key >= hi { st_done[ti] = true } else { st_clo[ti] = key + 1i64 }
+                found = true
+                break
+            }
+            let .Ok(child_pg) = (try page_right_child(page, fh - 12)) else { ok = false; break }
+            if child_pg < 2 || child_pg == st_pgno[ti] { ok = false; break }
+            cur = child_pg
+            cur_lo = st_clo[ti]
+            cur_hi = st_bhi[ti]
+            cur_depth = sp
+            st_done[ti] = true
+            found = true
+            break
+        }
+        if !ok || !found { break }
+    }
+    if !ok {
+        seek_undo(mut s.pager, mark)
+        return .NeedFs
+    }
+    if is_count {
+        if seen > std.i64.MAX.to_u64() {
+            seek_undo(mut s.pager, mark)
+            return .NeedFs
+        }
+        out_val = .Int(seen.to_i64())
+    } else {
+        out_val = if seen == 0 { .Null } else { .Int(acc) }
+    }
+    .Row
+}
+

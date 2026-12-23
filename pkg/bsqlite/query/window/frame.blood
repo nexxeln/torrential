@@ -1,0 +1,389 @@
+/// Window frame offset, bound, range and exclusion helpers, split from `pkg/bsqlite/query/window/eval.blood`.
+namespace bsqlite
+
+priv fn parse_win_nonneg_int(v: Val, buf: Buf, at: u64) -> i64 fails { Error } {
+    if v is .Int(i) {
+        if i >= 0 { return i }
+        fail Error.Sql { at }
+    }
+    if v is .Real(f) {
+        if real_as_exact_int(f) is .Some(i) && i >= 0 { return i }
+        fail Error.Sql { at }
+    }
+    if is_text(v) {
+        if parse_numeric(val_bytes(v, buf), true) is .Some(p) {
+            if p is .Int(i) && i >= 0 { return i }
+            if p is .Real(f) && real_as_exact_int(f) is .Some(i) && i >= 0 { return i }
+        }
+    }
+    fail Error.Sql { at }
+}
+
+priv fn parse_win_pos_int(v: Val, buf: Buf, at: u64) -> i64 fails { Error } {
+    let i: i64 = parse_win_nonneg_int(v, buf, at)?
+    if i <= 0 { fail Error.Sql { at } }
+    i
+}
+
+priv fn parse_win_nonneg_num(v: Val, buf: Buf, at: u64) -> RangeOff fails { Error } {
+    if v is .Int(i) {
+        if i >= 0 { return .Int(i) }
+        fail Error.Sql { at }
+    }
+    if v is .Real(f) {
+        if !std.f64.is_nan(f) && f >= 0.0 { return .Real(f) }
+        fail Error.Sql { at }
+    }
+    if is_text(v) {
+        if parse_numeric(val_bytes(v, buf), true) is .Some(p) {
+            if p is .Int(i) && i >= 0 { return .Int(i) }
+            if p is .Real(f) && !std.f64.is_nan(f) && f >= 0.0 { return .Real(f) }
+        }
+    }
+    fail Error.Sql { at }
+}
+
+/// Matches SQLite's `sqlite3ExprIsConstant` for window frame offsets: literals,
+/// bound parameters, and pure operators/CASE/CAST/scalar-IN are accepted; columns,
+/// function calls (including `LIKE`, `GLOB`, `->`/`->>`), subqueries, and non-empty
+/// row-value `IN` lists are rejected.
+priv fn is_const_frame_offset(q: Query, e: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
+    let node: ExprNode = q.exprs[e.raw]
+    if node.from_outer || (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN | EXPR_HINT_EMPTY_IN_SUB)) != 0 ||
+        find_sub_by_target(q, e) is .Some { return false }
+    let next: u32 = depth + 1
+    match node.kind {
+        .Lit(_) | .Truth(_) => true,
+        .Neg(x) | .Not(x) | .Positive(x) => is_const_frame_offset(q, x, next),
+        .IsNull(x) => is_const_frame_offset(q, x.operand, next),
+        .And(a, b) | .Or(a, b) => is_const_frame_offset(q, a, next) && is_const_frame_offset(q, b, next),
+        .Bin(x) => x.op != OP_ARROW && x.op != OP_ARROW2 &&
+            is_const_frame_offset(q, x.lhs, next) && is_const_frame_offset(q, x.rhs, next),
+        .Between(x) => is_const_frame_offset(q, x.operand, next) &&
+            is_const_frame_offset(q, x.lo, next) && is_const_frame_offset(q, x.hi, next),
+        .InList(x) => {
+            if !is_const_frame_offset(q, x.operand, next) { return false }
+            for k in 0..x.count.to_u64() {
+                if !is_const_frame_offset(q, q.args[x.first.to_u64() + k], next) { return false }
+            }
+            true
+        },
+        .SetTest(x) => {
+            if x.id.to_u64() >= q.sets.len() { return false }
+            let ok_kind: bool = match x.kind {
+                .RowListCmp(_) | .RowListBetween(_) | .RowCase(_) => true,
+                .RowListIn(_, rows) => rows == 0,
+                _ => false,
+            }
+            if !ok_kind { return false }
+            let set: Membership = q.sets[x.id]
+            let n: u64 = row_test_args(set, x.kind)
+            let base: u64 = set.probe_first.to_u64()
+            for k in 0..n {
+                if !is_const_frame_offset(q, q.args[base + k], next) { return false }
+            }
+            true
+        },
+        .Call(c) => {
+            if !(c.func is .Cast | .SearchedCase | .SimpleCase | .BitNot) { return false }
+            for k in 0..c.count.to_u64() {
+                if !is_const_frame_offset(q, q.args[c.first.to_u64() + k], next) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn eval_frame_offset(q: Query, t: TableRef, unit: WinFrameUnit, b: WinBound, at: u64, mut tmp: std.bytes.Bytes) -> RangeOff fails { Error } {
+    let .Some(e) = b.expr else { return .None }
+    // SQLite emits NULL for non-constant frame offsets and rejects them on the first row
+    // without evaluating the expression (so non-constant overflow reports a syntax/offset error).
+    if !is_const_frame_offset(q, e, 0) { fail Error.Sql { at } }
+    tmp.clear()
+    let empty: RowView = RowView { table: t, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], missing: true, sql: q.sql }
+    let v: Val = eval_expr(q, empty, e, mut tmp)?
+    let buf: Buf = empty.buf(q, tmp)
+    if unit is .Range { parse_win_nonneg_num(v, buf, at)? } else { .Int(parse_win_nonneg_int(v, buf, at)?) }
+}
+
+priv fn parse_lag_offset(v: Val, buf: Buf) -> Option<i64> {
+    if v is .Null { return .None }
+    if v is .Int(i) { return .Some(i) }
+    if v is .Real(f) { return real_as_exact_int(f) }
+    match text_to_num(val_bytes(v, buf)) {
+        .Int(i) => .Some(i),
+        .Real(f) => real_as_exact_int(f),
+        _ => .None,
+    }
+}
+
+priv fn lag_target(pos: u64, m: u64, off: i64, is_lead: bool) -> Option<u64> {
+    let step: u64 = if off >= 0 {
+        off.to_u64()
+    } else if off == std.i64.MIN {
+        SIGN_BIT_U64
+    } else {
+        (0 - off).to_u64()
+    }
+    let forward: bool = (is_lead && off >= 0) || (!is_lead && off < 0)
+    if forward {
+        if step < m - pos { .Some(pos + step) } else { .None }
+    } else {
+        if step <= pos { .Some(pos - step) } else { .None }
+    }
+}
+
+@inline
+priv fn eval_range_op(c: Ordering, op: RangeOp) -> bool {
+    match op {
+        .Ge => !(c is .Less),
+        .Gt => c is .Greater,
+        .Le => !(c is .Greater),
+        .Lt => c is .Less,
+    }
+}
+
+@inline
+priv fn owned_add_sub_off(a: OwnedVal, off: RangeOff, is_sub: bool) -> OwnedVal {
+    let va: Val = match a {
+        .Int(i) => Val.Int(i),
+        .Real(f) => number_result(f),
+        _ => return OwnedVal.Null,
+    }
+    let vo: Val = match off {
+        .Int(i) => Val.Int(i),
+        .Real(f) => Val.Real(f),
+        .None => Val.Int(0),
+    }
+    let empty: Buf = Buf { row: b"", lits: b"", agg: b"" }
+    match arith(if is_sub { OP_SUB } else { OP_ADD }, va, vo, empty) {
+        .Int(i) => OwnedVal.Int(i),
+        .Real(f) => OwnedVal.Real(f),
+        _ => OwnedVal.Null,
+    }
+}
+
+/// Exact translation of SQLite's `windowCodeRangeTest`: adds (ASC) or subtracts (DESC)
+/// `off` using SQLite's `OP_Add`/`OP_Subtract` overflow-to-REAL and `NaN -> NULL` rules
+/// (skipping arithmetic for `TEXT`/`BLOB`), then compares with `SQLITE_NULLEQ`.
+priv fn range_test(
+    a: OwnedVal, b: OwnedVal, off: RangeOff,
+    desc: bool, op: RangeOp, non_native_nulls: bool, coll: Collation,
+) -> bool {
+    let a_null: bool = owned_is_null(a)
+    let b_null: bool = owned_is_null(b)
+    if non_native_nulls && (a_null || b_null) {
+        let c: Ordering = if a_null && b_null { .Equal } else if a_null { .Greater } else { .Less }
+        return eval_range_op(c, op)
+    }
+    if a is .Text | .Blob {
+        return eval_range_op(compare_owned_term(.First, false, coll, a, b), op)
+    }
+    let has_guard: bool = (op is .Ge && !desc) || (op is .Le && desc)
+    if has_guard && !a_null && !b_null && eval_range_op(compare_owned_term(.First, false, coll, a, b), op) {
+        return true
+    }
+    let lhs: OwnedVal = owned_add_sub_off(a, off, desc)
+    eval_range_op(compare_owned_term(.First, false, coll, lhs, b), op)
+}
+
+/// Advance monotonic SQLite `RANGE` group cursors `(sg, eg)` for peer group `cg` in `0..ng`.
+priv fn range_advance_groups(
+    frame: WinFrame, start_off: RangeOff, end_off: RangeOff,
+    cg: u64, ng: u64, grp_starts: [u32], okeys: [OwnedVal], ps: u64, perm: [u32],
+    desc: bool, nulls: NullPlacement, coll: Collation,
+    mut sg: u64, mut eg: u64,
+) {
+    let non_native_nulls: bool = (desc && nulls is .First) || (!desc && nulls is .Last)
+    let cv: OwnedVal = okeys[perm[ps + grp_starts[cg].to_u64()].to_u64()]
+    match frame.end.kind {
+        .UnboundedFollowing => { eg = ng },
+        .UnboundedPreceding => { eg = 0 },
+        .CurrentRow => { eg = cg + 1 },
+        .Following => {
+            let op: RangeOp = if desc { .Le } else { .Ge }
+            while eg < ng && range_test(cv, okeys[perm[ps + grp_starts[eg].to_u64()].to_u64()], end_off, desc, op, non_native_nulls, coll) {
+                eg += 1
+            }
+        },
+        .Preceding => {
+            let op: RangeOp = if desc { .Lt } else { .Gt }
+            let cap: u64 = cg + 1
+            while eg < cap && !range_test(okeys[perm[ps + grp_starts[eg].to_u64()].to_u64()], cv, end_off, desc, op, non_native_nulls, coll) {
+                eg += 1
+            }
+        },
+    }
+    match frame.start.kind {
+        .UnboundedPreceding => { sg = 0 },
+        .UnboundedFollowing => { sg = ng },
+        .CurrentRow => { sg = cg },
+        .Preceding => {
+            let op: RangeOp = if desc { .Le } else { .Ge }
+            while sg < eg && !range_test(okeys[perm[ps + grp_starts[sg].to_u64()].to_u64()], cv, start_off, desc, op, non_native_nulls, coll) {
+                sg += 1
+            }
+        },
+        .Following => {
+            let op: RangeOp = if desc { .Ge } else { .Le }
+            while sg < eg && !range_test(cv, okeys[perm[ps + grp_starts[sg].to_u64()].to_u64()], start_off, desc, op, non_native_nulls, coll) {
+                sg += 1
+            }
+        },
+    }
+}
+
+priv fn frame_bounds_non_range_off(
+    frame: WinFrame, start_off: RangeOff, end_off: RangeOff,
+    m: u64, pos: u64, g: u64, ng: u64, peer_lo: u64, peer_hi: u64, grp_starts: [u32],
+) -> (u64, u64) {
+    let lo: u64 = match frame.unit {
+        .Rows => match frame.start.kind {
+            .UnboundedPreceding => 0,
+            .CurrentRow => pos,
+            .Preceding => {
+                let k: u64 = match start_off { .Int(i) => i.to_u64(), _ => 0 }
+                if k >= pos { 0 } else { pos - k }
+            },
+            .Following => {
+                let k: u64 = match start_off { .Int(i) => i.to_u64(), _ => 0 }
+                if k >= m - pos { m } else { pos + k }
+            },
+            .UnboundedFollowing => m,
+        },
+        .Groups => match frame.start.kind {
+            .UnboundedPreceding => 0,
+            .CurrentRow => peer_lo,
+            .Preceding => {
+                let k: u64 = match start_off { .Int(i) => i.to_u64(), _ => 0 }
+                if k >= g { 0 } else { grp_starts[g - k].to_u64() }
+            },
+            .Following => {
+                let k: u64 = match start_off { .Int(i) => i.to_u64(), _ => 0 }
+                if k >= ng - g { m } else if grp_starts.len > 1 { grp_starts[g + k].to_u64() } else { peer_lo }
+            },
+            .UnboundedFollowing => m,
+        },
+        .Range => match frame.start.kind {
+            .UnboundedPreceding => 0,
+            .CurrentRow => peer_lo,
+            .UnboundedFollowing => m,
+            .Preceding | .Following => peer_lo,
+        },
+    }
+
+    let hi: u64 = match frame.unit {
+        .Rows => match frame.end.kind {
+            .UnboundedFollowing => m,
+            .CurrentRow => pos + 1,
+            .Preceding => {
+                let k: u64 = match end_off { .Int(i) => i.to_u64(), _ => 0 }
+                if k > pos { 0 } else { pos + 1 - k }
+            },
+            .Following => {
+                let k: u64 = match end_off { .Int(i) => i.to_u64(), _ => 0 }
+                if k >= m - pos - 1 { m } else { pos + 1 + k }
+            },
+            .UnboundedPreceding => 0,
+        },
+        .Groups => match frame.end.kind {
+            .UnboundedFollowing => m,
+            .CurrentRow => peer_hi,
+            .Preceding => {
+                let k: u64 = match end_off { .Int(i) => i.to_u64(), _ => 0 }
+                if k > g { 0 } else if grp_starts.len > 1 { grp_starts[g + 1 - k].to_u64() } else { peer_hi }
+            },
+            .Following => {
+                let k: u64 = match end_off { .Int(i) => i.to_u64(), _ => 0 }
+                if k >= ng - 1 - g { m } else { grp_starts[g + 1 + k].to_u64() }
+            },
+            .UnboundedPreceding => 0,
+        },
+        .Range => match frame.end.kind {
+            .UnboundedFollowing => m,
+            .CurrentRow => peer_hi,
+            .UnboundedPreceding => 0,
+            .Preceding | .Following => peer_hi,
+        },
+    }
+
+    if lo > hi { (0, 0) } else { (lo, hi) }
+}
+
+@inline
+priv fn frame_excluded(ex: WinExclude, pos: u64, peer_lo: u64, peer_hi: u64, j: u64) -> bool {
+    match ex {
+        .Omitted | .NoOthers => false,
+        .CurrentRow => j == pos,
+        .Group => j >= peer_lo && j < peer_hi,
+        .Ties => j >= peer_lo && j < peer_hi && j != pos,
+    }
+}
+
+/// Return the `want`-th (0-based) index in `[lo, hi)` not excluded by `ex`, in O(1).
+priv fn nth_non_excluded(lo: u64, hi: u64, ex: WinExclude, pos: u64, peer_lo: u64, peer_hi: u64, want: u64) -> Option<u64> {
+    if lo >= hi { return .None }
+    match ex {
+        .Omitted | .NoOthers => if want < hi - lo { .Some(lo + want) } else { .None },
+        .CurrentRow => {
+            if pos < lo || pos >= hi { return if want < hi - lo { .Some(lo + want) } else { .None } }
+            let left: u64 = pos - lo
+            if want < left { return .Some(lo + want) }
+            let rem: u64 = want - left
+            if rem < hi - (pos + 1) { .Some(pos + 1 + rem) } else { .None }
+        },
+        .Group => {
+            let e_lo: u64 = std.num.max(lo, peer_lo)
+            let e_hi: u64 = std.num.min(hi, peer_hi)
+            if e_lo >= e_hi { return if want < hi - lo { .Some(lo + want) } else { .None } }
+            let left: u64 = e_lo - lo
+            if want < left { return .Some(lo + want) }
+            let rem: u64 = want - left
+            if rem < hi - e_hi { .Some(e_hi + rem) } else { .None }
+        },
+        .Ties => {
+            // Up to three kept segments: [lo, a), [pos, pos+1) if in [lo, hi), [b, hi).
+            let a: u64 = std.num.min(hi, std.num.max(lo, peer_lo))
+            let b: u64 = std.num.max(lo, std.num.min(hi, peer_hi))
+            let s0: u64 = a - lo
+            if want < s0 { return .Some(lo + want) }
+            let rem: u64 = want - s0
+            if pos >= a && pos < b {
+                if rem == 0 { return .Some(pos) }
+                rem -= 1
+            }
+            if rem < hi - b { .Some(b + rem) } else { .None }
+        },
+    }
+}
+
+priv fn first_non_excluded(lo: u64, hi: u64, ex: WinExclude, pos: u64, peer_lo: u64, peer_hi: u64) -> Option<u64> {
+    nth_non_excluded(lo, hi, ex, pos, peer_lo, peer_hi, 0)
+}
+
+priv fn last_non_excluded(lo: u64, hi: u64, ex: WinExclude, pos: u64, peer_lo: u64, peer_hi: u64) -> Option<u64> {
+    if lo >= hi { return .None }
+    match ex {
+        .Omitted | .NoOthers => .Some(hi - 1),
+        .CurrentRow => {
+            let j: u64 = hi - 1
+            if j == pos { if j > lo { .Some(j - 1) } else { .None } } else { .Some(j) }
+        },
+        .Group => {
+            let e_lo: u64 = std.num.max(lo, peer_lo)
+            let e_hi: u64 = std.num.min(hi, peer_hi)
+            if e_lo >= e_hi { return .Some(hi - 1) }
+            if hi > e_hi { return .Some(hi - 1) }
+            if e_lo > lo { .Some(e_lo - 1) } else { .None }
+        },
+        .Ties => {
+            let a: u64 = std.num.min(hi, std.num.max(lo, peer_lo))
+            let b: u64 = std.num.max(lo, std.num.min(hi, peer_hi))
+            if hi > b { return .Some(hi - 1) }
+            if pos >= a && pos < b { return .Some(pos) }
+            if a > lo { .Some(a - 1) } else { .None }
+        },
+    }
+}

@@ -1,0 +1,635 @@
+/// `bsqlite` composite index access packing, param checks, and exact literal matching.
+namespace bsqlite
+
+priv fn pack_access(spec: CompositeSpec) -> IndexAccess {
+    if spec.eq_count == 1 && !spec.has_range && spec.eq_vals[0] is .Lit(v) {
+        let edge = Edge { value: v, inclusive: true }
+        return .Bounded(spec.eq_keys[0], spec.eq_affs[0], Bounds { lo: .Some(edge), hi: .Some(edge), equal: true })
+    }
+    if spec.eq_count == 0 && spec.has_range && spec.like_byte == 0 {
+        let lo_lit: Option<Option<Edge>> = match spec.range_lo {
+            .None => .Some(.None),
+            .Some(e) => if e.value is .Lit(v) { .Some(.Some(Edge { value: v, inclusive: e.inclusive })) } else { .None },
+        }
+        let hi_lit: Option<Option<Edge>> = match spec.range_hi {
+            .None => .Some(.None),
+            .Some(e) => if e.value is .Lit(v) { .Some(.Some(Edge { value: v, inclusive: e.inclusive })) } else { .None },
+        }
+        if lo_lit is .Some(lo) && hi_lit is .Some(hi) {
+            return .Bounded(spec.range_key, spec.range_aff, Bounds { lo, hi, equal: false })
+        }
+    }
+    .Composite(spec)
+}
+
+priv fn access_score(access: IndexAccess, is_clustered: bool, is_unique: bool, key_count: u64) -> u64 {
+    let (eq, has_range, closed, like) = match access {
+        .All => (0u64, false, false, false),
+        .Bounded(_, _, b) => {
+            if b.equal { (1u64, false, false, false) }
+            else { (0u64, true, b.lo is .Some && b.hi is .Some, false) }
+        }
+        .Composite(s) => (
+            s.eq_count.to_u64(),
+            s.has_range,
+            s.has_range && s.range_lo is .Some && s.range_hi is .Some,
+            s.like_byte != 0,
+        ),
+    }
+    if eq == 0 && !has_range { return 0 }
+    let full_unique = if is_unique && key_count > 0 && eq == key_count { 1u64 } else { 0u64 }
+    let range_pts = if closed { 40u64 } else if has_range { 15u64 } else { 0u64 }
+    let non_like = if like { 0u64 } else { 4u64 }
+    let clustered = if is_clustered { 2u64 } else { 0u64 }
+    eq * 100 + full_unique * 80 + range_pts + non_like + clustered
+}
+
+priv const PARTIAL_NODE_BUDGET: u32 = 512
+priv const PARTIAL_CONJ_BUDGET: u32 = 256
+priv const PARTIAL_FORBIDDEN_HINTS: u8 =
+    EXPR_HINT_STRIP_DECL_COLL | EXPR_HINT_BET_TRUE | EXPR_HINT_BET_FALSE |
+    EXPR_HINT_EMPTY_IN_SUB | EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN
+
+priv fn expr_partial_args_safe(q: Query, first: u32, count: u32, depth: u32, mut budget: u32) -> bool {
+    let base = first.to_u64()
+    let n = count.to_u64()
+    if n > q.args.len() || base > q.args.len() - n { return false }
+    for k in 0..n {
+        if !expr_partial_safe(q, q.args[base + k], depth, mut budget) { return false }
+    }
+    true
+}
+
+/// Confirm an expression is within depth/node bounds, deterministic under both
+/// write-time (`sql.schema = true`) and read-time evaluation (excluding `Date`
+/// calls, whose schema mode rejects `'now'`/`'localtime'`/`'utc'`/`'subsec'`
+/// values), and free of outer/subquery affinity, collation, or rewrite hints.
+priv fn expr_partial_safe(q: Query, e: ExprId, depth: u32, mut budget: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || budget == 0 || e.raw.to_u64() >= q.exprs.len() || e.raw.to_u64() >= q.facts.len() {
+        return false
+    }
+    budget -= 1
+    let node: ExprNode = q.exprs[e.raw]
+    if !(node.affinity is .None) || !(node.register_coll is .None) ||
+        (node.hint & PARTIAL_FORBIDDEN_HINTS) != 0 || q.facts[e.raw].aggregate {
+        return false
+    }
+    let next = depth + 1
+    match node.kind {
+        .Lit(_) | .Col(_) | .Rowid | .CmpCol(_) | .Truth(_) => true,
+        .Neg(x) | .Not(x) | .Positive(x) => expr_partial_safe(q, x, next, mut budget),
+        .Bin(b) => expr_partial_safe(q, b.lhs, next, mut budget) && expr_partial_safe(q, b.rhs, next, mut budget),
+        .And(l, r) | .Or(l, r) => expr_partial_safe(q, l, next, mut budget) && expr_partial_safe(q, r, next, mut budget),
+        .IsNull(x) => expr_partial_safe(q, x.operand, next, mut budget),
+        .Between(x) => expr_partial_safe(q, x.operand, next, mut budget) &&
+            expr_partial_safe(q, x.lo, next, mut budget) &&
+            expr_partial_safe(q, x.hi, next, mut budget),
+        .Like(x) => {
+            if !expr_partial_safe(q, x.operand, next, mut budget) || !expr_partial_safe(q, x.pattern, next, mut budget) {
+                return false
+            }
+            match x.escape {
+                .Some(es) => expr_partial_safe(q, es, next, mut budget),
+                .None => true,
+            }
+        }
+        .InList(x) => expr_partial_safe(q, x.operand, next, mut budget) &&
+            expr_partial_args_safe(q, x.first, x.count, next, mut budget),
+        .Call(c) => !(c.func is .Date(_)) && schema_call_allowed(q, c) &&
+            expr_partial_args_safe(q, c.first, c.count, next, mut budget),
+        _ => false,
+    }
+}
+
+priv fn partial_args_same_facts(pq: Query, pf: u32, q: Query, qf: u32, count: u32, depth: u32, mut budget: u32) -> bool {
+    let n = count.to_u64()
+    let pb = pf.to_u64()
+    let qb = qf.to_u64()
+    if n > pq.args.len() || pb > pq.args.len() - n || n > q.args.len() || qb > q.args.len() - n { return false }
+    for k in 0..n {
+        if !partial_expr_same_facts(pq, pq.args[pb + k], q, q.args[qb + k], depth, mut budget) { return false }
+    }
+    true
+}
+
+/// Confirm every matched node in `pe` and `qe` shares identical semantic
+/// `ExprFacts` (affinity, declared/explicit collation, `EP_Collate`, and no
+/// aggregate). `same_expr` compares folded `CmpCol` fields but not the
+/// retained facts propagated from original operands (e.g. an explicit
+/// `COLLATE` inside `((a COLLATE NOCASE = 'x') || 'a') = '1A'`).
+priv fn partial_expr_same_facts(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth: u32, mut budget: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || budget == 0 { return false }
+    if pe.raw.to_u64() >= pq.exprs.len() || qe.raw.to_u64() >= q.exprs.len() ||
+        pe.raw.to_u64() >= pq.facts.len() || qe.raw.to_u64() >= q.facts.len() {
+        return false
+    }
+    budget -= 1
+    let pf: ExprFacts = pq.facts[pe.raw]
+    let qf: ExprFacts = q.facts[qe.raw]
+    if pf.aff != qf.aff || pf.declared != qf.declared ||
+        pf.explicit != qf.explicit || pf.ep_collate != qf.ep_collate ||
+        pf.aggregate || qf.aggregate {
+        return false
+    }
+    let next = depth + 1
+    match (pq.exprs[pe.raw].kind, q.exprs[qe.raw].kind) {
+        (.Lit(_), .Lit(_)) | (.Col(_), .Col(_)) | (.Rowid, .Rowid) | (.CmpCol(_), .CmpCol(_)) | (.Truth(_), .Truth(_)) => true,
+        (.Neg(a), .Neg(b)) | (.Not(a), .Not(b)) | (.Positive(a), .Positive(b)) =>
+            partial_expr_same_facts(pq, a, q, b, next, mut budget),
+        (.Bin(a), .Bin(b)) =>
+            partial_expr_same_facts(pq, a.lhs, q, b.lhs, next, mut budget) &&
+            partial_expr_same_facts(pq, a.rhs, q, b.rhs, next, mut budget),
+        (.And(al, ar), .And(bl, br)) | (.Or(al, ar), .Or(bl, br)) =>
+            partial_expr_same_facts(pq, al, q, bl, next, mut budget) &&
+            partial_expr_same_facts(pq, ar, q, br, next, mut budget),
+        (.IsNull(a), .IsNull(b)) => partial_expr_same_facts(pq, a.operand, q, b.operand, next, mut budget),
+        (.Between(a), .Between(b)) =>
+            partial_expr_same_facts(pq, a.operand, q, b.operand, next, mut budget) &&
+            partial_expr_same_facts(pq, a.lo, q, b.lo, next, mut budget) &&
+            partial_expr_same_facts(pq, a.hi, q, b.hi, next, mut budget),
+        (.Like(a), .Like(b)) => {
+            if !partial_expr_same_facts(pq, a.operand, q, b.operand, next, mut budget) ||
+                !partial_expr_same_facts(pq, a.pattern, q, b.pattern, next, mut budget) {
+                return false
+            }
+            match (a.escape, b.escape) {
+                (.None, .None) => true,
+                (.Some(ae), .Some(be)) => partial_expr_same_facts(pq, ae, q, be, next, mut budget),
+                _ => false,
+            }
+        }
+        (.InList(a), .InList(b)) => a.count == b.count &&
+            partial_expr_same_facts(pq, a.operand, q, b.operand, next, mut budget) &&
+            partial_args_same_facts(pq, a.first, q, b.first, a.count, next, mut budget),
+        (.Call(a), .Call(b)) => a.count == b.count &&
+            partial_args_same_facts(pq, a.first, q, b.first, a.count, next, mut budget),
+        _ => false,
+    }
+}
+
+priv fn filter_has_conjunct(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth: u32, mut budget: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || budget == 0 || qe.raw.to_u64() >= q.exprs.len() { return false }
+    budget -= 1
+    // `partial_pred_implied` only passes non-`And` predicate leaves, so split
+    // query `And` nodes first and validate `q`'s bounds/facts before `same_expr`.
+    if q.exprs[qe.raw].kind is .And(l, r) {
+        return filter_has_conjunct(pq, pe, q, l, depth + 1, mut budget) ||
+            filter_has_conjunct(pq, pe, q, r, depth + 1, mut budget)
+    }
+    let q_budget: u32 = PARTIAL_NODE_BUDGET
+    let f_budget: u32 = PARTIAL_NODE_BUDGET
+    expr_partial_safe(q, qe, 0, mut q_budget) &&
+        same_expr(pq, pe, q, qe) &&
+        partial_expr_same_facts(pq, pe, q, qe, 0, mut f_budget)
+}
+
+priv fn partial_pred_implied(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth: u32, mut budget: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || budget == 0 || pe.raw.to_u64() >= pq.exprs.len() { return false }
+    if pq.exprs[pe.raw].kind is .And(l, r) {
+        return partial_pred_implied(pq, l, q, qe, depth + 1, mut budget) &&
+            partial_pred_implied(pq, r, q, qe, depth + 1, mut budget)
+    }
+    filter_has_conjunct(pq, pe, q, qe, 0, mut budget)
+}
+
+/// True when `q` is a direct single-table query whose top-level `WHERE`
+/// conjuncts syntactically contain every conjunct of `ix`'s partial predicate.
+/// Callers must only accept this for explicit `INDEXED BY` and keep residual
+/// filtering intact (`all_stripped = false`, `ord_key = .None`, `unique_eq = false`).
+priv fn partial_index_implied(s: Schema, ix: DbIndex, q: Query, t: TableRef) -> bool {
+    if q.sources.len() != 1 || q.sources[0].on is .Some || q.sources[0].sql.len != 0 { return false }
+    if q.arms.len() != 0 || q.outer is .Some || q.defer_key_err || q.defer_filter is .Some { return false }
+    let .Some(fe) = q.filter else { return false }
+    let .Some(ti) = s.table_index(ix.table) else { return false }
+    let table: Table = s.tables[ti]
+    if table.root != t.root || table.without_rowid != t.without_rowid ||
+        table.rowid_alias != t.rowid_alias || table.cols.len() != t.cols.len {
+        return false
+    }
+    let pq: Query = match (try bind_partial_expr(table, ix.predicate)) {
+        .Ok(bound) => bound,
+        .Err(_) => return false,
+    }
+    if pq.cols.len() != 1 { return false }
+    let root: ExprId = pq.cols[0].expr
+    let p_budget: u32 = PARTIAL_NODE_BUDGET
+    if !expr_partial_safe(pq, root, 0, mut p_budget) { return false }
+    let c_budget: u32 = PARTIAL_CONJ_BUDGET
+    partial_pred_implied(pq, root, q, fe, 0, mut c_budget)
+}
+
+/// A hint is binding. An unsupported ordering never becomes a partial proof:
+/// either walk the specified index in full (accepting a partial index only for
+/// explicit `INDEXED BY` when `WHERE` syntactically implies its predicate) or
+/// reject it.
+priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fails { Error } {
+    if t.root == 0 {
+        for src in q.sources { if src.hint is .Force { fail Error.Unsupported } }
+        return .None
+    }
+    let src: Source = q.sources[0]
+    let forced: bool = src.hint is .Force
+    if src.hint is .Table || (!forced && q.filter is .None) { return .None }
+    let best: Option<IndexPlan> = .None
+    let best_score: u64 = 0
+    for i in 0..s.indexes.len() {
+        let ix: DbIndex = s.indexes[i]
+        if !name_eq(ix.table, src.name) { continue }
+        if src.hint is .Force(name) && !name_eq(ix.name, name) { continue }
+        let is_partial: bool = ix.predicate.len > 0
+        if is_partial && (!forced || !partial_index_implied(s, ix, q, t)) {
+            if forced { fail Error.Unsupported }
+            continue
+        }
+        if ix.layout.arity == 0 || ix.root < 2 {
+            if forced { fail Error.Unsupported }
+            continue
+        }
+        let tail: IndexTail = if t.without_rowid { .Primary(i) } else { .Rowid }
+        let plan: IndexPlan = IndexPlan { tail, root: ix.root, arity: ix.layout.arity, access: .All }
+        if q.filter is .Some(fe) && ix.layout.keys.len() > 0 {
+            let strip = ExprStripSet {}
+            if narrow_keys(q, t, ix.layout.keys.view_of(), fe, false, mut strip) is .Some(access) {
+                plan.access = access
+                if !is_partial {
+                    plan.unique_eq = ix.unique && is_full_eq_access(access, ix.layout.keys.len())
+                    plan.all_stripped = expr_all_stripped(q, fe, strip)
+                    plan.ord_key = plan_ord_key(ix.layout.keys.view_of(), access)
+                    let sc = access_score(access, false, ix.unique, ix.layout.keys.len())
+                    if sc > best_score {
+                        best_score = sc
+                        best = .Some(plan)
+                    }
+                }
+            }
+        }
+        if forced { return .Some(plan) }
+    }
+    // The primary tree of a WITHOUT ROWID table is a clustered index b-tree with
+    // no index row in sqlite_schema. Reuse the same narrowing and cursor path.
+    if t.without_rowid && s.table_index(src.name) is .Some(ti) {
+        let table = s.tables[ti]
+        if src.hint is .Force(name) {
+            let number = if table.cluster is .Some(cluster) { cluster.number } else { write_table_with_key(table.sql, s.hash_key)?.primary_index }
+            if number is .Some(n) && name_eq(name, ddl_auto_name(src.name, n)) {
+                if table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
+                    let plan = IndexPlan { tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(), access: .All }
+                    if q.filter is .Some(fe) {
+                        let strip = ExprStripSet {}
+                        if narrow_keys(q, t, cluster.terms.view_of(), fe, false, mut strip) is .Some(access) {
+                            plan.access = access
+                            plan.unique_eq = is_full_eq_access(access, cluster.terms.len())
+                        }
+                    }
+                    return .Some(plan)
+                }
+                return .None
+            }
+        } else if q.filter is .Some(fe) && table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
+            let strip = ExprStripSet {}
+            if narrow_keys(q, t, cluster.terms.view_of(), fe, false, mut strip) is .Some(access) {
+                let sc = access_score(access, true, true, cluster.terms.len())
+                if sc > best_score {
+                    best_score = sc
+                    best = .Some(IndexPlan { tail: .Clustered(ti), root: t.root, unique_eq: is_full_eq_access(access, cluster.terms.len()), arity: cluster.terms.len(), access })
+                }
+            }
+        }
+    }
+    if forced { fail Error.NotFound }
+    best
+}
+
+/// Selects a parameterized index plan for `select_plan`, returning the plan and
+/// the exact `WHERE` conjuncts enforced by it (so `select_plan` may strip them).
+priv fn plan_param_index(s: Schema, q: Query, t: TableRef, fe: ExprId) -> Option<(IndexPlan, ExprStripSet)> {
+    if t.root == 0 || q.sources.len() != 1 { return .None }
+    let src = q.sources[0]
+    if src.hint is .Table | .Force { return .None }
+    let best: Option<(IndexPlan, ExprStripSet)> = .None
+    let best_score: u64 = 0
+    for i in 0..s.indexes.len() {
+        let ix = s.indexes[i]
+        if !name_eq(ix.table, src.name) || ix.predicate.len > 0 || ix.layout.arity == 0 || ix.root < 2 { continue }
+        if ix.layout.keys.len() == 0 { continue }
+        let strip = ExprStripSet {}
+        if narrow_keys(q, t, ix.layout.keys.view_of(), fe, true, mut strip) is .Some(access) {
+            let sc = access_score(access, false, ix.unique, ix.layout.keys.len())
+            if sc > best_score {
+                let tail: IndexTail = if t.without_rowid { .Primary(i) } else { .Rowid }
+                best_score = sc
+                best = .Some((IndexPlan { tail, root: ix.root, unique_eq: ix.unique && is_full_eq_access(access, ix.layout.keys.len()), arity: ix.layout.arity, access }, move strip))
+            }
+        }
+    }
+    if t.without_rowid && s.table_index(src.name) is .Some(ti) {
+        let table = s.tables[ti]
+        if table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
+            let strip = ExprStripSet {}
+            if narrow_keys(q, t, cluster.terms.view_of(), fe, true, mut strip) is .Some(access) {
+                let sc = access_score(access, true, true, cluster.terms.len())
+                if sc > best_score {
+                    best = .Some((IndexPlan { tail: .Clustered(ti), root: t.root, unique_eq: is_full_eq_access(access, cluster.terms.len()), arity: cluster.terms.len(), access }, move strip))
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn bv_has_param(bv: BoundVal) -> bool { bv is .Param }
+
+priv fn plan_has_params(plan: IndexPlan) -> bool {
+    let .Composite(s) = plan.access else { return false }
+    for i in 0..s.eq_count.to_u64() {
+        if bv_has_param(s.eq_vals[i]) { return true }
+    }
+    if s.has_range {
+        if s.range_lo is .Some(e) && bv_has_param(e.value) { return true }
+        if s.range_hi is .Some(e) && bv_has_param(e.value) { return true }
+    }
+    false
+}
+
+priv fn bv_param_needs_bytes(bv: BoundVal, values: [OwnedVal]) -> bool {
+    let .Param(slot) = bv else { return false }
+    let idx = slot.to_u64()
+    if idx >= values.len { return false }
+    values[idx] is .Text | .Blob
+}
+
+priv fn copy_span(src: [u8], off: u32, len: u32, mut out: std.bytes.Bytes) -> u32 {
+    let at = out.len().to_u32()
+    out.push_bytes(src[off.to_u64()..(off.to_u64() + len.to_u64())])
+    at
+}
+
+priv fn bind_bv(bv: BoundVal, q_lits: [u8], values: [OwnedVal], copy_lits: bool,
+                mut seen_n: u64, mut seen_slots: [u32; 5], mut seen_vals: [Val; 5],
+                mut out: std.bytes.Bytes) -> Option<BoundVal> {
+    match bv {
+        .Param(slot) => {
+            for k in 0..seen_n {
+                if seen_slots[k] == slot { return .Some(.Lit(seen_vals[k])) }
+            }
+            let idx = slot.to_u64()
+            if idx >= values.len { return .None }
+            let val: Val = match values[idx] {
+                .Null => return .None,
+                .Int(i) => .Int(i),
+                .Real(f) => if std.f64.is_nan(f) { return .None } else { .Real(f) },
+                .Text(bs) => {
+                    let at = out.len().to_u32()
+                    out.push_bytes(bs.view_of())
+                    .LitText { off: at, len: bs.len().to_u32() }
+                }
+                .Blob(bs) => {
+                    let at = out.len().to_u32()
+                    out.push_bytes(bs.view_of())
+                    .LitBlob { off: at, len: bs.len().to_u32() }
+                }
+            }
+            if seen_n < 5 {
+                seen_slots[seen_n] = slot
+                seen_vals[seen_n] = val
+                seen_n += 1
+            }
+            .Some(.Lit(val))
+        }
+        .Lit(.LitText { off, len }) => {
+            if !copy_lits { return .Some(bv) }
+            .Some(.Lit(.LitText { off: copy_span(q_lits, off, len, mut out), len }))
+        }
+        .Lit(.LitBlob { off, len }) => {
+            if !copy_lits { return .Some(bv) }
+            .Some(.Lit(.LitBlob { off: copy_span(q_lits, off, len, mut out), len }))
+        }
+        .PlusByte { off, len, last } => {
+            if !copy_lits { return .Some(bv) }
+            .Some(.PlusByte { off: copy_span(q_lits, off, len, mut out), len, last })
+        }
+        .Concat { a_off, a_len, b_off, b_len } => {
+            if !copy_lits { return .Some(bv) }
+            let na = copy_span(q_lits, a_off, a_len, mut out)
+            let nb = copy_span(q_lits, b_off, b_len, mut out)
+            .Some(.Concat { a_off: na, a_len, b_off: nb, b_len })
+        }
+        _ => .Some(bv),
+    }
+}
+
+/// Resolves all `.Param` entries in `plan` against `values`. Returns `.None` when
+/// any bound is `NULL` (or `NaN`), proving the scan yields zero rows.
+priv fn bind_index_plan(plan: IndexPlan, q_lits: [u8], values: [OwnedVal],
+                   mut out: std.bytes.Bytes, mut use_out: bool) -> Option<IndexPlan> {
+    let .Composite(s) = plan.access else { return .Some(plan) }
+    if s.eq_count == 1 && !s.has_range && s.like_byte == 0 && s.eq_vals[0] is .Param(slot) {
+        let idx = slot.to_u64()
+        if idx >= values.len { return .None }
+        let wrote = false
+        let val: Val = match values[idx] {
+            .Null => return .None,
+            .Int(i) => .Int(i),
+            .Real(f) => if std.f64.is_nan(f) { return .None } else { .Real(f) },
+            .Text(bs) => {
+                let at = out.len().to_u32()
+                out.push_bytes(bs.view_of())
+                wrote = true
+                .LitText { off: at, len: bs.len().to_u32() }
+            }
+            .Blob(bs) => {
+                let at = out.len().to_u32()
+                out.push_bytes(bs.view_of())
+                wrote = true
+                .LitBlob { off: at, len: bs.len().to_u32() }
+            }
+        }
+        use_out = wrote
+        let edge = Edge { value: val, inclusive: true }
+        return .Some(IndexPlan {
+            tail: plan.tail, root: plan.root, unique_eq: plan.unique_eq, arity: plan.arity,
+            access: .Bounded(s.eq_keys[0], s.eq_affs[0], Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+        })
+    }
+    bind_index_plan_slow(plan, q_lits, values, mut out, mut use_out)
+}
+
+@cold
+priv fn bind_index_plan_slow(plan: IndexPlan, q_lits: [u8], values: [OwnedVal],
+                        mut out: std.bytes.Bytes, mut use_out: bool) -> Option<IndexPlan> {
+    let .Composite(s) = plan.access else { return .Some(plan) }
+    let copy_lits = false
+    for i in 0..s.eq_count.to_u64() {
+        if bv_param_needs_bytes(s.eq_vals[i], values) { copy_lits = true }
+    }
+    if s.has_range {
+        if s.range_lo is .Some(e) && bv_param_needs_bytes(e.value, values) { copy_lits = true }
+        if s.range_hi is .Some(e) && bv_param_needs_bytes(e.value, values) { copy_lits = true }
+    }
+    let seen_n = 0u64
+    let seen_slots: [u32; 5] = [0; 5]
+    let seen_vals: [Val; 5] = [Val.Null; 5]
+    for i in 0..s.eq_count.to_u64() {
+        let .Some(v) = bind_bv(s.eq_vals[i], q_lits, values, copy_lits, mut seen_n, mut seen_slots, mut seen_vals, mut out) else {
+            return .None
+        }
+        s.eq_vals[i] = v
+    }
+    if s.has_range {
+        if s.range_lo is .Some(e) {
+            let .Some(v) = bind_bv(e.value, q_lits, values, copy_lits, mut seen_n, mut seen_slots, mut seen_vals, mut out) else {
+                return .None
+            }
+            s.range_lo = .Some(KeyEdge { value: v, inclusive: e.inclusive })
+        }
+        if s.range_hi is .Some(e) {
+            let .Some(v) = bind_bv(e.value, q_lits, values, copy_lits, mut seen_n, mut seen_slots, mut seen_vals, mut out) else {
+                return .None
+            }
+            s.range_hi = .Some(KeyEdge { value: v, inclusive: e.inclusive })
+        }
+    }
+    use_out = copy_lits
+    .Some(IndexPlan { tail: plan.tail, root: plan.root, unique_eq: plan.unique_eq, arity: plan.arity, access: pack_access(s) })
+}
+
+@inline
+priv fn has_second_phase(plan: IndexPlan) -> bool {
+    plan.access is .Composite(s) && s.like_byte != 0
+}
+
+/// Returns the effective single-pass plan for `phase` (`0` or `1`) in strictly
+/// increasing physical b-tree order (`TEXT` then `BLOB` for `ASC`; reversed for `DESC`).
+priv fn plan_for_phase(plan: IndexPlan, phase: u8) -> IndexPlan {
+    if !has_second_phase(plan) { return plan }
+    plan_for_phase_like(plan, phase)
+}
+
+@cold
+priv fn plan_for_phase_like(plan: IndexPlan, phase: u8) -> IndexPlan {
+    let .Composite(s) = plan.access else { return plan }
+    let use_blob = if s.range_key.desc { phase == 0 } else { phase == 1 }
+    if use_blob {
+        let lo_b = std.text.ascii_upper(s.like_byte)
+        let hi_b = std.text.ascii_lower(s.like_byte) + 1
+        s.range_lo = .Some(KeyEdge { value: .BlobByte(lo_b), inclusive: true })
+        s.range_hi = .Some(KeyEdge { value: .BlobByte(hi_b), inclusive: false })
+        return IndexPlan { tail: plan.tail, root: plan.root, arity: plan.arity, access: .Composite(s) }
+    }
+    let below_blob = match s.range_hi {
+        .Some(edge) => bound_is_below_blob(edge.value),
+        .None => false,
+    }
+    if !below_blob {
+        s.range_hi = .Some(KeyEdge { value: .BlobByte(0), inclusive: false })
+        return IndexPlan { tail: plan.tail, root: plan.root, arity: plan.arity, access: .Composite(s) }
+    }
+    plan
+}
+
+@inline
+priv fn is_full_clustered_eq(plan: IndexPlan) -> bool {
+    if !(plan.tail is .Clustered) { return false }
+    match plan.access {
+        .Bounded(_, _, b) => b.equal && plan.arity == 1,
+        .Composite(s) => !s.has_range && s.eq_count.to_u64() == plan.arity,
+        .All => false,
+    }
+}
+
+/// Compare a key value against one [[BoundVal]] in logical order (never `NULL`).
+priv fn cmp_val_bound(v: Val, aff: Affinity, bv: BoundVal, coll: Collation, buf: Buf, nan_ord: Ordering) -> Ordering {
+    match bv {
+        .Lit(ev) => compare(v, aff, ev, .None, coll, buf) ?? nan_ord,
+        .BlobByte(bb) => {
+            let r = class_rank(v)
+            if r < 3 { return .Less }
+            let vb = val_bytes(v, buf)
+            if vb.len == 0 { return .Less }
+            if vb[0] < bb { return .Less }
+            if vb[0] > bb { return .Greater }
+            if vb.len == 1 { .Equal } else { .Greater }
+        }
+        .PlusByte { off, len, last } => {
+            let r = class_rank(v)
+            if r < 2 { return .Less }
+            if r > 2 { return .Greater }
+            let one: [u8; 1] = [last]
+            cmp_text_parts(val_bytes(v, buf), buf.lits[off.to_u64()..(off.to_u64() + len.to_u64())], one, coll_tag(coll))
+        }
+        .Concat { a_off, a_len, b_off, b_len } => {
+            let r = class_rank(v)
+            if r < 2 { return .Less }
+            if r > 2 { return .Greater }
+            let a = buf.lits[a_off.to_u64()..(a_off.to_u64() + a_len.to_u64())]
+            let b = buf.lits[b_off.to_u64()..(b_off.to_u64() + b_len.to_u64())]
+            cmp_text_parts(val_bytes(v, buf), a, b, coll_tag(coll))
+        }
+        .Param(_) => .Less,
+    }
+}
+
+/// Compare a key with the entire permitted interval, in *logical* order.
+/// A NULL key is below non-NULL search terms, including a one-sided upper bound.
+priv fn interval_order(v: Val, aff: Affinity, coll: Collation, lo: Option<KeyEdge>, hi: Option<KeyEdge>,
+                       equal: bool, buf: Buf) -> Ordering {
+    if v is .Null { return .Less }
+    if lo is .Some(edge) {
+        let ord = cmp_val_bound(v, aff, edge.value, coll, buf, .Less)
+        if equal { return ord }
+        if ord is .Less || (ord is .Equal && !edge.inclusive) { return .Less }
+    }
+    if hi is .Some(edge) {
+        let ord = cmp_val_bound(v, aff, edge.value, coll, buf, .Greater)
+        if ord is .Greater || (ord is .Equal && !edge.inclusive) { return .Greater }
+    }
+    .Equal
+}
+
+@cold
+priv fn index_cell_slow(page: [u8], h: PageLayout, i: u64) -> IndexCell fails { Error } {
+    let off: u64 = h.cell(page, i)?
+    if h.kind == PAGE_INTERIOR_INDEX { index_interior_cell(page, off, page.len)? }
+    else { index_leaf_cell(page, off, page.len)? }
+}
+
+@inline(always)
+priv fn index_cell(page: [u8], h: PageLayout, i: u64) -> IndexCell fails { Error } {
+    let u = page.len
+    if i < h.count && u >= MIN_USABLE_SIZE && u <= MAX_PAGE_SIZE && h.first <= u - 2 {
+        if i < ((u - h.first) >> 1) {
+            let off = std.bytes.load_u16_be(page, h.first + (i << 1)).to_u64()
+            let p_at = off + (if h.kind == PAGE_INTERIOR_INDEX { 4u64 } else { 0u64 })
+            if off >= h.content && p_at < u {
+                let b0 = page[p_at]
+                if b0 > 0 && b0 < 0x80 {
+                    let total = b0.to_u64()
+                    let start = p_at + 1
+                    if total <= u - start && (total <= 94 || u >= 620 || total <= ((u - 12) * 64) / 255 - 23) {
+                        return IndexCell { payload_off: start, total, local: total }
+                    }
+                }
+            }
+        }
+    }
+    index_cell_slow(page, h, i)?
+}
+
+/// Whether two literal values from the same literal pool are identical without allocation.
+priv fn same_lit_exact(lits: [u8], a: Val, b: Val) -> bool {
+    match a {
+        .Int(x) => match b { .Int(y) => x == y, _ => false },
+        .Real(x) => match b { .Real(y) => !std.f64.is_nan(x) && x.to_bits() == y.to_bits(), _ => false },
+        .LitText { off: ao, len: al } => match b {
+            .LitText { off: bo, len: bl } => al == bl && (ao == bo ||
+                lits[ao.to_u64()..ao.to_u64() + al.to_u64()].eq(lits[bo.to_u64()..bo.to_u64() + bl.to_u64()])),
+            _ => false,
+        },
+        .LitBlob { off: ao, len: al } => match b {
+            .LitBlob { off: bo, len: bl } => al == bl && (ao == bo ||
+                lits[ao.to_u64()..ao.to_u64() + al.to_u64()].eq(lits[bo.to_u64()..bo.to_u64() + bl.to_u64()])),
+            _ => false,
+        },
+        _ => false,
+    }
+}

@@ -1,0 +1,660 @@
+namespace bsqlite;
+
+@derive(Copy)
+priv enum VersionKey {
+    Virtual(Epoch), Main(Epoch), Hot(Epoch, u64),
+    Wal(Epoch, WalFrame), Private(VersionId),
+}
+@derive(Copy)
+priv struct Tag { priv page: PageId, priv version: VersionKey }
+
+priv fn version_eq_rare(a: VersionKey, b: VersionKey) -> bool {
+    match a {
+        .Virtual(ae) => b is .Virtual(be) && ae.raw == be.raw
+        .Hot(ae, ao) => b is .Hot(be, bo) && ae.raw == be.raw && ao == bo
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn version_eq(a: VersionKey, b: VersionKey) -> bool {
+    if a is .Private(av) { return b is .Private(bv) && av.raw == bv.raw }
+    if a is .Main(ae) { return b is .Main(be) && ae.raw == be.raw }
+    if a is .Wal(ae, af) { return b is .Wal(be, bf) && ae.raw == be.raw && af.raw == bf.raw }
+    version_eq_rare(a, b)
+}
+
+@inline
+priv fn is_private_version(v: VersionKey, want: VersionId) -> bool {
+    v is .Private(got) && got.raw == want.raw
+}
+
+impl std.Eq for VersionKey {
+    @inline
+    fn eq(a: VersionKey, b: VersionKey) -> bool { version_eq(a, b) }
+}
+
+impl std.Eq for Tag {
+    @inline
+    fn eq(a: Tag, b: Tag) -> bool { a.page.raw == b.page.raw && version_eq(a.version, b.version) }
+}
+@derive(Copy, Eq)
+priv enum Heat { Stream, Cold, Referenced, Branch }
+@derive(Copy, Eq)
+priv enum LayoutProof { Unchecked, Checked(TreeId, Epoch, Epoch), Table(Epoch, SeekLayout) }
+@derive(Copy)
+priv struct Frame {
+    priv tag: Tag, priv incarnation: Epoch, priv content: Epoch, priv heat: Heat, priv layout: LayoutProof,
+    priv memory_dirty: bool = false,
+    // True only when `layout` is a current `.Table` leaf proof whose every cell is wholly local (`1 <= total <= usable - 35`).
+    priv layout_local: bool = false,
+}
+@derive(Copy)
+priv struct Ticket {
+    priv slot: FrameId, priv tag: Tag, priv incarnation: Epoch, priv content: Epoch,
+}
+@derive(Copy)
+priv enum ReadRun { Start, Last(PageId), Run(PageId, i32, u32) }
+/// A seek layout proven for one committed version. Never a private one.
+@derive(Copy)
+priv struct ProvenLayout { priv tag: Tag, priv layout: SeekLayout }
+/// The low 32 bits of the tag hash ride along with the frame, so a probe
+/// or a backward shift loads a frame only for a plausible match. A vacant
+/// bucket names no frame; this keeps a bucket at 8 bytes, where an Option
+/// would take 12.
+@derive(Copy)
+priv struct Bucket { priv frame: FrameId, priv hash: u32 }
+
+priv const NO_FRAME: u32 = 0xffff_ffff
+
+@inline
+priv fn vacant() -> Bucket { Bucket { frame: FrameId { raw: NO_FRAME }, hash: 0 } }
+priv struct BufferPool {
+    priv geometry: Geometry,
+    priv ceiling: u32,
+    // One page buffer per frame, indexed by FrameId. A single-page miss
+    // reads straight into the buffer of its reserved frame.
+    priv slabs: Vec<std.bytes.Bytes>,
+    priv frames: Vec<Option<Frame>>,
+    priv buckets: Vec<Bucket>,
+    priv hand: u32,
+    priv recent: Vec<Option<PageId>>,
+    priv prior: ReadRun,
+    priv scratch: LayoutScratch,
+    // Per-generation 1-bit verified-page bitmaps (Main by page; WAL keyed by
+    // (epoch, frame) for page > 1, relying on the Pager invariant that each
+    // (epoch, frame) maps to at most one page).
+    priv proven_main: ProvenBits = ProvenBits {},
+    priv proven_wal: ProvenBits = ProvenBits {},
+    // Lazily allocated 256-slot write-through cache for non-private tags with
+    // 1 <= page < PROVEN_MAX_PAGES (preserves exact-Tag proven_layout lookup
+    // and supports Hot, Virtual, WAL page 1, and prior epochs).
+    priv proven: Vec<Option<ProvenLayout>>,
+    // Vacant frames below frames.len(): a full pool skips the vacancy scan.
+    priv free: u64 = 0,
+    // The slots most recently marked Branch, oldest first from branch_at.
+    priv branches: Vec<u32> = [],
+    priv branch_at: u64 = 0,
+    // Every slot that took a private tag since the last clear_private. A
+    // duplicate or a slot vacated since is skipped there (note_private).
+    priv private_slots: Vec<u32> = [],
+    // Exact count of resident frames with memory_dirty == true.
+    priv memory_dirty_count: u64 = 0,
+}
+@derive(Copy)
+priv struct ProofRun {
+    pub first: Tag, pub stamp: Epoch, pub offset: u64, pub stride: u32, pub count: u32,
+}
+@derive(Copy)
+priv enum ProofPage { Pooled(Ticket), Window(Tag, Epoch, std.bytes.Span) }
+
+/// S is immutable for the lifetime of a pool. Allocate no pages for open().
+priv fn pool_new(g: Geometry, byte_limit: u64) -> BufferPool fails { Error } {
+    if !valid_geometry(g) { fail Error.InvalidHeader }
+    let n = std.num.min(32768, byte_limit / g.size)
+    if n < 4 { fail Error.ResourceLimit }
+    BufferPool {
+        geometry: g, ceiling: n.to_u32(), slabs: [], frames: [], buckets: [],
+        hand: 0, recent: [], prior: .Start,
+        scratch: LayoutScratch { occupied: [], starts: [], ends: [] }, proven: [],
+    }
+}
+
+/// The first chunk of frames is small, so a short-lived handle zeroes
+/// 64 KiB rather than a whole window.
+priv const FIRST_FRAME_BYTES: u64 = 65_536
+/// Bounded 32 KiB read-ahead window for stride-2 chains and reader scans.
+priv const CHAIN_WINDOW_BYTES: u64 = 32_768
+
+// Ghost history for CLOCK: half the frames, at least 8 and at most 2048.
+priv fn ghost_slots(ceiling: u32) -> u64 {
+    let want = std.num.max(8, ceiling.to_u64() / 2)
+    let n = 8u64
+    while n < want && n < 2048 { n *= 2 }
+    n
+}
+
+// One bit per page for the active committed generation, grouped into
+// 512-page (64-byte) blocks with a u32 generation tag for O(1) clears.
+// Capped at 4,194,304 pages (16 GiB at 4 KiB pages; 544 KiB max per map).
+priv const PROVEN_BLOCK_SHIFT: u64 = 9
+priv const PROVEN_WORDS_PER_BLOCK: u64 = 8
+priv const PROVEN_MAX_PAGES: u64 = 4_194_304
+priv const PROVEN_MAX_BLOCKS: u64 = PROVEN_MAX_PAGES >> PROVEN_BLOCK_SHIFT
+// Lazily allocated 256-slot write-through cache for non-private tags with
+// 1 <= page < PROVEN_MAX_PAGES (preserves exact-Tag proven_layout lookup
+// and supports Hot, Virtual, WAL page 1, and prior epochs).
+priv const PROVEN_OVERFLOW_SLOTS: u64 = 256
+
+priv struct ProvenBits {
+    priv owner: u64 = 0,
+    priv gen: u32 = 0,
+    priv active: bool = false,
+    priv block_gen: Vec<u32> = [],
+    priv bits: Vec<u64> = [],
+}
+
+priv fn proven_bits_bump(mut m: ProvenBits) {
+    if m.gen == std.u32.MAX {
+        for item in mut m.block_gen { item = 0 }
+        m.gen = 1
+    } else {
+        m.gen += 1
+    }
+}
+
+priv fn proven_bits_clear(mut m: ProvenBits) {
+    m.active = false
+}
+
+@inline
+priv fn proven_bits_has(m: ProvenBits, owner: u64, page: u64) -> bool {
+    if !m.active || page == 0 || m.owner != owner { return false }
+    let blk = page >> PROVEN_BLOCK_SHIFT
+    if blk >= m.block_gen.len() || m.block_gen[blk] != m.gen { return false }
+    let word = page >> 6
+    if word >= m.bits.len() { return false }
+    (m.bits[word] & (1u64 << (page & 63))) != 0
+}
+
+@cold
+priv fn proven_bits_grow(mut m: ProvenBits, need: u64) {
+    let cur = m.block_gen.len()
+    let next = if cur == 0 { 1u64 } else { cur * 2 }
+    while next < need && next < PROVEN_MAX_BLOCKS { next *= 2 }
+    if next > PROVEN_MAX_BLOCKS { next = PROVEN_MAX_BLOCKS }
+    for _ in cur..next { m.block_gen.push(0) }
+    for _ in (cur * PROVEN_WORDS_PER_BLOCK)..(next * PROVEN_WORDS_PER_BLOCK) { m.bits.push(0) }
+}
+
+@cold
+priv fn proven_bits_set_slow(mut m: ProvenBits, owner: u64, page: u64) {
+    if !m.active || m.owner != owner {
+        proven_bits_bump(mut m)
+        m.owner = owner
+        m.active = true
+    }
+    let blk = page >> PROVEN_BLOCK_SHIFT
+    if blk >= m.block_gen.len() { proven_bits_grow(mut m, blk + 1) }
+    if blk >= m.block_gen.len() { return }
+    let base = blk * PROVEN_WORDS_PER_BLOCK
+    if base + PROVEN_WORDS_PER_BLOCK > m.bits.len() { return }
+    if m.block_gen[blk] != m.gen {
+        for k in 0..PROVEN_WORDS_PER_BLOCK { m.bits[base + k] = 0 }
+        m.block_gen[blk] = m.gen
+    }
+    let word = page >> 6
+    if word < m.bits.len() { m.bits[word] |= 1u64 << (page & 63) }
+}
+
+@inline
+priv fn proven_bits_set(mut m: ProvenBits, owner: u64, page: u64) {
+    if page == 0 || page >= PROVEN_MAX_PAGES { return }
+    let blk = page >> PROVEN_BLOCK_SHIFT
+    let word = page >> 6
+    if m.active && m.owner == owner && blk < m.block_gen.len() && m.block_gen[blk] == m.gen && word < m.bits.len() {
+        let bit = 1u64 << (page & 63)
+        if (m.bits[word] & bit) == 0u64 { m.bits[word] |= bit }
+        return
+    }
+    proven_bits_set_slow(mut m, owner, page)
+}
+
+priv fn proven_bits_forget(mut m: ProvenBits, owner: u64, page: u64) {
+    if !m.active || page == 0 || m.owner != owner { return }
+    let blk = page >> PROVEN_BLOCK_SHIFT
+    if blk >= m.block_gen.len() || m.block_gen[blk] != m.gen { return }
+    let word = page >> 6
+    if word < m.bits.len() { m.bits[word] &= std.u64.MAX ^ (1u64 << (page & 63)) }
+}
+
+/// Whether `tag` is certified in the active per-generation page bitmap.
+@inline
+priv fn proven_page(pool: BufferPool, tag: Tag) -> bool {
+    if tag.page.raw == 0u32 || tag.page.raw.to_u64() > MAX_DB_PAGES { return false }
+    match tag.version {
+        .Main(e) => proven_bits_has(pool.proven_main, e.raw, tag.page.raw.to_u64())
+        .Wal(e, f) => {
+            tag.page.raw > 1u32 && tag.page.raw.to_u64() < PROVEN_MAX_PAGES &&
+                proven_bits_has(pool.proven_wal, e.raw, f.raw.to_u64())
+        }
+        _ => false
+    }
+}
+
+/// A cached seek layout for exactly this committed tag, or none.
+@inline
+priv fn proven_layout(pool: BufferPool, tag: Tag) -> Option<SeekLayout> {
+    if tag.page.raw == 0u32 || tag.page.raw.to_u64() > MAX_DB_PAGES { return .None }
+    let n = pool.proven.len()
+    if n == 0 || tag.version is .Private { return .None }
+    let .Some(known) = pool.proven[tag.page.raw.to_u64() & (n - 1)] else { return .None }
+    if known.tag != tag { return .None }
+    .Some(known.layout)
+}
+
+priv fn forget_proven(mut pool: BufferPool, tag: Tag) {
+    if tag.page.raw == 0u32 || tag.page.raw.to_u64() > MAX_DB_PAGES { return }
+    match tag.version {
+        .Main(e) => proven_bits_forget(mut pool.proven_main, e.raw, tag.page.raw.to_u64())
+        .Wal(e, f) => {
+            if tag.page.raw > 1u32 && tag.page.raw.to_u64() < PROVEN_MAX_PAGES {
+                proven_bits_forget(mut pool.proven_wal, e.raw, f.raw.to_u64())
+            }
+        }
+        _ => ()
+    }
+    let n = pool.proven.len()
+    if n != 0 {
+        let slot = tag.page.raw.to_u64() & (n - 1)
+        if pool.proven[slot] is .Some(known) && known.tag == tag { pool.proven[slot] = .None }
+    }
+}
+
+priv fn clear_proven(mut pool: BufferPool) {
+    proven_bits_clear(mut pool.proven_main)
+    proven_bits_clear(mut pool.proven_wal)
+    pool.proven.clear()
+}
+
+@cold
+priv fn remember_layout_init(mut pool: BufferPool) {
+    for _ in 0..PROVEN_OVERFLOW_SLOTS { pool.proven.push(.None) }
+}
+
+priv fn remember_layout(mut pool: BufferPool, tag: Tag, layout: SeekLayout) {
+    if tag.page.raw == 0u32 || tag.page.raw.to_u64() > MAX_DB_PAGES { return }
+    if tag.page.raw.to_u64() >= PROVEN_MAX_PAGES { return }
+    match tag.version {
+        .Private(_) => return
+        .Main(e) => proven_bits_set(mut pool.proven_main, e.raw, tag.page.raw.to_u64())
+        .Wal(e, f) => {
+            if tag.page.raw > 1u32 { proven_bits_set(mut pool.proven_wal, e.raw, f.raw.to_u64()) }
+        }
+        _ => ()
+    }
+    if pool.proven.len() == 0 { remember_layout_init(mut pool) }
+    let n = pool.proven.len()
+    pool.proven[tag.page.raw.to_u64() & (n - 1)] = .Some(ProvenLayout { tag, layout })
+}
+
+// Mix whole version coordinates; exact Tag equality still decides a hit.
+// An odd page multiplier permutes consecutive pages of a single generation.
+@inline
+priv fn tag_hash(t: Tag) -> u64 {
+    let generation = match t.version {
+        .Virtual(e) => e.raw ^ 0x243f_6a88_85a3_08d3
+        .Main(e) => e.raw
+        .Hot(e, at) => e.raw ^ at.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ 0x1319_8a2e_0370_7344
+        .Wal(e, f) => e.raw ^ f.raw.to_u64().wrapping_mul(0x94d0_49bb_1331_11eb) ^ 0xa409_3822_299f_31d0
+        .Private(v) => v.raw ^ 0x082e_fa98_ec4e_6c89
+    }
+    let salt = (generation ^ (generation >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    let page = t.page.raw.to_u64()
+    let h = (page ^ (page >> 16)).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ salt ^ (salt >> 31)
+    h ^ (h >> 32)
+}
+
+@inline
+priv fn hash_key(h: u64) -> u32 { (h & 0xffff_ffff).to_u32() }
+
+// A bucket answers either an exact tag or the first vacant position. There
+// are no tombstones. The returned index never survives a resize or deletion.
+@inline
+priv fn bucket(pool: BufferPool, tag: Tag) -> Option<u64> { probe(pool, tag, tag_hash(tag)) }
+
+@inline(always) @overflow(wrap)
+priv fn probe(pool: BufferPool, tag: Tag, h: u64) -> Option<u64> {
+    let n = pool.buckets.len()
+    if n == 0 { return .None }
+    let key = hash_key(h)
+    let i = h & (n - 1)
+    for probe in 0..n {
+        let b = pool.buckets[i]
+        if b.frame.raw == NO_FRAME { return .Some(i) }
+        if b.hash == key {
+            let .Some(f) = pool.frames[b.frame.raw] else { return .None }
+            if f.tag.page.raw == tag.page.raw && version_eq(f.tag.version, tag.version) {
+                return .Some(i)
+            }
+        }
+        i = (i + 1) & (n - 1)
+    }
+    .None
+}
+
+priv fn link_frame(mut pool: BufferPool, id: FrameId, tag: Tag) fails { Error } {
+    let h = tag_hash(tag)
+    let .Some(i) = probe(pool, tag, h) else { fail Error.Corrupt }
+    if pool.buckets[i].frame.raw != NO_FRAME { fail Error.Corrupt }
+    pool.buckets[i] = Bucket { frame: id, hash: hash_key(h) }
+}
+
+@inline
+priv fn ticket_for(slot: FrameId, f: Frame) -> Ticket {
+    Ticket { slot, tag: f.tag, incarnation: f.incarnation, content: f.content }
+}
+
+@inline
+priv fn resident(pool: BufferPool, tag: Tag) -> Option<Ticket> {
+    let .Some(i) = bucket(pool, tag) else { return .None }
+    let b = pool.buckets[i]
+    if b.frame.raw == NO_FRAME { return .None }
+    let .Some(f) = pool.frames[b.frame.raw] else { return .None }
+    .Some(ticket_for(b.frame, f))
+}
+
+priv fn unlink_bucket(mut pool: BufferPool, at: u64) {
+    let hole = at
+    let mask = pool.buckets.len() - 1
+    let j = (hole + 1) & mask
+    for _ in 0..pool.buckets.len() {
+        let b = pool.buckets[j]
+        if b.frame.raw == NO_FRAME { break }
+        let home = b.hash.to_u64() & mask
+        if (hole.wrapping_sub(home) & mask) < (j.wrapping_sub(home) & mask) {
+            pool.buckets[hole] = b
+            hole = j
+        }
+        j = (j + 1) & mask
+    }
+    pool.buckets[hole] = vacant()
+}
+
+/// Remove the resident frame matching `tag` from `pool` without flushing it.
+/// Discards any pending `memory_dirty` bytes and decrements `memory_dirty_count`;
+/// callers must flush dirty `.Main` frames first unless explicitly discarding them.
+priv fn invalidate(mut pool: BufferPool, tag: Tag) {
+    let .Some(at) = bucket(pool, tag) else { return }
+    let gone = pool.buckets[at]
+    if gone.frame.raw == NO_FRAME { return }
+    if pool.frames[gone.frame.raw] is .Some(f) && f.memory_dirty {
+        if pool.memory_dirty_count > 0 { pool.memory_dirty_count -= 1 }
+    }
+    unlink_bucket(mut pool, at)
+    pool.frames[gone.frame.raw] = .None
+    pool.free += 1
+    pool.hand = gone.frame.raw
+}
+
+/// Move a resident frame from `from` to `to` with a fresh stamp without touching
+/// its bytes. When `to` is already resident, invalidates `from` if `drop_if_present`,
+/// else fails `Corrupt` leaving `from` intact.
+priv fn retag_bucket_hashed(mut pool: BufferPool, at: u64, to: Tag, h: u64, stamp: Epoch, drop_if_present: bool) -> bool fails { Error } {
+    let gone = pool.buckets[at]
+    if gone.frame.raw == NO_FRAME { return false }
+    if !drop_if_present {
+        let .Some(chk) = probe(pool, to, h) else { fail Error.Corrupt }
+        if pool.buckets[chk].frame.raw != NO_FRAME { fail Error.Corrupt }
+    }
+    let .Some(old) = pool.frames[gone.frame.raw] else { fail Error.Corrupt }
+    unlink_bucket(mut pool, at)
+    let .Some(dst) = probe(pool, to, h) else { fail Error.Corrupt }
+    if old.memory_dirty {
+        if pool.memory_dirty_count == 0 { fail Error.Corrupt }
+        pool.memory_dirty_count -= 1
+    }
+    if pool.buckets[dst].frame.raw != NO_FRAME {
+        pool.frames[gone.frame.raw] = .None
+        pool.free += 1
+        pool.hand = gone.frame.raw
+        return true
+    }
+    pool.buckets[dst] = Bucket { frame: gone.frame, hash: hash_key(h) }
+    pool.frames[gone.frame.raw] = .Some(Frame { tag: to, incarnation: stamp, content: stamp, heat: old.heat, layout: .Unchecked })
+    if to.version is .Private { note_private(mut pool, gone.frame) }
+    else { forget_proven(mut pool, to) }
+    true
+}
+
+priv fn retag_slot(mut pool: BufferPool, from: Tag, to: Tag, stamp: Epoch, drop_if_present: bool) -> bool fails { Error } {
+    let .Some(at) = bucket(pool, from) else { return false }
+    retag_bucket_hashed(mut pool, at, to, tag_hash(to), stamp, drop_if_present)?
+}
+
+@inline
+priv fn require_current(pool: BufferPool, t: Ticket) fails { Error } {
+    let slot = t.slot.raw.to_u64()
+    if slot >= pool.frames.len() { fail Error.Corrupt }
+    let .Some(f) = pool.frames[slot] else { fail Error.Corrupt }
+    if f.incarnation.raw != t.incarnation.raw || f.content.raw != t.content.raw ||
+        f.tag.page.raw != t.tag.page.raw || !version_eq(f.tag.version, t.tag.version) {
+        fail Error.Corrupt
+    }
+}
+
+@inline
+priv fn require_private_frame(pool: BufferPool, frame: Ticket, version: VersionId) -> Frame fails { Error } {
+    if !is_private_version(frame.tag.version, version) { fail Error.Corrupt }
+    let slot = frame.slot.raw.to_u64()
+    if slot >= pool.frames.len() { fail Error.Corrupt }
+    let .Some(f) = pool.frames[slot] else { fail Error.Corrupt }
+    if f.incarnation.raw != frame.incarnation.raw || f.content.raw != frame.content.raw ||
+        f.tag.page.raw != frame.tag.page.raw || !is_private_version(f.tag.version, version) {
+        fail Error.Corrupt
+    }
+    f
+}
+
+/// Every frame has its own buffer, so a frame's bytes start at offset 0.
+@inline
+priv fn slab_address(g: Geometry, slot: FrameId) -> (SlabId, u64) {
+    let _ = g
+    (std.arena.Ordinal.of(slot.raw.to_u64()), 0)
+}
+
+@inline
+priv fn frame_view(pool: BufferPool, t: Ticket) -> [u8] from { pool } fails { Error } {
+    require_current(pool, t)?
+    slot_bytes(pool, t.slot)
+}
+
+@inline
+priv fn slot_bytes(pool: BufferPool, slot: FrameId) -> [u8] from { pool } {
+    pool.slabs[slot.raw].view_range(0, pool.geometry.size)
+}
+
+priv fn reset_ghosts(mut pool: BufferPool) {
+    pool.recent.clear()
+    for i in 0..ghost_slots(pool.ceiling) { pool.recent.push(.None) }
+}
+
+priv fn grow_pool(mut pool: BufferPool) -> FrameId fails { Error } {
+    let first = pool.frames.len()
+    let size = pool.geometry.size
+    let chunk = if first == 0 { FIRST_FRAME_BYTES / size } else { WINDOW_BYTES / size }
+    let n = std.num.min(pool.ceiling.to_u64(), first + std.num.max(1, chunk))
+    if first >= n { fail Error.ResourceLimit }
+    if first == 0 {
+        pool.scratch.occupied = Vec.with_capacity((pool.geometry.usable + 63) / 64)
+    }
+    if pool.recent.len() == 0 { reset_ghosts(mut pool) }
+    for i in first..n {
+        pool.slabs.push(std.bytes.Bytes.zeroed(size))
+        pool.frames.push(.None)
+    }
+    pool.free += n - first
+    // At most a quarter full: a miss probes about one bucket.
+    if pool.buckets.len() < n * 4 {
+        let m = 8u64
+        while m < n * 4 { m *= 2 }
+        pool.buckets.clear()
+        for i in 0..m { pool.buckets.push(vacant()) }
+        for i in 0..first {
+            if pool.frames[i] is .Some(f) {
+                let tag = f.tag
+                link_frame(mut pool, std.arena.Ordinal.of(i), tag)?
+            }
+        }
+    }
+    std.arena.Ordinal.of(first)
+}
+
+priv fn vacancy(pool: BufferPool) -> Option<FrameId> {
+    if pool.free == 0 { return .None }
+    let n = pool.frames.len()
+    for k in 0..n {
+        let i = (pool.hand.to_u64() + k) % n
+        if pool.frames[i] is .None { return .Some(std.arena.Ordinal.of(i)) }
+    }
+    .None
+}
+
+/// At most `cap` frames hold Branch heat: marking one more demotes the
+/// oldest marked slot still at Branch heat. A ring, not a frame scan. A slot
+/// marked again, after the clock demoted it or a reuse, keeps only its
+/// newest entry, so the old one's expiry cannot demote the new mark.
+@inline
+priv fn note_branch(mut pool: BufferPool, slot: FrameId) {
+    let psz = pool.geometry.size
+    let cap = if psz <= 4096u64 { 16u64 } else if psz <= 8192u64 { 8u64 } else if psz <= 16384u64 { 4u64 } else if psz <= 32768u64 { 2u64 } else { 1u64 }
+    for branche in mut pool.branches {
+        if branche == slot.raw {
+            branche = NO_FRAME
+            break
+        }
+    }
+    if pool.branches.len() < cap {
+        pool.branches.push(slot.raw)
+        return
+    }
+    let mask = cap - 1u64
+    let at = pool.branch_at & mask
+    let old = pool.branches[at]
+    pool.branches[at] = slot.raw
+    pool.branch_at = (at + 1u64) & mask
+    if old.to_u64() >= pool.frames.len() { return }
+    let .Some(f) = pool.frames[old] else { return }
+    if !(f.heat is .Branch) { return }
+    let demoted = f
+    demoted.heat = .Referenced
+    pool.frames[old] = .Some(demoted)
+}
+
+@inline
+priv fn frame_needs_touch(heat: Heat, hint: ReadHint) -> bool {
+    if heat is .Branch || hint is .ProofStream { return false }
+    if heat is .Referenced && !(hint is .Branch) { return false }
+    true
+}
+
+@inline
+priv fn touch_frame(mut pool: BufferPool, slot: FrameId, hint: ReadHint) {
+    let .Some(found) = pool.frames[slot.raw] else { return }
+    if !frame_needs_touch(found.heat, hint) { return }
+    touch_frame_slow(mut pool, slot, hint)
+}
+
+priv fn touch_frame_slow(mut pool: BufferPool, slot: FrameId, hint: ReadHint) {
+    let .Some(found) = pool.frames[slot.raw] else { return }
+    let next = found.heat
+    if hint is .Branch {
+        note_branch(mut pool, slot)
+        next = .Branch
+    } else {
+        // History tracks page numbers, independently of the version bucket.
+        let j = found.tag.page.raw.to_u64() & (pool.recent.len() - 1)
+        if pool.recent[j] is .Some(seen) && seen.raw == found.tag.page.raw {
+            next = .Referenced
+        } else {
+            if hint is .Seek { next = .Cold }
+            pool.recent[j] = .Some(found.tag.page)
+        }
+    }
+    if next != found.heat {
+        let f = found
+        f.heat = next
+        pool.frames[slot.raw] = .Some(f)
+    }
+}
+
+/// An invalidation parks the hand on its free slot. Branches survive one
+/// more sweep than referenced pages; a scan has no protection on first touch.
+priv fn victim(mut pool: BufferPool) -> FrameId fails { Error } {
+    if vacancy(pool) is .Some(free) { return free }
+    let n = pool.frames.len()
+    if n < pool.ceiling.to_u64() { return grow_pool(mut pool)? }
+    if n == 0 { fail Error.ResourceLimit }
+    // Each sweep demotes what it passes, so the third one always ends.
+    for pass in 0..3 {
+        for i in 0..n {
+            let slot = FrameId { raw: pool.hand }
+            pool.hand = ((pool.hand.to_u64() + 1) % n).to_u32()
+            let .Some(hit) = pool.frames[slot.raw] else { return slot }
+            let f = hit
+            match f.heat {
+                .Stream | .Cold => return slot
+                .Referenced => f.heat = .Cold
+                .Branch => f.heat = .Referenced
+            }
+            pool.frames[slot.raw] = .Some(f)
+        }
+    }
+    fail Error.Corrupt
+}
+
+priv fn save_victim(mut p: Pager, t: Ticket, v: VersionId) needs { std.sys.Fs } fails { Error } {
+    let node = get_version(mut p.work, v)?
+    let .Resident(spare) = node.body else { fail Error.Corrupt }
+    if node.page != t.tag.page { fail Error.Corrupt }
+    let page = frame_view(p.pool, t)?
+    let body = spill_body(mut p.work, spare, node.page, page)?
+    node.body = .Spilled(body)
+    put_version(mut p.work, v, node)?
+}
+
+priv fn evict(mut p: Pager, slot: FrameId) needs { std.sys.Fs } fails { Error } {
+    if slot.raw.to_u64() >= p.pool.frames.len() { fail Error.Corrupt }
+    let .Some(f) = p.pool.frames[slot.raw] else { return }
+    let tag = f.tag
+    if tag.version is .Private(v) {
+        let ticket = ticket_for(slot, f)
+        try { save_victim(mut p, ticket, v)? } catch { e => { p.phase = .Poisoned; fail e } }
+    } else if f.memory_dirty && p.lease.scope is .PrivateVolume {
+        flush_memory_frame(mut p, slot)?
+    }
+    invalidate(mut p.pool, tag)
+    if p.pool.frames[slot.raw] is .Some { fail Error.Corrupt }
+}
+
+priv fn reserve_frame(mut p: Pager) -> FrameId needs { std.sys.Fs } fails { Error } {
+    let limit = p.pool.ceiling
+    if p.proof is .Checking {
+        p.pool.ceiling = std.num.min(limit.to_u64(), WINDOW_BYTES / p.pool.geometry.size).to_u32()
+    }
+    let slot = try { victim(mut p.pool)? } catch { e => { p.pool.ceiling = limit; fail e } }
+    p.pool.ceiling = limit
+    evict(mut p, slot)?
+    slot
+}
+
+priv fn assign_frame(mut pool: BufferPool, slot: FrameId, tag: Tag, stamp: Epoch) -> Ticket fails { Error } {
+    if pool.frames[slot.raw] is .Some { fail Error.Corrupt }
+    let f = Frame { tag, incarnation: stamp, content: stamp, heat: .Stream, layout: .Unchecked }
+    link_frame(mut pool, slot, tag)?
+    pool.frames[slot.raw] = .Some(f)
+    pool.free -= 1
+    pool.hand = ((slot.raw.to_u64() + 1) % pool.frames.len()).to_u32()
+    if tag.version is .Private { note_private(mut pool, slot) }
+    ticket_for(slot, f)
+}

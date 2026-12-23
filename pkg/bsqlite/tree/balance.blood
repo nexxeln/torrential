@@ -1,0 +1,599 @@
+namespace bsqlite;
+
+// One byte-partition engine for all four node kinds. The edited node arrives
+// as a logical cell list in TreeWork.group; one bottom-up pass writes legal
+// nodes only. A table leaf group copies its last rowid up as a fence; every
+// other kind promotes one real cell between groups (an index divider record or
+// a table branch key), whose left link becomes the lower group's page.
+
+@inline
+priv fn bl_branch(kind: NodeKind) -> bool { kind is .TableBranch || kind is .IndexBranch }
+
+@inline
+priv fn bl_promotes(kind: NodeKind) -> bool { !(kind is .TableLeaf) }
+
+priv fn bl_parent_kind(kind: NodeKind) -> NodeKind {
+    match kind {
+        .TableLeaf | .TableBranch => .TableBranch
+        .IndexLeaf | .IndexBranch => .IndexBranch
+    }
+}
+
+priv fn bl_low(site: NodeSite) -> u64 {
+    match site {
+        .Root(id) => page_header_off(id.raw)
+        .Child => 0
+    }
+}
+
+/// Bytes a node of this kind at this site has for its cell pointers and cells.
+priv fn node_capacity(kind: NodeKind, usable: u64, site: NodeSite) -> u64 fails { Error } {
+    let head = bl_low(site) + if bl_branch(kind) { 12u64 } else { 8u64 }
+    if usable < MIN_USABLE_SIZE || usable > MAX_PAGE_SIZE || head >= usable { fail Error.Corrupt }
+    usable - head
+}
+
+/// Pointer slot plus the stored cell (child link, body, minimum-size padding).
+@inline
+priv fn bl_cost(c: LocalCell, kind: NodeKind) -> u64 {
+    let body = (c.end - c.begin).to_u64() + if bl_branch(kind) { 4u64 } else { 0u64 }
+    2 + std.num.max(4u64, body)
+}
+
+priv fn bl_used(nb: Neighborhood, kind: NodeKind) -> u64 {
+    let total = 0u64
+    for c in nb.cells { total += bl_cost(c, kind) }
+    total
+}
+
+/// Largest end e <= n with costs[e] - costs[s] <= limit (s when nothing fits).
+@inline
+priv fn bl_reach(costs: [u64], n: u64, s: u64, limit: u64) -> u64 {
+    let lo = s
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if costs[mid] - costs[s] <= limit { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+/// Can k nonempty groups starting at s end exactly at n under limit? Reachable
+/// ends after j groups form one interval because every single item fits.
+priv fn bl_feasible(costs: [u64], n: u64, s: u64, k: u64, limit: u64, promote: bool) -> bool {
+    if k == 0 { return s == n }
+    let least = s + if promote { 2 * k - 1 } else { k }
+    if least > n { return false }
+    bl_covers(costs, n, s, k, limit, promote)
+}
+
+/// Whether k greedy groups from s reach n. The greedy reach never falls as
+/// s grows, so this is monotone in s: false, then true.
+@inline
+priv fn bl_covers(costs: [u64], n: u64, s: u64, k: u64, limit: u64, promote: bool) -> bool {
+    let hi = s
+    for j in 0..k {
+        let start = if j == 0 { s } else if promote { hi + 1 } else { hi }
+        hi = if start >= n { n } else { bl_reach(costs, n, start, limit) }
+    }
+    hi >= n
+}
+
+/// The earliest end e of the group starting at s that fits limit and leaves
+/// [e (+1 when promoting), n) to rest feasible groups. Feasibility is
+/// bl_covers (monotone in e) plus a lower bound on what remains, which only
+/// later ends can break, so a binary search finds the cut a linear scan would.
+priv fn bl_cut(costs: [u64], n: u64, s: u64, rest: u64, limit: u64, promote: bool) -> u64 fails { Error } {
+    let top = bl_reach(costs, n, s, limit)
+    if top < s + 1 { fail Error.Corrupt }
+    let step = if promote { 1u64 } else { 0u64 }
+    if !bl_covers(costs, n, top + step, rest, limit, promote) { fail Error.Corrupt }
+    let lo = s + 1
+    let hi = top
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if bl_covers(costs, n, mid + step, rest, limit, promote) { hi = mid } else { lo = mid + 1 }
+    }
+    if !bl_feasible(costs, n, lo + step, rest, limit, promote) { fail Error.Corrupt }
+    lo
+}
+
+/// Split group.cells into the fewest legal groups, then the smallest largest
+/// group, then the earliest cuts. cuts[t] is the exclusive end of group t; with
+/// promotion the cell at cuts[t] (t < last) moves up between groups.
+priv fn partition(mut group: Neighborhood, kind: NodeKind, usable: u32, site: NodeSite) fails { Error } {
+    let n = group.cells.len()
+    let cap = node_capacity(kind, usable.to_u64(), site)?
+    let promote = bl_promotes(kind)
+    group.costs.clear()
+    group.cuts.clear()
+    group.costs.push(0)
+    let widest = 0u64
+    for i in 0..n {
+        let c = bl_cost(group.cells[i], kind)
+        if c > cap { fail Error.Corrupt }
+        widest = std.num.max(widest, c)
+        group.costs.push(group.costs[i] + c)
+    }
+    if n == 0 {
+        if !count_ok(site, kind, 0) { fail Error.Corrupt }
+        group.cuts.push(0)
+        return
+    }
+    let costs = group.costs.view_of()
+    let m = 1u64
+    while !bl_feasible(costs, n, 0, m, cap, promote) {
+        m += 1
+        if m > n { fail Error.Corrupt }
+    }
+    let lo = widest
+    let hi = cap
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if bl_feasible(costs, n, 0, m, mid, promote) { hi = mid } else { lo = mid + 1 }
+    }
+    let limit = lo
+    let s = 0u64
+    for t in 0..m {
+        let rest = m - t - 1
+        if rest == 0 {
+            if costs[n] - costs[s] > limit { fail Error.Corrupt }
+            group.cuts.push(n.to_u32())
+            break
+        }
+        let e = bl_cut(costs, n, s, rest, limit, promote)?
+        group.cuts.push(e.to_u32())
+        s = if promote { e + 1 } else { e }
+    }
+    for t in 0..group.cuts.len() {
+        let (a, b) = bl_span(group, t, promote)?
+        if !count_ok(site, kind, (b - a).to_u32()) { fail Error.Corrupt }
+    }
+}
+
+/// [start, end) cells of group part.
+priv fn bl_span(group: Neighborhood, part: u64, promote: bool) -> (u64, u64) fails { Error } {
+    if part >= group.cuts.len() { fail Error.Corrupt }
+    let end = group.cuts[part].to_u64()
+    let start = if part == 0 { 0u64 } else {
+        let prev = group.cuts[part - 1].to_u64()
+        if promote { prev + 1 } else { prev }
+    }
+    if start > end || end > group.cells.len() { fail Error.Corrupt }
+    (start, end)
+}
+
+/// Encode group part as the node image [low, usable) into out.bytes: sorted
+/// directory, cells packed high to low from the usable end, no freeblocks or
+/// fragments. The caller patches it at low, so page 1's prefix and the [U, S)
+/// trailer are never touched.
+@overflow(wrap)
+priv fn encode_node(group: Neighborhood, part: u32, kind: NodeKind, usable: u32, site: NodeSite, mut out: Encoded) fails { Error } {
+    let u = usable.to_u64()
+    let cap = node_capacity(kind, u, site)?
+    let promote = bl_promotes(kind)
+    let branch = bl_branch(kind)
+    let (start, end) = bl_span(group, part.to_u64(), promote)?
+    let count = end - start
+    if !count_ok(site, kind, count.to_u32()) { fail Error.Corrupt }
+    if count == 0 && (kind is .TableBranch) && !(site is .Root) { fail Error.Corrupt }
+    let used = 0u64
+    for i in start..end { used += bl_cost(group.cells[i], kind) }
+    if used > cap { fail Error.Corrupt }
+    let low = bl_low(site)
+    let head = if branch { 12u64 } else { 8u64 }
+    let need = u - low
+    if out.bytes.len() < need { out.bytes.resize(need, 0) } else if out.bytes.len() > need { out.bytes.truncate(need) }
+    out.offsets.clear()
+    out.ops.clear()
+    let mark: u8 = match kind {
+        .TableLeaf => PAGE_LEAF_TABLE
+        .TableBranch => PAGE_INTERIOR_TABLE
+        .IndexLeaf => PAGE_LEAF_INDEX
+        .IndexBranch => PAGE_INTERIOR_INDEX
+    }
+    let dst = out.bytes.slice_mut(0u64, need)
+    let src = group.bytes.view_of()
+    let cells = group.cells.view_of()
+    dst[0] = mark
+    std.bytes.store_u16_le_slice(mut dst, 1u64, 0u16)
+    std.bytes.store_u16_be_slice(mut dst, 3u64, count.to_u16())
+    dst[7] = 0u8
+    if branch {
+        let right: Option<PageId> = if promote && part.to_u64() + 1 < group.cuts.len() {
+            cells[end].left
+        } else { group.right }
+        let .Some(r) = right else { fail Error.Corrupt }
+        if r.raw < 2 { fail Error.Corrupt }
+        std.bytes.store_u32_be_slice(mut dst, 8u64, r.raw)
+    }
+    let top = u
+    let slen = src.len()
+    let dir_end = head + (count << 1u64)
+    let i = start
+    while i < end {
+        let c = cells[i]
+        let cb = c.begin.to_u64()
+        let ce = c.end.to_u64()
+        if cb > ce || ce > slen { fail Error.Corrupt }
+        let blen = ce - cb
+        let raw_sz = blen + if branch { 4u64 } else { 0u64 }
+        let size = if raw_sz < 4u64 { 4u64 } else { raw_sz }
+        if size > top - low { fail Error.Corrupt }
+        top -= size
+        let at = top - low
+        let from = at
+        if branch {
+            let .Some(left) = c.left else { fail Error.Corrupt }
+            if left.raw < 2 { fail Error.Corrupt }
+            std.bytes.store_u32_be_slice(mut dst, at, left.raw)
+            from = at + 4u64
+        }
+        if blen > 0u64 {
+            let _ = std.slice.copy_bytes(mut dst[from..(from + blen)], src[cb..ce])
+        }
+        let k = raw_sz
+        while k < size { dst[at + k] = 0u8; k += 1u64 }
+        std.bytes.store_u16_be_slice(mut dst, head + ((i - start) << 1u64), top.to_u16())
+        i += 1u64
+    }
+    let (z, zend) = (dir_end, top - low)
+    while z + 8u64 <= zend { std.bytes.store_u64_le_slice(mut dst, z, 0u64); z += 8u64 }
+    while z < zend { dst[z] = 0u8; z += 1u64 }
+    // A full 65,536-byte content area is spelled zero.
+    std.bytes.store_u16_be_slice(mut dst, 5u64, (if top == 65536u64 { 0u64 } else { top }).to_u16())
+}
+
+/// Encode and install one part at a page through the write barrier.
+priv fn bl_write(mut p: Pager, id: PageId, kind: NodeKind, site: NodeSite, group: Neighborhood, part: u32, mut out: Encoded) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    encode_node(group, part, kind, g.usable.to_u32(), site, mut out)?
+    materialize_first(mut p)?
+    let permit = permit_page(p, id, .Existing)?
+    let w = writable(mut p, move permit)?
+    patch_page(mut p, move w, .Replace(bl_low(site).to_u32(), out.bytes.view_of()))?
+}
+
+priv fn bl_single(mut nb: Neighborhood) {
+    nb.cuts.clear()
+    nb.cuts.push(nb.cells.len().to_u32())
+}
+
+priv fn bl_kind_of(p: Pager, t: Ticket, id: PageId) -> NodeKind fails { Error } {
+    let page = page_view(p, t)?
+    let h = page_header_off(id.raw)
+    if !span_ok(page, h, 1) { fail Error.Corrupt }
+    node_kind(page[h])?
+}
+
+priv fn bl_kind(mut p: Pager, id: PageId) -> NodeKind needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, id, .Current, .Seek)?
+    bl_kind_of(p, t, id)?
+}
+
+/// Append the divider that joins part t to part t + 1, with left link page:
+/// the promoted cell itself, or a fresh rowid fence after a table leaf group.
+priv fn bl_divider(src: Neighborhood, t: u64, kind: NodeKind, page: PageId, mut dst: Neighborhood) fails { Error } {
+    if t + 1 >= src.cuts.len() { fail Error.Corrupt }
+    let cut = src.cuts[t].to_u64()
+    if bl_promotes(kind) {
+        if cut >= src.cells.len() { fail Error.Corrupt }
+        let c = src.cells[cut]
+        nb_push(mut dst, src.bytes.view_range(c.begin.to_u64(), c.end.to_u64()), .Some(page), c.rowid)?
+        return
+    }
+    if cut == 0 { fail Error.Corrupt }
+    let .Some(r) = src.cells[cut - 1].rowid else { fail Error.Corrupt }
+    let (fence, len) = encode_varint(r.to_u64())
+    nb_push(mut dst, fence[0..len], .Some(page), .Some(r))?
+}
+
+/// A strictly ascending table append never changes a left sibling or
+/// moves its overflow chains. Only the new leaf and its ancestors change.
+priv fn bl_grow_right(mut p: Pager, spec: TreeSpec, edge: RightEdge, id: i64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let .Some(fence) = edge.last else { fail Error.Corrupt }
+    if tmp.path.len() < 2 { fail Error.Corrupt }
+    let depth = tmp.path.len() - 2
+    let parent = tmp.path[depth]
+    let grant = allocate_page(mut p, .Node(spec.id))?
+    let page = detached_page(grant)
+    attach_page(mut p, move grant, parent.page, parent.child + 1)?
+    nb_clear(mut tmp.group)
+    nb_push(mut tmp.group, tmp.cell.view_of(), .None, .Some(id))?
+    bl_single(mut tmp.group)
+    bl_write(mut p, page, .TableLeaf, .Child, tmp.group, 0, mut tmp.out)?
+    let ticket = fetch(mut p, parent.page, .Current, .Seek)?
+    let bytes = page_view(p, ticket)?
+    let n = tr_head(bytes, parent.page, p.pool.geometry, spec)?
+    if !(n.kind is .TableBranch) || n.right != .Some(edge.page) || parent.child != n.count { fail Error.Corrupt }
+    tmp.divider.clear()
+    push_be32(mut tmp.divider, edge.page.raw)
+    put_varint(mut tmp.divider, fence.to_u64())
+    // Append the divider and redirect the right child in one patch.
+    if plan_node(bytes, parent.page, p.pool.geometry, spec, n, .Insert(n.count), tmp.divider.view_of(), mut tmp.out)? {
+        let src = tmp.out.bytes.len().to_u32()
+        push_be32(mut tmp.out.bytes, page.raw)
+        tmp.out.ops.push(Op.Copy((page_header_off(parent.page.raw) + 8).to_u32(), src, 4))
+        let permit = permit_page(p, parent.page, .Existing)?
+        let w = writable(mut p, move permit)?
+        patch_page(mut p, move w, .Program(tmp.out.ops.view_of(), tmp.out.bytes.view_of()))?
+        return
+    }
+    nb_clear(mut tmp.group)
+    let _ = nb_load(mut p, spec, parent.page, mut tmp.group, mut tmp.check)?
+    nb_push(mut tmp.group, tmp.divider.view_range(4, tmp.divider.len()), .Some(edge.page), .Some(fence))?
+    tmp.group.right = .Some(page)
+    balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
+}
+
+/// Bottom-up repair from tmp.path[level], whose logical content is in tmp.group.
+/// A pending interior divider is substituted exactly once at its original
+/// depth and slot. A chain transferred with the donor is consumed at the end.
+priv fn balance(mut p: Pager, spec: TreeSpec, level: u32, move transfer: Option<Chain>, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let ran = try bl_pass(mut p, spec, level.to_u64(), mut tmp)
+    let failed: Option<Error> = match ran {
+        .Ok(_) => if tmp.pending_replace is .Some { .Some(Error.Corrupt) } else { .None }
+        .Err(e) => .Some(e)
+    }
+    match move transfer {
+        .Some(chain) => {
+            if failed is .Some(e) {
+                abort_chain(mut p, move chain)
+                fail e
+            }
+            finish_chain(mut p, move chain, spec.root, 0)?
+        }
+        .None => {
+            if failed is .Some(e) {
+                p.phase = .Poisoned
+                fail e
+            }
+        }
+    }
+}
+
+priv fn bl_pass(mut p: Pager, spec: TreeSpec, level: u64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    let u = p.pool.geometry.usable
+    if level >= tmp.path.len() { fail Error.Corrupt }
+    let d = level
+    let kind = bl_kind(mut p, tmp.path[d].page)?
+    loop {
+        if d == 0 {
+            bl_root(mut p, spec, kind, mut tmp)?
+            return
+        }
+        let cap = node_capacity(kind, u, .Child)?
+        let used = bl_used(tmp.group, kind)
+        let settled = used <= cap && tmp.group.cells.len() != 0 && (cap - used) * 3 <= cap * 2
+        if settled {
+            bl_single(mut tmp.group)
+            bl_write(mut p, tmp.path[d].page, kind, .Child, tmp.group, 0, mut tmp.out)?
+            let .Some(pd) = tmp.pending_replace else { return }
+            let up = pd.depth.to_u64()
+            if up >= d { fail Error.Corrupt }
+            d = up
+            kind = bl_reload(mut p, spec, d, mut tmp)?
+            continue
+        }
+        if used > cap && tmp.pending_replace is .None {
+            if bl_split_overflow(mut p, spec, d, kind, mut tmp)? is .Some(parent) {
+                kind = parent; d -= 1; continue
+            }
+        }
+        match bl_neighbors(mut p, spec, d, kind, mut tmp)? {
+            .Some(parent) => {
+                kind = parent
+                d -= 1
+            }
+            .None => return
+        }
+    }
+}
+
+priv fn bl_take(mut slot: Neighborhood) -> Neighborhood {
+    let nb = std.mem.replace(mut slot, neighborhood_new())
+    nb_clear(mut nb)
+    nb
+}
+
+priv fn bl_splice_parent(mut p: Pager, parent: PageId, pn: Node, lo: u32, hi: u32, kind: NodeKind,
+                    pending: Option<PendingDivider>, divider: std.bytes.Bytes, src: Neighborhood,
+                    pages: [PageId], mut next: Neighborhood) needs { std.sys.Fs } fails { Error } {
+    if pending is .None { nb_load_run(mut p, parent, pn, 0, lo, mut next, .None)? }
+    else { for k in 0..lo { bl_parent_cell(mut p, parent, pn, k, pending, divider, mut next, .None)? } }
+    for t in 0..pages.len - 1 { bl_divider(src, t, kind, pages[t], mut next)? }
+    let tail = pages[pages.len - 1]
+    if pending is .None { nb_load_run(mut p, parent, pn, hi, pn.count, mut next, .Some(tail))? }
+    else {
+        for k in hi..pn.count { bl_parent_cell(mut p, parent, pn, k, pending, divider, mut next, if k == hi { .Some(tail) } else { .None })? }
+    }
+    next.right = if hi == pn.count { .Some(tail) } else { pn.right }
+}
+
+/// Pure overflow with no pending divider: split tmp.group directly into two
+/// pages without gathering siblings, or return .None for bl_neighbors.
+priv fn bl_split_overflow(mut p: Pager, spec: TreeSpec, d: u64, kind: NodeKind, mut tmp: TreeWork) -> Option<NodeKind> needs { std.sys.Fs } fails { Error } {
+    let (parent, c) = (tmp.path[d - 1].page, tmp.path[d - 1].child)
+    let pn = tr_node(mut p, spec, .Current, parent)?
+    if c > pn.count || (pn.count == 0 && d - 1 != 0) { fail Error.Corrupt }
+    partition(mut tmp.group, kind, p.pool.geometry.usable.to_u32(), .Child)?
+    if tmp.group.cuts.len() != 2 { return .None }
+    let p0 = tr_child(mut p, .Current, parent, pn, c)?
+    let grant = allocate_page(mut p, .Node(spec.id))?
+    let p1 = detached_page(grant)
+    attach_page(mut p, move grant, parent, c + 1)?
+    bl_write(mut p, p0, kind, .Child, tmp.group, 0, mut tmp.out)?
+    bl_write(mut p, p1, kind, .Child, tmp.group, 1, mut tmp.out)?
+    tmp.gather.pages.clear(); tmp.gather.pages.push(p0); tmp.gather.pages.push(p1)
+    let next = bl_take(mut tmp.next)
+    bl_splice_parent(mut p, parent, pn, c, c, kind, .None, tmp.divider, tmp.group, tmp.gather.pages.view_of(), mut next)?
+    tmp.next = std.mem.replace(mut tmp.group, move next)
+    .Some(pn.kind)
+}
+
+/// Load path[d] into group, substituting the pending divider at its slot.
+priv fn bl_reload(mut p: Pager, spec: TreeSpec, d: u64, mut tmp: TreeWork) -> NodeKind needs { std.sys.Fs } fails { Error } {
+    let .Some(pd) = tmp.pending_replace else { fail Error.Corrupt }
+    if pd.depth.to_u64() != d { fail Error.Corrupt }
+    nb_clear(mut tmp.group)
+    let n = nb_load(mut p, spec, tmp.path[d].page, mut tmp.group, mut tmp.check)?
+    let slot = pd.slot.raw.to_u64()
+    if slot >= tmp.group.cells.len() { fail Error.Corrupt }
+    let left = tmp.group.cells[slot].left
+    nb_replace(mut tmp.group, slot, tmp.divider.view_span(pd.span), left, .None)?
+    tmp.pending_replace = .None
+    n.kind
+}
+
+/// Append parent cell k, substituting the pending divider when it sits at k.
+priv fn bl_parent_cell(mut p: Pager, id: PageId, n: Node, k: u32, pending: Option<PendingDivider>, divider: std.bytes.Bytes, mut nb: Neighborhood, left: Option<PageId>) needs { std.sys.Fs } fails { Error } {
+    if pending is .Some(pd) {
+        if pd.slot.raw == k {
+            let (cell, _) = tr_cell(mut p, .Current, id, n, k)?
+            let link = if left is .Some { left } else { cell.left }
+            nb_push(mut nb, divider.view_span(pd.span), link, .None)?
+            return
+        }
+    }
+    nb_load_cell(mut p, id, n, k, mut nb, left)?
+}
+
+/// Rebalance path[d] with up to two nearest siblings of the same parent and
+/// splice the result into the parent's logical content, which is left in
+/// tmp.group. Returns the parent's kind, or .None when the pass is complete.
+priv fn bl_neighbors(mut p: Pager, spec: TreeSpec, d: u64, kind: NodeKind, mut tmp: TreeWork) -> Option<NodeKind> needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let u = g.usable
+    let parent = tmp.path[d - 1].page
+    let c = tmp.path[d - 1].child
+    let pn = tr_node(mut p, spec, .Current, parent)?
+    let pending: Option<PendingDivider> = match tmp.pending_replace {
+        .Some(pd) => if pd.depth.to_u64() == d - 1 { .Some(pd) } else { .None }
+        .None => .None
+    }
+    if c > pn.count { fail Error.Corrupt }
+    if pn.count == 0 {
+        // A single child below the root is handled at the root.
+        if d - 1 != 0 || pending is .Some { fail Error.Corrupt }
+        let site: NodeSite = .Root(parent)
+        if bl_used(tmp.group, kind) <= node_capacity(kind, u, site)? {
+            bl_single(mut tmp.group)
+            bl_write(mut p, parent, kind, site, tmp.group, 0, mut tmp.out)?
+            let pos = Place { page: parent, slot: CellId { raw: 0 }, side: .At, height: 1, revision: p.mutation }
+            let gone = take_edge(mut p, spec, pos, tmp.path[d].page)?
+            free_page(mut p, move gone)?
+            return .None
+        }
+    }
+    let lo: u32 = if pn.count == 0 || c == 0 { 0 } else if c == pn.count { if c >= 2 { c - 2 } else { 0 } } else { c - 1 }
+    let hi: u32 = if pn.count == 0 { 0 } else if c == 0 { std.num.min(2u32, pn.count) } else if c == pn.count { c } else { c + 1 }
+    let gather = bl_take(mut tmp.gather)
+    let last_right: Option<PageId> = .None
+    for j in lo..hi + 1 {
+        let page = tr_child(mut p, .Current, parent, pn, j)?
+        gather.pages.push(page)
+        let right: Option<PageId> = if j == c {
+            nb_append(mut gather, tmp.group)?
+            tmp.group.right
+        } else {
+            let sn = nb_load(mut p, spec, page, mut gather, mut tmp.check)?
+            if sn.kind != kind { fail Error.Corrupt }
+            sn.right
+        }
+        last_right = right
+        if j < hi {
+            match kind {
+                .TableLeaf => ()
+                .IndexLeaf => {
+                    let before = gather.cells.len()
+                    bl_parent_cell(mut p, parent, pn, j, pending, tmp.divider, mut gather, .None)?
+                    gather.cells[before].left = .None
+                }
+                .TableBranch | .IndexBranch => {
+                    if right is .None { fail Error.Corrupt }
+                    bl_parent_cell(mut p, parent, pn, j, pending, tmp.divider, mut gather, right)?
+                }
+            }
+        }
+    }
+    gather.right = if bl_branch(kind) { last_right } else { .None }
+    partition(mut gather, kind, u.to_u32(), .Child)?
+    let m = gather.cuts.len()
+    let old = (hi - lo + 1).to_u64()
+    tmp.group.pages.clear()
+    for t in 0..m {
+        if t < old { tmp.group.pages.push(gather.pages[t]) } else {
+            let grant = allocate_page(mut p, .Node(spec.id))?
+            let id = detached_page(grant)
+            attach_page(mut p, move grant, parent, (lo.to_u64() + t).to_u32())?
+            tmp.group.pages.push(id)
+        }
+    }
+    for t in 0..m { bl_write(mut p, tmp.group.pages[t], kind, .Child, gather, t.to_u32(), mut tmp.out)? }
+    let next = bl_take(mut tmp.next)
+    bl_splice_parent(mut p, parent, pn, lo, hi, kind, pending, tmp.divider, gather, tmp.group.pages.view_of(), mut next)?
+    for t in m..old {
+        let pos = Place { page: parent, slot: CellId { raw: lo }, side: .At, height: 1, revision: p.mutation }
+        let gone = take_edge(mut p, spec, pos, gather.pages[t])?
+        free_page(mut p, move gone)?
+    }
+    if pending is .Some { tmp.pending_replace = .None }
+    tmp.gather = move gather
+    tmp.next = std.mem.replace(mut tmp.group, move next)
+    .Some(pn.kind)
+}
+
+/// The fixed root: write it if it fits; collapse a one-child branch when the
+/// child fits the root; otherwise form legal lower pages and write the new top
+/// at the same address. Page 1 alone may keep a zero-cell 0x05 top.
+priv fn bl_root(mut p: Pager, spec: TreeSpec, kind: NodeKind, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let root = spec.root
+    let u = p.pool.geometry.usable
+    let site: NodeSite = .Root(root)
+    let k = kind
+    // bl_reload or bl_neighbors substitutes a pending divider before its depth is reached.
+    if tmp.pending_replace is .Some { fail Error.Corrupt }
+    for _round in 0..MAX_BTREE_DEPTH {
+        let n = tmp.group.cells.len()
+        if bl_branch(k) && n == 0 {
+            let .Some(child) = tmp.group.right else { fail Error.Corrupt }
+            let below = bl_take(mut tmp.next)
+            defer { tmp.next = move below }
+            let cn = nb_load(mut p, spec, child, mut below, mut tmp.check)?
+            if bl_used(below, cn.kind) <= node_capacity(cn.kind, u, site)? {
+                bl_single(mut below)
+                bl_write(mut p, root, cn.kind, site, below, 0, mut tmp.out)?
+                let pos = Place { page: root, slot: CellId { raw: 0 }, side: .At, height: 1, revision: p.mutation }
+                let gone = take_edge(mut p, spec, pos, child)?
+                free_page(mut p, move gone)?
+                return
+            }
+            if root.raw != 1 || !(k is .TableBranch) { fail Error.Corrupt }
+            bl_single(mut tmp.group)
+            bl_write(mut p, root, k, site, tmp.group, 0, mut tmp.out)?
+            return
+        }
+        if bl_used(tmp.group, k) <= node_capacity(k, u, site)? {
+            bl_single(mut tmp.group)
+            bl_write(mut p, root, k, site, tmp.group, 0, mut tmp.out)?
+            return
+        }
+        partition(mut tmp.group, k, u.to_u32(), .Child)?
+        let m = tmp.group.cuts.len()
+        tmp.gather.pages.clear()
+        for t in 0..m {
+            let grant = allocate_page(mut p, .Node(spec.id))?
+            let id = detached_page(grant)
+            attach_page(mut p, move grant, root, t.to_u32())?
+            tmp.gather.pages.push(id)
+        }
+        for t in 0..m { bl_write(mut p, tmp.gather.pages[t], k, .Child, tmp.group, t.to_u32(), mut tmp.out)? }
+        let top = bl_take(mut tmp.next)
+        for t in 0..m - 1 { bl_divider(tmp.group, t, k, tmp.gather.pages[t], mut top)? }
+        top.right = .Some(tmp.gather.pages[m - 1])
+        tmp.next = std.mem.replace(mut tmp.group, move top)
+        k = bl_parent_kind(k)
+    }
+    fail Error.Corrupt
+}

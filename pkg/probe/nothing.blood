@@ -1,0 +1,4 @@
+/// A program without a database.
+namespace probe.nothing
+
+pub fn main() -> u8 needs { std.sys.Host } { std.sys.Stdio.eprintln(std.sys.Env.arg(0) ?? ""); 0 }

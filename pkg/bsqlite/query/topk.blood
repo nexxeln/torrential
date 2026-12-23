@@ -1,0 +1,963 @@
+namespace bsqlite
+
+// An ordered scan for single-table `ORDER BY` over stored columns and the rowid.
+// With `LIMIT k`, a fixed-size max-heap keeps the `k + offset` best rowids and
+// fetches only the winners at the end: a row that loses the heap comparison
+// never copies its key bytes or evaluates its projection. TEXT/BLOB keys longer
+// than 8 bytes live in one compacting `Bytes` arena alongside an inline 8-byte
+// normalized prefix. With no LIMIT, flat `OrderRows` stores every row once in
+// scan order and sorts lightweight slots by integer or inline-prefix keys.
+//
+// Both walk borrowed leaves through `local_scan`. Any overflowing record, or a
+// non-numeric value encountered on an integer-affinity specialized scan, hands
+// the statement to the generic path before one byte of output. Comparators
+// reproduce `order_cmp` exactly: NULL placement, DESC flipping, SQLite storage
+// class order, exact int/real comparison, collations, and scan-order tiebreaks.
+
+/// The largest LIMIT + OFFSET this path will hold. Past it the generic sort already
+/// owns an equivalent number of rows, so the fixed heap would only duplicate its cost.
+priv const FAST_TOPK_MAX: u64 = 4096
+
+/// The most ORDER BY terms the fixed heap carries. More keys belong to the boxed
+/// sorter, whose per-row keys can grow with the query rather than the slot table.
+priv const FAST_TOPK_KEYS: u64 = 8
+
+/// One ORDER BY term reduced to a local column. `real` is the declared REAL
+/// affinity `read_col` applies to an integer serial, so an integer on disk
+/// compares as the REAL value the engine would print. `proj_idx` names the
+/// matching projected column in an unbounded `OrderRows` scan, or `-1`.
+@derive(Copy)
+priv struct FastTerm {
+    priv col: LocalCol,
+    priv real: bool,
+    priv desc: bool,
+    priv nulls: NullPlacement,
+    priv coll: Collation,
+    priv proj_idx: i32,
+}
+
+/// Compact sort key for bounded top-K. `word` carries raw `i64` bits for INT,
+/// `f64` bits for REAL, or the big-endian 8-byte normalized prefix for TEXT and
+/// BLOB. `len` is the effective comparison length (after collation trimming such
+/// as `RTRIM`), while `raw_len` records the original payload byte length for
+/// `MAX_RETAINED` accounting. When `len > 8`, `off..off + len` points into the
+/// current leaf payload while `in_payload` is true, and into `FastHeap.arena`
+/// once admitted.
+@derive(Copy)
+priv struct FastKey {
+    priv tag: u8,
+    priv in_payload: bool,
+    priv off: u32,
+    priv len: u32,
+    priv raw_len: u32,
+    priv word: u64,
+}
+
+/// A max-heap over fixed rows, plus one candidate slot at `cap`. `keys` holds
+/// `cap + 1` rows of `k` keys each; `arena` holds long admitted TEXT/BLOB keys
+/// (`live_bytes` live) and compacts whenever dead bytes exceed live bytes.
+/// `orig_key_bytes` sums original payload lengths of admitted TEXT/BLOB keys,
+/// including inline and trimmed bytes, matching generic retention accounting.
+priv struct FastHeap {
+    priv keys: Vec<FastKey>,
+    priv rowids: Vec<i64>,
+    priv ords: Vec<u64>,
+    priv arena: std.bytes.Bytes,
+    priv live_bytes: u64,
+    priv orig_key_bytes: u64,
+    priv retained: u64,
+    priv cap: u64,
+    priv k: u64,
+    priv len: u64,
+}
+
+priv fn fast_heap_new(cap: u64, k: u64) -> FastHeap {
+    if cap == 0 {
+        return FastHeap {
+            keys: [], rowids: [], ords: [], arena: std.bytes.Bytes.new(),
+            live_bytes: 0, orig_key_bytes: 0, retained: 0, cap: 0, k, len: 0,
+        }
+    }
+    let total = (cap + 1) * k
+    let keys: Vec<FastKey> = Vec.with_capacity(total)
+    let blank = FastKey { tag: KEY_NULL, in_payload: false, off: 0, len: 0, raw_len: 0, word: 0 }
+    for _ in 0..total { keys.push(blank) }
+    let rowids: Vec<i64> = Vec.with_capacity(cap + 1)
+    let ords: Vec<u64> = Vec.with_capacity(cap + 1)
+    for _ in 0..(cap + 1) {
+        rowids.push(0)
+        ords.push(0)
+    }
+    FastHeap {
+        keys, rowids, ords, arena: std.bytes.Bytes.new(),
+        live_bytes: 0, orig_key_bytes: 0, retained: 0, cap, k, len: 0,
+    }
+}
+
+@inline
+priv fn fast_heap_copy_row(mut h: FastHeap, from: u64, to: u64) {
+    for t in 0..h.k { h.keys[to * h.k + t] = h.keys[from * h.k + t] }
+    h.rowids[to] = h.rowids[from]
+    h.ords[to] = h.ords[from]
+}
+
+@inline
+priv fn FastHeap.swap_rows(mut h: FastHeap, a: u64, b: u64) {
+    for t in 0..h.k {
+        let tmp: FastKey = h.keys[a * h.k + t]
+        h.keys[a * h.k + t] = h.keys[b * h.k + t]
+        h.keys[b * h.k + t] = tmp
+    }
+    let rid: i64 = h.rowids[a]
+    h.rowids[a] = h.rowids[b]
+    h.rowids[b] = rid
+    let ord: u64 = h.ords[a]
+    h.ords[a] = h.ords[b]
+    h.ords[b] = ord
+}
+
+@inline
+priv fn fast_key_bytes_cmp(a: FastKey, b: FastKey, coll: Collation, arena: [u8], payload: [u8]) -> Ordering {
+    if a.word != b.word { return if a.word < b.word { .Less } else { .Greater } }
+    if a.len <= 8 && b.len <= 8 { return a.len.cmp(b.len) }
+    if a.len <= 8 { return .Less }
+    if b.len <= 8 { return .Greater }
+    if coll is .NoCase && has_zero_byte(a.word) { return a.len.cmp(b.len) }
+    let sa = if a.in_payload { payload[a.off.to_u64()..(a.off.to_u64() + a.len.to_u64())] }
+             else { arena[a.off.to_u64()..(a.off.to_u64() + a.len.to_u64())] }
+    let sb = if b.in_payload { payload[b.off.to_u64()..(b.off.to_u64() + b.len.to_u64())] }
+             else { arena[b.off.to_u64()..(b.off.to_u64() + b.len.to_u64())] }
+    if coll is .NoCase { compare_nocase_from8(sa, sb) } else { bytes_cmp_after8(sa, sb) }
+}
+
+priv fn fast_key_cmp(a: FastKey, b: FastKey, coll: Collation, arena: [u8], payload: [u8]) -> Ordering {
+    if a.tag == KEY_INT && b.tag == KEY_INT { return a.word.to_i64().cmp(b.word.to_i64()) }
+    if a.tag == KEY_TEXT && b.tag == KEY_TEXT { return fast_key_bytes_cmp(a, b, coll, arena, payload) }
+    if a.tag == KEY_BLOB && b.tag == KEY_BLOB { return fast_key_bytes_cmp(a, b, .Binary, arena, payload) }
+    if (a.tag == KEY_INT || a.tag == KEY_REAL) && (b.tag == KEY_INT || b.tag == KEY_REAL) {
+        return compare_num_tags(a.tag, a.word, b.tag, b.word)
+    }
+    key_class(a.tag).cmp(key_class(b.tag))
+}
+
+@inline
+priv fn fast_cmp_num(h: FastHeap, terms: [FastTerm], a: u64, b: u64) -> Ordering {
+    let t: u64 = 0
+    while t < h.k {
+        let o: FastTerm = terms[t]
+        let x: FastKey = h.keys[a * h.k + t]
+        let y: FastKey = h.keys[b * h.k + t]
+        if x.tag == KEY_INT && y.tag == KEY_INT {
+            if x.word != y.word { return apply_dir(o.desc, x.word.to_i64().cmp(y.word.to_i64())) }
+            t += 1
+            continue
+        }
+        if order_nulls(o.nulls, o.desc, if x.tag == KEY_NULL { if y.tag == KEY_NULL { .Both } else { .Left } } else if y.tag == KEY_NULL { .Right } else { .Neither }) is .Some(nord) {
+            if !(nord is .Equal) { return nord }
+            t += 1
+            continue
+        }
+        let ord = apply_dir(o.desc, compare_num_tags(x.tag, x.word, y.tag, y.word))
+        if !(ord is .Equal) { return ord }
+        t += 1
+    }
+    h.ords[a].cmp(h.ords[b])
+}
+
+/// The total order between two heap rows: the bound ORDER BY, then input order.
+@inline
+priv fn fast_cmp(h: FastHeap, terms: [FastTerm], payload: [u8], a: u64, b: u64) -> Ordering {
+    let arena = h.arena.view_of()
+    let t: u64 = 0
+    while t < h.k {
+        let o: FastTerm = terms[t]
+        let x: FastKey = h.keys[a * h.k + t]
+        let y: FastKey = h.keys[b * h.k + t]
+        if order_nulls(o.nulls, o.desc, if x.tag == KEY_NULL { if y.tag == KEY_NULL { .Both } else { .Left } } else if y.tag == KEY_NULL { .Right } else { .Neither }) is .Some(nord) {
+            if !(nord is .Equal) { return nord }
+            t += 1
+            continue
+        }
+        let ord: Ordering = apply_dir(o.desc, fast_key_cmp(x, y, o.coll, arena, payload))
+        if !(ord is .Equal) { return ord }
+        t += 1
+    }
+    h.ords[a].cmp(h.ords[b])
+}
+
+priv fn FastHeap.sift_up_num(mut h: FastHeap, terms: [FastTerm], start: u64) {
+    let child: u64 = start
+    while child != 0 {
+        let parent: u64 = (child - 1) / 2
+        if !(fast_cmp_num(h, terms, parent, child) is .Less) { break }
+        h.swap_rows(parent, child)
+        child = parent
+    }
+}
+
+priv fn FastHeap.sift_down_num(mut h: FastHeap, terms: [FastTerm], at: u64, end: u64) {
+    let node: u64 = at
+    while node * 2 + 1 < end {
+        let child: u64 = node * 2 + 1
+        if child + 1 < end && fast_cmp_num(h, terms, child, child + 1) is .Less { child += 1 }
+        if !(fast_cmp_num(h, terms, node, child) is .Less) { break }
+        h.swap_rows(node, child)
+        node = child
+    }
+}
+
+priv fn FastHeap.sift_up(mut h: FastHeap, terms: [FastTerm], start: u64) {
+    let child: u64 = start
+    while child != 0 {
+        let parent: u64 = (child - 1) / 2
+        if !(fast_cmp(h, terms, b"", parent, child) is .Less) { break }
+        h.swap_rows(parent, child)
+        child = parent
+    }
+}
+
+priv fn FastHeap.sift_down(mut h: FastHeap, terms: [FastTerm], at: u64, end: u64) {
+    let node: u64 = at
+    while node * 2 + 1 < end {
+        let child: u64 = node * 2 + 1
+        if child + 1 < end && fast_cmp(h, terms, b"", child, child + 1) is .Less { child += 1 }
+        if !(fast_cmp(h, terms, b"", node, child) is .Less) { break }
+        h.swap_rows(node, child)
+        node = child
+    }
+}
+
+/// Move any `len > 8` TEXT/BLOB keys in the candidate slot `cap` from `payload`
+/// into `h.arena`, checking `MAX_RETAINED` before mutating state and compacting
+/// `h.arena` when dead bytes from prior evictions exceed live bytes.
+priv fn fast_heap_intern_candidate(mut h: FastHeap, payload: [u8], evict_root: bool) fails { Error } {
+    let add_bytes = 0u64
+    let add_orig = 0u64
+    let base = h.cap * h.k
+    for t in 0..h.k {
+        let fk = h.keys[base + t]
+        if fk.tag == KEY_TEXT || fk.tag == KEY_BLOB {
+            let raw = fk.raw_len.to_u64()
+            if raw > MAX_RETAINED - add_orig { fail Error.ResourceLimit }
+            add_orig += raw
+            if fk.len > 8 {
+                add_bytes += fk.len.to_u64()
+            }
+        }
+    }
+    let evict_bytes = 0u64
+    let evict_orig = 0u64
+    if evict_root {
+        for t in 0..h.k {
+            let fk = h.keys[t]
+            if fk.tag == KEY_TEXT || fk.tag == KEY_BLOB {
+                evict_orig += fk.raw_len.to_u64()
+                if fk.len > 8 {
+                    evict_bytes += fk.len.to_u64()
+                }
+            }
+        }
+    }
+    let row_fixed = 80u64 + h.k * 32u64
+    let kept_retained = if evict_root { h.retained - (row_fixed + evict_orig) } else { h.retained }
+    if row_fixed > MAX_RETAINED - add_orig { fail Error.ResourceLimit }
+    let add_charge = row_fixed + add_orig
+    if add_charge > MAX_RETAINED - kept_retained { fail Error.ResourceLimit }
+    let new_live = h.live_bytes - evict_bytes + add_bytes
+    let new_orig = h.orig_key_bytes - evict_orig + add_orig
+    if add_bytes > 0 {
+        if add_bytes > MAX_RETAINED - h.arena.len() || h.arena.len() + add_bytes > new_live * 2 + 4096 {
+            let next = std.bytes.Bytes.with_capacity(new_live)
+            let start_row = if evict_root { 1u64 } else { 0u64 }
+            for r in start_row..h.len {
+                for t in 0..h.k {
+                    let ki = r * h.k + t
+                    let fk = h.keys[ki]
+                    if (fk.tag == KEY_TEXT || fk.tag == KEY_BLOB) && fk.len > 8 {
+                        let new_off = next.len().to_u32()
+                        next.push_bytes(h.arena.view_range(fk.off.to_u64(), fk.off.to_u64() + fk.len.to_u64()))
+                        h.keys[ki].off = new_off
+                    }
+                }
+            }
+            h.arena = move next
+        }
+        for t in 0..h.k {
+            let ki = base + t
+            let fk = h.keys[ki]
+            if fk.tag == KEY_TEXT || fk.tag == KEY_BLOB {
+                if fk.len > 8 {
+                    let new_off = h.arena.len().to_u32()
+                    h.arena.push_bytes(payload[fk.off.to_u64()..(fk.off.to_u64() + fk.len.to_u64())])
+                    h.keys[ki].off = new_off
+                } else {
+                    h.keys[ki].off = 0
+                }
+                h.keys[ki].in_payload = false
+            }
+        }
+    } else {
+        for t in 0..h.k {
+            let ki = base + t
+            if h.keys[ki].in_payload {
+                h.keys[ki].off = 0
+                h.keys[ki].in_payload = false
+            }
+        }
+    }
+    h.live_bytes = new_live
+    h.orig_key_bytes = new_orig
+    h.retained = kept_retained + add_charge
+}
+
+/// Admits a numeric-only candidate in slot `cap`, never allocating or failing.
+@inline
+priv fn FastHeap.offer_num(mut h: FastHeap, terms: [FastTerm], rowid: i64, ord: u64) {
+    h.rowids[h.cap] = rowid
+    h.ords[h.cap] = ord
+    if h.len < h.cap {
+        fast_heap_copy_row(mut h, h.cap, h.len)
+        h.sift_up_num(terms, h.len)
+        h.len += 1
+        return
+    }
+    if fast_cmp_num(h, terms, h.cap, 0) is .Less {
+        fast_heap_copy_row(mut h, h.cap, 0)
+        h.sift_down_num(terms, 0, h.len)
+    }
+}
+
+/// Admits the candidate in slot `cap`, replacing the root only when it sorts earlier.
+priv fn FastHeap.offer_any(mut h: FastHeap, terms: [FastTerm], payload: [u8], rowid: i64, ord: u64) fails { Error } {
+    h.rowids[h.cap] = rowid
+    h.ords[h.cap] = ord
+    if h.len < h.cap {
+        fast_heap_intern_candidate(mut h, payload, false)?
+        fast_heap_copy_row(mut h, h.cap, h.len)
+        h.sift_up(terms, h.len)
+        h.len += 1
+        return
+    }
+    if fast_cmp(h, terms, payload, h.cap, 0) is .Less {
+        fast_heap_intern_candidate(mut h, payload, true)?
+        fast_heap_copy_row(mut h, h.cap, 0)
+        h.sift_down(terms, 0, h.len)
+    }
+}
+
+/// A max-heap empties into ascending order by moving its root past the shrinking end.
+priv fn FastHeap.sort_asc(mut h: FastHeap, terms: [FastTerm], int_only: bool) {
+    let end: u64 = h.len
+    while end > 1 {
+        h.swap_rows(0, end - 1)
+        end -= 1
+        if int_only { h.sift_down_num(terms, 0, end) } else { h.sift_down(terms, 0, end) }
+    }
+}
+
+/// Numeric-only key decode for integer-affinity scans; returns `.None` for TEXT or BLOB.
+@inline
+priv fn fast_key_num(f: LocalFields, payload: [u8], rowid: i64, term: FastTerm) -> Option<FastKey> fails { Error } {
+    let real: f64 = match f.num(payload, rowid, term.col) {
+        .Int(i) => if term.real { i.to_f64() } else { return .Some(FastKey { tag: KEY_INT, in_payload: false, off: 0, len: 0, raw_len: 0, word: i.to_u64() }) },
+        .Null => return .Some(FastKey { tag: KEY_NULL, in_payload: false, off: 0, len: 0, raw_len: 0, word: 0 }),
+        .Other => match f.val(payload, rowid, term.col, .None)? {
+            .Real(x) => x,
+            .Null => return .Some(FastKey { tag: KEY_NULL, in_payload: false, off: 0, len: 0, raw_len: 0, word: 0 }),
+            _ => return .None,
+        },
+    }
+    .Some(FastKey { tag: KEY_REAL, in_payload: false, off: 0, len: 0, raw_len: 0, word: real.to_bits() })
+}
+
+/// Full storage-class key decode for `term`, keeping `len > 8` TEXT/BLOB slices
+/// borrowed from `payload` until `fast_heap_intern_candidate` admits the row.
+@inline
+priv fn fast_key_any(f: LocalFields, payload: [u8], rowid: i64, term: FastTerm) -> FastKey fails { Error } {
+    let aff = if term.real { Affinity.Real } else { Affinity.None }
+    match f.val(payload, rowid, term.col, aff)? {
+        .Null => FastKey { tag: KEY_NULL, in_payload: false, off: 0, len: 0, raw_len: 0, word: 0 },
+        .Int(i) => FastKey { tag: KEY_INT, in_payload: false, off: 0, len: 0, raw_len: 0, word: i.to_u64() },
+        .Real(x) => FastKey { tag: KEY_REAL, in_payload: false, off: 0, len: 0, raw_len: 0, word: x.to_bits() },
+        .Text { off, len } => {
+            let slice = payload[off.to_u64()..(off.to_u64() + len.to_u64())]
+            let (pref, eff) = text_prefix_be(slice, term.coll)
+            FastKey { tag: KEY_TEXT, in_payload: true, off, len: eff.to_u32(), raw_len: len, word: pref }
+        }
+        .Blob { off, len } => {
+            let slice = payload[off.to_u64()..(off.to_u64() + len.to_u64())]
+            let pref = bytes_prefix_be(slice, slice.len)
+            FastKey { tag: KEY_BLOB, in_payload: true, off, len, raw_len: len, word: pref }
+        }
+        _ => FastKey { tag: KEY_NULL, in_payload: false, off: 0, len: 0, raw_len: 0, word: 0 },
+    }
+}
+
+@inline
+priv fn scalar_slot(term: FastTerm, tag: u8, prefix: u64, ord: u64) -> IntSortSlot {
+    let rank = class_rank_of(tag, term.nulls, term.desc)
+    let sort_key = if term.desc && tag != KEY_NULL { prefix ^ std.u64.MAX } else { prefix }
+    IntSortSlot { sort_key, ord, idx: ord.to_u32(), null_rank: rank }
+}
+
+priv fn fast_col_safe(t: TableRef, ci: u32) -> bool {
+    if ci == ROWID_COL || is_rowid_col(t, ci) { return true }
+    let idx: u64 = ci.to_u64()
+    if idx >= t.cols.len { return false }
+    let col: ColSpec = t.cols[idx]
+    !col.generated_virtual && col.slot >= 0 && !(col.dflt is .Unsupported)
+}
+
+/// Accepts only projection expressions guaranteed not to raise a runtime
+/// evaluation error on evicted rows (plain stored/rowid columns, literals,
+/// aliases, and infallible boolean/null wrappers). Function calls (e.g.
+/// `abs(INT64_MIN)`), virtual generated columns, arithmetic, concat, JSON,
+/// `LIKE`, casts, and subqueries fail closed to the generic path.
+priv fn fast_proj_safe(q: Query, t: TableRef, e: ExprId) -> bool {
+    match q.exprs[e.raw].kind {
+        .Lit(_) | .Truth(_) | .Rowid => true
+        .Col(ci) => fast_col_safe(t, ci)
+        .CmpCol(x) => fast_col_safe(t, x.col)
+        .Alias(inner) | .Positive(inner) | .Not(inner) => fast_proj_safe(q, t, inner)
+        .IsNull(x) => fast_proj_safe(q, t, x.operand)
+        .And(a, b) | .Or(a, b) => fast_proj_safe(q, t, a) && fast_proj_safe(q, t, b)
+        _ => false
+    }
+}
+
+/// Whether the bound query is a single-table order: no distinct, no grouping,
+/// no compound arm, no forced index, and every projection infallible.
+priv fn fast_topk_eligible(q: Query, t: TableRef) -> bool {
+    if q.order.len() == 0 || q.order.len() > FAST_TOPK_KEYS || q.distinct || q.has_agg || has_win_syntax(q) { return false }
+    if q.having is .Some { return false }
+    if q.arms.len() > 0 || q.sources.len() != 1 || q.value_rows.len() > 0 { return false }
+    if q.sources[0].hint is .Force { return false }
+    if t.root == 0 || t.without_rowid { return false }
+    for col in q.cols {
+        if !fast_proj_safe(q, t, col.expr) { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum FastWalkMode { IntOnly, General }
+
+/// The local shape of an ordered scan: its keys, its filter, and for an
+/// unbounded order the bare columns each row owns.
+priv struct TopkPlan {
+    priv terms: Vec<FastTerm>,
+    priv filter: LocalFilter,
+    priv need: u64,
+    priv cols: Vec<(LocalCol, Affinity)> = [],
+    priv mode: FastWalkMode = .IntOnly,
+}
+
+/// One compact projected cell in an unbounded ordered scan. `KEY_NULL` has
+/// `len = 0, data = 0`; `KEY_INT` stores `i64.to_u64()` in `data`;
+/// `KEY_REAL` stores `f64.to_bits()` in `data`; `KEY_TEXT` and
+/// `KEY_BLOB` store `len` bytes at `OrderRows.arena[data..(data + len)]`
+/// with `len <= MAX_RETAINED < std.u32.MAX`, always appended and truncated in
+/// lockstep with `OrderRows.vals`.
+@derive(Copy)
+priv struct OrderCell {
+    priv tag: u8,
+    priv len: u32,
+    priv data: u64,
+}
+
+/// Every row of an unbounded order packed row-major in `vals` (`width` entries
+/// per row) in scan order, with its sort slot. `pos..end` selects sorted slots.
+/// Text and blob bytes live in one contiguous `arena`.
+priv struct OrderRows {
+    priv vals: Vec<OrderCell> = [],
+    priv arena: Vec<u8> = [],
+    priv slots: Vec<IntSortSlot> = [],
+    priv width: u64 = 0,
+    priv pos: u64 = 0,
+    priv end: u64 = 0,
+    priv retained: u64 = 0,
+}
+
+priv fn order_cell_slice(c: OrderCell, arena: [u8]) -> [u8] {
+    if c.tag == KEY_TEXT || c.tag == KEY_BLOB {
+        return arena[c.data..(c.data + c.len.to_u64())]
+    }
+    b""
+}
+
+priv fn order_cell_extra_bytes(c: OrderCell) -> u64 {
+    if c.tag == KEY_TEXT || c.tag == KEY_BLOB { c.len.to_u64() } else { 0u64 }
+}
+
+priv fn order_cell_is_null(c: OrderCell) -> bool {
+    c.tag == KEY_NULL || (c.tag == KEY_REAL && std.f64.is_nan(std.f64.from_bits(c.data)))
+}
+
+priv fn order_cell_to_owned(c: OrderCell, arena: [u8]) -> OwnedVal {
+    if c.tag == KEY_NULL { return .Null }
+    if c.tag == KEY_INT { return .Int(c.data.to_i64()) }
+    if c.tag == KEY_REAL { return .Real(std.f64.from_bits(c.data)) }
+    let n = c.len.to_u64()
+    let v: Vec<u8> = Vec.with_capacity(n)
+    if n > 0 { v.push_bytes(arena[c.data..(c.data + n)]) }
+    if c.tag == KEY_TEXT { .Text(move v) } else { .Blob(move v) }
+}
+
+priv fn order_cell_ref(c: OrderCell, which: BytesIn) -> Val {
+    if c.tag == KEY_NULL { return .Null }
+    if c.tag == KEY_INT { return .Int(c.data.to_i64()) }
+    if c.tag == KEY_REAL { return number_result(std.f64.from_bits(c.data)) }
+    byte_value(c.tag == KEY_TEXT, 0u32, c.len, which)
+}
+
+priv fn order_cell_chunk40(c: OrderCell, arena: [u8], coll: Collation, depth: u64) -> (u64, u64) {
+    if c.tag == KEY_TEXT { return bytes_chunk40(order_cell_slice(c, arena), coll, depth) }
+    if c.tag == KEY_BLOB { return bytes_chunk40(order_cell_slice(c, arena), .Binary, depth) }
+    (0u64, 0u64)
+}
+
+/// Compare two order cells, mirroring `compare_owned`.
+priv fn compare_order_cell(a: OrderCell, b: OrderCell, arena: [u8], coll: Collation) -> Ordering {
+    let left: Val = order_cell_ref(a, .Row)
+    let right: Val = order_cell_ref(b, .Literals)
+    let av: [u8] = order_cell_slice(a, arena)
+    let bv: [u8] = order_cell_slice(b, arena)
+    let buf: Buf = Buf { row: av, lits: bv, agg: b"" }
+    if is_text(left) && is_text(right) { return compare_text(buf.row, buf.lits, coll) }
+    sort_cmp(left, right, buf)
+}
+
+/// Compare two non-NULL, non-NaN order cells whose raw 8-byte prefixes are `pa` and `pb`.
+priv fn compare_order_cell_with_prefix(a: OrderCell, b: OrderCell, arena: [u8], coll: Collation, pa: u64, pb: u64) -> Ordering {
+    if a.tag == KEY_TEXT && b.tag == KEY_TEXT {
+        return compare_text_fast(order_cell_slice(a, arena), order_cell_slice(b, arena), coll, pa, pb)
+    }
+    if a.tag == KEY_BLOB && b.tag == KEY_BLOB {
+        return compare_text_fast(order_cell_slice(a, arena), order_cell_slice(b, arena), .Binary, pa, pb)
+    }
+    if (a.tag == KEY_INT || a.tag == KEY_REAL) && (b.tag == KEY_INT || b.tag == KEY_REAL) {
+        return compare_num_tags(a.tag, a.data, b.tag, b.data)
+    }
+    compare_order_cell(a, b, arena, coll)
+}
+
+priv fn compare_order_cell_term(nulls: NullPlacement, desc: bool, coll: Collation, x: OrderCell, y: OrderCell, arena: [u8]) -> Ordering {
+    if x.tag == KEY_INT && y.tag == KEY_INT { return apply_dir(desc, x.data.to_i64().cmp(y.data.to_i64())) }
+    if order_nulls(nulls, desc, if order_cell_is_null(x) { if order_cell_is_null(y) { .Both } else { .Left } } else if order_cell_is_null(y) { .Right } else { .Neither }) is .Some(ord) { return ord }
+    if x.tag == KEY_TEXT && y.tag == KEY_TEXT {
+        return apply_dir(desc, compare_text_slice(order_cell_slice(x, arena), order_cell_slice(y, arena), coll))
+    }
+    if x.tag == KEY_BLOB && y.tag == KEY_BLOB {
+        return apply_dir(desc, std.bytes.cmp(order_cell_slice(x, arena), order_cell_slice(y, arena)))
+    }
+    apply_dir(desc, compare_order_cell(x, y, arena, coll))
+}
+
+/// Append one order cell to `out`, mirroring `push_owned`.
+priv fn push_order_cell(c: OrderCell, arena: [u8], mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if c.tag == KEY_NULL { return }
+    if c.tag == KEY_INT {
+        let at = out.buf.len()
+        out.buf.push_i64(c.data.to_i64())
+        out.settle_number(at)?
+        return
+    }
+    if c.tag == KEY_REAL {
+        let at = out.buf.len()
+        fmt_real(std.f64.from_bits(c.data), mut out.buf)
+        out.settle_number(at)?
+        return
+    }
+    let s = order_cell_slice(c, arena)
+    if c.tag == KEY_TEXT { put_bytes(mut out, until_nul(s))? } else { put_bytes(mut out, s)? }
+}
+
+/// Own `col` of the current row as a compact `OrderCell`, charging as
+/// `LocalFields.own` does and appending text/blob bytes to `arena`.
+priv fn own_order_cell(f: LocalFields, payload: [u8], rowid: i64, col: LocalCol, affinity: Affinity, limit: u64,
+                       mut data: u64, mut bytes: u64, mut vals: Vec<OrderCell>, mut arena: Vec<u8>) fails { Error } {
+    match col {
+        .Rowid => {
+            if data > limit { fail Error.ResourceLimit }
+            charge(mut bytes, 32)?
+            vals.push(OrderCell { tag: KEY_INT, len: 0, data: rowid.to_u64() })
+            return
+        }
+        .Field(i) => {
+            if i >= f.count || f.types[i] == 0 {
+                if data > limit { fail Error.ResourceLimit }
+                charge(mut bytes, 32)?
+                vals.push(OrderCell { tag: KEY_NULL, len: 0, data: 0 })
+                return
+            }
+            let serial = f.types[i]
+            if serial_is_int(serial) {
+                let iv = local_page_int(payload, f.offs[i], serial.to_u8())
+                if data > limit { fail Error.ResourceLimit }
+                charge(mut bytes, 32)?
+                if affinity is .Real {
+                    vals.push(OrderCell { tag: KEY_REAL, len: 0, data: iv.to_f64().to_bits() })
+                } else {
+                    vals.push(OrderCell { tag: KEY_INT, len: 0, data: iv.to_u64() })
+                }
+                return
+            }
+        }
+    }
+    let v = f.val(payload, rowid, col, affinity)?
+    let buf = Buf { row: payload, lits: [], agg: [] }
+    let s = val_bytes(v, buf)
+    let n = s.len()
+    if n > limit - data || n > std.u32.MAX.to_u64() { fail Error.ResourceLimit }
+    data += n
+    charge(mut bytes, 32 + n)?
+    match v {
+        .Null => vals.push(OrderCell { tag: KEY_NULL, len: 0, data: 0 })
+        .Int(iv) => vals.push(OrderCell { tag: KEY_INT, len: 0, data: iv.to_u64() })
+        .Real(rv) => vals.push(OrderCell { tag: KEY_REAL, len: 0, data: rv.to_bits() })
+        .Text | .LitText | .AggText | .JsonText => {
+            let aoff = arena.len()
+            if n > 0 { arena.push_bytes(s) }
+            vals.push(OrderCell { tag: KEY_TEXT, len: n.to_u32(), data: aoff })
+        }
+        .Blob | .LitBlob | .AggBlob => {
+            let aoff = arena.len()
+            if n > 0 { arena.push_bytes(s) }
+            vals.push(OrderCell { tag: KEY_BLOB, len: n.to_u32(), data: aoff })
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn walk_fast_rows(mut p: Pager, q: Query, t: TableRef, plan: TopkPlan, mut h: FastHeap, mut all: OrderRows) -> bool needs { std.sys.Fs } fails { Error } {
+    let is_limit = q.limit is .Some
+    let is_int = plan.mode is .IntOnly
+    let is_all_any = !is_limit && !is_int
+    if is_all_any && (plan.terms.len() > 64 || plan.cols.len() > 64 || all.retained > MAX_RETAINED) { return false }
+    let terms = plan.terms.view_of()
+    let cols = plan.cols.view_of()
+    let limit = if q.stepped { MAX_BUFFERED_RECORD } else { std.u64.MAX }
+    let row_base_bytes = if is_all_any { 80u64 + plan.terms.len() * 32u64 } else { 0u64 }
+    let col_mult: Vec<u64> = if is_all_any { Vec.filled(cols.len, 1u64) } else { [] }
+    if is_all_any {
+        for term in plan.terms { col_mult[term.proj_idx.to_u64()] += 1 }
+    }
+    let f = LocalFields.empty()
+    let c = TableCursor.open(p, t.root, false)
+    c.range = plan.filter.range
+    let seen = 0u64
+    while next_leaf(mut c, mut p)? is .Some(leaf) {
+        let page = leaf.view(p)?
+        if is_all_any && plan.filter.preds.len() == 0 && plan.filter.sets.len() == 0 {
+            all.slots.reserve(leaf.layout.count)
+            all.vals.reserve(leaf.layout.count * cols.len)
+        }
+        for i in 0..leaf.layout.count {
+            let (rowid, payload) = match c.local_cell(page, leaf.layout, i)? {
+                .Row(rowid, payload) => (rowid, payload),
+                .Skip => continue,
+                .Spilled => return false,
+            }
+            if plan.need > 0 { f.read(payload, plan.need)? }
+            match plan.filter.test(q, f, payload, rowid)? {
+                .Some(true) => (),
+                .Some(false) => continue,
+                .None => return false,
+            }
+            if is_limit && is_int {
+                for k in 0..h.k {
+                    let .Some(key) = fast_key_num(f, payload, rowid, terms[k])? else { return false }
+                    h.keys[h.cap * h.k + k] = key
+                }
+                seen += 1
+                h.offer_num(terms, rowid, seen)
+            } else if is_limit {
+                let t0 = terms[0]
+                seen += 1
+                let k0 = fast_key_any(f, payload, rowid, t0)?
+                if h.len == h.cap {
+                    let root0 = h.keys[0]
+                    if k0.tag == KEY_TEXT && root0.tag == KEY_TEXT && k0.word != root0.word {
+                        if (if t0.desc { k0.word < root0.word } else { k0.word > root0.word }) { continue }
+                    } else if k0.tag == KEY_INT && root0.tag == KEY_INT && k0.word != root0.word {
+                        if (if t0.desc { k0.word.to_i64() < root0.word.to_i64() } else { k0.word.to_i64() > root0.word.to_i64() }) { continue }
+                    }
+                }
+                h.keys[h.cap * h.k] = k0
+                for k in 1..h.k { h.keys[h.cap * h.k + k] = fast_key_any(f, payload, rowid, terms[k])? }
+                h.offer_any(terms, payload, rowid, seen)?
+            } else if is_int {
+                let .Some(key) = fast_key_num(f, payload, rowid, terms[0])? else { return false }
+                if key.tag == KEY_REAL { return false }
+                let n = all.slots.len()
+                let bytes = 112u64
+                let data = 0u64
+                for (col, affinity) in cols { own_order_cell(f, payload, rowid, col, affinity, limit, mut data, mut bytes, mut all.vals, mut all.arena)? }
+                charge(mut all.retained, bytes)?
+                all.slots.push(int_slot(q.order[0], if key.tag == KEY_INT { .Some(key.word.to_i64()) } else { .None }, n, n))
+            } else {
+                let t0 = terms[0]
+                let primary_proj = t0.proj_idx.to_u64()
+                let n = all.slots.len()
+                let vals_mark = all.vals.len()
+                let arena_mark = all.arena.len()
+                let avail = MAX_RETAINED - all.retained
+                if row_base_bytes > avail {
+                    all.vals.truncate(vals_mark); all.arena.truncate(arena_mark); fail Error.ResourceLimit
+                }
+                let bytes = row_base_bytes
+                let data = 0u64
+                let slot = IntSortSlot { sort_key: 0, ord: n, idx: n.to_u32(), null_rank: 0 }
+                for j in 0..cols.len() {
+                    let (col, affinity) = cols[j]
+                    if col is .Rowid {
+                        if 32 > avail - bytes {
+                            all.vals.truncate(vals_mark); all.arena.truncate(arena_mark); fail Error.ResourceLimit
+                        }
+                        bytes += 32
+                        if j == primary_proj { slot = scalar_slot(t0, KEY_INT, encode_f64_order(rowid.to_f64()), n) }
+                        all.vals.push(OrderCell { tag: KEY_INT, len: 0, data: rowid.to_u64() })
+                        continue
+                    }
+                    let v = f.val(payload, rowid, col, affinity)?
+                    let raw_span: Option<(u32, u32, bool)> = match v {
+                        .Text { off, len } => .Some((off, len, true)),
+                        .Blob { off, len } => .Some((off, len, false)),
+                        _ => .None,
+                    }
+                    if raw_span is .Some((off, len, is_text)) {
+                        let nb = len.to_u64()
+                        let mult = col_mult[j]
+                        if nb > limit - data || 32 > avail - bytes || nb > (avail - bytes - 32) / mult {
+                            all.vals.truncate(vals_mark); all.arena.truncate(arena_mark); fail Error.ResourceLimit
+                        }
+                        data += nb
+                        bytes += 32 + nb * mult
+                        let slice = payload[off.to_u64()..(off.to_u64() + nb)]
+                        if j == primary_proj {
+                            if is_text { let (pref, _) = text_prefix_be(slice, t0.coll); slot = scalar_slot(t0, KEY_TEXT, pref, n) }
+                            else { slot = scalar_slot(t0, KEY_BLOB, bytes_prefix_be(slice, nb), n) }
+                        }
+                        let aoff = all.arena.len()
+                        if nb > 0 { all.arena.push_bytes(slice) }
+                        let tag: u8 = if is_text { KEY_TEXT } else { KEY_BLOB }
+                        all.vals.push(OrderCell { tag, len: nb.to_u32(), data: aoff })
+                    } else {
+                        if 32 > avail - bytes {
+                            all.vals.truncate(vals_mark); all.arena.truncate(arena_mark); fail Error.ResourceLimit
+                        }
+                        bytes += 32
+                        match v {
+                            .Int(iv) => {
+                                if j == primary_proj { slot = scalar_slot(t0, KEY_INT, encode_f64_order(iv.to_f64()), n) }
+                                all.vals.push(OrderCell { tag: KEY_INT, len: 0, data: iv.to_u64() })
+                            }
+                            .Real(rv) => {
+                                if j == primary_proj {
+                                    slot = if std.f64.is_nan(rv) { scalar_slot(t0, KEY_NULL, 0, n) } else { scalar_slot(t0, KEY_REAL, encode_f64_order(rv), n) }
+                                }
+                                all.vals.push(OrderCell { tag: KEY_REAL, len: 0, data: rv.to_bits() })
+                            }
+                            _ => {
+                                if j == primary_proj { slot = scalar_slot(t0, KEY_NULL, 0, n) }
+                                all.vals.push(OrderCell { tag: KEY_NULL, len: 0, data: 0 })
+                            }
+                        }
+                    }
+                }
+                all.retained += bytes
+                all.slots.push(slot)
+            }
+        }
+    }
+    true
+}
+
+/// One borrowed walk of the filtered rows: each offers its keys to `h` under a
+/// LIMIT, else joins `all`. `false`: a row only the generic path can serve.
+priv fn fast_walk(mut p: Pager, q: Query, t: TableRef, plan: TopkPlan, mut h: FastHeap, mut all: OrderRows) -> bool needs { std.sys.Fs } fails { Error } {
+    walk_fast_rows(mut p, q, t, plan, mut h, mut all)?
+}
+
+@inline
+priv fn compare_order_tail(terms: [FastTerm], vals: [OrderCell], arena: [u8], width: u64, ai: u64, bi: u64) -> Ordering {
+    let ba = ai * width
+    let bb = bi * width
+    for ti in 1..terms.len() {
+        let term = terms[ti]
+        let pj = term.proj_idx.to_u64()
+        let ord = compare_order_cell_term(term.nulls, term.desc, term.coll, vals[ba + pj], vals[bb + pj], arena)
+        if !(ord is .Equal) { return ord }
+    }
+    ai.cmp(bi)
+}
+
+@derive(Copy)
+priv struct FlatRowSortOrder {
+    priv terms: [FastTerm],
+    priv vals: [OrderCell],
+    priv arena: [u8],
+    priv width: u16,
+    priv p0: u16,
+    priv desc0: bool,
+    priv coll0: Collation,
+}
+
+impl RadixSortOrder for FlatRowSortOrder {
+    @inline
+    fn chunk40_0(ctx: FlatRowSortOrder, idx: u64, coll: Collation, depth: u64) -> (u64, u64) {
+        order_cell_chunk40(ctx.vals[idx * ctx.width.to_u64() + ctx.p0.to_u64()], ctx.arena, coll, depth)
+    }
+    @inline
+    fn cmp_term0_body(ctx: FlatRowSortOrder, ai: u64, bi: u64, pa: u64, pb: u64) -> Ordering {
+        apply_dir(ctx.desc0, compare_order_cell_with_prefix(ctx.vals[ai * ctx.width.to_u64() + ctx.p0.to_u64()], ctx.vals[bi * ctx.width.to_u64() + ctx.p0.to_u64()], ctx.arena, ctx.coll0, pa, pb))
+    }
+    @inline
+    fn cmp_tail(ctx: FlatRowSortOrder, a: IntSortSlot, b: IntSortSlot) -> Ordering {
+        compare_order_tail(ctx.terms, ctx.vals, ctx.arena, ctx.width.to_u64(), a.idx.to_u64(), b.idx.to_u64())
+    }
+    @inline
+    fn cmp_tie(_ctx: FlatRowSortOrder, a: IntSortSlot, b: IntSortSlot) -> Ordering {
+        a.idx.cmp(b.idx)
+    }
+}
+
+priv fn sort_order_rows(terms: [FastTerm], vals: [OrderCell], arena: [u8], width: u64, mut slots: Vec<IntSortSlot>) {
+    if slots.len() < 2 { return }
+    let t0 = terms[0]
+    // `walk_fast_rows` (is_all_any) enforces width <= 64, so both fit in u16.
+    let ctx = FlatRowSortOrder { terms, vals, arena, width: width.to_u16(), p0: t0.proj_idx.to_u64().to_u16(), desc0: t0.desc, coll0: t0.coll }
+    let opts = RadixSortOptions { desc0: t0.desc, coll0: t0.coll, single: terms.len == 1, ords_nd: true }
+    let _ = sort_radix_entries(ctx, opts, mut slots)
+}
+
+/// Fetches the selected rows by rowid via borrowed local seeks and evaluates their
+/// projections only now. `fast_walk` declines every overflowing row, so each
+/// winner is local. Every value is owned before a byte is written.
+priv fn fast_materialize(mut p: Pager, q: Query, t: TableRef, rowids: [i64], start: u64, end: u64, key_retained: u64, mode: Run, mut rel: Relation, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let rec: Rec = Rec { types: [], offs: [], body: 0 }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rows: Vec<OutRow> = []
+    let retained: u64 = key_retained
+    let i: u64 = start
+    while i < end {
+        let rowid: i64 = rowids[i]
+        let .Local(payload) = seek_local_rowid(mut p, t.root, rowid)? else { fail Error.Corrupt }
+        if q.need > 0 { rec_fill(payload, q.need, mut rec)? }
+        tmp.clear()
+        let row: RowView = RowView {
+            table: t, payload: payload, rowid: rowid,
+            types: rec.types.view_of(), offsets: rec.offs.view_of(), aggs: [], values: [], sql: q.sql,
+        }
+        let orow: OutRow = bare_row()
+        orow.vals.reserve(q.cols.len())
+        let row_budget: u64 = retained
+        charge(mut row_budget, orow.bytes)?
+        let data = 0u64
+        for col in q.cols {
+            let (v, n) = eval_proj_col(q, row, col.expr, mut tmp, 1, mut data, mut orow.bytes)?
+            charge(mut row_budget, 32 + n)?
+            orow.vals.push(owned_of(v, row.buf(q, tmp)))
+        }
+        if mode.destination is .Typed {
+            charge(mut rel.retained, orow.bytes)?
+            rel.rows.push(move orow)
+        } else {
+            rows.push(move orow)
+        }
+        retained = row_budget
+        i += 1
+    }
+    if mode.header && rows.len() > 0 { put_header(q, mut out)? }
+    for row in rows { render_row_vals(row, mut out)? }
+}
+
+/// The ordered scan's entry: `.None` means "not this shape, or a row the fast
+/// decode cannot prove", and the caller runs the generic scan unchanged.
+priv fn fast_topk(mut p: Pager, q: Query, t: TableRef, mode: Run, mut rel: Relation, mut out: Output) -> Option<Outcome> needs { std.sys.Fs } fails { Error } {
+    if !fast_topk_eligible(q, t) { return .None }
+    let .Some(base_need) = fast_scan_need(q) else { return .None }
+    let .Some(filter) = local_filter(q, t, q.filter) else { return .None }
+    // Delegate singleton rowid ranges to the generic `scan_point` -> `seek_cell` probe so interior
+    // sibling child pointers and landing-leaf cell extents match `fast_paths = false` (even when
+    // unbounded `ORDER BY` or `LIMIT 1 OFFSET 1` skips `fast_materialize`'s re-seek).
+    if filter.range.lo == filter.range.hi { return .None }
+    // Same prefix as load_row's rec_fill(head, q.need): catches corrupt projected trailing fields even on filtered-out rows.
+    let need = std.num.max(filter.need, base_need)
+    let plan = TopkPlan { terms: [], filter, need }
+    let all_int_aff = true
+    for o in q.order {
+        let .Some((col, affinity)) = local_expr(q, t, o.expr) else { return .None }
+        let coll = expr_coll(q, o.expr)
+        if coll is .Unknown { return .None }
+        plan.need = std.num.max(plan.need, col.need())
+        if !(affinity is .Integer) { all_int_aff = false }
+        plan.terms.push(FastTerm { col, real: affinity is .Real, desc: o.desc, nulls: o.nulls, coll, proj_idx: -1i32 })
+    }
+    let cap: u64 = match q.limit {
+        .Some(limit) => {
+            if limit == 0 || limit > FAST_TOPK_MAX || q.offset > FAST_TOPK_MAX - limit { return .None }
+            plan.mode = if all_int_aff { .IntOnly } else { .General }
+            limit + q.offset
+        }
+        .None => {
+            for c in q.cols {
+                let .Some((col, affinity)) = local_expr(q, t, c.expr) else { return .None }
+                plan.need = std.num.max(plan.need, col.need())
+                plan.cols.push((col, affinity))
+            }
+            if plan.terms.len() == 1 && all_int_aff {
+                plan.mode = .IntOnly
+            } else {
+                // Reuse projected `OrderRows.vals` entries directly so unbounded
+                // TEXT/BLOB/REAL and multi-key orders never duplicate key bytes.
+                for item in mut plan.terms {
+                    let term = item
+                    let found = -1i32
+                    for j in 0..plan.cols.len() {
+                        let (pc, paff) = plan.cols[j]
+                        if pc == term.col && (paff is .Real) == term.real {
+                            found = j.to_i32()
+                            break
+                        }
+                    }
+                    if found < 0 { return .None }
+                    item.proj_idx = found
+                }
+                plan.mode = .General
+            }
+            0
+        }
+    }
+    if plan.need > LOCAL_FIELDS { return .None }
+    let h: FastHeap = fast_heap_new(cap, plan.terms.len())
+    let all = OrderRows { width: plan.cols.len() }
+    if !fast_walk(mut p, q, t, plan, mut h, mut all)? { return .None }
+    let access = plan.filter.access()
+    let .Some(limit) = q.limit else {
+        let n = all.slots.len()
+        if plan.mode is .IntOnly {
+            let _ = sort_slots(mut all.slots)
+        } else {
+            sort_order_rows(plan.terms.view_of(), all.vals.view_of(), all.arena.view_of(), all.width, mut all.slots)
+        }
+        let shown = deliver_flat(q, mode, move all, mut rel, mut out)?
+        return .Some(Outcome { rows: shown, plan: access, peak_rows: n })
+    }
+    h.sort_asc(plan.terms.view_of(), plan.mode is .IntOnly)
+    let n: u64 = h.len
+    let start: u64 = if q.offset < n { q.offset } else { n }
+    let end: u64 = n
+    if limit < n - start { end = start + limit }
+    // Release sort-only heap storage before materializing winners while carrying
+    // the heap's key charge into the shared MAX_RETAINED budget.
+    let key_retained: u64 = h.orig_key_bytes + h.len * h.k * 32
+    h.arena = std.bytes.Bytes.new()
+    h.keys = []
+    h.ords = []
+    h.live_bytes = 0
+    h.orig_key_bytes = 0
+    h.retained = 0
+    fast_materialize(mut p, q, t, h.rowids.view_of(), start, end, key_retained, mode, mut rel, mut out)?
+    .Some(Outcome { rows: end - start, plan: access, peak_rows: n })
+}

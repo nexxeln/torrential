@@ -1,0 +1,293 @@
+namespace bsqlite
+
+/// The catalog and the SELECT parser use the same source coordinates. Spans always
+/// include quotes; only evaluation spans (StrSpan/Val) address decoded literal bytes.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: u8,
+    pub off: u64,
+    pub len: u64,
+}
+
+pub const bsqlite.internal.TK_END: u8 = 0
+priv const TK_END: u8 = bsqlite.internal.TK_END
+priv const TK_IDENT: u8 = 1
+priv const TK_NUM: u8 = 2
+priv const TK_STR: u8 = 3
+priv const TK_BLOB: u8 = 4
+priv const TK_PUNCT: u8 = 5
+priv const TK_QUOTED: u8 = 6
+priv const TK_BAD: u8 = 7
+
+priv const MAX_SQL_BYTES: u64 = 1_048_576
+priv const MAX_SQL_TOKENS: u64 = 32_768
+
+@inline
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+@inline
+priv fn is_digit(c: u8) -> bool { std.text.is_ascii_digit(c) }
+@inline
+priv fn is_ident_start(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || c == '_' || c > 127
+}
+@inline
+priv fn is_ident(c: u8) -> bool { is_ident_start(c) || is_digit(c) || c == '$' }
+@inline
+priv fn is_ident_token(t: Token) -> bool { t.kind == TK_IDENT || t.kind == TK_QUOTED }
+@inline
+pub fn bsqlite.internal.tok_after(t: Token) -> u64 { t.off + t.len }
+
+@inline
+priv fn tok_after(t: Token) -> u64 {
+    bsqlite.internal.tok_after(t)
+}
+
+@inline
+priv fn tok_is(b: [u8], t: Token, word: str) -> bool {
+    if t.kind != TK_IDENT || t.len != word.len { return false }
+    for i in 0..t.len {
+        if std.text.ascii_upper(b[t.off + i]) != std.text.ascii_upper(word.byte(i)) { return false }
+    }
+    true
+}
+
+@inline
+pub fn bsqlite.internal.tok_punct(b: [u8], t: Token, c: u8) -> bool {
+    t.kind == TK_PUNCT && t.len == 1 && b[t.off] == c
+}
+
+@inline
+priv fn tok_punct(b: [u8], t: Token, c: u8) -> bool {
+    bsqlite.internal.tok_punct(b, t, c)
+}
+
+priv fn raw_text(b: [u8], t: Token) -> str {
+    std.text.from_utf8_slice(b[t.off..tok_after(t)]) ?? ""
+}
+
+priv fn span_text(b: [u8], t: Token) -> str {
+    if t.kind != TK_QUOTED && t.kind != TK_STR && t.kind != TK_BLOB { return raw_text(b, t) }
+    let start: u64 = if t.kind == TK_BLOB { t.off + 2 } else { t.off + 1 }
+    let end: u64 = tok_after(t) - 1
+    let quote: u8 = b[start - 1]
+    if quote == '[' { return std.text.from_utf8_slice(b[start..end]) ?? "" }
+    let hit: u64 = std.bytes.find_byte(b, start, end, quote)
+    if hit == end { return std.text.from_utf8_slice(b[start..end]) ?? "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    let stop: u64 = hit
+    loop {
+        if stop > i { out.push_bytes(b[i..stop]) }
+        if stop == end { break }
+        out.push_byte(quote)
+        i = if stop + 1u64 < end { stop + 2u64 } else { end }
+        stop = std.bytes.find_byte(b, i, end, quote)
+    }
+    out.into_str() ?? ""
+}
+
+/// Numeric prefixes in stored TEXT follow different rules from SQL literals:
+/// '_' separators and hexadecimal notation are lexical, never conversions.
+priv fn literal_digit(c: u8, hex: bool) -> bool {
+    is_digit(c) || (hex && std.text.ascii_upper(c) >= 'A' && std.text.ascii_upper(c) <= 'F')
+}
+
+@derive(Copy)
+priv enum Digits { Text, Decimal, Hex }
+
+priv fn digits_end(b: [u8], at: u64, kind: Digits) -> u64 {
+    let hex: bool = kind is .Hex
+    let i: u64 = at
+    while i < b.len && literal_digit(b[i], hex) {
+        i += 1
+        if !(kind is .Text) && i + 1 < b.len && b[i] == '_' && literal_digit(b[i + 1], hex) { i += 1 }
+    }
+    i
+}
+
+priv fn decimal_end(b: [u8], at: u64, kind: Digits) -> u64 {
+    let i: u64 = digits_end(b, at, kind)
+    if i < b.len && b[i] == '.' {
+        let start: u64 = i + 1
+        i = digits_end(b, start, kind)
+        if start == at + 1 && i == start { return at }
+    }
+    if i == at { return at }
+    if i < b.len && (b[i] == 'e' || b[i] == 'E') {
+        let j: u64 = i + 1
+        if j < b.len && (b[j] == '+' || b[j] == '-') { j += 1 }
+        if j < b.len && is_digit(b[j]) { i = digits_end(b, j, kind) }
+    }
+    i
+}
+
+priv fn numeric_spelling(b: [u8], t: Token) -> str {
+    let start: u64 = t.off
+    let end: u64 = tok_after(t)
+    let hit: u64 = std.bytes.find_byte(b, start, end, '_')
+    if hit == end { return std.text.from_utf8_slice(b[start..end]) ?? "" }
+    let s: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    let stop: u64 = hit
+    loop {
+        if stop > i { s.push_bytes(b[i..stop]) }
+        if stop == end { break }
+        i = stop + 1u64
+        stop = std.bytes.find_byte(b, i, end, '_')
+    }
+    s.into_str() ?? ""
+}
+
+priv fn literal_number(b: [u8], t: Token) -> Option<Val> {
+    let text: str = numeric_spelling(b, t)
+    if text.len > 2 && text.byte(0) == '0' && std.text.ascii_upper(text.byte(1)) == 'X' {
+        let n: u64 = try { std.num.parse_u64_radix(text[2..text.len], 16)? } catch {
+            std.Malformed { .. } => return .None, std.Overflow { .. } => return .None,
+        }
+        return .Some(Val.Int(n.to_i64()))
+    }
+    if parse_i64_opt(text) is .Some(n) { return .Some(Val.Int(n)) }
+    if parse_f64_opt(text) is .Some(f) { return .Some(Val.Real(f)) }
+    .None
+}
+
+priv fn quoted_token(b: [u8], at: u64, start: u64, kind: u8) -> Token {
+    let q: u8 = b[start]
+    let close: u8 = if q == '[' { ']' } else { q }
+    let i: u64 = start + 1
+    while i < b.len {
+        let hit: u64 = std.bytes.find_byte(b, i, b.len, close)
+        if hit >= b.len { break }
+        if q != '[' && kind != TK_BLOB && hit + 1 < b.len && b[hit + 1] == q { i = hit + 2; continue }
+        return Token { kind, off: at, len: hit - at + 1 }
+    }
+    Token { kind: TK_BAD, off: at, len: b.len - at }
+}
+
+priv fn lex_at_inner(b: [u8], from: u64) -> Token {
+    let at: u64 = from
+    while at < b.len {
+        let ch: u8 = b[at]
+        if ch == ' ' {
+            at += 1
+            if at < b.len && b[at] == ' ' {
+                while b.len - at >= 64 {
+                    let non: u64 = std.bytes.mask64(b, at, ' ') ^ std.u64.MAX
+                    if non != 0 { at += non.trailing_zeros(); break }
+                    at += 64
+                }
+                while at < b.len && b[at] == ' ' { at += 1 }
+            }
+            continue
+        }
+        if ch < ' ' && is_space(ch) { at += 1; continue }
+        if ch == '-' && at + 1 < b.len && b[at + 1] == '-' {
+            at = std.bytes.find_byte(b, at + 2, b.len, '\n')
+            continue
+        }
+        if ch == '/' && at + 1 < b.len && b[at + 1] == '*' {
+            let start: u64 = at
+            let scan: u64 = at + 2
+            loop {
+                let star: u64 = std.bytes.find_byte(b, scan, b.len, '*')
+                if b.len - star <= 1 { return Token { kind: TK_BAD, off: start, len: b.len - start } }
+                if b[star + 1] == '/' { at = star + 2; break }
+                scan = star + 1
+            }
+            continue
+        }
+        break
+    }
+    if at >= b.len { return Token { kind: TK_END, off: b.len, len: 0 } }
+    let c: u8 = b[at]
+    let next: u8 = if at + 1 < b.len { b[at + 1] } else { 0 }
+    if c == '\'' { return quoted_token(b, at, at, TK_STR) }
+    if c == '"' || c == '[' || c == '`' { return quoted_token(b, at, at, TK_QUOTED) }
+    if (c == 'x' || c == 'X') && next == '\'' { return quoted_token(b, at, at + 1, TK_BLOB) }
+    if is_ident_start(c) {
+        let end: u64 = at + 1
+        while end < b.len && is_ident(b[end]) { end += 1 }
+        return Token { kind: TK_IDENT, off: at, len: end - at }
+    }
+    if is_digit(c) || (c == '.' && is_digit(next)) {
+        let hex: bool = c == '0' && std.text.ascii_upper(next) == 'X'
+        let end: u64 = if hex { digits_end(b, at + 2, .Hex) } else { decimal_end(b, at, .Decimal) }
+        let bad: bool = (hex && end == at + 2) || (end < b.len && (is_ident_start(b[end]) || b[end] == '.'))
+        return Token { kind: if bad { TK_BAD } else { TK_NUM }, off: at, len: end - at }
+    }
+    if c == '-' && next == '>' {
+        let arrow: u64 = if at + 2 < b.len && b[at + 2] == '>' { 3 } else { 2 }
+        return Token { kind: TK_PUNCT, off: at, len: arrow }
+    }
+    let pair: bool = ((c == '<' || c == '>' || c == '!' || c == '=') && next == '=') ||
+        (c == '<' && next == '>') || ((c == '|' || c == '<' || c == '>') && c == next)
+    Token { kind: TK_PUNCT, off: at, len: if pair { 2 } else { 1 } }
+}
+
+@inline
+pub fn bsqlite.internal.lex_at(b: [u8], from: u64) -> Token {
+    lex_at_inner(b, from)
+}
+
+@inline
+priv fn lex_at(b: [u8], from: u64) -> Token {
+    lex_at_inner(b, from)
+}
+
+/// Sparse SQL (long comments or literals) reserves little; dense SQL grows.
+priv fn token_reserve(len: u64) -> u64 { std.num.min(len / 12 + 8, 16) }
+
+priv fn tokenize_inner(src: [u8]) -> Vec<Token> fails { Error } {
+    if src.len > MAX_SQL_BYTES { fail Error.Unsupported }
+    let toks: Vec<Token> = Vec.with_capacity<Token>(token_reserve(src.len))
+    let at: u64 = 0
+    loop {
+        let t: Token = lex_at(src, at)
+        if t.kind == TK_END { break }
+        if t.kind == TK_BAD { fail Error.Sql { at: t.off } }
+        if toks.len() >= MAX_SQL_TOKENS { fail Error.Unsupported }
+        toks.push(t)
+        at = tok_after(t)
+    }
+    toks
+}
+
+@inline
+pub fn bsqlite.internal.tokenize(src: [u8]) -> Vec<Token> fails { Error } {
+    tokenize_inner(src)?
+}
+
+@inline
+priv fn tokenize(src: [u8]) -> Vec<Token> fails { Error } {
+    tokenize_inner(src)?
+}
+
+/// Tokens a statement scan keeps for its parser. Past [[tokenize]]'s caps it
+/// keeps none, and the caller lexes or streams the statement itself.
+struct TokenSink { keep: bool, toks: Vec<Token> }
+
+fn TokenSink.new(b: [u8], keep: bool) -> TokenSink {
+    if !keep || b.len > MAX_SQL_BYTES { return TokenSink { keep: false, toks: [] } }
+    TokenSink { keep: true, toks: Vec.with_capacity<Token>(token_reserve(b.len)) }
+}
+
+fn TokenSink.push(mut s: TokenSink, t: Token) {
+    if !s.keep { return }
+    if s.toks.len() >= MAX_SQL_TOKENS {
+        s.keep = false
+        s.toks = []
+        return
+    }
+    s.toks.push(t)
+}
+
+priv fn decode_blob(mut lits: Vec<u8>, hex: str, at: u64) -> Val fails { Error } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let len: u64 = try { bytes.push_hex_decoded(hex)? } catch {
+        std.Malformed { .. } => fail Error.Sql { at }
+    }
+    let off: u64 = lits.len()
+    if off + len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    lits.push_bytes(bytes.view_of())
+    Val.LitBlob { off: off.to_u32(), len: len.to_u32() }
+}

@@ -1,0 +1,921 @@
+namespace bsqlite;
+
+// The schema: `sqlite_schema` is an ordinary table rooted at page 1, whose rows name
+// every table and index. DDL text is parsed here into columns, affinities and the
+// `INTEGER PRIMARY KEY` rowid alias.
+
+/// A column's declared `DEFAULT` literal. SQLite stores added columns lazily: a row
+/// written before `ALTER TABLE ADD COLUMN` has fewer record fields, and the missing
+/// trailing columns read back as this literal, never as NULL.
+priv enum Dflt {
+    None,
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Blob(str),
+    CurrentDate,
+    CurrentTime,
+    CurrentTimestamp,
+    /// A default this reader cannot evaluate (`DEFAULT (a + 1)`); reading a short row
+    /// for the column fails `Unsupported` instead of inventing a value.
+    Unsupported,
+}
+
+@derive(Copy, Eq)
+priv enum Visibility { Visible, Merged, Rowid }
+
+/// One column definition parsed out of `CREATE TABLE`.
+pub struct ColSpec {
+    pub name: str,
+    pub decl: str,
+    pub affinity: Affinity,
+    pub coll: Collation,
+    pub has_coll: bool = true,
+    pub source: u32 = 0,
+    priv visibility: Visibility = .Visible,
+    pub pk: bool,
+    pub integer_pk: bool,
+    pub not_null: bool = false,
+    /// This column's physical record slot, or -1 for a VIRTUAL generated column,
+    /// which is computed on read and never stored.
+    pub slot: i64,
+    priv dflt: Dflt,
+    /// The original default literal text as written, for PRAGMA table_info.
+    pub dflt_text: Option<str> = .None,
+    /// True for any generated column; generated_virtual is one of its kinds.
+    pub generated: bool = false,
+    /// The expression text inside the generated column's parentheses.
+    pub generated_expr: str = "",
+    pub generated_virtual: bool,
+    /// True for an INTEGER PRIMARY KEY AUTOINCREMENT column.
+    pub autoincrement: bool = false,
+}
+
+priv fn is_constraint_start(b: [u8], t: Token) -> bool {
+    tok_is(b, t, "PRIMARY") || tok_is(b, t, "NOT") || tok_is(b, t, "NULL") || tok_is(b, t, "UNIQUE") || tok_is(b, t, "CHECK") || tok_is(b, t, "DEFAULT") || tok_is(b, t, "COLLATE") || tok_is(b, t, "REFERENCES") || tok_is(b, t, "GENERATED") || tok_is(b, t, "AS") || tok_is(b, t, "CONSTRAINT")
+}
+
+priv fn find_open_paren(b: [u8], from: u64) -> Option<u64> {
+    let at: u64 = from
+    while at < b.len {
+        let t: Token = lex_at(b, at)
+        if tok_punct(b, t, '(') { return .Some(t.off) }
+        at = tok_after(t)
+    }
+    .None
+}
+
+priv fn find_close_paren(b: [u8], open: u64) -> u64 {
+    let depth: u64 = 1
+    let at: u64 = open + 1
+    while at < b.len {
+        let t: Token = lex_at(b, at)
+        if tok_punct(b, t, '(') { depth += 1 }
+        if tok_punct(b, t, ')') {
+            depth -= 1
+            if depth == 0 { return t.off }
+        }
+        at = tok_after(t)
+    }
+    b.len
+}
+
+/// A comma in a string, identifier, comment or nested expression never splits a slot.
+priv fn split_items(b: [u8], from: u64, to: u64) -> Vec<(u64, u64)> {
+    let segs: Vec<(u64, u64)> = []
+    let at: u64 = from
+    let start: u64 = from
+    while at < to {
+        let t: Token = lex_at(b, at)
+        if tok_punct(b, t, ',') {
+            segs.push((start, t.off))
+            start = tok_after(t)
+        }
+        at = if tok_punct(b, t, '(') { find_close_paren(b, t.off) + 1 } else { tok_after(t) }
+    }
+    segs.push((start, to))
+    segs
+}
+
+/// Parses the column list of a CREATE TABLE statement, mapping every declared column
+/// to its physical record slot: a VIRTUAL generated column is computed, never stored,
+/// so the columns after it live one slot earlier than their declared position.
+pub fn bsqlite.internal.parse_create_table(sql: str) -> Vec<ColSpec> {
+    let primary: Vec<IndexKey> = []
+    table_columns(sql, mut primary)
+}
+
+@inline
+priv fn parse_create_table(sql: str) -> Vec<ColSpec> {
+    bsqlite.internal.parse_create_table(sql)
+}
+
+/// Keep the *physical* terms, including a repeated column with another
+/// collation. A single slot number per declared column loses this information.
+priv fn table_columns(sql: str, mut primary: Vec<IndexKey>) -> Vec<ColSpec> {
+    let cols: Vec<ColSpec> = []
+    let b: [u8] = sql
+    let open: u64 = match find_open_paren(b, 0) {
+        .Some(v) => v
+        .None => return cols
+    }
+    let close: u64 = find_close_paren(b, open)
+    if close == b.len { return [] }
+    let segs: Vec<(u64, u64)> = split_items(b, open + 1, close)
+    if segs.len() > 32_767 { return [] }
+    let stored: i64 = 0
+    let si: u64 = 0
+    while si < segs.len() {
+        let start: Token = lex_at(b, segs[si].0)
+        if ddl_table_constraint_start(b, start) { si += 1; continue }
+        let desc = false
+        match parse_column_def(b, segs[si].0, segs[si].1, mut desc) {
+            .Some(c0) => {
+                if c0.pk {
+                    if primary.len() != 0 || c0.generated { return [] }
+                    primary.push(IndexKey { column: cols.len().to_u32(), coll: c0.coll, desc })
+                }
+                let c: ColSpec = c0
+                if c.generated_virtual {
+                    c.slot = -1
+                } else {
+                    c.slot = stored
+                    stored += 1
+                }
+                cols.push(c)
+            }
+            .None => return []
+        }
+        si += 1
+    }
+    // A table-level key can reorder the physical record. WITHOUT ROWID
+    // stores the declared primary key first, followed by the other stored
+    // columns in declaration order. A virtual column occupies no field.
+    let keyed: bool = table_option(b, "WITHOUT")
+    for seg in segs {
+        let .Some(names) = table_pk(b, seg.0, seg.1) else { continue }
+        if primary.len() > 0 || names.len() == 0 { return [] }
+        for part in names {
+            let name = span_text(b, part.field)
+            let found = for i in 0..cols.len() {
+                if !name_eq(cols[i].name, name) { continue }
+                if cols[i].generated { return [] }
+                let integer = names.len() == 1 && decl_eq_integer(cols[i].decl)
+                // The single INTEGER alias is converted back to a clustered
+                // index using the column collation, not the PK override.
+                let coll = if integer { cols[i].coll } else { part.coll ?? cols[i].coll }
+                if keyed && coll is .Unknown { return [] }
+                let key = IndexKey { column: i.to_u32(), coll, desc: part.desc }
+                if key_slot(primary, key) is .None { primary.push(key) }
+                cols[i].pk = true
+                cols[i].integer_pk = integer
+                if part.autoincrement { cols[i].autoincrement = true }
+                break true
+            } else { false }
+            if !found { return [] }
+        }
+    }
+    if keyed {
+        if primary.len() == 0 { return [] }
+        let slot: i64 = 0
+        for key in primary {
+            cols[key.column].integer_pk = false
+            cols[key.column].slot = slot
+            slot += 1
+        }
+        for col in mut cols {
+            if !col.pk && !col.generated_virtual {
+                col.slot = slot
+                slot += 1
+            }
+        }
+    }
+    cols
+}
+
+@derive(Copy)
+priv struct KeyName { priv field: Token, priv coll: Option<Collation>, priv desc: bool, priv autoincrement: bool = false }
+
+/// PRIMARY KEY and UNIQUE allow redundant parentheses around a column
+/// (including its COLLATE). Not a general expression: consume the entire
+/// term. ASC/DESC must be outermost. Never treat an expression as an alias.
+priv fn plain_key(b: [u8], item: (u64, u64), allow_auto: bool) -> KeyName fails { Error } {
+    let d = Ddl { b, at: item.0 }
+    let depth = 0u64
+    while d.punct('(') { d.take(); depth += 1 }
+    let field = d.peek()
+    if (!is_ident_token(field) && field.kind != TK_STR) || tok_after(field) > item.1 { fail Error.Unsupported }
+    let _ = d.take_name()?
+    if field.kind == TK_IDENT { stored_reference(b, field, false)? }
+    let coll: Option<Collation> = .None
+    loop {
+        if d.accept("COLLATE") {
+            let token = d.take_name()?
+            if tok_after(token) > item.1 { fail Error.Unsupported }
+            let c = collation(span_text(b, token))
+            if c is .Unknown { fail Error.Unsupported }
+            coll = .Some(c)
+        } else if depth > 0 && d.punct(')') && d.peek().off < item.1 {
+            d.take()
+            depth -= 1
+        } else { break }
+    }
+    if depth != 0 { fail Error.Unsupported }
+    let desc = d.accept("DESC")
+    if !desc { let _ = d.accept("ASC") }
+    let autoincrement: bool = allow_auto && d.accept("AUTOINCREMENT")
+    if autoincrement && desc { fail Error.Sql { at: d.peek().off } }
+    if !allow_auto && d.is_word("AUTOINCREMENT") { fail Error.Sql { at: d.peek().off } }
+    if d.peek().off < item.1 { fail Error.Unsupported }
+    KeyName { field, coll, desc, autoincrement }
+}
+
+/// Distinguish an absent constraint from one whose layout we cannot map.
+priv fn table_pk(b: [u8], from: u64, to: u64) -> Option<Vec<KeyName>> {
+    let t = lex_at(b, from)
+    if tok_is(b, t, "CONSTRAINT") {
+        let name = lex_at(b, tok_after(t))
+        t = lex_at(b, tok_after(name))
+    }
+    if !tok_is(b, t, "PRIMARY") || tok_after(t) > to { return .None }
+    let key = lex_at(b, tok_after(t))
+    if !tok_is(b, key, "KEY") { return .Some([]) }
+    let open = lex_at(b, tok_after(key))
+    if !tok_punct(b, open, '(') { return .Some([]) }
+    let close = find_close_paren(b, open.off)
+    if close >= to { return .Some([]) }
+    let names: Vec<KeyName> = []
+    for item in split_items(b, open.off + 1, close) {
+        let .Ok(part) = (try plain_key(b, item, true)) else { return .Some([]) }
+        names.push(part)
+    }
+    .Some(move names)
+}
+
+/// A column consumes a physical slot unless its generated expression is VIRTUAL.
+/// A syntax error is not a table constraint: the entire layout becomes ineligible.
+priv fn parse_column_def(b: [u8], from: u64, to: u64, mut desc: bool) -> Option<ColSpec> {
+    let first: Token = lex_at(b, from)
+    if (!is_ident_token(first) && first.kind != TK_STR) || tok_after(first) > to { return .None }
+    let name: str = span_text(b, first)
+    let decl: str = ""
+    let in_decl: bool = true
+    let pk: bool = false
+    let generated: bool = false
+    let generated_virtual: bool = false
+    let generated_expr: str = ""
+    let autoincrement: bool = false
+    let not_null: bool = false
+    let dflt: Dflt = .None
+    let dflt_text: Option<str> = .None
+    let coll: Collation = .Binary
+    let at: u64 = tok_after(first)
+    while at < to {
+        let t: Token = lex_at(b, at)
+        if tok_after(t) > to { break }
+        if t.kind == TK_BAD || t.kind == TK_END { return .None }
+        at = tok_after(t)
+        if is_constraint_start(b, t) { in_decl = false }
+        if tok_punct(b, t, '(') {
+            let cl: u64 = find_close_paren(b, t.off)
+            if cl >= to { return .None }
+            if in_decl { decl.push(raw_text(b, Token { kind: TK_IDENT, off: t.off, len: cl + 1 - t.off })) }
+            at = cl + 1
+        } else if in_decl {
+            if decl.len > 0 { decl.push(" ") }
+            decl.push(span_text(b, t))
+        } else if tok_is(b, t, "SET") && tok_is(b, lex_at(b, at), "DEFAULT") {
+            // The action is not a DEFAULT constraint on the child column.
+            at = tok_after(lex_at(b, at))
+        } else if tok_is(b, t, "DEFAULT") {
+            let start_at: u64 = at
+            let (value, next) = parse_default(b, at, to, 0)
+            if next <= at || next > to { return .None }
+            dflt = value
+            dflt_text = .Some(raw_text(b, Token { kind: TK_IDENT, off: start_at, len: next - start_at }).trim())
+            at = next
+        } else if tok_is(b, t, "PRIMARY") {
+            let key: Token = lex_at(b, at)
+            if !tok_is(b, key, "KEY") || tok_after(key) > to { return .None }
+            pk = true
+            at = tok_after(key)
+            let dir: Token = lex_at(b, at)
+            if tok_is(b, dir, "DESC") { desc = true; at = tok_after(dir) }
+            else if tok_is(b, dir, "ASC") { at = tok_after(dir) }
+            if tok_is(b, lex_at(b, at), "ON") {
+                let conflict: Token = lex_at(b, tok_after(lex_at(b, at)))
+                if tok_is(b, conflict, "CONFLICT") {
+                    let action: Token = lex_at(b, tok_after(conflict))
+                    if action.kind == TK_END || tok_after(action) > to { return .None }
+                    at = tok_after(action)
+                }
+            }
+            if tok_is(b, lex_at(b, at), "AUTOINCREMENT") {
+                if desc { return .None }
+                autoincrement = true
+                at = tok_after(lex_at(b, at))
+            }
+        } else if tok_is(b, t, "COLLATE") {
+            let c: Token = lex_at(b, at)
+            if tok_after(c) > to { return .None }
+            coll = collation(span_text(b, c))
+            at = tok_after(c)
+        } else if tok_is(b, t, "NOT") {
+            let next: Token = lex_at(b, at)
+            if tok_is(b, next, "NULL") {
+                not_null = true
+                at = tok_after(next)
+            }
+        } else if tok_is(b, t, "GENERATED") || tok_is(b, t, "AS") {
+            if tok_is(b, t, "GENERATED") {
+                if tok_is(b, lex_at(b, at), "ALWAYS") { at = tok_after(lex_at(b, at)) }
+                let as_tok: Token = lex_at(b, at)
+                if !tok_is(b, as_tok, "AS") || tok_after(as_tok) > to { return .None }
+                at = tok_after(as_tok)
+            }
+            let nx: Token = lex_at(b, at)
+            if !tok_punct(b, nx, '(') || tok_after(nx) > to { return .None }
+            let cl: u64 = find_close_paren(b, nx.off)
+            if cl >= to { return .None }
+            generated = true
+            generated_expr = raw_text(b, Token { kind: TK_IDENT, off: nx.off + 1, len: cl - nx.off - 1 }).trim()
+            at = cl + 1
+            generated_virtual = true
+            let kind: Token = lex_at(b, at)
+            if tok_is(b, kind, "STORED") { generated_virtual = false; at = tok_after(kind) }
+            else if tok_is(b, kind, "VIRTUAL") { at = tok_after(kind) }
+        }
+    }
+    let aff: Affinity = affinity_of(decl)
+    let integer_pk: bool = pk && !desc && decl_eq_integer(decl)
+    .Some(ColSpec {
+        name, decl, affinity: aff, pk, integer_pk, not_null, slot: 0, dflt, dflt_text,
+        generated, generated_expr, generated_virtual, autoincrement, coll,
+    })
+}
+
+priv fn default_token(b: [u8], t: Token, sign: u8) -> Dflt {
+    if t.kind == TK_QUOTED || t.kind == TK_STR { return if sign == '-' { Dflt.Unsupported } else { Dflt.Text(span_text(b, t)) } }
+    if t.kind == TK_NUM {
+        if sign == '-' && neg_int_min(b, t) is .Some { return Dflt.Int(std.i64.MIN) }
+        let .Some(v) = literal_number(b, t) else { return Dflt.Unsupported }
+        if v is .Int(i) {
+            if sign != '-' { return Dflt.Int(i) }
+            if i == std.i64.MIN { return Dflt.Unsupported }
+            return Dflt.Int(0 - i)
+        }
+        if v is .Real(f) { return Dflt.Real(if sign == '-' { -f } else { f }) }
+    }
+    if t.kind == TK_IDENT {
+        if tok_is(b, t, "NULL") { return Dflt.Null }
+        if sign == '-' { return Dflt.Unsupported }
+        if tok_is(b, t, "TRUE") { return Dflt.Int(1) }
+        if tok_is(b, t, "FALSE") { return Dflt.Int(0) }
+        if tok_is(b, t, "CURRENT_DATE") { return Dflt.CurrentDate }
+        if tok_is(b, t, "CURRENT_TIME") { return Dflt.CurrentTime }
+        if tok_is(b, t, "CURRENT_TIMESTAMP") { return Dflt.CurrentTimestamp }
+    }
+    Dflt.Unsupported
+}
+
+/// Parses the constant after DEFAULT: NULL, a signed INTEGER or REAL, a string, an
+/// x'..' blob, or a parenthesized version of one of those. Returns the value and the
+/// offset just past it.
+priv fn parse_default(b: [u8], at: u64, to: u64, depth: u64) -> (Dflt, u64) {
+    if depth >= 32 { return (Dflt.Unsupported, to) }
+    let t: Token = lex_at(b, at)
+    if t.kind == TK_END || tok_after(t) > to { return (Dflt.Unsupported, at) }
+    if t.kind == TK_BLOB { return (Dflt.Blob(span_text(b, t)), tok_after(t)) }
+    let sign: u8 = 0
+    let lit_tok: Token = t
+    let next: u64 = tok_after(t)
+    if t.kind == TK_PUNCT && (b[t.off] == '-' || b[t.off] == '+') {
+        sign = b[t.off]
+        lit_tok = lex_at(b, next)
+        if lit_tok.kind == TK_END || tok_after(lit_tok) > to { return (Dflt.Unsupported, next) }
+        next = tok_after(lit_tok)
+    }
+    if lit_tok.kind == TK_PUNCT && b[lit_tok.off] == '(' {
+        let close: u64 = find_close_paren(b, lit_tok.off)
+        if close >= to { return (Dflt.Unsupported, close) }
+        let inner: (Dflt, u64) = parse_default(b, lit_tok.off + 1, close, depth + 1)
+        // exactly one constant inside the parens
+        let after: Token = lex_at(b, inner.1)
+        if after.kind != TK_END && tok_after(after) <= close { return (Dflt.Unsupported, close + 1) }
+        if sign == '-' {
+            if inner.0 is .Int(n) {
+                if n == std.i64.MIN { return (Dflt.Real(9223372036854775808.0), close + 1) }
+                return (Dflt.Int(0 - n), close + 1)
+            }
+            if inner.0 is .Real(f) { return (Dflt.Real(0.0 - f), close + 1) }
+            if inner.0 is .Null { return (Dflt.Null, close + 1) }
+            return (Dflt.Unsupported, close + 1)
+        }
+        return (inner.0, close + 1)
+    }
+    let value = default_token(b, lit_tok, sign)
+    // An unparenthesized bare default is a string, not a column
+    // reference; SQL clock keywords already resolved in `default_token`.
+    if value is .Unsupported && depth == 0 && sign == 0 && lit_tok.kind == TK_IDENT &&
+        !ddl_word_in(b, lit_tok, DDL_NAME_WORDS) &&
+        (!ddl_word_in(b, lit_tok, DDL_TYPE_WORDS) || tok_is(b, lit_tok, "INDEXED")) {
+        return (.Text(raw_text(b, lit_tok)), next)
+    }
+    (value, next)
+}
+
+priv fn decl_eq_integer(decl: str) -> bool {
+    let t: str = decl.trim()
+    if t.len != 7 { return false }
+    tok_is(t, Token { kind: TK_IDENT, off: 0, len: 7 }, "INTEGER")
+}
+
+/// An ordered search is legal only after every position, direction and
+/// comparison rule is known. A complete expression index can still be visited
+/// in full using its arity. A partial index cannot enumerate the table.
+@derive(Copy)
+pub struct IndexKey {
+    pub column: u32,
+    pub coll: Collation,
+    pub desc: bool,
+}
+
+priv struct IndexLayout {
+    priv arity: u64,
+    priv keys: Vec<IndexKey>,
+}
+
+/// A bare NULL is a constant even if the table declares "null". Neither
+/// it nor a reserved expression head proves a column key. TRUE and FALSE
+/// are different: a declared column can shadow either. Keep writer and
+/// read-only search eligibility on this same lexical gate.
+priv fn index_column_token(b: [u8], token: Token) -> bool {
+    if !is_ident_token(token) { return false }
+    token.kind != TK_IDENT || (try stored_reference(b, token, false)) is .Ok
+}
+
+priv fn index_key(t: Table, b: [u8], seg: (u64, u64), descending: bool) -> Option<IndexKey> {
+    let col: Token = lex_at(b, seg.0)
+    if !index_column_token(b, col) || tok_after(col) > seg.1 { return .None }
+    let .Some(ci) = t.col_index(span_text(b, col)) else { return .None }
+    let tail: Token = lex_at(b, tok_after(col))
+    let coll: Collation = t.cols[ci].coll
+    if tok_is(b, tail, "COLLATE") {
+        let name: Token = lex_at(b, tok_after(tail))
+        if !is_ident_token(name) || tok_after(name) > seg.1 { return .None }
+        coll = collation(span_text(b, name))
+        tail = lex_at(b, tok_after(name))
+    }
+    if coll is .Unknown { return .None }
+    let desc: bool = tok_is(b, tail, "DESC")
+    if desc || tok_is(b, tail, "ASC") { tail = lex_at(b, tok_after(tail)) }
+    if tail.off < seg.1 { return .None }
+    .Some(IndexKey { column: ci.to_u32(), coll, desc: descending && desc })
+}
+
+// SQLite's isDupColumn compares column and collation, never direction.
+// The same rule governs primary deduplication, suffix storage and lookup.
+priv fn key_slot(keys: [IndexKey], key: IndexKey) -> Option<u64> {
+    for j in 0..keys.len() {
+        if keys[j].column == key.column && keys[j].coll == key.coll { return .Some(j) }
+    }
+    .None
+}
+
+// A WITHOUT ROWID secondary entry ends in those primary-key columns
+// not already present with the same collation.
+priv fn secondary_keys(def: WriteDef, ix: DbIndex) -> Vec<IndexKey> {
+    if !def.table.without_rowid { return ix.layout.keys.clone() }
+    clustered_keys(def.primary.view_of(), ix)
+}
+
+priv fn clustered_keys(primary: [IndexKey], ix: DbIndex) -> Vec<IndexKey> {
+    let keys: Vec<IndexKey> = []
+    keys.append_copy(ix.layout.keys)
+    for pk in primary {
+        // CREATE INDEX inherits DESC. The implicit UNIQUE index
+        // built as part of CREATE TABLE instead uses ASC suffixes
+        // (SQLite ticket bba7b69f9849b5bf).
+        if key_slot(ix.layout.keys, pk) is .None {
+            keys.push(IndexKey { column: pk.column, coll: pk.coll, desc: ix.sql.len != 0 && pk.desc })
+        }
+    }
+    keys
+}
+
+/// Clears `DESC` flags on schema formats below 4, where SQLite stores every
+/// index and clustered primary-key term in ascending physical order.
+priv fn normalize_desc(mut keys: Vec<IndexKey>, format: u32) {
+    if format >= 4 { return }
+    for key in mut keys { key.desc = false }
+}
+
+priv fn primary_layout(def: WriteDef, ix: DbIndex) -> IndexLayout {
+    let keys: Vec<IndexKey> = secondary_keys(def, ix)
+    IndexLayout { arity: keys.len(), keys }
+}
+
+priv enum CachedDef { Unparsed, Failed, Ready(WriteDef) }
+
+priv fn ensure_table_def(sql: str, count: u64, ti: u64, mut defs: Vec<CachedDef>, hash_key: std.crypto.SipKey) {
+    if defs.len() == 0 {
+        for _ in 0..count { defs.push(.Unparsed) }
+    }
+    if defs[ti] is .Unparsed {
+        defs[ti] = if (try write_table_with_key(sql, hash_key)) is .Ok(def) { .Ready(move def) } else { .Failed }
+    }
+}
+
+priv fn index_layout(s: Schema, ix: DbIndex, format: u32, mut defs: Vec<CachedDef>) -> IndexLayout {
+    let skip: IndexLayout = IndexLayout { arity: 0, keys: [] }
+    let .Some(ti) = s.table_index(ix.table) else { return skip }
+    let t: Table = s.tables[ti]
+    if ix.sql.len == 0 {
+        ensure_table_def(t.sql, s.tables.len(), ti, mut defs, s.hash_key)
+        let .Ready(def) = defs[ti] else { return skip }
+        for auto in def.autos {
+            if name_eq(auto.name, ix.name) {
+                let layout = primary_layout(def, auto)
+                normalize_desc(mut layout.keys, format)
+                return layout
+            }
+        }
+        return skip
+    }
+    if t.without_rowid {
+        // Only bind explicit indexes with a proved locator suffix. In
+        // particular, never treat a partial index as a full scan.
+        let .Some(pk) = t.cluster else { return skip }
+        if !pk.ordered { return skip }
+        let .Ok(explicit) = (try write_index(ix.sql, t)) else { return skip }
+        if !name_eq(ix.name, explicit.name) { return skip }
+        for k in explicit.layout.keys { if k.coll is .Unknown { return skip } }
+        let keys = clustered_keys(pk.terms.view_of(), explicit)
+        normalize_desc(mut keys, format)
+        return IndexLayout { arity: keys.len(), keys }
+    }
+    let b: [u8] = ix.sql
+    let .Some(open) = find_open_paren(b, 0) else { return skip }
+    let close: u64 = find_close_paren(b, open)
+    if close == b.len { return skip }
+    let after: Token = lex_at(b, close + 1)
+    if after.kind != TK_END && !tok_is(b, after, "WHERE") { return skip }
+    let items: Vec<(u64, u64)> = split_items(b, open + 1, close)
+    if items.len() > 32_767 { return skip }
+    let keys: Vec<IndexKey> = []
+    for item in items {
+        let .Some(key) = index_key(t, b, item, format >= 4) else {
+            return IndexLayout { arity: items.len(), keys: [] }
+        }
+        keys.push(key)
+    }
+    IndexLayout { arity: items.len(), keys }
+}
+
+priv fn table_option(sql: [u8], name: str) -> bool {
+    let .Some(open) = find_open_paren(sql, 0) else { return false }
+    let at: u64 = find_close_paren(sql, open) + 1
+    while at < sql.len {
+        let t: Token = lex_at(sql, at)
+        if tok_is(sql, t, name) { return true }
+        at = tok_after(t)
+    }
+    false
+}
+
+// --- schema objects --------------------------------------------------------
+
+/// Separate field positions from permission to use a key for ordered
+/// lookup. An earlier identical UNIQUE can supply its own directions.
+priv struct ClusterKey { priv terms: Vec<IndexKey>, priv number: Option<u64>, priv ordered: bool = true }
+
+priv fn simple_cluster(sql: [u8], keys: [IndexKey], format: u32) -> bool {
+    if format != 4 || keys.len == 0 { return false }
+    for key in keys { if key.coll is .Unknown { return false } }
+    let at = 0u64
+    while at < sql.len {
+        let t = lex_at(sql, at)
+        if tok_is(sql, t, "UNIQUE") || t.kind == TK_BAD { return false }
+        at = tok_after(t)
+    }
+    true
+}
+
+/// A compiled generated-column expression, evaluated against its table row.
+pub struct GenExpr {
+    pub col: u32,
+    pub query: Query,
+}
+
+/// A read-only table: its root page, its DDL, and its parsed columns.
+pub struct Table {
+    pub name: str,
+    pub root: u32,
+    pub sql: str,
+    pub cols: Vec<ColSpec>,
+    pub rowid_alias: Option<u32>,
+    pub without_rowid: bool,
+    priv cluster: Option<ClusterKey> = .None,
+    /// Every generated column's bound expression, in declaration order.
+    pub generated: Vec<GenExpr> = [],
+    /// Generated columns in dependency order (dependencies first).
+    pub generated_order: Vec<u32> = [],
+    /// The INTEGER PRIMARY KEY AUTOINCREMENT column, if any.
+    pub autoincrement: Option<u32> = .None,
+}
+
+/// A secondary index: its root page and key columns by table index.
+priv struct DbIndex {
+    priv name: str,
+    priv table: str,
+    priv root: u32,
+    priv unique: bool,
+    priv layout: IndexLayout,
+    priv sql: str,
+    /// Partial index WHERE expression text, empty for a full index.
+    priv predicate: str = "",
+}
+
+/// Every table, index and view named by `sqlite_schema`.
+pub struct Schema {
+    pub tables: Vec<Table>,
+    priv indexes: Vec<DbIndex>,
+    pub views: Vec<CommonTable>,
+    priv fts: Vec<FtsTable> = [],
+    priv hash_key: std.crypto.SipKey,
+}
+
+/// ASCII case-insensitive name equality (SQLite identifiers fold ASCII only).
+priv fn name_eq(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+@inline
+priv fn find_name<T>(items: [T], matches: |T| -> bool) -> Option<u64> {
+    for i in 0..items.len {
+        if matches(items[i]) { return .Some(i) }
+    }
+    .None
+}
+
+/// Index of `name` among the schema's tables.
+pub fn Schema.table_index(s: Schema, name: str) -> Option<u64> {
+    find_name(s.tables.view_of(), |t| name_eq(t.name, name))
+}
+
+/// Index of `name` among the schema's views.
+pub fn Schema.view_index(s: Schema, name: str) -> Option<u64> {
+    find_name(s.views.view_of(), |v| name_eq(v.name, name))
+}
+
+fn Schema.fts_index(s: Schema, name: str) -> Option<u64> {
+    find_name(s.fts.view_of(), |f| name_eq(f.name, name))
+}
+
+/// Parses `CREATE [TEMP|TEMPORARY] VIEW [IF NOT EXISTS] [schema.]name [(cols)] AS select`.
+priv fn parse_create_view(sql: str, fallback: str) -> Option<CommonTable> {
+    let b: [u8] = sql
+    let d: Ddl = Ddl { b, at: 0 }
+    if !d.accept("CREATE") { return .None }
+    let _ = d.accept("TEMP") || d.accept("TEMPORARY")
+    if !d.accept("VIEW") { return .None }
+    if (try ddl_if_clause(mut d, true)) is .Err { return .None }
+    let vname: Token = d.take()
+    if !is_ident_token(vname) && vname.kind != TK_STR { return .None }
+    if d.punct('.') {
+        d.take()
+        let v2: Token = d.take()
+        if !is_ident_token(v2) && v2.kind != TK_STR { return .None }
+    }
+    let columns: Vec<str> = []
+    if d.punct('(') {
+        let open: Token = d.take()
+        let close: u64 = find_close_paren(b, open.off)
+        if close == b.len { return .None }
+        for item in split_items(b, open.off + 1, close) {
+            let col: Token = lex_at(b, item.0)
+            if (!is_ident_token(col) && col.kind != TK_STR) || lex_at(b, tok_after(col)).off < item.1 { return .None }
+            columns.push(span_text(b, col))
+        }
+        d.at = close + 1
+    }
+    if !d.accept("AS") { return .None }
+    let start: u64 = d.at
+    let end: u64 = b.len
+    while end > start && (is_space(b[end - 1]) || b[end - 1] == ';') { end -= 1 }
+    if end <= start { return .None }
+    let body: str = std.text.from_utf8_slice(b[start..end]) ?? ""
+    if body.len == 0 { return .None }
+    .Some(CommonTable { name: fallback.clone(), columns, sql: body })
+}
+
+/// Index of `name` among a table's columns.
+pub fn Table.col_index(t: Table, name: str) -> Option<u64> {
+    find_name(t.cols.view_of(), |c| name_eq(c.name, name))
+}
+
+// --- reading sqlite_schema -------------------------------------------------
+
+/// Local and overflow bytes share one range reader with streaming output. Never
+/// reserve space based on an unchecked record size read from the file.
+priv fn assemble_upto(mut p: Pager, page: [u8], payload_off: u64, total: u64, local: u64, upto: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if local > total || upto > total || total > reachable_pages(p) * usable(p) { fail Error.Corrupt }
+    if !span_ok(page, payload_off, local) { fail Error.Corrupt }
+    if upto > MAX_BUFFERED_RECORD { fail Error.Unsupported }
+    out.clear()
+    out.push_bytes(page[payload_off..(payload_off + local)])
+    if upto <= local { return }
+    let link = be32(page, payload_off + local)?
+    let pos = local
+    let run = 0i32
+    let g = p.pool.geometry
+    while pos < upto {
+        if link < 2 { fail Error.Corrupt }
+        let id = page_id(g, link.to_u64(), page_count(p))?
+        let hit = fetch(mut p, id, .Current, .Chain(run, upto - pos))?
+        let overflow = page_view(p, hit)?
+        let next = be32(overflow, 0)?
+        let end = std.num.min(total, pos + g.usable - 4)
+        if link == next || (end == total) != (next == 0) { fail Error.Corrupt }
+        out.push_bytes(overflow[4..(4 + std.num.min(end, upto) - pos)])
+        run = if next > link && next - link <= 2 { (next - link).to_i32() }
+            else if link > next && link - next <= 2 { 0 - (link - next).to_i32() } else { 0 }
+        link = next
+        pos = end
+    }
+}
+
+priv fn decode_owned(payload: [u8], need: u64, mut row: Vec<OwnedVal>) fails { Error } {
+    let rec: Rec = Rec { types: [], offs: [], body: 0 }
+    rec_fill(payload, need, mut rec)?
+    let i: u64 = 0
+    while i < rec.types.len() {
+        let v: Val = rec_val(payload, rec, i)?
+        row.push(owned_of(v, Buf { row: payload, lits: b"", agg: b"" }))
+        i += 1
+    }
+}
+
+/// Collects every row of a table b-tree as owned values (schema bootstrap only).
+/// Iterative on an explicit stack, with a depth cap and a visited-page cap, so a page
+/// cycle fails `Corrupt` instead of recursing without end.
+priv fn collect_rows(mut p: Pager, pgno: u32, mut rows: Vec<Vec<OwnedVal>>) needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<i64> = []
+    collect_physical(mut p, pgno, false, mut ids, mut rows)?
+}
+
+priv fn collect_physical(mut p: Pager, pgno: u32, with_ids: bool, mut ids: Vec<i64>, mut rows: Vec<Vec<OwnedVal>>) needs { std.sys.Fs } fails { Error } {
+    let c: TableCursor = TableCursor.open(p, pgno, false)
+    let pagebuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(page_size(p))
+    let rowbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(page_size(p))
+    let size: u64 = 0
+    while c.next(mut p, mut pagebuf)? is .Some(h) {
+        let page: [u8] = pagebuf.view_range(0, usable(p))
+        for i in 0..h.count {
+            let cell: TableCell = c.cell(page, h, i)?
+            if with_ids { ids.push(cell.rowid) }
+            size += cell.total + 128
+            if size > MAX_BUFFERED_RECORD { fail Error.Unsupported }
+            let row: Vec<OwnedVal> = []
+            if cell.local == cell.total {
+                decode_owned(page[cell.payload_off..(cell.payload_off + cell.total)], 8, mut row)?
+            } else {
+                assemble_upto(mut p, page, cell.payload_off, cell.total, cell.local, cell.total, mut rowbuf)?
+                decode_owned(rowbuf.view_of(), 8, mut row)?
+            }
+            rows.push(row)
+        }
+    }
+}
+
+priv fn text_field(row: [OwnedVal], i: u64) -> str fails { Error } {
+    if i >= row.len { fail Error.Corrupt }
+    if row[i] is .Text(s) {
+        return try { std.text.from_utf8_slice(s)? } catch { std.Malformed { .. } => fail Error.Corrupt }
+    }
+    if i == 4 && row[i] is .Null { return "" }
+    fail Error.Corrupt
+}
+
+/// A schema int field as a page number: out-of-range values become 0 (never truncated).
+priv fn u32_of_i64(n: i64) -> u32 {
+    if n < 0 || n > 4294967295 { return 0 }
+    n.to_u32()
+}
+
+priv fn int_field(row: [OwnedVal], i: u64) -> u32 {
+    if i >= row.len() { return 0 }
+    match row[i] {
+        .Int(n) => u32_of_i64(n)
+        .Real(_) => 0
+        _ => 0
+    }
+}
+
+/// Reads `sqlite_schema` from page 1 and parses every table and index definition.
+priv fn load_schema(mut p: Pager) -> Schema needs { std.sys.Fs } fails { Error } {
+    let defs: Vec<CachedDef> = []
+    load_schema_with(mut p, mut defs, default_hash_key())?
+}
+
+priv fn load_schema_with(mut p: Pager, mut defs: Vec<CachedDef>, hash_key: std.crypto.SipKey) -> Schema needs { std.sys.Fs } fails { Error } {
+    let rows: Vec<Vec<OwnedVal>> = []
+    collect_rows(mut p, 1, mut rows)?
+    let s: Schema = Schema { tables: [], indexes: [], views: [], hash_key }
+    let i: u64 = 0
+    while i < rows.len() {
+        let kind: str = text_field(rows[i], 0)?
+        let name: str = text_field(rows[i], 1)?
+        let tbl: str = text_field(rows[i], 2)?
+        let root: u32 = int_field(rows[i], 3)
+        let sql: str = text_field(rows[i], 4)?
+        let is_virtual: bool = starts_create_virtual(sql)
+        if is_virtual && name_eq(kind, "table") && root == 0 {
+            if (try fts_parse_ddl(sql)) is .Ok(ft) && name_eq(name, ft.name) {
+                s.fts.push(move ft)
+            }
+        }
+        if (sql.len > 0 || name_eq(kind, "index")) && !is_virtual {
+            if name_eq(kind, "table") {
+                let primary: Vec<IndexKey> = []
+                let cols = table_columns(sql, mut primary)
+                let without_rowid: bool = table_option(sql, "WITHOUT")
+                if table_option(sql, "STRICT") {
+                    for col in mut cols { if name_eq(col.decl, "ANY") { col.affinity = .Blob } }
+                }
+                let alias: Option<u32> = .None
+                if !without_rowid {
+                    let ci: u64 = 0
+                    while ci < cols.len() {
+                        if cols[ci].integer_pk {
+                            match alias {
+                                .None => alias = .Some(ci.to_u32())
+                                .Some(_) => ()
+                            }
+                        }
+                        ci += 1
+                    }
+                }
+                let cluster: Option<ClusterKey> = .None
+                if without_rowid && cols.len() != 0 {
+                    let fmt: u32 = header(p).schema_format
+                    if (try write_table_with_key(sql, hash_key)) is .Ok(def) {
+                        let terms: Vec<IndexKey> = def.primary.clone()
+                        normalize_desc(mut terms, fmt)
+                        cluster = .Some(ClusterKey { terms: move terms, number: def.primary_index, ordered: true })
+                    } else {
+                        let ordered = simple_cluster(sql, primary.view_of(), fmt)
+                        cluster = .Some(ClusterKey { terms: move primary, number: .None, ordered })
+                    }
+                }
+                let auto: Option<u32> = .None
+                if !without_rowid {
+                    for ci in 0..cols.len() {
+                        if cols[ci].autoincrement && cols[ci].integer_pk { auto = .Some(ci.to_u32()) }
+                    }
+                }
+                let table: Table = Table { name, root, sql, cols, rowid_alias: alias, without_rowid, cluster, autoincrement: auto }
+                populate_generated(mut table)?
+                s.tables.push(move table)
+            } else if name_eq(kind, "index") {
+                let unique: bool = sql.len == 0 || starts_create_unique(sql)
+                let pred = index_predicate_text(sql)
+                s.indexes.push(DbIndex { name, table: tbl, root, unique, layout: IndexLayout { arity: 0, keys: [] }, sql, predicate: pred })
+            } else if name_eq(kind, "view") {
+                if !(rows[i][3] is .Int(0)) { fail Error.Corrupt }
+                if parse_create_view(sql, name) is .Some(v) {
+                    s.views.push(move v)
+                }
+            }
+        }
+        i += 1
+    }
+    for j in 0..s.indexes.len() {
+        let layout: IndexLayout = index_layout(s, s.indexes[j], header(p).schema_format, mut defs)
+        s.indexes[j].layout = move layout
+    }
+    s
+}
+
+priv fn create_has(b: [u8], word: str) -> bool {
+    let first: Token = lex_at(b, 0)
+    tok_is(b, first, "CREATE") && tok_is(b, lex_at(b, tok_after(first)), word)
+}
+
+priv fn starts_create_virtual(b: [u8]) -> bool { create_has(b, "VIRTUAL") }
+priv fn starts_create_unique(sql: str) -> bool { create_has(sql, "UNIQUE") }
+
+/// The WHERE predicate text of a partial index SQL statement, or empty.
+priv fn index_predicate_text(sql: str) -> str {
+    let b: [u8] = sql
+    let .Some(open) = find_open_paren(b, 0) else { return "" }
+    let close: u64 = find_close_paren(b, open)
+    if close >= b.len { return "" }
+    let at: Token = lex_at(b, close + 1)
+    if !tok_is(b, at, "WHERE") { return "" }
+    let start: u64 = tok_after(at)
+    let end: u64 = if b.len > 0 && b[b.len - 1] == ';' { b.len - 1 } else { b.len }
+    if start > end { return "" }
+    raw_text(b, Token { kind: TK_IDENT, off: start, len: end - start }).trim()
+}

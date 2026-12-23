@@ -1,0 +1,338 @@
+/// Cursor lifecycle and navigation (`open_cursor`, `seek`, `first`, `advance`, `payload_at`,
+/// `place_rowid`) and overflow payload streaming (`walk_payload`, `pull_payload`) for `tree.blood`.
+namespace bsqlite;
+
+// ---- cursor ------------------------------------------------------------------
+
+priv fn open_cursor(p: Pager, spec: TreeSpec, at: VisibilityAt, dir: Direction) -> Cursor {
+    Cursor {
+        tree: spec.id, schema: p.schema_epoch, revision: p.mutation, at,
+        path: [], here: .None, resume: .None, direction: dir,
+    }
+}
+
+priv fn tr_set(mut c: Cursor, p: Pager, page: PageId, slot: u32, height: u32) -> Option<Place> {
+    let here = Place { page, slot: CellId { raw: slot }, side: .At, height, revision: p.mutation }
+    c.here = .Some(here)
+    .Some(here)
+}
+
+priv fn tr_last(c: Cursor) -> u64 fails { Error } {
+    if c.path.len() == 0 { fail Error.Corrupt }
+    c.path.len() - 1
+}
+
+/// Descend from a page to its first (or last) leaf entry, extending the path.
+priv fn tr_extreme(mut p: Pager, spec: TreeSpec, mut c: Cursor, from: PageId, last: bool) -> Option<Place> needs { std.sys.Fs } fails { Error } {
+    let id = from
+    loop {
+        if c.path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+        let n = tr_node(mut p, spec, c.at, id)?
+        if tr_leaf(n.kind) {
+            if n.count == 0 {
+                if c.path.len() != 0 { fail Error.Corrupt }
+                c.here = .None
+                return .None
+            }
+            let slot = if last { n.count - 1 } else { 0u32 }
+            c.path.push(Step { page: id, child: slot })
+            return tr_set(mut c, p, id, slot, 0)
+        }
+        let k = if last { n.count } else { 0u32 }
+        c.path.push(Step { page: id, child: k })
+        id = tr_child(mut p, c.at, id, n, k)?
+    }
+}
+
+priv fn tr_fresh(p: Pager, spec: TreeSpec, c: Cursor) fails { Error } {
+    if c.tree != spec.id || c.revision != p.mutation || c.schema != p.schema_epoch { fail Error.Corrupt }
+}
+
+/// In-order successor: table trees visit leaf rows only; index trees visit
+/// child0, key0, ..., key(n-1), childN.
+priv fn tr_next(mut p: Pager, spec: TreeSpec, mut c: Cursor) -> Option<Place> needs { std.sys.Fs } fails { Error } {
+    let .Some(here) = c.here else { return .None }
+    let index = !node_table_tree(spec.kind)
+    let last = tr_last(c)?
+    if here.height != 0 {
+        let top = c.path[last]
+        let n = tr_node(mut p, spec, c.at, top.page)?
+        if top.child >= n.count { fail Error.Corrupt }
+        c.path[last].child = top.child + 1
+        let child = tr_child(mut p, c.at, top.page, n, top.child + 1)?
+        return tr_extreme(mut p, spec, mut c, child, false)?
+    }
+    let n = tr_node(mut p, spec, c.at, here.page)?
+    let s = here.slot.raw
+    if s + 1 < n.count {
+        c.path[last].child = s + 1
+        return tr_set(mut c, p, here.page, s + 1, 0)
+    }
+    let leaf_depth = last
+    loop {
+        c.path.truncate(c.path.len() - 1)
+        if c.path.len() == 0 {
+            c.here = .None
+            return .None
+        }
+        let at = c.path.len() - 1
+        let top = c.path[at]
+        let pn = tr_node(mut p, spec, c.at, top.page)?
+        if top.child < pn.count {
+            if index { return tr_set(mut c, p, top.page, top.child, (leaf_depth - at).to_u32()) }
+            c.path[at].child = top.child + 1
+            let child = tr_child(mut p, c.at, top.page, pn, top.child + 1)?
+            return tr_extreme(mut p, spec, mut c, child, false)?
+        }
+    }
+}
+
+/// In-order predecessor, the mirror of tr_next.
+priv fn tr_prev(mut p: Pager, spec: TreeSpec, mut c: Cursor) -> Option<Place> needs { std.sys.Fs } fails { Error } {
+    let .Some(here) = c.here else { return .None }
+    let index = !node_table_tree(spec.kind)
+    let last = tr_last(c)?
+    if here.height != 0 {
+        let top = c.path[last]
+        let n = tr_node(mut p, spec, c.at, top.page)?
+        let child = tr_child(mut p, c.at, top.page, n, top.child)?
+        return tr_extreme(mut p, spec, mut c, child, true)?
+    }
+    let s = here.slot.raw
+    if s > 0 {
+        c.path[last].child = s - 1
+        return tr_set(mut c, p, here.page, s - 1, 0)
+    }
+    let leaf_depth = last
+    loop {
+        c.path.truncate(c.path.len() - 1)
+        if c.path.len() == 0 {
+            c.here = .None
+            return .None
+        }
+        let at = c.path.len() - 1
+        let top = c.path[at]
+        if top.child > 0 {
+            c.path[at].child = top.child - 1
+            if index { return tr_set(mut c, p, top.page, top.child - 1, (leaf_depth - at).to_u32()) }
+            let pn = tr_node(mut p, spec, c.at, top.page)?
+            let child = tr_child(mut p, c.at, top.page, pn, top.child - 1)?
+            return tr_extreme(mut p, spec, mut c, child, true)?
+        }
+    }
+}
+
+/// Lower is first >= and Upper first > in tree order; a Desc cursor takes
+/// the mirror: Lower is last <= and Upper last <. EOF is .None.
+priv fn seek(mut p: Pager, spec: TreeSpec, mut c: Cursor, key: Key, bound: BoundKind, mut tmp: Decode) -> Option<Place> needs { std.sys.Fs } fails { Error } {
+    if c.tree != spec.id { fail Error.Corrupt }
+    tr_key_fits(spec, key)?
+    c.path.clear()
+    c.here = .None
+    c.resume = .None
+    c.revision = p.mutation
+    c.schema = p.schema_epoch
+    let desc = c.direction is .Desc
+    let strict = if desc { bound is .Lower } else { bound is .Upper }
+    let id = spec.root
+    if key is .Record(right, terms) {
+        let probe = key_probe_new(spec, right, terms)
+        let g = p.pool.geometry
+        let u = g.usable
+        let geom_ok = valid_geometry(g)
+        let max_local = if geom_ok { (u - 12) * 64 / 255 - 23 } else { 0u64 }
+        let lock_pg = if geom_ok { lock_page(g).to_u32() } else { 0u32 }
+        loop {
+            if c.path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+            let t = fetch(mut p, id, c.at, .Seek)?
+            let (lo, hi, eq_slot) = (0u32, 0u32, NO_FRAME)
+            let done = false
+            let next_id = PageId { raw: 0 }
+            let n = {
+                let page = page_view(p, t)?
+                let nd = tr_index_head(page, id, g, spec)?
+                hi = nd.count
+                if geom_ok && probe.valid && id.raw != 0 && id.raw.to_u64() <= MAX_DB_PAGES && id.raw != lock_pg {
+                    let bytes = page[0..u]
+                    let sk: SlotKind = if nd.kind is .IndexBranch { .Branch } else { .Leaf }
+                    done = tr_record_slot(bytes, id.raw, lock_pg, nd.first.to_u64(), nd.content.to_u64(),
+                        nd.count, sk, max_local, probe, right, strict, mut lo, mut hi, mut eq_slot)
+                    if done && (nd.kind is .IndexBranch) {
+                        next_id = tr_index_child_fast(bytes, id, g, nd, lo, max_local, lock_pg)?
+                    }
+                }
+                nd
+            }
+            if done {
+                if tr_leaf(n.kind) {
+                    return tr_seek_leaf(mut p, spec, mut c, id, n, lo, desc)?
+                }
+                c.path.push(Step { page: id, child: lo })
+                id = next_id
+                continue
+            }
+            let (i, _) = tr_search_record_slow(mut p, spec, c.at, id, mut t, n, probe, right, terms, strict, mut lo, mut hi, mut eq_slot, mut tmp)?
+            if tr_leaf(n.kind) {
+                return tr_seek_leaf(mut p, spec, mut c, id, n, i, desc)?
+            }
+            c.path.push(Step { page: id, child: i })
+            id = tr_child_view(p, t, id, n, i)?
+        }
+    }
+    let .Rowid(target) = key else { fail Error.Corrupt }
+    loop {
+        if c.path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+        let t = fetch(mut p, id, c.at, .Seek)?
+        let n = tr_view_head(p, t, id, spec)?
+        let i = tr_rowid_slot(page_view(p, t)?, id, p.pool.geometry, n, target, strict, .Cell)?
+        if tr_leaf(n.kind) {
+            return tr_seek_leaf(mut p, spec, mut c, id, n, i, desc)?
+        }
+        c.path.push(Step { page: id, child: i })
+        id = tr_child_view(p, t, id, n, i)?
+    }
+}
+
+priv fn tr_seek_leaf(mut p: Pager, spec: TreeSpec, mut c: Cursor, id: PageId, n: Node, i: u32, desc: bool) -> Option<Place> needs { std.sys.Fs } fails { Error } {
+    if n.count == 0 {
+        if c.path.len() != 0 { fail Error.Corrupt }
+        return .None
+    }
+    if !desc {
+        if i < n.count {
+            c.path.push(Step { page: id, child: i })
+            return tr_set(mut c, p, id, i, 0)
+        }
+        // Past the final leaf entry: walk directly up the path without re-fetching `id`.
+        let leaf_depth = c.path.len()
+        let index = !node_table_tree(spec.kind)
+        while c.path.len() != 0 {
+            let at = c.path.len() - 1
+            let top = c.path[at]
+            let t = fetch(mut p, top.page, c.at, .Seek)?
+            let pn = tr_view_head(p, t, top.page, spec)?
+            if top.child < pn.count {
+                if index { return tr_set(mut c, p, top.page, top.child, (leaf_depth - at).to_u32()) }
+                c.path[at].child = top.child + 1
+                let child = tr_child_view(p, t, top.page, pn, top.child + 1)?
+                return tr_extreme(mut p, spec, mut c, child, false)?
+            }
+            c.path.truncate(at)
+        }
+        c.here = .None
+        return .None
+    }
+    if i > 0 {
+        c.path.push(Step { page: id, child: i - 1 })
+        return tr_set(mut c, p, id, i - 1, 0)
+    }
+    c.path.push(Step { page: id, child: 0 })
+    let _ = tr_set(mut c, p, id, 0, 0)
+    tr_prev(mut p, spec, mut c)?
+}
+
+/// The first entry in cursor order.
+priv fn first(mut p: Pager, spec: TreeSpec, mut c: Cursor) -> Option<Place> needs { std.sys.Fs } fails { Error } {
+    if c.tree != spec.id { fail Error.Corrupt }
+    c.path.clear()
+    c.here = .None
+    c.revision = p.mutation
+    c.schema = p.schema_epoch
+    tr_extreme(mut p, spec, mut c, spec.root, c.direction is .Desc)?
+}
+
+priv fn advance(mut p: Pager, spec: TreeSpec, mut c: Cursor, mut tmp: Decode) -> Option<Place> needs { std.sys.Fs } fails { Error } {
+    tr_fresh(p, spec, c)?
+    let _ = tmp
+    if c.direction is .Desc { tr_prev(mut p, spec, mut c)? } else { tr_next(mut p, spec, mut c)? }
+}
+
+priv fn tr_here(p: Pager, spec: TreeSpec, c: Cursor, pos: Place) fails { Error } {
+    tr_fresh(p, spec, c)?
+    let .Some(h) = c.here else { fail Error.Corrupt }
+    if pos.revision != p.mutation || h.page != pos.page || h.slot != pos.slot || h.height != pos.height { fail Error.Corrupt }
+}
+
+priv fn payload_at(mut p: Pager, spec: TreeSpec, c: Cursor, pos: Place) -> Payload needs { std.sys.Fs } fails { Error } {
+    tr_here(p, spec, c, pos)?
+    let t = fetch(mut p, pos.page, c.at, .Seek)?
+    let page = page_view(p, t)?
+    let g = p.pool.geometry
+    let n = if node_table_tree(spec.kind) { tr_head(page, pos.page, g, spec)? }
+        else { tr_index_head(page, pos.page, g, spec)? }
+    let (_, data) = tr_cell_at(page, pos.page, g, n, pos.slot.raw)?
+    let .Some(d) = data else { fail Error.Corrupt }
+    d
+}
+
+/// The rowid of a table leaf entry.
+priv fn place_rowid(mut p: Pager, spec: TreeSpec, c: Cursor, pos: Place) -> i64 needs { std.sys.Fs } fails { Error } {
+    tr_here(p, spec, c, pos)?
+    let t = fetch(mut p, pos.page, c.at, .Seek)?
+    let page = page_view(p, t)?
+    let g = p.pool.geometry
+    let n = tr_head(page, pos.page, g, spec)?
+    if !(n.kind is .TableLeaf) { fail Error.Corrupt }
+    let (cell, _) = tr_cell_at(page, pos.page, g, n, pos.slot.raw)?
+    let .Some(r) = cell.rowid else { fail Error.Corrupt }
+    r
+}
+
+// ---- payload streaming -------------------------------------------------------
+
+priv fn walk_payload(data: Payload) -> Walk fails { Error } {
+    let local = data.local.to_u64()
+    if local > data.total || (local < data.total) != (data.first is .Some) { fail Error.Corrupt }
+    Walk { data, next: data.first, remaining: data.total, consumed: 0 }
+}
+
+/// Append the next bytes of the payload to out, crossing overflow links as
+/// they are reached. Each link is checked before its page is used; the last is zero.
+priv fn pull_payload(mut p: Pager, at: VisibilityAt, mut walk: Walk, bytes: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if bytes > walk.remaining { fail Error.Corrupt }
+    let g = p.pool.geometry
+    let cap = g.usable - 4
+    let need = bytes
+    let local = walk.data.local.to_u64()
+    if walk.data.total > local {
+        let need_pages: u64 = 1u64 + (walk.data.total - local - 1u64) / cap
+        let vis: u64 = visible_count(p, at)
+        let reserved: u64 = if walk.data.page.raw == 1u32 { 1u64 } else { 2u64 }
+        let max_ovf: u64 = if vis > reserved { vis - reserved } else { 0u64 }
+        if need_pages > max_ovf { fail Error.Corrupt }
+    }
+    if need != 0 && walk.consumed < local {
+        let take = std.num.min(need, local - walk.consumed)
+        let t = fetch(mut p, walk.data.page, at, .Seek)?
+        tr_copy(p, t, walk.data.off.to_u64() + walk.consumed, take, mut out)?
+        walk.consumed += take
+        walk.remaining -= take
+        need -= take
+    }
+    while need != 0 {
+        let .Some(page) = walk.next else { fail Error.Corrupt }
+        let within = (walk.consumed - local) % cap
+        if within == 0 {
+            if page.raw == 1u32 || page.raw == walk.data.page.raw || page.raw == walk.tortoise {
+                fail Error.Corrupt
+            }
+            walk.visited += 1u32
+            if (walk.visited & (walk.visited - 1u32)) == 0u32 {
+                walk.tortoise = page.raw
+            }
+        }
+        let take = std.num.min(need, cap - within)
+        let t = fetch(mut p, page, at, .Seek)?
+        let raw = tr_copy_link(p, t, 4 + within, take, mut out)?
+        walk.consumed += take
+        walk.remaining -= take
+        need -= take
+        if walk.remaining == 0 {
+            if raw != 0 { fail Error.Corrupt }
+            walk.next = .None
+        } else if within + take == cap {
+            if raw == 0 { fail Error.Corrupt }
+            walk.next = .Some(node_page_ref(g, page, raw)?)
+        }
+    }
+}

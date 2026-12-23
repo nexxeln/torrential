@@ -1,0 +1,146 @@
+namespace bsqlite
+
+priv fn abi_bind_int64_err(mut child: AbiPrepared, index: u32, tag: u64) -> i32 {
+    if index == 0 || index > child.stmt.parameter_count() {
+        return set_range_diag(mut child.last, mut child.meta)
+    }
+    let e = if tag != child.stmt.owner { statement_dead_err(tag) } else { Error.Usage }
+    set_simple_err(mut child.last, mut child.meta, e)
+}
+
+priv fn abi_column_err(mut child: AbiPrepared, column: u32, tag: u64) -> i32 {
+    if column >= child.stmt.column_count() {
+        return set_range_diag(mut child.last, mut child.meta)
+    }
+    let e = if tag != child.stmt.owner { statement_dead_err(tag) } else { Error.Usage }
+    set_simple_err(mut child.last, mut child.meta, e)
+}
+
+@inline
+priv fn abi_bind_int64(handle: u64, index: u32, value: i64) -> i32 {
+    let ticket = match std.hot.try_box_ticket(handle, CHILD_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    let tag = family_tag(stmts[0].stmt)
+    let rc = if tag == stmts[0].stmt.owner && stmts[0].stmt.state is .Ready &&
+        index != 0 && index.to_u64() <= stmts[0].stmt.values.len() {
+        write_binding_int64(mut stmts[0].stmt, index - 1, value)
+        if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
+        ABI_OK
+    } else {
+        abi_bind_int64_err(mut stmts[0], index, tag)
+    }
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+@inline
+priv fn abi_bind(handle: u64, index: u32, binding: Binding) -> i32 {
+    let ticket = match std.hot.try_box_ticket(handle, CHILD_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    let rc = if index == 0 || index > stmts[0].stmt.parameter_count() {
+        set_range_diag(mut stmts[0].last, mut stmts[0].meta)
+    } else if (try set_binding(mut stmts[0].stmt, index, binding)) is .Err(e) {
+        set_simple_err(mut stmts[0].last, mut stmts[0].meta, e)
+    } else {
+        if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
+        ABI_OK
+    }
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+priv fn abi_count(handle: u64, params: bool, mut count: u32) -> i32 {
+    count = 0
+    let ticket = match std.hot.try_box_ticket(handle, CHILD_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    count = if params { stmts[0].stmt.parameter_count() } else { stmts[0].stmt.column_count() }
+    if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
+    std.hot.box_restore(move token, move stmts)
+    ABI_OK
+}
+
+/// Conversions are observations, never updates to the source cell.
+@inline
+priv fn abi_kind(value: OwnedVal) -> u32 {
+    match value {
+        .Int => ABI_INTEGER,
+        .Real => ABI_FLOAT,
+        .Text => ABI_TEXT,
+        .Blob => ABI_BLOB,
+        .Null => ABI_NULL,
+    }
+}
+
+priv fn abi_integer_slow(value: OwnedVal) -> i64 {
+    match value {
+        .Real(f) => real_to_i64_trunc(f),
+        .Text(b) | .Blob(b) => cast_integer(b.view_of()),
+        _ => 0,
+    }
+}
+
+@inline
+priv fn abi_integer(value: OwnedVal) -> i64 {
+    match value {
+        .Int(i) => i,
+        .Null => 0,
+        _ => abi_integer_slow(value),
+    }
+}
+
+// Parse the prefix directly as a double: going through integer affinity
+// first loses the sign of e.g. "-0" or "-0e" (a partial exponent).
+priv fn abi_double_prefix(b: [u8]) -> f64 {
+    let (start, end, _) = numeric_bounds(b)
+    if start == end { return 0.0 }
+    let from: u64 = if b[start] == '+' { start + 1 } else { start }
+    parse_f64_opt(std.text.from_utf8_slice(b[from..end]) ?? "") ?? 0.0
+}
+
+priv fn abi_real(value: OwnedVal) -> f64 {
+    match value {
+        .Null => 0.0, .Int(i) => i.to_f64(), .Real(f) => f,
+        .Text(b) | .Blob(b) => abi_double_prefix(b.view_of()),
+    }
+}
+
+priv fn abi_bytes(value: OwnedVal, mut out: [u8]) -> u64 {
+    let bytes = std.bytes.Bytes.new()
+    match value {
+        .Null => return 0,
+        .Int(i) => bytes.push_i64(i), .Real(f) => fmt_real(f, mut bytes),
+        .Text(b) | .Blob(b) => return abi_copy(b.view_of(), mut out),
+    }
+    abi_copy(bytes.view_of(), mut out)
+}
+
+priv fn abi_column_bytes(handle: u64, column: u32, name: bool, mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    let ticket = match std.hot.try_box_ticket(handle, CHILD_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    let rc = if column >= stmts[0].stmt.column_count() {
+        set_range_diag(mut stmts[0].last, mut stmts[0].meta)
+    } else {
+        match (try {
+            if name { abi_copy(stmts[0].stmt.column_name(column)?, mut out) }
+            else { abi_bytes(stmts[0].stmt.column(column)?, mut out) }
+        }) {
+            .Ok(n) => {
+                needed = n
+                if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
+                ABI_OK
+            }
+            .Err(e) => set_simple_err(mut stmts[0].last, mut stmts[0].meta, e),
+        }
+    }
+    std.hot.box_restore(move token, move stmts)
+    rc
+}

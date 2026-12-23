@@ -1,0 +1,948 @@
+/// `bsqlite` register-based fast aggregate scan planning and execution.
+namespace bsqlite
+
+// ---- aggregate scans -----------------------------------------------------------
+
+/// An aggregate whose integer inputs step in registers.
+@derive(Copy, Eq)
+priv enum FastAggOp { CountStar, CountCol, Sum, Total, Avg, Min, Max }
+
+/// Unary scalar wrapped directly around a local column in `fast_agg`.
+@derive(Copy, Eq)
+priv enum FastUnaryOp { None, Length, Octets, Abs }
+
+priv const NO_ARITH: u32 = std.u32.MAX
+priv const ASCII_SWAR_LO: u64 = 0x0101_0101_0101_0101u64
+priv const ASCII_SWAR_HI: u64 = 0x8080_8080_8080_8080u64
+
+@derive(Copy)
+priv struct FastAggTerm { priv op: FastAggOp, priv col: LocalCol, priv affinity: Affinity, priv coll: Collation, priv unary: FastUnaryOp = .None }
+
+@derive(Copy)
+priv enum FastAggMode { Ungrouped, Grouped(LocalCol) }
+
+/// One table, at most one integer-or-NULL group key, bare-column, unary scalar
+/// (`length`, `octet_length`, `abs`) or simple arithmetic aggregates, and a
+/// local aggregate filter.
+priv struct FastAggPlan {
+    priv mode: FastAggMode,
+    priv terms: Vec<FastAggTerm>,
+    priv ariths: Vec<LocalArith> = [],
+    priv term_arith: Vec<u32> = [],
+    priv filter: AggFilter,
+    priv need: u64,
+    priv has_unary: bool = false,
+    priv sample_minmax: i32 = -1i32,
+}
+
+@inline
+priv fn unary_scalar(u: FastUnaryOp) -> Scalar {
+    match u { .Length => .Length, .Octets => .Octets, .Abs => .Abs, .None => .Abs }
+}
+
+/// A single-argument `length(col)`, `octet_length(col)`, or `abs(col)` over a
+/// bare local column or rowid, through alias wrappers.
+priv fn local_unary(q: Query, t: TableRef, e: ExprId) -> Option<(FastUnaryOp, LocalCol, Affinity)> {
+    let .Call(c) = q.exprs[gs_target(q, e).raw].kind else { return .None }
+    if c.count != 1 || c.first.to_u64() >= q.args.len() { return .None }
+    let op: FastUnaryOp = match c.func {
+        .Length => .Length,
+        .Octets => .Octets,
+        .Abs => .Abs,
+        _ => return .None,
+    }
+    let (col, affinity) = local_expr(q, t, q.args[c.first.to_u64()])?
+    .Some((op, col, affinity))
+}
+
+/// Non-zero iff `w` contains `0x00` or a byte `>= 0x80`.
+@inline @overflow(wrap)
+priv fn swar_non_ascii_or_nul(w: u64) -> u64 { ((w - ASCII_SWAR_LO) | w) & ASCII_SWAR_HI }
+
+/// Cold fallback for UTF-8 `TEXT` containing `0x00` or bytes `>= 0x80`, matching
+/// `eval_unary(.Length)` exactly (including `utf8_step` on malformed bytes).
+@cold
+priv fn text_len_nul_slow(raw: [u8]) -> i64 {
+    let count: i64 = 0
+    let at: u64 = 0
+    while at < raw.len && raw[at] != 0u8 {
+        at = utf8_step(raw, at)
+        count += 1
+    }
+    count
+}
+
+/// Character length of UTF-8 `TEXT` up to the first `0x00`, identical to
+/// `eval_unary(.Length)`. Returns `raw.len` when every byte is in `0x01..=0x7f`.
+@inline @overflow(wrap)
+priv fn text_len_fast(raw: [u8]) -> i64 {
+    let n = raw.len
+    if n >= 32 {
+        let v1 = std.simd.u8x32.splat(1u8)
+        let v80 = std.simd.u8x32.splat(0x80u8)
+        let bad = std.simd.u8x32.splat(0u8)
+        let limit = n - 32
+        let i = 0u64
+        while i <= limit {
+            let v = std.simd.u8x32.load(raw, i)
+            bad = bad | (v - v1) | v
+            i += 32
+        }
+        if i < n {
+            let v = std.simd.u8x32.load(raw, n - 32)
+            bad = bad | (v - v1) | v
+        }
+        if (bad >= v80).bitmask() == 0u32 { return n.to_i64() }
+        return text_len_nul_slow(raw)
+    }
+    if n >= 16 {
+        let v1 = std.simd.u8x16.splat(1u8)
+        let v80 = std.simd.u8x16.splat(0x80u8)
+        let a = std.simd.u8x16.load(raw, 0)
+        let b = std.simd.u8x16.load(raw, n - 16)
+        let bad = (a - v1) | a | (b - v1) | b
+        if (bad >= v80).bitmask() == 0u32 { return n.to_i64() }
+        return text_len_nul_slow(raw)
+    }
+    if n >= 8 {
+        let w0 = std.bytes.load_u64_le(raw, 0)
+        let w1 = std.bytes.load_u64_le(raw, n - 8)
+        if (swar_non_ascii_or_nul(w0) | swar_non_ascii_or_nul(w1)) == 0u64 { return n.to_i64() }
+        return text_len_nul_slow(raw)
+    }
+    let bad = 0u64
+    for i in 0..n {
+        let b = raw[i].to_u64()
+        bad = bad | (b - 1u64) | b
+    }
+    if (bad & 0x80u64) == 0u64 { return n.to_i64() }
+    text_len_nul_slow(raw)
+}
+
+/// Evaluate a unary scalar directly into an integer or NULL without allocating.
+/// Returns `.Other` for numeric formatting, `REAL` affinity `abs`, `abs(i64::MIN)`,
+/// or stored `NaN` so `fold_terms` delegates directly to `eval_unary`.
+@inline(always)
+priv fn eval_unary_fast(unary: FastUnaryOp, col: LocalCol, affinity: Affinity, f: LocalFields, payload: [u8], rowid: i64) -> LocalNum {
+    match unary {
+        .Length => {
+            let .Field(i) = col else { return .Other }
+            if i >= f.count || i >= LOCAL_FIELDS { return .Null }
+            let serial = f.types[i]
+            if serial == 0 { return .Null }
+            if serial >= 12 {
+                let width = (serial - 12u64) >> 1u64
+                if (serial & 1u64) == 0u64 { return .Int(width.to_i64()) }
+                let off = f.offs[i]
+                return .Int(text_len_fast(payload[off..(off + width)]))
+            }
+            .Other
+        }
+        .Octets => {
+            let .Field(i) = col else { return .Other }
+            if i >= f.count || i >= LOCAL_FIELDS { return .Null }
+            let serial = f.types[i]
+            if serial == 0 { return .Null }
+            if serial >= 12 { return .Int(((serial - 12u64) >> 1u64).to_i64()) }
+            .Other
+        }
+        .Abs => match f.num(payload, rowid, col) {
+            .Null => .Null,
+            .Int(v) => if affinity is .Real || v == std.i64.MIN { .Other } else { .Int(if v < 0 { 0i64.wrapping_sub(v) } else { v }) },
+            .Other => .Other,
+        },
+        .None => .Other,
+    }
+}
+
+/// A finished aggregate, a shape this scan does not serve (another
+/// specialization may), or a row met mid-scan that only the general executor
+/// can serve, which therefore runs next.
+@derive(Copy)
+priv enum FastAggRun { Done(Outcome), Ineligible, BailToGeneric }
+
+priv fn fast_agg_plan(q: Query, t: TableRef) -> Option<FastAggPlan> {
+    if !q.has_agg || has_win_syntax(q) || t.root == 0 || t.without_rowid { return .None }
+    if q.group_by.len() > 1 || q.having is .Some || q.arms.len() > 0 || q.sources.len() != 1 || q.value_rows.len() > 0 { return .None }
+    if q.sources[0].hint is .Force { return .None }
+    let .Some(filter) = agg_filter(q, t, q.filter) else { return .None }
+    let need = filter.need
+    let plan = FastAggPlan { mode: .Ungrouped, terms: [], filter, need }
+    let has_minmax = false
+    if q.group_by.len() == 1 {
+        // A REAL column reads integer keys back as REAL; leave those to grouping.
+        let .Some((col, affinity)) = local_expr(q, t, q.group_by[0]) else { return .None }
+        if affinity is .Real { return .None }
+        plan.mode = .Grouped(col)
+        plan.need = std.num.max(plan.need, col.need())
+    }
+    for spec in q.agg_args {
+        if spec.distinct || spec.filter is .Some || spec.separator is .Some { return .None }
+        let op: FastAggOp = match spec.func {
+            .Count => if spec.arg is .None { .CountStar } else { .CountCol },
+            .Sum => .Sum, .Total => .Total, .Avg => .Avg, .Min => .Min, .Max => .Max,
+            .Concat => return .None,
+        }
+        if op is .Min | .Max { has_minmax = true }
+        let term = FastAggTerm { op, col: .Rowid, affinity: .Integer, coll: .Binary }
+        let arith_idx = NO_ARITH
+        if spec.arg is .Some(e) {
+            if local_expr(q, t, e) is .Some((col, affinity)) {
+                term = FastAggTerm { op, col, affinity, coll: expr_coll(q, e) }
+                plan.need = std.num.max(plan.need, col.need())
+            } else if local_unary(q, t, e) is .Some((unary, col, affinity)) {
+                term = FastAggTerm { op, col, affinity, coll: expr_coll(q, e), unary }
+                plan.has_unary = true
+                plan.need = std.num.max(plan.need, col.need())
+            } else if local_arith(q, t, e) is .Some((la, aneed)) {
+                arith_idx = plan.ariths.len().to_u32()
+                plan.ariths.push(la)
+                term = FastAggTerm { op, col: .Rowid, affinity: .None, coll: expr_coll(q, e) }
+                plan.need = std.num.max(plan.need, aneed)
+            } else {
+                return .None
+            }
+        } else if !(op is .CountStar) { return .None }
+        if arith_idx != NO_ARITH && plan.term_arith.len() == 0 {
+            plan.term_arith = Vec.filled(plan.terms.len(), NO_ARITH)
+        }
+        if arith_idx != NO_ARITH || plan.term_arith.len() > 0 { plan.term_arith.push(arith_idx) }
+        plan.terms.push(term)
+    }
+    // Generic `emit_group` replaces a group's retained sample when a later row wins
+    // the last MIN/MAX (growing or shrinking `buckets.retained`). Decline sampled
+    // grouped unary MIN/MAX queries so baseline retention limits and error order match.
+    if plan.mode is .Grouped(_) && q.needs_sample && plan.has_unary && has_minmax { return .None }
+    if q.needs_sample && has_minmax {
+        for a in 0..plan.terms.len() {
+            if plan.terms[a].op is .Min | .Max { plan.sample_minmax = a.to_i32() }
+        }
+    }
+    // Bounded walks validate pooled leaves upfront via `seek_layout` and skip
+    // `scan_point` on cold windows, changing error semantics vs canonical scans.
+    let bounded = plan.filter.base.range.lo != std.i64.MIN || plan.filter.base.range.hi != std.i64.MAX
+    if plan.has_unary && bounded { return .None }
+    for c in q.cols { if !fast_agg_output(q, t, c.expr, plan.mode) { return .None } }
+    for o in q.order { if !fast_agg_output(q, t, o.expr, plan.mode) { return .None } }
+    .Some(plan)
+}
+
+/// An output reads an aggregate or the group key. Any other column would come
+/// from a sampled row, which only the general executor chooses.
+priv fn fast_agg_output(q: Query, t: TableRef, e: ExprId, mode: FastAggMode) -> bool {
+    if q.exprs[gs_target(q, e).raw].kind is .Agg { return true }
+    let .Grouped(key) = mode else { return false }
+    local_expr(q, t, e) is .Some((col, _)) && col == key
+}
+
+/// Step an integer input in registers. `false` leaves the state untouched for
+/// `add_agg`, which owns overflow and mixed storage classes.
+@inline
+priv fn int_step(op: FastAggOp, i: i64, mut a: AggState) -> bool {
+    match op {
+        .CountStar | .CountCol => (),
+        .Sum | .Total | .Avg => if !exact_term(mut a, i) { return false },
+        .Min | .Max => if a.best_tag == BEST_NONE {
+            a.best_tag = BEST_INT
+            a.isum = i
+        } else if a.best_tag == BEST_INT {
+            if (op is .Min && i < a.isum) || (op is .Max && i > a.isum) { a.isum = i }
+        } else { return false },
+    }
+    a.count += 1
+    true
+}
+
+/// An ungrouped aggregate's integer state in registers: exactly the `count`,
+/// `isum` and integer `best` its fresh `AggState` would hold.
+@derive(Copy)
+priv struct IntAcc { count: u64 = 0, isum: i64 = 0, best: Option<i64> = .None }
+
+/// `int_step` on registers.
+@inline
+priv fn IntAcc.step(mut r: IntAcc, op: FastAggOp, i: i64) -> bool {
+    match op {
+        .CountStar | .CountCol => (),
+        .Sum | .Total | .Avg => {
+            let .Some(next) = add_i(r.isum, i) else { return false }
+            r.isum = next
+        }
+        .Min | .Max => match r.best {
+            .Some(b) => if (op is .Min && i < b) || (op is .Max && i > b) { r.best = .Some(i) },
+            .None => r.best = .Some(i),
+        },
+    }
+    r.count += 1
+    true
+}
+
+/// Step the row's bare-column terms in registers, in order. Returns the first
+/// term registers cannot hold, which `fold_terms` takes from there.
+/// Reads fields directly from `terms[a]` to avoid copying the 32-byte struct via
+/// `%ymm` (which would trigger a 32-to-1-byte store-forwarding stall and `vzeroupper`).
+@inline
+priv fn hold_terms(terms: [FastAggTerm], f: LocalFields, payload: [u8], rowid: i64, mut regs: [IntAcc; 8]) -> u64 {
+    let n = std.num.min(terms.len, 8)
+    for a in 0..n {
+        let op = terms[a].op
+        if op is .CountStar { regs[a].count += 1; continue }
+        let num = f.num(payload, rowid, terms[a].col)
+        if num is .Null { continue }
+        if num is .Int(i) && !(terms[a].affinity is .Real) && regs[a].step(op, i) { continue }
+        return a
+    }
+    terms.len
+}
+
+/// Variant of `hold_terms` when at least one term is a `LocalArith` expression.
+@inline
+priv fn hold_terms_arith(plan: FastAggPlan, f: LocalFields, payload: [u8], rowid: i64, mut regs: [IntAcc; 8]) -> u64 {
+    let terms = plan.terms.view_of()
+    let n = std.num.min(terms.len, 8)
+    for a in 0..n {
+        let op = terms[a].op
+        if op is .CountStar { regs[a].count += 1; continue }
+        let ai = plan.term_arith[a]
+        let num = if ai == NO_ARITH {
+            f.num(payload, rowid, terms[a].col)
+        } else {
+            plan.ariths[ai].eval_int(f, payload, rowid)
+        }
+        if num is .Null { continue }
+        if num is .Int(i) && !(terms[a].affinity is .Real) && regs[a].step(op, i) { continue }
+        return a
+    }
+    terms.len
+}
+
+/// Variant of `hold_terms` when at least one term wraps a local column in a unary
+/// scalar (`length`, `octet_length`, `abs`), optionally alongside `LocalArith` terms.
+@inline
+priv fn hold_terms_unary(plan: FastAggPlan, f: LocalFields, payload: [u8], rowid: i64, mut regs: [IntAcc; 8]) -> u64 {
+    let terms = plan.terms.view_of()
+    let n = std.num.min(terms.len, 8)
+    let has_arith = plan.term_arith.len() > 0
+    for a in 0..n {
+        let op = terms[a].op
+        if op is .CountStar { regs[a].count += 1; continue }
+        let unary = terms[a].unary
+        let num: LocalNum = if !(unary is .None) {
+            eval_unary_fast(unary, terms[a].col, terms[a].affinity, f, payload, rowid)
+        } else if has_arith && plan.term_arith[a] != NO_ARITH {
+            plan.ariths[plan.term_arith[a]].eval_int(f, payload, rowid)
+        } else {
+            let raw = f.num(payload, rowid, terms[a].col)
+            if raw is .Int(_) && terms[a].affinity is .Real { .Other } else { raw }
+        }
+        if num is .Null { continue }
+        if num is .Int(i) && regs[a].step(op, i) { continue }
+        return a
+    }
+    terms.len
+}
+
+/// Flush ungrouped register accumulators into group 0 and fold `from..` of the row.
+@cold
+priv fn fast_agg_spill(q: Query, plan: FastAggPlan, from: u64, f: LocalFields, payload: [u8], rowid: i64,
+                  regs: [IntAcc; 8], mut buckets: Buckets) fails { Error } {
+    release_terms(regs, plan.terms.len(), mut buckets.groups[0])
+    let dummy = false
+    fold_terms(q, plan, from, f, payload, rowid, 0, mut buckets.groups[0].aggs, mut buckets.aux, mut buckets.retained, mut dummy)?
+}
+
+/// Hand the registers to the still-fresh states they stand for.
+priv fn release_terms(regs: [IntAcc; 8], n: u64, mut g: Group) {
+    for a in 0..n {
+        g.aggs[a].count = regs[a].count
+        g.aggs[a].isum = regs[a].isum
+        if regs[a].best is .Some(b) { g.aggs[a].best_tag = BEST_INT; g.aggs[a].isum = b }
+    }
+}
+
+/// Fold terms `from..` of the current row into `aggs[base..]`.
+@inline
+priv fn fold_terms(q: Query, plan: FastAggPlan, from: u64, f: LocalFields, payload: [u8], rowid: i64,
+              base: u64, mut aggs: Vec<AggState>, mut aux: AggAux, mut retained: u64, mut replace_sample: bool) fails { Error } {
+    let buf = Buf { row: payload, lits: q.lits.view_of(), agg: b"" }
+    let has_arith = plan.term_arith.len() > 0
+    for a in from..plan.terms.len() {
+        let slot = base + a
+        let term = plan.terms[a]
+        let track = plan.sample_minmax >= 0 && a.to_i32() == plan.sample_minmax
+        if term.op is .CountStar { aggs[slot].count += 1; continue }
+        if !(term.unary is .None) {
+            let num = eval_unary_fast(term.unary, term.col, term.affinity, f, payload, rowid)
+            if num is .Null { if track && aggs[slot].best_tag == BEST_NONE { replace_sample = true }; continue }
+            let prev_tag = if track { aggs[slot].best_tag } else { BEST_NONE }
+            let prev_val = if track { aggs[slot].isum } else { 0i64 }
+            if num is .Int(i) && int_step(term.op, i, mut aggs[slot]) {
+                if track && (aggs[slot].best_tag != prev_tag || aggs[slot].isum != prev_val) { replace_sample = true }
+                continue
+            }
+            let v = if num is .Int(i) { Val.Int(i) } else {
+                let arg = f.val(payload, rowid, term.col, term.affinity)?
+                let scratch = std.bytes.Bytes.new()
+                eval_unary(unary_scalar(term.unary), arg, buf, mut scratch)?
+            }
+            let won = add_agg(q.agg_args[a], v, Val.Null, buf, term.coll, mut aggs[slot], mut aux, mut retained)?
+            if track && won { replace_sample = true }
+            continue
+        }
+        if has_arith && plan.term_arith[a] != NO_ARITH {
+            let la = plan.ariths[plan.term_arith[a]]
+            if !aggs[slot].real {
+                let num = la.eval_int(f, payload, rowid)
+                if num is .Null { if track && aggs[slot].best_tag == BEST_NONE { replace_sample = true }; continue }
+                let prev_tag = if track { aggs[slot].best_tag } else { BEST_NONE }
+                let prev_val = if track { aggs[slot].isum } else { 0i64 }
+                if num is .Int(i) && int_step(term.op, i, mut aggs[slot]) {
+                    if track && (aggs[slot].best_tag != prev_tag || aggs[slot].isum != prev_val) { replace_sample = true }
+                    continue
+                }
+            }
+            let v = la.eval_val(f, payload, rowid, buf)?
+            let won = add_agg(q.agg_args[a], v, Val.Null, buf, term.coll, mut aggs[slot], mut aux, mut retained)?
+            if track && won { replace_sample = true }
+            continue
+        }
+        let num = f.num(payload, rowid, term.col)
+        if num is .Null { if track && aggs[slot].best_tag == BEST_NONE { replace_sample = true }; continue }
+        let prev_tag = if track { aggs[slot].best_tag } else { BEST_NONE }
+        let prev_val = if track { aggs[slot].isum } else { 0i64 }
+        if num is .Int(i) && !(term.affinity is .Real) && int_step(term.op, i, mut aggs[slot]) {
+            if track && (aggs[slot].best_tag != prev_tag || aggs[slot].isum != prev_val) { replace_sample = true }
+            continue
+        }
+        let v = f.val(payload, rowid, term.col, term.affinity)?
+        let won = add_agg(q.agg_args[a], v, Val.Null, buf, term.coll, mut aggs[slot], mut aux, mut retained)?
+        if track && won { replace_sample = true }
+    }
+}
+
+/// A group's first row, or a later row winning the last MIN/MAX: its rowid and,
+/// when an output reads one, its sample.
+priv fn first_row(q: Query, t: TableRef, payload: [u8], rowid: i64, mut sample: Rec, gi: u64, mut buckets: Buckets) fails { Error } {
+    buckets.groups[gi].rowid = rowid
+    buckets.groups[gi].missing = false
+    if !q.needs_sample { return }
+    rec_fill(payload, q.need, mut sample)?
+    let row = RowView {
+        table: t, payload, rowid, types: sample.types.view_of(), offsets: sample.offs.view_of(),
+        aggs: [], values: [], sql: q.sql,
+    }
+    save_sample(row, gi, mut buckets)?
+}
+
+/// Fold one local row into its group, exactly as `emit_group` would. While
+/// `held`, an ungrouped scan's fresh states step in `regs` instead.
+priv fn fast_agg_row(q: Query, t: TableRef, plan: FastAggPlan, f: LocalFields, payload: [u8], rowid: i64, mut held: bool,
+                mut regs: [IntAcc; 8], mut hits: Vec<GsEntry>, mut sample: Rec,
+                mut buckets: Buckets) -> ScanOutcome fails { Error } {
+    let gi: u64 = match plan.mode {
+        .Ungrouped => if buckets.groups.len() > 0 { 0 } else {
+            buckets.key.clear()
+            group_for_key(q, mut buckets)?
+        },
+        .Grouped(col) => {
+            let key: Val = match f.num(payload, rowid, col) { .Int(i) => Val.Int(i), .Null => Val.Null, .Other => return .Bail }
+            let .Some(k) = gs_key(key) else { return .Bail }
+            gs_group(q, k, key, Buf { row: payload, lits: q.lits.view_of(), agg: b"" }, mut hits, mut buckets)?
+        }
+    }
+    let from = if held {
+        if !plan.has_unary && plan.term_arith.len() == 0 {
+            hold_terms(plan.terms.view_of(), f, payload, rowid, mut regs)
+        } else if plan.has_unary {
+            hold_terms_unary(plan, f, payload, rowid, mut regs)
+        } else {
+            hold_terms_arith(plan, f, payload, rowid, mut regs)
+        }
+    } else { 0 }
+    let need_sample = buckets.groups[gi].missing
+    if from < plan.terms.len() {
+        if held { release_terms(regs, plan.terms.len(), mut buckets.groups[0]) }
+        held = false
+        if plan.mode is .Ungrouped {
+            fold_terms(q, plan, from, f, payload, rowid, 0, mut buckets.groups[0].aggs, mut buckets.aux, mut buckets.retained, mut need_sample)?
+        } else {
+            fold_terms(q, plan, from, f, payload, rowid, gi * plan.terms.len(), mut buckets.aggs, mut buckets.aux, mut buckets.retained, mut need_sample)?
+        }
+    }
+    if need_sample { first_row(q, t, payload, rowid, mut sample, gi, mut buckets)? }
+    .Done
+}
+
+/// The first cell of a proven leaf whose rowid is at least `lo`.
+priv fn leaf_floor(page: [u8], h: PageLayout, s: SeekLayout, lo: i64) -> u64 fails { Error } {
+    if h.count == 0 || lo <= s.low { return 0 }
+    if lo > s.high { return h.count }
+    // Strictly ascending rowids that span exactly `count` values are dense.
+    if s.high.to_u64().wrapping_sub(s.low.to_u64()) == h.count - 1 { return lo.to_u64().wrapping_sub(s.low.to_u64()) }
+    let a = 0u64
+    let b = h.count
+    while a < b {
+        let mid = (a + b) / 2
+        if table_leaf_cell(page, h.cell(page, mid)?, page.len)?.rowid < lo { a = mid + 1 } else { b = mid }
+    }
+    a
+}
+
+// ---- inline integer leaf scan for ungrouped aggregate scans -------------------
+
+priv const FAG_MAX_PREDS: u64 = 4
+priv const FAG_MAX_TERMS: u64 = 8
+
+@derive(Copy)
+priv struct FastAggPreds {
+    priv rhs: [i64; 4] = [0; 4],
+    priv slot: [u8; 4] = [0; 4],
+    priv op: [u8; 4] = [0; 4],
+    priv len: u8 = 0,
+}
+
+@derive(Copy)
+priv struct FastAggTerms {
+    priv slot: [u8; 8] = [0; 8],
+    priv op: [u8; 8] = [0; 8],
+    priv len: u8 = 0,
+    priv need: u8 = 0,
+}
+
+priv fn fag_slot(col: LocalCol) -> Option<u8> {
+    match col {
+        .Rowid => .Some(RANGE_ROWID),
+        .Field(si) => if si < 8 { .Some(si.to_u8()) } else { .None },
+    }
+}
+
+/// Pack the inline leaf-scan shape when it can execute every row without the
+/// general filter or per-row field decode.
+priv fn pack_fast_agg_int(plan: FastAggPlan) -> (bool, FastAggPreds, FastAggTerms) {
+    let n_terms = plan.terms.len()
+    if !(plan.mode is .Ungrouped) || plan.has_unary || plan.term_arith.len() != 0 ||
+       plan.need > 8 || n_terms < 1 || n_terms > FAG_MAX_TERMS { return (false, FastAggPreds {}, FastAggTerms {}) }
+    let n_preds = plan.filter.base.preds.len()
+    if plan.filter.base.sets.len() != 0 || plan.filter.likes.len() != 0 ||
+       plan.filter.arith.len() != 0 || n_preds > FAG_MAX_PREDS { return (false, FastAggPreds {}, FastAggTerms {}) }
+    let fp = FastAggPreds {}
+    for k in 0..n_preds {
+        let pr = plan.filter.base.preds[k]
+        let .Some(slot) = fag_slot(pr.col()) else { return (false, FastAggPreds {}, FastAggTerms {}) }
+        if slot != RANGE_ROWID && slot.to_u64() >= plan.need { return (false, FastAggPreds {}, FastAggTerms {}) }
+        let op: u8 = match pr {
+            .Cmp { op, .. } => match op { .Eq => 0u8, .Ne => 1u8, .Lt => 2u8, .Le => 3u8, .Gt => 4u8, .Ge => 5u8 },
+            .IsNull(_) => 6u8,
+            .IsNotNull(_) => 7u8,
+        }
+        let rhs: i64 = match pr { .Cmp { rhs, .. } => rhs, .IsNull(_) => 0i64, .IsNotNull(_) => 0i64 }
+        fp.slot[k] = slot
+        fp.op[k] = op
+        fp.rhs[k] = rhs
+    }
+    fp.len = n_preds.to_u8()
+    let ft = FastAggTerms {}
+    for k in 0..n_terms {
+        let tm = plan.terms[k]
+        if !(tm.op is .CountStar) && tm.affinity is .Real { return (false, FastAggPreds {}, FastAggTerms {}) }
+        let slot: u8 = if tm.op is .CountStar {
+            RANGE_ROWID
+        } else {
+            let .Some(s) = fag_slot(tm.col) else { return (false, FastAggPreds {}, FastAggTerms {}) }
+            s
+        }
+        if slot != RANGE_ROWID && slot.to_u64() >= plan.need { return (false, FastAggPreds {}, FastAggTerms {}) }
+        ft.slot[k] = slot
+        ft.op[k] = match tm.op {
+            .CountStar => 0u8, .CountCol => 1u8, .Sum => 2u8, .Total => 3u8,
+            .Avg => 4u8, .Min => 5u8, .Max => 6u8,
+        }
+    }
+    ft.len = n_terms.to_u8()
+    ft.need = plan.need.to_u8()
+    (true, fp, ft)
+}
+
+@inline(always)
+priv fn fast_int_cmp(op: u8, v: i64, rhs: i64) -> bool {
+    if op == 0 { v == rhs } else if op == 1 { v != rhs } else if op == 2 { v < rhs }
+    else if op == 3 { v <= rhs } else if op == 4 { v > rhs } else { v >= rhs }
+}
+
+@cold @overflow(wrap)
+priv fn fast_agg_hdr_miss(page: [u8], body: u64, total: u64, need: u64,
+                    mut hc_keys: [u64; 8], mut hc_types: [u64; 8],
+                    mut hc_offs: [u64; 8], mut hc_total: [u64; 8],
+                    mut types: u64, mut offs: u64) -> bool {
+    let hdr = PackedHdr8 {}
+    if !fast_pack_hdr8(page, body, total, need, mut hdr) { return false }
+    if hdr.fcount < need { return false }
+    types = hdr.types
+    offs = hdr.offs
+    if hdr.hdr_len <= 8 && total < 128 && page.len - body >= 8 {
+        let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
+        if key != 0 {
+            let ci = hdr_cache_slot(key)
+            hc_keys[ci] = key
+            hc_types[ci] = types
+            hc_offs[ci] = offs
+            hc_total[ci] = total
+        }
+    }
+    true
+}
+
+/// Decode and fold cells `start..` of one table leaf directly, stopping at the
+/// first row the general loop must handle (keeping `has_last`/`last_id` and
+/// `regs` untouched for it) or at the end of the leaf.
+@overflow(wrap)
+priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end: u64, bounded: bool,
+                  lo: i64, hi: i64, ung_ready: bool, fp: FastAggPreds, ft: FastAggTerms,
+                  mut has_last: bool, mut last_id: i64, mut regs: [IntAcc; 8]) -> u64 {
+    let u = page.len
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || first > u || content > u ||
+       end > (u - first) >> 1 { return start }
+    let need = ft.need.to_u64()
+    let n_preds = fp.len.to_u64()
+    let n_terms = ft.len.to_u64()
+    let ptr = first + (start << 1)
+    let hc_keys = [0u64; 8]
+    let hc_types = [0u64; 8]
+    let hc_offs = [0u64; 8]
+    let hc_total = [0u64; 8]
+    let i = start
+    while i < end {
+        let off = (page[ptr].to_u64() << 8) | page[ptr + 1].to_u64()
+        if off < content { break }
+        let total = 0u64
+        let raw_id = 0u64
+        let body = 0u64
+        if !fast_short_leaf_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if has_last && rowid <= last_id { break }
+        if bounded && (rowid < lo || rowid > hi) {
+            has_last = true
+            last_id = rowid
+            ptr += 2
+            i += 1
+            continue
+        }
+        let types = 0u64
+        let offs = 0u64
+        if need > 0 {
+            let hit = false
+            if total < 128 && u - body >= 8 {
+                let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
+                if key != 0 {
+                    let ci = hdr_cache_slot(key)
+                    if hc_keys[ci] == key && hc_total[ci] == total {
+                        types = hc_types[ci]
+                        offs = hc_offs[ci]
+                        hit = true
+                    }
+                }
+            }
+            if !hit {
+                if !fast_agg_hdr_miss(page, body, total, need, mut hc_keys, mut hc_types, mut hc_offs, mut hc_total, mut types, mut offs) { break }
+            }
+        }
+        let matched = true
+        let bail = false
+        let pi = 0u64
+        while pi < n_preds {
+            let sl = fp.slot[pi]
+            let op = fp.op[pi]
+            if sl == RANGE_ROWID {
+                if op >= 6 {
+                    if op == 6 { matched = false; break }
+                } else {
+                    let v = rowid
+                    let rhs = fp.rhs[pi]
+                    if !fast_int_cmp(op, v, rhs) { matched = false; break }
+                }
+            } else {
+                let sh = (sl.to_u64() & 7) << 3
+                let st = ((types >> sh) & 0xff).to_u8()
+                if op >= 6 {
+                    if st == 0 {
+                        if op == 7 { matched = false; break }
+                    } else {
+                        if st == 7 { bail = true; break }
+                        if op == 6 { matched = false; break }
+                    }
+                } else {
+                    if st == 0 { matched = false; break }
+                    if st == 7 || st > 9 { bail = true; break }
+                    let foff = (offs >> sh) & 0xff
+                    let v = drain_read_int(page, u, body, total, foff, st)
+                    let rhs = fp.rhs[pi]
+                    if !fast_int_cmp(op, v, rhs) { matched = false; break }
+                }
+            }
+            pi += 1
+        }
+        if bail { break }
+        if !matched {
+            has_last = true
+            last_id = rowid
+            ptr += 2
+            i += 1
+            continue
+        }
+        if !ung_ready { break }
+        let t_val = [0i64; 8]
+        let t_next = [0i64; 8]
+        let t_skip = [false; 8]
+        let t_bail = false
+        let ti = 0u64
+        while ti < n_terms {
+            let op = ft.op[ti]
+            if op == 0 {
+                ti += 1
+                continue
+            }
+            let sl = ft.slot[ti]
+            let v = rowid
+            if sl != RANGE_ROWID {
+                let sh = (sl.to_u64() & 7) << 3
+                let st = ((types >> sh) & 0xff).to_u8()
+                if st == 0 {
+                    t_skip[ti] = true
+                    ti += 1
+                    continue
+                }
+                if st == 7 || st > 9 {
+                    t_bail = true
+                    break
+                }
+                let foff = (offs >> sh) & 0xff
+                v = drain_read_int(page, u, body, total, foff, st)
+            }
+            t_val[ti] = v
+            if op >= 2 && op <= 4 {
+                let cur = regs[ti].isum
+                let nxt = cur + v
+                if ((cur ^ nxt) & (v ^ nxt)) < 0i64 {
+                    t_bail = true
+                    break
+                }
+                t_next[ti] = nxt
+            }
+            ti += 1
+        }
+        if t_bail { break }
+        ti = 0
+        while ti < n_terms {
+            if !t_skip[ti] {
+                let op = ft.op[ti]
+                if op <= 1 {
+                    regs[ti].count += 1
+                } else if op <= 4 {
+                    regs[ti].isum = t_next[ti]
+                    regs[ti].count += 1
+                } else {
+                    let v = t_val[ti]
+                    if op == 5 {
+                        match regs[ti].best {
+                            .Some(b) => if v < b { regs[ti].best = .Some(v) },
+                            .None => regs[ti].best = .Some(v),
+                        }
+                    } else {
+                        match regs[ti].best {
+                            .Some(b) => if v > b { regs[ti].best = .Some(v) },
+                            .None => regs[ti].best = .Some(v),
+                        }
+                    }
+                    regs[ti].count += 1
+                }
+            }
+            ti += 1
+        }
+        has_last = true
+        last_id = rowid
+        ptr += 2
+        i += 1
+    }
+    i
+}
+
+/// One borrowed walk over the range. `.None`: a row the scan cannot serve,
+/// including any overflowing row, which the general loader would read in full.
+priv fn fast_agg_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: FastAggPlan, hash_key: std.crypto.SipKey) -> Option<Buckets> needs { std.sys.Fs } fails { Error } {
+    let buckets = new_buckets_with_key(hash_key)
+    let hits: Vec<GsEntry> = if plan.mode is .Grouped(_) { Vec.filled(1u64 << GS_CACHE_BITS, GsEntry.Empty) } else { [] }
+    let sample = Rec { types: [], offs: [], body: 0 }
+    let scratch = std.bytes.Bytes.new()
+    let f = LocalFields.empty()
+    let regs = [IntAcc {}; 8]
+    let n_terms = plan.terms.len()
+    let held = plan.mode is .Ungrouped && n_terms <= 8 && plan.sample_minmax < 0
+    let ung_ready = false
+    let has_unary = plan.has_unary
+    let has_arith = plan.term_arith.len() > 0
+    let filtered = plan.filter.active
+    let fast_like = false
+    let fl_col = 0u64
+    let fl_neg = false
+    let (fl_f, fl_fm, fl_l, fl_lm) = (0u8, 0u8, 0u8, 0u8)
+    let (fl_no, fl_nl) = (0u64, 0u64)
+    if filtered && plan.filter.base.preds.len() == 0 && plan.filter.base.sets.len() == 0 &&
+       plan.filter.arith.len() == 0 && plan.filter.likes.len() == 1 {
+        let lp = plan.filter.likes[0]
+        if lp.col is .Field(lf) && lp.mode == LIKE_FAST_CONTAINS && lp.needle_len >= 1 && lf < 8 && plan.need <= lf + 1 {
+            fast_like = true; fl_col = lf; fl_neg = lp.negated
+            fl_f = lp.f; fl_fm = lp.f_mask; fl_l = lp.l; fl_lm = lp.l_mask
+            fl_no = lp.needle_off.to_u64(); fl_nl = lp.needle_len.to_u64()
+        }
+    }
+    let lits_v = q.lits.view_of()
+    let range = plan.filter.base.range
+    if range.lo == range.hi {
+        let pagebuf = std.bytes.Bytes.new()
+        let hit = seek_cell(mut p, t.root, range.lo, mut pagebuf)?
+        let .Some(h) = hit else { return .Some(buckets) }
+        if h.cell.local != h.cell.total { return .None }
+        let payload = pagebuf.view_range(h.cell.payload_off, h.cell.payload_off + h.cell.local)
+        if plan.need > 0 { f.read(payload, plan.need)? }
+        if plan.filter.active {
+            match plan.filter.test(q, f, payload, h.cell.rowid, mut scratch)? {
+                .Some(true) => (),
+                .Some(false) => return .Some(buckets),
+                .None => return .None,
+            }
+        }
+        let step: ScanOutcome = try {
+            fast_agg_row(q, t, plan, f, payload, h.cell.rowid, mut held, mut regs, mut hits, mut sample, mut buckets)?
+        } catch { e => { if e is .ResourceLimit { return .None }; fail e } }
+        if step is .Bail { return .None }
+        if held && buckets.groups.len() > 0 { release_terms(regs, plan.terms.len(), mut buckets.groups[0]) }
+        return .Some(buckets)
+    }
+    let c = TableCursor.open(p, t.root, false)
+    c.range = plan.filter.base.range
+    let bounded = c.range.lo != std.i64.MIN || c.range.hi != std.i64.MAX
+    let (fast_int, f_preds, f_terms) = if held && !fast_like {
+        pack_fast_agg_int(plan)
+    } else {
+        (false, FastAggPreds {}, FastAggTerms {})
+    }
+    while next_leaf(mut c, mut p)? is .Some(leaf) {
+        // A pooled leaf's proven layout has checked every cell's order and
+        // extent, so a bounded walk reads only the cells inside its range.
+        let proven: Option<SeekLayout> = match leaf.page {
+            .Pooled(at) => if bounded { .Some(seek_layout(mut p.pool, at)?) } else { .None },
+            .Window(_) => .None,
+        }
+        let page = leaf.view(p)?
+        let n = leaf.layout.count
+        let (start, end) = match proven {
+            .Some(s) => (leaf_floor(page, leaf.layout, s, c.range.lo)?,
+                         if c.range.hi == std.i64.MAX { n } else { leaf_floor(page, leaf.layout, s, c.range.hi + 1)? }),
+            .None => (0u64, n),
+        }
+        // seek_layout proves intra-leaf order only; enforce cross-leaf monotonicity
+        // even when start..end skips the leading or trailing cells of a pooled leaf.
+        if proven is .Some(s) && n > 0 && c.last is .Some(prev) && s.low <= prev { fail Error.Corrupt }
+        let i = start
+        while i < end {
+            if fast_int && held {
+                let (hl, li) = match c.last { .Some(v) => (true, v), .None => (false, 0i64) }
+                let ni = fast_agg_leaf_int(page, leaf.layout.first, leaf.layout.content, i, end, bounded,
+                    c.range.lo, c.range.hi, ung_ready, f_preds, f_terms, mut hl, mut li, mut regs)
+                if hl { c.last = .Some(li) }
+                i = ni
+                if i >= end { break }
+            }
+            let row_idx = i
+            i += 1
+            let (rowid, payload) = match c.local_cell(page, leaf.layout, row_idx)? {
+                .Row(rowid, payload) => (rowid, payload),
+                .Skip => continue,
+                .Spilled => return .None,
+            }
+            let like_ok = false
+            if fast_like {
+                let pn = payload.len
+                let h = if pn >= 2 && pn <= MAX_PAGE_SIZE { payload[0].to_u64() } else { 0u64 }
+                if h >= 2 && h < 0x80 && h <= pn {
+                    let (body, k, ok) = (h, 0u64, true)
+                    let at = 1u64
+                    while k < fl_col && at < h {
+                        let sb = payload[at]
+                        if sb >= 0x80 || sb == 10 || sb == 11 { ok = false; break }
+                        let w = fast_serial_len(sb)
+                        if w > pn - body { ok = false; break }
+                        body += w; at += 1; k += 1
+                    }
+                    if ok && k == fl_col && at < h {
+                        let b0 = payload[at].to_u64()
+                        let (st, next_at) = if b0 < 0x80 {
+                            (b0, at + 1)
+                        } else if at + 1 < h && payload[at + 1] < 0x80 {
+                            (((b0 & 0x7f) << 7) | payload[at + 1].to_u64(), at + 2)
+                        } else { (0u64, 0u64) }
+                        if next_at != 0 && st >= 12 {
+                            let w = (st - 12) >> 1
+                            if w <= pn - body && (next_at < h || body + w == pn) {
+                                let matched = like_contains_ci_nul(payload[body..(body + w)], lits_v[fl_no..(fl_no + fl_nl)], fl_f, fl_fm, fl_l, fl_lm)
+                                if matched == fl_neg { continue }
+                                like_ok = true
+                            }
+                        }
+                    }
+                }
+            }
+            if plan.need > 0 { f.read(payload, plan.need)? }
+            if filtered && !like_ok {
+                match plan.filter.test(q, f, payload, rowid, mut scratch)? {
+                    .Some(true) => (),
+                    .Some(false) => continue,
+                    .None => return .None,
+                }
+            }
+            if ung_ready {
+                let from = if !has_unary && !has_arith {
+                    hold_terms(plan.terms.view_of(), f, payload, rowid, mut regs)
+                } else if has_unary {
+                    hold_terms_unary(plan, f, payload, rowid, mut regs)
+                } else {
+                    hold_terms_arith(plan, f, payload, rowid, mut regs)
+                }
+                if from < n_terms {
+                    held = false
+                    ung_ready = false
+                    // Only row/spill retention calls bail to generic on `ResourceLimit`;
+                    // pager-originated `ResourceLimit` errors must propagate directly.
+                    try {
+                        fast_agg_spill(q, plan, from, f, payload, rowid, regs, mut buckets)?
+                    } catch { e => { if e is .ResourceLimit { return .None }; fail e } }
+                }
+                continue
+            }
+            let step: ScanOutcome = try {
+                fast_agg_row(q, t, plan, f, payload, rowid, mut held, mut regs, mut hits, mut sample, mut buckets)?
+            } catch { e => { if e is .ResourceLimit { return .None }; fail e } }
+            if step is .Bail { return .None }
+            if held { ung_ready = true }
+        }
+        if proven is .Some(s) && n > 0 { c.last = .Some(s.high) }
+    }
+    if held && buckets.groups.len() > 0 { release_terms(regs, plan.terms.len(), mut buckets.groups[0]) }
+    .Some(buckets)
+}
+
+/// Keyed entry is `fast_agg_with_key`; passes the all-zero `SipKey`.
+priv fn fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, mut rel: Relation, mut out: Output) -> FastAggRun needs { std.sys.Fs } fails { Error } {
+    fast_agg_with_key(mut p, q, t, mode, default_hash_key(), mut rel, mut out)?
+}
+
+/// The aggregate fast path's entry. A late `.BailToGeneric` skips every other
+/// specialization, so no statement is scanned more than twice.
+priv fn fast_agg_with_key(mut p: Pager, q: Query, t: TableRef, mode: Run, hash_key: std.crypto.SipKey, mut rel: Relation, mut out: Output) -> FastAggRun needs { std.sys.Fs } fails { Error } {
+    let .Some(plan) = fast_agg_plan(q, t) else { return .Ineligible }
+    let collected: Option<Buckets> = fast_agg_collect_with_key(mut p, q, t, plan, hash_key)?
+    let .Some(buckets) = collected else { return .BailToGeneric }
+    let access = plan.filter.base.access()
+    let results = Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(hash_key), cap: topk_cap(q), win: WinBuf { hash_key } }
+    let acc = Acc { results, buckets, header: mode.header, tmp: std.bytes.Bytes.new() }
+    .Done(finish(q, t, access, mode, move acc, mut rel, mut out)?)
+}

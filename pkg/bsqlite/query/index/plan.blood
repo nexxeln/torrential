@@ -1,0 +1,1062 @@
+/// `bsqlite` index prefix matching, scan/plan flags, and seek-plan rebuilding.
+namespace bsqlite
+
+priv fn matches_eq_col(q: Query, t: TableRef, key: IndexKey, aff: Affinity, target: Val, e: ExprId) -> bool {
+    if key.coll is .Unknown || target is .Null { return false }
+    let .CmpCol(x) = q.exprs[e.raw].kind else { return false }
+    if x.op != CMP_EQ || x.col != key.column || x.coll != key.coll || x.aff != aff { return false }
+    if x.lit is .Null || x.col.to_u64() >= t.cols.len { return false }
+    let col = t.cols[x.col]
+    if col.generated_virtual || col.slot < 0 || col.affinity != aff { return false }
+    same_lit_exact(q.lits.view_of(), x.lit, target)
+}
+
+/// Whether conjunct `e` is an exact non-NULL equality key proved by `ix`.
+priv fn exact_index_eq(q: Query, t: TableRef, ix: IndexPlan, e: ExprId) -> bool {
+    match ix.access {
+        .All => false,
+        .Bounded(key, aff, bounds) => {
+            bounds.equal && bounds.lo is .Some(edge) && matches_eq_col(q, t, key, aff, edge.value, e)
+        }
+        .Composite(s) => {
+            for j in 0..s.eq_count.to_u64() {
+                if s.eq_vals[j] is .Lit(ev) && matches_eq_col(q, t, s.eq_keys[j], s.eq_affs[j], ev, e) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+@inline
+priv fn apply_desc(ord: Ordering, desc: bool) -> Ordering {
+    if desc { flip_ord(ord) } else { ord }
+}
+
+@inline
+priv fn access_cols(access: IndexAccess) -> u64 {
+    match access {
+        .All => 0,
+        .Bounded(_, _, _) => 1,
+        .Composite(s) => s.eq_count.to_u64() + (if s.has_range { 1 } else { 0 }),
+    }
+}
+
+@cold
+priv fn access_col_order_slow(payload: [u8], serial: u64, off: u64, col: u64,
+                              access: IndexAccess, lits: [u8]) -> Ordering fails { Error } {
+    let buf = Buf { row: payload, lits, agg: b"" }
+    match access {
+        .All => .Equal,
+        .Bounded(key, aff, bounds) => {
+            let v: Val = real_affinity(val_from_serial(payload, serial, off)?, aff)
+            if v is .Null { return apply_desc(.Less, key.desc) }
+            if bounds.lo is .Some(e) {
+                let ord = compare(v, aff, e.value, .None, key.coll, buf) ?? .Less
+                if bounds.equal { return apply_desc(ord, key.desc) }
+                if ord is .Less || (ord is .Equal && !e.inclusive) { return apply_desc(.Less, key.desc) }
+            }
+            if bounds.hi is .Some(e) {
+                let ord = compare(v, aff, e.value, .None, key.coll, buf) ?? .Greater
+                if ord is .Greater || (ord is .Equal && !e.inclusive) { return apply_desc(.Greater, key.desc) }
+            }
+            .Equal
+        }
+        .Composite(s) => {
+            if col < s.eq_count.to_u64() {
+                let key = s.eq_keys[col]
+                let aff = s.eq_affs[col]
+                let v: Val = real_affinity(val_from_serial(payload, serial, off)?, aff)
+                let cmp: Ordering = if v is .Null { .Less } else {
+                    cmp_val_bound(v, aff, s.eq_vals[col], key.coll, buf, .Less)
+                }
+                apply_desc(cmp, key.desc)
+            } else {
+                let v: Val = real_affinity(val_from_serial(payload, serial, off)?, s.range_aff)
+                let cmp: Ordering = interval_order(v, s.range_aff, s.range_key.coll, s.range_lo, s.range_hi, false, buf)
+                apply_desc(cmp, s.range_key.desc)
+            }
+        }
+    }
+}
+
+priv struct KeyBoundSpec {
+    priv key: IndexKey,
+    priv aff: Affinity,
+    priv lo: Option<KeyEdge>,
+    priv hi: Option<KeyEdge>,
+    priv equal: bool,
+}
+
+@inline
+priv fn wrap_val_edge(e: Option<Edge>) -> Option<KeyEdge> {
+    match e {
+        .Some(be) => .Some(KeyEdge { value: .Lit(be.value), inclusive: be.inclusive }),
+        .None => .None,
+    }
+}
+
+@inline
+priv fn cmp_key_edges(payload: [u8], serial: u64, off: u64, spec: KeyBoundSpec, lits: [u8]) -> Option<Ordering> {
+    let desc = spec.key.desc
+    if serial == 0 { return .Some(apply_desc(.Less, desc)) }
+    if spec.equal {
+        let .Some(e) = spec.lo else { return .None }
+        if e.value is .Lit(.Int(ei)) {
+            if !(spec.aff is .Real) && serial_is_int(serial) {
+                return .Some(apply_desc(read_int_fast(payload, off, serial.to_u8()).cmp(ei), desc))
+            }
+        } else if e.value is .Lit(.LitText { off: eo, len: el }) {
+            if !numeric_affinity(spec.aff) && serial_is_text(serial) {
+                let w = (serial - 13) >> 1
+                let st = eo.to_u64()
+                return .Some(apply_desc(cmp_text_fast(payload[off..(off + w)], lits[st..(st + el.to_u64())], coll_tag(spec.key.coll)), desc))
+            }
+        }
+        return .None
+    }
+    if !(spec.aff is .Real) && serial_is_int(serial) {
+        let vi = read_int_fast(payload, off, serial.to_u8())
+        let ok = true
+        if spec.lo is .Some(e) {
+            if e.value is .Lit(.Int(ei)) {
+                let o = vi.cmp(ei)
+                if o is .Less || (o is .Equal && !e.inclusive) { return .Some(apply_desc(.Less, desc)) }
+            } else { ok = false }
+        }
+        if ok && spec.hi is .Some(e) {
+            if e.value is .Lit(.Int(ei)) {
+                let o = vi.cmp(ei)
+                if o is .Greater || (o is .Equal && !e.inclusive) { return .Some(apply_desc(.Greater, desc)) }
+            } else { ok = false }
+        }
+        if ok { return .Some(.Equal) }
+    } else if !numeric_affinity(spec.aff) && serial_is_text(serial) {
+        let ct = coll_tag(spec.key.coll)
+        let w = (serial - 13) >> 1
+        let va = payload[off..(off + w)]
+        let ok = true
+        if spec.lo is .Some(e) {
+            if cmp_text_bound(va, e.value, ct, lits) is .Some(o) {
+                if o is .Less || (o is .Equal && !e.inclusive) { return .Some(apply_desc(.Less, desc)) }
+            } else if e.value is .BlobByte(_) {
+                return .Some(apply_desc(.Less, desc))
+            } else { ok = false }
+        }
+        if ok && spec.hi is .Some(e) {
+            if cmp_text_bound(va, e.value, ct, lits) is .Some(o) {
+                if o is .Greater || (o is .Equal && !e.inclusive) { return .Some(apply_desc(.Greater, desc)) }
+            } else if !(e.value is .BlobByte(_)) {
+                ok = false
+            }
+        }
+        if ok { return .Some(.Equal) }
+    }
+    .None
+}
+
+/// One key column's place against `access`, in *physical* order, from its validated
+/// serial type and payload offset. Each helper inspects only the arm and scalar
+/// fields it needs, passing `access` unchanged to [[access_col_order_slow]] on
+/// non-int/non-text paths so neither `CompositeSpec` nor `Bounds` is copied.
+@inline
+priv fn access_col_order(payload: [u8], serial: u64, off: u64, col: u64, access: IndexAccess, lits: [u8]) -> Ordering fails { Error } {
+    match access {
+        .All => .Equal,
+        .Bounded(key, aff, bounds) => {
+            let lo: Option<KeyEdge> = wrap_val_edge(bounds.lo)
+            let hi: Option<KeyEdge> = if bounds.equal { lo } else { wrap_val_edge(bounds.hi) }
+            let spec = KeyBoundSpec { key, aff, lo, hi, equal: bounds.equal }
+            match cmp_key_edges(payload, serial, off, spec, lits) {
+                .Some(o) => o,
+                .None => access_col_order_slow(payload, serial, off, 0, access, lits)?,
+            }
+        },
+        .Composite(s) => {
+            if col < s.eq_count.to_u64() {
+                if col >= MAX_INDEX_EQ { return access_col_order_slow(payload, serial, off, col, access, lits)? }
+                let edge = KeyEdge { value: s.eq_vals[col], inclusive: true }
+                let spec = KeyBoundSpec { key: s.eq_keys[col], aff: s.eq_affs[col], lo: .Some(edge), hi: .Some(edge), equal: true }
+                return match cmp_key_edges(payload, serial, off, spec, lits) {
+                    .Some(o) => o,
+                    .None => access_col_order_slow(payload, serial, off, col, access, lits)?,
+                }
+            }
+            let spec = KeyBoundSpec { key: s.range_key, aff: s.range_aff, lo: s.range_lo, hi: s.range_hi, equal: false }
+            match cmp_key_edges(payload, serial, off, spec, lits) {
+                .Some(o) => o,
+                .None => access_col_order_slow(payload, serial, off, col, access, lits)?,
+            }
+        },
+    }
+}
+/// Checks a clustered `WITHOUT ROWID` record or its assembled header-plus-prefix
+/// against `plan`, validating serial widths against logical length `total`.
+priv fn clustered_order_prefix(payload: [u8], total: u64, plan: IndexPlan, lits: [u8]) -> Ordering fails { Error } {
+    let plen = payload.len
+    if plan.arity == 1 && plen >= 2 {
+        let hb = payload[0]
+        if hb >= 2 && hb < 0x80 {
+            let hlen = hb.to_u64()
+            if hlen <= plen && hlen <= total {
+                if plan.access is .Bounded(key, aff, bounds) && bounds.equal && bounds.lo is .Some(e) {
+                    let st = payload[1]
+                    if e.value is .LitText { off: eo, len: el } {
+                        if !numeric_affinity(aff) && st >= 13 && (st & 1) == 1 && st < 0x80 {
+                            let w = ((st - 13) >> 1).to_u64()
+                            let rem = total - hlen
+                            if w <= rem && w <= plen - hlen && (hlen != 2 || w == rem) {
+                                let so = eo.to_u64()
+                                return apply_desc(cmp_text_fast(payload[hlen..(hlen + w)], lits[so..(so + el.to_u64())], coll_tag(key.coll)), key.desc)
+                            }
+                        }
+                    } else if e.value is .Int(ei) {
+                        if !(aff is .Real) && st >= 1 && st <= 9 && st != 7 {
+                            let w = int_w(st)
+                            let rem = total - hlen
+                            if w <= rem && w <= plen - hlen && (hlen != 2 || w == rem) {
+                                return apply_desc(read_int_fast(payload, hlen, st).cmp(ei), key.desc)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    clustered_order_prefix_slow(payload, total, plan, lits)?
+}
+
+@cold
+priv fn clustered_order_prefix_slow(payload: [u8], total: u64, plan: IndexPlan, lits: [u8]) -> Ordering fails { Error } {
+    let need = access_cols(plan.access)
+    let want = std.num.max(need, plan.arity)
+    let sc = SerialCursor.open(payload, total)?
+    let hdr = payload[0..sc.len]
+    let count = 0u64
+    let ord = Ordering.Equal
+    while sc.at < sc.len && count < want {
+        let off = sc.body
+        let (serial, w) = sc.field(hdr)?
+        if count < need && ord is .Equal {
+            if off > payload.len || w > payload.len - off { fail Error.Corrupt }
+            ord = access_col_order(payload, serial, off, count, plan.access, lits)?
+        }
+        count += 1
+    }
+    sc.finish()?
+    if count < plan.arity { fail Error.Corrupt }
+    ord
+}
+
+/// Checks a complete clustered `WITHOUT ROWID` record against `plan` without
+/// filling a `Rec` vector or demanding trailing non-key columns.
+priv fn clustered_order(payload: [u8], plan: IndexPlan, lits: [u8]) -> Ordering fails { Error } {
+    clustered_order_prefix(payload, payload.len, plan, lits)?
+}
+
+/// Decode one *complete* index record. Interior dividers are records, too, and
+/// both page kinds carry the same key list and table-specific locator.
+priv fn index_entry(payload: [u8], plan: IndexPlan, lits: [u8], mut rec: Rec) -> (Ordering, Option<i64>) fails { Error } {
+    if plan.tail is .Rowid {
+        let plen = payload.len
+        if plan.arity == 2 && plen >= 4 && payload[0] == 4 {
+            let t0 = payload[1]
+            let t1 = payload[2]
+            let t2 = payload[3]
+            if t0 >= 1 && t0 <= 9 && t0 != 7 && t1 >= 1 && t1 <= 9 && t1 != 7 && t2 >= 1 && t2 <= 9 && t2 != 7 {
+                let w0 = int_w(t0)
+                let w1 = int_w(t1)
+                let w2 = int_w(t2)
+                if 4 + w0 + w1 + w2 == plen && plan.access is .Composite(s) && s.like_byte == 0 && s.eq_count >= 1 && !(s.eq_affs[0] is .Real) {
+                    if s.eq_vals[0] is .Lit(.Int(eq0)) {
+                        let rid = read_int_fast(payload, 4 + w0 + w1, t2)
+                        let v0 = read_int_fast(payload, 4, t0)
+                        let o0 = apply_desc(v0.cmp(eq0), s.eq_keys[0].desc)
+                        if !(o0 is .Equal) { return (o0, .Some(rid)) }
+                        if s.eq_count == 1 {
+                            if !s.has_range { return (.Equal, .Some(rid)) }
+                            if !(s.range_aff is .Real) {
+                                let v1 = read_int_fast(payload, 4 + w0, t1)
+                                let desc1 = s.range_key.desc
+                                let ok = true
+                                if s.range_lo is .Some(e) {
+                                    if e.value is .Lit(.Int(lo)) {
+                                        let o = v1.cmp(lo)
+                                        if o is .Less || (o is .Equal && !e.inclusive) { return (apply_desc(.Less, desc1), .Some(rid)) }
+                                    } else { ok = false }
+                                }
+                                if ok && s.range_hi is .Some(e) {
+                                    if e.value is .Lit(.Int(hi)) {
+                                        let o = v1.cmp(hi)
+                                        if o is .Greater || (o is .Equal && !e.inclusive) { return (apply_desc(.Greater, desc1), .Some(rid)) }
+                                    } else { ok = false }
+                                }
+                                if ok { return (.Equal, .Some(rid)) }
+                            }
+                        } else if s.eq_count == 2 && !s.has_range && !(s.eq_affs[1] is .Real) && s.eq_vals[1] is .Lit(.Int(eq1)) {
+                            let v1 = read_int_fast(payload, 4 + w0, t1)
+                            return (apply_desc(v1.cmp(eq1), s.eq_keys[1].desc), .Some(rid))
+                        }
+                    }
+                }
+            }
+        } else if plan.arity == 1 && plen >= 3 && payload[0] == 3 {
+            let t0 = payload[1]
+            let t1 = payload[2]
+            if t1 >= 1 && t1 <= 9 && t1 != 7 {
+                let w1 = int_w(t1)
+                if plan.access is .Bounded(key, aff, bounds) {
+                    if t0 >= 1 && t0 <= 9 && t0 != 7 && !(aff is .Real) {
+                        let w0 = int_w(t0)
+                        if 3 + w0 + w1 == plen {
+                            let v0 = read_int_fast(payload, 3, t0)
+                            let rid = read_int_fast(payload, 3 + w0, t1)
+                            let desc = key.desc
+                            if bounds.equal {
+                                if bounds.lo is .Some(e) && e.value is .Int(ei) {
+                                    return (apply_desc(v0.cmp(ei), desc), .Some(rid))
+                                }
+                            } else {
+                                let ok = true
+                                if bounds.lo is .Some(e) {
+                                    if e.value is .Int(lo) {
+                                        let o = v0.cmp(lo)
+                                        if o is .Less || (o is .Equal && !e.inclusive) { return (apply_desc(.Less, desc), .Some(rid)) }
+                                    } else { ok = false }
+                                }
+                                if ok && bounds.hi is .Some(e) {
+                                    if e.value is .Int(hi) {
+                                        let o = v0.cmp(hi)
+                                        if o is .Greater || (o is .Equal && !e.inclusive) { return (apply_desc(.Greater, desc), .Some(rid)) }
+                                    } else { ok = false }
+                                }
+                                if ok { return (.Equal, .Some(rid)) }
+                            }
+                        }
+                    } else if t0 >= 13 && (t0 & 1) == 1 && t0 < 0x80 && !numeric_affinity(aff) && bounds.equal {
+                        if bounds.lo is .Some(e) && e.value is .LitText { off: eo, len: el } {
+                            let w0 = ((t0 - 13) >> 1).to_u64()
+                            if 3 + w0 + w1 == plen {
+                                let so = eo.to_u64()
+                                let rid = read_int_fast(payload, 3 + w0, t1)
+                                return (apply_desc(cmp_text_fast(payload[3..(3 + w0)], lits[so..(so + el.to_u64())], coll_tag(key.coll)), key.desc), .Some(rid))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    index_entry_slow(payload, plan, lits, mut rec)?
+}
+
+@cold
+priv fn index_entry_slow(payload: [u8], plan: IndexPlan, lits: [u8], mut rec: Rec) -> (Ordering, Option<i64>) fails { Error } {
+    if plan.tail is .Rowid {
+        let fields = plan.arity + 1
+        let need = access_cols(plan.access)
+        let sc = SerialCursor.open(payload, payload.len)?
+        let hdr = payload[0..sc.len]
+        let tr = 0u64
+        let or = 0u64
+        let ord = Ordering.Equal
+        let count = 0u64
+        while sc.at < sc.len && count < fields {
+            let off = sc.body
+            let (serial, _) = sc.field(hdr)?
+            if count < need && ord is .Equal {
+                ord = access_col_order(payload, serial, off, count, plan.access, lits)?
+            }
+            if count == plan.arity { tr = serial; or = off }
+            count += 1
+        }
+        sc.finish()?
+        if count != fields || sc.at != sc.len || !serial_is_int(tr) { fail Error.Corrupt }
+        return (ord, .Some(read_int_fast(payload, or, tr.to_u8())))
+    }
+    if plan.tail is .Clustered {
+        return (clustered_order(payload, plan, lits)?, .None)
+    }
+    let fields = plan.arity
+    rec_fill(payload, fields + 1, mut rec)?
+    if rec.types.len() != fields { fail Error.Corrupt }
+    let need = access_cols(plan.access)
+    if rec.types.len() < need { fail Error.Corrupt }
+    let k = 0u64
+    while k < need {
+        let ord = access_col_order(payload, rec.types[k], rec.offs[k], k, plan.access, lits)?
+        if !(ord is .Equal) { return (ord, .None) }
+        k += 1
+    }
+    (.Equal, .None)
+}
+
+/// Walk the first `cols` serial types in `payload` and return the byte offset
+/// immediately after the last of them, validating against logical `total`.
+priv fn key_prefix_end(payload: [u8], total: u64, cols: u64) -> u64 fails { Error } {
+    let sc = SerialCursor.open(payload, total)?
+    let hdr = payload[0..sc.len]
+    let k: u64 = 0
+    while sc.at < sc.len && k < cols {
+        let _ = sc.field(hdr)?
+        k += 1
+    }
+    sc.finish()?
+    sc.body
+}
+
+/// Return the byte length of the record header plus its first `cols` fields
+/// when all of those bytes fit inside the local payload `head`, or `.None`
+/// when the header or any required key field extends into overflow pages.
+priv fn local_key_prefix_len(head: [u8], total: u64, cols: u64) -> Option<u64> fails { Error } {
+    let .Ok((hdr_len, first)) = (try varint(head, 0)) else { return .None }
+    if hdr_len < first || hdr_len > total || hdr_len > 98_307 { fail Error.Corrupt }
+    if hdr_len > head.len { return .None }
+    let need: u64 = key_prefix_end(head, total, cols)?
+    if need > head.len { return .None }
+    .Some(need)
+}
+
+/// Assemble only the record header plus the first `cols` fields of an index or
+/// clustered record into `out`, skipping trailing non-key overflow pages.
+priv fn assemble_key_prefix(mut p: Pager, page: [u8], payload_off: u64, total: u64, local: u64, cols: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if local > total || total > reachable_pages(p) * usable(p) || !span_ok(page, payload_off, local) {
+        fail Error.Corrupt
+    }
+    let head: [u8] = page[payload_off..(payload_off + local)]
+    if local_key_prefix_len(head, total, cols)? is .Some(need) {
+        if need > MAX_BUFFERED_RECORD { fail Error.Unsupported }
+        out.clear()
+        out.push_bytes(head[0..need])
+        return
+    }
+    let hdr_len: u64 = if (try varint(head, 0)) is .Ok((h, first)) {
+        if h < first || h > total || h > 98_307 { fail Error.Corrupt }
+        h
+    } else {
+        let probe: u64 = std.num.min(total, MAX_VARINT_LEN)
+        assemble_upto(mut p, page, payload_off, total, local, probe, mut out)?
+        let (h, first) = varint(out.view_of(), 0)?
+        if h < first || h > total || h > 98_307 { fail Error.Corrupt }
+        h
+    }
+    let need: u64 = if hdr_len <= local {
+        key_prefix_end(head, total, cols)?
+    } else {
+        assemble_upto(mut p, page, payload_off, total, local, hdr_len, mut out)?
+        key_prefix_end(out.view_of(), total, cols)?
+    }
+    if hdr_len <= local || need > out.len() {
+        assemble_upto(mut p, page, payload_off, total, local, need, mut out)?
+    }
+}
+
+/// `index_entry` on a copied page, assembling an overflowing record (and every
+/// WITHOUT ROWID secondary record, whose locator the caller reads from `tmp`).
+priv fn index_at(mut p: Pager, h: PageLayout, page: [u8], i: u64, plan: IndexPlan, lits: [u8], mut tmp: std.bytes.Bytes, mut rec: Rec) -> (Ordering, Option<i64>) needs { std.sys.Fs } fails { Error } {
+    let cell: IndexCell = index_cell(page, h, i)?
+    if cell.local == cell.total && !(plan.tail is .Primary) {
+        return index_entry(page[cell.payload_off..(cell.payload_off + cell.local)], plan, lits, mut rec)?
+    }
+    if plan.tail is .Clustered {
+        assemble_key_prefix(mut p, page, cell.payload_off, cell.total, cell.local, access_cols(plan.access), mut tmp)?
+        return (clustered_order_prefix(tmp.view_of(), cell.total, plan, lits)?, .None)
+    }
+    assemble_upto(mut p, page, cell.payload_off, cell.total, cell.local, cell.total, mut tmp)?
+    index_entry(tmp.view_of(), plan, lits, mut rec)?
+}
+
+/// Compares only the bounded leading key columns when their bytes are on the page,
+/// so binary search skips trailing fields and overflow assembly. `.None` means the
+/// record header or a needed key column spans an overflow page.
+priv fn index_cmp_local(h: PageLayout, page: [u8], i: u64, access: IndexAccess, lits: [u8]) -> Option<Ordering> fails { Error } {
+    let need = access_cols(access)
+    if need == 0 { return .Some(.Equal) }
+    let cell: IndexCell = index_cell(page, h, i)?
+    let poff = cell.payload_off
+    let plen = cell.local
+    if poff > page.len || plen > page.len - poff { fail Error.Corrupt }
+    if plen == cell.total && plen >= 2 && need == 1 {
+        let hb = page[poff]
+        if hb >= 2 && hb < 0x80 && hb.to_u64() <= plen {
+            let st = page[poff + 1]
+            if st < 0x80 && st != 10 && st != 11 {
+                let hlen = hb.to_u64()
+                let w: u64 = if st >= 12 { ((st - 12) >> 1).to_u64() } else if st == 0 { 0 } else if st == 7 { 8 } else { int_w(st) }
+                let rem = plen - hlen
+                if w <= rem && (hlen != 2 || w == rem) {
+                    return .Some(access_col_order(page[poff..(poff + plen)], st.to_u64(), hlen, 0, access, lits)?)
+                }
+            }
+        }
+    }
+    let head: [u8] = page[poff..(poff + plen)]
+    let total = if cell.local < cell.total {
+        let .Ok(hdr) = (try record_header_len(head)) else { return .None }
+        if hdr > head.len() { return .None }
+        cell.total
+    } else { head.len }
+    let sc = SerialCursor.open(head, total)?
+    let hdr = head[0..sc.len]
+    let k = 0u64
+    while k < need {
+        if sc.at >= sc.len { fail Error.Corrupt }
+        let off = sc.body
+        let (serial, w) = sc.field(hdr)?
+        if cell.local < cell.total && (off > head.len || w > head.len - off) { return .None }
+        let ord = access_col_order(head, serial, off, k, access, lits)?
+        if !(ord is .Equal) {
+            sc.finish()?
+            return .Some(ord)
+        }
+        k += 1
+    }
+    sc.finish()?
+    .Some(.Equal)
+}
+
+/// Every interior index divider is also a record. The stack alternates
+/// child, record, child, ... , rightmost child. Borrowed scans keep a pool
+/// ticket without copying the page; owned scans (`borrowed == false`) copy
+/// `bytes` lazily before yielding an entry from that frame.
+priv struct IndexFrame {
+    priv pgno: u32,
+    priv ticket: Option<Ticket>,
+    priv bytes: std.bytes.Bytes,
+    priv layout: PageLayout,
+    priv at: u64,
+    priv child_next: bool,
+}
+
+priv const SF_DESC: u8 = 1u8
+priv const SF_HAS_LO: u8 = 2u8
+priv const SF_LO_INC: u8 = 4u8
+priv const SF_HAS_HI: u8 = 8u8
+priv const SF_HI_INC: u8 = 16u8
+priv const SF_HAS_RANGE: u8 = 32u8
+priv const SF_RNG_DESC: u8 = 64u8
+
+priv const PF_DESC: u8 = 1u8
+priv const PF_ROWID1: u8 = 2u8
+
+struct IndexCursor {
+    frames: Vec<IndexFrame>,
+    spare: std.bytes.Bytes,
+    next_page: Option<u32>,
+    remaining: u64,
+    has_seek: bool = false,
+    seek_mode: u8 = 0,
+    seek_flags: u8 = 0,
+    seek_unique: bool = false,
+    seek_aff: Affinity = .None,
+    seek_rng_aff: Affinity = .None,
+    seek_tail: IndexTail = .Rowid,
+    seek_root: u32 = 0,
+    seek_arity: u64 = 0,
+    seek_eq: i64 = 0,
+    seek_lo: i64 = 0,
+    seek_hi: i64 = 0,
+    seek_t_off: u32 = 0,
+    seek_t_len: u32 = 0,
+    seek_col0: u32 = 0,
+    seek_rng_col: u32 = 0,
+    seek_plan: Vec<IndexPlan> = [],
+    scratch: std.bytes.Bytes,
+    rec: Rec,
+    borrowed: bool = false,
+    phase: u8 = 0,
+    no_shortcut: bool = false,
+    exhausted: bool = false,
+    exhaust_depth: u64 = 0,
+    exhaust_pgno: u32 = 0,
+    exhaust_at: u64 = 0,
+}
+
+@cold
+priv fn store_seek_plan_general(mut c: IndexCursor, pl: IndexPlan) {
+    c.seek_mode = 0u8
+    if c.seek_plan.len() == 0 { c.seek_plan.push(pl) } else { c.seek_plan[0] = pl }
+}
+
+@inline
+priv fn store_seek_plan(mut c: IndexCursor, pl: IndexPlan) {
+    c.has_seek = true
+    c.seek_tail = pl.tail
+    c.seek_root = pl.root
+    c.seek_arity = pl.arity
+    c.seek_unique = pl.unique_eq
+    if c.seek_plan.len() > 0 { c.seek_plan.clear() }
+    match pl.access {
+        .All => {
+            c.seek_mode = 0u8
+        }
+        .Bounded(key, aff, bounds) => {
+            let fl: u8 = if key.desc { SF_DESC } else { 0u8 }
+            if bounds.equal {
+                if bounds.lo is .Some(e) {
+                    if e.value is .LitText { off, len } {
+                        let kct = coll_tag(key.coll)
+                        if !numeric_affinity(aff) && (kct == 0u8 || kct == 1u8) {
+                            c.seek_mode = if kct == 0u8 { 1u8 } else { 2u8 }
+                            c.seek_flags = fl
+                            c.seek_aff = aff
+                            c.seek_t_off = off
+                            c.seek_t_len = len
+                            c.seek_col0 = key.column
+                            return
+                        }
+                    } else if e.value is .Int(v) {
+                        if !(aff is .Real) && key.coll is .Binary {
+                            c.seek_mode = 3u8
+                            c.seek_flags = fl
+                            c.seek_aff = aff
+                            c.seek_eq = v
+                            c.seek_col0 = key.column
+                            return
+                        }
+                    }
+                }
+            } else if !(aff is .Real) && key.coll is .Binary {
+                let ok = true
+                let lv = 0i64
+                let hv = 0i64
+                if bounds.lo is .Some(e) {
+                    if e.value is .Int(v) {
+                        fl |= SF_HAS_LO
+                        if e.inclusive { fl |= SF_LO_INC }
+                        lv = v
+                    } else { ok = false }
+                }
+                if ok && bounds.hi is .Some(e) {
+                    if e.value is .Int(v) {
+                        fl |= SF_HAS_HI
+                        if e.inclusive { fl |= SF_HI_INC }
+                        hv = v
+                    } else { ok = false }
+                }
+                if ok {
+                    c.seek_mode = 4u8
+                    c.seek_flags = fl
+                    c.seek_aff = aff
+                    c.seek_lo = lv
+                    c.seek_hi = hv
+                    c.seek_col0 = key.column
+                    return
+                }
+            }
+            store_seek_plan_general(mut c, pl)
+        }
+        .Composite(s) => {
+            if s.like_byte == 0 && s.eq_count == 1 && !(s.eq_affs[0] is .Real) && s.eq_keys[0].coll is .Binary && s.eq_vals[0] is .Lit(.Int(v0)) {
+                let fl: u8 = if s.eq_keys[0].desc { SF_DESC } else { 0u8 }
+                if !s.has_range {
+                    c.seek_mode = 5u8
+                    c.seek_flags = fl
+                    c.seek_aff = s.eq_affs[0]
+                    c.seek_rng_aff = .None
+                    c.seek_eq = v0
+                    c.seek_col0 = s.eq_keys[0].column
+                    c.seek_rng_col = 0
+                    return
+                }
+                if !(s.range_aff is .Real) && s.range_key.coll is .Binary {
+                    fl |= SF_HAS_RANGE
+                    if s.range_key.desc { fl |= SF_RNG_DESC }
+                    let ok = true
+                    let lv = 0i64
+                    let hv = 0i64
+                    if s.range_lo is .Some(e) {
+                        if e.value is .Lit(.Int(v)) {
+                            fl |= SF_HAS_LO
+                            if e.inclusive { fl |= SF_LO_INC }
+                            lv = v
+                        } else { ok = false }
+                    }
+                    if ok && s.range_hi is .Some(e) {
+                        if e.value is .Lit(.Int(v)) {
+                            fl |= SF_HAS_HI
+                            if e.inclusive { fl |= SF_HI_INC }
+                            hv = v
+                        } else { ok = false }
+                    }
+                    if ok {
+                        c.seek_mode = 5u8
+                        c.seek_flags = fl
+                        c.seek_aff = s.eq_affs[0]
+                        c.seek_rng_aff = s.range_aff
+                        c.seek_eq = v0
+                        c.seek_lo = lv
+                        c.seek_hi = hv
+                        c.seek_col0 = s.eq_keys[0].column
+                        c.seek_rng_col = s.range_key.column
+                        return
+                    }
+                }
+            }
+            store_seek_plan_general(mut c, pl)
+        }
+    }
+}
+
+@cold
+priv fn rebuild_seek_plan(c: IndexCursor) -> IndexPlan {
+    let m = c.seek_mode
+    let fl = c.seek_flags
+    let desc = (fl & SF_DESC) != 0u8
+    let access: IndexAccess = if m == 1u8 || m == 2u8 {
+        let coll: Collation = if m == 1u8 { .Binary } else { .NoCase }
+        let edge = Edge { value: .LitText { off: c.seek_t_off, len: c.seek_t_len }, inclusive: true }
+        .Bounded(IndexKey { column: c.seek_col0, coll, desc }, c.seek_aff, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true })
+    } else if m == 3u8 {
+        let edge = Edge { value: .Int(c.seek_eq), inclusive: true }
+        .Bounded(IndexKey { column: c.seek_col0, coll: .Binary, desc }, c.seek_aff, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true })
+    } else if m == 4u8 {
+        let lo: Option<Edge> = if (fl & SF_HAS_LO) != 0u8 { .Some(Edge { value: .Int(c.seek_lo), inclusive: (fl & SF_LO_INC) != 0u8 }) } else { .None }
+        let hi: Option<Edge> = if (fl & SF_HAS_HI) != 0u8 { .Some(Edge { value: .Int(c.seek_hi), inclusive: (fl & SF_HI_INC) != 0u8 }) } else { .None }
+        .Bounded(IndexKey { column: c.seek_col0, coll: .Binary, desc }, c.seek_aff, Bounds { lo, hi, equal: false })
+    } else if m == 5u8 {
+        let sp = CompositeSpec { eq_count: 1, has_range: (fl & SF_HAS_RANGE) != 0u8 }
+        sp.eq_keys[0] = IndexKey { column: c.seek_col0, coll: .Binary, desc }
+        sp.eq_affs[0] = c.seek_aff
+        sp.eq_vals[0] = .Lit(.Int(c.seek_eq))
+        if sp.has_range {
+            sp.range_key = IndexKey { column: c.seek_rng_col, coll: .Binary, desc: (fl & SF_RNG_DESC) != 0u8 }
+            sp.range_aff = c.seek_rng_aff
+            if (fl & SF_HAS_LO) != 0u8 { sp.range_lo = .Some(KeyEdge { value: .Lit(.Int(c.seek_lo)), inclusive: (fl & SF_LO_INC) != 0u8 }) }
+            if (fl & SF_HAS_HI) != 0u8 { sp.range_hi = .Some(KeyEdge { value: .Lit(.Int(c.seek_hi)), inclusive: (fl & SF_HI_INC) != 0u8 }) }
+        }
+        .Composite(sp)
+    } else if c.seek_plan.len() > 0 {
+        return c.seek_plan[0]
+    } else {
+        .All
+    }
+    IndexPlan { tail: c.seek_tail, root: c.seek_root, unique_eq: c.seek_unique, arity: c.seek_arity, access }
+}
+
+fn IndexCursor.open(p: Pager, root: u32, seek: Option<IndexPlan>) -> IndexCursor {
+    let c = IndexCursor {
+        frames: [], spare: std.bytes.Bytes.new(), next_page: .Some(root), remaining: reachable_pages(p),
+        scratch: std.bytes.Bytes.new(), rec: Rec { types: [], offs: [], body: 0 }, borrowed: false, phase: 0,
+        no_shortcut: false,
+    }
+    if seek is .Some(pl) { store_seek_plan(mut c, pl) }
+    c
+}
+
+fn IndexCursor.open_borrowed(p: Pager, root: u32, seek: Option<IndexPlan>) -> IndexCursor {
+    let c: IndexCursor = IndexCursor.open(p, root, seek)
+    c.borrowed = true
+    c
+}
+
+@cold
+priv fn release_frames_owned(mut c: IndexCursor) {
+    while c.frames.len() > 0 {
+        if (try c.frames.pop()).ok() is .Some(frame) {
+            if frame.bytes.cap() > 0 { c.spare = move frame.bytes }
+        }
+    }
+}
+
+@cold
+priv fn pop_frame_owned(mut c: IndexCursor) fails { Error } {
+    let .Some(frame) = (try c.frames.pop()).ok() else { fail Error.Corrupt }
+    if frame.bytes.cap() > 0 { c.spare = move frame.bytes }
+}
+
+@inline
+priv fn release_frames(mut c: IndexCursor) {
+    let n = c.frames.len()
+    for i in 0..n {
+        if c.frames[i].bytes.cap() > 0 {
+            release_frames_owned(mut c)
+            return
+        }
+    }
+    c.frames.clear()
+}
+
+/// Releases all pinned frames while retaining buffer capacity for reuse.
+fn IndexCursor.park(mut c: IndexCursor) {
+    if c.frames.len() > 0 { release_frames(mut c) }
+    c.next_page = .None
+    c.has_seek = false
+    c.seek_mode = 0u8
+    c.seek_unique = false
+    if c.seek_plan.len() > 0 { c.seek_plan.clear() }
+    c.remaining = 0
+    c.phase = 0
+    c.no_shortcut = false
+    c.exhausted = false
+    if c.scratch.len() > 0 { c.scratch.clear() }
+    if c.rec.types.len() > 0 { c.rec.types.clear() }
+    if c.rec.offs.len() > 0 { c.rec.offs.clear() }
+}
+
+fn IndexCursor.reopen(mut c: IndexCursor, p: Pager, root: u32, seek: Option<IndexPlan>, borrowed: bool, phase: u8) {
+    if c.frames.len() > 0 { release_frames(mut c) }
+    if c.scratch.len() > 0 { c.scratch.clear() }
+    if c.rec.types.len() > 0 { c.rec.types.clear() }
+    if c.rec.offs.len() > 0 { c.rec.offs.clear() }
+    c.next_page = .Some(root)
+    c.remaining = reachable_pages(p)
+    if seek is .Some(pl) {
+        store_seek_plan(mut c, pl)
+    } else {
+        c.has_seek = false
+        c.seek_mode = 0u8
+        c.seek_unique = false
+        if c.seek_plan.len() > 0 { c.seek_plan.clear() }
+    }
+    c.borrowed = borrowed
+    c.phase = phase
+    c.no_shortcut = false
+    c.exhausted = false
+}
+
+/// Resets the traversal budget for a new mutation epoch when the parked path
+/// stayed unchanged, since pages freed behind the cursor may be reused ahead.
+fn IndexCursor.refresh_budget(mut c: IndexCursor, p: Pager) {
+    c.remaining = reachable_pages(p)
+}
+
+fn IndexCursor.advance_phase(mut c: IndexCursor, p: Pager, plan: IndexPlan) -> bool {
+    if c.phase != 0 || !has_second_phase(plan) { return false }
+    let borrowed = c.borrowed
+    let no_shortcut = c.no_shortcut
+    c.reopen(p, plan.root, .Some(plan_for_phase_like(plan, 1)), borrowed, 1)
+    c.no_shortcut = no_shortcut
+    true
+}
+
+@cold
+priv fn ensure_ticket_slow(mut p: Pager, mut frame: IndexFrame, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
+    let t: Ticket = fetch(mut p, PageId { raw: frame.pgno }, .Current, hint)?
+    frame.ticket = .Some(t)
+    t
+}
+
+@inline(always)
+priv fn ensure_ticket(mut p: Pager, mut frame: IndexFrame, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
+    if frame.ticket is .Some(t) {
+        let slot = t.slot.raw.to_u64()
+        if slot < p.pool.frames.len() {
+            if p.pool.frames[slot] is .Some(f) {
+                if f.incarnation.raw == t.incarnation.raw && f.content.raw == t.content.raw &&
+                   f.tag.page.raw == t.tag.page.raw && version_eq(f.tag.version, t.tag.version) {
+                    return t
+                }
+            }
+        }
+    }
+    ensure_ticket_slow(mut p, mut frame, hint)?
+}
+
+/// Copies a frame's page into the cursor's spare buffer.
+priv fn take_page(p: Pager, t: Ticket, mut spare: std.bytes.Bytes) -> std.bytes.Bytes fails { Error } {
+    let bytes: std.bytes.Bytes = move spare
+    spare = std.bytes.Bytes.new()
+    bytes.clear()
+    bytes.push_bytes(page_view(p, t)?)
+    bytes
+}
+
+@cold
+priv fn index_page_layout_slow(page: [u8]) -> PageLayout fails { Error } {
+    let h = page_layout(page, 0)?
+    if h.kind != PAGE_INTERIOR_INDEX && h.kind != PAGE_LEAF_INDEX { fail Error.Corrupt }
+    h
+}
+
+@inline(always) @overflow(wrap)
+priv fn index_page_layout(page: [u8]) -> PageLayout fails { Error } {
+    let u = page.len
+    if u >= MIN_USABLE_SIZE && u <= MAX_PAGE_SIZE {
+        let w = std.bytes.load_u64_be(page, 0)
+        let kind = (w >> 56).to_u8()
+        if (kind == PAGE_LEAF_INDEX || kind == PAGE_INTERIOR_INDEX) && (w & 0xff) <= 60 {
+            let first: u64 = if kind == PAGE_INTERIOR_INDEX { 12 } else { 8 }
+            let count = (w >> 24) & 0xffff
+            let start = (w >> 8) & 0xffff
+            let content: u64 = if start == 0 { MAX_PAGE_SIZE } else { start }
+            if content <= u && first + (count << 1) <= content && (count << 2) <= u - content {
+                let fb = (w >> 40) & 0xffff
+                if fb == 0 { return PageLayout { kind, first, count, content } }
+                let (min_fb, fb_ok) = (content, true)
+                while fb != 0 {
+                    if fb < min_fb || fb + 4 > u { fb_ok = false; break }
+                    let fw = std.bytes.load_u32_be(page, fb).to_u64()
+                    let sz = fw & 0xffff
+                    if sz < 4 || fb + sz > u { fb_ok = false; break }
+                    min_fb = fb + sz
+                    fb = fw >> 16
+                }
+                if fb_ok { return PageLayout { kind, first, count, content } }
+            }
+        }
+    }
+    index_page_layout_slow(page)?
+}
+
+@cold
+priv fn seek_fetch_miss(mut p: Pager, pgno: u32) -> Ticket needs { std.sys.Fs } fails { Error } {
+    fetch(mut p, PageId { raw: pgno }, .Current, .Seek)?
+}
+
+@inline(always)
+priv fn seek_memo_gen_fast(mut p: Pager) -> u64 {
+    if p.edits.heads.count == 0 && p.phase is .Snapshot && p.edits.live is .None {
+        let k = p.memo.key
+        if k.base == 2 && p.snap.base is .Main && k.snap.raw == p.snap.id.raw &&
+           k.main.raw == p.snap.main_epoch.raw && k.main_bytes == p.snap.main_bytes {
+            let ext = extent_pages(p.snap.head)
+            if k.extent == ext && k.visible == ext { return p.memo.gen }
+        }
+    }
+    memo_gen(mut p)
+}
+
+@inline(always)
+priv fn seek_fetch_ticket(mut p: Pager, cur: u32, gen: u64) -> Ticket needs { std.sys.Fs } fails { Error } {
+    if gen != 0 {
+        let n = p.memo.pages.len()
+        if n != 0 {
+            let m = p.memo.pages[cur.to_u64() & (n - 1)]
+            if m.gen == gen && m.page == cur {
+                let slot = m.slot.to_u64()
+                if slot < p.pool.frames.len() {
+                    if p.pool.frames[slot] is .Some(f) {
+                        if f.incarnation.raw == m.incarnation.raw && f.tag.page.raw == cur && !(f.tag.version is .Private) {
+                            count_request(mut p)?
+                            if frame_needs_touch(f.heat, .Seek) {
+                                touch_frame_slow(mut p.pool, FrameId { raw: m.slot }, .Seek)
+                            }
+                            return ticket_for(FrameId { raw: m.slot }, f)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    seek_fetch_miss(mut p, cur)?
+}
+
+@cold
+priv fn descend_spill(mut c: IndexCursor, mut p: Pager, t: Ticket, h: PageLayout, u: u64,
+                      mut at: u64, hi: u64, lits: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let bytes = take_page(p, t, mut c.spare)?
+    let plan = rebuild_seek_plan(c)
+    let lo = at
+    let end = hi
+    while lo < end {
+        let mid: u64 = (lo + end) / 2
+        let (ord, _) = index_at(mut p, h, bytes.view_range(0, u), mid, plan, lits, mut c.scratch, mut c.rec)?
+        if ord is .Less { lo = mid + 1 } else { end = mid }
+    }
+    at = lo
+    bytes
+}
+
+/// A bounded seek binary-searches each page on the borrowed frame by its leading
+/// keys; the first probe whose key overflows copies the page and assembles.
+priv fn descend(mut c: IndexCursor, mut p: Pager, pgno: u32, lits: [u8]) needs { std.sys.Fs } fails { Error } {
+    if c.frames.len() >= MAX_BTREE_DEPTH || c.remaining == 0 || pgno < 2 { fail Error.Corrupt }
+    if pgno.to_u64() > page_count(p) { fail Error.Truncated }
+    c.remaining -= 1
+    let hint: ReadHint = if c.has_seek { .Seek } else { .Scan }
+    let t: Ticket = fetch(mut p, PageId { raw: pgno }, .Current, hint)?
+    let u: u64 = usable(p)
+    let h: PageLayout = index_page_layout(page_view(p, t)?[0..u])?
+    let branch: bool = h.kind == PAGE_INTERIOR_INDEX
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let hi: u64 = h.count
+    if c.has_seek && (c.seek_mode != 0u8 || c.seek_plan.len() > 0) {
+        let spill = false
+        let plan = rebuild_seek_plan(c)
+        if !(plan.access is .All) {
+            {
+                let page = slot_bytes(p.pool, t.slot)[0..u]
+                while at < hi {
+                    let mid: u64 = (at + hi) / 2
+                    let .Some(ord) = index_cmp_local(h, page, mid, plan.access, lits)? else {
+                        spill = true
+                        break
+                    }
+                    if ord is .Less { at = mid + 1 } else { hi = mid }
+                }
+            }
+            if spill {
+                bytes = descend_spill(mut c, mut p, t, h, u, mut at, hi, lits)?
+            }
+        }
+    }
+    c.frames.push(IndexFrame { pgno, ticket: .Some(t), bytes, layout: h, at, child_next: branch })
+    c.next_page = .None
+}
+
+// Packed page-search result: `lo | (hi << 16) | (tag << 32)`.
+// Tags: 0 = Eq, 1 = Gt, 2 = End, 3 = Spill, 4 = Fallback, 5 = Unknown.
+// Packed page meta: `count | (content << 16) | (first << 36) | (flags << 44)`.
+@inline(always)
+priv fn pack_meta(h: PageLayout, flags: u8) -> u64 {
+    h.count | (h.content << 16) | (h.first << 36) | (flags.to_u64() << 44)
+}
+
+@inline(always)
+priv fn pack_res(lo: u64, hi: u64, tag: u64) -> u64 {
+    lo | (hi << 16) | (tag << 32)
+}
+
+@inline(always) @overflow(wrap)
+priv fn max_local_1b(u: u64) -> u64 {
+    if u >= 620 { 127 } else if u >= 120 { ((u - 12) * 64) / 255 - 23 } else { 0 }
+}
+
+@inline(always)
+priv fn cmp_page_bin_short(page: [u8], voff: u64, w: u64, target: [u8], t0: u64, t_tail: u64) -> Ordering {
+    let t_len = target.len
+    let n: u64 = if w < t_len { w } else { t_len }
+    if n >= 8 {
+        let xa = std.bytes.load_u64_be(page, voff)
+        if xa != t0 { return if xa < t0 { .Less } else { .Greater } }
+        if n <= 16 {
+            let tail_off = n - 8
+            let ta = std.bytes.load_u64_be(page, voff + tail_off)
+            let tb = if n == t_len { t_tail } else { std.bytes.load_u64_be(target, tail_off) }
+            if ta != tb { return if ta < tb { .Less } else { .Greater } }
+            return w.cmp(t_len)
+        }
+        if n <= 24 {
+            let ya = std.bytes.load_u64_be(page, voff + 8)
+            let yb = std.bytes.load_u64_be(target, 8)
+            if ya != yb { return if ya < yb { .Less } else { .Greater } }
+            let tail_off = n - 8
+            let ta = std.bytes.load_u64_be(page, voff + tail_off)
+            let tb = if n == t_len { t_tail } else { std.bytes.load_u64_be(target, tail_off) }
+            if ta != tb { return if ta < tb { .Less } else { .Greater } }
+            return w.cmp(t_len)
+        }
+        return bytes_cmp_after8(page[voff..(voff + w)], target)
+    }
+    if n >= 4 {
+        let xa = std.bytes.load_u32_be(page, voff)
+        let xb = std.bytes.load_u32_be(target, 0)
+        if xa != xb { return if xa < xb { .Less } else { .Greater } }
+        let tail_off = n - 4
+        let ta = std.bytes.load_u32_be(page, voff + tail_off)
+        let tb = std.bytes.load_u32_be(target, tail_off)
+        if ta != tb { return if ta < tb { .Less } else { .Greater } }
+        return w.cmp(t_len)
+    }
+    let i: u64 = 0
+    while i < n {
+        let x = page[voff + i]
+        let y = target[i]
+        if x != y { return x.cmp(y) }
+        i += 1
+    }
+    w.cmp(t_len)
+}

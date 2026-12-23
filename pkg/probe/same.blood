@@ -1,0 +1,48 @@
+/// The saves of probe.trees in SQL, with the statements kept as the engine keeps them.
+namespace probe.same
+
+fn run(mut db: bsqlite.Database, mut st: bsqlite.Statement, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..params.len { st.bind((i + 1).to_u32(), params[i])? }
+    while st.step(mut db)? == .Row {}
+    st.reset(mut db)?
+}
+
+fn shut(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move st, mut db) { .Closed | .Failed(_) => {}, .WrongOwner(still) => { match move bsqlite.Statement.release_closed(move still) { .None => {}, .Some(again) => shut(move again, mut db) } } }
+}
+
+fn fill(path: str, times: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(1))
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("PRAGMA synchronous = FULL; PRAGMA cache_size = -2000; CREATE TABLE IF NOT EXISTS items ( id TEXT PRIMARY KEY, bytes BLOB NOT NULL, at INTEGER NOT NULL ) STRICT")?
+    let begin = db.prepare("BEGIN IMMEDIATE")?
+    defer shut(move begin, mut db)
+    let commit = db.prepare("COMMIT")?
+    defer shut(move commit, mut db)
+    let undo = db.prepare("ROLLBACK")?
+    defer shut(move undo, mut db)
+    let put = db.prepare("INSERT INTO items (id, bytes, at) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET bytes = excluded.bytes, at = excluded.at")?
+    defer shut(move put, mut db)
+    let drop = db.prepare("DELETE FROM items WHERE id = ?1")?
+    defer shut(move drop, mut db)
+    let has = db.prepare("SELECT 1 FROM items WHERE id = ?1")?
+    defer shut(move has, mut db)
+    for i in 0..times {
+        run(mut db, mut begin, [])?
+        let id = bsqlite.OwnedVal.text("item ${i % 97}")
+        has.bind(1, id)?
+        let there = has.step(mut db)? == .Row
+        has.reset(mut db)?
+        if there && i % 5 == 0 { run(mut db, mut drop, [id])? } else {
+            run(mut db, mut put, [id, bsqlite.OwnedVal.Blob(Vec.filled(i * 37 % 9000, i.to_u8())), bsqlite.OwnedVal.Int(i.to_i64())])?
+        }
+        if i % 11 == 3 { run(mut db, mut undo, [])? } else { run(mut db, mut commit, [])? }
+    }
+    "done"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    match (try fill(std.sys.Env.arg(0) ?? "", std.num.parse_u64(std.sys.Env.arg(1) ?? "") ?? 0)) { .Ok(s) => { std.sys.Stdio.eprintln(s); 0 }, .Err(e) => { std.sys.Stdio.eprintln(bsqlite.error_text(e)); 1 } }
+}

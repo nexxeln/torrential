@@ -1,0 +1,1095 @@
+namespace bsqlite;
+
+// Leaf: hot reader, closure iterator, verified DELETE publisher and replay.
+// Stage 2: the stock rollback-journal codec, the immutable sector-closure
+// iterator, and the arm / install / retire tail that `publish` consumes.
+// Nothing here reads a whole journal or a whole main file. Recovery reads one
+// record at a time; publication moves bounded 64 KiB runs through one buffer.
+
+@derive(Copy, Eq)
+priv enum JournalForm { Stock, PriorFull, PriorLocal(u32) }
+@derive(Copy)
+priv struct Segment {
+    pub start: u64, pub size: u64, pub sector: u64, pub original: u32,
+    pub count: u32, pub nonce: u32, pub form: JournalForm,
+}
+@derive(Copy)
+priv struct Band { pub first: u32, pub last: u32 }
+@derive(Copy)
+priv struct Bands {
+    pub scan: DirtyScan, pub held: Option<Band>, pub tail: Option<Band>, pub first: Option<Band>,
+}
+
+/// The stock journal magic (journal:138-162); it is armed by byte 0 alone.
+priv const UJ_JOURNAL_MAGIC: [u8; 8] = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+/// The one byte whose write is the commit point of the DELETE protocol.
+priv const UJ_ARMED_MAGIC: [u8; 1] = b"\xd9"
+/// Standard zero padding through the first 64 KiB sector; records follow it.
+priv const UJ_SECTOR_BYTES: u64 = 65_536
+/// Magic plus record count, nonce, original page count, sector and page size.
+priv const UJ_HEAD_BYTES: u64 = 32
+/// A first-segment count of all ones means "to end of file" (stock spill).
+priv const UJ_COUNT_EOF: u32 = 0xffff_ffff
+
+// ---- journal codec ---------------------------------------------------------
+
+/// The physical page count the sealed batch started from; a virtual genesis
+/// owns no pages at all.
+priv fn uj_old_pages(from: Head) -> u32 {
+    match from.extent {
+        .Virtual => 0
+        .Stored(n) => n
+    }
+}
+
+/// The reserved lock page for a page size: floor(0x40000000/S)+1.
+priv fn uj_lock_of(size: u64) -> u32 fails { Error } {
+    if !page_size_valid(size) { fail Error.Corrupt }
+    (0x4000_0000u64 / size + 1).to_u32()
+}
+
+priv fn uj_nonce(p: Pager) -> u32 {
+    let raw = p.snap.id.raw & 0xffff_ffff
+    raw.to_u32()
+}
+
+/// Where a segment's records begin: the stock header span is exactly one
+/// declared sector (JOURNAL_HDR_SZ), whatever the page size.
+priv fn uj_head_size(s: Segment) -> u64 { s.sector }
+
+/// A descriptor write through the locked fd seam: a short write is an I/O
+/// failure, never a silent truncation.
+priv fn uj_write_ref(f: FileRef, at: u64, src: [u8]) needs { std.sys.Fs } fails { Error } {
+    match fd_io(f.raw, |fd: std.os.Fd| -> Result<(), Error> {
+        try write_exact(fd, at, src)
+    }) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn uj_truncate_ref(f: FileRef, len: u64) needs { std.sys.Fs } fails { Error } {
+    match fd_io(f.raw, |fd: std.os.Fd| -> Result<(), Error> {
+        try ww_truncate_fd(fd, len)
+    }) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn uj_sync_ref(f: FileRef) needs { std.sys.Fs } fails { Error } {
+    match fd_io(f.raw, |fd: std.os.Fd| -> Result<(), Error> {
+        try stable(fd)
+    }) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// The recognized unarmed prefixes (rollback:138-145): a zero first byte,
+/// then a prefix of the remaining magic, then only zeros, at any cut. This
+/// covers a torn first sector, an unarmed header and an all-zero sector.
+priv fn uj_inert_prefix(b: [u8], at: u64, avail: u64) -> bool {
+    if avail == 0 || b[at] != 0 { return false }
+    let i = 1u64
+    while i < avail && i < 8 && b[at + i] == UJ_JOURNAL_MAGIC[i] { i += 1 }
+    if i == 8 { return true }
+    while i < avail && b[at + i] == 0 { i += 1 }
+    i == avail
+}
+
+/// Pinned Blood tags at header byte 28 (rollback:9-10). Stock leaves zero.
+priv const UJ_TAG_FULL: u32 = 0x4253_5101
+priv const UJ_TAG_LOCAL: u32 = 0x4253_5102
+/// A tagged header carries the local target page at 32..36.
+priv const UJ_TAGGED_HEAD: u64 = 36
+priv const UJ_FULL_SECTOR: u64 = 4096
+
+/// Parse one segment header at at within a journal of length bytes.
+/// .None for an inert unarmed prefix or a zeroed header (stock PERSIST and
+/// a stock segment written but not yet synced, whose magic and count are
+/// still zero). Any other prefix is refused, never guessed at.
+priv fn journal_header(bytes: [u8], at: u64, length: u64) -> Option<Segment> fails { Error } {
+    if at > length || at > bytes.len { fail Error.Corrupt }
+    let end = std.num.min(length, bytes.len)
+    let avail = end - at
+    if avail == 0 { fail Error.Truncated }
+    if uj_inert_prefix(bytes, at, std.num.min(avail, UJ_HEAD_BYTES)) { return .None }
+    if avail < 8 { fail Error.Unsupported }
+    let zeroed = true
+    for i in 0..8 {
+        if bytes[at + i] != 0 { zeroed = false }
+    }
+    if zeroed {
+        // rollback:88-91: a zeroed stock header must also have no records.
+        let tag = if avail >= UJ_HEAD_BYTES { be32(bytes, at + 28)? } else { 0 }
+        if tag != 0 && tag != UJ_TAG_FULL && tag != UJ_TAG_LOCAL { fail Error.Unsupported }
+        if tag == 0 && avail >= 12 && be32(bytes, at + 8)? != 0 { fail Error.Corrupt }
+        return .None
+    }
+    for i in 0..8 {
+        if bytes[at + i] != UJ_JOURNAL_MAGIC[i] { fail Error.Unsupported }
+    }
+    // An armed header cut short is never a clean end (INTERFACE 1062).
+    if avail < UJ_HEAD_BYTES { fail Error.Truncated }
+    let count = be32(bytes, at + 8)?
+    let nonce = be32(bytes, at + 12)?
+    let original = be32(bytes, at + 16)?
+    let sector = be32(bytes, at + 20)?.to_u64()
+    let size = be32(bytes, at + 24)?.to_u64()
+    let tag = be32(bytes, at + 28)?
+    let form: JournalForm = if tag == 0 { .Stock }
+        else if tag == UJ_TAG_FULL { .PriorFull }
+        else if tag == UJ_TAG_LOCAL {
+            if avail < UJ_TAGGED_HEAD { fail Error.Truncated }
+            .PriorLocal(be32(bytes, at + 32)?)
+        }
+        else { fail Error.Unsupported }
+    if !page_size_valid(size) { fail Error.Corrupt }
+    // Stock accepts any power-of-two sector from 32 bytes through 64 KiB.
+    if sector < UJ_HEAD_BYTES || sector > UJ_SECTOR_BYTES || (sector & (sector - 1)) != 0 { fail Error.Corrupt }
+    .Some(Segment { start: at, size, sector, original, count, nonce, form })
+}
+
+/// The exact record layout of a pinned tagged journal (rollback:30-47):
+/// (records, prefix, gap). Record i restores page i+1 below prefix and
+/// page i+1+gap from there on. Stock journals have no fixed layout.
+priv fn uj_tagged_layout(form: JournalForm, size: u64, pages: u64) -> (u64, u64, u64) fails { Error } {
+    match form {
+        .Stock => fail Error.Corrupt
+        .PriorFull => (pages, 0, 0)
+        .PriorLocal(target) => {
+            if target < 2 || target.to_u64() > pages || !page_size_valid(size) { fail Error.Corrupt }
+            let width = UJ_SECTOR_BYTES / size
+            let next = (target.to_u64() - 1) / width * width
+            if next == 0 { return (std.num.min(width, pages), 0, 0) }
+            (width + std.num.min(width, pages - next), width, next - width)
+        }
+    }
+}
+
+priv fn uj_tagged_sector(form: JournalForm) -> u64 {
+    if form is .PriorFull { UJ_FULL_SECTOR } else { UJ_SECTOR_BYTES }
+}
+
+/// rollback:51-54: a local journal's old page 1 must describe exactly the
+/// replayed extent with no freelist, so a partial preimage is complete.
+priv fn uj_local_header(page1: [u8], pages: u64) -> bool fails { Error } {
+    let h = parse_header(page1)?
+    h.page_count == pages && h.read_version == 1 && h.write_version == 1 &&
+        h.schema_format == 4 && h.freelist_trunk == 0 && h.freelist_pages == 0
+}
+
+/// nonce + Σ old[S−200·j] for j ≥ 1 and nonnegative index, wrapping.
+priv fn journal_sum(seed: u32, page: [u8]) -> u32 {
+    let s = seed
+    let i = page.len
+    while i > 200 {
+        i -= 200
+        s = s.wrapping_add(page[i].to_u32())
+    }
+    if i == 200 {
+        s = s.wrapping_add(page[0].to_u32())
+    }
+    s
+}
+
+/// One sector-aligned segment header read from the journal, or .None once the
+/// validated chain has no further segment.
+priv fn uj_read_header(file: FileRef, at: u64, length: u64, mut dst: std.bytes.Bytes) -> Option<Segment> needs { std.sys.Fs } fails { Error } {
+    if at >= length { return .None }
+    let n = std.num.min(UJ_TAGGED_HEAD, length - at)
+    read_slot(file, at, n, mut dst)?
+    // The header was copied to offset 0 of dst; the segment starts at at.
+    match journal_header(dst.view_of(), 0, n)? {
+        .Some(s) => {
+            let placed = s
+            placed.start = at
+            .Some(placed)
+        }
+        .None => .None
+    }
+}
+
+/// Records in one segment, refusing a count the segment's bytes cannot hold.
+priv fn uj_segment_count(s: Segment, length: u64) -> u64 fails { Error } {
+    let head = uj_head_size(s)
+    if s.start > length || head > length - s.start { fail Error.Truncated }
+    let room = length - s.start - head
+    let stride = s.size + 8
+    let fit = room / stride
+    if s.count == UJ_COUNT_EOF {
+        if room % stride != 0 { fail Error.Truncated }
+        return fit
+    }
+    let n = s.count.to_u64()
+    if n > fit { fail Error.Truncated }
+    n
+}
+
+/// The aligned start of the segment that would follow n records, or .None when
+/// that offset cannot be represented.
+priv fn uj_next_segment(s: Segment, n: u64) -> Option<u64> {
+    let stride = s.size + 8
+    let head = uj_head_size(s)
+    if s.start > std.sys.MAX_FILE_LEN || head > std.sys.MAX_FILE_LEN - s.start { return .None }
+    let room = std.sys.MAX_FILE_LEN - s.start - head
+    if n > room / stride { return .None }
+    let raw = s.start + head + n * stride
+    let rem = raw % s.sector
+    if rem == 0 { return .Some(raw) }
+    let pad = s.sector - rem
+    if raw > std.sys.MAX_FILE_LEN - pad { return .None }
+    .Some(raw + pad)
+}
+
+priv fn uj_check_record(page: u32, original: u32, lock: u32) fails { Error } {
+    if page == 0 || page == lock || page > original { fail Error.Corrupt }
+}
+
+/// A forward walk over every verified record of one journal, one at a time.
+/// Each segment must agree with the recovered geometry.
+@derive(Copy)
+priv struct UjCursor {
+    priv next: u64, priv at: u64, priv sector: u64, priv size: u64, priv count: u64, priv index: u64, priv nonce: u32, priv live: bool,
+}
+
+priv fn uj_cursor_open() -> UjCursor {
+    UjCursor {
+        next: 0, at: 0, sector: UJ_SECTOR_BYTES, size: 0,
+        count: 0, index: 0, nonce: 0, live: false,
+    }
+}
+
+/// The first segment header of a validated chain, the geometry every later
+/// segment must repeat.
+priv fn uj_first_segment(file: FileRef, length: u64) -> Segment needs { std.sys.Fs } fails { Error } {
+    let head = std.bytes.Bytes.new()
+    let .Some(first) = uj_read_header(file, 0, length, mut head)? else { fail Error.Corrupt }
+    first
+}
+
+priv fn uj_next_record(file: FileRef, length: u64, mut cur: UjCursor, first: Segment, mut scratch: std.bytes.Bytes) -> Option<(u32, u64)> needs { std.sys.Fs } fails { Error } {
+    loop {
+        if cur.live && cur.index < cur.count {
+            let stride = cur.size + 8
+            if cur.at > length || cur.sector > length - cur.at { fail Error.Corrupt }
+            if cur.index > (length - cur.at - cur.sector) / stride { fail Error.Corrupt }
+            let off = cur.at + cur.sector + cur.index * stride
+            read_slot(file, off, stride, mut scratch)?
+            let page = be32(scratch.view_of(), 0)?
+            uj_check_record(page, first.original, uj_lock_of(first.size)?)?
+            let sum = be32(scratch.view_of(), cur.size + 4)?
+            if journal_sum(cur.nonce, scratch.view_range(4, 4 + cur.size)) != sum { fail Error.Corrupt }
+            cur.index += 1
+            return .Some((page, off + 4))
+        }
+        cur.live = false
+        if cur.next >= length { return .None }
+        let .Some(s) = uj_read_header(file, cur.next, length, mut scratch)? else { return .None }
+        if s.size != first.size || s.sector != first.sector || s.original != first.original { fail Error.Corrupt }
+        let n = uj_segment_count(s, length)?
+        let .Some(after) = uj_next_segment(s, n) else { fail Error.Corrupt }
+        cur.at = cur.next
+        cur.sector = uj_head_size(s)
+        cur.size = s.size
+        cur.count = n
+        cur.index = 0
+        cur.nonce = s.nonce
+        cur.next = after
+        cur.live = true
+    }
+}
+
+/// A main file whose header still parses must agree with the journal's page
+/// size; a torn header is interpreted by the journal, not refused there.
+priv fn uj_check_geometry(p: Pager, size: u64) needs { std.sys.Fs } fails { Error } {
+    if p.snap.main_bytes < DB_HEADER_LEN { return }
+    let .Some(main) = p.files.main else { return }
+    let head = std.bytes.Bytes.new()
+    read_slot(main, 0, DB_HEADER_LEN, mut head)?
+    let parsed: Result<DbHeader, Error> = try parse_header(head.view_of())
+    match parsed {
+        .Ok(h) => {
+            if h.page_size != size { fail Error.Corrupt }
+        }
+        .Err(_) => ()
+    }
+}
+
+@derive(Copy)
+priv struct UjChain { priv total: u64, priv end: u64, priv segments: u64, priv layout: (u64, u64, u64) }
+
+/// Walk and validate every segment header of one journal chain, starting from
+/// the already-parsed first segment. zero_only selects genesis semantics: the
+/// mismatch code is Busy and every segment must hold zero records.
+priv fn uj_scan_chain(journal: FileRef, length: u64, first: Segment, zero_only: bool, mut head: std.bytes.Bytes) -> UjChain needs { std.sys.Fs } fails { Error } {
+    let bad = if zero_only { Error.Busy } else { Error.Corrupt }
+    let tagged = !(first.form is .Stock)
+    let stride = first.size + 8
+    let layout = (0u64, 0u64, 0u64)
+    if tagged {
+        // A pinned tagged journal is one segment of an exact layout.
+        layout = uj_tagged_layout(first.form, first.size, first.original.to_u64())?
+        if first.sector != uj_tagged_sector(first.form) || first.count.to_u64() != layout.0 ||
+            layout.0 > (std.sys.MAX_FILE_LEN - first.sector) / stride ||
+            length != first.sector + layout.0 * stride { fail bad }
+    } else if length >= first.sector + 8 {
+        // A super-journal pointer ends in the magic: the commit decision
+        // lives in another file, so never guess it (rollback:164-169).
+        read_slot(journal, length - 8, 8, mut head)?
+        if head.view_of().eq(UJ_JOURNAL_MAGIC[0..8]) { fail Error.Unsupported }
+    }
+    let total = 0u64
+    let end = 0u64
+    let segments = 0u64
+    let cur: Option<Segment> = .Some(first)
+    loop {
+        let .Some(s) = cur else { break }
+        if segments > 0 && (tagged || !(s.form is .Stock)) { fail bad }
+        if s.size != first.size || s.sector != first.sector || s.original != first.original { fail bad }
+        let n = uj_segment_count(s, length)?
+        if zero_only && n != 0 { fail bad }
+        total += n
+        if total > UJ_COUNT_EOF.to_u64() - 1 { fail Error.ResourceLimit }
+        let .Some(after) = uj_next_segment(s, n) else { fail bad }
+        end = s.start + uj_head_size(s) + n * stride
+        segments += 1
+        cur = uj_read_header(journal, after, length, mut head)?
+    }
+    if segments == 0 { fail bad }
+    UjChain { total, end, segments, layout }
+}
+
+/// Validate a hot journal completely before exposing a single preimage.
+/// An empty journal slot is not hot; a recognized unarmed prefix is inert.
+/// Every byte after the first header is either another checked segment or
+/// an inert end; nothing else is skipped (INTERFACE 1061-1063, P09).
+priv fn scan_hot(mut p: Pager) -> Option<Recovery> needs { std.sys.Fs } fails { Error } {
+    let .Some(journal) = p.files.journal else { return .None }
+    let length = slot_len(p.files.journal)?
+    if length == 0 { return .None }
+    let head = std.bytes.Bytes.new()
+    let .Some(first) = uj_read_header(journal, 0, length, mut head)? else { return .None }
+    uj_check_geometry(p, first.size)?
+    if first.original.to_u64() > MAX_DB_PAGES { fail Error.Corrupt }
+    let original = first.original
+    let stride = first.size + 8
+    let lock = uj_lock_of(first.size)?
+    let tagged = !(first.form is .Stock)
+    // Pass 1: segment headers alone fix the record total before the map
+    // representation is chosen, so no page-count vector is ever needed.
+    let chain = uj_scan_chain(journal, length, first, false, mut head)?
+    let layout = chain.layout
+    let total = chain.total
+    let end = chain.end
+    let indexed = total <= p.work.limits.flat_keys.to_u64()
+    let map = empty_directory(.UndoOffsets)
+    // Replay mode keeps no directory, so distinct pages are proven with the
+    // claim bits instead.
+    let seen_pages = Claims { count: 0 }
+    // P09: every original page main no longer holds whole must be listed.
+    let complete = p.snap.main_bytes / first.size
+    let covered = 0u64
+    // Pass 2: every record is checked and, when it fits, indexed by the offset
+    // of its page bytes so source_of(.Hot) resolves without a second read.
+    let scratch = std.bytes.Bytes.new()
+    let at = 0u64
+    let seen = 0u64
+    loop {
+        let .Some(s) = uj_read_header(journal, at, length, mut head)? else { break }
+        let n = uj_segment_count(s, length)?
+        let head_size = uj_head_size(s)
+        for i in 0..n {
+            let off = s.start + head_size + i * stride
+            read_slot(journal, off, stride, mut scratch)?
+            let page = be32(scratch.view_of(), 0)?
+            uj_check_record(page, original, lock)?
+            if tagged && page.to_u64() != (if i < layout.1 { i + 1 } else { i + 1 + layout.2 }) { fail Error.Corrupt }
+            let sum = be32(scratch.view_of(), s.size + 4)?
+            if journal_sum(s.nonce, scratch.view_range(4, 4 + s.size)) != sum { fail Error.Corrupt }
+            if first.form is .PriorLocal && i == 0 && !uj_local_header(scratch.view_range(4, 4 + s.size), original.to_u64())? {
+                fail Error.Corrupt
+            }
+            let id = PageId { raw: page }
+            // Hot playback (pager_playback) writes every valid record in order, so
+            // the last record of a repeated page wins; coverage counts each page once.
+            let fresh: bool = if indexed {
+                let prior = lookup_entry(mut p.work, map, id)?
+                let value: Option<Entry> = .Some(.UndoOffset(off + 4))
+                set_entry(mut p.work, mut map, id, value)?
+                prior is .None
+            } else {
+                claim_first(mut p.work, mut seen_pages, id)?
+            }
+            if fresh && page.to_u64() > complete { covered += 1 }
+        }
+        seen += n
+        let .Some(after) = uj_next_segment(s, n) else { fail Error.Corrupt }
+        at = after
+    }
+    if !indexed { finish_claims(mut p.work, mut seen_pages)? }
+    if seen != total { fail Error.Corrupt }
+    if complete < original.to_u64() {
+        let missing = original.to_u64() - complete
+        let gap = if lock.to_u64() > complete && lock.to_u64() <= original.to_u64() { 1u64 } else { 0u64 }
+        if covered != missing - gap { fail Error.Corrupt }
+    }
+    if indexed {
+        order_dir(mut p.work, map)?
+        let dir: PageLookup = .Indexed(map)
+        return .Some(Recovery { original, size: first.size, bytes: end, map: dir })
+    }
+    let replay: PageLookup = .Replay(total)
+    return .Some(Recovery { original, size: first.size, bytes: end, map: replay })
+}
+
+/// Read-only pressure: the last preimage offset of id by a bounded forward
+/// scan over verified segments, as hot playback writes every record in order.
+priv fn replay_undo(mut p: Pager, id: PageId) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let .Some(journal) = p.files.journal else { fail Error.Io }
+    let .Recovered(r) = p.snap.base else { fail Error.Corrupt }
+    if id.raw == 0 { fail Error.Corrupt }
+    let first = uj_first_segment(journal, r.bytes)?
+    let scratch = std.bytes.Bytes.new()
+    let cur = uj_cursor_open()
+    let found: Option<u64> = .None
+    loop {
+        let .Some((page, off)) = uj_next_record(journal, r.bytes, mut cur, first, mut scratch)? else { break }
+        if page == id.raw { found = .Some(off) }
+    }
+    found
+}
+
+/// Copy one listed preimage over main at its original address.
+priv fn uj_copy_page(p: Pager, journal: FileRef, main: FileRef, off: u64, id: PageId, size: u64, mut page: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if id.raw == 0 { fail Error.Corrupt }
+    let at = (id.raw.to_u64() - 1) * size
+    if at > std.sys.MAX_FILE_LEN || size > std.sys.MAX_FILE_LEN - at { fail Error.ResourceLimit }
+    read_slot(journal, off, size, mut page)?
+    uj_write_ref(main, at, page.view_of())?
+}
+
+/// Verified unlink: only the journal this pager wrote, still armed at the
+/// same length and geometry, may go; the parent drains afterwards.
+priv fn uj_retire_journal(mut p: Pager, expect: Option<Recovery>, nonce: Option<u32>, size: u64, sync_dir: bool) needs { std.sys.Fs } fails { Error } {
+    let .Some(journal) = p.files.journal else { fail Error.Io }
+    let length = slot_len(p.files.journal)?
+    if length < UJ_HEAD_BYTES { fail Error.Corrupt }
+    let n = std.num.min(length, UJ_TAGGED_HEAD)
+    let head = std.bytes.Bytes.new()
+    read_slot(journal, 0, n, mut head)?
+    let .Some(s) = journal_header(head.view_of(), 0, n)? else { fail Error.Corrupt }
+    if nonce is .Some(want) {
+        if s.nonce != want { fail Error.Busy }
+    }
+    match expect {
+        .Some(r) => {
+            if s.size != r.size || s.original != r.original { fail Error.Busy }
+            if length < r.bytes { fail Error.Busy }
+        }
+        .None => {
+            if s.size != size || s.sector != UJ_SECTOR_BYTES { fail Error.Busy }
+            if s.original != uj_old_pages(p.snap.head) { fail Error.Busy }
+            if s.count == UJ_COUNT_EOF { fail Error.Busy }
+            let stride = s.size + 8
+            let head_size = uj_head_size(s)
+            if s.start > length || head_size > length - s.start { fail Error.Busy }
+            if s.count.to_u64() > (length - s.start - head_size) / stride { fail Error.Busy }
+            if length != s.start + head_size + s.count.to_u64() * stride { fail Error.Busy }
+        }
+    }
+    // The name must still resolve to this very descriptor before it is unlinked.
+    let path = "${p.files.path}-journal"
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { e => fail Error.Busy }
+    if !(st.kind is .File) || st.file_id() != .Some(journal.id) { fail Error.Busy }
+    try { std.sys.Fs.remove(path)? } catch { e => fail Error.Io }
+    if sync_dir { sync_parent(path)? }
+    close_slot(mut p.files.journal)
+}
+
+/// Under the exclusive lock: replay listed pages (page 1 last), resize,
+/// drain main, unlink the journal and drain the directory.
+priv fn restore_hot(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if !(p.phase is .Snapshot) || in_transaction(p) || !(p.lease.access is .Exclusive) { fail Error.Transaction }
+    check_lease(p)?
+    let proven = vs_proven(p)
+    let hot: Option<Recovery> = match p.snap.base {
+        .Recovered(r) => .Some(r)
+        _ => .None
+    }
+    if hot is .None {
+        // Only a virtual genesis can own an armed zero-page journal.
+        if !(p.snap.base is .Virtual) || !is_virtual(p) { return }
+        if uj_replay_genesis(mut p)? {
+            p.snap.id = tick(mut p.clock)?
+            if proven { p.proof = .Closed(p.lease.id, p.snap.id) } else { p.proof = .Needed }
+            set_phase(mut p, .Snapshot)?
+            p.io.proof_run = .None
+        }
+        return
+    }
+    let .Some(r) = hot else { fail Error.Corrupt }
+    uj_replay_hot(mut p, r)?
+    if r.original == 0 {
+        p.snap.base = .Virtual
+    } else {
+        let .Some(main) = p.files.main else { fail Error.Io }
+        let restored = read_head(mut p, main, 0)?
+        if restored.header.page_size != r.size { fail Error.Corrupt }
+        p.snap.head = restored
+        p.snap.head.extent = .Stored(r.original)
+    }
+    p.snap.id = tick(mut p.clock)?
+    if proven { p.proof = .Closed(p.lease.id, p.snap.id) } else { p.proof = .Needed }
+    set_phase(mut p, .Snapshot)?
+    p.io.proof_run = .None
+}
+
+/// The shared install/drain/retire tail of a restoration (INTERFACE 1068).
+/// main ends byte-identical to the logical snapshot the hot journal exposed,
+/// so the caller's snapshot id, head and open batch stay valid; only the
+/// physical source moves from .Hot to a fresh main epoch.
+priv fn uj_replay_hot(mut p: Pager, r: Recovery) needs { std.sys.Fs } fails { Error } {
+    if !(p.lease.access is .Exclusive) { fail Error.Transaction }
+    check_lease(p)?
+    let .Some(journal) = p.files.journal else { fail Error.Io }
+    let .Some(main) = p.files.main else { fail Error.Io }
+    errdefer { p.phase = .Poisoned }
+    let length = slot_len(p.files.journal)?
+    let scratch = std.bytes.Bytes.new()
+    let page = std.bytes.Bytes.new()
+    let one: Option<u64> = .None
+    match r.map {
+        .Indexed(d) => {
+            let it = scan_dir(d)
+            loop {
+                let .Some((id, entry)) = next_entry(mut p.work, d, mut it)? else { break }
+                let .UndoOffset(off) = entry else { fail Error.Corrupt }
+                if id.raw == 1 {
+                    one = .Some(off)
+                } else {
+                    uj_copy_page(p, journal, main, off, id, r.size, mut page)?
+                }
+            }
+        }
+        .Replay(_) => {
+            let first = uj_first_segment(journal, length)?
+            let cur = uj_cursor_open()
+            // Every record in journal order: a repeated page ends on its last
+            // record, exactly as the indexed map's last offset does.
+            loop {
+                let .Some((pg, off)) = uj_next_record(journal, length, mut cur, first, mut scratch)? else { break }
+                if pg == 1 {
+                    one = .Some(off)
+                } else {
+                    uj_copy_page(p, journal, main, off, PageId { raw: pg }, r.size, mut page)?
+                }
+            }
+        }
+    }
+    match one {
+        .Some(off) => {
+            uj_copy_page(p, journal, main, off, PageId { raw: 1 }, r.size, mut page)?
+        }
+        .None => ()
+    }
+    let target = if r.original == 0 { 0u64 } else { r.original.to_u64() * r.size }
+    if target > std.sys.MAX_FILE_LEN { fail Error.ResourceLimit }
+    if slot_len(p.files.main)? != target { uj_truncate_ref(main, target)? }
+    uj_sync_ref(main)?
+    let expected: Option<Recovery> = .Some(r)
+    let no_nonce: Option<u32> = .None
+    uj_retire_journal(mut p, expected, no_nonce, r.size, true)?
+    match r.map {
+        .Indexed(held) => {
+            let dir = held
+            drop_dir(mut p.work, mut dir)?
+        }
+        .Replay(_) => ()
+    }
+    p.snap.main_bytes = slot_len(p.files.main)?
+    p.snap.base = if r.original == 0 { .Virtual } else { .Main }
+    p.snap.main_epoch = tick(mut p.clock)?
+}
+
+/// A crash that interrupted the materialization of a virtual database left
+/// nothing committed: truncate and drain main, then retire the zero-record
+/// journal (main first, so a fault never leaves torn genesis bytes without
+/// their journal). Snapshot id, phase and any open batch stay valid; true
+/// when an armed genesis journal was retired.
+priv fn uj_replay_genesis(mut p: Pager) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(journal) = p.files.journal else { return false }
+    let length = slot_len(p.files.journal)?
+    if length == 0 { return false }
+    let head = std.bytes.Bytes.new()
+    let .Some(seg) = uj_read_header(journal, 0, length, mut head)? else { return false }
+    if seg.original != 0 || !(seg.form is .Stock | .PriorFull) { fail Error.Busy }
+    // Walk the segment chain exactly as scan_hot does; only zero-record
+    // stock segments are genesis.
+    let chain = uj_scan_chain(journal, length, seg, true, mut head)?
+    let end = chain.end
+    errdefer { p.phase = .Poisoned }
+    match p.files.main {
+        .Some(main) => {
+            uj_truncate_ref(main, 0)?
+            uj_sync_ref(main)?
+        }
+        .None => ()
+    }
+    let expect: Option<Recovery> = .Some(Recovery { original: 0, size: seg.size, bytes: end, map: .Replay(0) })
+    let no_nonce: Option<u32> = .None
+    uj_retire_journal(mut p, expect, no_nonce, seg.size, true)?
+    p.snap.main_bytes = 0
+    p.snap.main_epoch = tick(mut p.clock)?
+    true
+}
+
+// ---- sector closure --------------------------------------------------------
+
+/// The 64 KiB-sector closure of page x, clipped to the original file. Pages
+/// above the original extent keep only their old neighbors.
+priv fn uj_band_of(x: u32, old: u32, q: u64) -> Option<Band> {
+    if old == 0 || x == 0 || q == 0 { return .None }
+    let first = 1u64 + q * ((x.to_u64() - 1) / q)
+    if first > old.to_u64() { return .None }
+    let last = std.num.min(first + q - 1, old.to_u64())
+    .Some(Band { first: first.to_u32(), last: last.to_u32() })
+}
+
+/// The aligned interval over the whole removed suffix of a shrink, including
+/// the first sector it only partially retains.
+priv fn uj_tail_band(to: Head, old: u32, q: u64) -> Option<Band> {
+    if old == 0 || q == 0 { return .None }
+    let last = extent_pages(to)
+    if last == 0 || last >= old.to_u64() { return .None }
+    let first = 1u64 + q * (last / q)
+    if first > old.to_u64() { return .None }
+    .Some(Band { first: first.to_u32(), last: old })
+}
+
+/// Build a sector-closure iterator over a sealed batch, optionally including
+/// the removed shrink suffix. Commit defers shrink truncation until after the
+/// journal is unlinked; policies that sync the parent directory after unlink
+/// leave untouched tail pages intact on disk while the journal can still be
+/// seen and pass `with_tail = false`, while `SyncPolicy.Normal` skips that
+/// directory sync and passes `with_tail = true`.
+priv fn uj_bands(p: Pager, batch: Sealed, old_pages: u32, with_tail: bool) -> Bands fails { Error } {
+    if old_pages != uj_old_pages(batch.from) { fail Error.Corrupt }
+    let scan = dirty_scan(p, batch)?
+    let q = UJ_SECTOR_BYTES / p.pool.geometry.size
+    Bands {
+        scan, held: .None,
+        tail: if with_tail { uj_tail_band(batch.to, old_pages, q) } else { .None },
+        first: uj_band_of(1, old_pages, q),
+    }
+}
+
+/// The immutable full sector-closure iterator over a sealed batch, including
+/// any removed shrink suffix (`with_tail = true`).
+priv fn bands(p: Pager, batch: Sealed, old_pages: u32) -> Bands fails { Error } {
+    uj_bands(p, batch, old_pages, true)?
+}
+
+/// The raw band stream: page 1's closure first, then the increasing closures of
+/// the changed pages, then the removed tail. Never a page-count vector.
+priv fn uj_raw_next(mut p: Pager, batch: Sealed, mut it: Bands) -> Option<Band> needs { std.sys.Fs } fails { Error } {
+    let lead = it.first
+    if lead is .Some {
+        it.first = .None
+        return lead
+    }
+    let old = uj_old_pages(batch.from)
+    let q = UJ_SECTOR_BYTES / p.pool.geometry.size
+    loop {
+        let .Some(id) = next_dirty(mut p, batch, mut it.scan)? else { break }
+        if id.raw == 1 { continue }
+        let cand = uj_band_of(id.raw, old, q)
+        if cand is .Some { return cand }
+    }
+    let end = it.tail
+    if end is .Some {
+        it.tail = .None
+        return end
+    }
+    .None
+}
+
+priv fn next_band(mut p: Pager, batch: Sealed, mut it: Bands) -> Option<Band> needs { std.sys.Fs } fails { Error } {
+    loop {
+        let .Some(nxt) = uj_raw_next(mut p, batch, mut it)? else {
+            let last = it.held
+            it.held = .None
+            return last
+        }
+        let held = it.held
+        match held {
+            .None => it.held = .Some(nxt)
+            .Some(cur) => {
+                if nxt.first <= cur.last {
+                    if nxt.last > cur.last {
+                        let grown = cur
+                        grown.last = nxt.last
+                        it.held = .Some(grown)
+                    }
+                } else {
+                    it.held = .Some(nxt)
+                    return .Some(cur)
+                }
+            }
+        }
+    }
+}
+
+priv fn band_records(b: Band, lock_page: u32) -> u64 fails { Error } {
+    if b.first == 0 || b.last < b.first { fail Error.Corrupt }
+    let width = b.last.to_u64() - b.first.to_u64() + 1
+    if b.first <= lock_page && lock_page <= b.last { return width - 1 }
+    width
+}
+
+// ---- the DELETE publisher --------------------------------------------------
+
+/// Materialize main for a virtual genesis (journal:176–203). The name is
+/// published with O_EXCL and locked before anything else, and never unlinked
+/// once visible: a concurrent opener may already hold it. After the lock the
+/// name must still be our empty file, no -shm may exist, and every sidecar
+/// must be the empty one sampled at admission (or still absent).
+priv fn uj_ensure_main(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.files.main is .Some { return }
+    let path = p.files.path
+    let main = create_exclusive_file(path, false)?
+    let id = main.id
+    let raw = main.raw
+    p.files.main = .Some(main)
+    let held = try {
+        if std.os.target_os() != 1u8 && !guard_try_slot(raw, .ExclusiveNonBlocking)? { fail Error.Busy }
+        if !guard_try_slot(raw, .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? { fail Error.Busy }
+        let st = guard_verify_slot(raw, path)?
+        if st.len != 0 || st.file_id() != .Some(id) { fail Error.Busy }
+    }
+    if held is .Err(e) {
+        close_slot(mut p.files.main)
+        fail e
+    }
+    p.lease.guard = .Private
+    if regular_stat("${path}-shm")? is .Some { fail Error.Busy }
+    guard_verify_names(p.files)?
+    if slot_len(p.files.wal)? != 0 || slot_len(p.files.journal)? != 0 { fail Error.Busy }
+}
+
+/// A fresh empty journal: an inert leftover is removed under its proven
+/// identity, an armed one is never overwritten.
+priv fn uj_prepare_journal(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.files.journal is .Some {
+        let length = slot_len(p.files.journal)?
+        if length == 0 { return }
+        let .Some(journal) = p.files.journal else { fail Error.Io }
+        let n = std.num.min(length, UJ_TAGGED_HEAD)
+        let head = std.bytes.Bytes.new()
+        read_slot(journal, 0, n, mut head)?
+        let step: Result<Option<Segment>, Error> = try journal_header(head.view_of(), 0, n)
+        let opt = match step {
+            .Ok(v) => v
+            .Err(_) => fail Error.Busy
+        }
+        // Only an unarmed, inert leftover may go; an armed genesis journal is
+        // replayed by uj_settle_sidecars first.
+        if opt is .Some { fail Error.Busy }
+        let path = "${p.files.path}-journal"
+        check_name(path, journal)?
+        try { std.sys.Fs.remove(path)? } catch { e => fail Error.Io }
+        sync_parent(path)?
+        close_slot(mut p.files.journal)
+    }
+    p.files.journal = .Some(create_exclusive_file("${p.files.path}-journal", false)?)
+}
+
+/// Before any rollback publication: a nonempty WAL beside a rollback main is
+/// never silently ignored (P10), a hot journal is restored onto main first so
+/// preimages come from the verified old main (INTERFACE 1066, 1068), and an
+/// inherited zero WAL is drained so an unsynced truncate cannot resurrect
+/// committed frames after power loss (INTERFACE 1067).
+priv fn uj_settle_sidecars(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if slot_len(p.files.wal)? != 0 { fail Error.Corrupt }
+    if p.snap.base is .Recovered(r) { uj_replay_hot(mut p, r)? }
+    if p.snap.base is .Virtual && p.files.journal is .Some { let _ = uj_replay_genesis(mut p)? }
+    let .Some(wal) = p.files.wal else { return }
+    uj_sync_ref(wal)?
+}
+
+// ---- bounded publication runs ----------------------------------------------
+
+/// The byte target of one publication write (1 MiB), shared across
+/// `uj_record_pass` and `install_dirty`.
+priv const UJ_RUN_BYTES: u64 = 1_048_576
+
+@derive(Copy, Eq)
+priv enum UjPass { Write, Verify }
+
+/// Lend the publication buffer arm_undo parked. A rollback publisher never
+/// reads a WAL, so p.io.batch is idle from arm through install; fetch sees an
+/// empty stand-in and can never alias the lent bytes.
+priv fn uj_lend(mut p: Pager) -> std.bytes.Bytes {
+    std.mem.replace(mut p.io.batch, std.bytes.Bytes.new())
+}
+
+/// Extend the held run with page, or return the finished run and start a new
+/// one. A gap (the lock page included) or a full run ends it. Page 1 is always
+/// its own run: first in the preimage, last in main.
+priv fn uj_push_run(mut held: Option<Band>, page: u32, limit: u64) -> Option<Band> {
+    let prior = held
+    if prior is .Some(b) {
+        if b.first != 1 && page.to_u64() == b.last.to_u64() + 1 &&
+            page.to_u64() - b.first.to_u64() < limit {
+            held = .Some(Band { first: b.first, last: page })
+            return .None
+        }
+    }
+    held = .Some(Band { first: page, last: page })
+    prior
+}
+
+/// Bounded scratch read cap (256 KiB) for coalescing non-resident preimage
+/// reads from main inside `uj_record_run`.
+priv const UJ_READ_BYTES: u64 = 262_144
+
+/// Append one journal record (BE page number, S preimage bytes, BE checksum).
+priv fn uj_push_record(mut buf: std.bytes.Bytes, n: u32, nonce: u32, view: [u8]) {
+    buf.push_u32_be(n)
+    buf.push_bytes(view)
+    buf.push_u32_be(journal_sum(nonce, view))
+}
+
+/// Write or verify one run of consecutive records at at. Readback derives the
+/// expected page numbers from the sealed run, never from the file.
+priv fn uj_record_run(mut p: Pager, journal: FileRef, pass: UjPass, run: Band, at: u64,
+    mut buf: std.bytes.Bytes, mut raw: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let size = p.pool.geometry.size
+    let stride = size + 8
+    let nonce = uj_nonce(p)
+    if run.first == 0 || run.last < run.first { fail Error.Corrupt }
+    let count = run.last.to_u64() + 1 - run.first.to_u64()
+    if pass is .Write {
+        buf.clear()
+        buf.reserve(count * stride)
+        let bulk_main = p.snap.base is .Main && p.lease.scope is .Named &&
+            p.files.main is .Some && run.last.to_u64() <= p.snap.main_bytes / size &&
+            run.last.to_u64() <= extent_pages(p.snap.head)
+        if bulk_main {
+            let .Some(main) = p.files.main else { fail Error.Io }
+            let epoch = p.snap.main_epoch
+            let chunk = std.num.max(1, UJ_READ_BYTES / size)
+            let i = 0u64
+            while i < count {
+                let n = (run.first.to_u64() + i).to_u32()
+                let tag = Tag { page: PageId { raw: n }, version: .Main(epoch) }
+                if resident(p.pool, tag) is .Some(t) {
+                    let view = slot_bytes(p.pool, t.slot)
+                    if view.len != size { fail Error.Corrupt }
+                    uj_push_record(mut buf, n, nonce, view)
+                    i += 1
+                    continue
+                }
+                let j = i + 1
+                let stop = std.num.min(count, i + chunk)
+                while j < stop {
+                    let nj = (run.first.to_u64() + j).to_u32()
+                    if resident(p.pool, Tag { page: PageId { raw: nj }, version: .Main(epoch) }) is .Some { break }
+                    j += 1
+                }
+                let span = j - i
+                let len = span * size
+                if len > std.u64.MAX - p.bytes_read { fail Error.ResourceLimit }
+                read_slot(main, (n.to_u64() - 1) * size, len, mut raw)?
+                check_read_lease(p)?
+                p.bytes_read += len
+                for k in 0..span {
+                    let view = raw.view_range(k * size, (k + 1) * size)
+                    uj_push_record(mut buf, n + k.to_u32(), nonce, view)
+                }
+                i = j
+            }
+        } else {
+            for i in 0..count {
+                let n = (run.first.to_u64() + i).to_u32()
+                let t = fetch(mut p, PageId { raw: n }, .Committed, .Seek)?
+                let view = page_view(p, t)?
+                if view.len != size { fail Error.Corrupt }
+                uj_push_record(mut buf, n, nonce, view)
+            }
+        }
+        if buf.len() != count * stride { fail Error.Corrupt }
+        uj_write_ref(journal, at, buf.view_of())?
+        return count
+    }
+    read_slot(journal, at, count * stride, mut buf)?
+    for i in 0..count {
+        let off = i * stride
+        if be32(buf.view_of(), off)?.to_u64() != run.first.to_u64() + i { fail Error.Corrupt }
+        let sum = be32(buf.view_of(), off + 4 + size)?
+        if journal_sum(nonce, buf.view_range(off + 4, off + 4 + size)) != sum { fail Error.Corrupt }
+    }
+    count
+}
+
+/// One pass over every band record in journal order, in bounded runs.
+priv fn uj_record_pass(mut p: Pager, batch: Sealed, journal: FileRef, pass: UjPass,
+    with_tail: bool, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let stride = p.pool.geometry.size + 8
+    let limit = std.num.max(1, UJ_RUN_BYTES / stride)
+    let lock = uj_lock_of(p.pool.geometry.size)?
+    let it = uj_bands(p, batch, uj_old_pages(batch.from), with_tail)?
+    let raw = std.bytes.Bytes.new()
+    let held: Option<Band> = .None
+    let done = 0u64
+    loop {
+        let .Some(b) = next_band(mut p, batch, mut it)? else { break }
+        for n in b.first.to_u64()..b.last.to_u64() + 1 {
+            if n == lock.to_u64() { continue }
+            if uj_push_run(mut held, n.to_u32(), limit) is .Some(run) {
+                done += uj_record_run(mut p, journal, pass, run, UJ_SECTOR_BYTES + done * stride, mut buf, mut raw)?
+            }
+        }
+    }
+    if held is .Some(run) {
+        done += uj_record_run(mut p, journal, pass, run, UJ_SECTOR_BYTES + done * stride, mut buf, mut raw)?
+    }
+    done
+}
+
+/// Write, drain, verify (under Extra) and arm the undo journal for batch.
+priv fn arm_undo(mut p: Pager, batch: Sealed, sync: SyncPolicy) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let size = g.size
+    let sector = UJ_SECTOR_BYTES
+    let old = uj_old_pages(batch.from)
+    let nonce = uj_nonce(p)
+    let lock = uj_lock_of(size)?
+    uj_settle_sidecars(mut p)?
+    uj_ensure_main(mut p)?
+    uj_prepare_journal(mut p)?
+    let .Some(journal) = p.files.journal else { fail Error.Io }
+    let stride = size + 8
+    // NORMAL skips the parent-directory sync after journal unlink, so a crash
+    // can retain the armed journal entry alongside the deferred truncate; keep
+    // shrink-tail preimages so hot recovery can still reconstruct old pages.
+    let with_tail = sync is .Normal
+    let count = 0u64
+    let it = uj_bands(p, batch, old, with_tail)?
+    loop {
+        let .Some(b) = next_band(mut p, batch, mut it)? else { break }
+        count += band_records(b, lock)?
+    }
+    if count > UJ_COUNT_EOF.to_u64() - 1 { fail Error.ResourceLimit }
+    if count > (std.sys.MAX_FILE_LEN - sector) / stride { fail Error.ResourceLimit }
+    let total = sector + count * stride
+    // One bounded buffer (reusing any buffer compact_main parked in p.io.batch),
+    // sized for the larger of the zero-padded header sector and one record,
+    // carries the header, every record run and readback; install_dirty drops it.
+    let buf = uj_lend(mut p)
+    buf.clear()
+    buf.resize(std.num.max(sector, stride), 0)
+    buf.copy_from_slice(1, UJ_JOURNAL_MAGIC, 1, 7)
+    buf.put_u32_le(8, count.to_u32().swap_bytes())
+    buf.put_u32_le(12, nonce.swap_bytes())
+    buf.put_u32_le(16, old.swap_bytes())
+    buf.put_u32_le(20, sector.to_u32().swap_bytes())
+    buf.put_u32_le(24, size.to_u32().swap_bytes())
+    uj_write_ref(journal, 0, buf.view_range(0, sector))?
+    let run_limit = std.num.max(1, UJ_RUN_BYTES / stride)
+    if count > 0 {
+        let need = if count >= run_limit { std.num.max(stride, UJ_RUN_BYTES) } else { count * stride }
+        buf.clear()
+        buf.reserve(need)
+    }
+    // Records per band page: BE page number, the old S bytes, the checksum.
+    let idx = uj_record_pass(mut p, batch, journal, .Write, with_tail, mut buf)?
+    if idx != count { fail Error.Corrupt }
+    if !(sync is .Normal | .Off) { uj_sync_ref(journal)? }
+    // Under Extra, read the unarmed manifest back before any main byte moves;
+    // hot-journal replay still checks every record checksum on recovery.
+    if sync is .Extra {
+        let seen = uj_record_pass(mut p, batch, journal, .Verify, with_tail, mut buf)?
+        if seen != count { fail Error.Corrupt }
+    }
+    if slot_len(p.files.journal)? != total { fail Error.Corrupt }
+    buf.clear()
+    // Park the buffer for install_dirty.
+    p.io.batch = move buf
+    uj_write_ref(journal, 0, UJ_ARMED_MAGIC)?
+    if !(sync is .Off) {
+        uj_sync_ref(journal)?
+        sync_parent("${p.files.path}-journal")?
+    }
+}
+
+/// Install one run of consecutive dirty pages. A singleton borrows its frame
+/// directly; no frame view survives a later fetch.
+priv fn uj_install_run(mut p: Pager, main: FileRef, run: Band, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let first = PageId { raw: run.first }
+    let at = page_offset(g, first)?
+    if run.first == run.last {
+        let t = fetch(mut p, first, .Current, .Seek)?
+        uj_write_ref(main, at, page_view(p, t)?)?
+        return
+    }
+    let bytes = (run.last.to_u64() + 1 - run.first.to_u64()) * g.size
+    buf.clear()
+    buf.reserve(bytes)
+    for n in run.first.to_u64()..run.last.to_u64() + 1 {
+        let t = fetch(mut p, PageId { raw: n.to_u32() }, .Current, .Seek)?
+        buf.push_bytes(page_view(p, t)?)
+    }
+    if buf.len() != bytes { fail Error.Corrupt }
+    uj_write_ref(main, at, buf.view_of())?
+}
+
+/// Install changed pages in bounded runs, page 1 alone and last, then resize
+/// and drain main. The lent publication buffer is dropped on the way out.
+priv fn install_dirty(mut p: Pager, batch: Sealed, sync: SyncPolicy) needs { std.sys.Fs } fails { Error } {
+    let .Some(main) = p.files.main else { fail Error.Io }
+    let g = p.pool.geometry
+    let scan = dirty_scan(p, batch)?
+    let buf = uj_lend(mut p)
+    let limit = std.num.max(1, UJ_RUN_BYTES / g.size)
+    let held: Option<Band> = .None
+    loop {
+        let .Some(id) = next_dirty(mut p, batch, mut scan)? else { break }
+        if uj_push_run(mut held, id.raw, limit) is .Some(run) {
+            uj_install_run(mut p, main, run, mut buf)?
+        }
+    }
+    // next_dirty yields page 1 exactly once and last.
+    let .Some(last) = held else { fail Error.Corrupt }
+    if last.first != 1 || last.last != 1 { fail Error.Corrupt }
+    uj_install_run(mut p, main, last, mut buf)?
+    let pages = extent_pages(batch.to)
+    if pages > std.sys.MAX_FILE_LEN / g.size { fail Error.ResourceLimit }
+    let target = pages * g.size
+    // Only extend before syncing main; shrinking is deferred until after
+    // retire_undo unlinks the journal so untouched tail pages stay intact on
+    // disk while a post-unlink directory sync prevents the journal from
+    // reappearing (NORMAL skips that sync and keeps tail preimages in the
+    // journal; page 1 already records the shrunk page_count).
+    if slot_len(p.files.main)? < target { uj_truncate_ref(main, target)? }
+    if !(sync is .Off) { uj_sync_ref(main)? }
+}
+
+/// Verified unlink of the armed journal, draining the directory when required,
+/// followed by any deferred shrink of main now that the commit is durable.
+priv fn retire_undo(mut p: Pager, sync: SyncPolicy) needs { std.sys.Fs } fails { Error } {
+    let no_expect: Option<Recovery> = .None
+    let want: Option<u32> = .Some(uj_nonce(p))
+    uj_retire_journal(mut p, no_expect, want, p.pool.geometry.size, !(sync is .Normal | .Off))?
+    let .Some(main) = p.files.main else { return }
+    let .Some(live) = p.edits.live else { return }
+    let g = p.pool.geometry
+    let pages = extent_pages(live)
+    if pages > std.sys.MAX_FILE_LEN / g.size { fail Error.ResourceLimit }
+    let target = pages * g.size
+    if target < p.snap.main_bytes && slot_len(p.files.main)? > target {
+        uj_truncate_ref(main, target)?
+    }
+}

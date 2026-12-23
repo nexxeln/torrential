@@ -1,0 +1,770 @@
+/// `bsqlite` session writer checks, page helpers, and `SchemaEdit` definitions.
+namespace bsqlite;
+
+priv fn require_writer(mut s: Session) fails { Error } {
+    if !writer_access(s.pager.lease.access) {
+        s.pager.err_primary = ABI_READONLY
+        fail Error.Transaction
+    }
+}
+
+priv fn begin_locked_session(mut s: Session, kind: Transaction, refresh: bool, use_schema: bool, mark_used: bool) needs { std.sys.Fs } fails { Error } {
+    if refresh { ensure_fresh_session(mut s)? }
+    if use_schema {
+        fresh_catalog(mut s)?
+        if mark_used { s.rules.schema_used = true }
+    }
+    begin_session(mut s, kind)?
+}
+
+priv fn begin_auto_session(mut s: Session, use_schema: bool) needs { std.sys.Fs } fails { Error } {
+    let shared = s.pager.lease.access is .SharedWriter
+    let release = if shared {
+        acquire_wal_write_lock(mut s.pager)?
+        true
+    } else if is_rollback_dynamic(s.pager) && s.pager.files.main is .Some {
+        ensure_rollback_write(mut s)?
+        true
+    } else { false }
+    errdefer { if release { release_session_locks(mut s) } }
+    begin_locked_session(mut s, .Auto, shared, use_schema, true)?
+}
+
+priv fn begin_explicit_session(mut s: Session, mode: BeginMode) needs { std.sys.Fs } fails { Error } {
+    let eager = mode is .Immediate || mode is .Exclusive
+    s.pager.tx_eager = eager
+    let access = s.pager.lease.access
+    if access is .SharedWriter && eager {
+        acquire_wal_write_lock(mut s.pager)?
+        errdefer release_session_locks(mut s)
+        begin_locked_session(mut s, .Explicit, true, true, false)?
+        s.pager.tx_snap = .None
+    } else if eager && writer_access(access) && is_rollback_dynamic(s.pager) && s.pager.files.main is .Some {
+        ensure_rollback_write(mut s)?
+        errdefer release_session_locks(mut s)
+        begin_locked_session(mut s, .Explicit, false, true, false)?
+        s.pager.tx_snap = .None
+    } else {
+        begin_deferred(mut s, .Explicit)?
+    }
+}
+
+/// Whether this statement's refresh holds the shared writer's read mark: the
+/// boundary hands it back, so a held mark was taken by the current statement.
+priv fn statement_pinned(p: Pager) -> bool {
+    p.read_lock_held && !p.tx_write_lock && p.lease.guard is .Live
+}
+
+priv fn begin_savepoint_session(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    s.pager.tx_eager = false
+    begin_deferred(mut s, .OuterSavepoint)?
+}
+
+/// Begin a transaction that takes no write lock up front. A shared or reader
+/// lease, or a dynamic rollback file, refreshes first and arms the deferred read
+/// snapshot; on failure a begun transaction aborts, else the refresh's locks go.
+priv fn begin_deferred(mut s: Session, kind: Transaction) needs { std.sys.Fs } fails { Error } {
+    let access = s.pager.lease.access
+    if access is .SharedWriter || access is .Reader || (is_rollback_dynamic(s.pager) && s.pager.files.main is .Some) {
+        // The statement's own refresh already pinned a fresh read mark for a shared writer.
+        if !(access is .SharedWriter && statement_pinned(s.pager)) { ensure_fresh_session(mut s)? }
+        let started = try {
+            begin_session(mut s, kind)?
+            arm_deferred_snapshot(mut s.pager)?
+            true
+        }
+        if started is .Err(e) {
+            if in_transaction(s.pager) { abort_session(mut s)? }
+            else { release_session_locks(mut s) }
+            fail e
+        }
+    } else {
+        begin_session(mut s, kind)?
+    }
+}
+
+/// Execute one control statement. Every mark, release and rollback is the
+/// pager's level stack; only the outermost COMMIT, END or RELEASE seals.
+priv fn control(mut s: Session, move op: Control, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    watch_lease(s.pager)?
+    match op {
+        .Begin(mode) => {
+            if mode is .Immediate || mode is .Exclusive { require_writer(mut s)? }
+            if in_transaction(s.pager) { fail Error.Transaction }
+            begin_explicit_session(mut s, mode)?
+        }
+        .Commit => {
+            if !in_transaction(s.pager) { fail Error.Transaction }
+            verify_commit_names(s)?
+            check_session(mut s, .Transaction)?
+            commit_proved_session(mut s)?
+        }
+        .Rollback => {
+            if !in_transaction(s.pager) { fail Error.Transaction }
+            abort_session(mut s)?
+        }
+        .Save(name) => {
+            if !in_transaction(s.pager) { begin_savepoint_session(mut s)? }
+            let _ = mark_session(mut s, .Named(move name))?
+        }
+        .Release(name) => {
+            let level = mark_named(s.pager, name)?
+            // A failed outer RELEASE must leave *all* named markers live.
+            if s.pager.edits.tx is .OuterSavepoint && level.raw == 1 {
+                verify_commit_names(s)?
+                check_session(mut s, .Transaction)?
+            }
+            let before = s.pager.mutation
+            let action = release_to(mut s.pager, level)?
+            mu_advance(mut s.facts, s.pager.schema_epoch, before, s.pager.mutation)
+            if action is .Commit { commit_proved_session(mut s)? }
+            else if s.rules.foreign_keys { debt_release(mut s.rules.log, level)? }
+        }
+        .RollbackTo(name) => {
+            let level = mark_named(s.pager, name)?
+            let before_epoch = s.pager.schema_epoch
+            let schema_changed = s.pager.edits.levels[level.raw].schema != before_epoch
+            if schema_changed { advance_layout(mut s)? }
+            rollback_to(mut s.pager, level)?
+            if !schema_changed && s.pager.schema_epoch != before_epoch { advance_layout(mut s)? }
+            if s.rules.foreign_keys { debt_rewind(mut s.rules.log, level)? }
+            // Marks never copy counts: unwound evidence is unproved.
+            s.facts.current = .Unavailable
+        }
+        .Pragma(request) => pragma_control(mut s, request, header, mut out)?
+        .Schema(sql) => change_schema(mut s, sql)?
+        .Vacuum => {
+            require_writer(mut s)?
+            if in_transaction(s.pager) { fail Error.Transaction }
+            let shared = s.pager.lease.access is .SharedWriter
+            let had_main = s.pager.files.main is .Some
+            let rb = !shared && is_rollback_dynamic(s.pager) && had_main
+            if shared { acquire_wal_write_lock(mut s.pager)? }
+            else if rb { ensure_rollback_write(mut s)? }
+            defer {
+                sync_main_lock_after_create(mut s.pager, had_main)
+                if (shared || rb || s.pager.lease.access is .SharedWriter) &&
+                    (s.pager.phase is .Poisoned || !in_transaction(s.pager)) {
+                    release_session_locks(mut s)
+                }
+            }
+            ensure_fresh_session(mut s)?
+            fresh_catalog(mut s)?
+            let .Some(cat) = s.catalog else { fail Error.Corrupt }
+            advance_layout(mut s)?
+            tick_semantics(mut s)?
+            compact_main(mut s.pager, cat, s.settings, mut s.work, mut s.tree)?
+            s.catalog = .None
+            fresh_catalog(mut s)?
+            s.facts = empty_evidence_for(s.trusted)
+        }
+        .Reindex(name) => reindex_control(mut s, name)?
+    }
+}
+
+priv fn index_uses_coll(ix: DbIndex, coll: Collation) -> bool {
+    for key in ix.layout.keys {
+        if key.coll == coll { return true }
+    }
+    false
+}
+
+priv fn reindex_targets(cat: Catalog, name: Option<str>) -> Vec<(u64, TreeId)> fails { Error } {
+    let targets: Vec<(u64, TreeId)> = []
+    let coll: Collation = match name {
+        .Some(n) => collation(n),
+        .None => .Unknown,
+    }
+    if !(coll is .Unknown) {
+        for j in 0..cat.schema.indexes.len() {
+            let ix = cat.schema.indexes[j]
+            if !index_uses_coll(ix, coll) { continue }
+            let .Some(oi) = cat.schema.table_index(ix.table) else { fail Error.Corrupt }
+            targets.push((oi, ss_index_tree(cat, j)?))
+        }
+        return targets
+    }
+    for j in 0..cat.schema.indexes.len() {
+        let ix = cat.schema.indexes[j]
+        let .Some(oi) = cat.schema.table_index(ix.table) else { fail Error.Corrupt }
+        let wanted = if name is .Some(n) {
+            name_eq(ix.name, n) || name_eq(ix.table, n)
+        } else { true }
+        if wanted { targets.push((oi, ss_index_tree(cat, j)?)) }
+    }
+    if name is .Some(n) {
+        let known = targets.len() != 0 || cat.schema.table_index(n) is .Some
+        if !known { fail Error.NotFound }
+    }
+    targets
+}
+
+priv fn acquire_auto_write_lock(mut s: Session) -> bool needs { std.sys.Fs } fails { Error } {
+    if in_transaction(s.pager) { return false }
+    if s.pager.lease.access is .SharedWriter {
+        acquire_wal_write_lock(mut s.pager)?
+        errdefer release_session_locks(mut s)
+        ensure_fresh_session(mut s)?
+        return true
+    }
+    if is_rollback_dynamic(s.pager) && s.pager.files.main is .Some {
+        ensure_rollback_write(mut s)?
+        return true
+    }
+    false
+}
+
+priv fn reindex_control(mut s: Session, name: Option<str>) needs { std.sys.Fs } fails { Error } {
+    require_writer(mut s)?
+    let auto_lock = acquire_auto_write_lock(mut s)?
+    defer {
+        if auto_lock && (s.pager.phase is .Poisoned || !in_transaction(s.pager)) {
+            release_session_locks(mut s)
+        }
+    }
+    fresh_catalog(mut s)?
+    let targets: Vec<(u64, TreeId)> = match s.catalog {
+        .Some(cat) => reindex_targets(cat, name)?,
+        .None => fail Error.Corrupt,
+    }
+    if targets.len() == 0 { return }
+    let boundary = begin_statement(mut s)?
+    let floor = s.pager.work.spool_top
+    let changed = try {
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        ss_format_schema(mut s.pager)?
+        for target in targets {
+            let spec = cat.trees[target.1.raw]
+            clear_index_cells(mut s.pager, spec, mut s.work, mut s.tree)?
+            ss_build_index(mut s.pager, cat, target.0, target.1, mut s.work, mut s.tree)?
+        }
+        ss_bump_cookie(mut s.pager)?
+        s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
+        s.facts.current = .Unavailable
+    }
+    reset_work_to(mut s.pager.work, mut s.work, floor)
+    if changed is .Err(e) { let _ = failed_change(mut s, boundary)?; fail e }
+    accept_statement(mut s, boundary)?
+}
+
+priv fn clear_index_cells(mut p: Pager, spec: TreeSpec, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    loop {
+        let c = open_cursor(p, spec, .Current, .Asc)
+        let .Some(pos) = first(mut p, spec, mut c)? else { break }
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, .Current, data, mut work.key_buf.bytes)?
+        let terms = spec.order.len().to_u32()
+        change_cell(mut p, spec, .Remove(.Record(work.key_buf.bytes.view_of(), terms)), mut tmp)?
+    }
+}
+
+priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if op is .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList | .PageCount | .FreelistCount |
+        .Synchronous | .SetSynchronous | .JournalMode | .SetJournalMode { s.rules.schema_used = true }
+    // A private volume has no journal or log to switch: like SQLite's
+    // in-memory database, it reports and keeps memory mode.
+    if (op is .JournalMode | .SetJournalMode) && s.pager.lease.scope is .PrivateVolume {
+        return pragma_output(op, [.Text(std.bytes.of_str("memory"))], labels, mut out)?
+    }
+    match op {
+        .ForeignKeys | .DeferForeignKeys => {
+            let on = if op is .ForeignKeys { s.rules.foreign_keys } else { s.rules.defer_all }
+            pragma_output(op, [.Int(if on { 1 } else { 0 })], labels, mut out)?
+        }
+        .RecursiveTriggers => pragma_output(op, [.Int(if s.rules.recursive { 1 } else { 0 })], labels, mut out)?,
+        .SetRecursiveTriggers(on) => {
+            if on != s.rules.recursive {
+                tick_semantics(mut s)?
+                cache_clear(mut s.programs)
+                s.rules.recursive = on
+            }
+        }
+        .SetForeignKeys(on) => {
+            if !in_transaction(s.pager) && on != s.rules.foreign_keys {
+                tick_semantics(mut s)?
+                cache_clear(mut s.programs)
+                s.rules.foreign_keys = on
+            }
+        }
+        .SetDeferForeignKeys(on) => {
+            if !on { clear_debt(mut s.rules.log)? }
+            s.rules.defer_all = on
+        }
+        .TrustedSchema => pragma_output(op, [.Int(if s.trusted_schema { 1 } else { 0 })], labels, mut out)?,
+        .SetTrustedSchema(on) => {
+            tick_semantics(mut s)?
+            s.trusted_schema = on
+        }
+        .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList => {
+            foreign_report(mut s, op, labels, mut out)?
+        }
+        .CacheSize | .SetCacheSize(_) => cache_pragma(mut s.pager, op, labels, mut out)?,
+        .BusyTimeout => pragma_output(op, [.Int(s.pager.busy_timeout_ms)], labels, mut out)?,
+        .SetBusyTimeout(ms) => {
+            s.pager.busy_timeout_ms = clamp_busy_timeout(ms)
+            pragma_output(op, [.Int(s.pager.busy_timeout_ms)], labels, mut out)?
+        }
+        .BsqliteFastPaths => pragma_output(op, [.Int(if s.pager.fast_paths { 1 } else { 0 })], labels, mut out)?,
+        .SetBsqliteFastPaths(on) => {
+            if on != s.pager.fast_paths {
+                tick_semantics(mut s)?
+                cache_clear(mut s.programs)
+                s.pager.fast_paths = on
+            }
+            pragma_output(op, [.Int(if s.pager.fast_paths { 1 } else { 0 })], labels, mut out)?
+        }
+        .TableInfo(_) | .TableXInfo(_) | .IndexList(_) | .IndexInfo(_) | .IndexXInfo(_) |
+            .DatabaseList | .IntegrityCheck => introspection_report(mut s, op, labels, mut out)?,
+        .SetUserVersion(_) | .SetApplicationId(_) => {
+            require_writer(mut s)?
+            let boundary = open_write_boundary(mut s)?
+            try {
+                let h = header(s.pager)
+                if op is .SetUserVersion(v) { h.user_version = v }
+                if op is .SetApplicationId(id) { h.application_id = id }
+                edit_header(mut s.pager, h)?
+            } catch { e => {
+                let _ = (try cancel_statement(mut s, boundary)).ok()
+                fail e
+            } }
+            accept_statement(mut s, boundary)?
+        }
+        .SetPageSize(size) => {
+            if size == page_size(s.pager) { return }
+            // Only the virtual page of an empty database can change size here.
+            if !is_virtual(s.pager) || in_transaction(s.pager) { fail Error.Unsupported }
+            virtual_geometry(mut s.pager, size, header(s.pager).reserved)?
+            let setting = s.pager.cache_size ?? (0 - (data_budget(s.pager.lease.access) / 1024).to_i64())
+            resize_pool(mut s.pager, cache_frames(setting, size))?
+        }
+        .SetJournalMode(target) => {
+            if in_transaction(s.pager) { fail Error.Transaction }
+            if journal_mode(header(s.pager)) != target {
+                require_writer(mut s)?
+                let deadline = guard_deadline(s.pager)
+                if is_rollback_dynamic(s.pager) && s.pager.files.main is .Some {
+                    ensure_rollback_write(mut s)?
+                }
+                if s.pager.lease.access is .SharedWriter && target is .Rollback {
+                    acquire_wal_write_lock_until(mut s.pager, deadline)?
+                    let prepped = try {
+                        ensure_fresh_session(mut s)?
+                        fresh_catalog(mut s)?
+                        true
+                    }
+                    if prepped is .Err(e) { release_session_locks(mut s); fail e }
+                }
+                let had_main = s.pager.files.main is .Some
+                let had_shm = s.pager.files.shm is .Some
+                let pageless = ss_pages(s.pager) == 0
+                let switched = try { change_mode_until(mut s.pager, target, mut s.settings, deadline)?; true }
+                if s.pager.lease.guard is .Live | .IdleLocked {
+                    s.pager.main_lock = .None
+                } else if s.pager.lease.guard is .Private && s.pager.files.main is .Some &&
+                    (!had_main || (switched is .Ok && !(target is .Wal))) {
+                    s.pager.main_lock = .Exclusive
+                }
+                if switched is .Err(e) {
+                    if s.pager.lease.access is .SharedWriter { release_wal_write_lock(mut s.pager) }
+                    let stranded_wal = target is .Wal && s.pager.snap.base is .Wal &&
+                        s.pager.lease.access is .Exclusive && s.pager.files.main is .Some &&
+                        (s.pager.lease.guard is .Private | .Watch ||
+                            (!s.settings.exclusive && s.pager.lease.guard is .IdleLocked))
+                    if s.pager.phase is .Poisoned || stranded_wal {
+                        s.pager.phase = .Poisoned
+                        s.pager.lock_exclusive_mode = false
+                        release_exclusive_guard(mut s.pager)
+                        if !had_shm && s.pager.files.shm is .Some {
+                            close_slot(mut s.pager.files.shm)
+                            s.pager.files.made_shm = false
+                            s.pager.files.shm_rw = false
+                        }
+                    } else if !(target is .Wal) && s.pager.lease.access is .Exclusive &&
+                        s.pager.lease.guard is .Private | .Watch && s.pager.files.main is .Some {
+                        s.pager.main_lock = .Exclusive
+                    }
+                    fail e
+                }
+                // An implicit flush level follows the mode; an explicit one stays.
+                // A populated database takes Apple's WAL level at its next page access.
+                if s.settings.sync is .Default | .WalPending | .AppleWal {
+                    let next = settings(target).sync
+                    s.settings.sync = if next is .AppleWal && !pageless { .WalPending } else { next }
+                }
+                // A refused exclusive lease leaves the shared mode, and says so.
+                let engaged = try engage_exclusive(mut s)
+                if engaged is .Err(e) { s.settings.exclusive = false; fail e }
+            }
+            local_pragma(.JournalMode, header(s.pager), ss_pages(s.pager), mut s.settings, labels, mut out)?
+        }
+        .WalCheckpoint(kind) => {
+            if in_transaction(s.pager) { fail Error.Transaction }
+            let log: i64 = -1
+            let installed: i64 = -1
+            if s.pager.snap.base is .Wal {
+                require_writer(mut s)?
+                let done = checkpoint(mut s.pager, kind)?
+                log = done.log
+                installed = done.installed
+            }
+            pragma_output(op, [.Int(0), .Int(log), .Int(installed)], labels, mut out)?
+        }
+        .SetSynchronous(_) => {
+            if in_transaction(s.pager) { fail Error.Transaction }
+            local_pragma(op, header(s.pager), ss_pages(s.pager), mut s.settings, labels, mut out)?
+        }
+        .SetLockingMode(exclusive) => {
+            if in_transaction(s.pager) { fail Error.Transaction }
+            let was = s.settings.exclusive
+            s.settings.exclusive = exclusive
+            if exclusive {
+                // A refused lease leaves the mode as it was.
+                let engaged = try engage_exclusive(mut s)
+                if engaged is .Err(e) { s.settings.exclusive = was; fail e }
+            } else if was {
+                let released = try release_exclusive(mut s)
+                if released is .Err(e) {
+                    if s.pager.lease.access is .Exclusive && s.pager.lease.guard is .IdleLocked {
+                        s.settings.exclusive = was
+                    }
+                    fail e
+                }
+            }
+            local_pragma(.LockingMode, header(s.pager), ss_pages(s.pager), mut s.settings, labels, mut out)?
+        }
+        _ => local_pragma(op, header(s.pager), ss_pages(s.pager), mut s.settings, labels, mut out)?
+    }
+}
+
+/// PRAGMA locking_mode=EXCLUSIVE on a shared WAL writer: take the exclusive
+/// lease now (SQLite takes it at the next access) after refreshing under the
+/// write lock, so later statements read and write with no per-statement index
+/// locks and no other connection reads or writes. Other connections only record
+/// the mode. A refused lease fails Busy and stays shared.
+priv fn engage_exclusive(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    if !s.settings.exclusive || in_transaction(s.pager) { return }
+    if is_rollback_dynamic(s.pager) && writer_access(s.pager.lease.access) {
+        if s.pager.files.main is .Some {
+            let up = try { ensure_rollback_write(mut s)?; true }
+            if up is .Err(e) {
+                s.pager.lock_exclusive_mode = false
+                release_session_locks(mut s)
+                fail e
+            }
+            if s.pager.lease.access is .SharedWriter {
+                // Transitioned to WAL while engaging exclusive: upgrade WAL too.
+                let wup = try { upgrade_shared_writer(mut s.pager)?; true }
+                if wup is .Err(e) {
+                    s.pager.lock_exclusive_mode = false
+                    release_session_locks(mut s)
+                    fail e
+                }
+                s.pager.lock_exclusive_mode = true
+                return
+            }
+        }
+        s.pager.lock_exclusive_mode = true
+        return
+    }
+    if !(s.pager.lease.access is .SharedWriter) { return }
+    let deadline = guard_deadline(s.pager)
+    let owned = !s.pager.tx_write_lock
+    acquire_wal_write_lock_until(mut s.pager, deadline)?
+    let up = try {
+        ensure_fresh_session(mut s)?
+        upgrade_shared_writer(mut s.pager)?
+        true
+    }
+    if up is .Err(e) {
+        if owned { release_session_locks(mut s) }
+        fail e
+    }
+    s.pager.lock_exclusive_mode = true
+}
+
+/// PRAGMA locking_mode=NORMAL after EXCLUSIVE: release a retained rollback
+/// lock, or hand the shared WAL lease back (rebuilding the index) on targets
+/// that support a shared WAL index.
+priv fn release_exclusive(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    if is_rollback_dynamic(s.pager) {
+        s.pager.lock_exclusive_mode = false
+        release_rollback_main_lock(mut s.pager, false)
+        return
+    }
+    if !shared_wal_supported() || !(s.pager.lease.access is .Exclusive) || !(s.pager.lease.guard is .IdleLocked) {
+        s.pager.lock_exclusive_mode = false
+        return
+    }
+    if !(s.pager.snap.base is .Wal) || journal_mode(header(s.pager)) != .Wal {
+        s.pager.lock_exclusive_mode = false
+        return
+    }
+    // A moved name refuses here, before the handback can poison.
+    check_lease_names(s.pager)?
+    let down = try { downgrade_wal_writer(mut s.pager)?; true }
+    if down is .Err(e) {
+        s.pager.phase = .Poisoned
+        s.pager.lock_exclusive_mode = false
+        release_exclusive_guard(mut s.pager)
+        fail e
+    }
+    s.pager.lock_exclusive_mode = false
+    // The rebuilt index may hold frames this snapshot never saw: reload now.
+    ensure_fresh_session(mut s)?
+}
+
+/// The live header projection: an empty (virtual) database has no pages.
+priv fn ss_pages(p: Pager) -> u64 { if is_virtual(p) { 0 } else { page_count(p) } }
+
+// ---- schema changes -----------------------------------------------------------
+
+/// A fresh empty root of the given node type, granted from the freelist or
+/// the extent. Its incoming edge is the catalog row written next.
+priv fn ss_new_root(mut p: Pager, tree: TreeId, ty: u8) -> PageId needs { std.sys.Fs } fails { Error } {
+    let u = usable(p)
+    let leaf = std.bytes.Bytes.zeroed(8)
+    leaf.set(0, ty)
+    if u != 65536 { leaf.put_u16_le(5, u.to_u16().swap_bytes()) }
+    let grant = allocate_page(mut p, .Root(tree))?
+    let id = detached_page(grant)
+    let wrote = try {
+        let permit = permit_new(p, grant)?
+        let w = writable(mut p, move permit)?
+        patch_page(mut p, move w, .Replace(0, leaf.view_of()))?
+    }
+    match wrote {
+        .Ok(_) => attach_page(mut p, move grant, PageId { raw: 1 }, 0)?
+        .Err(e) => {
+            abort_detached(mut p, move grant)
+            fail e
+        }
+    }
+    id
+}
+
+priv fn ss_text(s: str) -> OwnedVal {
+    let v: Vec<u8> = []
+    v.push_bytes(s)
+    .Text(v)
+}
+
+/// Append one sqlite_schema row after the current largest rowid.
+priv fn ss_schema_row(mut p: Pager, cat: Catalog, kind: str, name: str, table: str, root: PageId, sql: str, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let spec = cat.trees[0]
+    let c = open_cursor(p, spec, .Current, .Desc)
+    let last: i64 = match first(mut p, spec, mut c)? {
+        .Some(pos) => place_rowid(mut p, spec, c, pos)?
+        .None => 0
+    }
+    if last == std.i64.MAX { fail Error.ResourceLimit }
+    let text: OwnedVal = if sql.len == 0 { .Null } else { ss_text(sql) }
+    let vals: Vec<OwnedVal> = [ss_text(kind), ss_text(name), ss_text(table), .Int(root.raw.to_i64()), text]
+    put_record(vals.view_of(), last + 1, [], mut work.val_buf.bytes)?
+    change_cell(mut p, spec, .Add(.Rowid(last + 1), work.val_buf.bytes.view_of()), mut tmp)?
+}
+
+/// Remove every sqlite_schema row naming one of names (by name, field 1).
+priv fn ss_drop_rows(mut p: Pager, cat: Catalog, names: [str], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    // Never unlink a trigger by the spelling of its own name: it may
+    // legitimately collide with any table, index or view. The admitted
+    // physical rowids include holes and do not change when trees split.
+    if names.len == 0 { fail Error.Corrupt }
+    let spec = cat.trees[0]
+    let ids: Vec<i64> = []
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    let targets: Vec<ObjectRef> = []
+    for n in names {
+        if cat.schema.table_index(n) is .Some(t) {
+            targets.push(table_object(cat, TableId { raw: t.to_u32() })?)
+        }
+    }
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let d = decode_new()
+    let at = first(mut p, spec, mut c)?
+    let i = 0u64
+    let named = 0u64
+    while at is .Some(pos) {
+        let id = place_rowid(mut p, spec, c, pos)?
+        if i >= objects.order.len() || objects.order[i].id.rowid != id { fail Error.Corrupt }
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, .Current, data, mut d.bytes)?
+        rec_fill(d.bytes.view_of(), 2, mut d.left)?
+        let v = rec_val(d.bytes.view_of(), d.left, 1)?
+        if !is_text(v) { fail Error.Corrupt }
+        let buf = Buf { row: d.bytes.view_of(), lits: b"", agg: b"" }
+        let raw = val_bytes(v, buf)
+        let name = std.text.from_utf8_slice(raw) ?? ""
+        match objects.order[i].slot {
+            .Table | .Index | .Virtual => {
+                for n in names {
+                    if name_eq(name, n) { ids.push(id); named += 1; break }
+                }
+            }
+            .Trigger(j) => {
+                let rule = objects.triggers[j]
+                if !name_eq(name, rule.name) { fail Error.Corrupt }
+                for tg in targets { if tg == rule.target { ids.push(id); break } }
+            }
+            .View => (),
+        }
+        i += 1
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    if named != names.len || i != objects.order.len() { fail Error.Corrupt }
+    for id in ids { change_cell(mut p, spec, .Remove(.Rowid(id)), mut tmp)? }
+}
+
+/// Detach one tree: remove its cells through the one editor (which frees
+/// every non-root node and overflow chain), then return the root page.
+priv fn ss_drop_tree(mut p: Pager, spec: TreeSpec, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if spec.kind is .Rowids {
+        loop {
+            let c = open_cursor(p, spec, .Current, .Asc)
+            let .Some(pos) = first(mut p, spec, mut c)? else { break }
+            let id = place_rowid(mut p, spec, c, pos)?
+            change_cell(mut p, spec, .Remove(.Rowid(id)), mut tmp)?
+        }
+    } else {
+        clear_index_cells(mut p, spec, mut work, mut tmp)?
+    }
+    if spec.root.raw < 2 { fail Error.Corrupt }
+    free_page(mut p, sp_detach(spec.root, .Root(spec.id)))?
+}
+
+/// Every column value of one stored primary record, indexed by column.
+priv fn ss_row_values(spec: TreeSpec, t: Table, defaults: [OwnedVal], payload: [u8], rowid: i64, mut rec: Rec, mut out: Vec<OwnedVal>) fails { Error } {
+    out.clear()
+    for i in 0..t.cols.len() { out.push(defaults[i].clone()) }
+    rec_fill(payload, spec.slots.len(), mut rec)?
+    let buf = Buf { row: payload, lits: b"", agg: b"" }
+    for i in 0..spec.slots.len() {
+        match spec.slots[i] {
+            .Column(c) => {
+                if c.raw.to_u64() >= out.len() { fail Error.Corrupt }
+                if i < rec.types.len() { out[c.raw] = owned_of(rec_val(payload, rec, i)?, buf) }
+            }
+            .NullAlias => {
+                if t.rowid_alias is .Some(a) { out[a] = .Int(rowid) }
+            }
+            .Rowid => fail Error.Corrupt
+        }
+    }
+}
+
+/// The declared literal default of every column, as stored values.
+priv fn ss_defaults_at(t: Table, now_ns: i64) -> Vec<OwnedVal> fails { Error } {
+    let q: Query = empty_query()
+    bind_defaults_at(mut q, writable_ref(t), now_ns)?
+    let out: Vec<OwnedVal> = []
+    let buf: Buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
+    for i in 0..t.cols.len() { out.push(owned_of(col_default(q, i.to_u32()), buf)) }
+    out
+}
+
+/// CREATE INDEX: stream every primary row's projected key through the
+/// sorter (spilling to the workspace spool), check order and uniqueness,
+/// then build the new root bottom-up. A single integer key sorts in memory.
+priv fn ss_build_index(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if p.fast_paths && bk_int_keys(mut p, cat, ti, tree)? is .Some(keys) {
+        build_sorted_int_keys(mut p, cat.trees[tree.raw], keys)?
+        return
+    }
+    let t = cat.schema.tables[ti]
+    let primary = cat.trees[cat.tables[ti].primary.raw]
+    let spec = cat.trees[tree.raw]
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let row = WriteRow { id: 0, vals: [] }
+    let rows = sort_new(.BuildKeys)
+    let c = open_cursor(p, primary, .Current, .Asc)
+    let d = decode_new()
+    let seq: u64 = 0
+    let gbuf = std.bytes.Bytes.new()
+    let pbuf = std.bytes.Bytes.new()
+    let at = first(mut p, primary, mut c)?
+    while at is .Some(pos) {
+        let rowid = if primary.kind is .Rowids { place_rowid(mut p, primary, c, pos)? } else { 0 }
+        let data = payload_at(mut p, primary, c, pos)?
+        load_payload(mut p, .Current, data, mut d.bytes)?
+        row.id = rowid
+        ss_row_values(primary, t, defaults.view_of(), d.bytes.view_of(), rowid, mut d.left, mut row.vals)?
+        compute_virtual_row(t, mut row, mut gbuf, live_sql(p))?
+        if partial_match(spec, t, row, mut pbuf)? {
+            put_record(row.vals.view_of(), rowid, spec.slots.view_of(), mut work.key_buf.bytes)?
+            sort_add(mut p.work, mut rows, cat, tree, .Add, seq, work.key_buf.bytes.view_of())?
+            seq += 1
+        }
+        at = advance(mut p, primary, mut c, mut d)?
+    }
+    sort_seal(mut p.work, mut rows, cat)?
+    build_sorted(mut p, spec, mut rows, mut tmp)?
+}
+
+/// An empty stock database can carry schema format 0 and no text encoding
+/// (an empty VACUUM writes them). Like stock's first CREATE TABLE
+/// (build.c sqlite3StartTable), set format 4 and UTF-8 in the same transaction.
+priv fn ss_format_schema(mut p: Pager) fails { Error } {
+    let h = header(p)
+    if h.schema_format != 0 { return }
+    h.schema_format = 4
+    h.text_encoding = SQLITE_TEXT_UTF8
+    edit_header(mut p, h)?
+}
+
+priv fn ss_bump_cookie(mut p: Pager) fails { Error } {
+    let h = header(p)
+    h.schema_cookie = h.schema_cookie.wrapping_add(1)
+    edit_header(mut p, h)?
+}
+
+priv fn ss_index_of(cat: Catalog, name: str) -> Option<u64> {
+    for i in 0..cat.schema.indexes.len() {
+        if name_eq(cat.schema.indexes[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ss_index_tree(cat: Catalog, ii: u64) -> TreeId fails { Error } {
+    for spec in cat.trees {
+        if spec.kind is .Secondary(ix) && ix.raw.to_u64() == ii { return spec.id }
+    }
+    fail Error.Corrupt
+}
+
+/// A CREATE's name: a reserved sqlite_ name fails first; an existing object
+/// of the same kind is an IF NOT EXISTS no-op (Ok, the caller returns
+/// false); any other existing name fails.
+priv fn ss_create_target(name: str, same_kind: Option<u64>, other_kind: Option<u64>, optional: bool) fails { Error } {
+    // Reserved before existence, as stock: compare raw bytes, since a UTF-8
+    // name need not have a character boundary at byte 7.
+    if ss_prefix_ci(std.bytes.of_str(name), "sqlite_") { fail Error.Unsupported }
+    if same_kind is .Some {
+        if optional { return }
+        fail Error.Constraint
+    }
+    if other_kind is .Some { fail Error.Constraint }
+}
+
+/// Every CHECK must compile and bind against its table as a plain scalar
+/// expression.
+priv fn ss_check_exprs(t: Table, checks: [str], mut retained: u64) -> Vec<Query> fails { Error } {
+    let bound: Vec<Query> = []
+    for text in checks {
+        let q = parse_schema_expr(text)?
+        if !is_plain_schema_query(q) { fail Error.Sql { at: 0 } }
+        bind_stored_expr(mut q, t)?
+        charge(mut retained, 1024 + ss_query_bytes(q) + 128 * q.exprs.len())?
+        bound.push(move q)
+    }
+    bound
+}
+
+/// DDL is fully decoded at prepare. A drop refers to resolved tree IDs
+/// and names, never a later lookup by unqualified text before a write.
+priv enum SchemaEdit {
+    NoChange,
+    CreateTable(WriteDef),
+    CreateIndex(DbIndex),
+    CreateFts(FtsTable),
+    Delta(SchemaDelta),
+    Drop(Vec<str>, Vec<TreeId>),
+}

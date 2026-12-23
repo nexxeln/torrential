@@ -1,0 +1,960 @@
+namespace bsqlite;
+
+@derive(Copy, Eq, Ord)
+pub struct PageId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct FrameId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct SlabId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct MetaSlotId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct ClaimSlotId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct BlockId { priv raw: u64 }
+@derive(Copy, Eq)
+priv struct VersionId { priv raw: u64 }
+@derive(Copy, Eq)
+priv struct BodyId { priv raw: u64 }
+@derive(Copy, Eq)
+priv struct LevelId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct TreeId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct TableId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct IndexId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct ColumnId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct CellId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct ProgramId { priv raw: u32 }
+@derive(Copy, Eq)
+pub struct ParamId { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct RunId { priv raw: u64 }
+@derive(Copy, Eq, Ord)
+priv struct WalFrame { priv raw: u32 }
+@derive(Copy, Eq)
+priv struct Epoch { priv raw: u64 }
+@derive(Copy, Eq)
+priv struct Geometry { priv size: u64, priv usable: u64 }
+
+impl std.arena.Ordinal for FrameId {
+    fn of(value: u64) -> Self { FrameId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+impl std.arena.Ordinal for SlabId {
+    fn of(value: u64) -> Self { SlabId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+impl std.arena.Ordinal for MetaSlotId {
+    fn of(value: u64) -> Self { MetaSlotId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+impl std.arena.Ordinal for ClaimSlotId {
+    fn of(value: u64) -> Self { ClaimSlotId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+impl std.arena.Ordinal for LevelId {
+    fn of(value: u64) -> Self { LevelId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+impl std.arena.Ordinal for TreeId {
+    fn of(value: u64) -> Self { TreeId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+impl std.arena.Ordinal for TableId {
+    fn of(value: u64) -> Self { TableId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+impl std.arena.Ordinal for IndexId {
+    fn of(value: u64) -> Self { IndexId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+impl std.arena.Ordinal for ColumnId {
+    fn of(value: u64) -> Self { ColumnId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+impl std.arena.Ordinal for CellId {
+    fn of(value: u64) -> Self { CellId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+impl std.arena.Ordinal for ProgramId {
+    fn of(value: u64) -> Self { ProgramId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+impl std.arena.Ordinal for ParamId {
+    fn of(value: u64) -> Self { ParamId { raw: std.arena.narrow_u32(value) } }
+    fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+
+priv const WINDOW_BYTES: u64 = 262_144
+priv const MAX_DB_PAGES: u64 = 0xffff_fffe
+
+priv fn geometry(size: u64, reserved: u8) -> Geometry fails { Error } {
+    if !page_size_valid(size) || size - reserved.to_u64() < MIN_USABLE_SIZE { fail Error.InvalidHeader }
+    Geometry { size, usable: size - reserved.to_u64() }
+}
+
+@inline
+priv fn valid_geometry(g: Geometry) -> bool {
+    g.size >= MIN_PAGE_SIZE && g.size <= MAX_PAGE_SIZE && (g.size & (g.size - 1)) == 0 &&
+        g.usable >= MIN_USABLE_SIZE && g.usable <= g.size && g.size - g.usable <= 255
+}
+
+@inline
+priv fn lock_page(g: Geometry) -> u64 { 0x4000_0000 / g.size + 1 }
+
+/// Whether page n holds the pending byte. A page that ends at or below it
+/// is never the lock page, which skips the division for most databases.
+/// n is at most MAX_DB_PAGES and size at most 64 KiB, so the product fits.
+@inline
+priv fn is_lock_page(g: Geometry, n: u64) -> bool { n * g.size > 0x4000_0000 && n == lock_page(g) }
+
+priv fn page_id(g: Geometry, n: u64, limit: u64) -> PageId fails { Error } {
+    if !valid_geometry(g) || n == 0 || n > limit || n > MAX_DB_PAGES || is_lock_page(g, n) { fail Error.Corrupt }
+    PageId { raw: n.to_u32() }
+}
+
+priv fn page_offset(g: Geometry, id: PageId) -> u64 fails { Error } {
+    let _ = page_id(g, id.raw.to_u64(), MAX_DB_PAGES)?
+    (id.raw.to_u64() - 1) * g.size
+}
+
+priv fn frame_offset(g: Geometry, frame: WalFrame) -> u64 fails { Error } {
+    if !valid_geometry(g) || frame.raw == 0 || frame.raw == 0xffff_ffff { fail Error.Corrupt }
+    WAL_HEADER_LEN + (frame.raw.to_u64() - 1) * (WAL_FRAME_HEADER_LEN + g.size)
+}
+
+priv fn tick(mut clock: Epoch) -> Epoch fails { Error } {
+    if clock.raw == std.u64.MAX { fail Error.ResourceLimit }
+    clock.raw += 1
+    clock
+}
+
+@derive(Copy, Eq)
+pub enum Access { Reader, Exclusive, SharedWriter }
+@derive(Copy, Eq)
+priv enum MainLock { None, Shared, Exclusive }
+
+priv fn writer_access(access: Access) -> bool { access is .Exclusive || access is .SharedWriter }
+@derive(Copy, Eq)
+pub enum MainMode { Rollback, Wal }
+@derive(Copy, Eq)
+/// WalPending: a populated database just switched to WAL on macOS. It
+/// reports and flushes like Default until its first page access, when
+/// Apple's SQLite adopts its WAL default (btree.c lockBtree).
+pub enum SyncPolicy { Default, WalPending, AppleWal, Off, Normal, Full, Extra }
+@derive(Copy, Eq)
+pub enum Checkpoint { Passive, Full, Restart, Truncate }
+@derive(Copy)
+priv struct Settings { priv sync: SyncPolicy = .Default, priv threshold: u64 = 1000, priv fullfsync: bool = false, priv exclusive: bool = false, priv temp_store: u8 = 0 }
+
+@derive(Copy)
+priv struct FileRef {
+    priv id: std.sys.FileId, priv raw: i32, priv reader: i32,
+}
+priv struct Files {
+    priv path: str,
+    // The sidecar names, spelled once per lease: a watched check allocates nothing.
+    priv wal_name: str,
+    priv shm_name: str,
+    priv journal_name: str,
+    priv main: Option<FileRef>,
+    priv wal: Option<FileRef>,
+    priv journal: Option<FileRef>,
+    priv shm: Option<FileRef>,
+    // The index descriptor can write marks; this lease created the index name.
+    priv shm_rw: bool = false,
+    priv made_shm: bool = false,
+    // This lease rebuilt the index from the log, so its pin races no writer.
+    priv recovered: bool = false,
+}
+@derive(Copy, Eq)
+priv enum ReadSlot { Zero, Positive(u32, u32) }
+@derive(Copy, Eq)
+pub struct Published {
+    pub change: u32, pub end: u32, pub pages: u32, pub size: u64,
+    pub big: bool, pub salt1: u32, pub salt2: u32, pub sum1: u32, pub sum2: u32,
+}
+@derive(Copy)
+priv struct LivePin {
+    pub published: Published, pub slot: ReadSlot,
+    pub backfill: u32, pub attempted: u32,
+}
+@derive(Copy)
+priv enum Guard { Absent, Private, Watch, IdleLocked, Live(LivePin) }
+/// Who can reach the names. A private volume lives in this connection's own
+/// memory (MemoryBase): it has no name for another owner to rename, replace
+/// or create, so its leases never look one up.
+@derive(Copy, Eq)
+priv enum LeaseScope { Named, PrivateVolume }
+@derive(Copy)
+priv struct Lease { pub id: Epoch, pub access: Access, pub guard: Guard, pub scope: LeaseScope = .Named }
+@derive(Copy, Eq)
+priv enum Extent { Virtual, Stored(u32) }
+@derive(Copy, Eq)
+priv enum CountWord { Valid, Stale(u32, u32) }
+@derive(Copy, Eq)
+priv struct HeaderRest {
+    priv cache_hint: u32, priv largest_root: u32, priv incremental: u32,
+    priv reserved72: u64, priv reserved80: u64, priv reserved88: u32,
+    priv writer: u32, priv count: CountWord,
+}
+@derive(Copy, Eq)
+priv struct Head { priv header: DbHeader, priv extent: Extent, priv rest: HeaderRest }
+@derive(Copy)
+priv enum PageSource {
+    Virtual, Main, Hot(u64), Log(WalFrame), Private(VersionId),
+}
+@derive(Copy)
+priv enum Base {
+    Virtual, Main, Recovered(Recovery), Wal(WalState),
+}
+@derive(Copy)
+priv struct Snapshot {
+    pub id: Epoch, pub main_epoch: Epoch, pub head: Head, pub main_bytes: u64, pub base: Base,
+}
+@derive(Copy)
+priv enum Proof { Reader, Needed, Checking, Closed(Epoch, Epoch) }
+@derive(Copy)
+priv enum Phase {
+    Opening, Snapshot, Editing, Sealed, Appending, Armed, Installing,
+    Published, Checkpointing, Poisoned,
+}
+/// Cumulative work on this lease, not a property inferred from the
+/// current extent. None of these observations grants permission to write.
+@derive(Copy, Eq)
+priv struct ProofWork {
+    admissions: u64 = 0, closed: u64 = 0, visits: u64 = 0,
+    claims: u64 = 0, successors: u64 = 0, catalogs: u64 = 0, compiles: u64 = 0,
+}
+
+/// An IdleLocked hold's last append: the log ends exactly at its frontier of
+/// that generation, and both header copies of the held index, `index` bytes
+/// long, read zero. Claiming the index or entering a new hold forgets it.
+@derive(Copy)
+priv struct IdleAppend { pub gen: Epoch, pub frames: u32, pub index: u64 }
+
+pub struct Pager {
+    // Only a stepped execution must cap every fully owned record. The
+    // legacy streaming interfaces can still visit larger payloads.
+    priv stepped: bool = false,
+    priv observed: ProofWork = ProofWork {},
+    // PRAGMA cache_size as last set: pages when positive, KiB when negative.
+    priv cache_size: Option<i64> = .None,
+    priv files: Files,
+    priv lease: Lease,
+    priv snap: Snapshot,
+    priv pool: BufferPool,
+    priv work: Workspace,
+    priv edits: Versions,
+    priv proof: Proof,
+    priv phase: Phase,
+    priv clock: Epoch,
+    priv mutation: Epoch,
+    priv schema_epoch: Epoch,
+    priv io: IoBuffers,
+    /// A private volume's committed bytes; empty for a named database.
+    priv memory: MemoryBase = MemoryBase {},
+    pub sql: SqlState = SqlState {},
+    pub live_sql: Option<SqlState> = .None,
+    pub attempt: DmlAttempt = DmlAttempt {},
+    pub clock_wall_ns: Option<i64> = .None,
+    pub zone_offset_s: Option<i64> = .None,
+    /// When true and `clock_wall_ns` is unset, statements flagged `uses_clock` read the host wall clock.
+    pub real_clock: bool = false,
+    /// When false, bypasses Fast* execution and prepare shortcuts in favor of canonical paths.
+    pub fast_paths: bool = true,
+    /// Per-call wall-clock reading injected by an entry point when `real_clock` is active.
+    priv real_now_ns: Option<i64> = .None,
+    /// True when the active explicit transaction started as IMMEDIATE or EXCLUSIVE.
+    priv tx_eager: bool = false,
+    /// SipHash key inherited from the owning `Session` (or all-zero for bare pagers).
+    priv hash_key: std.crypto.SipKey,
+    /// Optional primary ABI status override recorded right before failing (e.g. READONLY = -8).
+    pub err_primary: i32 = 0,
+    /// Optional SQLite extended error code recorded right before failing (e.g. UNIQUE = 2067).
+    pub err_ext: i32 = 0,
+    /// PRAGMA busy_timeout in milliseconds (0..2^31-1).
+    pub busy_timeout_ms: i64 = 0,
+    /// The last published WAL index header this connection's snapshot follows.
+    priv wal_token: Option<Published> = .None,
+    /// The header at the start of a deferred read snapshot, checked on first write.
+    priv tx_snap: Option<Published> = .None,
+    /// What this IdleLocked hold's last append left behind.
+    priv idle_append: Option<IdleAppend> = .None,
+    /// Whether this connection holds GUARD_WAL_WRITE_LOCK for its transaction.
+    pub tx_write_lock: bool = false,
+    /// Whether this connection holds its read-mark slot lock (WAL) or shared main lock (rollback).
+    pub read_lock_held: bool = false,
+    /// Advisory main-file lock currently held in rollback mode.
+    priv main_lock: MainLock = .None,
+    /// Whether this session releases rollback-mode main locks when idle.
+    priv rollback_dynamic: bool = false,
+    /// Mirrors PRAGMA locking_mode=EXCLUSIVE so idle rollback locks stay held.
+    priv lock_exclusive_mode: bool = false,
+    /// Index file identity created or probed before sole main ownership was proved.
+    priv shm_needs_sole_owner: Option<std.sys.FileId> = .None,
+    /// Committed page and last-leaf landings, valid for one origin key.
+    priv memo: SeekMemo = SeekMemo {},
+    pub requests: u64,
+    pub bytes_read: u64,
+}
+priv struct IoBuffers {
+    pub read: std.bytes.Bytes,
+    pub fork: std.bytes.Bytes,
+    pub batch: std.bytes.Bytes,
+    // The live index regions a shared WAL map resolves pages through.
+    pub shm: std.bytes.Bytes,
+    // One borrowed physical run, shared by proof and copy-out cursors.
+    pub proof_run: Option<ProofRun>,
+    // The sampled and confirming index prefixes of a live pin.
+    pub index: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub confirm: std.bytes.Bytes = std.bytes.Bytes.new(),
+    // The staged WAL frames and page numbers of one append, and a weak handle
+    // to the writable index map.
+    pub wal_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub frame_pages: Vec<u32> = [],
+    pub shm_rw: Option<ShmRw> = .None,
+    // Reused bounded DFS stack for count_cells (at most MAX_BTREE_DEPTH frames).
+    pub count_stack: Vec<CountFrame> = [],
+    // Cached raw 100-byte DB header matching (head_raw_snap, head_raw_mut, head_raw_len).
+    pub head_raw: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub head_raw_snap: Epoch = Epoch { raw: 0 },
+    pub head_raw_mut: Epoch = Epoch { raw: 0 },
+    pub head_raw_len: u64 = 0,
+}
+@derive(Copy)
+priv struct CountFrame { pgno: u32, hdr: u64, next: u64, ticket: Ticket, layout: PageLayout }
+@derive(Copy)
+priv enum ReadHint { Seek, Branch, Scan, ProofStream, Chain(i32, u64) }
+@derive(Copy)
+priv enum VisibilityAt { Current, Committed }
+
+@inline
+priv fn fd_io<R>(raw: i32, body: |std.os.Fd| -> R from {}) -> R {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    body(fd)
+}
+priv fn adopt_fd(move fd: std.os.Fd) -> i32 { std.os.into_raw(move fd) }
+priv fn close_fd(mut raw: i32) needs { std.sys.Fs } {
+    if raw < 0 { return }
+    let held = raw
+    raw = -1
+    std.sys.close_quiet(std.os.from_raw(held))
+}
+priv fn read_slot(f: FileRef, at: u64, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let raw = if f.reader >= 0 { f.reader } else { f.raw }
+    if raw < 0 { fail Error.Io }
+    match fd_io(raw, |fd: std.os.Fd| -> Result<(), Error> {
+        try read_exact(fd, at, len, mut dst)
+    }) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn has_file_identity(st: std.sys.Stat) -> bool {
+    (st.kind is .File) && st.file_id() is .Some
+}
+
+priv fn same_regular_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    let .Some(id) = a.file_id() else { return false }
+    (a.kind is .File) && (b.kind is .File) && b.file_id() == .Some(id)
+}
+
+/// Revalidates after acquiring a lock on `fd` that `fd` is a regular file with a known file ID
+/// and `path` still resolves (`lstat`) to that same device and full file number.
+/// Missing file identity or non-regular files fail `Error.Io`; concurrent unlink
+/// or replacement by another known regular file fails `Error.Busy`.
+priv fn verify_locked_path(path: str, fd: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    let got: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail Error.Io }
+    if !has_file_identity(got) { fail Error.Io }
+    let cur: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail Error.Busy }
+            fail Error.Io
+        }
+    }
+    if !has_file_identity(cur) { fail Error.Io }
+    if !same_regular_file(cur, got) { fail Error.Busy }
+    got
+}
+
+/// Remove a pathname this call just created when later validation fails. Only
+/// unlink after the created inode supplied a usable identity and the path still
+/// names that exact inode; a failed stat or missing identity never authorizes
+/// unlinking a file a racing creator may own.
+priv fn cleanup_created_file(path: str, made: Option<std.sys.Stat>) needs { std.sys.Fs } {
+    let .Some(created) = made else { return }
+    if !has_file_identity(created) { return }
+    let current: std.sys.Stat = match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st,
+        .Err(_) => return,
+    }
+    if !same_regular_file(current, created) { return }
+    try { std.sys.Fs.remove(path)? } catch { e => { let _ = e; () } }
+}
+
+/// Claim a missing main or WAL name with O_EXCL, then reopen the same
+/// inode for reading and writing. The caller drains the name. CreateNew is
+/// write-only. The reopened descriptor must be the file we created.
+priv fn create_exclusive_file(path: str, cleanup_on_fail: bool) -> FileRef needs { std.sys.Fs } fails { Error } {
+    let claim = try { std.sys.Fs.open(path, .CreateNew)? } catch {
+        e => { if e.kind is .Exists { fail Error.Busy }; fail Error.Io }
+    }
+    defer std.sys.close_quiet(move claim)
+    let made: std.sys.Stat = try { std.sys.Fs.stat_fd(claim)? } catch {
+        e => {
+            if cleanup_on_fail { cleanup_created_file(path, .None) }
+            fail Error.Io
+        }
+    }
+    let made_opt: Option<std.sys.Stat> = .Some(made)
+    if !has_file_identity(made) {
+        if cleanup_on_fail { cleanup_created_file(path, made_opt) }
+        fail Error.Io
+    }
+    let fd = try { std.sys.Fs.open(path, .ReadWrite)? } catch {
+        e => {
+            if cleanup_on_fail { cleanup_created_file(path, made_opt) }
+            if e.kind is .NotFound { fail Error.Busy }
+            fail Error.Io
+        }
+    }
+    errdefer std.sys.close_quiet(move fd)
+    let verified = try { verify_locked_path(path, fd)? }
+    if verified is .Err(e) {
+        if cleanup_on_fail { cleanup_created_file(path, made_opt) }
+        fail e
+    }
+    let st = match verified {
+        .Ok(v) => v,
+        .Err(_) => fail Error.Io,
+    }
+    if !same_regular_file(st, made) || st.len != 0 {
+        if cleanup_on_fail { cleanup_created_file(path, made_opt) }
+        fail Error.Busy
+    }
+    let id = match st.file_id() {
+        .Some(v) => v,
+        .None => {
+            if cleanup_on_fail { cleanup_created_file(path, made_opt) }
+            fail Error.Io
+        },
+    }
+    FileRef { id, raw: adopt_fd(move fd), reader: -1 }
+}
+
+priv fn regular_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail Error.Io
+        }
+    }
+    if !(st.kind is .File) { fail Error.Io }
+    .Some(st)
+}
+
+priv fn read_exact(fd: std.os.Fd, offset: u64, n: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    dst.clear()
+    if offset > std.sys.MAX_FILE_LEN || n > std.sys.MAX_FILE_LEN - offset { fail Error.ResourceLimit }
+    while dst.len() < n {
+        let at = dst.len()
+        let got = try { std.sys.Fs.read_at(fd, offset + at, n - at, mut dst)? } catch { e => fail Error.Io }
+        if got == 0 { fail Error.Truncated }
+        if got > n - at || dst.len() - at != got { fail Error.Io }
+    }
+}
+
+/// Writes all of `src` at `offset`. Package-private: every descriptor this
+/// package writes is opened Read, ReadWrite or CreateNew and never given
+/// O_APPEND later, so its current flags carry none and a write skips the
+/// per-call append probe.
+priv fn write_exact(fd: std.os.Fd, offset: u64, src: [u8]) needs { std.sys.Fs } fails { Error } {
+    if offset > std.sys.MAX_FILE_LEN || src.len > std.sys.MAX_FILE_LEN - offset { fail Error.ResourceLimit }
+    let n = try { std.sys.write_at_non_append_fd(fd, offset, src)? } catch { e => fail Error.Io }
+    if n != src.len { fail Error.Io }
+}
+
+priv fn close_slot(mut slot: Option<FileRef>) needs { std.sys.Fs } {
+    let prior = slot
+    slot = .None
+    if prior is .Some(held) {
+        let f = held
+        close_fd(mut f.reader)
+        close_fd(mut f.raw)
+    }
+}
+
+priv fn close_files(move f: Files) needs { std.sys.Fs } {
+    close_slot(mut f.journal)
+    close_slot(mut f.wal)
+    close_slot(mut f.shm)
+    close_slot(mut f.main)
+}
+
+priv fn slot_len(slot: Option<FileRef>) -> u64 needs { std.sys.Fs } fails { Error } {
+    let .Some(f) = slot else { return 0 }
+    if f.raw < 0 { fail Error.Io }
+    let st = match fd_io(f.raw, |fd: std.os.Fd| -> Result<std.sys.Stat, std.sys.IoError> {
+        try std.sys.Fs.stat_fd(fd)
+    }) {
+        .Ok(s) => s
+        .Err(_) => fail Error.Io
+    }
+    if !(st.kind is .File) || st.file_id() != .Some(f.id) { fail Error.Io }
+    st.len
+}
+
+priv fn check_name(path: str, f: FileRef) needs { std.sys.Fs } fails { Error } {
+    if f.raw < 0 { fail Error.Io }
+    let .Some(st) = regular_stat(path)? else { fail Error.Busy }
+    if !has_file_identity(st) { fail Error.Io }
+    if st.file_id() != .Some(f.id) { fail Error.Busy }
+}
+
+/// The one sidecar rule: a held slot still names its very file, and an empty
+/// slot still has no file behind its name. Anything else is another owner.
+priv fn check_slot(name: str, slot: Option<FileRef>) needs { std.sys.Fs } fails { Error } {
+    match slot {
+        .Some(f) => check_name(name, f)?,
+        .None => {
+            if regular_stat(name)? is .Some { fail Error.Busy }
+        }
+    }
+}
+
+/// Check the protected names even on hits. Appends beyond a live pin are legal.
+/// A descriptor-pinned WAL lease is the exception: like stock SQLite it holds
+/// the main range and the DMS on these descriptors (a live pin also a read
+/// mark, an EXCLUSIVE lease every lock), so no peer can retire its log or
+/// index, and it reads and writes whatever its descriptors name.
+priv fn check_lease(p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    if p.lease.guard is .Live { return pinned_files(p)? }
+    if exclusive_wal(p) && p.files.wal is .Some { return pinned_files(p)? }
+    if is_rollback_dynamic(p) && p.lease.guard is .Private | .Watch && p.main_lock is .None &&
+        !(p.phase is .Editing | .Armed) {
+        let .Some(main) = p.files.main else { fail Error.Io }
+        return check_name(p.files.path, main)?
+    }
+    check_lease_names(p)?
+}
+
+/// The full name proof, kept at open, adoption, retirement, a mode change
+/// and every lease that pins no WAL descriptor.
+priv fn check_lease_names(p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    if p.lease.scope is .PrivateVolume { return }
+    if p.lease.guard is .Absent {
+        if p.files.main is .Some || regular_stat(p.files.path)? is .Some ||
+            regular_stat(p.files.shm_name)? is .Some { fail Error.Busy }
+        // Empty WAL/journal names sampled at acquisition stay those very files
+        // and stay empty; a new or replaced name belongs to another creator.
+        check_slot(p.files.journal_name, p.files.journal)?
+        check_slot(p.files.wal_name, p.files.wal)?
+        if slot_len(p.files.journal)? != 0 || slot_len(p.files.wal)? != 0 { fail Error.Busy }
+        return
+    }
+    let .Some(main) = p.files.main else { fail Error.Io }
+    check_name(p.files.path, main)?
+    if p.files.shm is .None && (p.lease.guard is .IdleLocked || p.lease.guard is .Live) { fail Error.Busy }
+    check_slot(p.files.shm_name, p.files.shm)?
+    check_slot(p.files.wal_name, p.files.wal)?
+    check_slot(p.files.journal_name, p.files.journal)?
+}
+
+/// PRAGMA locking_mode=EXCLUSIVE on a WAL database: the lease holds every
+/// kernel lock on its open descriptors for as long as it lasts.
+priv fn exclusive_wal(p: Pager) -> bool {
+    p.lease.access is .Exclusive && p.lease.guard is .IdleLocked && p.snap.base is .Wal
+}
+
+/// A named WAL lease whose writes and commits trust its held descriptors
+/// (see check_lease); a missing -wal is still adopted by name.
+priv fn descriptor_pinned_wal(p: Pager) -> bool {
+    p.lease.scope is .Named && p.snap.base is .Wal && p.files.wal is .Some &&
+        (p.lease.guard is .Live || exclusive_wal(p))
+}
+
+/// Whether the current target supports atomic OFD byte-range upgrades and
+/// downgrades on one descriptor (Linux and Darwin), matching `posix_range_lock`.
+priv fn rollback_dynamic_supported() -> bool {
+    std.os.target() is .Linux | .MacOs
+}
+
+/// Whether this pager manages rollback-mode main locks per statement/transaction.
+priv fn is_rollback_dynamic(p: Pager) -> bool {
+    p.rollback_dynamic && p.lease.scope is .Named &&
+        !(p.lease.guard is .Live | .IdleLocked) && !(p.snap.base is .Wal)
+}
+
+/// A named rollback-mode lease actively holding a shared main lock: its main
+/// identity, journal absence and header were proved when the lock was taken.
+@inline(always)
+priv fn pinned_rollback_read(p: Pager) -> bool {
+    is_rollback_dynamic(p) && p.lease.guard is .Private && p.main_lock is .Shared
+}
+
+/// Idle dynamic rollback lease whose main-file name proof runs immediately
+/// when the caller enters `ensure_fresh_session_in`.
+priv fn rollback_deferred_lease_check(p: Pager) -> bool {
+    is_rollback_dynamic(p) && p.lease.guard is .Private &&
+        p.main_lock is .None && !(p.phase is .Editing | .Armed)
+}
+
+/// The lease a read proves at the API boundary and after unpinned fills.
+/// EXCLUSIVE WAL and live pins trust their held descriptors; pinned shared
+/// rollback reads prove names and header on lock acquisition instead of on
+/// every read or cache miss. Unlocked and active exclusive rollback leases
+/// still prove names through check_lease.
+priv fn check_read_lease(p: Pager) needs { std.sys.Fs } fails { Error } {
+    if exclusive_wal(p) {
+        if p.phase is .Poisoned { fail Error.Io }
+        return pinned_files(p)?
+    }
+    if pinned_rollback_read(p) {
+        if p.phase is .Poisoned { fail Error.Io }
+        if p.files.main is .None { fail Error.Io }
+        return
+    }
+    check_lease(p)?
+}
+
+/// A descriptor-pinned lease still holds the descriptors it pins.
+priv fn pinned_files(p: Pager) fails { Error } {
+    if p.files.main is .None { fail Error.Io }
+    if p.files.shm is .None { fail Error.Busy }
+}
+
+priv fn virtual_head() -> Head {
+    Head {
+        header: DbHeader {
+            page_size: 4096, reserved: 0, write_version: 1, read_version: 1,
+            change_counter: 0, page_count: 1, freelist_trunk: 0, freelist_pages: 0,
+            schema_cookie: 0, schema_format: 4, text_encoding: SQLITE_TEXT_UTF8,
+            user_version: 0, application_id: 0,
+        },
+        extent: .Virtual,
+        rest: HeaderRest {
+            cache_hint: 0, largest_root: 0, incremental: 0, reserved72: 0, reserved80: 0,
+            reserved88: 0, writer: 0, count: .Valid,
+        },
+    }
+}
+
+priv fn decode_head(prefix: [u8], bytes: u64) -> Head fails { Error } {
+    let h = parse_header(prefix)?
+    if bytes > MAX_DB_PAGES * h.page_size || h.page_count > MAX_DB_PAGES { fail Error.Truncated }
+    let pages = if h.page_count != 0 { h.page_count } else { bytes / h.page_size }
+    let valid = be32(prefix, 92)?
+    let rest = HeaderRest {
+        cache_hint: be32(prefix, 48)?, largest_root: be32(prefix, 52)?, incremental: be32(prefix, 64)?,
+        reserved72: be64(prefix, 72)?, reserved80: be64(prefix, 80)?, reserved88: be32(prefix, 88)?,
+        writer: be32(prefix, 96)?,
+        count: if valid == h.change_counter { .Valid } else { .Stale(be32(prefix, 28)?, valid) },
+    }
+    Head { header: h, extent: .Stored(pages.to_u32()), rest }
+}
+
+priv fn encode_head(h: Head, mut dst: std.bytes.Bytes) fails { Error } {
+    let x = h.header
+    let r = h.rest
+    let _ = geometry(x.page_size, x.reserved)?
+    if dst.len() < DB_HEADER_LEN || x.page_count > MAX_DB_PAGES { fail Error.Corrupt }
+    dst.copy_from_slice(0, DB_MAGIC, 0, DB_MAGIC_LEN)
+    let size = if x.page_size == MAX_PAGE_SIZE { 1u16 } else { x.page_size.to_u16() }
+    dst.put_u16_le(16, size.swap_bytes())
+    dst.set(18, x.write_version)
+    dst.set(19, x.read_version)
+    dst.set(20, x.reserved)
+    dst.copy_from_slice(21, b"@  ", 0, 3)
+    let (count, valid) = match r.count {
+        .Valid => (x.page_count.to_u32(), x.change_counter)
+        .Stale(n, v) => (n, v)
+    }
+    dst.put_u32_le(24, x.change_counter.swap_bytes())
+    dst.put_u32_le(28, count.swap_bytes())
+    dst.put_u32_le(32, x.freelist_trunk.swap_bytes())
+    dst.put_u32_le(36, x.freelist_pages.swap_bytes())
+    dst.put_u32_le(40, x.schema_cookie.swap_bytes())
+    dst.put_u32_le(44, x.schema_format.swap_bytes())
+    dst.put_u32_le(48, r.cache_hint.swap_bytes())
+    dst.put_u32_le(52, r.largest_root.swap_bytes())
+    dst.put_u32_le(56, x.text_encoding.swap_bytes())
+    dst.put_u32_le(60, x.user_version.swap_bytes())
+    dst.put_u32_le(64, r.incremental.swap_bytes())
+    dst.put_u32_le(68, x.application_id.swap_bytes())
+    dst.put_u64_le(72, r.reserved72.swap_bytes())
+    dst.put_u64_le(80, r.reserved80.swap_bytes())
+    dst.put_u32_le(88, r.reserved88.swap_bytes())
+    dst.put_u32_le(92, valid.swap_bytes())
+    dst.put_u32_le(96, r.writer.swap_bytes())
+}
+
+priv fn make_virtual_page(head: Head, mut dst: std.bytes.Bytes) fails { Error } {
+    let g = geometry(head.header.page_size, head.header.reserved)?
+    dst.clear()
+    dst.resize(g.size, 0)
+    encode_head(head, mut dst)?
+    dst.set(DB_HEADER_LEN, PAGE_LEAF_TABLE)
+    if g.usable != MAX_PAGE_SIZE { dst.put_u16_le(105, g.usable.to_u16().swap_bytes()) }
+}
+
+priv fn current_head(p: Pager) -> Head {
+    if p.edits.live is .Some(h) { return h }
+    p.snap.head
+}
+
+priv fn extent_pages(h: Head) -> u64 {
+    match h.extent { .Virtual => 1, .Stored(n) => n.to_u64() }
+}
+
+priv fn header(p: Pager) -> DbHeader { current_head(p).header }
+priv fn page_size(p: Pager) -> u64 { header(p).page_size }
+priv fn usable(p: Pager) -> u64 { usable_size(header(p)) }
+priv fn page_count(p: Pager) -> u64 { extent_pages(current_head(p)) }
+priv fn wal_pages(p: Pager) -> u64 {
+    if p.snap.base is .Wal(w) { return w.committed.frames.to_u64() }
+    0
+}
+
+priv fn reachable_pages(p: Pager) -> u64 {
+    if p.phase is .Editing || p.snap.base is .Virtual || p.snap.base is .Recovered { return page_count(p) }
+    // The index does not count distinct pages; the committed extent bounds them.
+    if p.snap.base is .Wal(w) && w.shared is .Some { return page_count(p) }
+    let n = p.snap.main_bytes / page_size(p)
+    if p.lease.guard is .Live { n = std.num.min(n, page_count(p)) }
+    if p.snap.base is .Wal(w) && w.committed.frames != 0 {
+        n += match w.map { .Indexed(d) => d.count, .Replay(count) => count }
+    }
+    n
+}
+
+priv fn page_header_off(pgno: u32) -> u64 { if pgno == 1 { DB_HEADER_LEN } else { 0 } }
+
+priv fn journal_mode(h: DbHeader) -> MainMode {
+    if h.write_version == 2 && h.read_version == 2 { .Wal } else { .Rollback }
+}
+
+priv fn empty_directory(kind: DirectoryKind) -> Directory {
+    Directory { kind, mode: .Flat, count: 0 }
+}
+
+priv fn workspace_new(move policy: ScratchPolicy) -> Workspace {
+    Workspace {
+        policy, limits: WorkLimits { flat_keys: 32768, hot_versions: 32768, claim_blocks: 512, meta_tiles: 512 },
+        io: PrivateIo { body_reads: 0, body_writes: 0, tile_reads: 0, tile_writes: 0 },
+        meta: MetaCache { bytes: [], tags: [], buckets: [], high: 0, free: .None },
+        transfer: std.bytes.Bytes.new(), meta_file: .None, bodies: .None, spool_file: .None,
+        spool_top: 0, body_high: 0, nodes: [], bits: ClaimBank { chunks: [], blocks: [] },
+        heads: FlatTable { slots: [], ordered: [] }, source: FlatTable { slots: [], ordered: [] },
+    }
+}
+
+priv fn empty_log() -> WalState {
+    WalState {
+        generation: .None, committed: Frontier { frames: 0, pages: 0, sum: Pair { a: 0, b: 0 } },
+        map: .Indexed(empty_directory(.Frames)), handoff: .Inherited,
+        stable: .Unknown, installed: .Unknown, restart: .Continuing,
+    }
+}
+
+priv fn data_budget(access: Access) -> u64 {
+    if access is .Reader { 8_388_608 } else { 16_777_216 }
+}
+
+/// Preserve a custom PRAGMA cache_size ceiling across snapshot refreshes and
+/// page-size changes; an unset connection uses the access default budget.
+priv fn pool_for(g: Geometry, cache: Option<i64>, access: Access) -> BufferPool fails { Error } {
+    let limit = match cache {
+        .Some(setting) => cache_frames(setting, g.size) * g.size,
+        .None => data_budget(access),
+    }
+    pool_new(g, limit)?
+}
+
+// No descriptors or backing storage yet. All error exits from acquire can
+// now unwind the same two owners, including a partially acquired file set.
+
+/// Whether an existing regular database file is already in WAL mode. Used
+/// only to choose the writer's lock level before opening the file.
+priv fn main_is_wal(path: str) -> bool needs { std.sys.Fs } {
+    // A hot rollback journal may still hold the real page one while main carries
+    // an uncommitted WAL version header; recovery needs the exclusive writer.
+    let hot = match try { regular_stat("${path}-journal")? } {
+        .Ok(.Some(j)) => j.len != 0,
+        .Ok(.None) => false,
+        .Err(_) => false,
+    }
+    if hot { return false }
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, .Read)? } catch { e => { let _ = e; return false } }
+    defer std.sys.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { e => { let _ = e; return false } }
+    if !(st.kind is .File) || st.len < DB_HEADER_LEN { return false }
+    let buf = std.bytes.Bytes.zeroed(DB_HEADER_LEN)
+    let _read = try { read_exact(fd, 0, DB_HEADER_LEN, mut buf)?; true } catch { e => { let _ = e; return false } }
+    let b = buf.view_of()
+    b[18] == 2 && b[19] == 2
+}
+
+priv fn opening_pager(path: str, access: Access, scratch: str) -> Pager fails { Error } {
+    if path.len == 0 || until_nul(path).len != path.len { fail Error.Io }
+    // The retained file name and scratch directory must outlive both caller borrows.
+    let policy = if access is .Reader { ScratchPolicy.ReadOnly }
+        else if scratch.len != 0 { ScratchPolicy.Directory(scratch.clone()) }
+        else { ScratchPolicy.Directory(std.path.parent(path) ?? ".") }
+    let head = virtual_head()
+    let g = geometry(head.header.page_size, head.header.reserved)?
+    Pager {
+        files: Files {
+            path: path.clone(), wal_name: "$path-wal", shm_name: "$path-shm", journal_name: "$path-journal",
+            main: .None, wal: .None, shm: .None, journal: .None,
+        },
+        lease: Lease { access, guard: .Absent, id: Epoch { raw: 1 } },
+        snap: Snapshot { id: Epoch { raw: 2 }, main_epoch: Epoch { raw: 3 }, head, base: .Virtual, main_bytes: 0 },
+        pool: pool_new(g, data_budget(access))?, work: workspace_new(move policy), edits: empty_versions(),
+        proof: if access is .Reader { .Reader } else { .Needed }, phase: .Opening,
+        clock: Epoch { raw: 5 }, mutation: Epoch { raw: 4 }, schema_epoch: Epoch { raw: 5 },
+        io: IoBuffers {
+            read: std.bytes.Bytes.new(), fork: std.bytes.Bytes.new(), batch: std.bytes.Bytes.new(),
+            shm: std.bytes.Bytes.new(), proof_run: .None,
+        },
+        hash_key: default_hash_key(),
+        requests: 0, bytes_read: 0,
+    }
+}
+
+priv fn read_head(mut p: Pager, file: FileRef, offset: u64) -> Head needs { std.sys.Fs } fails { Error } {
+    read_slot(file, offset, DB_HEADER_LEN, mut p.io.read)?
+    decode_head(p.io.read.view_of(), p.snap.main_bytes)?
+}
+
+priv fn install_log(mut p: Pager, bytes: u64, pin: Option<LivePin>) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let log = scan_wal(mut p, bytes, pin)?
+    let n = log.committed.pages
+    // A rollback main never adopts a log as its base: with no commit a
+    // reader keeps main and a writer refuses the leftover (P10); a commit
+    // beside it is a contradiction.
+    let rollback = !(journal_mode(p.snap.head.header) is .Wal)
+    if log.committed.frames == 0 {
+        if pin is .Some { fail Error.Busy }
+        if !rollback { p.snap.base = .Wal(log) }
+        return
+    }
+    if n == 0 || n == 0xffff_ffff || log.generation is .None { fail Error.Corrupt }
+    if rollback { fail Error.Truncated }
+    p.snap.base = .Wal(log)
+    p.snap.head.extent = .Stored(n)
+    let first = PageId { raw: 1 }
+    if committed_frame(mut p, first)? is .Some(f) {
+        let .Some(wal) = p.files.wal else { fail Error.Io }
+        let head = read_head(mut p, wal, frame_offset(g, f)? + WAL_FRAME_HEADER_LEN)?
+        if head.header.page_size != g.size || usable_size(head.header) != g.usable { fail Error.Corrupt }
+        p.snap.head = head
+        p.snap.head.extent = .Stored(n)
+    }
+    let h = p.snap.head.header
+    if !(journal_mode(h) is .Wal) || (h.page_count != 0 && h.page_count != n.to_u64()) { fail Error.Truncated }
+    check_extent(mut p)?
+}
+
+/// The main lock and any WAL mark precede both length samples. A virtual
+/// root is selected only by absence or a genuine zero-length main.
+priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    p.snap.main_bytes = slot_len(p.files.main)?
+    let bytes = p.snap.main_bytes
+    let wal_bytes = slot_len(p.files.wal)?
+    let pin: Option<LivePin> = .None
+    let header_only = false
+    if p.lease.guard is .Live(live) {
+        if bytes == 0 { fail Error.Busy }
+        if live.published.end == 0 {
+            // A WAL header (even followed by an uncommitted tail) still carries
+            // the generation sequence and salts the next commit must continue
+            // from.
+            if wal_bytes >= WAL_HEADER_LEN { header_only = true }
+            wal_bytes = 0
+        } else {
+            if wal_bytes < WAL_HEADER_LEN { fail Error.Busy }
+            pin = .Some(live)
+        }
+    }
+    if scan_hot(mut p)? is .Some(r) {
+        if wal_bytes != 0 || pin is .Some { fail Error.Busy }
+        if r.original == 0 { return }
+        p.snap.base = .Recovered(r)
+        let at = undo_offset(mut p, PageId { raw: 1 })?
+        let f = if at is .Some { p.files.journal } else { p.files.main }
+        let .Some(src) = f else { fail Error.Truncated }
+        let old = read_head(mut p, src, at ?? 0)?
+        if old.header.page_size != r.size { fail Error.Corrupt }
+        p.snap.head = old
+        p.snap.head.extent = .Stored(r.original)
+        p.pool = pool_for(geometry(r.size, old.header.reserved)?, p.cache_size, p.lease.access)?
+        return
+    }
+    if bytes == 0 {
+        if wal_bytes != 0 { fail Error.Corrupt }
+        return
+    }
+    let .Some(main) = p.files.main else { fail Error.Io }
+    let head = read_head(mut p, main, 0)?
+    let h = head.header
+    let g = geometry(h.page_size, h.reserved)?
+    p.pool = pool_for(g, p.cache_size, p.lease.access)?
+    p.snap.base = if journal_mode(h) is .Wal { .Wal(empty_log()) } else { .Main }
+    p.snap.head = head
+    if p.lease.guard is .Watch { settle_guard(mut p, h, wal_bytes)? }
+    if p.lease.guard is .Live(live) {
+        let pubhead = live.published
+        if !(journal_mode(h) is .Wal) || (pubhead.size != 0 && pubhead.size != g.size) ||
+            (pubhead.end == 0 && pubhead.pages != 0 && pubhead.pages.to_u64() != bytes / g.size) { fail Error.Busy }
+    }
+    if header_only { install_log(mut p, WAL_HEADER_LEN, .None)? }
+    if wal_bytes >= WAL_HEADER_LEN {
+        try { install_log(mut p, wal_bytes, pin)? } catch {
+            e => {
+                // A foreign index may race its writer; one this lease rebuilt
+                // from the log reports the log's own refusal.
+                if pin is .Some && !p.files.recovered && !(e is .Io) && !(e is .Unsupported) && !(e is .ResourceLimit) { fail Error.Busy }
+                fail e
+            }
+        }
+    }
+    if wal_pages(p) == 0 && (bytes % g.size != 0 || extent_pages(head) > bytes / g.size) { fail Error.Truncated }
+}
+
+priv fn finish_open(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    check_lease_names(p)?
+    attach_index(mut p)?
+    open_base(mut p)?
+    check_lease_names(p)?
+    if p.lease.access is .SharedWriter && !(p.lease.guard is .Live) { fail Error.Busy }
+    p.io.read.clear()
+    p.io.proof_run = .None
+    set_phase(mut p, .Snapshot)?
+    match p.lease.guard {
+        .Live(pin) => {
+            p.wal_token = .Some(pin.published)
+            p.read_lock_held = true
+        }
+        _ => {
+            p.wal_token = .None
+            p.read_lock_held = false
+        }
+    }
+}
+
+priv fn clamp_busy_timeout(ms: i64) -> i64 {
+    if ms < 0 { return 0 }
+    if ms > 2_147_483_647 { return 2_147_483_647 }
+    ms
+}

@@ -1,0 +1,850 @@
+namespace bsqlite;
+
+// The SQL front end: a zero-copy lexer and a Pratt expression parser for the SELECT
+// subset this engine executes, plus the `CREATE TABLE`/`CREATE INDEX` DDL reader.
+// Expressions live in one flat arena indexed by `ExprId`, never boxed.
+
+priv const CMP_EQ: u8 = 10
+priv const CMP_NE: u8 = 11
+priv const CMP_LT: u8 = 12
+priv const CMP_LE: u8 = 13
+priv const CMP_GT: u8 = 14
+priv const CMP_GE: u8 = 15
+priv const BIN_AND: u8 = 20
+priv const BIN_OR: u8 = 21
+
+/// The pseudo-column index that names the rowid in a folded comparison.
+priv const ROWID_COL: u32 = 0xffff_ffff
+
+priv const CMP_IS: u8 = 16
+priv const CMP_IS_NOT: u8 = 17
+priv const ROW_OP_BETWEEN: u8 = 240
+priv const ROW_OP_CASE: u8 = 241
+priv const OP_CONCAT: u8 = 6
+priv const OP_SHL: u8 = 7
+priv const OP_SHR: u8 = 8
+priv const OP_AND: u8 = 9
+priv const OP_OR: u8 = 18
+priv const OP_ARROW: u8 = 22
+priv const OP_ARROW2: u8 = 23
+priv const MAX_EXPR_DEPTH: u32 = 96
+priv const MAX_STORED_READ_TOKENS: u64 = 8_192
+
+/// A typed handle into a query's expression arena.
+@derive(Copy, std.Eq, std.Show)
+pub struct ExprId { priv raw: u32 }
+
+priv fn expr_id(raw: u64) -> ExprId { ExprId { raw: raw.to_u32() } }
+
+priv const EXPR_HINT_HEX: u8 = 1
+priv const EXPR_HINT_STRIP_DECL_COLL: u8 = 2
+priv const EXPR_HINT_QUOTED: u8 = 4
+priv const EXPR_HINT_BET_TRUE: u8 = 8
+priv const EXPR_HINT_BET_FALSE: u8 = 16
+priv const EXPR_HINT_EMPTY_IN_SUB: u8 = 32
+priv const EXPR_HINT_SCALAR_SUB: u8 = 64
+priv const EXPR_HINT_LIFTED_IN: u8 = 128
+
+/// One expression node; `Col` holds a resolved table column index.
+@derive(Copy)
+priv struct ExprNode {
+    priv kind: ExprKind,
+    priv qualifier: Option<StrSpan> = .None,
+    priv in_main: bool = false,
+    priv no_alias: bool = false,
+    priv from_outer: bool = false,
+    priv outer_col: u32 = 0,
+    priv hint: u8 = 0,
+    priv register_coll: Option<Collation> = .None,
+    priv collate: Option<Collation> = .None,
+    priv affinity: Affinity = .None,
+}
+
+/// The expression forms this engine evaluates.
+@derive(Copy)
+priv enum ExprKind {
+    Lit(Val),
+    Extension(u32),
+    Col(u32),
+    Rowid,
+    Star,
+    Neg(ExprId),
+    Not(ExprId),
+    Bin(ExprBin),
+    CmpCol(CmpCol),
+    And(ExprId, ExprId),
+    Or(ExprId, ExprId),
+    IsNull(BoolArg),
+    InList(InList),
+    SetTest(SetTest),
+    Between(BetweenArg),
+    Like(LikeArg),
+    Alias(ExprId),
+    Truth(bool),
+    Positive(ExprId),
+    Agg(u32),
+    Win(u32),
+    Call(Call),
+    Name(StrSpan),
+}
+
+/// A binary comparison or arithmetic node.
+@derive(Copy, std.Eq, std.Show)
+priv struct ExprBin { priv op: u8, priv lhs: ExprId, priv rhs: ExprId }
+
+/// A comparison of one column against a constant, folded at bind time.
+@derive(Copy)
+priv struct CmpCol { priv col: u32, priv op: u8, priv lit: Val, priv aff: Affinity, priv coll: Collation }
+
+/// `operand IS [NOT] NULL`.
+@derive(Copy, std.Eq, std.Show)
+priv struct BoolArg { priv operand: ExprId, priv negated: bool }
+
+/// `operand [NOT] IN (first..first+count)` over `Query.args`.
+@derive(Copy, std.Eq, std.Show)
+priv struct InList { priv operand: ExprId, priv first: u32, priv count: u32, priv negated: bool }
+
+/// `operand [NOT] BETWEEN lo AND hi`.
+@derive(Copy, std.Eq, std.Show)
+priv struct BetweenArg { priv operand: ExprId, priv lo: ExprId, priv hi: ExprId, priv negated: bool }
+
+/// `operand [NOT] LIKE pattern`.
+@derive(Copy, std.Eq, std.Show)
+priv struct LikeArg {
+    priv operand: ExprId,
+    priv pattern: ExprId,
+    priv escape: Option<ExprId>,
+    priv negated: bool,
+    priv fast_mode: u8 = 0,
+    priv fast_p0: u16 = 0,
+    priv fast_len: u16 = 0,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Aggregate { Count, Sum, Min, Max, Avg, Total, Concat }
+
+@derive(Copy, Eq, Show)
+pub struct AggArg {
+    priv func: Aggregate,
+    pub arg: Option<ExprId>,
+    pub separator: Option<ExprId>,
+    pub filter: Option<ExprId>,
+    pub distinct: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv enum CoreFn {
+    Substr, Instr, Replace, Trim, LTrim, RTrim, Round, Sign, Quote, Unhex,
+    Zeroblob, Likely, Unlikely, Likelihood, Printf, Concat, ConcatWs, Glob, Like,
+    Unicode, Random, RandomBlob, SqliteVersion, Soundex, Changes, TotalChanges,
+    LastInsertRowid, FtsMatch, FtsCheck,
+}
+
+@derive(Copy, Eq, Show)
+priv enum DateFn {
+    Date, Time, Datetime, JulianDay, UnixEpoch, Strftime, Timediff,
+    CurrentDate, CurrentTime, CurrentTimestamp,
+}
+
+@derive(Copy, Eq, Show)
+priv enum JsonFn {
+    Json, JsonValid, JsonType, JsonExtract, JsonArray, JsonObject,
+    JsonArrayLength, JsonQuote, JsonSet, JsonInsert, JsonReplace, JsonRemove,
+    JsonPatch, JsonErrorPosition,
+}
+
+@derive(Copy, Eq, Show)
+priv enum MathFn {
+    Acos, Acosh, Asin, Asinh, Atan, Atan2, Atanh, Ceil, Cos, Cosh, Degrees,
+    Exp, Floor, Ln, Log, Log10, Log2, Mod, Pi, Pow, Radians, Sin, Sinh,
+    Sqrt, Tan, Tanh, Trunc,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Scalar {
+    Abs, Length, Octets, TypeOf, Lower, Upper, Hex, Coalesce, NullIf, If,
+    SearchedCase, SimpleCase, Cast(Affinity), Char, BitNot, Least, Greatest,
+    Core(CoreFn), Date(DateFn), Json(JsonFn), Math(MathFn),
+}
+
+@derive(Copy)
+priv struct Call { priv func: Scalar, priv first: u32, priv count: u32 }
+
+@derive(Copy, Eq, Show)
+priv enum JoinKind { First, Inner, Left }
+
+@derive(Copy, Eq, Show)
+priv enum NullPlacement { Native, First, Last }
+
+priv enum IndexHint { Auto, Table, Force(str) }
+
+priv struct Source {
+    priv base: Option<u64> = .None,
+    priv uses: Vec<SlotUse> = [],
+    priv values: Vec<OwnedVal> = [],
+    priv hint: IndexHint = .Auto,
+    priv in_main: bool = false,
+    priv is_main_table: bool = false,
+    priv after_with: bool = false,
+    priv cross: bool = false,
+    priv name: str,
+    priv alias: Option<str>,
+    priv sql: str,
+    priv join: JoinKind,
+    priv on: Option<ExprId>,
+    priv using_cols: Vec<str>,
+}
+
+pub struct CommonTable {
+    pub name: str, pub columns: Vec<str>, pub sql: str, pub base: Option<u64> = .None,
+    pub definition: str = "",
+    pub body_at: u32 = 0,
+}
+
+@derive(Copy)
+priv enum SubqueryKind { ScalarValue, Exists, Membership(ExprId, bool) }
+
+priv struct Subquery {
+    priv sql: str, priv base: Option<u64> = .None, priv probe: ExprId, priv target: ExprId, priv kind: SubqueryKind,
+    priv after_with: bool = false,
+    priv uses: Vec<SlotUse> = [], priv values: Vec<OwnedVal> = [],
+    priv row_first: u32 = 0,
+    priv row_count: u32 = 0,
+    priv row_op: u8 = 0,
+    priv row_swapped: bool = false,
+    priv row_pair: u8 = 0,
+    priv row_arms: u32 = 0,
+    priv row_at: u32 = 0,
+}
+
+/// Computed bottom-up in expression order. A parent cannot refer to a later node.
+@derive(Copy)
+priv struct ExprFacts {
+    priv aff: Affinity = .None,
+    priv declared: Option<Collation> = .None,
+    priv explicit: Option<Collation> = .None,
+    /// SQLite `EP_Collate`: set when a node or descendant carries `COLLATE`,
+    /// even if `explicit` is `.None` (e.g. a tuple with a collation-less element 0).
+    priv ep_collate: bool = false,
+    priv depth: u32 = 1,
+    priv aggregate: bool = false,
+    priv window: bool = false,
+    priv need: u64 = 0,
+}
+
+/// A byte span into the query text (for unresolved identifiers).
+@derive(Copy, std.Eq, std.Show)
+pub struct StrSpan { pub off: u32, pub len: u32 }
+
+/// One projected column.
+priv struct ProjCol {
+    priv expr: ExprId,
+    priv alias: Option<str>,
+    priv is_star: bool,
+    priv label: str = "",
+}
+
+/// One `ORDER BY` term. `ord` is the 1-based select-list position when the term was
+/// written as a bare integer (SQLite's `ORDER BY 1`), resolved once stars expand.
+@derive(Copy, std.Eq, std.Show)
+priv struct OrderKey {
+    priv expr: ExprId,
+    priv desc: bool,
+    priv nulls: NullPlacement = .Native,
+    priv is_ord: bool,
+    priv ord: i64,
+    priv ord_at: u32,
+}
+
+/// A `GROUP BY` term that was written as a bare integer, parallel to `group_by`.
+@derive(Copy, std.Eq, std.Show)
+priv struct Ordinal { priv is_ord: bool, priv n: i64, priv at: u32 }
+
+/// A column's parsed `DEFAULT`, materialized into `Query.lits` at bind time so a row
+/// written before `ALTER TABLE ADD COLUMN` reads its declared value.
+@derive(Copy)
+priv struct ColDefault { priv col: u32, priv val: Val }
+
+/// A parsed, unbound `SELECT`.
+priv struct OuterScope {
+    priv name: str,
+    priv cols: Vec<ColSpec>,
+    priv vals: Vec<OwnedVal>,
+    priv rowid: i64,
+    priv without_rowid: bool,
+    priv rowid_alias: Option<u32> = .None,
+    priv require_qualifier: bool = false,
+}
+
+pub struct Query {
+    priv outer: Option<OuterScope> = .None,
+    pub uses_outer: bool = false,
+    priv sites: Vec<TokenSite> = [],
+    priv operands: Vec<Operand> = [],
+    priv bounds: Vec<LimitPlan> = [],
+    pub stepped: bool = false,
+    priv exprs: Vec<ExprNode>,
+    pub args: Vec<ExprId>,
+    priv facts: Vec<ExprFacts>,
+    pub lits: Vec<u8>,
+    priv cols: Vec<ProjCol>,
+    priv sources: Vec<Source>,
+    priv arms: Vec<Arm>,
+    pub ctes: Vec<CommonTable>,
+    priv subqueries: Vec<Subquery>,
+    priv sets: Vec<Membership>,
+    pub value_rows: Vec<Vec<ExprId>>,
+    pub values_no_merge_from: u64 = std.u64.MAX,
+    pub projected: u64 = 0,
+    /// Only populated for exactly one occurrence across the statement,
+    /// including LIMIT and OFFSET which use their own expression arenas.
+    pub parameter: Option<ExprId> = .None,
+    pub filter: Option<ExprId>,
+    pub defer_filter: Option<ExprId> = .None,
+    pub defer_key_err: bool = false,
+    pub group_by: Vec<ExprId>,
+    priv group_ord: Vec<Ordinal>,
+    pub having: Option<ExprId>,
+    priv order: Vec<OrderKey>,
+    pub limit: Option<u64>,
+    pub offset: u64,
+    pub bad_limit: Option<u64> = .None,
+    pub bad_limit_zero: bool = false,
+    pub has_limit: bool = false,
+    pub skip_proj: u64 = 0,
+    priv union_one: UnionOne = .Bare,
+    pub distinct: bool,
+    pub row_order: Option<bool> = .None,
+    pub needs_sample: bool = false,
+    pub agg_args: Vec<AggArg>,
+    priv windows: Vec<WinExpr> = [],
+    priv window_defs: Vec<WinDef> = [],
+    pub win_parts: Vec<ExprId> = [],
+    priv win_orders: Vec<OrderKey> = [],
+    /// The physical slots (`slot + 1` of the highest) a row must hold as contiguous
+    /// bytes: every column a filter, sort key, group key, HAVING term or aggregate
+    /// argument reads whole. A bare projected column is not here: it is written
+    /// straight from its overflow chain when it does not fit the leaf page.
+    pub need_cmp: u64,
+    pub resident: Vec<bool>,
+    pub need: u64,
+    pub has_agg: bool,
+    pub has_ordered_agg: bool = false,
+    pub stream: bool,
+    priv defaults: Vec<ColDefault>,
+    pub sql: SqlState = SqlState {},
+}
+
+@derive(Copy, Eq)
+priv enum SyntaxUse { Direct, SchemaExpr, StoredRead, Track }
+
+/// The parse cursor: tokens over the source bytes plus the current position.
+struct Parser {
+    b: [u8],
+    toks: Vec<Token>,
+    params: [OwnedVal],
+    pos: u64,
+    depth: u32 = 0,
+    parameter_uses: u64 = 0,
+    syntax: SyntaxUse = .Direct,
+    slots: Option<SlotSource> = .None,
+    seen_with: bool = false,
+}
+
+@inline
+fn Parser.peek(p: Parser) -> Token {
+    if p.pos >= p.toks.len() { return Token { kind: TK_END, off: p.b.len, len: 0 } }
+    p.toks[p.pos]
+}
+
+@inline
+fn Parser.peek_at(p: Parser, k: u64) -> Token {
+    let i: u64 = p.pos + k
+    if i >= p.toks.len() { return Token { kind: TK_END, off: p.b.len, len: 0 } }
+    p.toks[i]
+}
+
+@inline
+fn Parser.word(p: Parser, w: str) -> bool { tok_is(p.b, p.peek(), w) }
+
+@inline
+fn Parser.word_at(p: Parser, k: u64, w: str) -> bool { tok_is(p.b, p.peek_at(k), w) }
+
+@inline
+fn Parser.punct(p: Parser, c: u8) -> bool { tok_punct(p.b, p.peek(), c) }
+
+@inline
+fn Parser.take(mut p: Parser) -> Token {
+    let t: Token = p.peek()
+    if p.pos < p.toks.len() { p.pos += 1 }
+    t
+}
+
+fn Parser.expect_punct(mut p: Parser, c: u8) fails { Error } {
+    let t: Token = p.peek()
+    if !tok_punct(p.b, t, c) { fail Error.Sql { at: t.off } }
+    p.pos += 1
+}
+
+priv fn push_node(mut q: Query, kind: ExprKind) -> ExprId {
+    q.exprs.push(ExprNode { kind })
+    expr_id(q.exprs.len() - 1)
+}
+
+priv fn intern(mut q: Query, text: str) -> StrSpan {
+    let start: u64 = q.lits.len()
+    q.lits.push_bytes(text)
+    StrSpan { off: start.to_u32(), len: text.len.to_u32() }
+}
+
+priv fn unprec(op: u8) -> u8 {
+    match op {
+        CMP_EQ => 4
+        CMP_NE => 4
+        CMP_LT => 5
+        CMP_LE => 5
+        CMP_GT => 5
+        CMP_GE => 5
+        OP_SHL | OP_SHR | OP_AND | OP_OR => 6,
+        OP_ADD | OP_SUB => 7,
+        OP_MUL | OP_DIV | OP_MOD => 8,
+        OP_CONCAT | OP_ARROW | OP_ARROW2 => 9,
+        BIN_AND => 2
+        BIN_OR => 1
+        _ => 0
+    }
+}
+
+priv fn punct_op(b: [u8], t: Token) -> u8 {
+    if t.kind != TK_PUNCT { return 0 }
+    let c: u8 = b[t.off]
+    if t.len == 1 {
+        if c == '=' { return CMP_EQ }
+        if c == '<' { return CMP_LT }
+        if c == '>' { return CMP_GT }
+        if c == '+' { return OP_ADD }
+        if c == '-' { return OP_SUB }
+        if c == '*' { return OP_MUL }
+        if c == '/' { return OP_DIV }
+        if c == '%' { return OP_MOD }
+        if c == '&' { return OP_AND }
+        if c == '|' { return OP_OR }
+    } else if t.len == 2 {
+        if c == '|' && b[t.off + 1] == '|' { return OP_CONCAT }
+        if c == '<' && b[t.off + 1] == '<' { return OP_SHL }
+        if c == '>' && b[t.off + 1] == '>' { return OP_SHR }
+        if c == '=' && b[t.off + 1] == '=' { return CMP_EQ }
+        if c == '<' && b[t.off + 1] == '=' { return CMP_LE }
+        if c == '>' && b[t.off + 1] == '=' { return CMP_GE }
+        if c == '!' && b[t.off + 1] == '=' { return CMP_NE }
+        if c == '<' && b[t.off + 1] == '>' { return CMP_NE }
+        if c == '-' && b[t.off + 1] == '>' { return OP_ARROW }
+    } else if t.len == 3 {
+        if c == '-' && b[t.off + 1] == '>' && b[t.off + 2] == '>' { return OP_ARROW2 }
+    }
+    0
+}
+
+priv fn is_hex_token(b: [u8], t: Token) -> bool {
+    t.kind == TK_NUM && t.len > 2 && b[t.off] == '0' && std.text.ascii_upper(b[t.off + 1]) == 'X'
+}
+
+priv fn is_negated_hex_min(q: Query, e: ExprId) -> bool {
+    let cur: ExprId = e
+    let steps: u32 = 0
+    while steps < MAX_EXPR_DEPTH {
+        let node: ExprNode = q.exprs[cur.raw]
+        if node.collate is .Some { return false }
+        match node.kind {
+            .Positive(inner) => cur = inner,
+            .Lit(v) => return (node.hint & EXPR_HINT_HEX) != 0 && v is .Int(i) && i == std.i64.MIN,
+            _ => return false,
+        }
+        steps += 1
+    }
+    false
+}
+
+priv fn parse_number(mut q: Query, b: [u8], t: Token) -> ExprId fails { Error } {
+    let .Some(value) = literal_number(b, t) else { fail Error.Sql { at: t.off } }
+    let id: ExprId = push_node(mut q, ExprKind.Lit(value))
+    if is_hex_token(b, t) { q.exprs[id.raw].hint |= EXPR_HINT_HEX }
+    id
+}
+
+/// -9223372036854775808 is the one integer literal SQLite parses as an INTEGER even
+/// though its magnitude is one past i64::MAX; read as a REAL it would print differently.
+priv fn neg_int_min(b: [u8], t: Token) -> Option<i64> {
+    let end: u64 = t.off + t.len
+    let i: u64 = t.off
+    while i < end {
+        let c: u8 = b[i]
+        if !is_digit(c) && c != '_' { return .None }
+        i += 1
+    }
+    let txt: str = numeric_spelling(b, t)
+    let n: u64 = try { std.num.parse_u64(txt)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None
+    }
+    if n == 9223372036854775808 { return .Some(std.i64.MIN) }
+    .None
+}
+
+@inline
+fn Parser.consume(mut p: Parser, name: str) -> bool {
+    if !p.word(name) { return false }
+    p.pos += 1
+    true
+}
+
+fn Parser.expect(mut p: Parser, name: str) fails { Error } {
+    if !p.consume(name) { fail Error.Sql { at: p.peek().off } }
+}
+
+fn Parser.ident(mut p: Parser) -> str fails { Error } {
+    let t: Token = p.take()
+    if !is_ident_token(t) || (p.syntax != .Direct && ddl_word_in(p.b, t, DDL_NAME_WORDS)) { fail Error.Sql { at: t.off } }
+    span_text(p.b, t)
+}
+
+fn Parser.fragment(p: Parser, start: u64) -> str {
+    if p.pos == 0 { return "" }
+    let end: u64 = p.peek().off
+    while end > start && is_space(p.b[end - 1]) { end -= 1 }
+    if end <= start { return "" }
+    std.text.from_utf8_slice(p.b[start..end]) ?? ""
+}
+
+/// Keywords that may directly precede `(` when opening a parenthesized query or expression.
+priv const OPEN_QUERY_WORDS: [str; 33] = [
+    "EXISTS", "IN", "SELECT", "DISTINCT", "ALL", "FROM", "JOIN", "ON",
+    "WHERE", "HAVING", "AND", "OR", "NOT", "IS", "BETWEEN", "CASE",
+    "WHEN", "THEN", "ELSE", "LIKE", "GLOB", "MATCH", "REGEXP", "ESCAPE",
+    "UNION", "INTERSECT", "EXCEPT", "VALUES", "BY", "LIMIT", "OFFSET",
+    "AS", "RETURNING",
+]
+
+/// Tracks whether the next `(` can open a subquery/expression while scanning
+/// raw tokens in [[Parser.nested]] and [[compound_tail]], so unquoted `with`
+/// columns in calls, `CAST`, or `USING` do not set `Parser.seen_with`.
+@derive(Copy)
+priv struct WithScan { priv after_open: bool, priv can_open: bool }
+
+priv fn Parser.with_starts_cte(p: Parser) -> bool {
+    if !p.word("WITH") { return false }
+    if p.word_at(1, "RECURSIVE") { return true }
+    let name: Token = p.peek_at(1)
+    if !is_ident_token(name) || p.word_at(1, "AS") { return false }
+    p.word_at(2, "AS") || paren_followed_by_word(p.b, p.toks.view_of(), p.pos + 2, "AS")
+}
+
+priv fn with_scan_step(mut s: WithScan, mut p: Parser) {
+    if p.seen_with { return }
+    let t: Token = p.peek()
+    if s.after_open && p.with_starts_cte() { p.seen_with = true; return }
+    s.after_open = false
+    if tok_punct(p.b, t, '(') {
+        s.after_open = s.can_open
+        s.can_open = true
+    } else {
+        s.can_open = (t.kind == TK_PUNCT && !tok_punct(p.b, t, ')')) ||
+            ddl_word_in(p.b, t, OPEN_QUERY_WORDS)
+    }
+}
+
+/// Capture the exact source of a nested SELECT. Its own statement arena is
+/// prepared under the parent scope before the parent starts scanning.
+fn Parser.nested(mut p: Parser) -> str fails { Error } {
+    if !p.word("SELECT") && !p.word("WITH") && !p.word("VALUES") { fail Error.Unsupported }
+    let start: u64 = p.peek().off
+    let depth: u64 = 0
+    let scan: WithScan = WithScan { after_open: true, can_open: true }
+    while p.pos < p.toks.len() {
+        with_scan_step(mut scan, mut p)
+        if p.punct('(') { depth += 1 }
+        if p.punct(')') {
+            if depth == 0 {
+                let sql: str = p.fragment(start)
+                p.pos += 1
+                return sql
+            }
+            depth -= 1
+        }
+        p.pos += 1
+    }
+    fail Error.Sql { at: start }
+}
+
+priv fn push_subquery(mut q: Query, move sql: str, base: Option<u64>, kind: SubqueryKind, move uses: Vec<SlotUse>, after_with: bool) -> ExprId {
+    // A lifted outer reference must precede its consumer in the expression arena.
+    let probe: ExprId = push_node(mut q, ExprKind.Lit(Val.Null))
+    let target: ExprId = push_node(mut q, ExprKind.Lit(Val.Null))
+    q.subqueries.push(Subquery { sql, base, probe, target, kind, after_with, uses, values: [] })
+    target
+}
+
+priv fn parse_nested(mut p: Parser, mut q: Query, kind: SubqueryKind) -> ExprId fails { Error } {
+    let base = fragment_base(p, p.peek().off)
+    let after_with: bool = p.seen_with
+    let sql: str = p.nested()?
+    let uses: Vec<SlotUse> = []
+    if p.slots is .Some(src) {
+        for use in src.uses { uses.push(use) }
+    }
+    push_subquery(mut q, move sql, base, kind, move uses, after_with)
+}
+
+priv fn aggregate_of(name: str) -> Option<Aggregate> {
+    if name_eq(name, "count") { return .Some(Aggregate.Count) }
+    if name_eq(name, "sum") { return .Some(Aggregate.Sum) }
+    if name_eq(name, "total") { return .Some(Aggregate.Total) }
+    if name_eq(name, "min") { return .Some(Aggregate.Min) }
+    if name_eq(name, "max") { return .Some(Aggregate.Max) }
+    if name_eq(name, "avg") { return .Some(Aggregate.Avg) }
+    if name_eq(name, "group_concat") { return .Some(Aggregate.Concat) }
+    .None
+}
+
+priv fn parse_agg_order_by(mut p: Parser, mut q: Query) fails { Error } {
+    p.pos += 2
+    let aggs_before: u64 = q.agg_args.len()
+    let wins_before: u64 = q.windows.len()
+    loop {
+        let _ = parse_expr(mut p, mut q, 0)?
+        if p.word("DESC") || p.word("ASC") { p.pos += 1 }
+        if p.consume("NULLS") {
+            if !p.consume("LAST") { p.expect("FIRST")? }
+        }
+        if p.punct(',') { p.pos += 1 } else { break }
+    }
+    if q.agg_args.len() != aggs_before || q.windows.len() != wins_before { fail Error.Sql { at: p.peek().off } }
+}
+
+priv fn parse_aggregate(mut p: Parser, mut q: Query, func: Aggregate, require_sep: bool) -> ExprId fails { Error } {
+    let distinct: bool = p.consume("DISTINCT")
+    let all_kw: bool = !distinct && p.consume("ALL")
+    let arg: Option<ExprId> = .None
+    let has_star: bool = p.punct('*')
+    let zero_arg_order: bool = p.word("ORDER") && p.word_at(1, "BY")
+    if has_star || p.punct(')') || zero_arg_order {
+        if !(func is .Count) || distinct || (all_kw && has_star) { fail Error.Sql { at: p.peek().off } }
+        if has_star { p.pos += 1 }
+    } else {
+        let first: ExprId = parse_expr(mut p, mut q, 0)?
+        if !distinct && p.punct(',') && (func is .Min | .Max) {
+            let args: Vec<ExprId> = [first]
+            while p.punct(',') { p.pos += 1; args.push(parse_expr(mut p, mut q, 0)?) }
+            p.expect_punct(')')?
+            if is_over_clause(p) { fail Error.Sql { at: p.peek().off } }
+            return scalar_call(mut q, if func is .Min { .Least } else { .Greatest }, move args)
+        }
+        arg = .Some(first)
+    }
+    let separator: Option<ExprId> = .None
+    if func is .Concat && !distinct && p.punct(',') {
+        p.pos += 1
+        separator = .Some(parse_expr(mut p, mut q, 0)?)
+    }
+    if require_sep && separator is .None { fail Error.Sql { at: p.peek().off } }
+    let has_order: bool = false
+    if !has_star && p.word("ORDER") && p.word_at(1, "BY") {
+        parse_agg_order_by(mut p, mut q)?
+        has_order = true
+    }
+    p.expect_punct(')')?
+    let filter: Option<ExprId> = .None
+    if p.consume("FILTER") {
+        p.expect_punct('(')?
+        p.expect("WHERE")?
+        filter = .Some(parse_expr(mut p, mut q, 0)?)
+        p.expect_punct(')')?
+    }
+    let over_here: bool = is_over_clause(p)
+    if has_order {
+        if arg is .Some && over_here { fail Error.Sql { at: p.peek().off } }
+        q.has_ordered_agg = true
+    }
+    let spec: AggArg = AggArg { func, arg, distinct, separator, filter }
+    if over_here {
+        let over_at: u64 = p.peek().off
+        let (ref_name, wspec) = parse_over(mut p, mut q)?
+        if distinct && !has_order { fail Error.Sql { at: over_at } }
+        return push_win_expr(mut q, WinExpr { func: .Agg, agg: spec, ref_name, spec: wspec, at: over_at.to_u32(), node: expr_id(0) })?
+    }
+    let index: u32 = q.agg_args.len().to_u32()
+    q.agg_args.push(spec)
+    push_node(mut q, ExprKind.Agg(index))
+}
+
+/// Arguments are appended together *after* parsing. Nested lists cannot
+/// interleave their entries with a parent's IN list or function arguments.
+priv fn arguments(mut p: Parser, mut q: Query) -> Vec<ExprId> fails { Error } {
+    let args: Vec<ExprId> = []
+    if !p.punct(')') {
+        loop {
+            args.push(parse_expr(mut p, mut q, 0)?)
+            if !p.punct(',') { break }
+            p.pos += 1
+        }
+    }
+    p.expect_punct(')')?
+    args
+}
+
+priv fn scalar_call(mut q: Query, func: Scalar, move args: Vec<ExprId>) -> ExprId {
+    let first: u32 = q.args.len().to_u32()
+    let count: u32 = args.len().to_u32()
+    q.args.append_move(move args)
+    push_node(mut q, ExprKind.Call(Call { func, first, count }))
+}
+
+priv fn parse_case(mut p: Parser, mut q: Query) -> ExprId fails { Error } {
+    if !p.word("WHEN") && p.punct('(') {
+        if find_matching_rparen(p.b, p.toks.view_of(), p.pos) is .Some(close) {
+            if close + 1 < p.toks.len() && tok_is(p.b, p.toks[close + 1], "WHEN") &&
+                paren_row_unwrap(p.b, p.toks.view_of(), p.pos) is .Some(_) {
+                let head: Vec<ExprId> = parse_row_tuple(mut p, mut q)?
+                let fp: ExprId = head[0]
+                let w0: u32 = head.len().to_u32()
+                let packed: Vec<ExprId> = head
+                let (w, arms) = parse_row_case_arms(mut p, mut q, w0, mut packed)?
+                let first: u32 = q.args.len().to_u32()
+                q.args.append_move(move packed)
+                return push_row_test(mut q, fp, first, w, TestKind.RowCase(arms))
+            }
+        }
+        let info: ParenSubInfo = paren_subquery_info(p.b, p.toks.view_of(), p.pos)
+        if info.multi == SUB_MULTI && info.after + 1 < p.toks.len() &&
+            tok_is(p.b, p.toks[info.after], "WHEN") {
+            let winfo: ParenSubInfo = paren_subquery_info(p.b, p.toks.view_of(), info.after + 1)
+            if winfo.multi == SUB_ONE { fail Error.Sql { at: p.toks[info.after + 1].off } }
+            if winfo.multi >= SUB_STAR_WHERE { fail Error.Unsupported }
+        }
+        if info.multi != SUB_NONE && info.after + 1 < p.toks.len() &&
+            tok_is(p.b, p.toks[info.after], "WHEN") &&
+            paren_row_unwrap(p.b, p.toks.view_of(), info.after + 1) is .Some(_) &&
+            (info.multi == SUB_MULTI || paren_followed_by_word(p.b, p.toks.view_of(), info.after + 1, "THEN")) {
+            let raw: RawSub = parse_raw_sub(mut p, info.extra)?
+            let packed: Vec<ExprId> = []
+            let (w, arms) = parse_row_case_arms(mut p, mut q, 0, mut packed)?
+            let fp: ExprId = packed[0]
+            let first: u32 = q.args.len().to_u32()
+            q.args.append_move(move packed)
+            return push_row_sub(mut q, move raw, fp, RowSubSpec { first, count: w, op: ROW_OP_CASE, arms })
+        }
+    }
+    let args: Vec<ExprId> = []
+    let func: Scalar = .SearchedCase
+    if !p.word("WHEN") {
+        args.push(parse_expr(mut p, mut q, 0)?)
+        func = .SimpleCase
+    }
+    if !p.word("WHEN") { fail Error.Sql { at: p.peek().off } }
+    while p.consume("WHEN") {
+        args.push(parse_expr(mut p, mut q, 0)?)
+        p.expect("THEN")?
+        args.push(parse_expr(mut p, mut q, 0)?)
+    }
+    if p.consume("ELSE") { args.push(parse_expr(mut p, mut q, 0)?) }
+    else { args.push(push_node(mut q, ExprKind.Lit(Val.Null))) }
+    p.expect("END")?
+    scalar_call(mut q, func, move args)
+}
+
+priv fn parse_type_num(mut p: Parser, mut out: str) fails { Error } {
+    if p.punct('+') || p.punct('-') {
+        let s: Token = p.take()
+        out.push(raw_text(p.b, s))
+    }
+    let n: Token = p.take()
+    if n.kind != TK_NUM { fail Error.Sql { at: n.off } }
+    out.push(raw_text(p.b, n))
+}
+
+priv fn type_word(mut p: Parser) -> str fails { Error } {
+    let t = p.peek()
+    if p.syntax != .Direct && ddl_word_in(p.b, t, DDL_TYPE_WORDS) { fail Error.Sql { at: t.off } }
+    p.ident()?
+}
+
+priv fn parse_type_name(mut p: Parser) -> str fails { Error } {
+    let decl: str = type_word(mut p)?
+    while is_ident_token(p.peek()) {
+        decl.push(" ")
+        decl.push(type_word(mut p)?)
+    }
+    if p.punct('(') {
+        p.pos += 1
+        decl.push("(")
+        parse_type_num(mut p, mut decl)?
+        if p.punct(',') {
+            p.pos += 1
+            decl.push(",")
+            parse_type_num(mut p, mut decl)?
+        }
+        p.expect_punct(')')?
+        decl.push(")")
+    }
+    decl
+}
+
+priv fn core_of(name: str) -> Option<CoreFn> {
+    if name_eq(name, "substr") || name_eq(name, "substring") { return .Some(.Substr) }
+    if name_eq(name, "instr") { return .Some(.Instr) }
+    if name_eq(name, "replace") { return .Some(.Replace) }
+    if name_eq(name, "trim") { return .Some(.Trim) }
+    if name_eq(name, "ltrim") { return .Some(.LTrim) }
+    if name_eq(name, "rtrim") { return .Some(.RTrim) }
+    if name_eq(name, "round") { return .Some(.Round) }
+    if name_eq(name, "sign") { return .Some(.Sign) }
+    if name_eq(name, "quote") { return .Some(.Quote) }
+    if name_eq(name, "unhex") { return .Some(.Unhex) }
+    if name_eq(name, "zeroblob") { return .Some(.Zeroblob) }
+    if name_eq(name, "likely") { return .Some(.Likely) }
+    if name_eq(name, "unlikely") { return .Some(.Unlikely) }
+    if name_eq(name, "likelihood") { return .Some(.Likelihood) }
+    if name_eq(name, "printf") || name_eq(name, "format") { return .Some(.Printf) }
+    if name_eq(name, "concat") { return .Some(.Concat) }
+    if name_eq(name, "concat_ws") { return .Some(.ConcatWs) }
+    if name_eq(name, "glob") { return .Some(.Glob) }
+    if name_eq(name, "like") { return .Some(.Like) }
+    if name_eq(name, "unicode") { return .Some(.Unicode) }
+    if name_eq(name, "random") { return .Some(.Random) }
+    if name_eq(name, "randomblob") { return .Some(.RandomBlob) }
+    if name_eq(name, "sqlite_version") { return .Some(.SqliteVersion) }
+    if name_eq(name, "soundex") { return .Some(.Soundex) }
+    if name_eq(name, "changes") { return .Some(.Changes) }
+    if name_eq(name, "total_changes") { return .Some(.TotalChanges) }
+    if name_eq(name, "last_insert_rowid") { return .Some(.LastInsertRowid) }
+    .None
+}
+
+priv fn core_arity(f: CoreFn, n: u64) -> bool {
+    match f {
+        .Substr => n >= 2 && n <= 3,
+        .Instr | .Glob | .Likelihood => n == 2,
+        .Soundex => n == 1,
+        .Replace => n == 3,
+        .Trim | .LTrim | .RTrim | .Round | .Unhex => n >= 1 && n <= 2,
+        .Like => n == 2 || n == 3,
+        .Sign | .Quote | .Zeroblob | .Likely | .Unlikely | .Unicode | .RandomBlob => n == 1,
+        .Printf => true,
+        .Concat => n >= 1,
+        .ConcatWs => n >= 2,
+        .Random | .SqliteVersion | .Changes | .TotalChanges | .LastInsertRowid => n == 0,
+        .FtsMatch => n == 2,
+        .FtsCheck => n == 3,
+    }
+}
+
+priv fn date_of(name: str) -> Option<DateFn> {
+    if name_eq(name, "date") { return .Some(.Date) }
+    if name_eq(name, "time") { return .Some(.Time) }
+    if name_eq(name, "datetime") { return .Some(.Datetime) }
+    if name_eq(name, "julianday") { return .Some(.JulianDay) }
+    if name_eq(name, "unixepoch") { return .Some(.UnixEpoch) }
+    if name_eq(name, "strftime") { return .Some(.Strftime) }
+    if name_eq(name, "timediff") { return .Some(.Timediff) }
+    .None
+}

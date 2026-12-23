@@ -1,0 +1,6 @@
+/// Measures what each door of bsqlite brings into a program.
+Package {
+    name: "probe"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }]
+}

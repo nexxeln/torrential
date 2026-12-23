@@ -1,0 +1,1085 @@
+namespace bsqlite
+
+// FTS5 virtual tables (SQLite FTS5 v4 shadow-table format, including V2
+// `contentless_delete=1` tombstones).
+//
+// Supported DDL:
+//   CREATE VIRTUAL TABLE [IF NOT EXISTS] [main.]name USING fts5(
+//       col1, col2, ...
+//       [, content='' | content='base_table']
+//       [, content_rowid='id_col']
+//       [, contentless_delete=0 | 1]
+//       [, tokenize='[porter] [unicode61 [remove_diacritics 0|1|2]]']
+//       [, columnsize=1]
+//       [, detail=full]
+//   )
+//
+// Shadow tables follow SQLite's exact FTS5 v4 schema (`<t>_data`, `<t>_idx`,
+// `<t>_docsize`, `<t>_config`, plus `<t>_content` for default content-bearing
+// tables), and all shadow-table edits flow through `change_cell` so
+// transactions, savepoints, rollback, and WAL stay atomic.
+
+priv const FTS_VERSION: i64 = 4
+priv const FTS_DEFAULT_PGSZ: u64 = 4050
+priv const FTS_MIN_PGSZ: u64 = 32
+priv const FTS_MAX_PGSZ: u64 = 65_500
+priv const FTS_MAX_COLS: u64 = 1024
+priv const FTS_MAX_SEGID: u64 = 65_535
+priv const FTS_MAX_SEGMENTS: u64 = 2000
+priv const FTS_MERGE_FANIN: u64 = 16
+priv const FTS_TERM_PREFIX: u8 = 0x30u8 // '0' (main inverted index)
+priv const FTS_AVG_ROWID: i64 = 1
+priv const FTS_STRUCT_ROWID: i64 = 10
+priv const FTS_MAX_TOKEN_BYTES: u64 = 32_768
+
+priv enum FtsContent {
+    Normal,
+    Contentless,
+    ContentlessDelete,
+    External(str),
+}
+
+struct FtsTable {
+    name: str,
+    cols: Vec<str>,
+    content: FtsContent,
+    content_rowid: str,
+    tokenizer: FtsTokenizer = FtsTokenizer {},
+    sql: str,
+    /// Binding shape for DML: declared columns `0..k`, hidden command column
+    /// `k` (named `name`), and hidden `rank` column `k + 1`.
+    shape: Table,
+}
+
+@derive(Copy)
+priv struct FtsConstraint {
+    col_filter: Option<u32>,
+    query_idx: u64,
+}
+
+/// Pre-reduced constant RHS for comparisons against an integer FTS5 `rowid`
+/// (no TEXT/BLOB bytes retained, so repeated huge bound parameters never copy).
+@derive(Copy)
+priv enum FtsRowidKey {
+    Null,
+    Int(i64),
+    Real(f64),
+    AboveInt,
+}
+
+priv enum FtsRowidPred {
+    Cmp(u8, FtsRowidKey),
+    Between(FtsRowidKey, FtsRowidKey, bool),
+    InVals(Vec<FtsRowidKey>, bool),
+    AlwaysFalse,
+}
+
+priv struct FtsSourcePlan {
+    source_idx: u64,
+    constraints: Vec<FtsConstraint>,
+    /// Shared deduplicated MATCH query bytes for this query (stored on `plans[0]`).
+    queries: Vec<Vec<u8>> = [],
+    /// Bytes charged to `Scope.retained` for `queries` (stored on `plans[0]`, refunded in `run_query`).
+    query_retained: u64 = 0,
+    need_cols: Vec<bool>,
+    rowid_preds: Vec<FtsRowidPred> = [],
+    /// Pushed single-source `(offset, limit, desc)` slice in `rowid` order;
+    /// when set, `q.offset` is cleared to `0` so skipped rows are not projected.
+    rowid_slice: Option<(u64, Option<u64>, bool)> = .None,
+}
+
+priv struct FtsShadows {
+    data: TreeSpec,
+    idx: TreeSpec,
+    docsize: TreeSpec,
+    config: TreeSpec,
+    content: Option<TreeSpec> = .None,
+    data_ti: u64,
+    idx_ti: u64,
+    docsize_ti: u64,
+    config_ti: u64,
+    content_ti: Option<u64> = .None,
+}
+
+@derive(Copy)
+priv struct FtsConfig {
+    version: i64,
+    pgsz: u64,
+    has_version: bool,
+}
+
+@derive(Copy)
+priv struct FtsSeg {
+    segid: u64,
+    pgno_first: u64,
+    pgno_last: u64,
+    origin1: u64 = 0,
+    origin2: u64 = 0,
+    n_pg_tombstone: u64 = 0,
+    n_entry_tombstone: u64 = 0,
+    n_entry: u64 = 0,
+}
+
+priv struct FtsLevel {
+    n_merge: u64,
+    segs: Vec<FtsSeg>,
+}
+
+priv struct FtsStruct {
+    cookie: u32,
+    n_write: u64,
+    is_v2: bool = false,
+    origin_cntr: u64 = 0,
+    levels: Vec<FtsLevel>,
+}
+
+priv struct FtsAvg {
+    n_row: u64,
+    sums: Vec<u64>,
+}
+
+priv struct FtsPhrase {
+    tokens: Vec<Vec<u8>>,
+    prefix: bool,
+}
+
+priv struct FtsRawPosting {
+    term: Vec<u8>,
+    rowid: i64,
+    seg_rank: u32,
+    delete: bool,
+    has_pos: bool,
+    poslist: Vec<u8>,
+}
+
+priv struct FtsPosting {
+    rowid: i64,
+    delete: bool,
+    poslist: Vec<u8>,
+}
+
+priv struct FtsTermPostings {
+    term: Vec<u8>,
+    entries: Vec<FtsPosting>,
+}
+
+priv struct FtsTokenHit {
+    rowid: i64,
+    /// Packed `(col << 32) | pos` when phrase/column filtering needs positions.
+    positions: Vec<u64>,
+}
+
+priv struct FtsDocTok {
+    term: Vec<u8>,
+    col: u32,
+    pos: u32,
+}
+
+priv struct FtsLeafPage {
+    bytes: Vec<u8>,
+    roff: u64,
+    sz: u64,
+    offs: Vec<u64>,
+}
+
+priv struct FtsDocReader {
+    segid: u64,
+    pgno_last: u64,
+    pg: u64,
+    page: FtsLeafPage,
+    pos: u64,
+    end: u64,
+    can_continue: bool,
+    on_cont: bool,
+    cont_roff: u64,
+}
+
+priv struct FtsSegCursor {
+    dr: FtsDocReader,
+    tomb: FtsTombCache,
+    ti: u64,
+    cur_term: Vec<u8>,
+    in_term: bool,
+    start_pg: u64,
+    first_row: bool,
+    prev_rowid: i64,
+    rank: u32,
+    done: bool,
+    rowid: i64,
+    delete: bool,
+    has_pos: bool,
+    poslist: Vec<u8>,
+}
+
+priv struct FtsPageBuilder {
+    segid: u64,
+    pgsz: u64,
+    pgno: u64,
+    buf: std.bytes.Bytes,
+    term_offs: Vec<u64>,
+    first_term: Vec<u8>,
+    prev_term: Vec<u8>,
+    roff: u64,
+    footer_bytes: u64,
+    last_term_off: u64,
+    on_cont_page: bool,
+    cont_rowid_written: bool,
+}
+
+// Generated from SQLite unicode61 (remove_diacritics=1), verified across all 1,112,063
+// non-surrogate non-NUL Unicode scalar values (identical in SQLite 3.45.1 and 3.55.0).
+// Packed as (lo << 12) | (hi - lo).
+priv const FTS_SEP_RANGES: [u32; 407] = [
+    0x00080029u32, 0x000ab006u32, 0x000b4000u32, 0x000b6002u32, 0x000bb000u32, 0x000bf000u32, 0x000d7000u32, 0x000f7000u32,
+    0x002c2003u32, 0x002d200du32, 0x002e5006u32, 0x002ed000u32, 0x002ef010u32, 0x00305000u32, 0x0030d001u32, 0x00310000u32,
+    0x00312008u32, 0x0031c006u32, 0x00329003u32, 0x0032f000u32, 0x0033203du32, 0x00375000u32, 0x0037e000u32, 0x00384001u32,
+    0x00387000u32, 0x003f6000u32, 0x00482007u32, 0x0055a005u32, 0x00589001u32, 0x0058f000u32, 0x00591036u32, 0x005f3001u32,
+    0x00600004u32, 0x00606015u32, 0x0061e001u32, 0x0064b014u32, 0x0066a003u32, 0x00670000u32, 0x006d4000u32, 0x006d600eu32,
+    0x006e7006u32, 0x006fd001u32, 0x0070000du32, 0x0070f000u32, 0x00711000u32, 0x0073001au32, 0x007a600au32, 0x007eb008u32,
+    0x007f6003u32, 0x00816003u32, 0x0081b008u32, 0x00825002u32, 0x00829004u32, 0x0083000eu32, 0x00859002u32, 0x0085e000u32,
+    0x008e401au32, 0x00900003u32, 0x0093a002u32, 0x0093e011u32, 0x00951006u32, 0x00962003u32, 0x00970000u32, 0x00981002u32,
+    0x009bc000u32, 0x009be006u32, 0x009c7001u32, 0x009cb002u32, 0x009d7000u32, 0x009e2001u32, 0x009f2001u32, 0x009fa001u32,
+    0x00a01002u32, 0x00a3c000u32, 0x00a3e004u32, 0x00a47001u32, 0x00a4b002u32, 0x00a51000u32, 0x00a70001u32, 0x00a75000u32,
+    0x00a81002u32, 0x00abc000u32, 0x00abe007u32, 0x00ac7002u32, 0x00acb002u32, 0x00ae2001u32, 0x00af0001u32, 0x00b01002u32,
+    0x00b3c000u32, 0x00b3e006u32, 0x00b47001u32, 0x00b4b002u32, 0x00b56001u32, 0x00b62001u32, 0x00b70000u32, 0x00b82000u32,
+    0x00bbe004u32, 0x00bc6002u32, 0x00bca003u32, 0x00bd7000u32, 0x00bf3007u32, 0x00c01002u32, 0x00c3e006u32, 0x00c46002u32,
+    0x00c4a003u32, 0x00c55001u32, 0x00c62001u32, 0x00c7f000u32, 0x00c82001u32, 0x00cbc000u32, 0x00cbe006u32, 0x00cc6002u32,
+    0x00cca003u32, 0x00cd5001u32, 0x00ce2001u32, 0x00d02001u32, 0x00d3e006u32, 0x00d46002u32, 0x00d4a003u32, 0x00d57000u32,
+    0x00d62001u32, 0x00d79000u32, 0x00d82001u32, 0x00dca000u32, 0x00dcf005u32, 0x00dd6000u32, 0x00dd8007u32, 0x00df2002u32,
+    0x00e31000u32, 0x00e34006u32, 0x00e3f000u32, 0x00e47008u32, 0x00e5a001u32, 0x00eb1000u32, 0x00eb4005u32, 0x00ebb001u32,
+    0x00ec8005u32, 0x00f0101eu32, 0x00f3400bu32, 0x00f71016u32, 0x00f8d00au32, 0x00f99023u32, 0x00fbe00eu32, 0x00fce00cu32,
+    0x0102b013u32, 0x0104a005u32, 0x01056003u32, 0x0105e002u32, 0x01062002u32, 0x01067006u32, 0x01071003u32, 0x0108200bu32,
+    0x0108f000u32, 0x0109a005u32, 0x010fb000u32, 0x0135d00bu32, 0x01390009u32, 0x01400000u32, 0x0166d001u32, 0x01680000u32,
+    0x0169b001u32, 0x016eb002u32, 0x01712002u32, 0x01732004u32, 0x01752001u32, 0x01772001u32, 0x017b4022u32, 0x017d8003u32,
+    0x017dd000u32, 0x0180000eu32, 0x018a9000u32, 0x0192000bu32, 0x0193000bu32, 0x01940000u32, 0x01944001u32, 0x019b0010u32,
+    0x019c8001u32, 0x019de021u32, 0x01a17004u32, 0x01a1e001u32, 0x01a55009u32, 0x01a6001cu32, 0x01a7f000u32, 0x01aa0006u32,
+    0x01aa8005u32, 0x01b00004u32, 0x01b34010u32, 0x01b5a022u32, 0x01b80002u32, 0x01ba100cu32, 0x01be600du32, 0x01bfc003u32,
+    0x01c24013u32, 0x01c3b004u32, 0x01c7e001u32, 0x01cc0007u32, 0x01cd0018u32, 0x01ced000u32, 0x01cf2002u32, 0x01dc0026u32,
+    0x01dfc003u32, 0x01fbd000u32, 0x01fbf002u32, 0x01fcd002u32, 0x01fdd002u32, 0x01fed002u32, 0x01ffd001u32, 0x02000064u32,
+    0x0206a005u32, 0x0207a004u32, 0x0208a004u32, 0x020a0019u32, 0x020d0020u32, 0x02100001u32, 0x02103003u32, 0x02108001u32,
+    0x02114000u32, 0x02116002u32, 0x0211e005u32, 0x02125000u32, 0x02127000u32, 0x02129000u32, 0x0212e000u32, 0x0213a001u32,
+    0x02140004u32, 0x0214a003u32, 0x0214f000u32, 0x02190263u32, 0x02400026u32, 0x0244000au32, 0x0249c04du32, 0x025001ffu32,
+    0x02701074u32, 0x027943b8u32, 0x02b50009u32, 0x02ce5005u32, 0x02cef002u32, 0x02cf9003u32, 0x02cfe001u32, 0x02d70000u32,
+    0x02d7f000u32, 0x02de004eu32, 0x02e3000bu32, 0x02e80019u32, 0x02e9b058u32, 0x02f000d5u32, 0x02ff000bu32, 0x03000004u32,
+    0x03008018u32, 0x0302a006u32, 0x03036001u32, 0x0303d002u32, 0x03099003u32, 0x030a0000u32, 0x030fb000u32, 0x03190001u32,
+    0x03196009u32, 0x031c0023u32, 0x0320001eu32, 0x0322a01du32, 0x03250000u32, 0x0326001fu32, 0x0328a026u32, 0x032c003eu32,
+    0x033000ffu32, 0x04dc003fu32, 0x0a490036u32, 0x0a4fe001u32, 0x0a60d002u32, 0x0a66f00fu32, 0x0a69f000u32, 0x0a6f0007u32,
+    0x0a700016u32, 0x0a720001u32, 0x0a789001u32, 0x0a802000u32, 0x0a806000u32, 0x0a80b000u32, 0x0a823008u32, 0x0a836003u32,
+    0x0a874003u32, 0x0a880001u32, 0x0a8b4010u32, 0x0a8ce001u32, 0x0a8e0011u32, 0x0a8f8002u32, 0x0a926009u32, 0x0a94700cu32,
+    0x0a95f000u32, 0x0a980003u32, 0x0a9b301au32, 0x0a9de001u32, 0x0aa2900du32, 0x0aa43000u32, 0x0aa4c001u32, 0x0aa5c003u32,
+    0x0aa77002u32, 0x0aa7b000u32, 0x0aab0000u32, 0x0aab2002u32, 0x0aab7001u32, 0x0aabe001u32, 0x0aac1000u32, 0x0aade001u32,
+    0x0aaeb006u32, 0x0aaf5001u32, 0x0abe300au32, 0x0fb1e000u32, 0x0fb29000u32, 0x0fbb200fu32, 0x0fd3e001u32, 0x0fdfc001u32,
+    0x0fe00019u32, 0x0fe20006u32, 0x0fe30022u32, 0x0fe54012u32, 0x0fe68003u32, 0x0feff000u32, 0x0ff0100eu32, 0x0ff1a006u32,
+    0x0ff3b005u32, 0x0ff5b00au32, 0x0ffe0006u32, 0x0ffe8006u32, 0x0fff9006u32, 0x10100002u32, 0x10137008u32, 0x10179010u32,
+    0x1019000bu32, 0x101d002du32, 0x1039f000u32, 0x103d0000u32, 0x10857000u32, 0x1091f000u32, 0x1093f000u32, 0x10a01002u32,
+    0x10a05001u32, 0x10a0c003u32, 0x10a38002u32, 0x10a3f000u32, 0x10a50008u32, 0x10a7f000u32, 0x10b39006u32, 0x11000002u32,
+    0x11038015u32, 0x11080002u32, 0x110b0011u32, 0x11100002u32, 0x1112700du32, 0x11140003u32, 0x11180002u32, 0x111b300du32,
+    0x111c5003u32, 0x116ab00cu32, 0x12470003u32, 0x16f5102du32, 0x16f8f003u32, 0x1d0000f5u32, 0x1d100026u32, 0x1d1290b4u32,
+    0x1d200045u32, 0x1d300056u32, 0x1d6c1000u32, 0x1d6db000u32, 0x1d6fb000u32, 0x1d715000u32, 0x1d735000u32, 0x1d74f000u32,
+    0x1d76f000u32, 0x1d789000u32, 0x1d7a9000u32, 0x1d7c3000u32, 0x1eef0001u32, 0x1f00002bu32, 0x1f030063u32, 0x1f0a000eu32,
+    0x1f0b100du32, 0x1f0c100eu32, 0x1f0d100eu32, 0x1f11001eu32, 0x1f13003bu32, 0x1f17002au32, 0x1f1e601cu32, 0x1f21002au32,
+    0x1f240008u32, 0x1f250001u32, 0x1f300020u32, 0x1f330005u32, 0x1f337045u32, 0x1f380013u32, 0x1f3a0024u32, 0x1f3c6004u32,
+    0x1f3e0010u32, 0x1f40003eu32, 0x1f440000u32, 0x1f4420b5u32, 0x1f4f9003u32, 0x1f50003du32, 0x1f540003u32, 0x1f550017u32,
+    0x1f5fb045u32, 0x1f64500au32, 0x1f680045u32, 0x1f700073u32, 0xe0001000u32, 0xe002005fu32, 0xe01000efu32,
+]
+
+// Packed as (start << 36) | (span << 26) | (kind << 24) | val:
+//   kind 0: constant target `val` for start..=start+span
+//   kind 1: stride-1 signed 24-bit delta `val` for start..=start+span
+//   kind 2: stride-2 signed 24-bit delta `val` for start, start+2, ..., start+2*span
+priv const FTS_MAP_RUNS: [u64; 271] = [
+    0x00000b50000003bcu64, 0x00000c0014000061u64, 0x00000c60000000e6u64, 0x00000c7000000063u64,
+    0x00000c800c000065u64, 0x00000cc00c000069u64, 0x00000d00000000f0u64, 0x00000d1005ffff9du64,
+    0x00000d300c00006fu64, 0x00000d80000000f8u64, 0x00000d900c000075u64, 0x00000dd000000079u64,
+    0x00000de0000000feu64, 0x00000e0014000061u64, 0x00000e7000000063u64, 0x00000e800c000065u64,
+    0x00000ec00c000069u64, 0x00000f1005ffff7du64, 0x00000f300c00006fu64, 0x00000f900c000075u64,
+    0x00000fd000000079u64, 0x00000ff000000079u64, 0x0000100014000061u64, 0x000010601c000063u64,
+    0x000010e004000064u64, 0x0000110000000111u64, 0x0000112024000065u64, 0x000011c01c000067u64,
+    0x0000124004000068u64, 0x0000126000000127u64, 0x0000128020000069u64, 0x0000132000000133u64,
+    0x000013400400006au64, 0x000013600400006bu64, 0x000013901400006cu64, 0x000013f006000001u64,
+    0x000014301400006eu64, 0x000014a00000014bu64, 0x000014c01400006fu64, 0x0000152000000153u64,
+    0x0000154014000072u64, 0x000015a01c000073u64, 0x000016200c000074u64, 0x0000166000000167u64,
+    0x000016802c000075u64, 0x0000174004000077u64, 0x0000176008000079u64, 0x000017901400007au64,
+    0x000017f000000073u64, 0x0000181000000253u64, 0x0000182006000001u64, 0x0000186000000254u64,
+    0x0000187000000188u64, 0x00001890050000cdu64, 0x000018b00000018cu64, 0x000018e0000001ddu64,
+    0x000018f000000259u64, 0x000019000000025bu64, 0x0000191000000192u64, 0x0000193000000260u64,
+    0x0000194000000263u64, 0x0000196000000269u64, 0x0000197000000268u64, 0x0000198000000199u64,
+    0x000019c00000026fu64, 0x000019d000000272u64, 0x000019f000000275u64, 0x00001a000400006fu64,
+    0x00001a2006000001u64, 0x00001a6000000280u64, 0x00001a70000001a8u64, 0x00001a9000000283u64,
+    0x00001ac0000001adu64, 0x00001ae000000288u64, 0x00001af004000075u64, 0x00001b10050000d9u64,
+    0x00001b3006000001u64, 0x00001b7000000292u64, 0x00001b80000001b9u64, 0x00001bc0000001bdu64,
+    0x00001c40040001c6u64, 0x00001c70040001c9u64, 0x00001ca0040001ccu64, 0x00001cd004000061u64,
+    0x00001cf004000069u64, 0x00001d100400006fu64, 0x00001d3004000075u64, 0x00001d500e000001u64,
+    0x00001de00e000001u64, 0x00001e6004000067u64, 0x00001e800400006bu64, 0x00001ea00400006fu64,
+    0x00001ec006000001u64, 0x00001f000000006au64, 0x00001f10040001f3u64, 0x00001f4004000067u64,
+    0x00001f6000000195u64, 0x00001f70000001bfu64, 0x00001f800400006eu64, 0x00001fa00a000001u64,
+    0x000020000c000061u64, 0x000020400c000065u64, 0x000020800c000069u64, 0x000020c00c00006fu64,
+    0x000021000c000072u64, 0x000021400c000075u64, 0x0000218004000073u64, 0x000021a004000074u64,
+    0x000021c00000021du64, 0x000021e004000068u64, 0x000022000000019eu64, 0x0000222006000001u64,
+    0x0000226004000061u64, 0x0000228004000065u64, 0x000022a006000001u64, 0x000022e00400006fu64,
+    0x0000230000000231u64, 0x0000232004000079u64, 0x000023a000002c65u64, 0x000023b00000023cu64,
+    0x000023d00000019au64, 0x000023e000002c66u64, 0x0000241000000242u64, 0x0000243000000180u64,
+    0x0000244000000289u64, 0x000024500000028cu64, 0x0000246012000001u64, 0x0000370006000001u64,
+    0x0000376000000377u64, 0x00003860000003acu64, 0x0000388009000025u64, 0x000038c0000003ccu64,
+    0x000038e00500003fu64, 0x0000391041000020u64, 0x00003a3021000020u64, 0x00003c20000003c3u64,
+    0x00003cf0000003d7u64, 0x00003d00000003b2u64, 0x00003d10000003b8u64, 0x00003d50000003c6u64,
+    0x00003d60000003c0u64, 0x00003d802e000001u64, 0x00003f00000003bau64, 0x00003f10000003c1u64,
+    0x00003f40000003b8u64, 0x00003f50000003b5u64, 0x00003f70000003f8u64, 0x00003f90000003f2u64,
+    0x00003fa0000003fbu64, 0x00003fd009ffff7eu64, 0x000040003d000050u64, 0x000041007d000020u64,
+    0x0000460042000001u64, 0x000048a06a000001u64, 0x00004c00000004cfu64, 0x00004c101a000001u64,
+    0x00004d00ae000001u64, 0x0000531095000030u64, 0x00010a0095001c60u64, 0x00010c7000002d27u64,
+    0x00010cd000002d2du64, 0x0001e00004000061u64, 0x0001e02014000062u64, 0x0001e08000001e09u64,
+    0x0001e0a024000064u64, 0x0001e14006000001u64, 0x0001e1800c000065u64, 0x0001e1c000001e1du64,
+    0x0001e1e004000066u64, 0x0001e20004000067u64, 0x0001e22024000068u64, 0x0001e2c004000069u64,
+    0x0001e2e000001e2fu64, 0x0001e3001400006bu64, 0x0001e3600400006cu64, 0x0001e38000001e39u64,
+    0x0001e3a00c00006cu64, 0x0001e3e01400006du64, 0x0001e4401c00006eu64, 0x0001e4c00e000001u64,
+    0x0001e5400c000070u64, 0x0001e5800c000072u64, 0x0001e5c000001e5du64, 0x0001e5e004000072u64,
+    0x0001e6000c000073u64, 0x0001e6400a000001u64, 0x0001e6a01c000074u64, 0x0001e72014000075u64,
+    0x0001e78006000001u64, 0x0001e7c00c000076u64, 0x0001e80024000077u64, 0x0001e8a00c000078u64,
+    0x0001e8e004000079u64, 0x0001e9001400007au64, 0x0001e96000000068u64, 0x0001e97000000074u64,
+    0x0001e98000000077u64, 0x0001e99000000079u64, 0x0001e9b000000073u64, 0x0001e9e0000000dfu64,
+    0x0001ea000c000061u64, 0x0001ea4026000001u64, 0x0001eb8014000065u64, 0x0001ebe012000001u64,
+    0x0001ec800c000069u64, 0x0001ecc00c00006fu64, 0x0001ed0026000001u64, 0x0001ee400c000075u64,
+    0x0001ee8012000001u64, 0x0001ef201c000079u64, 0x0001efa00a000001u64, 0x0001f0801dfffff8u64,
+    0x0001f18015fffff8u64, 0x0001f2801dfffff8u64, 0x0001f3801dfffff8u64, 0x0001f48015fffff8u64,
+    0x0001f5900efffff8u64, 0x0001f6801dfffff8u64, 0x0001f8801dfffff8u64, 0x0001f9801dfffff8u64,
+    0x0001fa801dfffff8u64, 0x0001fb8005fffff8u64, 0x0001fba005ffffb6u64, 0x0001fbc000001fb3u64,
+    0x0001fbe0000003b9u64, 0x0001fc800dffffaau64, 0x0001fcc000001fc3u64, 0x0001fd8005fffff8u64,
+    0x0001fda005ffff9cu64, 0x0001fe8005fffff8u64, 0x0001fea005ffff90u64, 0x0001fec000001fe5u64,
+    0x0001ff8005ffff80u64, 0x0001ffa005ffff82u64, 0x0001ffc000001ff3u64, 0x00021260000003c9u64,
+    0x000212a00000006bu64, 0x000212b000000061u64, 0x000213200000214eu64, 0x000216003d000010u64,
+    0x0002183000002184u64, 0x0002c000b9000030u64, 0x0002c60000002c61u64, 0x0002c6200000026bu64,
+    0x0002c63000001d7du64, 0x0002c6400000027du64, 0x0002c6700a000001u64, 0x0002c6d000000251u64,
+    0x0002c6e000000271u64, 0x0002c6f000000250u64, 0x0002c70000000252u64, 0x0002c72000002c73u64,
+    0x0002c75000002c76u64, 0x0002c7e005ffd5c1u64, 0x0002c800c6000001u64, 0x0002ceb006000001u64,
+    0x0002cf2000002cf3u64, 0x000a64005a000001u64, 0x000a68002e000001u64, 0x000a72201a000001u64,
+    0x000a73207a000001u64, 0x000a779006000001u64, 0x000a77d000001d79u64, 0x000a77e012000001u64,
+    0x000a78b00000a78cu64, 0x000a78d000000265u64, 0x000a790006000001u64, 0x000a7a0012000001u64,
+    0x000a7aa000000266u64, 0x000ff21065000020u64, 0x001040009d000028u64,
+]
+
+
+// ---- unicode61 tokenizer ------------------------------------------------------
+
+@inline
+priv fn fts_is_diacritic(cp: u32) -> bool {
+    if cp < 0x300u32 || cp > 0x331u32 { return false }
+    (cp <= 0x304u32) || (cp >= 0x306u32 && cp <= 0x30cu32) || cp == 0x30fu32 ||
+        cp == 0x311u32 || cp == 0x31bu32 || (cp >= 0x323u32 && cp <= 0x328u32) ||
+        cp == 0x32du32 || cp == 0x32eu32 || cp >= 0x330u32
+}
+
+priv fn fts_is_sep(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return !((cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32))
+    }
+    let lo: u64 = 0
+    let hi: u64 = FTS_SEP_RANGES.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let entry = FTS_SEP_RANGES[mid]
+        let start = entry >> 12u32
+        if start <= cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return false }
+    let entry = FTS_SEP_RANGES[lo - 1]
+    let start = entry >> 12u32
+    let span = entry & 0xfffu32
+    cp <= start + span
+}
+
+priv fn fts_fold_cp(cp: u32) -> u32 {
+    if cp < 0x80u32 {
+        return if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+    }
+    let lo: u64 = 0
+    let hi: u64 = FTS_MAP_RUNS.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = (FTS_MAP_RUNS[mid] >> 36u64).to_u32()
+        if start <= cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return cp }
+    let entry = FTS_MAP_RUNS[lo - 1]
+    let start = (entry >> 36u64).to_u32()
+    let span = ((entry >> 26u64) & 0x3ffu64).to_u32()
+    let kind = ((entry >> 24u64) & 0x3u64).to_u32()
+    let val = (entry & 0xff_ffffu64).to_i64()
+    if kind == 0u32 {
+        return if cp <= start + span { val.to_u32() } else { cp }
+    }
+    let delta = if val >= 0x80_0000i64 { val - 0x100_0000i64 } else { val }
+    if kind == 1u32 {
+        return if cp <= start + span { (cp.to_i64() + delta).to_u32() } else { cp }
+    }
+    if cp <= start + span * 2u32 && ((cp - start) & 1u32) == 0u32 {
+        return (cp.to_i64() + delta).to_u32()
+    }
+    cp
+}
+
+priv const FTS_UTF8_TRANS1: [u8; 64] = [
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+    0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8,
+    0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+    0x18u8, 0x19u8, 0x1au8, 0x1bu8, 0x1cu8, 0x1du8, 0x1eu8, 0x1fu8,
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+    0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8,
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+]
+
+/// Decode one codepoint matching SQLite FTS5's `READ_UTF8` macro so invalid or
+/// truncated UTF-8 produces identical tokens across both engines.
+priv fn fts_decode_utf8(b: [u8], at: u64) -> (u32, u64) {
+    let i = at
+    let c = b[i].to_u32()
+    i += 1
+    if c >= 0xc0u32 {
+        c = FTS_UTF8_TRANS1[(c - 0xc0u32).to_u64()].to_u32()
+        while i < b.len && (b[i] & 0xc0u8) == 0x80u8 {
+            c = ((c & 0x03ff_ffffu32) << 6u32) | (b[i] & 0x3fu8).to_u32()
+            i += 1
+        }
+        if c < 0x80u32 || (c & 0xffff_f800u32) == 0xd800u32 || (c & 0xffff_fffeu32) == 0xfffeu32 {
+            c = 0xfffdu32
+        }
+    }
+    (c, i)
+}
+
+priv fn fts_push_utf8_trunc(mut out: Vec<u8>, cp: u32) {
+    // `out[0]` is `FTS_TERM_PREFIX` (0x30); SQLite truncates the folded token at
+    // `FTS_MAX_TOKEN_BYTES` (32,768) raw UTF-8 bytes, matching `WRITE_UTF8`.
+    let lim = FTS_MAX_TOKEN_BYTES + 1
+    if out.len() >= lim { return }
+    let tmp: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let n: u64 = if cp < 0x80u32 {
+        tmp[0] = cp.to_u8()
+        1
+    } else if cp < 0x800u32 {
+        tmp[0] = (0xc0u32 | (cp >> 6u32)).to_u8()
+        tmp[1] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        2
+    } else if cp < 0x1_0000u32 {
+        tmp[0] = (0xe0u32 | (cp >> 12u32)).to_u8()
+        tmp[1] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+        tmp[2] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        3
+    } else {
+        tmp[0] = (0xf0u32 | ((cp >> 18u32) & 0x07u32)).to_u8()
+        tmp[1] = (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8()
+        tmp[2] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+        tmp[3] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        4
+    }
+    let k: u64 = 0
+    while k < n && out.len() < lim {
+        out.push(tmp[k])
+        k += 1
+    }
+}
+
+priv fn fts_emit_tok(move tok: Vec<u8>, porter: bool, mut out: Vec<Vec<u8>>, mut retained: u64) fails { Error } {
+    if porter { fts_porter_stem(mut tok) }
+    charge(mut retained, 32 + tok.len())?
+    if retained > MAX_RETAINED { fail Error.ResourceLimit }
+    out.push(move tok)
+}
+
+/// Tokenize UTF-8 bytes using SQLite `unicode61` (`remove_diacritics` 0/1/2)
+/// with optional `porter` stemming. Each emitted token is prefixed with `0x30`
+/// ('0') and truncated to 32,768 payload bytes before stemming.
+priv fn fts_tokenize_with(cfg: FtsTokenizer, bytes: [u8], mut out: Vec<Vec<u8>>, mut retained: u64) fails { Error } {
+    let strip_marks = cfg.remove_diacritics != 0u8
+    let cur: Vec<u8> = [FTS_TERM_PREFIX]
+    let i: u64 = 0
+    while i < bytes.len {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            if (b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9') {
+                if cur.len() <= FTS_MAX_TOKEN_BYTES { cur.push(b0) }
+            } else if b0 >= 'A' && b0 <= 'Z' {
+                if cur.len() <= FTS_MAX_TOKEN_BYTES { cur.push(b0 + 32u8) }
+            } else if cur.len() > 1 {
+                fts_emit_tok(move cur, cfg.porter, mut out, mut retained)?
+                cur = [FTS_TERM_PREFIX]
+            }
+            i += 1
+        } else {
+            let (cp, next) = fts_decode_utf8(bytes, i)
+            i = next
+            if fts_is_diacritic(cp) && (strip_marks || cur.len() == 1) { continue }
+            if fts_is_sep(cp) {
+                if cur.len() > 1 {
+                    fts_emit_tok(move cur, cfg.porter, mut out, mut retained)?
+                    cur = [FTS_TERM_PREFIX]
+                }
+            } else {
+                let folded = fts_fold_cp_mode(cp, cfg.remove_diacritics)
+                fts_push_utf8_trunc(mut cur, folded)
+            }
+        }
+    }
+    if cur.len() > 1 { fts_emit_tok(move cur, cfg.porter, mut out, mut retained)? }
+}
+
+// ---- DDL parsing & shadow names -----------------------------------------------
+
+priv fn fts_parse_tokenizer(val: str, at: u64) -> FtsTokenizer fails { Error } {
+    let b: [u8] = val
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len {
+        while i < b.len && is_space(b[i]) { i += 1 }
+        if i >= b.len { break }
+        if b[i] == '\'' {
+            i += 1
+            let buf: Vec<u8> = []
+            let closed = false
+            while i < b.len {
+                if b[i] == '\'' {
+                    if i + 1 < b.len && b[i + 1] == '\'' {
+                        buf.push('\'')
+                        i += 2
+                    } else {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                } else {
+                    if b[i] == 0u8 { fail Error.Unsupported }
+                    buf.push(b[i])
+                    i += 1
+                }
+            }
+            if !closed || (i < b.len && !is_space(b[i])) { fail Error.Sql { at } }
+            let .Ok(s) = try std.text.from_utf8_slice(buf.view_of()) else { fail Error.Unsupported }
+            words.push(move s)
+        } else if b[i] == '"' {
+            fail Error.Unsupported
+        } else {
+            let start = i
+            while i < b.len && !is_space(b[i]) {
+                let c = b[i]
+                let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '_'
+                if !ok { fail Error.Unsupported }
+                i += 1
+            }
+            let .Ok(s) = try std.text.from_utf8_slice(b[start..i]) else { fail Error.Unsupported }
+            words.push(move s)
+        }
+        if words.len() > 16 { fail Error.Unsupported }
+    }
+    if words.len() == 0 { fail Error.Sql { at } }
+    let wi: u64 = 0
+    let porter = false
+    if name_eq(words[wi], "porter") {
+        porter = true
+        wi += 1
+    }
+    if wi == words.len() {
+        return FtsTokenizer { porter, remove_diacritics: 1u8 }
+    }
+    if !name_eq(words[wi], "unicode61") { fail Error.Unsupported }
+    wi += 1
+    let rd: u8 = 1u8
+    while wi < words.len() {
+        if !name_eq(words[wi], "remove_diacritics") { fail Error.Unsupported }
+        if wi + 1 >= words.len() { fail Error.Sql { at } }
+        let arg = words[wi + 1]
+        if arg == "0" { rd = 0u8 }
+        else if arg == "1" { rd = 1u8 }
+        else if arg == "2" { rd = 2u8 }
+        else { fail Error.Sql { at } }
+        wi += 2
+    }
+    FtsTokenizer { porter, remove_diacritics: rd }
+}
+
+priv fn fts_build_shape(name: str, cols: [str]) -> Table {
+    let specs: Vec<ColSpec> = Vec.with_capacity(cols.len + 2)
+    let i: u64 = 0
+    while i < cols.len {
+        specs.push(result_column(cols[i].clone(), .None, .Binary, i))
+        i += 1
+    }
+    specs.push(result_column(name.clone(), .None, .Binary, cols.len))
+    specs.push(result_column("rank", .None, .Binary, cols.len + 1))
+    Table { name: name.clone(), root: 0, sql: "", cols: specs, rowid_alias: .None, without_rowid: false }
+}
+
+/// Parse and validate a `CREATE VIRTUAL TABLE ... USING fts5(...)` statement.
+/// Returns `(table, if_not_exists)`. Non-FTS5 modules and unsupported options
+/// fail `Unsupported`.
+priv fn fts_parse_ddl_if(sql: str) -> (FtsTable, bool) fails { Error } {
+    let b: [u8] = sql
+    if sql.len() == 0 { fail Error.Sql { at: 0 } }
+    if sql.len() > MAX_SQL_BYTES { fail Error.Unsupported }
+    let d = Ddl { b, at: 0 }
+    d.expect("CREATE")?
+    if !d.accept("VIRTUAL") { fail Error.Sql { at: d.peek().off } }
+    d.expect("TABLE")?
+    let optional = d.is_word("IF")
+    ddl_if_clause(mut d, true)?
+    let q = ddl_qualified(mut d)?
+    if q.schema is .Some(sc) {
+        if !name_eq(span_text(b, sc), "main") { fail Error.Unsupported }
+    }
+    let name = span_text(b, q.name)
+    if name.len == 0 || name_eq(name, "rank") { fail Error.Sql { at: q.name.off } }
+    ddl_reserved(name, q.name.off)?
+    d.expect("USING")?
+    let mod_tok = d.take()
+    if !tok_is(b, mod_tok, "fts5") { fail Error.Unsupported }
+    let open = d.peek()
+    if !tok_punct(b, open, '(') { fail Error.Unsupported }
+    let close = find_close_paren(b, open.off)
+    if close >= b.len || !tok_punct(b, lex_at(b, close), ')') { fail Error.Sql { at: open.off } }
+    ddl_finish(b, close + 1)?
+    let items = split_items(b, open.off + 1, close)
+    if items.len() == 0 { fail Error.Unsupported }
+    let cols: Vec<str> = []
+    let content = ""
+    let has_content = false
+    let content_rowid = "rowid"
+    let has_rowid = false
+    let has_tok = false
+    let tokenizer = FtsTokenizer {}
+    let has_cd = false
+    let contentless_delete = false
+    for item in items {
+        let id = Ddl { b, at: item.0 }
+        let t0 = id.take()
+        if t0.kind == TK_END || t0.kind == TK_BAD || tok_after(t0) > item.1 {
+            fail Error.Sql { at: item.0 }
+        }
+        if !(is_ident_token(t0) || t0.kind == TK_STR) { fail Error.Sql { at: t0.off } }
+        let t1 = id.peek()
+        if tok_after(t1) <= item.1 && tok_punct(b, t1, '=') {
+            if t0.kind != TK_IDENT { fail Error.Unsupported }
+            let key = span_text(b, t0)
+            let _ = id.take()
+            let vt = id.take()
+            if vt.kind == TK_END || vt.kind == TK_BAD || tok_after(vt) > item.1 {
+                fail Error.Sql { at: t1.off }
+            }
+            if !(is_ident_token(vt) || vt.kind == TK_STR || vt.kind == TK_NUM) {
+                fail Error.Unsupported
+            }
+            let extra = id.peek()
+            if extra.kind != TK_END && extra.off < item.1 { fail Error.Unsupported }
+            let val = span_text(b, vt)
+            if name_eq(key, "content") {
+                if has_content { fail Error.Sql { at: t0.off } }
+                content = move val
+                has_content = true
+            } else if name_eq(key, "content_rowid") {
+                if has_rowid { fail Error.Sql { at: t0.off } }
+                content_rowid = move val
+                has_rowid = true
+            } else if name_eq(key, "contentless_delete") {
+                if has_cd { fail Error.Sql { at: t0.off } }
+                if val == "1" { contentless_delete = true }
+                else if val == "0" { contentless_delete = false }
+                else { fail Error.Sql { at: vt.off } }
+                has_cd = true
+            } else if name_eq(key, "tokenize") {
+                if has_tok { fail Error.Sql { at: t0.off } }
+                tokenizer = fts_parse_tokenizer(val, vt.off)?
+                has_tok = true
+            } else if name_eq(key, "columnsize") {
+                if val != "1" { fail Error.Unsupported }
+            } else if name_eq(key, "detail") {
+                if !name_eq(val, "full") { fail Error.Unsupported }
+            } else {
+                fail Error.Unsupported
+            }
+        } else {
+            if t1.kind != TK_END && t1.off < item.1 { fail Error.Unsupported }
+            let col = span_text(b, t0)
+            if col.len == 0 || name_eq(col, name) || name_eq(col, "rank") ||
+                name_eq(col, "rowid") || name_eq(col, "_rowid_") || name_eq(col, "oid") {
+                fail Error.Sql { at: t0.off }
+            }
+            for prior in cols {
+                if name_eq(prior, col) { fail Error.Sql { at: t0.off } }
+            }
+            if cols.len() >= FTS_MAX_COLS { fail Error.Unsupported }
+            cols.push(move col)
+        }
+    }
+    if cols.len() == 0 { fail Error.Sql { at: open.off } }
+    if contentless_delete && (!has_content || content.len != 0) {
+        fail Error.Sql { at: open.off }
+    }
+    let mode: FtsContent = if !has_content {
+        .Normal
+    } else if content.len == 0 {
+        if contentless_delete { .ContentlessDelete } else { .Contentless }
+    } else {
+        .External(move content)
+    }
+    if has_rowid && !(mode is .External) &&
+        (content_rowid.len == 0 || (!name_eq(content_rowid, "id") && !is_rowid_alias(content_rowid))) {
+        fail Error.Unsupported
+    }
+    if content_rowid.len == 0 { content_rowid = "rowid" }
+    let canonical = ddl_canonical("CREATE VIRTUAL TABLE ", raw_text(b, q.name), b[tok_after(q.name)..(close + 1)])?
+    let shape = fts_build_shape(name, cols.view_of())
+    (FtsTable { name, cols, content: move mode, content_rowid, tokenizer, sql: canonical, shape }, optional)
+}
+
+priv fn fts_parse_ddl(sql: str) -> FtsTable fails { Error } {
+    let (ft, _) = fts_parse_ddl_if(sql)?
+    ft
+}
+
+priv fn fts_shadow_name(base: str, suffix: str) -> str {
+    let out = std.text.with_capacity(base.len + suffix.len)
+    out.push(base)
+    out.push(suffix)
+    out
+}
+
+priv fn fts_sq_quote(name: str) -> str {
+    let esc = std.text.replace(name, "'", "''")
+    "'$esc'"
+}
+
+priv fn fts_shadow_count(ft: FtsTable) -> u32 {
+    if ft.content is .Normal { 5u32 } else { 4u32 }
+}
+
+priv fn fts_shadow_sql(ft: FtsTable, which: u32) -> (str, str, u8) {
+    let base = ft.name
+    if which == 0u32 {
+        let n = fts_shadow_name(base, "_data")
+        let q = fts_sq_quote(n)
+        (n, "CREATE TABLE $q(id INTEGER PRIMARY KEY, block BLOB)", PAGE_LEAF_TABLE)
+    } else if which == 1u32 {
+        let n = fts_shadow_name(base, "_idx")
+        let q = fts_sq_quote(n)
+        (n, "CREATE TABLE $q(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID", PAGE_LEAF_INDEX)
+    } else if which == 2u32 && ft.content is .Normal {
+        let n = fts_shadow_name(base, "_content")
+        let q = fts_sq_quote(n)
+        let buf = std.bytes.Bytes.with_capacity(48 + q.len + ft.cols.len() * 6)
+        buf.push_str("CREATE TABLE ")
+        buf.push_str(q)
+        buf.push_str("(id INTEGER PRIMARY KEY")
+        let i: u64 = 0
+        while i < ft.cols.len() {
+            buf.push_str(", c")
+            buf.push_u64(i)
+            i += 1
+        }
+        buf.push_byte(')')
+        let sql = (try buf.to_str()).ok() ?? ""
+        (n, sql, PAGE_LEAF_TABLE)
+    } else if (which == 2u32 && !(ft.content is .Normal)) || (which == 3u32 && ft.content is .Normal) {
+        let n = fts_shadow_name(base, "_docsize")
+        let q = fts_sq_quote(n)
+        if ft.content is .ContentlessDelete {
+            (n, "CREATE TABLE $q(id INTEGER PRIMARY KEY, sz BLOB, origin INTEGER)", PAGE_LEAF_TABLE)
+        } else {
+            (n, "CREATE TABLE $q(id INTEGER PRIMARY KEY, sz BLOB)", PAGE_LEAF_TABLE)
+        }
+    } else {
+        let n = fts_shadow_name(base, "_config")
+        let q = fts_sq_quote(n)
+        (n, "CREATE TABLE $q(k PRIMARY KEY, v) WITHOUT ROWID", PAGE_LEAF_INDEX)
+    }
+}
+
+priv fn fts_is_shadow(s: Schema, name: str) -> bool {
+    for ft in s.fts {
+        if name_eq(name, fts_shadow_name(ft.name, "_data")) ||
+            name_eq(name, fts_shadow_name(ft.name, "_idx")) ||
+            name_eq(name, fts_shadow_name(ft.name, "_docsize")) ||
+            name_eq(name, fts_shadow_name(ft.name, "_config")) ||
+            ((ft.content is .Normal) && name_eq(name, fts_shadow_name(ft.name, "_content"))) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fts_validate_shadows(s: Schema, ft: FtsTable) fails { Error } {
+    let .Some(di) = s.table_index(fts_shadow_name(ft.name, "_data")) else { fail Error.Corrupt }
+    let .Some(ii) = s.table_index(fts_shadow_name(ft.name, "_idx")) else { fail Error.Corrupt }
+    let .Some(si) = s.table_index(fts_shadow_name(ft.name, "_docsize")) else { fail Error.Corrupt }
+    let .Some(ci) = s.table_index(fts_shadow_name(ft.name, "_config")) else { fail Error.Corrupt }
+    let td = s.tables[di]
+    let ti = s.tables[ii]
+    let ts = s.tables[si]
+    let tc = s.tables[ci]
+    let want_ds_cols: u64 = if ft.content is .ContentlessDelete { 3 } else { 2 }
+    if td.without_rowid || td.cols.len() != 2 || td.rowid_alias != .Some(0u32) || td.generated.len() != 0 { fail Error.Corrupt }
+    if ts.without_rowid || ts.cols.len() != want_ds_cols || ts.rowid_alias != .Some(0u32) || ts.generated.len() != 0 { fail Error.Corrupt }
+    if !ti.without_rowid || ti.cols.len() != 3 || ti.generated.len() != 0 { fail Error.Corrupt }
+    let .Some(icl) = ti.cluster else { fail Error.Corrupt }
+    if icl.terms.len() != 2 || icl.terms[0].column != 0u32 || icl.terms[1].column != 1u32 ||
+        icl.terms[0].desc || icl.terms[1].desc ||
+        !(icl.terms[0].coll is .Binary) || !(icl.terms[1].coll is .Binary) { fail Error.Corrupt }
+    if !tc.without_rowid || tc.cols.len() != 2 || tc.generated.len() != 0 { fail Error.Corrupt }
+    let .Some(ccl) = tc.cluster else { fail Error.Corrupt }
+    if ccl.terms.len() != 1 || ccl.terms[0].column != 0u32 ||
+        ccl.terms[0].desc || !(ccl.terms[0].coll is .Binary) { fail Error.Corrupt }
+    if ft.content is .Normal {
+        let .Some(ni) = s.table_index(fts_shadow_name(ft.name, "_content")) else { fail Error.Corrupt }
+        let tn = s.tables[ni]
+        if tn.without_rowid || tn.cols.len() != 1 + ft.cols.len() || tn.rowid_alias != .Some(0u32) || tn.generated.len() != 0 {
+            fail Error.Corrupt
+        }
+    }
+}
+
+/// Refuse writer admission when any FTS5 shadow table carries secondary indexes,
+/// triggers, CHECK/STRICT rules, or foreign-key references that direct `change_cell`
+/// shadow writes would bypass.
+priv fn fts_validate_write_catalog(cat: Catalog) fails { Error } {
+    if cat.schema.fts.len() == 0 { return }
+    for ti in 0..cat.schema.tables.len() {
+        if !fts_is_shadow(cat.schema, cat.schema.tables[ti].name) { continue }
+        if ti >= cat.tables.len() { fail Error.Corrupt }
+        let rules = cat.tables[ti]
+        if rules.secondaries.len() != 0 || rules.checks.len() != 0 || rules.strict.len() != 0 {
+            fail Error.Unsupported
+        }
+    }
+    if cat.objects is .Some(obj) {
+        for r in obj.references {
+            if r.owner.raw.to_u64() >= cat.schema.tables.len() { fail Error.Corrupt }
+            if fts_is_shadow(cat.schema, cat.schema.tables[r.owner.raw].name) ||
+                fts_is_shadow(cat.schema, r.parent_name) {
+                fail Error.Unsupported
+            }
+        }
+        for tr in obj.triggers {
+            if fts_is_shadow(cat.schema, tr.owner) { fail Error.Unsupported }
+        }
+    }
+}
+
+priv fn fts_shadow_indices(s: Schema, ft: FtsTable) -> (u64, u64, u64, u64) fails { Error } {
+    fts_validate_shadows(s, ft)?
+    let .Some(di) = s.table_index(fts_shadow_name(ft.name, "_data")) else { fail Error.Corrupt }
+    let .Some(ii) = s.table_index(fts_shadow_name(ft.name, "_idx")) else { fail Error.Corrupt }
+    let .Some(si) = s.table_index(fts_shadow_name(ft.name, "_docsize")) else { fail Error.Corrupt }
+    let .Some(ci) = s.table_index(fts_shadow_name(ft.name, "_config")) else { fail Error.Corrupt }
+    (di, ii, si, ci)
+}
+
+priv fn fts_open_shadows_cat(cat: Catalog, ft: FtsTable) -> FtsShadows fails { Error } {
+    let (di, ii, si, ci) = fts_shadow_indices(cat.schema, ft)?
+    if di >= cat.tables.len() || ii >= cat.tables.len() || si >= cat.tables.len() || ci >= cat.tables.len() {
+        fail Error.Corrupt
+    }
+    let content: Option<TreeSpec> = .None
+    let content_ti: Option<u64> = .None
+    if ft.content is .Normal {
+        let .Some(ni) = cat.schema.table_index(fts_shadow_name(ft.name, "_content")) else { fail Error.Corrupt }
+        if ni >= cat.tables.len() { fail Error.Corrupt }
+        content = .Some(cat.trees[cat.tables[ni].primary.raw].clone())
+        content_ti = .Some(ni)
+    }
+    FtsShadows {
+        data: cat.trees[cat.tables[di].primary.raw].clone(),
+        idx: cat.trees[cat.tables[ii].primary.raw].clone(),
+        docsize: cat.trees[cat.tables[si].primary.raw].clone(),
+        config: cat.trees[cat.tables[ci].primary.raw].clone(),
+        content,
+        data_ti: di, idx_ti: ii, docsize_ti: si, config_ti: ci, content_ti,
+    }
+}
+
+priv fn fts_open_shadows_read(p: Pager, s: Schema, ft: FtsTable) -> FtsShadows fails { Error } {
+    let (di, ii, si, ci) = fts_shadow_indices(s, ft)?
+    let td = s.tables[di]
+    let ti = s.tables[ii]
+    let ts = s.tables[si]
+    let tc = s.tables[ci]
+    let d_spec = reader_primary(td, TableId { raw: di.to_u32() }, TreeId { raw: 1u32 }, catalog_root(p, td.root)?)?
+    let i_spec = reader_primary(ti, TableId { raw: ii.to_u32() }, TreeId { raw: 2u32 }, catalog_root(p, ti.root)?)?
+    let s_spec = reader_primary(ts, TableId { raw: si.to_u32() }, TreeId { raw: 3u32 }, catalog_root(p, ts.root)?)?
+    let c_spec = reader_primary(tc, TableId { raw: ci.to_u32() }, TreeId { raw: 4u32 }, catalog_root(p, tc.root)?)?
+    let content: Option<TreeSpec> = .None
+    let content_ti: Option<u64> = .None
+    if ft.content is .Normal {
+        let .Some(ni) = s.table_index(fts_shadow_name(ft.name, "_content")) else { fail Error.Corrupt }
+        let tn = s.tables[ni]
+        content = .Some(reader_primary(tn, TableId { raw: ni.to_u32() }, TreeId { raw: 5u32 }, catalog_root(p, tn.root)?)?)
+        content_ti = .Some(ni)
+    }
+    FtsShadows {
+        data: d_spec, idx: i_spec, docsize: s_spec, config: c_spec, content,
+        data_ti: di, idx_ti: ii, docsize_ti: si, config_ti: ci, content_ti,
+    }
+}
+
+// ---- Low-level shadow B-tree helpers ------------------------------------------
+
+priv fn fts_get_blob(mut p: Pager, spec: TreeSpec, rowid: i64, mut d: Decode) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let .Some(pos) = seek(mut p, spec, mut c, .Rowid(rowid), .Lower, mut d)? else { return .None }
+    if place_rowid(mut p, spec, c, pos)? != rowid { return .None }
+    let data = payload_at(mut p, spec, c, pos)?
+    load_payload(mut p, .Current, data, mut d.bytes)?
+    rec_fill(d.bytes.view_of(), 2, mut d.left)?
+    let v = rec_val(d.bytes.view_of(), d.left, 1)?
+    let buf = Buf { row: d.bytes.view_of(), lits: b"", agg: b"" }
+    match v {
+        .Blob | .LitBlob | .Text | .LitText => .Some(own_bytes(val_bytes(v, buf))),
+        _ => fail Error.Corrupt,
+    }
+}
+
+priv fn fts_rowid_exists(mut p: Pager, spec: TreeSpec, rowid: i64, mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let .Some(pos) = seek(mut p, spec, mut c, .Rowid(rowid), .Lower, mut d)? else { return false }
+    place_rowid(mut p, spec, c, pos)? == rowid
+}
+
+priv fn fts_add_blob(mut p: Pager, spec: TreeSpec, rowid: i64, blob: [u8], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let vals: Vec<OwnedVal> = [.Null, .Blob(own_bytes(blob))]
+    let rec = std.bytes.Bytes.new()
+    put_record(vals.view_of(), rowid, [], mut rec)?
+    change_cell(mut p, spec, .Add(.Rowid(rowid), rec.view_of()), mut tmp)?
+}
+
+priv fn fts_put_blob(mut p: Pager, spec: TreeSpec, rowid: i64, blob: [u8], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let vals: Vec<OwnedVal> = [.Null, .Blob(own_bytes(blob))]
+    let rec = std.bytes.Bytes.new()
+    put_record(vals.view_of(), rowid, [], mut rec)?
+    let exists = fts_rowid_exists(mut p, spec, rowid, mut tmp.decode)?
+    if exists {
+        change_cell(mut p, spec, .Replace(.Rowid(rowid), rec.view_of()), mut tmp)?
+    } else {
+        change_cell(mut p, spec, .Add(.Rowid(rowid), rec.view_of()), mut tmp)?
+    }
+}
+
+priv fn fts_del_rowid(mut p: Pager, spec: TreeSpec, rowid: i64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if fts_rowid_exists(mut p, spec, rowid, mut tmp.decode)? {
+        change_cell(mut p, spec, .Remove(.Rowid(rowid)), mut tmp)?
+    }
+}
+
+priv fn fts_put_idx(mut p: Pager, spec: TreeSpec, segid: u64, term: [u8], pgno_enc: i64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let vals: Vec<OwnedVal> = [.Int(segid.to_i64()), .Blob(own_bytes(term)), .Int(pgno_enc)]
+    let rec = std.bytes.Bytes.new()
+    put_record(vals.view_of(), 0, [], mut rec)?
+    change_cell(mut p, spec, .Add(.Record(rec.view_of(), 2u32), rec.view_of()), mut tmp)?
+}
+
+priv fn fts_add_docsize_cd(mut p: Pager, spec: TreeSpec, rowid: i64, sz: [u8], origin: i64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let vals: Vec<OwnedVal> = [.Null, .Blob(own_bytes(sz)), .Int(origin)]
+    let rec = std.bytes.Bytes.new()
+    put_record(vals.view_of(), rowid, [], mut rec)?
+    change_cell(mut p, spec, .Add(.Rowid(rowid), rec.view_of()), mut tmp)?
+}
+
+priv fn fts_get_docsize_cd(mut p: Pager, spec: TreeSpec, rowid: i64, mut d: Decode) -> Option<(Vec<u8>, i64)> needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let .Some(pos) = seek(mut p, spec, mut c, .Rowid(rowid), .Lower, mut d)? else { return .None }
+    if place_rowid(mut p, spec, c, pos)? != rowid { return .None }
+    let data = payload_at(mut p, spec, c, pos)?
+    load_payload(mut p, .Current, data, mut d.bytes)?
+    rec_fill(d.bytes.view_of(), 3, mut d.left)?
+    let vs = rec_val(d.bytes.view_of(), d.left, 1)?
+    let vo = rec_val(d.bytes.view_of(), d.left, 2)?
+    let buf = Buf { row: d.bytes.view_of(), lits: b"", agg: b"" }
+    let sz: Vec<u8> = match vs {
+        .Blob | .LitBlob | .Text | .LitText => own_bytes(val_bytes(vs, buf)),
+        _ => fail Error.Corrupt,
+    }
+    let origin: i64 = match vo {
+        .Int(o) => o,
+        .Null => 0i64,
+        _ => fail Error.Corrupt,
+    }
+    .Some((move sz, origin))
+}
+
+priv fn fts_add_content_row(mut p: Pager, spec: TreeSpec, rowid: i64, vals: [OwnedVal], ncols: u64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let rec_vals: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
+    rec_vals.push(.Null)
+    let ci: u64 = 0
+    while ci < ncols {
+        if ci < vals.len { rec_vals.push(vals[ci].clone()) } else { rec_vals.push(.Null) }
+        ci += 1
+    }
+    let rec = std.bytes.Bytes.new()
+    put_record(rec_vals.view_of(), rowid, [], mut rec)?
+    change_cell(mut p, spec, .Add(.Rowid(rowid), rec.view_of()), mut tmp)?
+}
+
+priv fn fts_get_content_row(mut p: Pager, spec: TreeSpec, rowid: i64, ncols: u64, mut d: Decode) -> Option<Vec<OwnedVal>> needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let .Some(pos) = seek(mut p, spec, mut c, .Rowid(rowid), .Lower, mut d)? else { return .None }
+    if place_rowid(mut p, spec, c, pos)? != rowid { return .None }
+    let data = payload_at(mut p, spec, c, pos)?
+    load_payload(mut p, .Current, data, mut d.bytes)?
+    let decoded: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
+    decode_owned(d.bytes.view_of(), ncols + 2, mut decoded)?
+    if decoded.len() < ncols + 1 { fail Error.Corrupt }
+    let cols: Vec<OwnedVal> = Vec.with_capacity(ncols)
+    let ci: u64 = 0
+    while ci < ncols {
+        cols.push(decoded[ci + 1].clone())
+        ci += 1
+    }
+    .Some(move cols)
+}
+
+priv fn fts_del_data_range(mut p: Pager, spec: TreeSpec, lo: i64, hi: i64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    loop {
+        let c = open_cursor(p, spec, .Current, .Asc)
+        let .Some(pos) = seek(mut p, spec, mut c, .Rowid(lo), .Lower, mut tmp.decode)? else { break }
+        let rid = place_rowid(mut p, spec, c, pos)?
+        if rid < lo || rid >= hi { break }
+        change_cell(mut p, spec, .Remove(.Rowid(rid)), mut tmp)?
+    }
+}
+
+priv fn fts_del_seg_data(mut p: Pager, sh: FtsShadows, seg: FtsSeg, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let segid = seg.segid
+    fts_del_data_range(mut p, sh.data, (segid << 37u64).to_i64(), ((segid + 1) << 37u64).to_i64(), mut tmp)?
+    if seg.n_pg_tombstone > 0 {
+        fts_del_data_range(mut p, sh.data, fts_tomb_rowid(segid, 0), fts_tomb_rowid(segid, seg.n_pg_tombstone), mut tmp)?
+    }
+    let key_vals: Vec<OwnedVal> = [.Int(segid.to_i64())]
+    let kbuf = std.bytes.Bytes.new()
+    put_record(key_vals.view_of(), 0, [], mut kbuf)?
+    loop {
+        let c = open_cursor(p, sh.idx, .Current, .Asc)
+        let .Some(pos) = seek(mut p, sh.idx, mut c, .Record(kbuf.view_of(), 1u32), .Lower, mut tmp.decode)? else { break }
+        let data = payload_at(mut p, sh.idx, c, pos)?
+        load_payload(mut p, .Current, data, mut tmp.decode.bytes)?
+        rec_fill(tmp.decode.bytes.view_of(), 3, mut tmp.decode.left)?
+        let sv = rec_val(tmp.decode.bytes.view_of(), tmp.decode.left, 0)?
+        let .Int(got) = sv else { break }
+        if got != segid.to_i64() { break }
+        let raw = own_bytes(tmp.decode.bytes.view_of())
+        change_cell(mut p, sh.idx, .Remove(.Record(raw.view_of(), 2u32)), mut tmp)?
+    }
+}
+
+/// Write initial FTS5 v4 metadata rows into freshly created shadow tables.
+priv fn fts_init_rows(mut p: Pager, cat: Catalog, ft: FtsTable, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let sh = fts_open_shadows_cat(cat, ft)?
+    fts_put_blob(mut p, sh.data, FTS_AVG_ROWID, b"", mut tmp)?
+    if ft.content is .ContentlessDelete {
+        let empty_v2: [u8; 11] = [0u8, 0u8, 0u8, 0u8, 0xffu8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        fts_put_blob(mut p, sh.data, FTS_STRUCT_ROWID, empty_v2, mut tmp)?
+    } else {
+        let empty_struct: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        fts_put_blob(mut p, sh.data, FTS_STRUCT_ROWID, empty_struct, mut tmp)?
+    }
+    let cfg_vals: Vec<OwnedVal> = [ss_text("version"), .Int(FTS_VERSION)]
+    let rec = std.bytes.Bytes.new()
+    put_record(cfg_vals.view_of(), 0, [], mut rec)?
+    change_cell(mut p, sh.config, .Add(.Record(rec.view_of(), 1u32), rec.view_of()), mut tmp)?
+}

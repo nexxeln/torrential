@@ -1,0 +1,715 @@
+/// Mutation-side table-node header checks, leaf and root lookup caches (`tr_lc_*`, `tr_rt_*`),
+/// rowid lookup (`tr_rowid_hit`, `tr_rowid_lookup`), and key descent (`tr_find`) for `tree.blood`.
+namespace bsqlite;
+
+// ---- mutation ----------------------------------------------------------------
+
+/// One frame per level. Rowid comparisons never follow overflow, so
+/// the branch decision and exact landing can use the same borrowed page.
+priv fn tr_rowid_path(mut p: Pager, spec: TreeSpec, target: i64, mut path: Vec<Step>) -> Option<Payload> needs { std.sys.Fs } fails { Error } {
+    let (hit, _, _) = tr_rowid_hit(mut p, spec, target, mut path)?
+    match hit { .Some((data, _)) => .Some(data), .None => .None }
+}
+
+/// Checked table-node header (`TableLeaf` or `TableBranch`) for `tr_rowid_hit` / `tr_rowid_lookup`.
+@inline
+priv fn tr_table_head(page: [u8], id: PageId, g: Geometry, spec: TreeSpec) -> Node fails { Error } {
+    let u = g.usable
+    if u > page.len { fail Error.Corrupt }
+    let h = if id.raw == 1 { DB_HEADER_LEN } else { 0u64 }
+    if h + 8 > u { fail Error.Corrupt }
+    let mark = page[h]
+    let (kind, first): (NodeKind, u64) = if mark == PAGE_LEAF_TABLE { (.TableLeaf, h + 8) }
+        else if mark == PAGE_INTERIOR_TABLE { (.TableBranch, h + 12) }
+        else { fail Error.Corrupt }
+    let count = std.bytes.load_u16_be(page, h + 3).to_u64()
+    let start = std.bytes.load_u16_be(page, h + 5).to_u64()
+    let content = if start == 0 {
+        if u != MAX_PAGE_SIZE { fail Error.Corrupt }
+        MAX_PAGE_SIZE
+    } else { start }
+    if content > u || first + count * 2 > content || count * 4 > u - content { fail Error.Corrupt }
+    let block = std.bytes.load_u16_be(page, h + 1).to_u64()
+    if page[h + 7] > 60 || (block != 0 && (block <= content || block + 4 > u)) { fail Error.Corrupt }
+    if count == 0 {
+        let site: NodeSite = if spec.root == id { .Root(id) } else { .Child }
+        if !count_ok(site, kind, 0) || ((kind is .TableBranch) && !(spec.kind is .Schema)) { fail Error.Corrupt }
+    }
+    let right: Option<PageId> = if kind is .TableLeaf { .None } else {
+        if h + 12 > u { fail Error.Corrupt }
+        .Some(node_page_ref(g, id, std.bytes.load_u32_be(page, h + 8))?)
+    }
+    Node { kind, first: first.to_u32(), count: count.to_u32(), content: content.to_u32(), right, free_bytes: 0 }
+}
+
+/// Out-of-line landing cell check for `tr_rowid_hit` when a leaf cell overflows or is malformed.
+priv fn tr_leaf_cell_slow(bytes: [u8], id: PageId, g: Geometry, n: Node, i: u32, target: i64) -> Option<(Payload, LocalCell)> fails { Error } {
+    let (cell, data) = tr_cell_fast(bytes, id, g, n, i)?
+    match cell.rowid {
+        .Some(r) => if r != target { return .None },
+        .None => return .None,
+    }
+    let .Some(payload) = data else { fail Error.Corrupt }
+    .Some((payload, cell))
+}
+
+@inline
+priv fn tr_maybe_materialize(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.edits.live is .Some(lv) && lv.extent is .Virtual { materialize_first(mut p)? }
+}
+
+/// Cold path when the editing epoch changes or `tmp.lc_entries` is uninitialized.
+priv fn tr_lc_sync_slow(p: Pager, mut tmp: TreeWork) {
+    if tmp.lc_gen == std.u32.MAX {
+        tmp.lc_entries.clear()
+        tmp.lc_gen = 1
+    } else {
+        tmp.lc_gen += 1
+    }
+    tmp.rt_gen = 0
+    tmp.rt2_gen = 0
+    tmp.ir_gen = 0
+    tmp.lc_snap = p.snap.id
+    tmp.lc_lease = p.lease.id
+    tmp.lc_schema = p.schema_epoch
+    tmp.lc_levels = p.edits.levels.len()
+    tmp.lc_mutation = p.mutation
+}
+
+/// Ensure `tmp.lc_entries` is scoped to the current editing mutation epoch.
+@inline
+priv fn tr_lc_sync(p: Pager, mut tmp: TreeWork) {
+    if tmp.lc_gen != 0 && tmp.lc_mutation == p.mutation && tmp.lc_snap == p.snap.id &&
+       tmp.lc_lease == p.lease.id && tmp.lc_schema == p.schema_epoch &&
+       tmp.lc_levels == p.edits.levels.len() && tmp.lc_entries.len() == LC_SLOTS {
+        return
+    }
+    tr_lc_sync_slow(p, mut tmp)
+}
+
+/// Cold path on a `LeafCache` miss: fetches `id` and records its slot/version stamps.
+priv fn tr_lc_miss(mut p: Pager, id: PageId, idx: u64, mut tmp: TreeWork) -> u32 needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, id, .Current, .Seek)?
+    if !p.fast_paths { return t.slot.raw }
+    if tmp.lc_entries.len() == 0 {
+        let blank = LeafCache { page: 0, gen: 0, slot: 0, free_bytes: LC_NO_FREE, incarnation: 0, content: 0 }
+        tmp.lc_entries.reserve(LC_SLOTS)
+        for _ in 0..LC_SLOTS { tmp.lc_entries.push(blank) }
+    }
+    tmp.lc_entries[idx] = LeafCache {
+        page: id.raw, gen: tmp.lc_gen, slot: t.slot.raw,
+        free_bytes: LC_NO_FREE, incarnation: t.incarnation.raw, content: t.content.raw,
+    }
+    t.slot.raw
+}
+
+/// Fetch `id`'s validated frame slot through `tmp`'s editing-epoch cache without copying `Ticket`.
+/// Sets `out_free` to the exact free-byte count when cached, or `LC_NO_FREE` otherwise.
+@inline
+priv fn tr_lc_slot(mut p: Pager, id: PageId, mut tmp: TreeWork, mut out_free: u32) -> u32 needs { std.sys.Fs } fails { Error } {
+    out_free = LC_NO_FREE
+    let idx = (id.raw & LC_MASK).to_u64()
+    if p.fast_paths && tmp.lc_gen != 0 && tmp.lc_entries.len() == LC_SLOTS {
+        let e = tmp.lc_entries[idx]
+        if e.gen == tmp.lc_gen && e.page == id.raw {
+            let sraw = e.slot
+            if sraw.to_u64() < p.pool.frames.len() {
+                if p.pool.frames[sraw] is .Some(f) {
+                    if f.incarnation.raw == e.incarnation && f.content.raw == e.content && f.tag.page.raw == id.raw {
+                        count_request(mut p)?
+                        if frame_needs_touch(f.heat, .Seek) { touch_frame_slow(mut p.pool, FrameId { raw: sraw }, .Seek) }
+                        out_free = e.free_bytes
+                        return sraw
+                    }
+                }
+            }
+        }
+    }
+    tr_lc_miss(mut p, id, idx, mut tmp)?
+}
+
+/// Record the new ticket (and optional exact free-byte count) after a local edit of `leaf`.
+@inline
+priv fn tr_lc_update(mut tmp: TreeWork, leaf: PageId, ticket: Ticket, free_valid: bool, free_bytes: u32, mutation: Epoch) {
+    if tmp.lc_entries.len() == LC_SLOTS && tmp.lc_gen != 0 {
+        let idx = (leaf.raw & LC_MASK).to_u64()
+        let fb = if free_valid { free_bytes } else { LC_NO_FREE }
+        tmp.lc_entries[idx] = LeafCache {
+            page: leaf.raw, gen: tmp.lc_gen, slot: ticket.slot.raw,
+            free_bytes: fb, incarnation: ticket.incarnation.raw, content: ticket.content.raw,
+        }
+        if leaf.raw == tmp.rt_root && tmp.rt_content != ticket.content.raw { tmp.rt_gen = 0 }
+        if leaf.raw == tmp.rt2_root && tmp.rt2_content != ticket.content.raw { tmp.rt2_gen = 0 }
+        if leaf.raw == tmp.ir_root && tmp.ir_content != ticket.content.raw { tmp.ir_gen = 0 }
+        tmp.lc_mutation = mutation
+    }
+}
+
+/// Invalidate just `leaf`'s cache slot while advancing the epoch after a local edit.
+@inline
+priv fn tr_lc_drop(mut tmp: TreeWork, leaf: PageId, mutation: Epoch) {
+    if tmp.lc_entries.len() == LC_SLOTS && tmp.lc_gen != 0 {
+        let idx = (leaf.raw & LC_MASK).to_u64()
+        if tmp.lc_entries[idx].page == leaf.raw { tmp.lc_entries[idx].gen = 0 }
+        if leaf.raw == tmp.rt_root { tmp.rt_gen = 0 }
+        if leaf.raw == tmp.rt2_root { tmp.rt2_gen = 0 }
+        if leaf.raw == tmp.ir_root { tmp.ir_gen = 0 }
+        tmp.lc_mutation = mutation
+    }
+}
+
+/// Construct a `Ticket` from an already-validated live frame slot.
+@inline(always)
+priv fn tr_slot_ticket(pool: BufferPool, slot: u32) -> Ticket fails { Error } {
+    let .Some(f) = pool.frames[slot] else { fail Error.Corrupt }
+    ticket_for(FrameId { raw: slot }, f)
+}
+
+/// Cold fill of `tmp`'s flat root-branch separator cache (only on proven `.Key` probes).
+/// Leaves `rt_gen = 0` on any anomaly so the regular descent reports the exact error.
+priv fn tr_rt_fill(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, gen: u32, mut tmp: TreeWork) {
+    if gen == 0 || n.count == 0 || n.count > RT_MAX_KEYS { return }
+    let .Some(right) = n.right else { return }
+    let .Some(f) = p.pool.frames[slot] else { return }
+    if f.tag.page.raw != id.raw { return }
+    let (inc, content) = (f.incarnation.raw, f.content.raw)
+    let page = slot_bytes(p.pool, FrameId { raw: slot })
+    let u = g.usable
+    if u > page.len { return }
+    let bytes = page[0..u]
+    let (first, cstart, count) = (n.first.to_u64(), n.content.to_u64(), n.count.to_u64())
+    if first + count * 2 > cstart || cstart > u { return }
+    tmp.rt_gen = 0
+    tmp.rt_keys.clear()
+    tmp.rt_kids.clear()
+    let prev = 0i64
+    for k in 0..count {
+        let at = first + 2 * k
+        let off = (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+        if off < cstart || off + 4 > u { tmp.rt_keys.clear(); tmp.rt_kids.clear(); return }
+        let raw_child = std.bytes.load_u32_be(bytes, off)
+        let .Ok(pid) = try node_page_ref(g, id, raw_child) else { tmp.rt_keys.clear(); tmp.rt_kids.clear(); return }
+        let child = pid.raw
+        let (raw_key, end) = page_varint(bytes, off + 4)
+        if end == 0 { tmp.rt_keys.clear(); tmp.rt_kids.clear(); return }
+        let key = raw_key.to_i64()
+        if k != 0 && key <= prev { tmp.rt_keys.clear(); tmp.rt_kids.clear(); return }
+        prev = key
+        tmp.rt_keys.push(key)
+        tmp.rt_kids.push(child)
+    }
+    tmp.rt_root = id.raw
+    tmp.rt_slot = slot
+    tmp.rt_right = right.raw
+    tmp.rt_inc = inc
+    tmp.rt_content = content
+    tmp.rt_gen = gen
+}
+
+/// First slot in strictly increasing `keys` whose value is `>= target`, or `keys.len`.
+@inline
+@overflow(wrap)
+priv fn tr_rt_search(keys: [i64], target: i64) -> u32 {
+    let n = keys.len
+    if n == 0 { return 0 }
+    let low = keys[0]
+    if target <= low { return 0 }
+    let high = keys[n - 1]
+    if target > high { return n.to_u32() }
+    let (lo, hi) = (1u64, n - 1)
+    if n >= 8 && high > low {
+        let width = high.to_u64().wrapping_sub(low.to_u64())
+        if width > 0 && width <= 0xffff_ffff && n <= 0xffff_ffff {
+            let delta = target.to_u64().wrapping_sub(low.to_u64())
+            let i = 1 + (delta - 1) * (n - 1) / width
+            if i >= 1 && i < n {
+                if keys[i] < target { lo = i + 1 }
+                else if keys[i - 1] < target { return i.to_u32() }
+                else { hi = i - 1 }
+            }
+        }
+    }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if keys[mid] < target { lo = mid + 1 } else { hi = mid }
+    }
+    lo.to_u32()
+}
+
+priv const IR_MAX_BYTES: u64 = 16384u64
+
+@inline @overflow(wrap)
+priv fn tr_ir_prefix8(s: [u8]) -> u64 {
+    let n = s.len()
+    if n >= 8u64 { return std.bytes.load_u64_be(s, 0u64) }
+    let v = 0u64
+    let i = 0u64
+    while i < n {
+        v |= s[i].to_u64() << (56u64 - (i << 3u64))
+        i += 1u64
+    }
+    v
+}
+
+@cold
+priv fn tr_ir_fill_leaf1(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, max_local: u64,
+                         lock_pg: u32, flags: u8, gen: u32, is_text: bool, mut tmp: TreeWork) {
+    if gen == 0u32 || n.count == 0u32 || n.count > RT_MAX_KEYS || (flags != 0u8 && flags != 2u8) { return }
+    let .Some(right) = n.right else { return }
+    let .Some(f) = p.pool.frames[slot] else { return }
+    if f.tag.page.raw != id.raw { return }
+    let (inc, content) = (f.incarnation.raw, f.content.raw)
+    let page = slot_bytes(p.pool, FrameId { raw: slot })
+    let u = g.usable
+    if u > page.len { return }
+    let bytes = page[0..u]
+    let (first, cstart, count) = (n.first.to_u64(), n.content.to_u64(), n.count.to_u64())
+    if first + count * 2 > cstart || cstart > u { return }
+    tmp.ir_gen = 0u32
+    tmp.ir_keys.clear()
+    tmp.ir_kids.clear()
+    if is_text {
+        tmp.ir_offs.clear()
+        tmp.ir_bytes.clear()
+        tmp.ir_offs.push(0u32)
+    }
+    let desc = flags == 2u8
+    let prev = 0i64
+    let (prev_off, prev_len) = (0u64, 0u64)
+    let ok = for k in 0..count {
+        let off = std.bytes.load_u16_be(bytes, first + 2 * k).to_u64()
+        if off < cstart || off + 5 > u { break false }
+        let ch = std.bytes.load_u32_be(bytes, off)
+        if ch <= 1u32 || ch == id.raw || ch == lock_pg || ch.to_u64() > MAX_DB_PAGES { break false }
+        let (total, body) = if bytes[off + 4] < 0x80u8 { (bytes[off + 4].to_u64(), off + 5) } else { page_varint(bytes, off + 4) }
+        if body == 0 || body > u || total < 2 || total > max_local || total > u - body { break false }
+        let hb = bytes[body]
+        if hb < 2u8 || hb >= 0x80u8 || hb.to_u64() > total { break false }
+        let hlen = hb.to_u64()
+        let s0 = bytes[body + 1].to_u64()
+        if !is_text {
+            if s0 == 0 || s0 > 9 || s0 == 7 { break false }
+            let w0 = (0x0088_6432_10u64 >> (s0 << 2)) & 0xf
+            if w0 > total - hlen || !kp_tail_fast(bytes, body, hlen, hlen + w0, total) { break false }
+            let key = page_int_inline(bytes, body + hlen, s0.to_u8(), w0)
+            if k != 0 && ((desc && key >= prev) || (!desc && key <= prev)) { break false }
+            prev = key
+            tmp.ir_keys.push(key)
+        } else {
+            if s0 < 13 || s0 >= 0x80 || (s0 & 1) == 0 { break false }
+            let w0 = (s0 - 13) >> 1
+            if w0 > total - hlen || !kp_tail_fast(bytes, body, hlen, hlen + w0, total) { break false }
+            let cur = bytes[(body + hlen)..(body + hlen + w0)]
+            if k != 0 {
+                let ord = std.slice.cmp<u8>(cur, bytes[prev_off..(prev_off + prev_len)])
+                if if desc { !(ord is .Less) } else { !(ord is .Greater) } { break false }
+            }
+            if w0 > IR_MAX_BYTES - tmp.ir_bytes.len() { break false }
+            tmp.ir_keys.push(tr_ir_prefix8(cur).to_i64())
+            if w0 != 0 {
+                let dst = tmp.ir_bytes.len()
+                tmp.ir_bytes.resize(dst + w0, 0u8)
+                tmp.ir_bytes.copy_from_slice(dst, cur, 0u64, w0)
+            }
+            tmp.ir_offs.push(tmp.ir_bytes.len().to_u32())
+            prev_off = body + hlen
+            prev_len = w0
+        }
+        tmp.ir_kids.push(ch)
+    } else { true }
+    if !ok { tmp.ir_keys.clear(); tmp.ir_kids.clear(); return }
+    tmp.ir_root = id.raw; tmp.ir_slot = slot; tmp.ir_right = right.raw
+    tmp.ir_inc = inc; tmp.ir_content = content; tmp.ir_flags = flags
+    tmp.ir_kind = if is_text { 2u8 } else { 1u8 }
+    tmp.ir_gen = gen
+}
+
+@cold
+priv fn tr_ir_fill_int1(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, max_local: u64,
+                   lock_pg: u32, flags: u8, gen: u32, mut tmp: TreeWork) {
+    tr_ir_fill_leaf1(p, id, slot, g, n, max_local, lock_pg, flags, gen, false, mut tmp)
+}
+
+@cold
+priv fn tr_ir_fill_text1(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, max_local: u64,
+                    lock_pg: u32, flags: u8, gen: u32, mut tmp: TreeWork) {
+    tr_ir_fill_leaf1(p, id, slot, g, n, max_local, lock_pg, flags, gen, true, mut tmp)
+}
+
+/// Resolve the refreshed ticket for `(slot, tag, inc)` immediately after `patch_page`.
+@inline
+priv fn tr_ticket_after_patch(p: Pager, slot: FrameId, tag: Tag, inc: Epoch) -> Option<Ticket> {
+    if slot.raw.to_u64() >= p.pool.frames.len() { return .None }
+    let .Some(f) = p.pool.frames[slot.raw] else { return .None }
+    if f.incarnation.raw == inc.raw && tr_tag_eq(f.tag, tag) { .Some(ticket_for(slot, f)) } else { .None }
+}
+
+/// Cold fetch path for `tr_rowid_hit` when the hoisted editing memo misses.
+priv fn tr_hit_fetch_miss(mut p: Pager, id: PageId, mut memo_gen: u64, mut memo_mask: u64, mut memo_ext: u64) -> u32 needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, id, .Current, .Seek)?
+    let n = p.memo.pages.len()
+    if p.fast_paths && (p.phase is .Editing) && p.edits.heads.count != 0 &&
+       p.memo.edit_gen != 0 && n != 0 && p.memo.edit_snap.raw == p.snap.id.raw {
+        if p.edits.live is .Some(live) {
+            memo_gen = p.memo.edit_gen
+            memo_mask = n - 1
+            memo_ext = extent_pages(live)
+        } else {
+            memo_gen = 0
+        }
+    } else {
+        memo_gen = 0
+    }
+    t.slot.raw
+}
+
+/// Validate pool geometry, table tree kind and root page id before rowid descent.
+@inline
+priv fn tr_table_geometry(p: Pager, spec: TreeSpec) -> Geometry fails { Error } {
+    let ps = p.pool.geometry.size
+    let u = p.pool.geometry.usable
+    if ps < MIN_PAGE_SIZE || ps > MAX_PAGE_SIZE || (ps & (ps - 1)) != 0 ||
+       u < MIN_USABLE_SIZE || u > ps || ps - u > 255 || !node_table_tree(spec.kind) {
+        fail Error.Corrupt
+    }
+    let g = Geometry { size: ps, usable: u }
+    let _ = page_id(g, spec.root.raw.to_u64(), MAX_DB_PAGES)?
+    g
+}
+
+@inline
+priv fn tr_cell_off(bytes: [u8], n: Node, i: u32, u: u64) -> u64 fails { Error } {
+    let off = std.bytes.load_u16_be(bytes, n.first.to_u64() + 2 * i.to_u64()).to_u64()
+    if off < n.content.to_u64() || off >= u { fail Error.Corrupt }
+    off
+}
+
+@inline
+priv fn tr_branch_child(bytes: [u8], id: PageId, g: Geometry, off: u64, probe: Probe) -> PageId fails { Error } {
+    if off + 4 > g.usable { fail Error.Corrupt }
+    if probe is .Cell {
+        let (_, next) = page_varint(bytes, off + 4)
+        if next == 0 { fail Error.Corrupt }
+    }
+    node_page_ref(g, id, std.bytes.load_u32_be(bytes, off))?
+}
+
+@inline
+priv fn tr_land_leaf(bytes: [u8], id: PageId, g: Geometry, n: Node, i: u32, off: u64, max_local: u64, target: i64) -> Option<(Payload, LocalCell)> fails { Error } {
+    let (total, p1) = page_varint(bytes, off)
+    if p1 != 0 && total != 0 && total <= max_local {
+        let (key, body) = page_varint(bytes, p1)
+        if body != 0 {
+            let stop = body + total
+            let end = if off + 4 > stop { off + 4 } else { stop }
+            if end <= g.usable {
+                let rowid = key.to_i64()
+                if rowid != target { return .None }
+                let payload = Payload { page: id, off: body.to_u32(), total, local: total.to_u32(), first: .None }
+                let cell = LocalCell { begin: off.to_u32(), end: end.to_u32(), left: .None, rowid: .Some(rowid) }
+                return .Some((payload, cell))
+            }
+        }
+    }
+    tr_leaf_cell_slow(bytes, id, g, n, i, target)?
+}
+
+/// Snapshot the hoisted editing-memo lookup parameters when active.
+@inline
+priv fn tr_memo_params(p: Pager) -> (u64, u64, u64) {
+    if p.fast_paths && (p.phase is .Editing) && p.edits.heads.count != 0 &&
+       p.memo.edit_gen != 0 && p.memo.edit_snap.raw == p.snap.id.raw {
+        let n = p.memo.pages.len()
+        if n != 0 {
+            if p.edits.live is .Some(live) {
+                return (p.memo.edit_gen, n - 1, extent_pages(live))
+            }
+        }
+    }
+    (0u64, 0u64, 0u64)
+}
+
+/// Resolve `id`'s frame slot via the hoisted editing memo, falling back to `fetch`.
+@inline
+priv fn tr_memo_slot(mut p: Pager, id: PageId, mut memo_gen: u64, mut memo_mask: u64, mut memo_ext: u64) -> u32 needs { std.sys.Fs } fails { Error } {
+    let pr = id.raw
+    if memo_gen != 0 && pr != 0 && pr.to_u64() <= memo_ext {
+        let m = p.memo.pages[pr.to_u64() & memo_mask]
+        if m.gen == memo_gen && m.page == pr {
+            let ms = m.slot
+            if ms.to_u64() < p.pool.frames.len() {
+                if p.pool.frames[ms] is .Some(f) {
+                    if f.incarnation.raw == m.incarnation.raw && f.tag.page.raw == pr {
+                        count_request(mut p)?
+                        if frame_needs_touch(f.heat, .Seek) { touch_frame_slow(mut p.pool, FrameId { raw: ms }, .Seek) }
+                        return ms
+                    }
+                }
+            }
+        }
+    }
+    tr_hit_fetch_miss(mut p, id, mut memo_gen, mut memo_mask, mut memo_ext)?
+}
+
+/// Largest rowid in a table tree without allocating a cursor or overwriting `TreeWork.path`.
+/// Returns `.None` when the root leaf is empty.
+priv fn tr_max_rowid(mut p: Pager, spec: TreeSpec) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let g = tr_table_geometry(p, spec)?
+    let u = g.usable
+    let probe = tr_probe(p)
+    let id = spec.root
+    let depth = 0u64
+    let (memo_gen, memo_mask, memo_ext) = tr_memo_params(p)
+    loop {
+        if depth >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+        depth += 1
+        let slot = tr_memo_slot(mut p, id, mut memo_gen, mut memo_mask, mut memo_ext)?
+        let page = slot_bytes(p.pool, FrameId { raw: slot })
+        let n = tr_table_head(page, id, g, spec)?
+        if n.kind is .TableBranch {
+            let .Some(right) = n.right else { fail Error.Corrupt }
+            id = right
+            continue
+        }
+        if n.count == 0 {
+            if depth != 1 { fail Error.Corrupt }
+            return .None
+        }
+        let bytes = page[0..u]
+        let last = n.count - 1
+        if probe is .Key {
+            let ok = true
+            let k = tr_leaf_key(bytes, n.first.to_u64(), n.content.to_u64(), last, mut ok)
+            if ok { return .Some(k) }
+            fail Error.Corrupt
+        }
+        let (cell, _) = tr_cell_fast(bytes, id, g, n, last)?
+        let .Some(r) = cell.rowid else { fail Error.Corrupt }
+        return .Some(r)
+    }
+}
+
+/// Whether `spec.order[0..terms]` addresses sequential physical record fields `0..terms`.
+@inline
+priv fn tr_order_is_prefix(spec: TreeSpec, terms: u32) -> bool {
+    let n = terms.to_u64()
+    if n == 0 || n > spec.order.len() || n > spec.slots.len() { return false }
+    for i in 0..n {
+        if spec.order[i].field.to_u64() != i { return false }
+    }
+    true
+}
+
+/// tr_rowid_path that also returns the landing cell, leaf header and ticket,
+/// live until the pager next changes.
+@inline
+priv fn tr_rowid_hit(mut p: Pager, spec: TreeSpec, target: i64, mut path: Vec<Step>) -> (Option<(Payload, LocalCell)>, Node, Ticket) needs { std.sys.Fs } fails { Error } {
+    if path.len() != 0 { path.clear() }
+    let id = spec.root
+    let g = tr_table_geometry(p, spec)?
+    let u = g.usable
+    let max_local = u - 35
+    let probe = tr_probe(p)
+    let (memo_gen, memo_mask, memo_ext) = tr_memo_params(p)
+    loop {
+        if path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+        let slot = tr_memo_slot(mut p, id, mut memo_gen, mut memo_mask, mut memo_ext)?
+        let page = slot_bytes(p.pool, FrameId { raw: slot })
+        let n = tr_table_head(page, id, g, spec)?
+        let i = tr_rowid_slot(page, id, g, n, target, false, probe)?
+        path.push(Step { page: id, child: i })
+        if i == n.count {
+            let .Some(right) = n.right else { return (.None, n, tr_slot_ticket(p.pool, slot)?) }
+            id = right
+            continue
+        }
+        let bytes = page[0..u]
+        let off = tr_cell_off(bytes, n, i, u)?
+        if n.kind is .TableBranch {
+            id = tr_branch_child(bytes, id, g, off, probe)?
+            continue
+        }
+        let landed = tr_land_leaf(bytes, id, g, n, i, off, max_local, target)?
+        return (landed, n, tr_slot_ticket(p.pool, slot)?)
+    }
+}
+
+/// Advance one cached root-branch step when `tmp` holds a live separator cache.
+/// Pushes the taken branch onto `tmp.path` and returns the child page, or `id`
+/// unchanged on any cache miss.
+@inline
+priv fn tr_rt_step(mut p: Pager, id: PageId, target: i64, probe: Probe, mut tmp: TreeWork) -> PageId fails { Error } {
+    if p.fast_paths && (probe is .Key) && tmp.rt_gen != 0 && tmp.rt_gen == tmp.lc_gen && tmp.rt_root == id.raw {
+        let rs = tmp.rt_slot
+        if rs.to_u64() < p.pool.frames.len() {
+            if p.pool.frames[rs] is .Some(rf) {
+                if rf.incarnation.raw == tmp.rt_inc && rf.content.raw == tmp.rt_content && rf.tag.page.raw == id.raw {
+                    count_request(mut p)?
+                    if frame_needs_touch(rf.heat, .Seek) { touch_frame_slow(mut p.pool, FrameId { raw: rs }, .Seek) }
+                    let ci = tr_rt_search(tmp.rt_keys.view_of(), target)
+                    tmp.path.push(Step { page: id, child: ci })
+                    let next_raw = if ci.to_u64() == tmp.rt_keys.len() { tmp.rt_right } else { tmp.rt_kids[ci] }
+                    return PageId { raw: next_raw }
+                }
+            }
+        }
+    }
+    id
+}
+
+/// Fill `tmp`'s root-branch cache when a root-level table branch is small enough.
+@inline
+priv fn tr_rt_maybe_fill(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, depth: u32, probe: Probe, mut tmp: TreeWork) {
+    if p.fast_paths && depth == 0 && (probe is .Key) && (n.kind is .TableBranch) && n.count <= RT_MAX_KEYS {
+        tr_rt_fill(p, id, slot, g, n, tmp.lc_gen, mut tmp)
+    }
+}
+
+/// Cached rowid lookup into `out` for fast_update / fast_delete, returning the landing ticket.
+/// Caller must hold an open `.Editing` transaction.
+priv fn tr_rowid_lookup(mut p: Pager, spec: TreeSpec, target: i64, mut tmp: TreeWork, mut out: RowidHit) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
+    if tmp.path.len() != 0 { tmp.path.clear() }
+    let g = tr_table_geometry(p, spec)?
+    let u = g.usable
+    if p.fast_paths { tr_lc_sync(p, mut tmp) }
+    let max_local = u - 35
+    let probe = tr_probe(p)
+    let id = tr_rt_step(mut p, spec.root, target, probe, mut tmp)?
+    let free_bytes = LC_NO_FREE
+    loop {
+        if tmp.path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+        let slot = tr_lc_slot(mut p, id, mut tmp, mut free_bytes)?
+        let page = slot_bytes(p.pool, FrameId { raw: slot })
+        let n = tr_table_head(page, id, g, spec)?
+        let i = tr_rowid_slot(page, id, g, n, target, false, probe)?
+        let depth = tmp.path.len().to_u32()
+        tmp.path.push(Step { page: id, child: i })
+        if i == n.count {
+            let .Some(right) = n.right else { return .None }
+            tr_rt_maybe_fill(p, id, slot, g, n, depth, probe, mut tmp)
+            id = right
+            continue
+        }
+        let bytes = page[0..u]
+        let off = tr_cell_off(bytes, n, i, u)?
+        if n.kind is .TableBranch {
+            let cid = tr_branch_child(bytes, id, g, off, probe)?
+            tr_rt_maybe_fill(p, id, slot, g, n, depth, probe, mut tmp)
+            id = cid
+            continue
+        }
+        let .Some((payload, cell)) = tr_land_leaf(bytes, id, g, n, i, off, max_local, target)? else { return .None }
+        let hf = free_bytes != LC_NO_FREE
+        out.has_overflow = payload.first is .Some
+        out.has_free = hf
+        out.free_bytes = if hf { free_bytes } else { 0u32 }
+        out.off = payload.off
+        out.total = payload.total
+        out.begin = cell.begin
+        out.end = cell.end
+        out.leaf = id
+        out.slot = i
+        out.depth = depth
+        out.node = n
+        return .Some(tr_slot_ticket(p.pool, slot)?)
+    }
+}
+
+/// Cached `tr_rowid_hit` reusing `tmp`'s editing-epoch leaf and root-branch caches.
+/// Caller must hold an open `.Editing` transaction and call `tr_lc_update`/`tr_lc_drop`
+/// after any local edit that preserves other cached pages.
+priv fn tr_rowid_hit_cached(mut p: Pager, spec: TreeSpec, target: i64, mut tmp: TreeWork) -> (Option<(Payload, LocalCell)>, Node, Ticket) needs { std.sys.Fs } fails { Error } {
+    if tmp.path.len() != 0 { tmp.path.clear() }
+    let g = tr_table_geometry(p, spec)?
+    let u = g.usable
+    let max_local = u - 35
+    let probe = tr_probe(p)
+    let id = if p.fast_paths {
+        tr_lc_sync(p, mut tmp)
+        tr_rt_step(mut p, spec.root, target, probe, mut tmp)?
+    } else {
+        spec.root
+    }
+    let free_bytes = LC_NO_FREE
+    loop {
+        if tmp.path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+        let slot = tr_lc_slot(mut p, id, mut tmp, mut free_bytes)?
+        let page = slot_bytes(p.pool, FrameId { raw: slot })
+        let n = tr_table_head(page, id, g, spec)?
+        let i = tr_rowid_slot(page, id, g, n, target, false, probe)?
+        let depth = tmp.path.len().to_u32()
+        tmp.path.push(Step { page: id, child: i })
+        if i == n.count {
+            let .Some(right) = n.right else { return (.None, n, tr_slot_ticket(p.pool, slot)?) }
+            tr_rt_maybe_fill(p, id, slot, g, n, depth, probe, mut tmp)
+            id = right
+            continue
+        }
+        let bytes = page[0..u]
+        let off = tr_cell_off(bytes, n, i, u)?
+        if n.kind is .TableBranch {
+            let cid = tr_branch_child(bytes, id, g, off, probe)?
+            tr_rt_maybe_fill(p, id, slot, g, n, depth, probe, mut tmp)
+            id = cid
+            continue
+        }
+        let landed = tr_land_leaf(bytes, id, g, n, i, off, max_local, target)?
+        return (landed, n, tr_slot_ticket(p.pool, slot)?)
+    }
+}
+
+/// Descend for a full physical record key, returning whether the landing slot
+/// matched plus the landing node header and validated ticket (live until the
+/// pager next mutates). An index-format hit may stop at a branch.
+priv fn tr_find_record(mut p: Pager, spec: TreeSpec, right: [u8], terms: u32, mut tmp: TreeWork) -> (bool, Node, Ticket) needs { std.sys.Fs } fails { Error } {
+    let probe = key_probe_new(spec, right, terms)
+    let g = p.pool.geometry
+    let u = g.usable
+    let geom_ok = valid_geometry(g)
+    let max_local = if geom_ok { (u - 12) * 64 / 255 - 23 } else { 0u64 }
+    let lock_pg = if geom_ok { lock_page(g).to_u32() } else { 0u32 }
+    tmp.path.clear()
+    let id = spec.root
+    loop {
+        if tmp.path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+        let t = fetch(mut p, id, .Current, .Seek)?
+        let (lo, hi, eq_slot) = (0u32, 0u32, NO_FRAME)
+        let done = false
+        let next_id = PageId { raw: 0 }
+        let n = {
+            let page = page_view(p, t)?
+            let nd = tr_index_head(page, id, g, spec)?
+            hi = nd.count
+            if geom_ok && probe.valid && id.raw != 0 && id.raw.to_u64() <= MAX_DB_PAGES && id.raw != lock_pg {
+                let bytes = page[0..u]
+                let sk: SlotKind = if nd.kind is .IndexBranch { .Branch } else { .Leaf }
+                done = tr_record_slot(bytes, id.raw, lock_pg, nd.first.to_u64(), nd.content.to_u64(),
+                    nd.count, sk, max_local, probe, right, false, mut lo, mut hi, mut eq_slot)
+                if done && (nd.kind is .IndexBranch) && eq_slot != lo {
+                    next_id = tr_index_child_fast(bytes, id, g, nd, lo, max_local, lock_pg)?
+                }
+            }
+            nd
+        }
+        if done {
+            let hit = eq_slot == lo
+            tmp.path.push(Step { page: id, child: lo })
+            if tr_leaf(n.kind) || hit { return (hit, n, t) }
+            id = next_id
+            continue
+        }
+        let (i, hit) = tr_search_record_slow(mut p, spec, .Current, id, mut t, n, probe, right, terms, false, mut lo, mut hi, mut eq_slot, mut tmp.decode)?
+        tmp.path.push(Step { page: id, child: i })
+        if tr_leaf(n.kind) || hit { return (hit, n, t) }
+        id = tr_child_view(p, t, id, n, i)?
+    }
+}
+
+/// Descend for a full physical key. tmp.path holds the route; the last step's
+/// child is the hit or insertion slot. An index-format hit may stop at a branch.
+priv fn tr_find(mut p: Pager, spec: TreeSpec, key: Key, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    match key {
+        .Rowid(target) => tr_rowid_path(mut p, spec, target, mut tmp.path)? is .Some
+        .Record(right, terms) => tr_find_record(mut p, spec, right, terms, mut tmp)?.0
+    }
+}

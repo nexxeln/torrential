@@ -1,0 +1,1118 @@
+namespace bsqlite;
+
+// The executor: a direct, batch-free table and index scan (no VDBE opcode per row),
+// three-valued logic, SQLite affinity, and streaming aggregation into one small map.
+
+/// A table bound for execution: its columns (as views) and rowid-alias column.
+@derive(Copy)
+pub struct TableRef {
+    pub cols: [ColSpec],
+    pub rowid_alias: Option<u32>,
+    pub root: u32,
+    pub without_rowid: bool = false,
+    pub generated: Option<[GenExpr]> = .None,
+}
+
+priv struct Acc {
+    priv results: Results,
+    priv buckets: Buckets,
+    priv tmp: std.bytes.Bytes,
+    priv num: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv overflow: OverflowReader = OverflowReader {},
+    priv seen: u64 = 0,
+    priv visible: u64 = 0,
+    priv stopped: bool = false,
+    priv header: bool,
+}
+
+priv fn accumulator_with_key(q: Query, header: bool, hash_key: std.crypto.SipKey) -> Acc {
+    Acc {
+        header,
+        results: Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(hash_key), cap: topk_cap(q), win: WinBuf { hash_key } },
+        buckets: new_buckets_with_key(hash_key),
+        tmp: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn accumulator(q: Query, header: bool) -> Acc {
+    accumulator_with_key(q, header, default_hash_key())
+}
+
+/// One overflow walk at a time. pos is the earliest resumable byte,
+/// end is the logical end of the current page. A rewind keeps its buffer.
+priv struct OverflowReader {
+    priv next: u32 = 0,
+    priv head: u32 = 0,
+    priv through: u64 = 0,
+    priv jumps: Vec<u32> = [],
+    priv run: i32 = 0,
+    priv pos: u64 = 0,
+    priv end: u64 = 0,
+    priv total: u64 = 0,
+    priv page: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn overflow_reader_start(tail: RowTail) -> OverflowReader {
+    let reader = OverflowReader {}
+    reader.restart(tail)
+    reader
+}
+
+priv fn OverflowReader.restart(mut c: OverflowReader, tail: RowTail) {
+    c.next = tail.first
+    c.run = 0
+    c.head = 0
+    c.jumps.clear()
+    c.pos = tail.local
+    c.end = tail.local
+    c.total = tail.total
+    c.through = tail.local
+}
+
+/// Only positions reached by following actual links are seekable. Keep
+/// a consecutive run implicitly, then at most 2 KiB of real page numbers.
+priv fn overflow_reader_seek(mut c: OverflowReader, tail: RowTail, usable: u64, at: u64) {
+    if at >= c.pos && (at < c.end || c.through <= c.end) { return }
+    let width = usable - 4
+    let skip = (std.num.min(at, c.through) - tail.local) / width
+    let packed = (c.through - tail.local) / width - c.jumps.len()
+    c.next = if skip > packed { c.jumps[skip - packed - 1] }
+        else { tail.first + skip.to_u32() }
+    c.run = 0
+    c.pos = tail.local + skip * width
+    c.end = c.pos
+}
+
+/// Each link resolves the current version; only the one page
+/// copy escapes into the reader for the next range call.
+priv fn OverflowReader.advance(mut c: OverflowReader, mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    let u = usable(p)
+    if c.end >= c.total || c.next < 2 || c.total > reachable_pages(p) * u { fail Error.Corrupt }
+    let current: u32 = c.next
+    let _ = page_into(mut p, current, mut c.page)?
+    c.pos = c.end
+    c.end += u - 4
+    if c.end > c.total { c.end = c.total }
+    c.next = be32(c.page.view_of(), 0)?
+    if c.next == current || (c.end == c.total) != (c.next == 0) { fail Error.Corrupt }
+    // Only follow a physical trend after two real links in the same
+    // direction. The links themselves always come from validated pages.
+    if c.next > current && c.next - current <= 2 {
+        c.run = if c.run > 0 { 2 } else { 1 }
+    } else if current > c.next && current - c.next <= 2 {
+        c.run = if c.run < 0 { -2 } else { -1 }
+    } else { c.run = 0 }
+    if c.head != 0 && c.pos == c.through && c.next != 0 {
+        if c.jumps.len() == 0 && c.next > current && c.next - current == 1 {
+            c.through = c.end
+        } else if c.jumps.len() < 512 {
+            c.jumps.push(c.next)
+            c.through = c.end
+        }
+    }
+}
+
+@derive(Copy)
+priv enum RangeFormat { Raw, Text }
+
+/// A NUL clips the rendered TEXT, not the selected on-disk value.
+/// Follow the rest of this field's links without staging its hidden bytes.
+priv fn overflow_reader_validate_to(mut c: OverflowReader, mut p: Pager, to: u64) needs { std.sys.Fs } fails { Error } {
+    if to > c.total { fail Error.Corrupt }
+    while c.end < to { c.advance(mut p)? }
+}
+
+/// A wide field preceding a small one costs reads of its links, not a copy of
+/// all its payload. The same cursor serves header assembly, filters and output.
+@inline
+priv fn OverflowReader.for_each_range(
+    mut c: OverflowReader,
+    mut p: Pager,
+    from: u64,
+    to: u64,
+    format: RangeFormat,
+    on_chunk: |[u8]| fails E,
+) needs { std.sys.Fs } fails { Error, E } {
+    if from < c.pos || to > c.total || from > to { fail Error.Corrupt }
+    let at: u64 = from
+    while at < to {
+        while c.end <= at { c.advance(mut p)? }
+        let hi: u64 = if to < c.end { to } else { c.end }
+        let start = 4 + at - c.pos
+        let stop = 4 + hi - c.pos
+        let data = c.page.view_range(start, stop)
+        let chunk = if format is .Text { until_nul(data) } else { data }
+        on_chunk(chunk)?
+        if chunk.len < data.len { overflow_reader_validate_to(mut c, mut p, to)?; return }
+        at = hi
+    }
+}
+
+priv fn overflow_reader_range(mut c: OverflowReader, mut p: Pager, from: u64, to: u64, format: RangeFormat, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    c.for_each_range(mut p, from, to, format, |chunk| { out.push_bytes(chunk) })?
+}
+
+/// Render a projected field from the local prefix and the row's overflow walk.
+priv fn push_span(mut p: Pager, buf: Buf, tail: RowTail, mut reader: OverflowReader, mut scratch: std.bytes.Bytes, serial: u64, start: u64, width: u64, aff: Affinity, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let end: u64 = start + width
+    let head: u64 = if tail.avail < end { tail.avail } else { end }
+    // a value that starts past the assembled prefix skips straight into the chain
+    let from: u64 = if start > head { start } else { head }
+    if from < end { overflow_reader_seek(mut reader, tail, usable(p), from) }
+    if serial < SERIAL_BLOB {
+        // a number is eight bytes at most: read exactly those, never the chain around it
+        scratch.clear()
+        if start < from { scratch.push_bytes(buf.row[start..from]) }
+        if from < end { overflow_reader_range(mut reader, mut p, from, end, .Raw, mut scratch)? }
+        // the declared REAL affinity `eval_expr` applies: an integer serial on disk is a
+        // REAL value in a REAL column, so it prints `5.0`, never `5`
+        let v: Val = real_affinity(val_from_serial(scratch.view_of(), serial, 0)?, aff)
+        let at = out.buf.len()
+        push_val(v, Buf { row: scratch.view_of(), lits: buf.lits, agg: buf.agg }, mut out.buf)
+        out.settle_number(at)?
+        return
+    }
+    let format: RangeFormat = if serial_is_text(serial) { .Text } else { .Raw }
+    if start < from {
+        let bytes: [u8] = buf.row[start..from]
+        let chunk = if format is .Text { until_nul(bytes) } else { bytes }
+        put_bytes(mut out, chunk)?
+        if chunk.len < bytes.len { overflow_reader_validate_to(mut reader, mut p, end)?; return }
+    }
+    if from < end {
+        reader.for_each_range(mut p, from, end, format, |chunk| { put_bytes(mut out, chunk)? })?
+    }
+}
+
+/// Only a bare physical column can spill directly to the output. All other
+/// expressions have had their inputs requested by the binder.
+priv fn push_proj(mut p: Pager, q: Query, row: RowView, e: ExprId, tail: RowTail, mut reader: OverflowReader, mut num: std.bytes.Bytes, mut tmp: std.bytes.Bytes, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if tail.over && q.exprs[e.raw].kind is .Col(ci) && !is_rowid_col(row.table, ci) {
+        let col: ColSpec = row.table.cols[ci]
+        if col.slot >= 0 {
+            let slot: u64 = col.slot.to_u64()
+            if slot < row.types.len {
+                let start: u64 = row.offsets[slot]
+                let width: u64 = serial_len(row.types[slot])?
+                if start + width > tail.avail && (slot >= q.resident.len() || !q.resident[slot]) {
+                    push_span(mut p, row.buf(q, tmp), tail, mut reader, mut num, row.types[slot], start, width, col.affinity, mut out)?
+                    return
+                }
+            }
+        }
+    }
+    let v: Val = eval_expr(q, row, e, mut tmp)?
+    let buf: Buf = row.buf(q, tmp)
+    if is_text(v) { put_bytes(mut out, until_nul(val_bytes(v, buf)))? }
+    else if class_rank(v) == 3 { put_bytes(mut out, val_bytes(v, buf))? }
+    else if !(v is .Null) {
+        let at = out.buf.len()
+        push_val(v, buf, mut out.buf)
+        out.settle_number(at)?
+    }
+}
+
+/// The view of one row's payload: the whole cell on its page, or the prefix in `rowbuf`.
+priv fn row_payload(page: [u8], cell: TableCell, tail: RowTail, rowbuf: std.bytes.Bytes) -> [u8] {
+    if tail.over {
+        rowbuf.view_of()
+    } else {
+        page[cell.payload_off..(cell.payload_off + cell.total)]
+    }
+}
+
+/// For overflowing rows retain the header and local prefix, then pack only
+/// demanded fields. Undemanded slots keep logical offsets for direct rendering.
+priv fn load_row(mut p: Pager, page: [u8], cell: TableCell, q: Query, mut rec: Rec, mut rowbuf: std.bytes.Bytes) -> RowTail needs { std.sys.Fs } fails { Error } {
+    let head: [u8] = page[cell.payload_off..(cell.payload_off + cell.local)]
+    if cell.local == cell.total {
+        if q.need > 0 { rec_fill(head, q.need, mut rec)? }
+        return RowTail { over: false, first: 0, local: cell.total, total: cell.total, avail: cell.total }
+    }
+    if cell.total > reachable_pages(p) * usable(p) { fail Error.Corrupt }
+    let tail: RowTail = RowTail {
+        over: true, first: be32(page, cell.payload_off + cell.local)?,
+        local: cell.local, total: cell.total, avail: cell.local,
+    }
+    rowbuf.clear()
+    if q.need == 0 { return tail }
+    let hdr: u64 = record_header_len(head)?
+    if hdr > cell.total || hdr > 98_307 { fail Error.Corrupt }
+    rowbuf.push_bytes(head)
+    let reader: OverflowReader = overflow_reader_start(tail)
+    if hdr > cell.local {
+        overflow_reader_range(mut reader, mut p, cell.local, hdr, .Raw, mut rowbuf)?
+        tail.avail = hdr
+    }
+    rec.body = record_prefix(rowbuf.view_of(), cell.total, q.need, mut rec.types, mut rec.offs)?
+    for slot in 0..rec.types.len() {
+        if slot >= q.need_cmp { break }
+        if !q.resident[slot] { continue }
+        let start: u64 = rec.offs[slot]
+        let width: u64 = serial_len(rec.types[slot])?
+        let end: u64 = start + width
+        if end <= tail.avail { continue }
+        let at: u64 = if start < tail.avail { tail.avail } else { start }
+        if rowbuf.len() + end - at > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+        if start >= tail.avail { rec.offs[slot] = rowbuf.len() }
+        overflow_reader_range(mut reader, mut p, at, end, .Raw, mut rowbuf)?
+    }
+    tail
+}
+
+priv fn no_tail() -> RowTail {
+    RowTail { over: false, first: 0, local: 0, total: 0, avail: 0 }
+}
+
+/// One row, a table cursor and a join all enter the same pipeline here.
+priv fn emit(mut p: Pager, q: Query, row: RowView, tail: RowTail, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    acc.tmp.clear()
+    if q.filter is .Some(fe) {
+        let matched: bool = predicate(q, row, fe, mut acc.tmp)? is .True
+        acc.tmp.clear()
+        if !matched { return }
+    }
+    acc.seen += 1
+    if q.has_agg {
+        emit_group(q, row, mut acc.tmp, mut acc.buckets)?
+        return
+    }
+    if has_win(q) {
+        win_push_row(row, row.buf(q, acc.tmp), acc.seen, mut acc.results.win)?
+        return
+    }
+    if !q.stream {
+        if q.order.len() == 0 && !q.distinct && acc.seen <= q.skip_proj {
+            acc.results.skipped += 1
+        } else {
+            project(q, row, acc.seen, mut acc.tmp, mut acc.results)?
+        }
+        if q.order.len() == 0 && q.limit is .Some(n) {
+            let cap: u64 = if n > std.u64.MAX - q.offset { std.u64.MAX } else { q.offset + n }
+            if acc.results.rows.len() + acc.results.skipped >= cap { acc.stopped = true }
+        }
+        return
+    }
+    if acc.seen <= q.offset { return }
+    if acc.visible == 0 && acc.header { put_header(q, mut out)? }
+    if tail.over {
+        acc.overflow.restart(tail)
+        if q.cols.len() > 1 { acc.overflow.head = tail.first }
+    }
+    for k in 0..q.cols.len() {
+        if k > 0 { put_byte(mut out, '\t')? }
+        push_proj(mut p, q, row, q.cols[k].expr, tail, mut acc.overflow, mut acc.num, mut acc.tmp, mut out)?
+    }
+    put_byte(mut out, '\n')?
+    acc.visible += 1
+    if q.limit is .Some(limit) && acc.visible == limit { acc.stopped = true }
+}
+
+struct ScanBuffers {
+    page: std.bytes.Bytes,
+    bytes: std.bytes.Bytes,
+    rec: Rec,
+}
+
+fn ScanBuffers.empty() -> ScanBuffers {
+    ScanBuffers {
+        page: std.bytes.Bytes.new(),
+        bytes: std.bytes.Bytes.new(),
+        rec: Rec { types: [], offs: [], body: 0 },
+    }
+}
+
+priv fn scan_buffers(p: Pager) -> ScanBuffers {
+    let b = ScanBuffers.empty()
+    b.page.reserve(page_size(p))
+    b
+}
+
+priv fn emit_record(mut p: Pager, q: Query, t: TableRef, page: [u8], cell: TableCell, mut rec: Rec, mut bytes: std.bytes.Bytes, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let tail: RowTail = load_row(mut p, page, cell, q, mut rec, mut bytes)?
+    let row: RowView = RowView {
+        table: t, payload: row_payload(page, cell, tail, bytes), rowid: cell.rowid,
+        types: rec.types.view_of(), offsets: rec.offs.view_of(), aggs: [], values: [], sql: live_sql(p),
+    }
+    emit(mut p, q, row, tail, mut acc, mut out)?
+}
+
+/// Recognize one unfiltered integer SUM input, optionally alongside
+/// count(*). The first row and every change of storage shape still take
+/// the ordinary pipeline, which owns group setup, coercion and overflow.
+@derive(Copy)
+priv struct SumInput { priv slot: u64, priv agg: u64, priv count: Option<u64> }
+
+priv fn sum_input(q: Query, t: TableRef) -> Option<SumInput> {
+    if !q.has_agg || q.needs_sample || q.group_by.len() != 0 || q.filter is .Some ||
+        q.agg_args.len() > 2 { return .None }
+    let sum: Option<u64> = .None
+    let count: Option<u64> = .None
+    for i in 0..q.agg_args.len() {
+        let a = q.agg_args[i]
+        if a.distinct || a.filter is .Some || a.separator is .Some { return .None }
+        if a.func is .Count && a.arg is .None { count = .Some(i) }
+        else if a.func is .Sum && sum is .None { sum = .Some(i) }
+        else { return .None }
+    }
+    let .Some(agg) = sum else { return .None }
+    let .Some(e) = q.agg_args[agg].arg else { return .None }
+    let .Col(ci) = q.exprs[e.raw].kind else { return .None }
+    if ci.to_u64() >= t.cols.len || is_rowid_col(t, ci) { return .None }
+    let col = t.cols[ci]
+    if col.slot < 0 || col.affinity is .Real { return .None }
+    .Some(SumInput { slot: col.slot.to_u64(), agg, count })
+}
+
+@inline
+priv fn sum_integer(input: SumInput, rec: Rec, page: [u8], base: u64, mut acc: Acc) -> bool {
+    if input.slot >= rec.types.len() { return false }
+    let ty = rec.types[input.slot]
+    if !serial_is_int(ty) || acc.buckets.groups[0].aggs[input.agg].real { return false }
+    let v = page_int(page, base + rec.offs[input.slot], ty.to_u8())
+    let .Some(next) = add_i(acc.buckets.groups[0].aggs[input.agg].isum, v) else { return false }
+    acc.buckets.groups[0].aggs[input.agg].isum = next
+    acc.buckets.groups[0].aggs[input.agg].count += 1
+    if input.count is .Some(i) { acc.buckets.groups[0].aggs[i].count += 1 }
+    acc.seen += 1
+    true
+}
+
+/// Accumulate the rest of a packed integer run in registers. Stop before
+/// overflow or a format change so emit_record still owns SQL coercion.
+priv fn sum_packed(input: SumInput, rec: Rec, page: [u8], h: PageLayout, start: u64, cell: TableCell,
+    shape: u64, mut c: TableCursor, mut acc: Acc) -> u64 fails { Error } {
+    let end = h.cell(page, start)?
+    let .Some(s) = packed_shape(page, end, cell.payload_off, cell.total, shape) else { return 0 }
+    let n = std.num.min(h.count - start - 1, (end - h.content) / s.stride)
+    let ptr = h.first + 2 * (start + 1)
+    let ty = rec.types[input.slot].to_u8()
+    let at = s.prefix + rec.offs[input.slot]
+    let total = acc.buckets.groups[0].aggs[input.agg].isum
+    let last = cell.rowid
+    let i = 0u64
+    while i < n {
+        let off = end - (i + 1) * s.stride
+        let .Some(id) = packed_key(s, page, ptr + 2 * i, off, last) else { break }
+        let .Some(next) = add_i(total, page_int(page, off + at, ty)) else { break }
+        total = next
+        last = id
+        i += 1
+    }
+    c.last = .Some(last)
+    acc.buckets.groups[0].aggs[input.agg].isum = total
+    acc.buckets.groups[0].aggs[input.agg].count += i
+    if input.count is .Some(k) { acc.buckets.groups[0].aggs[k].count += i }
+    acc.seen += i
+    i
+}
+
+priv fn scan_table(mut p: Pager, q: Query, t: TableRef, range: RowRange, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let reverse: bool = q.row_order ?? false
+    let c: TableCursor = TableCursor.open(p, t.root, reverse)
+    c.range = range
+    let b: ScanBuffers = scan_buffers(p)
+    let input: Option<SumInput> = if p.fast_paths { sum_input(q, t) } else { .None }
+    let shape = 0u64
+    let u = usable(p)
+    while !acc.stopped {
+        let .Some(h) = c.next(mut p, mut b.page)? else { break }
+        let i: u64 = 0
+        while i < h.count && !acc.stopped {
+            let n: u64 = if reverse { h.count - i - 1 } else { i }
+            let page: [u8] = b.page.view_range(0, u)
+            let cell: TableCell = c.cell(page, h, n)?
+            if cell.rowid >= range.lo && cell.rowid <= range.hi {
+                let key = if input is .Some && cell.local == cell.total {
+                    short_shape(page, cell.payload_off, cell.total)
+                } else { 0u64 }
+                if key != 0 && key == shape && input is .Some(plan) &&
+                    sum_integer(plan, b.rec, page, cell.payload_off, mut acc) {
+                    if !reverse && range.hi == std.i64.MAX {
+                        i += sum_packed(plan, b.rec, page, h, i, cell, key, mut c, mut acc)?
+                    }
+                    i += 1
+                    continue
+                }
+                emit_record(mut p, q, t, page, cell, mut b.rec, mut b.bytes, mut acc, mut out)?
+                shape = key
+            }
+            i += 1
+        }
+    }
+}
+
+/// Appends one owned value, handing it to the writer whole: a materialized row can hold
+/// a large text/blob, and copying it into a growing buffer would cost a second copy.
+priv fn push_owned(v: OwnedVal, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    match v {
+        .Null => ()
+        .Int(i) => {
+            let at = out.buf.len()
+            out.buf.push_i64(i)
+            out.settle_number(at)?
+        }
+        .Real(f) => {
+            let at = out.buf.len()
+            fmt_real(f, mut out.buf)
+            out.settle_number(at)?
+        }
+        .Text(s) => put_bytes(mut out, until_nul(s))?
+        .Blob(b) => put_bytes(mut out, b)?
+    }
+}
+
+priv fn render_vals(vals: [OwnedVal], mut out: Output) needs { std.sys.Fs } fails { Error } {
+    for k in 0..vals.len {
+        if k > 0 { put_byte(mut out, '\t')? }
+        push_owned(vals[k], mut out)?
+    }
+    put_byte(mut out, '\n')?
+}
+
+priv fn render_row_vals(row: OutRow, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    render_vals(row.vals.view_of(), mut out)?
+}
+
+priv fn restrict_rows(mut r: RowRange, op: u8, n: i64) {
+    if op == CMP_EQ {
+        if n > r.lo { r.lo = n }
+        if n < r.hi { r.hi = n }
+    } else if op == CMP_LE && n < r.hi { r.hi = n }
+    else if op == CMP_GE && n > r.lo { r.lo = n }
+    else if op == CMP_GT && n >= r.lo {
+        if n == std.i64.MAX { r.lo = 1; r.hi = 0 } else { r.lo = n + 1 }
+    } else if op == CMP_LT && n <= r.hi {
+        if n == std.i64.MIN { r.lo = 1; r.hi = 0 } else { r.hi = n - 1 }
+    }
+}
+
+/// How an operand compares with every integer rowid under INTEGER affinity,
+/// exactly as `compare` decides: a number, NULL (never true), or a TEXT or
+/// BLOB that sorts above every integer.
+@derive(Copy)
+priv enum RowidBound { Int(i64), Real(f64), Null, Above }
+
+/// TEXT converts only when the whole value is numeric (up to a NUL).
+priv fn text_bound(b: [u8]) -> RowidBound {
+    match parse_numeric(b, true) {
+        .Some(.Int(n)) => .Int(n),
+        .Some(.Real(f)) => .Real(f),
+        _ => .Above,
+    }
+}
+
+priv fn owned_bound(v: OwnedVal) -> RowidBound {
+    match v {
+        .Int(n) => .Int(n),
+        .Real(f) => .Real(f),
+        .Null => .Null,
+        .Blob(_) => .Above,
+        .Text(b) => text_bound(b.view_of()),
+    }
+}
+
+/// A literal operand, or `.None` when its bytes lie outside the pool.
+priv fn lit_bound(v: Val, lits: [u8]) -> Option<RowidBound> {
+    match v {
+        .Int(n) => .Some(.Int(n)),
+        .Real(f) => .Some(.Real(f)),
+        .Null => .Some(.Null),
+        .LitBlob { .. } => .Some(.Above),
+        .LitText { off, len } => {
+            let end = off.to_u64() + len.to_u64()
+            if end > lits.len { .None } else { .Some(text_bound(lits[off.to_u64()..end])) }
+        }
+        _ => .None,
+    }
+}
+
+priv fn empty_rows(mut r: RowRange) {
+    r.lo = 1
+    r.hi = 0
+}
+
+/// `=`, `<`, `<=`, `>` and `>=`: the comparisons a rowid interval expresses.
+priv fn rowid_op(op: u8) -> bool { op >= CMP_EQ && op <= CMP_GE && op != CMP_NE }
+
+/// Narrow `r` to the rowids for which `rowid op b` holds, for a `rowid_op`.
+priv fn restrict_rowid(mut r: RowRange, op: u8, b: RowidBound) {
+    match b {
+        .Int(n) => restrict_rows(mut r, op, n),
+        .Null => empty_rows(mut r),
+        .Above => if op == CMP_EQ || op == CMP_GT || op == CMP_GE { empty_rows(mut r) },
+        .Real(f) => restrict_real(mut r, op, f),
+    }
+}
+
+/// Mirror `cmp_int_real`: NaN matches nothing, a REAL beyond the i64 range
+/// lies above or below every rowid, and a fractional one moves the edge to its
+/// integer neighbour.
+priv fn restrict_real(mut r: RowRange, op: u8, f: f64) {
+    if std.f64.is_nan(f) { empty_rows(mut r); return }
+    if f >= 9223372036854775808.0 { restrict_rowid(mut r, op, .Above); return }
+    if f < -9223372036854775808.0 {
+        if op == CMP_EQ || op == CMP_LT || op == CMP_LE { empty_rows(mut r) }
+        return
+    }
+    let y = std.f64.to_i64(f)
+    let fy = y.to_f64()
+    if fy == f { restrict_rows(mut r, op, y); return }
+    if op == CMP_EQ { empty_rows(mut r); return }
+    // `y` truncates toward zero, so `f` lies strictly between `y` and its neighbour.
+    let less = op == CMP_LT || op == CMP_LE
+    if fy < f { restrict_rows(mut r, if less { CMP_LE } else { CMP_GT }, y) }
+    else { restrict_rows(mut r, if less { CMP_LT } else { CMP_GE }, y) }
+}
+
+/// The one integer equal to `b`, or `.None` when no integer is.
+priv fn bound_seek(b: RowidBound) -> Option<i64> {
+    let r = RowRange {}
+    restrict_rowid(mut r, CMP_EQ, b)
+    if r.lo == r.hi { .Some(r.lo) } else { .None }
+}
+
+/// The one rowid `rowid = v` can select, or `.None` when no row can match.
+priv fn rowid_seek(v: OwnedVal) -> Option<i64> { bound_seek(owned_bound(v)) }
+
+/// The rowid or its alias, compared under INTEGER affinity.
+priv fn is_rowid_expr(q: Query, t: TableRef, e: ExprId) -> bool {
+    if t.without_rowid || !(q.facts[e.raw].aff is .Integer) { return false }
+    match q.exprs[e.raw].kind {
+        .Rowid => true,
+        .Col(ci) => is_rowid_col(t, ci),
+        _ => false,
+    }
+}
+
+/// The bound operand at `site`, once this execution's values exist.
+priv fn site_bound(q: Query, site: u32, values: [OwnedVal]) -> Option<RowidBound> {
+    if site.to_u64() >= q.operands.len() { return .None }
+    let slot = q.operands[site].slot.raw.to_u64()
+    if slot < values.len { .Some(owned_bound(values[slot])) } else { .None }
+}
+
+/// An uncoerced `BETWEEN` edge: a bound operand or a literal.
+priv fn edge_bound(q: Query, e: ExprId, values: [OwnedVal]) -> Option<RowidBound> {
+    if !(q.facts[e.raw].aff is .None) { return .None }
+    match q.exprs[e.raw].kind {
+        .Extension(site) => site_bound(q, site, values),
+        .Lit(v) => lit_bound(v, q.lits.view_of()),
+        _ => .None,
+    }
+}
+
+/// Whether `edge_bound` resolves this edge on every execution.
+priv fn exact_edge(q: Query, e: ExprId) -> bool {
+    if !(q.facts[e.raw].aff is .None) { return false }
+    match q.exprs[e.raw].kind {
+        .Extension(site) => site.to_u64() < q.operands.len(),
+        .Lit(v) => lit_bound(v, q.lits.view_of()) is .Some,
+        _ => false,
+    }
+}
+
+/// A conjunct `narrow_bound` folds into the rowid range exactly, so the range
+/// alone enforces it and the filter may drop it.
+priv fn exact_rowid_bound(q: Query, t: TableRef, e: ExprId) -> bool {
+    if t.without_rowid { return false }
+    if rowid_cmp_operand(q, t, e) is .Some { return true }
+    match q.exprs[e.raw].kind {
+        .CmpCol(x) => is_rowid_col(t, x.col) && x.aff is .Integer && rowid_op(x.op) &&
+            lit_bound(x.lit, q.lits.view_of()) is .Some,
+        .Between(b) => !b.negated && is_rowid_expr(q, t, b.operand) && exact_edge(q, b.lo) && exact_edge(q, b.hi),
+        _ => false,
+    }
+}
+
+/// Derive a necessary range only from conjuncts. The original predicate is
+/// always evaluated, even at a point seek. Disjunction stays residual.
+priv fn narrow_rows(q: Query, t: TableRef, e: ExprId, mut range: RowRange) {
+    narrow_bound(q, t, e, [], mut range)
+}
+
+/// A prepared plan drops each `exact_rowid_bound` conjunct from its residual
+/// filter, so every such bound must narrow here exactly as `compare` decides.
+priv fn narrow_bound(q: Query, t: TableRef, e: ExprId, values: [OwnedVal], mut range: RowRange) {
+    let kind: ExprKind = q.exprs[e.raw].kind
+    if kind is .And(a, b) {
+        narrow_bound(q, t, a, values, mut range)
+        narrow_bound(q, t, b, values, mut range)
+    } else if rowid_cmp_operand(q, t, e) is .Some((op, site)) {
+        if site_bound(q, site, values) is .Some(bound) { restrict_rowid(mut range, op, bound) }
+    } else if kind is .CmpCol(x) && is_rowid_col(t, x.col) {
+        if x.aff is .Integer && rowid_op(x.op) && lit_bound(x.lit, q.lits.view_of()) is .Some(bound) {
+            restrict_rowid(mut range, x.op, bound)
+        } else if x.lit is .Int(n) { restrict_rows(mut range, x.op, n) }
+    } else if kind is .Between(b) && !b.negated && is_rowid_expr(q, t, b.operand) {
+        if edge_bound(q, b.lo, values) is .Some(lo) { restrict_rowid(mut range, CMP_GE, lo) }
+        if edge_bound(q, b.hi, values) is .Some(hi) { restrict_rowid(mut range, CMP_LE, hi) }
+    }
+}
+
+/// The affinity a column applies to a compared constant.
+priv fn column_affinity(t: TableRef, ci: u32) -> Affinity {
+    if is_rowid_col(t, ci) { return Affinity.Integer }
+    let idx: u64 = ci.to_u64()
+    if idx < t.cols.len { return t.cols[idx].affinity }
+    Affinity.Blob
+}
+
+/// Mirrors a comparison when its operands swap sides.
+priv fn flip_cmp(op: u8) -> u8 {
+    if op == CMP_LT { return CMP_GT }
+    if op == CMP_LE { return CMP_GE }
+    if op == CMP_GT { return CMP_LT }
+    if op == CMP_GE { return CMP_LE }
+    op
+}
+
+priv fn is_rowid_col(t: TableRef, ci: u32) -> bool {
+    if ci == ROWID_COL { return true }
+    match t.rowid_alias {
+        .Some(a) => a == ci
+        .None => false
+    }
+}
+
+/// The access path an execution chose.
+@derive(Copy)
+pub enum Plan {
+    NoTable,
+    Join,
+    HashJoin,
+    Derived,
+    Compound,
+    CountStar,
+    RowidSeek(i64),
+    RowidRange(RowRange),
+    IndexEq,
+    IndexRange,
+    IndexScan,
+    PrimaryIndex,
+    TableScan,
+    LimitZero,
+}
+
+/// The rows produced and the path that produced them.
+@derive(Copy)
+pub struct Outcome {
+    pub rows: u64,
+    pub plan: Plan,
+    /// Peak admitted output rows plus retained groups in this SELECT.
+    /// Excludes hash keys, join inputs and child statements.
+    pub peak_rows: u64,
+    pub changes: i64 = 0,
+    pub total_changes: i64 = 0,
+    pub last_insert_rowid: i64 = 0,
+    pub used_outer: bool = false,
+    /// Whether a script call executed at least one statement (false for empty,
+    /// whitespace-, comment-, or `;`-only scripts).
+    pub ran: bool = false,
+}
+
+/// A one-line description of an access path, for `--plan`.
+pub fn plan_text(p: Plan) -> str {
+    match p {
+        .HashJoin => "hash join",
+        .Join => "nested-loop join",
+        .Derived => "derived table scan",
+        .Compound => "compound select",
+        .NoTable => "constant row (no FROM)"
+        .CountStar => "count(*) by counting b-tree cells"
+        .RowidRange(_) => "rowid range in the table b-tree",
+        .RowidSeek(_) => "rowid seek in the table b-tree"
+        .IndexEq => "secondary index equality probe",
+        .IndexRange => "secondary index range",
+        .IndexScan => "full secondary index scan",
+        .PrimaryIndex => "primary index scan (WITHOUT ROWID)",
+        .TableScan => "full table scan"
+        .LimitZero => "no rows (LIMIT 0)"
+    }
+}
+
+/// Branch pages stay in the shared pool; only the landing leaf is copied.
+priv fn scan_rowids(mut p: Pager, rowids: [i64], q: Query, t: TableRef, index: bool, mut b: ScanBuffers, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let u = usable(p)
+    for target in rowids {
+        if acc.stopped { break }
+        if seek_cell(mut p, t.root, target, mut b.page)? is .Some(hit) {
+            emit_record(mut p, q, t, b.page.view_range(0, u), hit.cell, mut b.rec, mut b.bytes, mut acc, mut out)?
+        } else if index { fail Error.Corrupt }
+    }
+}
+
+priv fn scan_point(mut p: Pager, q: Query, t: TableRef, target: i64, mut b: ScanBuffers, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+    let ids: [i64; 1] = [target]
+    scan_rowids(mut p, ids, q, t, false, mut b, mut acc, mut out)?
+    Plan.RowidSeek(target)
+}
+
+/// Spend about one probe per covered page of the table beyond the
+/// standard floor, at most 131,072 automatic hits (1 MiB of rowids,
+/// one-eighth of `MAX_INDEX_IDS`), before abandoning a range for a
+/// table scan. Forced indexes keep their explicit limit.
+priv fn probe_budget(p: Pager) -> u64 {
+    std.num.max(INDEX_PROBE_CAP, std.num.min(131_072u64, page_count(p)))
+}
+
+/// Returns `(limit, reverse)` when `ix` enforces the full `WHERE` predicate and
+/// orders matching rowids by `q`'s single `ORDER BY` term (matching collation,
+/// native NULL placement, and stored non-rowid column) within `base_cap`, with
+/// only infallible projections so evicted rows cannot hide evaluation errors.
+priv fn trim_index_order(q: Query, t: TableRef, ix: IndexPlan, base_cap: u64) -> Option<(u64, bool)> {
+    if !(ix.tail is .Rowid) || !ix.all_stripped || has_second_phase(ix) { return .None }
+    if q.row_order is .Some || q.group_by.len() != 0 || q.distinct || q.has_agg || has_win(q) || q.stream { return .None }
+    if q.having is .Some || q.bad_limit is .Some || q.defer_key_err || q.defer_filter is .Some { return .None }
+    if q.arms.len() > 0 || q.sources.len() != 1 || q.value_rows.len() > 0 { return .None }
+    if q.offset != 0 || q.order.len() != 1 || has_clock_defaults(q, t) { return .None }
+    let .Some(lim) = q.limit else { return .None }
+    if lim == 0 || lim > base_cap { return .None }
+    let .Some(ok_key) = ix.ord_key else { return .None }
+    if ok_key.coll is .Unknown { return .None }
+    let ok_ord = q.order[0]
+    if ok_ord.is_ord || !(ok_ord.nulls is .Native) { return .None }
+    let .Col(oc) = q.exprs[ok_ord.expr.raw].kind else { return .None }
+    if oc != ok_key.column || is_rowid_col(t, oc) || !fast_col_safe(t, oc) { return .None }
+    if expr_coll(q, ok_ord.expr) != ok_key.coll { return .None }
+    for col in q.cols {
+        if !fast_proj_safe(q, t, col.expr) { return .None }
+    }
+    .Some((lim, ok_ord.desc != ok_key.desc))
+}
+
+@derive(Copy)
+priv enum PhysicalIndex { Done(Plan), Fallback(RowRange) }
+
+/// Run the rowid-bound, point-seek, and optional index-probe prefix of
+/// `scan_physical`, honoring `INDEXED BY`. Returns `.Fallback(range)` only when
+/// no index applies or an unforced, untrimmed probe reaches `probe_budget` with
+/// `acc` and `out` untouched.
+priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
+    let range = RowRange {}
+    if q.filter is .Some(fe) { narrow_rows(q, t, fe, mut range) }
+    if range.lo > range.hi { return .Done(Plan.RowidRange(range)) }
+    let forced = q.sources[0].hint is .Force
+    if !forced && range.lo == range.hi {
+        let b = scan_buffers(p)
+        return .Done(scan_point(mut p, q, t, range.lo, mut b, mut acc, mut out)?)
+    }
+    if index is .Some(ix) {
+        let base_cap: u64 = if forced { MAX_INDEX_IDS } else { probe_budget(p) }
+        let (trimmed, rev_scan, cap): (bool, bool, u64) = match trim_index_order(q, t, ix, base_cap) {
+            .Some(tr) => (true, tr.1, tr.0),
+            .None => (false, false, base_cap),
+        }
+        let ids: Vec<i64> = []
+        if rev_scan {
+            index_rowids_rev(mut p, ix, q.lits.view_of(), cap, mut ids)?
+        } else {
+            index_rowids(mut p, ix, q.lits.view_of(), cap, mut ids)?
+        }
+        if trimmed || ids.len() < cap {
+            // Preserve the old table walk's order once past the disk budget.
+            // Equal rowids in one index range would emit a row twice; trimmed
+            // scans also sort and deduplicate before `finish` re-sorts winners.
+            let expanded = !forced && ids.len() >= INDEX_PROBE_CAP
+            if trimmed || expanded || q.row_order is .Some {
+                let n = ids.len()
+                if n > 1 {
+                    let sorted = ids.slice_mut(0, n)
+                    sorted.sort_i64()
+                    if trimmed || expanded {
+                        for i in 1..n { if sorted[i] == sorted[i - 1] { fail Error.Corrupt } }
+                    }
+                    if !trimmed && (q.row_order ?? false) { ids.reverse() }
+                }
+            }
+            let b = scan_buffers(p)
+            scan_rowids(mut p, ids.view_of(), q, t, true, mut b, mut acc, mut out)?
+            if trimmed && ids.len() == cap && acc.seen < ids.len() { fail Error.Corrupt }
+            return .Done(index_plan(ix))
+        }
+        if forced { fail Error.ResourceLimit }
+    }
+    .Fallback(range)
+}
+
+priv fn scan_physical_table(mut p: Pager, q: Query, t: TableRef, range: RowRange, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+    scan_table(mut p, q, t, range, mut acc, mut out)?
+    if range.lo != std.i64.MIN || range.hi != std.i64.MAX { return Plan.RowidRange(range) }
+    Plan.TableScan
+}
+
+priv fn scan_physical(mut p: Pager, q: Query, t: TableRef, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+    match scan_physical_probe(mut p, q, t, index, mut acc, mut out)? {
+        .Done(plan) => plan,
+        .Fallback(range) => scan_physical_table(mut p, q, t, range, mut acc, mut out)?,
+    }
+}
+
+priv fn is_count_star(q: Query) -> bool {
+    if q.agg_args.len() != 1 || q.cols.len() != 1 || q.group_by.len() != 0 || q.order.len() != 0 || q.distinct { return false }
+    if !(fast_scan_need(q) is .Some(0)) { return false }
+    if q.filter is .Some || q.having is .Some || q.limit is .Some || q.offset != 0 { return false }
+    let spec: AggArg = q.agg_args[0]
+    spec.func is .Count && spec.arg is .None && spec.filter is .None && q.exprs[q.cols[0].expr.raw].kind is .Agg
+}
+
+@inline
+priv fn ticket_valid(pool: BufferPool, t: Ticket) -> bool {
+    if t.slot.raw.to_u64() >= pool.frames.len() { return false }
+    let .Some(f) = pool.frames[t.slot.raw] else { return false }
+    f.tag == t.tag && f.incarnation == t.incarnation && f.content == t.content
+}
+
+/// Fetches one page into the pool for `count_cells`, using the snapshot-scoped
+/// page memo (`gen != 0`) or `limit` before falling through to `fetch_miss`.
+/// Returns `(ticket, missed)` where `false` proves no pool slot was evicted.
+@inline
+priv fn count_fetch(mut p: Pager, pgno: u32, limit: u64, gen: u64) -> (Ticket, bool) needs { std.sys.Fs } fails { Error } {
+    if memo_frame(p, pgno, gen) is .Some(t) {
+        count_request(mut p)?
+        touch_frame(mut p.pool, t.slot, .Scan)
+        return (t, false)
+    }
+    if main_resident(p, pgno, limit) is .Some(t) {
+        count_request(mut p)?
+        touch_frame(mut p.pool, t.slot, .Scan)
+        if gen != 0 { memo_note(mut p, gen, t) }
+        return (t, false)
+    }
+    if pgno == 0 || pgno.to_u64() > page_count(p) { fail Error.Truncated }
+    (fetch_miss(mut p, PageId { raw: pgno }, .Current, .Scan, gen)?, true)
+}
+
+/// Whether `q` is a bare single-table `SELECT COUNT(*)` whose entire `WHERE`
+/// predicate is enforced by a single-phase, non-NULL equality prefix on `plan`.
+/// Callers must gate use on trusted secondary-index consistency.
+priv fn is_count_star_eq(q: Query, plan: IndexPlan) -> bool {
+    if !(plan.tail is .Rowid) || !plan.all_stripped || has_second_phase(plan) { return false }
+    if !(q.filter is .Some) || q.defer_filter is .Some || q.defer_key_err || q.bad_limit is .Some { return false }
+    if q.arms.len() > 0 || q.sources.len() != 1 || q.value_rows.len() > 0 { return false }
+    if q.agg_args.len() != 1 || has_win_syntax(q) || q.cols.len() != 1 || q.group_by.len() != 0 || q.order.len() != 0 || q.distinct { return false }
+    if q.having is .Some || q.limit is .Some || q.offset != 0 { return false }
+    if q.sources[0].hint is .Table { return false }
+    let spec: AggArg = q.agg_args[0]
+    if !(spec.func is .Count) || !(spec.arg is .None) || !(spec.filter is .None) || spec.distinct { return false }
+    if !(q.exprs[q.cols[0].expr.raw].kind is .Agg) { return false }
+    match plan.access {
+        .Bounded(_, _, b) => b.equal && b.lo is .Some(e) && !(e.value is .Null),
+        .Composite(cs) => {
+            if cs.eq_count == 0u8 || cs.has_range || cs.like_byte != 0u8 { return false }
+            let n: u64 = cs.eq_count.to_u64()
+            if n > 4u64 { return false }
+            for i in 0..n {
+                let .Lit(v) = cs.eq_vals[i] else { return false }
+                if v is .Null { return false }
+            }
+            true
+        }
+        .All => false,
+    }
+}
+
+/// Counts index entries matching a single-phase equality prefix without
+/// fetching table rows. Rejects two-phase plans with `Error.Unsupported`.
+/// Callers must gate use on trusted secondary-index consistency.
+priv fn count_index_eq(mut p: Pager, plan: IndexPlan, lits: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    if has_second_phase(plan) { fail Error.Unsupported }
+    let eff = plan_for_phase(plan, 0)
+    let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .Some(eff))
+    let slots: Vec<u64> = []
+    let target: Vec<OwnedVal> = []
+    let total: u64 = 0
+    let max_total: u64 = 0x7fff_ffff_ffff_ffffu64
+    loop {
+        let .Some(i) = c.next(mut p, lits)? else { break }
+        let (ord, rowid) = c.entry(mut p, i, eff, lits, slots.view_of(), mut target)?
+        if ord is .Greater { break }
+        if ord is .Less || (plan.tail is .Rowid && rowid is .None) { fail Error.Corrupt }
+        if total == max_total { fail Error.IntegerOverflow }
+        total += 1
+    }
+    total
+}
+
+/// Counts every entry of a non-partial index b-tree (both interior separators
+/// and leaf cells) without decoding payloads. Enforces `pgno >= 2`, page-count
+/// bounds, `MAX_BTREE_DEPTH`, `reachable_pages`, self-loop rejection, and
+/// signed-count overflow checks. Callers must gate use on trusted consistency.
+priv fn count_index_cells(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let total_pages: u64 = page_count(p)
+    if root < 2 { fail Error.Corrupt }
+    if root.to_u64() > total_pages { fail Error.Truncated }
+    let pending: Vec<PgNode> = [PgNode { pgno: root, depth: 0 }]
+    let remaining: u64 = reachable_pages(p)
+    let u: u64 = usable(p)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(page_size(p))
+    let total: u64 = 0
+    let max_total: u64 = 0x7fff_ffff_ffff_ffffu64
+    while (try pending.pop()).ok() is .Some(node) {
+        if node.pgno < 2 { fail Error.Corrupt }
+        if node.pgno.to_u64() > total_pages { fail Error.Truncated }
+        if remaining == 0 || node.depth > MAX_BTREE_DEPTH { fail Error.Corrupt }
+        remaining -= 1
+        let _ = page_into(mut p, node.pgno, mut buf)?
+        let page: [u8] = buf.view_range(0, u)
+        let hdr: u64 = page_header_off(node.pgno)
+        let h: PageLayout = page_layout(page, hdr)?
+        if h.count > max_total - total { fail Error.IntegerOverflow }
+        if h.kind == PAGE_LEAF_INDEX {
+            total += h.count
+        } else if h.kind == PAGE_INTERIOR_INDEX {
+            let children: u64 = h.count + 1
+            if node.depth >= MAX_BTREE_DEPTH || pending.len() > remaining || children > remaining - pending.len() {
+                fail Error.Corrupt
+            }
+            total += h.count
+            for i in 0..children {
+                let child: u32 = if i == h.count { page_right_child(page, hdr)? } else { be32(page, h.cell(page, i)?)? }
+                if child < 2 || child == node.pgno { fail Error.Corrupt }
+                if child.to_u64() > total_pages { fail Error.Truncated }
+                pending.push(PgNode { pgno: child, depth: node.depth + 1 })
+            }
+        } else {
+            fail Error.Corrupt
+        }
+    }
+    total
+}
+
+/// Counts every row of a table b-tree on pooled pages without decoding a cell.
+/// Uses a bounded depth-first stack (at most `MAX_BTREE_DEPTH` frames) reused
+/// across calls, preserving page-budget, depth and child-pointer checks.
+priv fn count_cells(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let gen = memo_gen(mut p)
+    let limit = main_seek_limit(p)
+    let u = usable(p)
+    let remaining = reachable_pages(p)
+    let queued: u64 = 0
+    let fill_seq: u64 = 0
+    let frame_seq: u64 = 0
+    let stack = std.mem.replace(mut p.io.count_stack, [])
+    stack.clear()
+    let total: u64 = 0
+    let cur = root
+    loop {
+        if remaining == 0 || stack.len() > MAX_BTREE_DEPTH { fail Error.Corrupt }
+        remaining -= 1
+        let (t, missed) = count_fetch(mut p, cur, limit, gen)?
+        if missed { fill_seq += 1 }
+        let cached = false
+        let h: PageLayout = if cached_seek_layout(p.pool, t) is .Some(s) {
+            cached = true
+            s.header
+        } else {
+            // Nothing can evict the just-fetched frame before this borrow.
+            page_layout(slot_bytes(p.pool, t.slot)[0..u], page_header_off(cur))?
+        }
+        if h.kind == PAGE_LEAF_TABLE {
+            total += h.count
+        } else {
+            let children = h.count + 1
+            if h.kind != PAGE_INTERIOR_TABLE || stack.len() >= MAX_BTREE_DEPTH || children > remaining - queued {
+                fail Error.Corrupt
+            }
+            if !cached { let _ = (try cache_seek_layout(mut p.pool, t)).ok() }
+            queued += children
+            stack.push(CountFrame { pgno: cur, hdr: page_header_off(cur), next: 0, ticket: t, layout: h })
+            frame_seq = fill_seq
+        }
+        let found = false
+        while stack.len() > 0 {
+            let top_idx = stack.len() - 1
+            let frame = stack[top_idx]
+            if frame.next > frame.layout.count {
+                let _ = (try stack.pop()).ok()
+                frame_seq = std.u64.MAX
+                continue
+            }
+            let ft = frame.ticket
+            if fill_seq != 0 && frame_seq != fill_seq {
+                if !ticket_valid(p.pool, ft) {
+                    let (reloaded, rm) = count_fetch(mut p, frame.pgno, limit, gen)?
+                    if rm { fill_seq += 1 }
+                    stack[top_idx].ticket = reloaded
+                    ft = reloaded
+                }
+                frame_seq = fill_seq
+            }
+            let pending_child: u32 = 0
+            let batch_reqs: u64 = 0
+            let batch_err: Option<Error> = .None
+            let max_reqs = std.u64.MAX - p.requests
+            if gen != 0 {
+                // Hoist one slice of the parent frame and drain warm resident
+                // leaf children without mutating `p` or re-checking `ft`.
+                let page = slot_bytes(p.pool, ft.slot)[0..u]
+                let f_pgno = frame.pgno
+                let f_hdr = frame.hdr
+                let f_layout = frame.layout
+                let f_count = f_layout.count
+                let idx = frame.next
+                while idx <= f_count {
+                    let child_res: Result<u32, Error> = try {
+                        if idx == f_count { page_right_child(page, f_hdr)? }
+                        else { interior_table_child(page, f_layout.cell(page, idx)?)? }
+                    }
+                    let child = match child_res {
+                        .Ok(c) => c,
+                        .Err(e) => { batch_err = .Some(e); break },
+                    }
+                    if child < 2 || child == f_pgno { batch_err = .Some(Error.Corrupt); break }
+                    let .Some(ct) = memo_frame(p, child, gen) else { pending_child = child; break }
+                    let .Some(cf) = p.pool.frames[ct.slot.raw] else { pending_child = child; break }
+                    if !(cf.heat is .Referenced | .Branch) { pending_child = child; break }
+                    if remaining == 0 { batch_err = .Some(Error.Corrupt); break }
+                    if batch_reqs == max_reqs { batch_err = .Some(Error.ResourceLimit); break }
+                    let ch_res: Result<PageLayout, Error> = if cf.layout is .Table(epoch, s) && epoch == ct.content {
+                        Result.Ok(s.header)
+                    } else {
+                        try page_layout(slot_bytes(p.pool, ct.slot)[0..u], 0)
+                    }
+                    let ch = match ch_res {
+                        .Ok(lh) => lh,
+                        .Err(e) => { batch_reqs += 1; batch_err = .Some(e); break },
+                    }
+                    if ch.kind != PAGE_LEAF_TABLE { pending_child = child; break }
+                    remaining -= 1
+                    queued -= 1
+                    batch_reqs += 1
+                    total += ch.count
+                    idx += 1
+                }
+                frame.next = idx
+            }
+            if batch_reqs != 0 { p.requests += batch_reqs }
+            if batch_err is .Some(e) { fail e }
+            let idx = frame.next
+            if idx > frame.layout.count {
+                let _ = (try stack.pop()).ok()
+                frame_seq = std.u64.MAX
+                continue
+            }
+            let child: u32 = if pending_child != 0 {
+                pending_child
+            } else {
+                let page = slot_bytes(p.pool, ft.slot)[0..u]
+                let c: u32 = if idx == frame.layout.count {
+                    page_right_child(page, frame.hdr)?
+                } else {
+                    interior_table_child(page, frame.layout.cell(page, idx)?)?
+                }
+                if c < 2 || c == frame.pgno { fail Error.Corrupt }
+                c
+            }
+            stack[top_idx].next = idx + 1
+            queued -= 1
+            cur = child
+            found = true
+            break
+        }
+        if !found { break }
+    }
+    stack.clear()
+    let _ = std.mem.replace(mut p.io.count_stack, move stack)
+    total
+}

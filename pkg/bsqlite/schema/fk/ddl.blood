@@ -1,0 +1,117 @@
+namespace bsqlite
+
+/// DROP TABLE performs the FK part of a DELETE before unlinking schema
+/// rows. A mismatched definition itself must still be droppable. Capture
+/// locators outside the action stack; a cascade can delete a later target.
+priv fn drop_effects(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } fails { Error } {
+    if !s.rules.foreign_keys { return }
+    let .Drop(names, _) = edit else { return }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    let .Some(i) = cat.schema.table_index(names[0]) else { return }
+    let table = TableId { raw: i.to_u32() }
+    if !needs_events(cat, s.rules, table) { return }
+    let target = table_object(cat, table)?
+    if cat.objects is .Some(o) && o.triggers.len() != 0 {
+        let visits = TriggerVisits {}
+        visit_trigger(mut visits, .Table(table), .Delete, .None, [], [], true)?
+        visit_programs(mut s.pager, cat, mut s.rules, mut visits)?
+    }
+    let e = exec_scratch()
+    e.hash_key = s.hash_key
+    mu_primary(mut s.pager, cat, table, empty_query(), .None, mut e, mut s.work)?
+    let stack = TriggerStack {}
+    while spool_next(mut s.pager.work, mut s.work.targets, mut e.row)? {
+        let .Some(now) = s.catalog else { fail Error.Corrupt }
+        let t = now.schema.tables[i]
+        let spec = now.trees[now.tables[i].primary.raw]
+        let key = mu_key(spec, e.row.view_of())?
+        if !mu_find(mut s.pager, spec, key, mut e.decode)? { continue }
+        let id = if key is .Rowid(n) { n } else { 0i64 }
+        let defaults = ss_defaults_at(t, s.pager.sql.now_ns)?
+        let old = mu_decode(spec, t, defaults.view_of(), id, mut e.decode)?
+        let event = row_event(target, .Delete(move old), [], .None)
+        let flow = submit_event(mut s, move event, mut stack)?
+        if flow is .Raise {
+            s.rules.flow = move flow
+            if s.pager.err_ext == 0 { s.pager.err_ext = EXT_CONSTRAINT_TRIGGER }
+            fail Error.Constraint
+        }
+    }
+    let .Some(now) = s.catalog else { fail Error.Corrupt }
+    reconcile_debt(mut s.pager, now, s.facts, mut s.rules)?
+}
+
+priv fn references_new(rule: ReferenceRule, cols: u64) -> bool {
+    for ci in rule.columns { if ci.raw.to_u64() >= cols { return true } }
+    false
+}
+
+priv fn references_removed(rule: ReferenceRule, how: RowRewrite) -> bool {
+    let .Rebuild(_, mapping) = how else { return false }
+    for ci in rule.columns {
+        let kept = for source in mapping { if ci == source { break true } } else { false }
+        if !kept { return true }
+    }
+    false
+}
+
+/// Adding a column inserts its rules *before* table constraints in the
+/// text, not necessarily at ordinal zero. Match the surviving declarations
+/// in order. DROP's layout proof guarantees identical primary locators.
+priv fn alter_rule_map(before: Catalog, after: Catalog, table: TableId, how: RowRewrite) -> Vec<Option<u32>> fails { Error } {
+    let .Some(a) = before.objects else { fail Error.Corrupt }
+    let .Some(b) = after.objects else { fail Error.Corrupt }
+    let width = before.schema.tables[table.raw].cols.len()
+    let kept: Vec<u32> = []
+    for rule in b.references {
+        if rule.owner == table && !references_new(rule, width) { kept.push(rule.ordinal) }
+    }
+    let ordinals: Vec<Option<u32>> = []
+    let i = 0u64
+    for rule in a.references {
+        if rule.owner != table { continue }
+        if references_removed(rule, how) { ordinals.push(.None); continue }
+        if i >= kept.len() { fail Error.Corrupt }
+        ordinals.push(.Some(kept[i]))
+        i += 1
+    }
+    if i != kept.len() { fail Error.Corrupt }
+    ordinals
+}
+
+/// Transfer obligations all at once: adjacent ordinal shifts must not
+/// consume each other's entries. Do not silently forgive an outstanding
+/// obligation by dropping the very column which declared it.
+priv fn alter_debt(mut p: Pager, before: Catalog, after: Catalog, rule: AlterRule, how: RowRewrite,
+              mut log: ConstraintLog) needs { std.sys.Fs } fails { Error } {
+    let table = rule.table
+    if rule.reference_default {
+        let primary = before.trees[before.tables[table.raw].primary.raw]
+        let c = open_cursor(p, primary, .Current, .Asc)
+        if first(mut p, primary, mut c)? is .Some { fail Error.Sql { at: 0 } }
+    }
+    if log.live.len() == 0 || before.schema.tables[table.raw].cols.len() == after.schema.tables[table.raw].cols.len() { return }
+    let owner = table_object(before, table)?
+    let ordinals = alter_rule_map(before, after, table, how)?
+    let changed: Vec<u64> = []
+    for at in log.live.values_view() {
+        let .Open(v) = log.changes[at] else { fail Error.Corrupt }
+        if v.rule.owner != owner { continue }
+        if v.rule.ordinal.to_u64() >= ordinals.len() { fail Error.Corrupt }
+        let .Some(dest) = ordinals[v.rule.ordinal] else { fail Error.Sql { at: 0 } }
+        if dest != v.rule.ordinal { changed.push(at) }
+    }
+    for at in changed {
+        let .Open(v) = log.changes[at] else { fail Error.Corrupt }
+        let item = copy_violation(v)
+        resolve_debt(mut log, move item)?
+    }
+    for at in changed {
+        let .Open(v) = log.changes[at] else { fail Error.Corrupt }
+        let item = copy_violation(v)
+        let immediate = debt_entry_immediate(log, at)?
+        let .Some(dest) = ordinals[item.rule.ordinal] else { fail Error.Corrupt }
+        item.rule.ordinal = dest
+        open_debt(mut log, move item, immediate)?
+    }
+}

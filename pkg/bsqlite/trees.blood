@@ -1,0 +1,371 @@
+/// The trees of a database without SQL, for a program that knows its own tables. [[Trees]] has the locks, the log, the
+/// checkpoints and the tree editor of [[Database]], and reaches no parser, planner or executor, so none of those is linked.
+/// Whoever writes through it keeps the indexes, the constraints and `sqlite_schema` in step itself.
+namespace bsqlite
+
+/// One tree and the shape of its entries.
+pub struct Tree { priv spec: TreeSpec }
+
+/// The rows of a rowid table with `columns` columns, `alias` of them the INTEGER PRIMARY KEY.
+pub fn Tree.rows(root: u32, columns: u32, alias: Option<u32>) -> Tree {
+    let slots: Vec<Field> = []
+    for i in 0..columns { slots.push(if alias == .Some(i) { Field.NullAlias } else { Field.Column(ColumnId { raw: i }) }) }
+    Tree { spec: TreeSpec { id: TreeId { raw: root }, root: PageId { raw: root }, kind: .Rowids(TableId { raw: root }), slots, order: [], unique: .None } }
+}
+
+/// An index over `columns` of a rowid table, each ascending and compared as bytes.
+pub fn Tree.index(root: u32, columns: [u32], unique: bool) -> Tree {
+    let slots: Vec<Field> = []
+    let order: Vec<SortTerm> = []
+    for c in columns {
+        order.push(SortTerm { field: slots.len().to_u32(), coll: .Binary, direction: .Asc })
+        slots.push(.Column(ColumnId { raw: c }))
+    }
+    order.push(SortTerm { field: slots.len().to_u32(), coll: .Binary, direction: .Asc })
+    slots.push(.Rowid)
+    Tree { spec: TreeSpec {
+        id: TreeId { raw: root }, root: PageId { raw: root }, kind: .Secondary(IndexId { raw: root }), slots, order,
+        unique: if unique { UniquePrefix.Terms(columns.len.to_u32()) } else { .None },
+    } }
+}
+
+/// What a STRICT column holds.
+@derive(Copy, Eq)
+pub enum StrictType { Int, Real, Text, Blob }
+
+/// A column, for the check of a file: `missing` is what a row from before the column has there.
+@derive(Copy)
+pub struct TreeColumn { pub holds: StrictType, pub required: bool, pub missing: Option<i64> = .None }
+
+/// A STRICT rowid table and its indexes, for the check of a file.
+pub struct TreeTable { pub rows: Tree, pub columns: Vec<TreeColumn>, pub indexes: Vec<(Tree, Vec<u32>)> }
+
+/// A row of `sqlite_schema`.
+pub struct SchemaRow { pub rowid: i64, pub vals: Vec<OwnedVal> }
+
+pub linear struct Trees {
+    priv pager: Pager,
+    priv tmp: TreeWork,
+    priv decode: Decode,
+    priv cfg: Settings,
+    priv record: std.bytes.Bytes,
+    priv shm: Vec<ShmMap>,
+    priv shm_tried: Option<std.sys.FileId> = .None,
+}
+
+priv fn trees_of(move p: Pager) -> Trees needs { std.sys.Fs } {
+    enable_rollback_dynamic(mut p)
+    release_tx_locks(mut p)
+    let cfg = settings(journal_mode(header(p)))
+    let t = Trees { pager: move p, tmp: tree_work(), decode: decode_new(), cfg, record: std.bytes.Bytes.new(), shm: Vec.new_linear<ShmMap>() }
+    t.sync()
+    move t
+}
+
+priv fn trees_acquire(path: str) -> Pager needs { std.sys.Fs } fails { Error } {
+    let scratch = ensure_parent_dir(path, std.path.host_flavor())?
+    let wal: bool = main_is_wal(path)
+    if shared_wal_supported() && wal { acquire(path, .SharedWriter, scratch)? }
+    else { acquire_in(path, .Exclusive, scratch, !wal && rollback_dynamic_supported())? }
+}
+
+/// Opens a database this program has checked before.
+pub fn Trees.open(path: str) -> Trees needs { std.sys.Fs } fails { Error } {
+    let p = trees_acquire(path)?
+    if page_count(p) != 0 && !is_virtual(p) {
+        let facts = empty_evidence()
+        if (try admit_writer_trusted(mut p, mut facts)) is .Err(e) { Pager.close(move p); fail e }
+    }
+    trees_of(move p)
+}
+
+/// Opens a database and walks every page of it, or makes it with its first commit. `describe` gives the tables for the rows of
+/// `sqlite_schema`.
+pub fn Trees.open_checked(path: str, describe: |[SchemaRow]| -> Vec<TreeTable> fails E) -> Trees needs { std.sys.Fs } fails { Error, E } {
+    let p = trees_acquire(path)?
+    if page_count(p) != 0 && !is_virtual(p) {
+        errdefer Pager.close(move p)
+        trees_prove(mut p, describe)?
+    }
+    trees_of(move p)
+}
+
+priv fn trees_prove(mut p: Pager, describe: |[SchemaRow]| -> Vec<TreeTable> fails E) needs { std.sys.Fs } fails { Error, E } {
+    let head = p.snap.head
+    if head.rest.largest_root != 0 || head.rest.incremental != 0 || head.header.write_version != head.header.read_version { fail Error.Unsupported }
+    p.io.proof_run = .None
+    p.proof = .Checking
+    let a = Admission { claims: Claims { count: 0 } }
+    let sink = admit_sink()
+    proof_walk(mut p, mut a, schema_tree(), mut sink)?
+    let rows: Vec<SchemaRow> = []
+    for i in 0..sink.catalog.len() { rows.push(SchemaRow { rowid: sink.rowids[i], vals: sink.catalog[i].clone() }) }
+    if rows.len() != 0 && head.header.schema_format != 4 { fail Error.Unsupported }
+    for table in describe(rows.view_of())? {
+        let _ = catalog_root(p, table.rows.spec.root.raw)?
+        let primary = admit_sink()
+        for i in 0..table.columns.len() {
+            let c = table.columns[i]
+            if table.rows.spec.slots[i] is .NullAlias {
+                primary.defaults.push(.Null)
+                primary.alias = .Some(i)
+                primary.strict.push(.Any)
+                continue
+            }
+            primary.defaults.push(match c.missing { .Some(n) => MissingValue.Integer(n), .None => .Null })
+            primary.strict.push(strict_class(c.holds))
+            if c.required { require_slot(mut primary, i) }
+        }
+        proof_walk(mut p, mut a, table.rows.spec, mut primary)?
+        for index in table.indexes {
+            let _ = catalog_root(p, index.0.spec.root.raw)?
+            let keys = admit_sink()
+            for c in index.1 { keys.strict.push(strict_class(table.columns[c].holds)) }
+            keys.strict.push(.Any)
+            proof_walk(mut p, mut a, index.0.spec, mut keys)?
+        }
+    }
+    prove_free(mut p, mut a)?
+    close_admission(mut p, mut a)?
+}
+
+priv fn strict_class(t: StrictType) -> StrictClass { match t { .Int => .Int, .Real => .Real, .Text => .Text, .Blob => .Blob } }
+
+pub fn Trees.close(move t: Trees) needs { std.sys.Fs } {
+    let Trees { pager, shm, .. } = move t
+    if in_transaction(pager) && !(pager.phase is .Poisoned) { let _ = try abort(mut pager) }
+    drop_shm_maps(move shm)
+    Pager.close(move pager)
+}
+
+fn Trees.sync(mut t: Trees) needs { std.sys.Fs } { sync_shm(mut t.pager, mut t.shm, mut t.shm_tried) }
+
+pub fn Trees.set_busy_timeout(mut t: Trees, ms: i64) { t.pager.busy_timeout_ms = clamp_busy_timeout(ms) }
+
+/// Keeps `kib` KiB of pages.
+pub fn Trees.set_cache(mut t: Trees, kib: u64) needs { std.sys.Fs } fails { Error } {
+    let setting = 0 - kib.to_i64()
+    resize_pool(mut t.pager, cache_frames(setting, t.pager.pool.geometry.size))?
+    t.pager.cache_size = .Some(setting)
+}
+
+/// Every commit is on the disk before it returns.
+pub fn Trees.set_full_sync(mut t: Trees) { t.cfg.sync = .Full }
+
+pub fn Trees.is_wal(t: Trees) -> bool { journal_mode(header(t.pager)) == .Wal }
+
+/// Changes a database to a write-ahead log.
+pub fn Trees.use_wal(mut t: Trees) needs { std.sys.Fs } fails { Error } {
+    if t.is_wal() { return }
+    let deadline = guard_deadline(t.pager)
+    if is_rollback_dynamic(t.pager) && t.pager.files.main is .Some { t.lock_rollback()? }
+    let pageless = is_virtual(t.pager)
+    let switched = try change_mode_until(mut t.pager, .Wal, mut t.cfg, deadline)
+    if t.pager.lease.guard is .Live | .IdleLocked { t.pager.main_lock = .None }
+    if switched is .Err(e) {
+        release_tx_locks(mut t.pager)
+        fail e
+    }
+    if t.cfg.sync is .Default | .WalPending | .AppleWal {
+        let next = settings(.Wal).sync
+        t.cfg.sync = if next is .AppleWal && !pageless { .WalPending } else { next }
+    }
+    release_tx_locks(mut t.pager)
+    t.sync()
+}
+
+/// Moves the log into the database and empties it. False when another connection kept it from that.
+pub fn Trees.empty_log(mut t: Trees) -> bool needs { std.sys.Fs } fails { Error } {
+    if in_transaction(t.pager) { fail Error.Transaction }
+    if !(t.pager.snap.base is .Wal) { return true }
+    let done = try checkpoint(mut t.pager, .Truncate)
+    release_tx_locks(mut t.pager)
+    t.sync()
+    match done { .Ok(_) => true, .Err(e) => if e is .Busy { false } else { fail e } }
+}
+
+priv fn trees_admit(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.proof is .Needed && page_count(p) != 0 && !is_virtual(p) {
+        let facts = empty_evidence()
+        admit_writer_trusted(mut p, mut facts)?
+    }
+}
+
+fn Trees.lock_rollback(mut t: Trees) needs { std.sys.Fs } fails { Error } {
+    let _ = refresh_rollback_pager(mut t.pager, true)?
+    errdefer release_tx_locks(mut t.pager)
+    trees_admit(mut t.pager)?
+    if t.pager.lease.access is .SharedWriter {
+        acquire_wal_write_lock(mut t.pager)?
+        let _ = refresh_writer_locked_in(mut t.pager, t.shm.view_linear())?
+        trees_admit(mut t.pager)?
+    }
+}
+
+/// Sees the last commit, and holds it until [[Trees.end_read]].
+pub fn Trees.begin_read(mut t: Trees) needs { std.sys.Fs } fails { Error } {
+    if in_transaction(t.pager) { return }
+    if t.pager.phase is .Poisoned { fail Error.Io }
+    check_read_lease(t.pager)?
+    if is_rollback_dynamic(t.pager) && t.pager.files.main is .Some {
+        let _ = refresh_rollback_pager(mut t.pager, false)?
+    } else {
+        let _ = refresh_pager_in(mut t.pager, t.shm.view_linear())?
+    }
+    if (try trees_admit(mut t.pager)) is .Err(e) { release_tx_locks(mut t.pager); fail e }
+    if t.pager.files.shm is .Some && t.shm.is_empty_linear() && t.shm_tried is .None { t.sync() }
+}
+
+pub fn Trees.end_read(mut t: Trees) needs { std.sys.Fs } { if !in_transaction(t.pager) { release_tx_locks(mut t.pager) } }
+
+/// Begins a transaction that holds the database for writing, waiting for another writer as long as the busy timeout says.
+pub fn Trees.begin_write(mut t: Trees) needs { std.sys.Fs } fails { Error } {
+    if in_transaction(t.pager) { fail Error.Transaction }
+    if t.pager.phase is .Poisoned { fail Error.Io }
+    check_read_lease(t.pager)?
+    let locked = try {
+        if t.pager.lease.access is .SharedWriter {
+            acquire_wal_write_lock(mut t.pager)?
+            let _ = refresh_writer_locked_in(mut t.pager, t.shm.view_linear())?
+            trees_admit(mut t.pager)?
+        } else if is_rollback_dynamic(t.pager) && t.pager.files.main is .Some { t.lock_rollback()? }
+        t.pager.tx_eager = true
+        begin(mut t.pager, .Explicit)?
+        t.pager.tx_snap = .None
+    }
+    if locked is .Err(e) { release_tx_locks(mut t.pager); fail e }
+}
+
+pub fn Trees.commit(mut t: Trees) needs { std.sys.Fs } fails { Error } {
+    if !in_transaction(t.pager) { fail Error.Transaction }
+    if t.pager.tx_write_lock { verify_writer_names(t.pager)? } else { check_lease(t.pager)? }
+    let had_main = t.pager.files.main is .Some
+    let done = try {
+        match move seal(mut t.pager)? {
+            .Some(batch) => publish_after(mut t.pager, move batch, t.cfg, .Proved)?,
+            .None => {}
+        }
+    }
+    if done is .Err { t.pager.phase = .Poisoned }
+    if !had_main && t.pager.files.main is .Some && t.pager.lease.guard is .Private { t.pager.main_lock = .Exclusive }
+    release_tx_locks(mut t.pager)
+    t.sync()
+    done?
+}
+
+pub fn Trees.rollback(mut t: Trees) needs { std.sys.Fs } fails { Error } {
+    if in_transaction(t.pager) { abort(mut t.pager)? } else { release_tx_locks(mut t.pager) }
+}
+
+pub fn Trees.is_in_transaction(t: Trees) -> bool { in_transaction(t.pager) }
+
+pub fn Trees.is_poisoned(t: Trees) -> bool { t.pager.phase is .Poisoned }
+
+pub fn Trees.user_version(t: Trees) -> i64 { header(t.pager).user_version.to_i32().to_i64() }
+
+/// A number that changes with every change to `sqlite_schema`, whoever makes it.
+pub fn Trees.schema_cookie(t: Trees) -> u32 { header(t.pager).schema_cookie }
+
+pub fn Trees.set_user_version(mut t: Trees, version: u32) fails { Error } {
+    let h = header(t.pager)
+    h.user_version = version
+    edit_header(mut t.pager, h)?
+}
+
+/// The tree of `sqlite_schema` itself: type, name, tbl_name, rootpage and sql.
+pub fn Trees.root_tree(t: Trees) -> Tree { let _ = t; Tree { spec: schema_tree() } }
+
+/// Tells every connection to read `sqlite_schema` again.
+pub fn Trees.schema_changed(mut t: Trees) fails { Error } { ss_format_schema(mut t.pager)?; ss_bump_cookie(mut t.pager)? }
+
+/// A new empty tree, for a table's rows or for an index. Answers its root.
+pub fn Trees.make(mut t: Trees, index: bool) -> u32 needs { std.sys.Fs } fails { Error } {
+    ss_new_root(mut t.pager, TreeId { raw: 0 }, if index { 10 } else { 13 })?.raw
+}
+
+// ---- entries ----------------------------------------------------------------------
+
+/// A place among the entries of a tree. A change to the database ends it.
+pub struct TreePlace { priv c: Cursor, priv at: Option<Place> }
+
+pub fn TreePlace.is_end(p: TreePlace) -> bool { p.at is .None }
+
+priv fn trees_cursor(p: Pager, tree: Tree, down: bool) -> Cursor { open_cursor(p, tree.spec, .Current, if down { .Desc } else { .Asc }) }
+
+/// The first entry, or the last with `down`.
+pub fn Trees.start(mut t: Trees, tree: Tree, down: bool) -> TreePlace needs { std.sys.Fs } fails { Error } {
+    let c = trees_cursor(t.pager, tree, down)
+    let at = first(mut t.pager, tree.spec, mut c)?
+    TreePlace { c, at }
+}
+
+/// The first entry of an index that is not before `key`, its first columns. With `down`, the last that is not after it.
+pub fn Trees.find(mut t: Trees, tree: Tree, key: [OwnedVal], down: bool) -> TreePlace needs { std.sys.Fs } fails { Error } {
+    let c = trees_cursor(t.pager, tree, down)
+    put_record(key, 0, [], mut t.record)?
+    let at = seek(mut t.pager, tree.spec, mut c, .Record(t.record.view_of(), key.len.to_u32()), .Lower, mut t.decode)?
+    TreePlace { c, at }
+}
+
+/// The row with `rowid`, or the first after it.
+pub fn Trees.seek_row(mut t: Trees, tree: Tree, rowid: i64) -> TreePlace needs { std.sys.Fs } fails { Error } {
+    let c = trees_cursor(t.pager, tree, false)
+    let at = seek(mut t.pager, tree.spec, mut c, .Rowid(rowid), .Lower, mut t.decode)?
+    TreePlace { c, at }
+}
+
+pub fn Trees.next(mut t: Trees, tree: Tree, mut p: TreePlace) needs { std.sys.Fs } fails { Error } {
+    if p.at is .Some { p.at = advance(mut t.pager, tree.spec, mut p.c, mut t.decode)? }
+}
+
+pub fn Trees.rowid(mut t: Trees, tree: Tree, p: TreePlace) -> i64 needs { std.sys.Fs } fails { Error } {
+    let .Some(at) = p.at else { fail Error.Usage }
+    place_rowid(mut t.pager, tree.spec, p.c, at)?
+}
+
+/// The values of an entry. A row from before a column was added has fewer.
+pub fn Trees.values(mut t: Trees, tree: Tree, p: TreePlace) -> Vec<OwnedVal> needs { std.sys.Fs } fails { Error } {
+    let .Some(at) = p.at else { fail Error.Usage }
+    let data = payload_at(mut t.pager, tree.spec, p.c, at)?
+    load_payload(mut t.pager, .Current, data, mut t.decode.bytes)?
+    let out: Vec<OwnedVal> = []
+    decode_owned(t.decode.bytes.view_of(), std.u64.MAX, mut out)?
+    out
+}
+
+/// How many bytes the text or blob in `column` has, without reading them.
+pub fn Trees.length(mut t: Trees, tree: Tree, p: TreePlace, column: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let .Some(at) = p.at else { fail Error.Usage }
+    let data = payload_at(mut t.pager, tree.spec, p.c, at)?
+    t.decode.bytes.clear()
+    let w = walk_payload(data)?
+    pull_payload(mut t.pager, .Current, mut w, data.local.to_u64(), mut t.decode.bytes)?
+    record_prefix(t.decode.bytes.view_of(), data.total, column + 1, mut t.decode.left.types, mut t.decode.left.offs)?
+    if column < t.decode.left.types.len() { serial_len(t.decode.left.types[column])? } else { 0 }
+}
+
+/// Adds a row, or fails `Constraint` when the rowid is taken.
+pub fn Trees.add_row(mut t: Trees, tree: Tree, rowid: i64, vals: [OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    put_record(vals, rowid, tree.spec.slots.view_of(), mut t.record)?
+    change_cell(mut t.pager, tree.spec, .Add(.Rowid(rowid), t.record.view_of()), mut t.tmp)?
+}
+
+pub fn Trees.replace_row(mut t: Trees, tree: Tree, rowid: i64, vals: [OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    put_record(vals, rowid, tree.spec.slots.view_of(), mut t.record)?
+    change_cell(mut t.pager, tree.spec, .Replace(.Rowid(rowid), t.record.view_of()), mut t.tmp)?
+}
+
+pub fn Trees.remove_row(mut t: Trees, tree: Tree, rowid: i64) needs { std.sys.Fs } fails { Error } {
+    change_cell(mut t.pager, tree.spec, .Remove(.Rowid(rowid)), mut t.tmp)?
+}
+
+/// Adds the entry of an index for the row `rowid` with the columns `vals`.
+pub fn Trees.add_entry(mut t: Trees, tree: Tree, rowid: i64, vals: [OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    put_record(vals, rowid, tree.spec.slots.view_of(), mut t.record)?
+    change_cell(mut t.pager, tree.spec, .Add(.Record(t.record.view_of(), tree.spec.order.len().to_u32()), t.record.view_of()), mut t.tmp)?
+}
+
+pub fn Trees.remove_entry(mut t: Trees, tree: Tree, rowid: i64, vals: [OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    put_record(vals, rowid, tree.spec.slots.view_of(), mut t.record)?
+    change_cell(mut t.pager, tree.spec, .Remove(.Record(t.record.view_of(), tree.spec.order.len().to_u32())), mut t.tmp)?
+}

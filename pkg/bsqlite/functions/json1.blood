@@ -1,0 +1,847 @@
+namespace bsqlite
+
+// JSON1 parser, path engine and functions. Scalar tokens retain their exact
+// source bytes so json()/json_set() round-trip number spellings, escapes and
+// duplicate object keys.
+
+priv enum JKind {
+    Null, True, False,
+    RawNumber(Vec<u8>),
+    RawString(Vec<u8>),
+    Array(Vec<u64>),
+    Object(Vec<JMember>),
+}
+
+priv struct JMember {
+    key_raw: Vec<u8>,
+    key_dec: Vec<u8>,
+    val: u64,
+}
+
+priv struct JNode { kind: JKind }
+
+priv struct JDoc {
+    nodes: Vec<JNode>,
+    root: u64,
+    budget_bytes: u64 = 0,
+}
+
+priv struct JParse {
+    b: [u8],
+    at: u64,
+    doc: JDoc,
+    depth: u64,
+    json5: bool,
+}
+
+priv fn jp_is_line_sep(b: [u8], at: u64) -> bool {
+    at + 2 < b.len && b[at] == 0xe2u8 && b[at + 1] == 0x80u8 &&
+        (b[at + 2] == 0xa8u8 || b[at + 2] == 0xa9u8)
+}
+
+priv fn jp_skip(mut p: JParse) fails { Error } {
+    loop {
+        while p.at < p.b.len {
+            let c: u8 = p.b[p.at]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' { p.at += 1 }
+            else if p.json5 && jp_is_line_sep(p.b, p.at) { p.at += 3 }
+            else { break }
+        }
+        if p.json5 && p.at + 1 < p.b.len && p.b[p.at] == '/' && p.b[p.at + 1] == '*' {
+            let start: u64 = p.at
+            p.at += 2
+            let closed: bool = false
+            while p.at + 1 < p.b.len {
+                if p.b[p.at] == '*' && p.b[p.at + 1] == '/' {
+                    p.at += 2
+                    closed = true
+                    break
+                }
+                p.at += 1
+            }
+            if !closed { fail Error.Sql { at: start } }
+            continue
+        }
+        if p.json5 && p.at + 1 < p.b.len && p.b[p.at] == '/' && p.b[p.at + 1] == '/' {
+            p.at += 2
+            while p.at < p.b.len {
+                let c: u8 = p.b[p.at]
+                if c == '\n' || c == '\r' || jp_is_line_sep(p.b, p.at) { break }
+                p.at += 1
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn jp_new(mut p: JParse, move kind: JKind) -> u64 fails { Error } {
+    j_doc_new(mut p.doc, move kind)?
+}
+
+/// First offset in `b[from..n]` where `b[i]` is `< 0x20`, `'"'`, `'\\'`, or `q`, or `n` if none.
+@overflow(wrap)
+priv fn j_find_str_stop(b: [u8], from: u64, n: u64, q: u8) -> u64 {
+    let i: u64 = from
+    if i < n && n - i >= 32u64 {
+        let v_sp: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        let v_qt: simd<u8, 32> = std.simd.u8x32.splat(34u8)
+        let v_bs: simd<u8, 32> = std.simd.u8x32.splat(92u8)
+        let v_q: simd<u8, 32> = std.simd.u8x32.splat(q)
+        let lim: u64 = n - 32u64
+        while i <= lim {
+            let v: simd<u8, 32> = std.simd.u8x32.load(b, i)
+            let m: u32 = (((v < v_sp) | (v == v_qt)) | ((v == v_bs) | (v == v_q))).bitmask()
+            if m != 0u32 { return i + m.to_u64().trailing_zeros() }
+            i += 32u64
+        }
+        if i < n {
+            let v: simd<u8, 32> = std.simd.u8x32.load(b, lim)
+            let skip: u32 = (i - lim).to_u32()
+            let m: u32 = (((v < v_sp) | (v == v_qt)) | ((v == v_bs) | (v == v_q))).bitmask() & (0xffff_ffffu32 << skip)
+            if m != 0u32 { return lim + m.to_u64().trailing_zeros() }
+        }
+        return n
+    }
+    while i < n {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 34u8 || c == 92u8 || c == q { return i }
+        i += 1u64
+    }
+    n
+}
+
+priv fn jp_scan_string(mut p: JParse) -> Vec<u8> fails { Error } {
+    jp_scan_string_mode(mut p, false)?
+}
+
+priv fn jp_scan_string_mode(mut p: JParse, allow_other_escape: bool) -> Vec<u8> fails { Error } {
+    let start: u64 = p.at
+    if p.at >= p.b.len { fail Error.Sql { at: start } }
+    let q: u8 = p.b[p.at]
+    if q != '"' && !(p.json5 && q == '\'') { fail Error.Sql { at: start } }
+    p.at += 1
+    let body_start: u64 = p.at
+    let first: u64 = j_find_str_stop(p.b, body_start, p.b.len, q)
+    if first >= p.b.len { fail Error.Sql { at: start } }
+    if p.b[first] == q {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(first - body_start + 2u64)
+        out.push_byte('"')
+        if first > body_start { out.push_bytes(p.b[body_start..first]) }
+        out.push_byte('"')
+        p.at = first + 1u64
+        return out.into_vec()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(first - body_start + 16u64)
+    out.push_byte('"')
+    if first > body_start { out.push_bytes(p.b[body_start..first]) }
+    p.at = first
+    let prev_hi: bool = false
+    while p.at < p.b.len {
+        let was_hi: bool = prev_hi
+        prev_hi = false
+        let c: u8 = p.b[p.at]
+        if c == q {
+            p.at += 1
+            out.push_byte('"')
+            return out.into_vec()
+        }
+        if c == '\n' || c == '\r' {
+            if !p.json5 { fail Error.Sql { at: p.at } }
+            if c == '\n' { out.push_str("\\n") } else { out.push_str("\\r") }
+            p.at += 1
+            continue
+        }
+        if c == '\\' {
+            p.at += 1
+            if p.at >= p.b.len { fail Error.Sql { at: p.at } }
+            let e: u8 = p.b[p.at]
+            if e == 'x' {
+                if !p.json5 { fail Error.Sql { at: p.at } }
+                if p.at + 2 >= p.b.len || hex_digit(p.b[p.at + 1]) < 0 || hex_digit(p.b[p.at + 2]) < 0 {
+                    fail Error.Sql { at: p.at }
+                }
+                out.push_str("\\u00")
+                out.push_byte(p.b[p.at + 1])
+                out.push_byte(p.b[p.at + 2])
+                p.at += 3
+            } else if e == 'u' {
+                if p.at + 4 >= p.b.len { fail Error.Sql { at: p.at } }
+                let cp: u32 = 0
+                for k in 1..5 {
+                    let d: i64 = hex_digit(p.b[p.at + k])
+                    if d < 0 { fail Error.Sql { at: p.at + k } }
+                    cp = (cp << 4) | d.to_u32()
+                }
+                out.push_str("\\u")
+                out.push_bytes(p.b[(p.at + 1)..(p.at + 5)])
+                prev_hi = cp >= 0xd800 && cp <= 0xdbff
+                p.at += 5
+            } else if e == 'v' && p.json5 {
+                out.push_str("\\u000b")
+                p.at += 1
+            } else if e == '0' && p.json5 {
+                out.push_str("\\u0000")
+                p.at += 1
+            } else if (e == '\n' || e == '\r') && p.json5 {
+                // Keep a continuation break after a high surrogate so decoding never pairs across it.
+                if was_hi { out.push_byte('\\'); out.push_byte('\n') }
+                p.at += 1
+                if e == '\r' && p.at < p.b.len && p.b[p.at] == '\n' { p.at += 1 }
+            } else if p.json5 && e == 0xe2u8 && p.at + 3 <= p.b.len && p.b[p.at + 1] == 0x80u8 && (p.b[p.at + 2] == 0xa8u8 || p.b[p.at + 2] == 0xa9u8) {
+                if was_hi { out.push_byte('\\'); out.push_byte('\n') }
+                p.at += 3
+            } else if e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                out.push_byte('\\')
+                out.push_byte(e)
+                p.at += 1
+            } else if e == '"' {
+                out.push_str("\\\"")
+                p.at += 1
+            } else if e == '\\' {
+                out.push_str("\\\\")
+                p.at += 1
+            } else if e == '/' {
+                out.push_str("\\/")
+                p.at += 1
+            } else if e == '\'' && p.json5 {
+                out.push_byte('\'')
+                p.at += 1
+            } else if allow_other_escape {
+                out.push_byte('\\')
+                out.push_byte(e)
+                p.at += 1
+            } else { fail Error.Sql { at: p.at } }
+        } else if c < 0x20u8 {
+            if !p.json5 { fail Error.Sql { at: p.at } }
+            out.push_str("\\u00")
+            out.push_hex(c.to_u64(), 2, .Lower)
+            p.at += 1
+        } else if c == '"' {
+            out.push_str("\\\"")
+            p.at += 1
+        } else {
+            let next: u64 = j_find_str_stop(p.b, p.at + 1u64, p.b.len, q)
+            out.push_bytes(p.b[p.at..next])
+            p.at = next
+        }
+    }
+    fail Error.Sql { at: start }
+}
+
+priv fn j_utf8_push(mut out: std.bytes.Bytes, cp: u32, keep_surrogates: bool) {
+    if keep_surrogates && cp >= 0xd800 && cp <= 0xdfff {
+        // Preserve lone UTF-16 surrogates as three-byte WTF-8 sequences for key matching.
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        let _ = out.push_scalar(cp)
+    }
+}
+
+priv fn j_decode_string(raw: [u8], keep_surrogates: bool) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if raw.len < 2 { return [] }
+    let b: [u8] = raw
+    let i: u64 = 1
+    let end: u64 = raw.len - 1
+    while i < end {
+        let c: u8 = b[i]
+        if c != '\\' {
+            out.push_byte(c)
+            i += 1
+        } else {
+            i += 1
+            let e: u8 = if i < end { b[i] } else { 0 }
+            i += 1
+            if e == '"' { out.push_byte('"') }
+            else if e == '\\' { out.push_byte('\\') }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'b' { out.push_byte(8) }
+            else if e == 'f' { out.push_byte(12) }
+            else if e == 'n' { out.push_byte(10) }
+            else if e == 'r' { out.push_byte(13) }
+            else if e == 't' { out.push_byte(9) }
+            else if e == '\n' { () }
+            else if e == '\r' { if i < end && b[i] == '\n' { i += 1 } }
+            else if e == 0xe2u8 && i + 2 <= end && b[i] == 0x80u8 && (b[i + 1] == 0xa8u8 || b[i + 1] == 0xa9u8) {
+                i += 2
+            }
+            else if e == 'x' {
+                let mut_cp: u32 = 0
+                for k in 0..2 {
+                    let d: i64 = if i < end { hex_digit(b[i]) } else { -1 }
+                    mut_cp = (mut_cp << 4) | (if d < 0 { 0u32 } else { d.to_u32() })
+                    i += 1
+                }
+                j_utf8_push(mut out, mut_cp, keep_surrogates)
+            }
+            else if e == 'u' {
+                let mut_cp: u32 = 0
+                for k in 0..4 {
+                    let d: i64 = hex_digit(b[i + k])
+                    mut_cp = (mut_cp << 4) | (if d < 0 { 0u32 } else { d.to_u32() })
+                }
+                i += 4
+                if mut_cp >= 0xd800 && mut_cp <= 0xdbff && i + 5 < end && b[i] == '\\' && b[i + 1] == 'u' {
+                    let mut_lo: u32 = 0
+                    for k in 0..4 {
+                        let d: i64 = hex_digit(b[i + 2 + k])
+                        mut_lo = (mut_lo << 4) | (if d < 0 { 0u32 } else { d.to_u32() })
+                    }
+                    if mut_lo >= 0xdc00 && mut_lo <= 0xdfff {
+                        let full: u32 = 0x10000 + ((mut_cp - 0xd800) << 10) + (mut_lo - 0xdc00)
+                        j_utf8_push(mut out, full, keep_surrogates)
+                        i += 6
+                    } else { j_utf8_push(mut out, mut_cp, keep_surrogates) }
+                } else { j_utf8_push(mut out, mut_cp, keep_surrogates) }
+            } else { out.push_byte(e) }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn j_match_ascii_ci(b: [u8], at: u64, kw: [u8]) -> bool {
+    if at > b.len || kw.len > b.len - at { return false }
+    for k in 0..kw.len {
+        let c: u8 = b[at + k]
+        let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != kw[k] { return false }
+    }
+    true
+}
+
+priv fn jp_number5(mut p: JParse) -> u64 fails { Error } {
+    let start: u64 = p.at
+    let neg: bool = false
+    if p.at < p.b.len && (p.b[p.at] == '+' || p.b[p.at] == '-') {
+        neg = p.b[p.at] == '-'
+        p.at += 1
+    }
+    let inf_len: u64 = if j_match_ascii_ci(p.b, p.at, b"infinity") { 8 }
+        else if j_match_ascii_ci(p.b, p.at, b"inf") { 3 }
+        else { 0 }
+    if inf_len > 0 {
+        p.at += inf_len
+        let raw: Vec<u8> = []
+        if neg { raw.push_bytes(b"-9e999") } else { raw.push_bytes(b"9e999") }
+        return jp_new(mut p, JKind.RawNumber(raw))?
+    }
+    if p.at + 3 <= p.b.len && p.b[p.at..(p.at + 3)].eq(b"NaN") {
+        p.at += 3
+        return jp_new(mut p, JKind.Null)?
+    }
+    if p.at + 1 < p.b.len && p.b[p.at] == '0' && (p.b[p.at + 1] == 'x' || p.b[p.at + 1] == 'X') {
+        p.at += 2
+        let hs: u64 = p.at
+        let val: u64 = 0
+        let over: bool = false
+        while p.at < p.b.len && hex_digit(p.b[p.at]) >= 0 {
+            let d: u64 = hex_digit(p.b[p.at]).to_u64()
+            if !over {
+                if val > (std.u64.MAX - d) / 16 {
+                    over = true
+                } else {
+                    val = val * 16 + d
+                }
+            }
+            p.at += 1
+        }
+        if p.at == hs { fail Error.Sql { at: start } }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        if neg { out.push_byte('-') }
+        if over {
+            out.push_str("9.0e999")
+        } else {
+            out.push_u64(val)
+        }
+        return jp_new(mut p, JKind.RawNumber(out.into_vec()))?
+    }
+    let num_start: u64 = p.at
+    let int_digits: u64 = 0
+    while p.at < p.b.len && is_digit(p.b[p.at]) { int_digits += 1; p.at += 1 }
+    if int_digits > 1 && p.b[num_start] == '0' { fail Error.Sql { at: num_start } }
+    let mut_frac_digits: u64 = 0
+    if p.at < p.b.len && p.b[p.at] == '.' {
+        p.at += 1
+        while p.at < p.b.len && is_digit(p.b[p.at]) { mut_frac_digits += 1; p.at += 1 }
+    }
+    if int_digits == 0 && mut_frac_digits == 0 { fail Error.Sql { at: start } }
+    if p.at < p.b.len && (p.b[p.at] == 'e' || p.b[p.at] == 'E') {
+        p.at += 1
+        if p.at < p.b.len && (p.b[p.at] == '+' || p.b[p.at] == '-') { p.at += 1 }
+        let es: u64 = p.at
+        while p.at < p.b.len && is_digit(p.b[p.at]) { p.at += 1 }
+        if p.at == es { fail Error.Sql { at: p.at } }
+    }
+    let num_end: u64 = p.at
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if neg { out.push_byte('-') }
+    if num_start < num_end && p.b[num_start] == '.' { out.push_byte('0') }
+    let mut_seen_dot: bool = false
+    let mut_frac_seen: bool = false
+    let mut_exp_seen: bool = false
+    let j: u64 = num_start
+    while j < num_end {
+        let c: u8 = p.b[j]
+        if c == 'e' || c == 'E' {
+            if mut_seen_dot && !mut_frac_seen { out.push_byte('0') }
+            mut_exp_seen = true
+            out.push_bytes(p.b[j..num_end])
+            break
+        }
+        if c == '.' {
+            mut_seen_dot = true
+            mut_frac_seen = false
+            out.push_byte('.')
+            j += 1
+            continue
+        }
+        if mut_seen_dot { mut_frac_seen = true }
+        out.push_byte(c)
+        j += 1
+    }
+    if mut_seen_dot && !mut_frac_seen && !mut_exp_seen { out.push_byte('0') }
+    jp_new(mut p, JKind.RawNumber(out.into_vec()))?
+}
+
+priv fn jp_parse_value(mut p: JParse) -> u64 fails { Error } {
+    if p.depth >= 256 { fail Error.ResourceLimit }
+    p.depth += 1
+    jp_skip(mut p)?
+    if p.at >= p.b.len { fail Error.Sql { at: p.at } }
+    let c: u8 = p.b[p.at]
+    let id: u64 = 0
+    if c == '{' {
+        let members: Vec<JMember> = []
+        let holder: u64 = jp_new(mut p, JKind.Object([]))?
+        p.at += 1
+        jp_skip(mut p)?
+        if p.at < p.b.len && p.b[p.at] == '}' { p.at += 1; p.depth -= 1; return holder }
+        while true {
+            jp_skip(mut p)?
+            if p.json5 && p.at < p.b.len && p.b[p.at] == '}' { p.at += 1; break }
+            let kr: Vec<u8> = []
+            let kd: Vec<u8> = []
+            if p.json5 && p.at < p.b.len && p.b[p.at] != '"' && p.b[p.at] != '\'' {
+                let ks: u64 = p.at
+                while p.at < p.b.len {
+                    let c: u8 = p.b[p.at]
+                    if c <= 0x20u8 || c == ':' || c == ',' || c == '}' || c == ']' || c == '[' || c == '{' || c == '/' { break }
+                    p.at += 1
+                }
+                if p.at == ks { fail Error.Sql { at: p.at } }
+                let dec: Vec<u8> = []
+                dec.push_bytes(p.b[ks..p.at])
+                let enc: std.bytes.Bytes = std.bytes.Bytes.new()
+                j_encode_bounded(dec.view_of(), mut enc)?
+                kr.push_bytes(enc.view_of())
+                kd.push_bytes(dec.view_of())
+            } else {
+                let raw: Vec<u8> = jp_scan_string(mut p)?
+                kr.push_bytes(raw.view_of())
+                let dec: Vec<u8> = j_decode_string(raw.view_of(), true)
+                kd.push_bytes(dec.view_of())
+            }
+            jp_skip(mut p)?
+            if p.at >= p.b.len || p.b[p.at] != ':' { fail Error.Sql { at: p.at } }
+            p.at += 1
+            let child: u64 = jp_parse_value(mut p)?
+            j_charge(mut p.doc, j_cap_add(J_MEMBER_BYTES, j_cap_add(kr.len(), kd.len())))?
+            members.push(JMember { key_raw: kr, key_dec: kd, val: child })
+            jp_skip(mut p)?
+            if p.at >= p.b.len { fail Error.Sql { at: p.at } }
+            if p.b[p.at] == ',' { p.at += 1; continue }
+            if p.b[p.at] == '}' { p.at += 1; break }
+            fail Error.Sql { at: p.at }
+        }
+        p.doc.nodes[holder].kind = JKind.Object(move members)
+        id = holder
+    } else if c == '[' {
+        let items: Vec<u64> = []
+        let holder: u64 = jp_new(mut p, JKind.Array([]))?
+        p.at += 1
+        jp_skip(mut p)?
+        if p.at < p.b.len && p.b[p.at] == ']' { p.at += 1; p.depth -= 1; return holder }
+        while true {
+            let child: u64 = jp_parse_value(mut p)?
+            j_charge(mut p.doc, J_ITEM_BYTES)?
+            items.push(child)
+            jp_skip(mut p)?
+            if p.at >= p.b.len { fail Error.Sql { at: p.at } }
+            if p.b[p.at] == ',' {
+                p.at += 1
+                if p.json5 {
+                    jp_skip(mut p)?
+                    if p.at < p.b.len && p.b[p.at] == ']' { p.at += 1; break }
+                }
+                continue
+            }
+            if p.b[p.at] == ']' { p.at += 1; break }
+            fail Error.Sql { at: p.at }
+        }
+        p.doc.nodes[holder].kind = JKind.Array(move items)
+        id = holder
+    } else if c == '"' || (p.json5 && c == '\'') {
+        let raw: Vec<u8> = jp_scan_string(mut p)?
+        id = jp_new(mut p, JKind.RawString(raw))?
+    } else if c == 't' {
+        if p.at + 4 <= p.b.len && p.b[p.at..(p.at + 4)].eq(b"true") {
+            p.at += 4
+            id = jp_new(mut p, JKind.True)?
+        } else { fail Error.Sql { at: p.at } }
+    } else if c == 'f' {
+        if p.at + 5 <= p.b.len && p.b[p.at..(p.at + 5)].eq(b"false") {
+            p.at += 5
+            id = jp_new(mut p, JKind.False)?
+        } else { fail Error.Sql { at: p.at } }
+    } else if c == 'n' {
+        if p.at + 4 <= p.b.len && p.b[p.at..(p.at + 4)].eq(b"null") {
+            p.at += 4
+            id = jp_new(mut p, JKind.Null)?
+        } else { fail Error.Sql { at: p.at } }
+    } else if p.json5 && (c == '-' || c == '+' || c == '.' || is_digit(c) || c == 'I' || c == 'i' || c == 'N') {
+        id = jp_number5(mut p)?
+    } else if c == '-' || is_digit(c) {
+        let start: u64 = p.at
+        if p.b[p.at] == '-' { p.at += 1 }
+        if p.at >= p.b.len || !is_digit(p.b[p.at]) { fail Error.Sql { at: p.at } }
+        if p.b[p.at] == '0' {
+            p.at += 1
+            if p.at < p.b.len && is_digit(p.b[p.at]) { fail Error.Sql { at: p.at } }
+        } else {
+            while p.at < p.b.len && is_digit(p.b[p.at]) { p.at += 1 }
+        }
+        if p.at < p.b.len && p.b[p.at] == '.' {
+            p.at += 1
+            let fs: u64 = p.at
+            while p.at < p.b.len && is_digit(p.b[p.at]) { p.at += 1 }
+            if p.at == fs { fail Error.Sql { at: p.at } }
+        }
+        if p.at < p.b.len && (p.b[p.at] == 'e' || p.b[p.at] == 'E') {
+            p.at += 1
+            if p.at < p.b.len && (p.b[p.at] == '+' || p.b[p.at] == '-') { p.at += 1 }
+            let es: u64 = p.at
+            while p.at < p.b.len && is_digit(p.b[p.at]) { p.at += 1 }
+            if p.at == es { fail Error.Sql { at: p.at } }
+        }
+        let raw: Vec<u8> = []
+        raw.push_bytes(p.b[start..p.at])
+        id = jp_new(mut p, JKind.RawNumber(raw))?
+    } else {
+        fail Error.Sql { at: p.at }
+    }
+    p.depth -= 1
+    id
+}
+
+priv fn j_parse_mode(src: [u8], json5: bool) -> JDoc fails { Error } {
+    let p = JParse { b: src, at: 0, doc: JDoc { nodes: [], root: 0 }, depth: 0, json5 }
+    let root: u64 = jp_parse_value(mut p)?
+    jp_skip(mut p)?
+    if p.at != src.len { fail Error.Sql { at: p.at } }
+    let doc = p.doc
+    doc.root = root
+    doc
+}
+
+priv fn j_parse(src: [u8]) -> JDoc fails { Error } {
+    j_parse_mode(src, true)?
+}
+
+priv fn j_parse_strict(src: [u8]) -> JDoc fails { Error } {
+    j_parse_mode(src, false)?
+}
+
+priv fn j_out_byte(mut out: std.bytes.Bytes, c: u8) fails { Error } {
+    if out.len() >= MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    out.push_byte(c)
+}
+
+priv fn j_out_str(mut out: std.bytes.Bytes, bytes: str) fails { Error } {
+    if bytes.len > MAX_BUFFERED_RECORD || out.len() > MAX_BUFFERED_RECORD - bytes.len {
+        fail Error.ResourceLimit
+    }
+    out.push_str(bytes)
+}
+
+priv fn j_write(doc: JDoc, id: u64, mut out: std.bytes.Bytes) fails { Error } {
+    j_write_at(doc, id, 0, mut out)?
+}
+
+priv fn j_write_raw_string(mut out: std.bytes.Bytes, b: [u8]) fails { Error } {
+    if std.bytes.find_byte(b, 0, b.len, '\n') == b.len {
+        push_bounded(mut out, b)?
+        return
+    }
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == '\\' && i + 1 < b.len {
+            if b[i + 1] == '\n' {
+                if i > seg { push_bounded(mut out, b[seg..i])? }
+                i += 2
+                seg = i
+                continue
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if seg < b.len { push_bounded(mut out, b[seg..b.len])? }
+}
+
+priv fn j_write_at(doc: JDoc, id: u64, depth: u64, mut out: std.bytes.Bytes) fails { Error } {
+    if depth >= 256 { fail Error.ResourceLimit }
+    if id >= doc.nodes.len() { fail Error.Corrupt }
+    match doc.nodes[id].kind {
+        .Null => j_out_str(mut out, "null")?,
+        .True => j_out_str(mut out, "true")?,
+        .False => j_out_str(mut out, "false")?,
+        .RawNumber(b) => push_bounded(mut out, b.view_of())?,
+        .RawString(b) => j_write_raw_string(mut out, b.view_of())?,
+        .Array(items) => {
+            j_out_byte(mut out, '[')?
+            for i in 0..items.len() {
+                if i > 0 { j_out_byte(mut out, ',')? }
+                j_write_at(doc, items[i], depth + 1, mut out)?
+            }
+            j_out_byte(mut out, ']')?
+        }
+        .Object(members) => {
+            j_out_byte(mut out, '{')?
+            for i in 0..members.len() {
+                if i > 0 { j_out_byte(mut out, ',')? }
+                j_write_raw_string(mut out, members[i].key_raw.view_of())?
+                j_out_byte(mut out, ':')?
+                j_write_at(doc, members[i].val, depth + 1, mut out)?
+            }
+            j_out_byte(mut out, '}')?
+        }
+    }
+}
+
+priv fn j_serialize(doc: JDoc) -> std.bytes.Bytes fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    j_write(doc, doc.root, mut out)?
+    out
+}
+
+priv fn j_clone_node(mut dest: JDoc, src: JDoc, id: u64) -> u64 fails { Error } {
+    j_clone_node_at(mut dest, src, id, 0)?
+}
+
+priv fn j_clone_node_at(mut dest: JDoc, src: JDoc, id: u64, depth: u64) -> u64 fails { Error } {
+    if depth >= 256 { fail Error.ResourceLimit }
+    if id >= src.nodes.len() { fail Error.Corrupt }
+    match src.nodes[id].kind {
+        .Null => j_doc_new(mut dest, JKind.Null)?,
+        .True => j_doc_new(mut dest, JKind.True)?,
+        .False => j_doc_new(mut dest, JKind.False)?,
+        .RawNumber(b) => j_doc_new(mut dest, JKind.RawNumber(b.clone()))?,
+        .RawString(b) => j_doc_new(mut dest, JKind.RawString(b.clone()))?,
+        .Array(items) => {
+            let out: Vec<u64> = []
+            for item in items {
+                let cid: u64 = j_clone_node_at(mut dest, src, item, depth + 1)?
+                out.push(cid)
+            }
+            j_doc_new(mut dest, JKind.Array(move out))?
+        }
+        .Object(members) => {
+            let out: Vec<JMember> = []
+            for m in members {
+                let cid: u64 = j_clone_node_at(mut dest, src, m.val, depth + 1)?
+                out.push(JMember { key_raw: m.key_raw.clone(), key_dec: m.key_dec.clone(), val: cid })
+            }
+            j_doc_new(mut dest, JKind.Object(move out))?
+        }
+    }
+}
+
+priv fn j_patch_merge(mut base: JDoc, base_id: u64, patch: JDoc, patch_id: u64) -> u64 fails { Error } {
+    j_patch_merge_at(mut base, base_id, patch, patch_id, 0)?
+}
+
+priv fn j_patch_merge_at(mut base: JDoc, base_id: u64, patch: JDoc, patch_id: u64, depth: u64) -> u64 fails { Error } {
+    if depth >= 256 { fail Error.ResourceLimit }
+    let pkind = patch.nodes[patch_id].kind
+    let .Object(pmembers0) = pkind else { return j_clone_node(mut base, patch, patch_id)? }
+    // Swap out the object's member list in place (matching j_modify_at; sole caller drops base on error).
+    let members: Vec<JMember> = match std.mem.replace(mut base.nodes[base_id].kind, JKind.Null) {
+        .Object(m) => move m,
+        _ => [],
+    }
+    for pm in pmembers0 {
+        let hit: Option<u64> = .None
+        for i in 0..members.len() {
+            if members[i].key_dec.view_of().eq(pm.key_dec.view_of()) { hit = .Some(i); break }
+        }
+        let pval_kind = patch.nodes[pm.val].kind
+        if pval_kind is .Null {
+            if hit is .Some(hi) {
+                let _ = members.remove(hi) ?? JMember { key_raw: [], key_dec: [], val: 0 }
+            }
+            continue
+        }
+        let new_val: u64 = if pval_kind is .Object {
+            let obj: u64 = if hit is .Some(hi) && base.nodes[members[hi].val].kind is .Object {
+                members[hi].val
+            } else {
+                j_doc_new(mut base, JKind.Object([]))?
+            }
+            j_patch_merge_at(mut base, obj, patch, pm.val, depth + 1)?
+        } else {
+            j_clone_node(mut base, patch, pm.val)?
+        }
+        if hit is .Some(hi) {
+            members[hi].val = new_val
+        } else {
+            j_charge(mut base, j_cap_add(J_MEMBER_BYTES, j_cap_add(pm.key_raw.len(), pm.key_dec.len())))?
+            members.push(JMember { key_raw: pm.key_raw.clone(), key_dec: pm.key_dec.clone(), val: new_val })
+        }
+    }
+    base.nodes[base_id].kind = JKind.Object(move members)
+    base_id
+}
+
+priv fn j_patch_root(mut base: JDoc, patch: JDoc) -> u64 fails { Error } {
+    let pkind = patch.nodes[patch.root].kind
+    if pkind is .Object {
+        let obj: u64 = if base.nodes[base.root].kind is .Object {
+            base.root
+        } else {
+            j_doc_new(mut base, JKind.Object([]))?
+        }
+        return j_patch_merge(mut base, obj, patch, patch.root)?
+    }
+    j_clone_node(mut base, patch, patch.root)?
+}
+
+priv enum JStep { Key(Vec<u8>, Option<Vec<u8>>), Index(u64), End, FromEnd(u64) }
+
+priv fn j_scan_path_string(s: [u8], at: u64) -> (u64, u64) fails { Error } {
+    if at >= s.len || s[at] != '"' { fail Error.Sql { at: 0 } }
+    let i: u64 = at + 1
+    while i < s.len {
+        let c: u8 = s[i]
+        if c == '"' { return (at, i + 1) }
+        if c < 0x20u8 { fail Error.Sql { at: 0 } }
+        if c == '\\' {
+            i += 1
+            if i >= s.len { fail Error.Sql { at: 0 } }
+            if s[i] == 'u' {
+                if i + 4 >= s.len { fail Error.Sql { at: 0 } }
+                for k in 1..5 { if hex_digit(s[i + k]) < 0 { fail Error.Sql { at: 0 } } }
+                i += 5
+            } else if s[i] == 'x' {
+                if i + 2 >= s.len { fail Error.Sql { at: 0 } }
+                for k in 1..3 { if hex_digit(s[i + k]) < 0 { fail Error.Sql { at: 0 } } }
+                i += 3
+            } else if s[i] == '\r' && i + 1 < s.len && s[i + 1] == '\n' {
+                i += 2
+            } else { i += 1 }
+        } else { i += 1 }
+    }
+    fail Error.Sql { at: 0 }
+}
+
+priv fn j_parse_path_key(s: [u8], at: u64) -> (JStep, u64) fails { Error } {
+    let (a, b) = j_scan_path_string(s, at)?
+    let sp = JParse { b: s[a..b], at: 0, doc: JDoc { nodes: [], root: 0 }, depth: 0, json5: true }
+    let raw: Vec<u8> = jp_scan_string_mode(mut sp, true)?
+    let dec: Vec<u8> = j_decode_string(s[a..b], true)
+    (JStep.Key(dec, .Some(raw)), b)
+}
+
+priv fn j_parse_path(s0: [u8]) -> Vec<JStep> fails { Error } {
+    let s: [u8] = until_nul(s0)
+    if s.len == 0 || s[0] != '$' { fail Error.Sql { at: 0 } }
+    let steps: Vec<JStep> = []
+    let i: u64 = 1
+    while i < s.len {
+        if steps.len() >= 256 { fail Error.Sql { at: 0 } }
+        let c: u8 = s[i]
+        if c == '.' {
+            i += 1
+            if i >= s.len { fail Error.Sql { at: 0 } }
+            if s[i] == '"' {
+                let (step, next) = j_parse_path_key(s, i)?
+                steps.push(step)
+                i = next
+            } else {
+                let start: u64 = i
+                while i < s.len && s[i] != '.' && s[i] != '[' { i += 1 }
+                if i == start { fail Error.Sql { at: 0 } }
+                let key: Vec<u8> = []
+                key.push_bytes(s[start..i])
+                steps.push(JStep.Key(key, .None))
+            }
+        } else if c == '[' {
+            i += 1
+            if i >= s.len { fail Error.Sql { at: 0 } }
+            if s[i] == '"' {
+                let (step, next) = j_parse_path_key(s, i)?
+                steps.push(step)
+                i = next
+                if i >= s.len || s[i] != ']' { fail Error.Sql { at: 0 } }
+                i += 1
+                continue
+            }
+            if s[i] == '#' {
+                i += 1
+                if i < s.len && s[i] == '-' {
+                    i += 1
+                    let start: u64 = i
+                    let n: u64 = 0
+                    let over: bool = false
+                    while i < s.len && is_digit(s[i]) {
+                        if !over {
+                            let d: u64 = (s[i] - '0').to_u64()
+                            if n > (MAX_BUFFERED_RECORD - d) / 10 {
+                                over = true
+                                n = MAX_BUFFERED_RECORD + 1
+                            } else {
+                                n = n * 10 + d
+                            }
+                        }
+                        i += 1
+                    }
+                    if i == start { fail Error.Sql { at: 0 } }
+                    if i >= s.len || s[i] != ']' { fail Error.Sql { at: 0 } }
+                    i += 1
+                    steps.push(JStep.FromEnd(n))
+                } else {
+                    if i >= s.len || s[i] != ']' { fail Error.Sql { at: 0 } }
+                    i += 1
+                    steps.push(JStep.End)
+                }
+                continue
+            }
+            let start: u64 = i
+            let n: u64 = 0
+            let over: bool = false
+            while i < s.len && is_digit(s[i]) {
+                if !over {
+                    let d: u64 = (s[i] - '0').to_u64()
+                    if n > (MAX_BUFFERED_RECORD - d) / 10 {
+                        over = true
+                        n = MAX_BUFFERED_RECORD + 1
+                    } else {
+                        n = n * 10 + d
+                    }
+                }
+                i += 1
+            }
+            if i == start { fail Error.Sql { at: 0 } }
+            if i >= s.len || s[i] != ']' { fail Error.Sql { at: 0 } }
+            i += 1
+            steps.push(JStep.Index(n))
+        } else {
+            fail Error.Sql { at: 0 }
+        }
+    }
+    steps
+}

@@ -1,0 +1,1069 @@
+/// Cell body staging, right-edge append (`RightEdge`), mutation entry points (`change_cell`,
+/// `remove_exact`), interior delete, group rebuilds, and local leaf patching for `tree.blood`.
+namespace bsqlite;
+
+@inline
+priv fn tr_cell_local(kind: NodeKind, rowid: Option<i64>, total: u64, usable: u64) -> u64 fails { Error } {
+    if total == 0 || total > 2_147_483_647 || (kind is .TableBranch) { fail Error.Corrupt }
+    if (kind is .TableLeaf) && (rowid is .None) { fail Error.Corrupt }
+    let pk: PayloadKind = if kind is .TableLeaf { .Table } else { .Index }
+    local_payload_size(pk, total, usable)
+}
+
+@inline
+priv fn tr_cell_body_local(kind: NodeKind, rowid: Option<i64>, payload: [u8], local: u64, first: Option<PageId>, mut out: std.bytes.Bytes) fails { Error } {
+    out.clear()
+    put_varint(mut out, payload.len)
+    if kind is .TableLeaf {
+        let .Some(r) = rowid else { fail Error.Corrupt }
+        put_varint(mut out, r.to_u64())
+    }
+    out.push_bytes(payload[0..local])
+    if local < payload.len {
+        let .Some(f) = first else { fail Error.Corrupt }
+        push_be32(mut out, f.raw)
+    } else if first is .Some { fail Error.Corrupt }
+}
+
+/// The canonical cell body (no child prefix) for one payload: its length, the rowid on a
+/// table leaf, the local prefix and, when it overflows, the first overflow link.
+priv fn cell_body(kind: NodeKind, rowid: Option<i64>, payload: [u8], first: Option<PageId>, usable: u64, mut out: std.bytes.Bytes) fails { Error } {
+    out.clear()
+    let local = tr_cell_local(kind, rowid, payload.len, usable)?
+    tr_cell_body_local(kind, rowid, payload, local, first, mut out)?
+}
+
+/// Write the overflow tail of payload (if any) and its cell body into out.
+priv fn tr_stage(mut p: Pager, spec: TreeSpec, kind: NodeKind, rowid: Option<i64>, payload: [u8], mut out: std.bytes.Bytes) -> Option<Chain> needs { std.sys.Fs } fails { Error } {
+    let usable = p.pool.geometry.usable
+    let local = tr_cell_local(kind, rowid, payload.len, usable)?
+    if local == payload.len {
+        tr_cell_body_local(kind, rowid, payload, local, .None, mut out)?
+        return .None
+    }
+    let chain = write_chain(mut p, spec, payload[local..payload.len])?
+    let staged = try tr_cell_body_local(kind, rowid, payload, local, .Some(chain.first), mut out)
+    match staged {
+        .Ok(_) => ()
+        .Err(e) => {
+            abort_chain(mut p, move chain)
+            fail e
+        }
+    }
+    .Some(chain)
+}
+
+/// Retire the overflow chain of the cell at (id, slot), if it has one.
+priv fn tr_retire(mut p: Pager, spec: TreeSpec, id: PageId, n: Node, slot: u32) needs { std.sys.Fs } fails { Error } {
+    let (_, data) = tr_cell(mut p, .Current, id, n, slot)?
+    let .Some(d) = data else { return }
+    let pos = Place { page: id, slot: CellId { raw: slot }, side: .At, height: 0, revision: p.mutation }
+    match take_chain(mut p, spec, pos, d)? {
+        .Some(chain) => free_chain(mut p, move chain)?
+        .None => ()
+    }
+}
+
+priv fn tr_leaf_kind(spec: TreeSpec) -> NodeKind {
+    if node_table_tree(spec.kind) { .TableLeaf } else { .IndexLeaf }
+}
+
+/// A statement-local proof of the largest rowid and its leaf. Rebuild
+/// the path after every split or ordinary edit; never retain a page view.
+@derive(Copy)
+priv struct RightEdge { priv page: PageId, priv initial: u32, priv count: u32, priv last: Option<i64>, priv revision: Epoch, priv ticket: Option<Ticket> }
+
+priv fn tr_right(mut p: Pager, spec: TreeSpec, mut image: std.bytes.Bytes, mut tmp: TreeWork) -> RightEdge needs { std.sys.Fs } fails { Error } {
+    tr_right_mode(mut p, spec, mut image, mut tmp, true)?
+}
+
+/// Descend to the rightmost leaf while copying only its 8-byte B-tree header
+/// (unless it is page 1) so `tr_append_now`'s clean bump avoids a 4 KiB copy.
+priv fn tr_right_lazy(mut p: Pager, spec: TreeSpec, mut image: std.bytes.Bytes, mut tmp: TreeWork) -> RightEdge needs { std.sys.Fs } fails { Error } {
+    tr_right_mode(mut p, spec, mut image, mut tmp, false)?
+}
+
+priv fn tr_right_mode(mut p: Pager, spec: TreeSpec, mut image: std.bytes.Bytes, mut tmp: TreeWork, copy_image: bool) -> RightEdge needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    if !(spec.kind is .Rowids) || spec.root.raw < 2 { fail Error.Corrupt }
+    tmp.path.clear()
+    tmp.pending_replace = .None
+    let id = spec.root
+    loop {
+        if tmp.path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+        let n = tr_node(mut p, spec, .Current, id)?
+        tmp.path.push(Step { page: id, child: n.count })
+        if n.kind is .TableLeaf {
+            let last: Option<i64> = .None
+            if n.count != 0 {
+                let (cell, _) = tr_cell(mut p, .Current, id, n, n.count - 1)?
+                if cell.rowid is .None { fail Error.Corrupt }
+                last = cell.rowid
+            }
+            let t = fetch(mut p, id, .Current, .Seek)?
+            image.clear()
+            let pv = page_view(p, t)?
+            let take = if copy_image || id.raw == 1 { p.pool.geometry.usable } else { 8u64 }
+            if pv.len < take { fail Error.Corrupt }
+            image.push_bytes(pv[0..take])
+            return RightEdge { page: id, initial: n.count, count: n.count, last, revision: p.mutation, ticket: .Some(t) }
+        }
+        let .Some(right) = n.right else { fail Error.Corrupt }
+        id = right
+    }
+}
+
+/// Only the VALUES loop sees an unfinished image. Install it before
+/// another lookup, split, ordinary edit, or successful statement end.
+priv fn tr_flush_right(mut p: Pager, edge: RightEdge, image: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if edge.revision != p.mutation { fail Error.Corrupt }
+    if edge.initial == edge.count { return }
+    bk_write(mut p, edge.page, .Existing, image.view_of())?
+}
+
+/// Cold path of `tr_append_now` for page-1 or fragmented rightmost leaves.
+priv fn tr_append_now_slow(mut p: Pager, edge: RightEdge, id: i64, payload: [u8], usable: u64, count: u32,
+                      mut image: std.bytes.Bytes, mut tmp: TreeWork) -> Option<RightEdge> needs { std.sys.Fs } fails { Error } {
+    cell_body(.TableLeaf, .Some(id), payload, .None, usable, mut tmp.cell)?
+    if !ne_insert_image(mut image, 0, usable, .TableLeaf, edge.count.to_u64(), tmp.cell.view_of())? { return .None }
+    errdefer { p.phase = .Poisoned }
+    bk_write(mut p, edge.page, .Existing, image.view_of())?
+    .Some(RightEdge { page: edge.page, initial: count, count, last: .Some(id), revision: p.mutation, ticket: .None })
+}
+
+/// Append one local cell at the right edge and install the leaf at once.
+/// A full leaf returns .None with nothing written (the caller reloads image
+/// via tr_right before splitting). Clean bumps write directly to the slab and
+/// update only image's header and pointer; fragmented leaves keep image exact.
+@inline(always)
+priv fn tr_stamp_private(mut p: Pager, id: PageId) -> Epoch fails { Error } {
+    let _ = tick(mut p.clock)?
+    let stamp = tick(mut p.clock)?
+    seq_cache_touch(mut p.edits.seq, id)
+    stamp
+}
+
+@cold
+priv fn tr_edit_slow(mut p: Pager, at: PageId, t: Ticket, op: SlabOp, data: [u8]) -> Ticket needs { std.sys.Fs } fails { Error } {
+    tr_maybe_materialize(mut p)?
+    let permit = permit_page(p, at, .Existing)?
+    let w = writable_known(mut p, move permit, t)?
+    edit_slab_page(mut p, move w, at, op, data)?
+}
+
+@overflow(wrap)
+priv fn tr_append_now(mut p: Pager, edge: RightEdge, id: i64, payload: [u8], mut image: std.bytes.Bytes, mut tmp: TreeWork) -> Option<RightEdge> needs { std.sys.Fs } fails { Error } {
+    if edge.revision != p.mutation || (edge.last is .Some(k) && id <= k) { fail Error.Corrupt }
+    let usable = p.pool.geometry.usable
+    let total = payload.len
+    let have_full = image.len() >= usable
+    if usable < 35 || usable > MAX_PAGE_SIZE || edge.count > 32768u32 || total == 0 || total > 2_147_483_647 || total > usable - 35 || (!have_full && image.len() != 8) { fail Error.Corrupt }
+    let nbyte = std.num.max(4u64, varint_len(total) + varint_len(id.to_u64()) + total)
+    let gap = 8 + 2 * edge.count.to_u64()
+    let (raw_top, fb_head, frags) = {
+        let iv = image.view_of()
+        (std.bytes.load_u16_be(iv, 5).to_u64(), std.bytes.load_u16_be(iv, 1), iv[7])
+    }
+    let top = if raw_top != 0 { raw_top } else if usable == MAX_PAGE_SIZE { MAX_PAGE_SIZE } else { fail Error.Corrupt }
+    if top > usable { fail Error.Corrupt }
+    let count = edge.count + 1
+    if edge.page.raw != 1 && fb_head == 0 && frags == 0 {
+        if nbyte > top || gap + 2 > top - nbyte { return .None }
+        let at = top - nbyte
+        errdefer { p.phase = .Poisoned }
+        let fast_s = match edge.ticket { .Some(t) => private_known_slot(p, edge.page, t), .None => -1i64 }
+        let next_t = if fast_s >= 0i64 {
+            let .Some(t) = edge.ticket else { fail Error.Corrupt }
+            let sidx = fast_s.to_u64()
+            let stamp = tr_stamp_private(mut p, edge.page)?
+            slab_append_leaf(mut p.pool.slabs[sidx], 0u64, 0u64, usable, at, gap, count.to_u64(), id, payload)?
+            commit_private_slot(mut p, sidx, t, stamp)?
+        } else {
+            tr_maybe_materialize(mut p)?
+            let permit = permit_page(p, edge.page, .Existing)?
+            let w = match edge.ticket {
+                .Some(t) => writable_known(mut p, move permit, t)?
+                .None => writable(mut p, move permit)?
+            }
+            edit_slab_page(mut p, move w, edge.page, .Append(at, gap, count.to_u64(), id), payload)?
+        }
+        let ilen = image.len()
+        let iv = image.slice_mut(0u64, ilen)
+        if have_full { std.bytes.store_u16_be_slice(mut iv, gap, at.to_u16()) }
+        std.bytes.store_u16_be_slice(mut iv, 3u64, count.to_u16())
+        std.bytes.store_u16_be_slice(mut iv, 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
+        return .Some(RightEdge { page: edge.page, initial: count, count, last: .Some(id), revision: next_t.content, ticket: .Some(next_t) })
+    }
+    if !have_full {
+        let tk = match edge.ticket {
+            .Some(t) => if tr_ticket_live(p, t, edge.page) { t } else { fetch(mut p, edge.page, .Current, .Seek)? }
+            .None => fetch(mut p, edge.page, .Current, .Seek)?
+        }
+        let pv = page_view(p, tk)?
+        if pv.len < usable { fail Error.Corrupt }
+        image.clear()
+        image.push_bytes(pv[0..usable])
+    }
+    tr_append_now_slow(mut p, edge, id, payload, usable, count, mut image, mut tmp)?
+}
+
+/// Only local cells reach this path. On a full rightmost child the old
+/// leaf stays in place: promote its maximum and grow a fresh right child.
+priv fn tr_append(mut p: Pager, spec: TreeSpec, edge: RightEdge, id: i64, payload: [u8], mut image: std.bytes.Bytes, mut tmp: TreeWork) -> Option<RightEdge> needs { std.sys.Fs } fails { Error } {
+    if edge.revision != p.mutation || (edge.last is .Some(k) && id <= k) { fail Error.Corrupt }
+    cell_body(.TableLeaf, .Some(id), payload, .None, p.pool.geometry.usable, mut tmp.cell)?
+    errdefer { p.phase = .Poisoned }
+    if ne_insert_image(mut image, 0, p.pool.geometry.usable, .TableLeaf, edge.count.to_u64(), tmp.cell.view_of())? {
+        return .Some(RightEdge { page: edge.page, initial: edge.initial, count: edge.count + 1, last: .Some(id), revision: p.mutation, ticket: edge.ticket })
+    }
+    tr_flush_right(mut p, edge, image)?
+    // While the whole tree fits a single sibling neighborhood, keep
+    // distributing the initial root split across it. This avoids
+    // stranding a half-empty first leaf when the right edge takes off.
+    let depth = tmp.path.len() - 1
+    if depth == 0 || (depth == 1 && tmp.path[0].child < 3) {
+        tr_add_group(mut p, spec, edge.page, edge.count, .Some(id), mut tmp)?
+        balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
+    } else {
+        bl_grow_right(mut p, spec, edge, id, mut tmp)?
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum LandedCell {
+    Miss,
+    Hit,
+    RowidCell { has_overflow: bool, begin: u32, end: u32 },
+}
+
+/// Epoch-stamped landing hint carried from a single probe directly into
+/// `change_cell_at` while `TreeWork.path` holds the matching route.
+priv struct ChangeHint {
+    priv tree: TreeId,
+    priv root: PageId,
+    priv is_rowid: bool,
+    priv landed: LandedCell,
+    priv rowid: i64,
+    priv page: PageId,
+    priv slot: u32,
+    priv depth: u32,
+    priv node: Node,
+    priv ticket: Ticket,
+    priv mutation: Epoch,
+    priv schema: Epoch,
+    priv snap: Epoch,
+    priv lease: Epoch,
+    priv levels: u64,
+}
+
+@inline
+priv fn tr_rowid_miss_hint(p: Pager, spec: TreeSpec, rowid: i64, node: Node, ticket: Ticket, path: [Step]) -> Option<ChangeHint> {
+    if !p.fast_paths || path.len == 0 || !(node.kind is .TableLeaf) { return .None }
+    let depth = path.len - 1
+    let top = path[depth]
+    .Some(ChangeHint {
+        tree: spec.id, root: spec.root, is_rowid: true, landed: .Miss, rowid,
+        page: top.page, slot: top.child, depth: depth.to_u32(),
+        node, ticket,
+        mutation: p.mutation, schema: p.schema_epoch, snap: p.snap.id,
+        lease: p.lease.id, levels: p.edits.levels.len(),
+    })
+}
+
+@inline
+priv fn tr_rowid_hit_hint(p: Pager, spec: TreeSpec, rowid: i64, node: Node, ticket: Ticket,
+                     data: Payload, cell: LocalCell, path: [Step]) -> Option<ChangeHint> {
+    if !p.fast_paths || path.len == 0 { return .None }
+    let depth = path.len - 1
+    let top = path[depth]
+    .Some(ChangeHint {
+        tree: spec.id, root: spec.root, is_rowid: true,
+        landed: .RowidCell { has_overflow: data.first is .Some, begin: cell.begin, end: cell.end },
+        rowid, page: top.page, slot: top.child, depth: depth.to_u32(),
+        node, ticket,
+        mutation: p.mutation, schema: p.schema_epoch, snap: p.snap.id,
+        lease: p.lease.id, levels: p.edits.levels.len(),
+    })
+}
+
+@inline
+priv fn tr_record_hint_of(p: Pager, spec: TreeSpec, hit: bool, node: Node, ticket: Ticket, path: [Step]) -> Option<ChangeHint> {
+    if !p.fast_paths || path.len == 0 || (!hit && !tr_leaf(node.kind)) { return .None }
+    let depth = path.len - 1
+    let top = path[depth]
+    .Some(ChangeHint {
+        tree: spec.id, root: spec.root, is_rowid: false,
+        landed: if hit { .Hit } else { .Miss },
+        rowid: 0, page: top.page, slot: top.child, depth: depth.to_u32(),
+        node, ticket,
+        mutation: p.mutation, schema: p.schema_epoch, snap: p.snap.id,
+        lease: p.lease.id, levels: p.edits.levels.len(),
+    })
+}
+
+@inline
+priv fn tr_ticket_live(p: Pager, t: Ticket, page: PageId) -> bool {
+    let s = t.slot.raw.to_u64()
+    if s >= p.pool.frames.len() { return false }
+    let .Some(f) = p.pool.frames[s] else { return false }
+    f.incarnation.raw == t.incarnation.raw && f.content.raw == t.content.raw &&
+        f.tag.page.raw == page.raw && tr_tag_eq(f.tag, t.tag)
+}
+
+@inline
+priv fn tr_hint_ok(p: Pager, spec: TreeSpec, key: Key, h: ChangeHint, path: [Step]) -> bool {
+    if !p.fast_paths || h.tree != spec.id || h.root != spec.root { return false }
+    if h.mutation != p.mutation || h.schema != p.schema_epoch || h.snap != p.snap.id ||
+        h.lease != p.lease.id || h.levels != p.edits.levels.len() { return false }
+    match h.landed {
+        .Miss => if !tr_leaf(h.node.kind) || h.slot > h.node.count { return false }
+        .Hit => if h.slot >= h.node.count { return false }
+        .RowidCell { begin, end, .. } => if !h.is_rowid || h.slot >= h.node.count || end < begin { return false }
+    }
+    let depth = h.depth.to_u64()
+    if path.len != depth + 1 || path[0].page != spec.root { return false }
+    let top = path[depth]
+    if top.page != h.page || top.child != h.slot { return false }
+    match key {
+        .Rowid(r) => h.is_rowid && h.rowid == r
+        .Record(_, _) => !h.is_rowid
+    }
+}
+
+/// Add, remove or replace one cell by its full physical key. Presence is proved
+/// first: Add of a present key, Remove or Replace of an absent one is Corrupt.
+priv fn change_cell(mut p: Pager, spec: TreeSpec, change: Change, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    tmp.pending_replace = .None
+    let key: Key = match change {
+        .Add(k, _) => k
+        .Remove(k) => k
+        .Replace(k, _) => k
+    }
+    tr_key_fits(spec, key)?
+    if key is .Record(_, terms) {
+        if terms.to_u64() != spec.order.len() { fail Error.Corrupt }
+    }
+    let (landed, ln, lt): (LandedCell, Node, Ticket) = match key {
+        .Rowid(r) => {
+            let (found, n, t) = tr_rowid_hit(mut p, spec, r, mut tmp.path)?
+            match found {
+                .Some((d, c)) => (.RowidCell { has_overflow: d.first is .Some, begin: c.begin, end: c.end }, n, t)
+                .None => (.Miss, n, t)
+            }
+        }
+        .Record(right, terms) => {
+            let (h, n, t) = tr_find_record(mut p, spec, right, terms, mut tmp)?
+            (if h { .Hit } else { .Miss }, n, t)
+        }
+    }
+    change_cell_landed(mut p, spec, change, key, landed, ln, lt, mut tmp)?
+}
+
+/// `change_cell` reusing an epoch-validated landing hint when `tmp.path` and the
+/// pager epochs still match; falls back to a full descent otherwise.
+priv fn change_cell_at(mut p: Pager, spec: TreeSpec, change: Change, h: ChangeHint, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    tmp.pending_replace = .None
+    let key: Key = match change {
+        .Add(k, _) => k
+        .Remove(k) => k
+        .Replace(k, _) => k
+    }
+    tr_key_fits(spec, key)?
+    if key is .Record(_, terms) {
+        if terms.to_u64() != spec.order.len() { fail Error.Corrupt }
+    }
+    if tr_hint_ok(p, spec, key, h, tmp.path.view_of()) {
+        let live_t = if tr_ticket_live(p, h.ticket, h.page) { h.ticket } else { fetch(mut p, h.page, .Current, .Seek)? }
+        change_cell_landed(mut p, spec, change, key, h.landed, h.node, live_t, mut tmp)?
+        return
+    }
+    change_cell(mut p, spec, change, mut tmp)?
+}
+
+priv fn change_cell_landed(mut p: Pager, spec: TreeSpec, change: Change, key: Key,
+                      landed: LandedCell, ln: Node, lt: Ticket, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let rowid: Option<i64> = match key {
+        .Rowid(r) => .Some(r)
+        .Record(_, _) => .None
+    }
+    let hit = !(landed is .Miss)
+    // A failure after the first page, chain or freelist edit is close-only.
+    let editing = false
+    errdefer { if editing { p.phase = .Poisoned } }
+    let depth = tmp.path.len() - 1
+    let at = tmp.path[depth].page
+    let slot = tmp.path[depth].child
+    match change {
+        .Add(_, payload) => {
+            if hit { fail Error.Corrupt }
+            if p.fast_paths && rowid is .Some(r) && (ln.kind is .TableLeaf) {
+                let usable = p.pool.geometry.usable
+                if usable >= 35 && payload.len != 0 && payload.len <= 2_147_483_647 && payload.len <= usable - 35 {
+                    editing = true
+                    if tr_local_leaf(mut p, spec, at, lt, ln, .Insert(slot), r, payload, mut tmp)? { return }
+                    cell_body(.TableLeaf, .Some(r), payload, .None, usable, mut tmp.cell)?
+                    tr_add_group(mut p, spec, at, slot, .Some(r), mut tmp)?
+                    balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
+                    return
+                }
+            }
+            if p.fast_paths && (rowid is .None) && (ln.kind is .IndexLeaf) {
+                let max_local = tr_index_max_local(p.pool.geometry)
+                if payload.len != 0 && payload.len <= max_local {
+                    editing = true
+                    if tr_local_index_add(mut p, spec, at, lt, ln, slot, payload, mut tmp)? { return }
+                    tr_add_group(mut p, spec, at, slot, .None, mut tmp)?
+                    balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
+                    return
+                }
+            }
+            let kind = tr_leaf_kind(spec)
+            // tr_stage aborts its own chain; editing starts once it is staged.
+            let staged = tr_stage(mut p, spec, kind, rowid, payload, mut tmp.cell)?
+            editing = true
+            let local = if staged is .None {
+                try tr_local_node(mut p, spec, at, lt, ln, .Insert(slot), mut tmp)
+            } else {
+                try tr_local(mut p, spec, at, .Insert(slot), mut tmp)
+            }
+            let (done, staged) = tr_or_abort(mut p, move staged, move local)?
+            if done {
+                tr_finish(mut p, move staged, at, slot)?
+                return
+            }
+            let ready = try tr_add_group(mut p, spec, at, slot, rowid, mut tmp)
+            let (_, staged) = tr_or_abort(mut p, move staged, move ready)?
+            balance(mut p, spec, depth.to_u32(), move staged, mut tmp)?
+        }
+        .Remove(_) => {
+            if !hit { fail Error.Corrupt }
+            let pinned: Option<(Ticket, Node, Option<(u32, u32)>)> = match landed {
+                .RowidCell { has_overflow, begin, end } => if !has_overflow { .Some((lt, ln, .Some((begin, end)))) } else { .None },
+                _ => .Some((lt, ln, .None)),
+            }
+            tr_remove_hit(mut p, spec, pinned, mut tmp)?
+        }
+        .Replace(_, payload) => {
+            if !hit { fail Error.Corrupt }
+            if ln.kind is .TableBranch { fail Error.Corrupt }
+            if p.fast_paths && rowid is .Some(r) && (ln.kind is .TableLeaf) {
+                if landed is .RowidCell { has_overflow, begin, end } && !has_overflow {
+                    let usable = p.pool.geometry.usable
+                    if usable >= 35 && payload.len != 0 && payload.len <= 2_147_483_647 && payload.len <= usable - 35 {
+                        editing = true
+                        let next_t: Option<Ticket> = .None
+                        if tr_local_leaf_swap(mut p, spec, at, lt, ln, slot,
+                                              begin.to_u64(), (end - begin).to_u64(),
+                                              r, payload, mut tmp, mut next_t)? {
+                            return
+                        }
+                        cell_body(.TableLeaf, .Some(r), payload, .None, usable, mut tmp.cell)?
+                        tr_regroup(mut p, spec, at, slot, .Some(r), mut tmp)?
+                        balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
+                        return
+                    }
+                }
+            }
+            let kind = if tr_leaf(ln.kind) { ln.kind } else { NodeKind.IndexLeaf }
+            let staged = tr_stage(mut p, spec, kind, rowid, payload, mut tmp.cell)?
+            editing = true
+            if tr_leaf(ln.kind) {
+                let local = if staged is .None {
+                    try tr_replace_local_at(mut p, spec, at, lt, ln, slot, mut tmp)
+                } else {
+                    try tr_replace_local(mut p, spec, at, ln, slot, mut tmp)
+                }
+                let (done, staged) = tr_or_abort(mut p, move staged, move local)?
+                if done {
+                    tr_finish(mut p, move staged, at, slot)?
+                    return
+                }
+                let ready = try tr_regroup(mut p, spec, at, slot, rowid, mut tmp)
+                let (_, staged) = tr_or_abort(mut p, move staged, move ready)?
+                balance(mut p, spec, depth.to_u32(), move staged, mut tmp)?
+                return
+            }
+            let ready = try tr_replace_group(mut p, spec, at, ln, slot, rowid, mut tmp)
+            let (_, staged) = tr_or_abort(mut p, move staged, move ready)?
+            balance(mut p, spec, depth.to_u32(), move staged, mut tmp)?
+        }
+    }
+}
+
+priv fn tr_or_abort<T>(mut p: Pager, move staged: Option<Chain>, move res: Result<T, Error>) -> (T, Option<Chain>) fails { Error } {
+    match move res {
+        .Ok(v) => (move v, move staged),
+        .Err(e) => { tr_abort(mut p, move staged); fail move e }
+    }
+}
+
+/// Remove the present cell tr_find left at the end of tmp.path.
+priv fn tr_remove_hit(mut p: Pager, spec: TreeSpec, pinned: Option<(Ticket, Node, Option<(u32, u32)>)>, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    // A failure after the first page, chain or freelist edit is close-only.
+    let editing = false
+    errdefer { if editing { p.phase = .Poisoned } }
+    let depth = tmp.path.len() - 1
+    let at = tmp.path[depth].page
+    let slot = tmp.path[depth].child
+    let cached_cell: Option<(Ticket, u32, bool)> = .None
+    if p.fast_paths && pinned is .Some((lt, ln, span_opt)) && tr_leaf(ln.kind) && ln.count > 1 {
+        // Any validation failure falls through to the slow path so error codes
+        // and the post-begin_layout poison boundary match fast_paths = false.
+        let fast_plan: Result<Option<FreePlan>, Error> = try {
+            let g = p.pool.geometry
+            let low = page_header_off(at.raw)
+            let u = g.usable
+            let page = page_view(p, lt)?
+            if low + 8 > u || u > page.len { fail Error.Corrupt }
+            let head = std.bytes.load_u16_be(page, low + 1).to_u64()
+            if head != 0 && head <= ln.content.to_u64() { fail Error.Corrupt }
+            if at != spec.root || head == 0 {
+                let cell_opt: Option<(u32, u32)> = match span_opt {
+                    .Some(sp) => .Some(sp),
+                    .None => {
+                        let (cell, data) = tr_cell_at(page, at, g, ln, slot)?
+                        let has_ovf = match data { .Some(d) => d.first is .Some, .None => false }
+                        if cell.end >= cell.begin {
+                            cached_cell = .Some((lt, cell.end - cell.begin, has_ovf))
+                        }
+                        if !has_ovf { .Some((cell.begin, cell.end)) } else { .None }
+                    }
+                }
+                match cell_opt {
+                    .None => .None,
+                    .Some((begin, end)) => {
+                        if end < begin { fail Error.Corrupt }
+                        let stored = (end - begin).to_u64()
+                        let new_free: Option<u32> = .None
+                        let cand = slab_check_remove_counted(page, at, g, spec, ln, slot, begin.to_u64(), stored, .None, mut new_free)?
+                        if cand is .Some(fp) && new_free is .Some(nf) {
+                            let gap = low + ne_width(ln.kind) + 2 * ln.count.to_u64()
+                            if nf.to_u64() <= (u - gap) + stored + 2 { .Some(fp) } else { .None }
+                        } else { .None }
+                    }
+                }
+            } else { .None }
+        }
+        if fast_plan is .Ok(.Some(fp)) {
+            editing = true
+            let _ = tr_remove_slab_next(mut p, at, lt, ln, slot, fp)?
+            return
+        }
+    }
+    // Only delete needs exact free space. Count freeblocks and
+    // fragments, leaving the already-proved cells alone.
+    let t = fetch(mut p, at, .Current, .Seek)?
+    let n = begin_layout(page_view(p, t)?, at, p.pool.geometry, spec, mut tmp.check)?.node
+    editing = true
+    if !tr_leaf(n.kind) {
+        tr_remove_branch(mut p, spec, depth, mut tmp)?
+        return
+    }
+    let (cell_len, has_ovf): (u64, bool) = match cached_cell {
+        .Some((lt, len, ovf)) if t.slot == lt.slot && t.tag == lt.tag && t.incarnation == lt.incarnation && t.content == lt.content => (len.to_u64(), ovf),
+        _ => {
+            let (cell, data) = tr_cell_view(p, t, at, n, slot)?
+            let ovf = match data { .Some(d) => d.first is .Some, .None => false }
+            ((cell.end - cell.begin).to_u64(), ovf)
+        }
+    }
+    let quiet = tr_delete_quiet(spec, at, n.free_bytes.to_u64(), cell_len, p.pool.geometry.usable)
+    if has_ovf { tr_retire(mut p, spec, at, n, slot)? }
+    if quiet {
+        tmp.cell.clear()
+        let ok = if has_ovf { tr_local(mut p, spec, at, .Remove(slot), mut tmp)? }
+            else { tr_local_node(mut p, spec, at, t, n, .Remove(slot), mut tmp)? }
+        if ok { return }
+    }
+    tr_drop_group(mut p, spec, at, slot, mut tmp)?
+    balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
+}
+
+/// SQLite balances a leaf after a delete only when it ends more than two
+/// thirds free; the root never redistributes. free is the leaf's nFree
+/// before it drops a cell of stored bytes.
+@inline
+priv fn tr_delete_quiet(spec: TreeSpec, at: PageId, free: u64, stored: u64, usable: u64) -> bool {
+    at == spec.root || (free + stored + 2) * 3 <= usable * 2
+}
+
+@inline
+priv fn tr_remove_exact_in(mut p: Pager, tbl: Option<view Table>, spec: TreeSpec, bytes: [u8], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    tmp.pending_replace = .None
+    let terms = spec.order.len().to_u32()
+    tr_key_fits(spec, Key.Record(bytes, terms))?
+    if node_table_tree(spec.kind) { fail Error.Corrupt }
+    let (hit, n, t) = tr_find_record(mut p, spec, bytes, terms, mut tmp)?
+    if !hit { fail Error.Corrupt }
+    let depth = tmp.path.len() - 1
+    let at = tmp.path[depth].page
+    let slot = tmp.path[depth].child
+    let (cell, data) = tr_cell_view(p, t, at, n, slot)?
+    let .Some(d) = data else { fail Error.Corrupt }
+    let ok = if d.first is .None {
+        let page = page_view(p, t)?
+        let off = d.off.to_u64()
+        let len = d.local.to_u64()
+        if off > page.len || len > page.len - off { fail Error.Corrupt }
+        let actual = page[off..off + len]
+        mu_bytes(actual, bytes) || (tbl is .Some(tv) && spec.kind is .Secondary &&
+            mu_certify_entry_eq(tv, spec, bytes, actual, mut tmp.decode.left, mut tmp.decode.right)?)
+    } else {
+        load_payload(mut p, .Current, d, mut tmp.decode.bytes)?
+        mu_bytes(tmp.decode.bytes.view_of(), bytes) || (tbl is .Some(tv) && spec.kind is .Secondary &&
+            mu_certify_entry_eq(tv, spec, bytes, tmp.decode.bytes.view_of(), mut tmp.decode.left, mut tmp.decode.right)?)
+    }
+    if !ok { fail Error.Corrupt }
+    let pinned: Option<(Ticket, Node, Option<(u32, u32)>)> = if d.first is .None {
+        .Some((t, n, .Some((cell.begin, cell.end))))
+    } else {
+        .None
+    }
+    tr_remove_hit(mut p, spec, pinned, mut tmp)?
+}
+
+/// Remove an index entry whose stored record is byte-identical to bytes.
+/// Compares local hits directly against the pinned page and falls back to
+/// `load_payload` only when the matching cell overflows; a missing entry or
+/// collation-equal stranger is Corrupt, never removed.
+priv fn remove_exact(mut p: Pager, spec: TreeSpec, bytes: [u8], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    tr_remove_exact_in(mut p, .None, spec, bytes, mut tmp)?
+}
+
+/// Remove a secondary-index entry matching `bytes` byte-for-byte, falling back
+/// to `mu_certify_entry_eq` for canonical compact integral-`REAL` encodings.
+priv fn remove_certified(mut p: Pager, tbl: Table, spec: TreeSpec, bytes: [u8], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    tr_remove_exact_in(mut p, .Some(tbl), spec, bytes, mut tmp)?
+}
+
+/// Interior index delete. Keep the hit's route, follow its left child and
+/// rightmost links to the donor leaf, save the donor's local record as the
+/// pending divider and take its chain once; retire only the hit's chain. The
+/// donor leaf then repairs bottom-up through the hit's depth.
+priv fn tr_remove_branch(mut p: Pager, spec: TreeSpec, depth: u64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let hit_page = tmp.path[depth].page
+    let slot = tmp.path[depth].child
+    let hn = tr_node(mut p, spec, .Current, hit_page)?
+    let id = tr_child(mut p, .Current, hit_page, hn, slot)?
+    loop {
+        if tmp.path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+        let n = tr_node(mut p, spec, .Current, id)?
+        if tr_leaf(n.kind) {
+            if n.count == 0 { fail Error.Corrupt }
+            tmp.path.push(Step { page: id, child: n.count - 1 })
+            break
+        }
+        tmp.path.push(Step { page: id, child: n.count })
+        id = tr_child(mut p, .Current, id, n, n.count)?
+    }
+    let leaf_depth = tmp.path.len() - 1
+    let donor = tmp.path[leaf_depth]
+    let ln = tr_node(mut p, spec, .Current, donor.page)?
+    let (dcell, ddata) = tr_cell(mut p, .Current, donor.page, ln, donor.child)?
+    let .Some(dd) = ddata else { fail Error.Corrupt }
+    tmp.divider.clear()
+    let t = fetch(mut p, donor.page, .Current, .Seek)?
+    tr_divider(p, t, dcell, ddata, mut tmp.divider)?
+    let span = std.bytes.Span { off: 0, len: tmp.divider.len().to_u32() }
+    let dpos = Place { page: donor.page, slot: CellId { raw: donor.child }, side: .At, height: 0, revision: p.mutation }
+    let transfer = take_chain(mut p, spec, dpos, dd)?
+    let ready = try tr_donor_group(mut p, spec, hit_page, hn, slot, donor, mut tmp)
+    match ready {
+        .Ok(_) => ()
+        .Err(e) => {
+            tr_abort(mut p, move transfer)
+            fail e
+        }
+    }
+    tmp.pending_replace = .Some(PendingDivider { depth: depth.to_u32(), slot: CellId { raw: slot }, span })
+    balance(mut p, spec, leaf_depth.to_u32(), move transfer, mut tmp)?
+}
+
+priv fn tr_divider(p: Pager, t: Ticket, cell: LocalCell, data: Option<Payload>, mut out: std.bytes.Bytes) fails { Error } {
+    let page = page_view(p, t)?
+    let (start, stop) = tr_body(page, cell, data)?
+    out.push_bytes(page[start..stop])
+}
+
+/// Abort an edit already under way: consume any staged chain and pin the
+/// pager close-only even when nothing was staged (a retired chain may already
+/// sit on the freelist).
+priv fn tr_abort(mut p: Pager, move staged: Option<Chain>) {
+    match move staged {
+        .Some(chain) => abort_chain(mut p, move chain)
+        .None => ()
+    }
+    p.phase = .Poisoned
+}
+
+priv fn tr_add_group(mut p: Pager, spec: TreeSpec, at: PageId, slot: u32, rowid: Option<i64>, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    nb_clear(mut tmp.group)
+    let _ = nb_load(mut p, spec, at, mut tmp.group, mut tmp.check)?
+    nb_insert(mut tmp.group, slot.to_u64(), tmp.cell.view_of(), .None, rowid)?
+}
+
+priv fn tr_drop_group(mut p: Pager, spec: TreeSpec, at: PageId, slot: u32, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    nb_clear(mut tmp.group)
+    let _ = nb_load(mut p, spec, at, mut tmp.group, mut tmp.check)?
+    nb_remove(mut tmp.group, slot.to_u64())?
+}
+
+/// The local fast path: plan one edit of the checked leaf at with the staged
+/// cell and apply it as a single program through the write barrier. false
+/// leaves the page untouched so the caller balances instead.
+priv fn tr_local(mut p: Pager, spec: TreeSpec, at: PageId, edit: LocalEdit, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, at, .Current, .Seek)?
+    tr_local_at(mut p, spec, at, t, edit, mut tmp)?
+}
+
+/// tr_local on a leaf whose ticket the caller fetched with no edit since.
+priv fn tr_local_at(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, edit: LocalEdit, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = tr_view_head(p, t, at, spec)?
+    tr_local_node(mut p, spec, at, t, n, edit, mut tmp)?
+}
+
+@inline
+priv fn tr_remove_slab_next(mut p: Pager, at: PageId, t: Ticket, n: Node, slot: u32, fp: FreePlan) -> Ticket needs { std.sys.Fs } fails { Error } {
+    if at.raw != 1 {
+        let fast_s = private_known_slot(p, at, t)
+        if fast_s >= 0i64 {
+            errdefer { p.phase = .Poisoned }
+            let sidx = fast_s.to_u64()
+            let stamp = tr_stamp_private(mut p, at)?
+            let usable = p.pool.geometry.usable
+            slab_remove(mut p.pool.slabs[sidx], 0u64, 0u64, usable, ne_width(n.kind), n.count.to_u64(), slot.to_u64(), fp)?
+            return commit_private_slot(mut p, sidx, t, stamp)?
+        }
+    }
+    tr_maybe_materialize(mut p)?
+    let permit = permit_page(p, at, .Existing)?
+    let w = writable_known(mut p, move permit, t)?
+    edit_slab_page(mut p, move w, at, .Remove(n, slot, fp), b"")?
+}
+
+/// Apply a `.Fallback` defragmentation edit: full repack directly into `tmp.out.bytes`
+/// followed by a single `Patch.Replace` (no `sk_plan`, no `malloc`, no `ne_diff`),
+/// delegating <=2-freeblock fast slides to `tr_plan_patch`.
+priv fn tr_defrag_patch(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: Node, edit: LocalEdit,
+                   src: CellSrc, data: [u8], mut tmp: TreeWork, mut out_ticket: Option<Ticket>) -> bool needs { std.sys.Fs } fails { Error } {
+    out_ticket = .None
+    let g = p.pool.geometry
+    let dp = plan_defrag_image(page_view(p, t)?, at, g, n, edit, src, data, mut tmp.out.bytes)?
+    match dp {
+        .NoRoom => false,
+        .Packed => {
+            let low = page_header_off(at.raw).to_u32()
+            tr_maybe_materialize(mut p)?
+            let permit = permit_page(p, at, .Existing)?
+            let w = writable_known(mut p, move permit, t)?
+            let (ws, wt, wi) = (w.frame.slot, w.frame.tag, w.frame.incarnation)
+            patch_page(mut p, move w, .Replace(low, tmp.out.bytes.view_of()))?
+            out_ticket = tr_ticket_after_patch(p, ws, wt, wi)
+            true
+        }
+        .Slide => {
+            if src is .Leaf(rowid) { cell_body(.TableLeaf, .Some(rowid), data, .None, g.usable, mut tmp.cell)? }
+            tr_plan_patch(mut p, spec, at, t, n, edit, mut tmp)?
+        }
+    }
+}
+
+@inline
+priv fn tr_apply_check(mut p: Pager, at: PageId, t: Ticket, n: Node, edit: LocalEdit,
+                  src: CellSrc, data: [u8], check: SlabCheck, mut out_ticket: Option<Ticket>) -> Option<bool> needs { std.sys.Fs } fails { Error } {
+    out_ticket = .None
+    match check {
+        .Noop => { out_ticket = .Some(t); .Some(true) }
+        .Reject => .Some(false)
+        .DirectGap(pos, cell_len) => {
+            let .Insert(slot) = edit else { fail Error.Corrupt }
+            tr_maybe_materialize(mut p)?
+            let permit = permit_page(p, at, .Existing)?
+            let w = writable_known(mut p, move permit, t)?
+            out_ticket = .Some(edit_slab_page(mut p, move w, at, .InsertGap(pos, ne_width(n.kind), n.count.to_u64(), slot.to_u64(), cell_len, src), data)?)
+            .Some(true)
+        }
+        .Direct(begin, same_span, fp) => {
+            if edit is .Remove(slot) {
+                out_ticket = .Some(tr_remove_slab_next(mut p, at, t, n, slot, fp)?)
+                return .Some(true)
+            }
+            tr_maybe_materialize(mut p)?
+            let permit = permit_page(p, at, .Existing)?
+            let w = writable_known(mut p, move permit, t)?
+            out_ticket = .Some(edit_slab_page(mut p, move w, at, .Local(n, edit, begin, same_span, fp, src), data)?)
+            .Some(true)
+        }
+        .Fallback => .None
+    }
+}
+
+priv fn tr_plan_patch(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: Node, edit: LocalEdit, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    let fits = plan_node(page_view(p, t)?, at, p.pool.geometry, spec, n, edit, tmp.cell.view_of(), mut tmp.out)?
+    if !fits { return false }
+    if tmp.out.ops.len() == 0 { return true }
+    tr_maybe_materialize(mut p)?
+    let permit = permit_page(p, at, .Existing)?
+    let w = writable_known(mut p, move permit, t)?
+    patch_page(mut p, move w, .Program(tmp.out.ops.view_of(), tmp.out.bytes.view_of()))?
+    true
+}
+
+/// `tr_local_node` variant that reports the updated frame ticket in `out_ticket`
+/// and routes Insert/Swap defragmentation through `tr_defrag_patch`.
+priv fn tr_local_node_next(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: Node, edit: LocalEdit,
+                      mut tmp: TreeWork, mut out_ticket: Option<Ticket>) -> bool needs { std.sys.Fs } fails { Error } {
+    out_ticket = .None
+    let check = {
+        require_edit(p)?
+        slab_check_edit(page_view(p, t)?, at, p.pool.geometry, spec, n, edit, .Raw, tmp.cell.view_of())?
+    }
+    if tr_apply_check(mut p, at, t, n, edit, .Raw, tmp.cell.view_of(), check, mut out_ticket)? is .Some(done) { return done }
+    if !(edit is .Remove) {
+        let dp = plan_defrag_image(page_view(p, t)?, at, p.pool.geometry, n, edit, .Raw, tmp.cell.view_of(), mut tmp.out.bytes)?
+        match dp {
+            .NoRoom => return false,
+            .Packed => {
+                let low = page_header_off(at.raw).to_u32()
+                tr_maybe_materialize(mut p)?
+                let permit = permit_page(p, at, .Existing)?
+                let w = writable_known(mut p, move permit, t)?
+                let (ws, wt, wi) = (w.frame.slot, w.frame.tag, w.frame.incarnation)
+                patch_page(mut p, move w, .Replace(low, tmp.out.bytes.view_of()))?
+                out_ticket = tr_ticket_after_patch(p, ws, wt, wi)
+                return true
+            }
+            .Slide => (),
+        }
+    }
+    tr_plan_patch(mut p, spec, at, t, n, edit, mut tmp)?
+}
+
+/// tr_local_at with the already-parsed leaf header. Applies directly on the
+/// slab whenever slab_check_edit proves no defragmentation is needed.
+priv fn tr_local_node(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: Node, edit: LocalEdit, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    let next_t: Option<Ticket> = .None
+    tr_local_node_next(mut p, spec, at, t, n, edit, mut tmp, mut next_t)?
+}
+
+/// Cold path of `tr_local_leaf_next` when the leaf has freeblocks, is not an Insert, or needs defrag.
+priv fn tr_local_leaf_slow(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: Node, edit: LocalEdit,
+                      rowid: i64, payload: [u8], mut tmp: TreeWork, mut out_ticket: Option<Ticket>) -> bool needs { std.sys.Fs } fails { Error } {
+    out_ticket = .None
+    let check = {
+        require_edit(p)?
+        slab_check_edit(page_view(p, t)?, at, p.pool.geometry, spec, n, edit, .Leaf(rowid), payload)?
+    }
+    if tr_apply_check(mut p, at, t, n, edit, .Leaf(rowid), payload, check, mut out_ticket)? is .Some(done) { return done }
+    tr_defrag_patch(mut p, spec, at, t, n, edit, .Leaf(rowid), payload, mut tmp, mut out_ticket)?
+}
+
+/// tr_local_leaf returning the refreshed ticket in `out_ticket` on a direct edit.
+@inline
+priv fn tr_local_leaf_next(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: Node, edit: LocalEdit,
+                      rowid: i64, payload: [u8], mut tmp: TreeWork, mut out_ticket: Option<Ticket>) -> bool needs { std.sys.Fs } fails { Error } {
+    out_ticket = .None
+    let usable = p.pool.geometry.usable
+    if !(n.kind is .TableLeaf) || usable < 35 || payload.len == 0 || payload.len > 2_147_483_647 || payload.len > usable - 35 {
+        fail Error.Corrupt
+    }
+    if edit is .Insert(slot) {
+        if slot > n.count { fail Error.Corrupt }
+        let low = page_header_off(at.raw)
+        let count = n.count.to_u64()
+        let content = n.content.to_u64()
+        let cell_len = varint_len(payload.len) + varint_len(rowid.to_u64()) + payload.len
+        let nbyte = std.num.max(4u64, cell_len)
+        let (head, frags) = {
+            require_edit(p)?
+            let page = slot_bytes(p.pool, t.slot)
+            if low + 8 > usable || usable > page.len { fail Error.Corrupt }
+            (std.bytes.load_u16_be(page, low + 1).to_u64(), page[low + 7])
+        }
+        if head == 0 {
+            let gap = low + 8 + 2 * count
+            if content <= usable && nbyte <= content && gap + 2 <= content - nbyte {
+                let pos = content - nbyte
+                let fs = private_known_slot(p, at, t)
+                if fs >= 0i64 {
+                    errdefer { p.phase = .Poisoned }
+                    let sidx = fs.to_u64()
+                    let stamp = tr_stamp_private(mut p, at)?
+                    slab_insert_gap(mut p.pool.slabs[sidx], 0u64, low, usable, pos, 8u64, count, slot.to_u64(), cell_len, .Leaf(rowid), payload)?
+                    out_ticket = .Some(commit_private_slot(mut p, sidx, t, stamp)?)
+                } else {
+                    out_ticket = .Some(tr_edit_slow(mut p, at, t, .InsertGap(pos, 8, count, slot.to_u64(), cell_len, .Leaf(rowid)), payload)?)
+                }
+                return true
+            }
+            if frags == 0 { return false }
+        }
+    }
+    tr_local_leaf_slow(mut p, spec, at, t, n, edit, rowid, payload, mut tmp, mut out_ticket)?
+}
+
+/// tr_local_node for a wholly local table-leaf payload: writes varints and
+/// payload straight onto the slab without staging tmp.cell unless defrag runs.
+@inline
+priv fn tr_local_leaf(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: Node, edit: LocalEdit,
+                 rowid: i64, payload: [u8], mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    let next_t: Option<Ticket> = .None
+    tr_local_leaf_next(mut p, spec, at, t, n, edit, rowid, payload, mut tmp, mut next_t)?
+}
+
+/// Maximum wholly local payload size on an index/WITHOUT ROWID B-tree page.
+@inline(always)
+priv fn tr_index_max_local(g: Geometry) -> u64 {
+    if valid_geometry(g) { (g.usable - 12) * 64 / 255 - 23 } else { 0u64 }
+}
+
+/// Fast local insert into an `IndexLeaf` for a wholly local payload, writing the
+/// refreshed frame ticket into `out_ticket` when the edit stayed local.
+@inline
+priv fn tr_local_index_add_next(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: Node, slot: u32,
+                           payload: [u8], mut tmp: TreeWork, mut out_ticket: Option<Ticket>) -> bool needs { std.sys.Fs } fails { Error } {
+    out_ticket = .None
+    let usable = p.pool.geometry.usable
+    let max_local = tr_index_max_local(p.pool.geometry)
+    if !(n.kind is .IndexLeaf) || payload.len == 0 || payload.len > max_local || slot > n.count {
+        fail Error.Corrupt
+    }
+    let cell_len = varint_len(payload.len) + payload.len
+    let nbyte = std.num.max(4u64, cell_len)
+    let low = page_header_off(at.raw)
+    let count = n.count.to_u64()
+    let content = n.content.to_u64()
+    let (head, frags) = {
+        require_edit(p)?
+        let page = slot_bytes(p.pool, t.slot)
+        if low + 8 > usable || usable > page.len { fail Error.Corrupt }
+        (std.bytes.load_u16_be(page, low + 1).to_u64(), page[low + 7])
+    }
+    if head == 0 {
+        let gap = low + 8 + 2 * count
+        if content <= usable && nbyte <= content && gap + 2 <= content - nbyte && count < 0xffff {
+            let pos = content - nbyte
+            let fs = private_known_slot(p, at, t)
+            if fs >= 0i64 {
+                errdefer { p.phase = .Poisoned }
+                let sidx = fs.to_u64()
+                let stamp = tr_stamp_private(mut p, at)?
+                slab_insert_gap(mut p.pool.slabs[sidx], 0u64, low, usable, pos, 8u64, count, slot.to_u64(), cell_len, .Index, payload)?
+                out_ticket = .Some(commit_private_slot(mut p, sidx, t, stamp)?)
+            } else {
+                out_ticket = .Some(tr_edit_slow(mut p, at, t, .InsertGap(pos, 8, count, slot.to_u64(), cell_len, .Index), payload)?)
+            }
+            return true
+        }
+    }
+    tr_cell_body_local(.IndexLeaf, .None, payload, payload.len, .None, mut tmp.cell)?
+    if head == 0 && frags == 0 { return false }
+    tr_local_node_next(mut p, spec, at, t, n, .Insert(slot), mut tmp, mut out_ticket)?
+}
+
+/// Fast local insert into an `IndexLeaf` for a wholly local payload. Stages the
+/// cell body in `tmp.cell` so a `false` return goes straight to `tr_add_group`.
+@inline
+priv fn tr_local_index_add(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: Node, slot: u32,
+                      payload: [u8], mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    let next_t: Option<Ticket> = .None
+    tr_local_index_add_next(mut p, spec, at, t, n, slot, payload, mut tmp, mut next_t)?
+}
+
+/// tr_local_leaf for a Swap whose wholly local cell extent `[begin, begin + old_len)`
+/// is already known from `tr_rowid_lookup`. Updates `out_ticket` on local edit.
+@inline
+priv fn tr_local_leaf_swap(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: Node, slot: u32,
+                      begin: u64, old_len: u64, rowid: i64, payload: [u8],
+                      mut tmp: TreeWork, mut out_ticket: Option<Ticket>) -> bool needs { std.sys.Fs } fails { Error } {
+    out_ticket = .None
+    let g = p.pool.geometry
+    let usable = g.usable
+    if !(n.kind is .TableLeaf) || usable < 35 || payload.len == 0 || payload.len > 2_147_483_647 || payload.len > usable - 35 || slot >= n.count {
+        fail Error.Corrupt
+    }
+    let low = page_header_off(at.raw)
+    let cell_len = varint_len(payload.len) + varint_len(rowid.to_u64()) + payload.len
+    let fp = empty_free_plan()
+    let kind = {
+        require_edit(p)?
+        let page = slot_bytes(p.pool, t.slot)
+        if low + 8 > usable || usable > page.len { fail Error.Corrupt }
+        slab_check_swap_into(page, low, usable, 8, n.count.to_u64(), n.content.to_u64(), begin, old_len, .Leaf(rowid), payload, cell_len, mut fp)?
+    }
+    if kind == SWAP_DIRECT || kind == SWAP_SAME {
+        let same = kind == SWAP_SAME
+        let fs = private_known_slot(p, at, t)
+        if fs >= 0i64 {
+            errdefer { p.phase = .Poisoned }
+            let sidx = fs.to_u64()
+            let stamp = tr_stamp_private(mut p, at)?
+            if same {
+                let nbyte = std.num.max(4u64, cell_len)
+                if usable > p.pool.slabs[sidx].len() || low >= usable || begin < low || nbyte > usable || begin > usable - nbyte { fail Error.Corrupt }
+                slab_write_cell(mut p.pool.slabs[sidx], 0u64, begin, .Leaf(rowid), payload, cell_len)
+            } else {
+                let io = SlabBytes { bytes: std.mem.replace(mut p.pool.slabs[sidx], std.bytes.Bytes.new()), base: 0u64 }
+                let ran = try slab_apply(mut io, low, usable, .Local(n, .Swap(slot), begin, false, fp, .Leaf(rowid)), payload)
+                let _ = std.mem.replace(mut p.pool.slabs[sidx], move io.bytes)
+                if ran is .Err(e) { fail e }
+            }
+            out_ticket = .Some(commit_private_slot(mut p, sidx, t, stamp)?)
+        } else {
+            out_ticket = .Some(tr_edit_slow(mut p, at, t, .Local(n, .Swap(slot), begin, same, fp, .Leaf(rowid)), payload)?)
+        }
+        return true
+    }
+    if kind == SWAP_NOOP { out_ticket = .Some(t); return true }
+    if kind == SWAP_REJECT { return false }
+    tr_defrag_patch(mut p, spec, at, t, n, .Swap(slot), .Leaf(rowid), payload, mut tmp, mut out_ticket)?
+}
+
+/// Replace a leaf cell in place using an already-fetched ticket when the old cell is local.
+priv fn tr_replace_local_at(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: Node, slot: u32, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    let (_, data) = tr_cell_view(p, t, at, n, slot)?
+    if data is .Some(d) && d.first is .Some {
+        return tr_replace_local(mut p, spec, at, n, slot, mut tmp)?
+    }
+    tr_local_node(mut p, spec, at, t, n, .Swap(slot), mut tmp)?
+}
+
+/// Replace a leaf cell in place: retire its old chain, then swap locally.
+priv fn tr_replace_local(mut p: Pager, spec: TreeSpec, at: PageId, n: Node, slot: u32, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    tr_retire(mut p, spec, at, n, slot)?
+    tr_local(mut p, spec, at, .Swap(slot), mut tmp)?
+}
+
+/// The slow replacement path after the old chain is already retired.
+priv fn tr_regroup(mut p: Pager, spec: TreeSpec, at: PageId, slot: u32, rowid: Option<i64>, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    nb_clear(mut tmp.group)
+    let _ = nb_load(mut p, spec, at, mut tmp.group, mut tmp.check)?
+    nb_replace(mut tmp.group, slot.to_u64(), tmp.cell.view_of(), .None, rowid)?
+}
+
+/// A staged chain's final owner is the leaf cell installed at (at, slot).
+priv fn tr_finish(mut p: Pager, move staged: Option<Chain>, at: PageId, slot: u32) fails { Error } {
+    match move staged {
+        .Some(chain) => finish_chain(mut p, move chain, at, slot)?
+        .None => ()
+    }
+}
+
+priv fn tr_replace_group(mut p: Pager, spec: TreeSpec, at: PageId, n: Node, slot: u32, rowid: Option<i64>, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let (cell, _) = tr_cell(mut p, .Current, at, n, slot)?
+    tr_retire(mut p, spec, at, n, slot)?
+    nb_clear(mut tmp.group)
+    let _ = nb_load(mut p, spec, at, mut tmp.group, mut tmp.check)?
+    nb_replace(mut tmp.group, slot.to_u64(), tmp.cell.view_of(), cell.left, rowid)?
+}
+
+priv fn tr_donor_group(mut p: Pager, spec: TreeSpec, hit_page: PageId, hn: Node, slot: u32, donor: Step, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    tr_retire(mut p, spec, hit_page, hn, slot)?
+    nb_clear(mut tmp.group)
+    let _ = nb_load(mut p, spec, donor.page, mut tmp.group, mut tmp.check)?
+    nb_remove(mut tmp.group, donor.child.to_u64())?
+}

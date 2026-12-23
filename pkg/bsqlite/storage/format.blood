@@ -1,0 +1,411 @@
+namespace bsqlite;
+
+// Exact SQLite 3 on-disk primitives: the 100-byte database header, big-endian
+// integers, the 1..9-byte varint, serial types, records, and overflow sizing.
+// Every number below is quoted from the file format specification, not invented.
+// Every read is bounds-checked: a corrupt file yields `Corrupt`, never an OOB trap.
+
+priv const DB_HEADER_LEN: u64 = 100
+pub const bsqlite.internal.DB_MAGIC_LEN: u64 = 16
+priv const DB_MAGIC_LEN: u64 = bsqlite.internal.DB_MAGIC_LEN
+pub const bsqlite.internal.MIN_PAGE_SIZE: u64 = 512
+priv const MIN_PAGE_SIZE: u64 = bsqlite.internal.MIN_PAGE_SIZE
+pub const bsqlite.internal.MAX_PAGE_SIZE: u64 = 65536
+priv const MAX_PAGE_SIZE: u64 = bsqlite.internal.MAX_PAGE_SIZE
+/// The file format's floor on usable page bytes: 480 (page size minus reserved tail).
+pub const bsqlite.internal.MIN_USABLE_SIZE: u64 = 480
+priv const MIN_USABLE_SIZE: u64 = bsqlite.internal.MIN_USABLE_SIZE
+priv const MAX_VARINT_LEN: u64 = 9
+priv const SERIAL_BLOB: u64 = 12
+priv const SERIAL_INT8: u64 = 1
+pub const bsqlite.internal.SQLITE_TEXT_UTF8: u32 = 1
+priv const SQLITE_TEXT_UTF8: u32 = bsqlite.internal.SQLITE_TEXT_UTF8
+priv const SQLITE_TEXT_UTF16LE: u32 = 2
+priv const SQLITE_TEXT_UTF16BE: u32 = 3
+
+/// `"SQLite format 3"` plus the terminating NUL, the first 16 bytes of page 1.
+pub const bsqlite.internal.DB_MAGIC: [u8; 16] = b"SQLite format 3\x00"
+priv const DB_MAGIC: [u8; 16] = bsqlite.internal.DB_MAGIC
+
+/// Whether `[off, off+len)` lies inside `b`, with no wrap and no OOB.
+@inline
+priv fn span_ok(b: [u8], off: u64, len: u64) -> bool {
+    if off > b.len { return false }
+    len <= b.len - off
+}
+
+/// Big-endian `u16` at `at`; the file format is big-endian throughout.
+@inline
+priv fn be16(b: [u8], at: u64) -> u16 fails { Error } {
+    if !span_ok(b, at, 2) { fail Error.Corrupt }
+    std.bytes.load_u16_be(b, at)
+}
+
+/// Big-endian `u32` at `at`.
+@inline
+pub fn bsqlite.internal.be32(b: [u8], at: u64) -> u32 fails { Error } {
+    if !span_ok(b, at, 4) { fail Error.Corrupt }
+    std.bytes.load_u32_be(b, at)
+}
+
+@inline
+priv fn be32(b: [u8], at: u64) -> u32 fails { Error } {
+    bsqlite.internal.be32(b, at)?
+}
+
+/// Big-endian `u64` at `at`.
+@inline
+priv fn be64(b: [u8], at: u64) -> u64 fails { Error } {
+    if !span_ok(b, at, 8) { fail Error.Corrupt }
+    std.bytes.load_u64_be(b, at)
+}
+
+/// Little-endian `u16` at `at` (WAL checksums are native-order words).
+priv fn le16(b: [u8], at: u64) -> u16 fails { Error } {
+    if !span_ok(b, at, 2) { fail Error.Corrupt }
+    std.bytes.load_u16_le(b, at)
+}
+
+/// Little-endian `u32` at `at`.
+priv fn le32(b: [u8], at: u64) -> u32 fails { Error } {
+    if !span_ok(b, at, 4) { fail Error.Corrupt }
+    std.bytes.load_u32_le(b, at)
+}
+
+/// The fields of the 100-byte header this engine relies on.
+@derive(Copy, std.Eq, std.Show)
+pub struct DbHeader {
+    pub page_size: u64,
+    pub write_version: u8,
+    pub read_version: u8,
+    pub reserved: u8,
+    pub change_counter: u32,
+    pub page_count: u64,
+    pub freelist_trunk: u32,
+    pub freelist_pages: u32,
+    pub schema_cookie: u32,
+    pub schema_format: u32,
+    pub text_encoding: u32,
+    pub user_version: u32,
+    pub application_id: u32,
+}
+
+priv fn magic_matches(page: [u8]) -> bool {
+    if page.len < DB_MAGIC_LEN { return false }
+    for i in 0..DB_MAGIC_LEN {
+        if page[i] != DB_MAGIC[i] { return false }
+    }
+    true
+}
+
+priv fn page_size_valid(ps: u64) -> bool {
+    if ps < MIN_PAGE_SIZE || ps > MAX_PAGE_SIZE { return false }
+    if ps % 2 != 0 { return false }
+    let probe: u64 = MIN_PAGE_SIZE
+    while probe < ps { probe *= 2 }
+    probe == ps
+}
+
+/// Validates and parses the 100-byte header that opens page 1.
+pub fn bsqlite.internal.parse_header(page1: [u8]) -> DbHeader fails { Error } {
+    if page1.len < DB_HEADER_LEN { fail Error.Truncated }
+    if !magic_matches(page1) { fail Error.InvalidHeader }
+    let raw_ps: u64 = be16(page1, 16)?.to_u64()
+    let ps: u64 = if raw_ps == 1 { MAX_PAGE_SIZE } else { raw_ps }
+    if !page_size_valid(ps) { fail Error.InvalidHeader }
+    let reserved: u64 = page1[20].to_u64()
+    if reserved >= ps { fail Error.InvalidHeader }
+    // the file format never leaves fewer than 480 usable bytes on a page
+    if ps - reserved < MIN_USABLE_SIZE { fail Error.InvalidHeader }
+    let encoding: u32 = be32(page1, 56)?
+    // this engine decodes UTF-8 text only; a UTF-16 database must be refused, not mis-read
+    if encoding != SQLITE_TEXT_UTF8 && !(encoding == 0 && be32(page1, 44)? == 0) { fail Error.InvalidHeader }
+    if page1[18] != page1[19] || page1[18] < 1 || page1[18] > 2 ||
+       page1[21] != 64 || page1[22] != 32 || page1[23] != 32 || be32(page1, 44)? > 4 { fail Error.InvalidHeader }
+    DbHeader {
+        page_size: ps,
+        write_version: page1[18],
+        read_version: page1[19],
+        reserved: page1[20],
+        change_counter: be32(page1, 24)?,
+        page_count: if be32(page1, 24)? == be32(page1, 92)? { be32(page1, 28)?.to_u64() } else { 0 },
+        freelist_trunk: be32(page1, 32)?,
+        freelist_pages: be32(page1, 36)?,
+        schema_cookie: be32(page1, 40)?,
+        schema_format: be32(page1, 44)?,
+        text_encoding: encoding,
+        user_version: be32(page1, 60)?,
+        application_id: be32(page1, 68)?,
+    }
+}
+
+@inline
+priv fn parse_header(page1: [u8]) -> DbHeader fails { Error } {
+    bsqlite.internal.parse_header(page1)?
+}
+
+/// Bytes of each page the b-tree may use (page size minus the reserved tail).
+pub fn bsqlite.internal.usable_size(h: DbHeader) -> u64 { h.page_size - h.reserved.to_u64() }
+
+@inline
+priv fn usable_size(h: DbHeader) -> u64 {
+    bsqlite.internal.usable_size(h)
+}
+
+/// Decodes the 1..9-byte SQLite varint at `at`; returns `(value, next offset)`.
+/// Eight groups of seven bits, then a ninth byte contributing all eight bits.
+@inline
+pub fn bsqlite.internal.varint(b: [u8], at: u64) -> (u64, u64) fails { Error } {
+    let (v, next) = page_varint(b, at)
+    if next == 0 { fail Error.Truncated }
+    (v, next)
+}
+
+@inline
+priv fn varint(b: [u8], at: u64) -> (u64, u64) fails { Error } {
+    bsqlite.internal.varint(b, at)?
+}
+
+/// A short record shape, only for one-byte header lengths. Exact equality
+/// covers every header byte and the logical size, never any body values.
+/// Zero is not a valid signature. Local cells are at most 64 KiB.
+@inline
+priv fn short_shape(page: [u8], base: u64, len: u64) -> u64 {
+    if len < 8 || len > MAX_PAGE_SIZE { return 0 }
+    let word = std.bytes.load_u64_le(page, base)
+    let n = word & 255
+    if n == 0 || n > 6 { return 0 }
+    (word & (std.u64.MAX >> (64 - n * 8))) | ((len - 1) << 48)
+}
+
+/// The on-disk byte length of one serial type; `10` and `11` are refused (reserved).
+@inline
+pub fn bsqlite.internal.serial_len(t: u64) -> u64 fails { Error } {
+    if t == 0 { 0 }
+    else if t <= 4 { t }
+    else if t == 5 { 6 }
+    else if t <= 7 { 8 }
+    else if t <= 9 { 0 }
+    else if t == 10 || t == 11 { fail Error.Unsupported }
+    else { (t - SERIAL_BLOB) / 2 }
+}
+
+@inline
+priv fn serial_len(t: u64) -> u64 fails { Error } {
+    bsqlite.internal.serial_len(t)?
+}
+
+/// Whether a serial type carries an integer (including the 0/1 constants).
+priv fn serial_is_int(t: u64) -> bool { t >= SERIAL_INT8 && t <= 9 && t != 7 }
+
+/// Whether a serial type carries text.
+priv fn serial_is_text(t: u64) -> bool { t >= 13 && t % 2 == 1 }
+
+/// Whether a serial type carries a blob.
+priv fn serial_is_blob(t: u64) -> bool { t >= SERIAL_BLOB && t % 2 == 0 }
+
+/// Body width of one single-byte SQLite serial type: the low nibble per serial
+/// `0..=9` (0,1,2,3,4,6,8,8,0,0) and 12..=127 as two bytes per unit.
+priv const SERIAL_FIXED_WIDTH_NIBBLES: u64 = 0x0088_6432_10u64
+
+/// Body width of one 1-byte SQLite serial type, shared by `record_prefix_fast`
+/// and `decode_local_col_fast`.
+@inline(always) @overflow(wrap)
+priv fn serial_width_1b(s: u8) -> u64 {
+    if s >= 12u8 { (s - 12u8).to_u64() >> 1u64 }
+    else { (SERIAL_FIXED_WIDTH_NIBBLES >> (s.to_u64() << 2u64)) & 0xfu64 }
+}
+
+/// Size of the record header, which always includes its own varint.
+pub fn bsqlite.internal.record_header_len(payload: [u8]) -> u64 fails { Error } {
+    let r: (u64, u64) = varint(payload, 0)?
+    r.0
+}
+
+@inline
+priv fn record_header_len(payload: [u8]) -> u64 fails { Error } {
+    bsqlite.internal.record_header_len(payload)?
+}
+
+// Header validation is shared by readers that need offsets and by writers
+// which only need the logical size of the stored row.
+@derive(Copy)
+struct SerialCursor {
+    at: u64,
+    len: u64,
+    body: u64,
+    total: u64,
+}
+
+@inline
+fn SerialCursor.open(payload: [u8], total: u64) -> SerialCursor fails { Error } {
+    let (len, first) = varint(payload, 0)?
+    if len < first || len > payload.len || len > total || len > 98_307 { fail Error.Corrupt }
+    SerialCursor { at: first, len, body: len, total }
+}
+
+@inline(always)
+fn SerialCursor.field(mut c: SerialCursor, hdr: [u8]) -> (u64, u64) fails { Error } {
+    let (serial, next) = varint(hdr, c.at)?
+    let width = serial_len(serial)?
+    if width > c.total - c.body { fail Error.Corrupt }
+    c.body += width
+    c.at = next
+    (serial, width)
+}
+
+@inline
+fn SerialCursor.finish(c: SerialCursor) fails { Error } {
+    if c.at == c.len && c.body != c.total { fail Error.Corrupt }
+}
+
+/// An overflow prefix need contain only the header. Validate offsets against the
+/// logical record length, never against the size of a partial page or the next cell.
+/// Fast 1-byte-header, 1-byte-serial decode for `record_prefix`. Returns the
+/// header length (`>= 1`) on success, or `0` (with `types`/`offs` cleared) on
+/// any other shape or error so `SerialCursor` runs and preserves exact errors.
+@inline @overflow(wrap)
+priv fn record_prefix_fast(payload: [u8], total: u64, need: u64, mut types: Vec<u64>, mut offs: Vec<u64>) -> u64 {
+    types.clear()
+    offs.clear()
+    let plen = payload.len()
+    if plen == 0u64 || total > MAX_PAGE_SIZE { return 0u64 }
+    let hb = payload[0]
+    if hb == 0u8 || hb >= 0x80u8 { return 0u64 }
+    let hlen = hb.to_u64()
+    if hlen > plen || hlen > total { return 0u64 }
+    let at = 1u64
+    let boff = hlen
+    let count = 0u64
+    while at < hlen && count < need {
+        let s = payload[at]
+        if s >= 0x80u8 || s == 10u8 || s == 11u8 {
+            types.clear()
+            offs.clear()
+            return 0u64
+        }
+        let w = serial_width_1b(s)
+        if w > total - boff {
+            types.clear()
+            offs.clear()
+            return 0u64
+        }
+        types.push(s.to_u64())
+        offs.push(boff)
+        boff += w
+        at += 1u64
+        count += 1u64
+    }
+    if at == hlen && boff != total {
+        types.clear()
+        offs.clear()
+        return 0u64
+    }
+    hlen
+}
+
+pub fn bsqlite.internal.record_prefix(payload: [u8], total: u64, need: u64, mut types: Vec<u64>, mut offs: Vec<u64>) -> u64 fails { Error } {
+    let fast_len = record_prefix_fast(payload, total, need, mut types, mut offs)
+    if fast_len != 0u64 { return fast_len }
+    let c = SerialCursor.open(payload, total)?
+    let hdr = payload[0..c.len]
+    while c.at < c.len && types.len() < need {
+        let off = c.body
+        let (serial, _) = c.field(hdr)?
+        types.push(serial)
+        offs.push(off)
+    }
+    c.finish()?
+    c.len
+}
+
+@inline
+priv fn record_prefix(payload: [u8], total: u64, need: u64, mut types: Vec<u64>, mut offs: Vec<u64>) -> u64 fails { Error } {
+    bsqlite.internal.record_prefix(payload, total, need, mut types, mut offs)?
+}
+
+pub fn bsqlite.internal.record_scan(payload: [u8], need: u64, mut types: Vec<u64>, mut offs: Vec<u64>) -> u64 fails { Error } {
+    record_prefix(payload, payload.len, need, mut types, mut offs)?
+}
+
+@inline
+priv fn record_scan(payload: [u8], need: u64, mut types: Vec<u64>, mut offs: Vec<u64>) -> u64 fails { Error } {
+    bsqlite.internal.record_scan(payload, need, mut types, mut offs)?
+}
+
+/// Decodes an already-located 1-byte serial value (`s < 0x80`, `s != 10`, `s != 11`, `off + w <= payload.len`).
+@inline(always)
+priv fn decode_local_val_1b(payload: [u8], s: u8, off: u64, w: u64, affinity: Affinity) -> Val {
+    let v: Val = if s == 0u8 { Val.Null }
+    else if s == 7u8 {
+        let f: f64 = std.f64.from_bits(decode_int(payload, off, 8u64).to_u64())
+        if std.f64.is_nan(f) { Val.Null } else { Val.Real(f) }
+    }
+    else if s <= 6u8 { Val.Int(decode_int(payload, off, w)) }
+    else if s == 8u8 { Val.Int(0) }
+    else if s == 9u8 { Val.Int(1) }
+    else if s % 2 == 0u8 { Val.Blob { off: off.to_u32(), len: w.to_u32() } }
+    else { Val.Text { off: off.to_u32(), len: w.to_u32() } }
+    if affinity is .Real {
+        if v is .Int(n) { return Val.Real(n.to_f64()) }
+    }
+    v
+}
+
+/// Decode one 1-byte serial field without a cursor when the whole header shape
+/// is one byte per serial. Only the target field and the bytes before it are
+/// inspected; a missing trailing field, a multi-byte header/serial varint, a
+/// reserved serial, or a failed length check returns `.None` so SerialCursor
+/// runs and yields the exact value or error.
+@inline(always)
+priv fn decode_local_col_fast(payload: [u8], column: u64, affinity: Affinity) -> Option<Val> {
+    let plen = payload.len
+    if plen == 0u64 { return .None }
+    let hb = payload[0]
+    if hb == 0u8 || hb >= 0x80u8 { return .None }
+    let hlen = hb.to_u64()
+    if hlen > plen || column >= hlen - 1u64 { return .None }
+    let at = 1u64
+    let boff = hlen
+    let i = 0u64
+    while i < column {
+        let s = payload[at]
+        if s >= 0x80u8 || s == 10u8 || s == 11u8 { return .None }
+        let w = serial_width_1b(s)
+        if w > plen - boff { return .None }
+        boff += w
+        at += 1u64
+        i += 1u64
+    }
+    let s = payload[at]
+    if s >= 0x80u8 || s == 10u8 || s == 11u8 { return .None }
+    let w = serial_width_1b(s)
+    if w > plen - boff { return .None }
+    if at + 1u64 == hlen && boff + w != plen { return .None }
+    .Some(decode_local_val_1b(payload, s, boff, w, affinity))
+}
+
+/// Decode one physical field with no offset vectors. Missing trailing fields
+/// use the schema default; an explicit NULL stays NULL. Text/blob spans refer
+/// to payload (literal defaults refer to the query's literal buffer).
+@inline
+pub fn bsqlite.internal.decode_local_col(payload: [u8], column: u64, affinity: Affinity, fallback: Val) -> Val fails { Error } {
+    if decode_local_col_fast(payload, column, affinity) is .Some(v) { return v }
+    let c = SerialCursor.open(payload, payload.len)?
+    let hdr = payload[0..c.len]
+    let i = 0u64
+    let value = fallback
+    while c.at < c.len && i <= column {
+        let off = c.body
+        let (serial, _) = c.field(hdr)?
+        if i == column { value = val_from_serial(payload, serial, off)? }
+        i += 1
+    }
+    c.finish()?
+    real_affinity(value, affinity)
+}
+
+@inline
+priv fn decode_local_col(payload: [u8], column: u64, affinity: Affinity, fallback: Val) -> Val fails { Error } {
+    bsqlite.internal.decode_local_col(payload, column, affinity, fallback)?
+}

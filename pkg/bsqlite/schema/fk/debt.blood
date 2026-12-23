@@ -1,0 +1,855 @@
+namespace bsqlite
+
+/// A programmer-visible transaction can span catalog rebuilds. Use the
+/// physical schema rowid, not the position of the table in today's catalog.
+@derive(Copy, Eq)
+priv struct RuleKey { priv owner: ObjectRef, priv ordinal: u32 }
+priv struct Violation { priv rule: RuleKey, priv child: SavedKey, priv overridden: bool = false }
+priv enum DebtDelta { Open(Violation), Resolve(Violation) }
+@derive(Copy)
+priv struct DebtMark { priv at: LevelId, priv changes: u64 }
+priv const DEBT_TAG_RULE: u8 = 0u8
+priv const DEBT_TAG_UNINDEXED: u8 = 1u8
+priv const DEBT_TAG_KEY: u8 = 2u8
+priv const DEBT_RULE_PROMOTED: u64 = 0xffff_ffff_ffff_ffffu64
+priv const DEBT_KEY_MAX_BYTES: u64 = 4096u64
+priv const DEBT_ENTRY_OVERHEAD: u64 = 72u64
+priv const DEBT_RETAIN_MAX: u64 = 256u64
+priv const DEBT_HINT_MAX_BYTES: u64 = 4_194_304u64
+priv const DEBT_INDEX_MAX_BYTES: u64 = 16_777_216u64
+
+@derive(Copy, Eq)
+priv enum DebtKeyKind { Keyed, Unmatchable, Unindexed }
+
+@derive(Copy)
+priv struct DebtMarkState { priv override_seen: bool = false, priv seen_epoch: Option<Epoch> = .None }
+
+/// Per-rule live counts, per-statement pending parent-key hints, and a lazy
+/// append-only index from canonical `(rule, key)` bytes to `ConstraintLog.changes`
+/// indices of `Open` entries.
+priv struct DebtRepair {
+    priv rule_slots: std.SecureMap<Vec<u8>, u64>, priv rule_counts: Vec<u64> = [],
+    priv targeted: bool = false, priv full: bool = false, priv override_seen: bool = false,
+    priv seen_epoch: Option<Epoch> = .None, priv mark_states: Vec<DebtMarkState> = [],
+    priv hint_bytes: u64 = 0u64, priv hint_slots: std.SecureMap<Vec<u8>, u64>, priv hint_vals: Vec<u64> = [],
+    priv index_valid: bool = false, priv index_overflow: bool = false, priv index_epoch: Option<Epoch> = .None,
+    priv index_built_at: u64 = 0u64, priv index_cursor: u64 = 0u64, priv index_entries: u64 = 0u64,
+    priv index_bytes: u64 = 0u64, priv index_scans: u64 = 0u64,
+    priv index_map: std.SecureMap<Vec<u8>, u64>, priv index_buckets: Vec<Vec<u64>> = [],
+    priv index_orphans: Vec<u64> = [],
+}
+
+priv struct ConstraintLog {
+    priv changes: Vec<DebtDelta> = [], priv marks: Vec<DebtMark> = [],
+    priv live: std.SecureMap<Vec<u8>, u64>, priv retained: u64 = 0,
+    priv immediate_live: u64 = 0,
+    priv prev_open: Vec<u64> = [],
+    priv delta_immediate: Vec<bool> = [],
+    priv delta_live: Vec<bool> = [],
+    priv repair_idx: Vec<DebtRepair> = [],
+    priv repair_checks: u64 = 0,
+    priv hash_key: std.crypto.SipKey,
+}
+
+priv fn constraint_log_with_key(hash_key: std.crypto.SipKey) -> ConstraintLog {
+    ConstraintLog { live: std.SecureMap.with_key<Vec<u8>, u64>(hash_key), hash_key }
+}
+priv struct RuleState {
+    priv recursive: bool = false, priv cache: TriggerCache, priv flow: TriggerFlow = .Continue,
+    priv schema_used: bool = false, priv foreign_keys: bool = false, priv defer_all: bool = false,
+    priv log: ConstraintLog, priv repair: bool = false, priv callbacks: bool = false,
+}
+priv fn rule_state_with_key(hash_key: std.crypto.SipKey) -> RuleState {
+    RuleState { log: constraint_log_with_key(hash_key), cache: trigger_cache_with_key(hash_key) }
+}
+@derive(Copy, Eq)
+priv enum CheckTime { Statement, Transaction }
+
+priv fn table_object(cat: Catalog, table: TableId) -> ObjectRef fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    for entry in objects.order {
+        if entry.slot is .Table(t) && t == table { return entry.id }
+    }
+    fail Error.Corrupt
+}
+
+priv fn object_table(cat: Catalog, id: ObjectRef) -> TableId fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    for entry in objects.order {
+        if entry.id == id && entry.slot is .Table(t) { return t }
+    }
+    fail Error.Corrupt
+}
+
+priv fn rule_key(cat: Catalog, rule: ReferenceRule) -> RuleKey fails { Error } {
+    RuleKey { owner: table_object(cat, rule.owner)?, ordinal: rule.ordinal }
+}
+
+priv fn rule_by_key(objects: SqlObjects, key: RuleKey) -> view ReferenceRule from { objects } fails { Error } {
+    let owner: Option<TableId> = .None
+    for entry in objects.order {
+        if entry.id == key.owner && entry.slot is .Table(t) { owner = .Some(t); break }
+    }
+    for i in 0..objects.references.len() {
+        let r = objects.references[i]
+        if owner == .Some(r.owner) && r.ordinal == key.ordinal { return objects.references[i] }
+    }
+    fail Error.Corrupt
+}
+
+priv fn child_locator(primary: TreeSpec, row: WriteRow) -> SavedKey fails { Error } {
+    if primary.kind is .Rowids { return .Rowid(row.id) }
+    let buf = std.bytes.Bytes.new()
+    mu_locator(primary, row, mut buf)?
+    .Record(move buf, primary.order.len().to_u32())
+}
+
+priv fn find_saved(mut p: Pager, primary: TreeSpec, saved: SavedKey, mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
+    match saved {
+        .Rowid(id) => mu_find(mut p, primary, .Rowid(id), mut d)?
+        .Record(b, n) => mu_find(mut p, primary, .Record(b.view_of(), n), mut d)?
+    }
+}
+
+priv fn current_child(mut p: Pager, cat: Catalog, table: TableId, saved: SavedKey,
+                 mut d: Decode) -> Option<WriteRow> needs { std.sys.Fs } fails { Error } {
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    if !find_saved(mut p, primary, saved, mut d)? { return .None }
+    let id = if saved is .Rowid(n) { n } else { 0i64 }
+    let t = cat.schema.tables[table.raw]
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    .Some(mu_decode(primary, t, defaults.view_of(), id, mut d)?)
+}
+
+priv fn violation_key(v: Violation) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(v.rule.owner.rowid.to_u64())
+    b.push_u32_le(v.rule.ordinal)
+    match v.child {
+        .Rowid(id) => { b.push_u32_le(0); b.push_u64_le(id.to_u64()) }
+        .Record(raw, n) => { b.push_u32_le(n); b.push_bytes(raw.view_of()) }
+    }
+    b
+}
+
+priv fn debt_active(log: ConstraintLog, v: Violation) -> bool {
+    let b = violation_key(v)
+    (try log.live.index_of_slice(b.view_of())).ok() is .Some
+}
+
+priv fn debt_cost(b: std.bytes.Bytes) -> u64 {
+    256 + b.len() * 2
+}
+
+priv fn debt_meta_ok(log: ConstraintLog) -> bool {
+    log.prev_open.len() == log.changes.len() &&
+        log.delta_immediate.len() == log.changes.len() &&
+        log.delta_live.len() == log.changes.len() &&
+        (log.repair_idx.len() == 0 || log.repair_idx[0].mark_states.len() == log.marks.len())
+}
+
+priv fn debt_repair_snapshot(r: DebtRepair) -> DebtMarkState {
+    DebtMarkState { override_seen: r.override_seen, seen_epoch: r.seen_epoch }
+}
+
+priv fn debt_repair_ensure(mut log: ConstraintLog) {
+    if log.repair_idx.len() == 0 {
+        let r = DebtRepair {
+            rule_slots: std.SecureMap.with_key<Vec<u8>, u64>(log.hash_key),
+            hint_slots: std.SecureMap.with_key<Vec<u8>, u64>(log.hash_key),
+            index_map: std.SecureMap.with_key<Vec<u8>, u64>(log.hash_key),
+        }
+        for _ in log.marks { r.mark_states.push(DebtMarkState {}) }
+        log.repair_idx.push(move r)
+    }
+}
+
+priv fn debt_slot_ensure(mut slots: std.SecureMap<Vec<u8>, u64>, mut vals: Vec<u64>, key: [u8]) -> u64 {
+    if slots.index_of_slice_opt(key) is .Some(pos) { return slots.values_view()[pos] }
+    let slot = vals.len()
+    slots.insert(own_bytes(key), slot)
+    vals.push(0)
+    slot
+}
+
+priv fn debt_repair_clear_hints(mut r: DebtRepair, drop_storage: bool, hash_key: std.crypto.SipKey) {
+    r.targeted = false; r.full = false; r.hint_bytes = 0
+    if drop_storage || r.hint_slots.len() > DEBT_RETAIN_MAX {
+        r.hint_slots = std.SecureMap.with_key<Vec<u8>, u64>(hash_key)
+    } else {
+        r.hint_slots.clear()
+    }
+    if drop_storage || r.hint_vals.len() > DEBT_RETAIN_MAX { r.hint_vals = [] } else { r.hint_vals.clear() }
+}
+
+priv fn debt_repair_clear_index(mut r: DebtRepair, drop_storage: bool, hash_key: std.crypto.SipKey) {
+    r.index_valid = false; r.index_overflow = false; r.index_epoch = .None
+    r.index_built_at = 0; r.index_cursor = 0; r.index_entries = 0; r.index_bytes = 0
+    if drop_storage || r.index_map.len() > DEBT_RETAIN_MAX {
+        r.index_map = std.SecureMap.with_key<Vec<u8>, u64>(hash_key)
+    } else {
+        r.index_map.clear()
+    }
+    if drop_storage || r.index_buckets.len() > DEBT_RETAIN_MAX { r.index_buckets = [] } else { r.index_buckets.clear() }
+    if drop_storage || r.index_orphans.len() > DEBT_RETAIN_MAX { r.index_orphans = [] } else { r.index_orphans.clear() }
+}
+
+priv fn debt_repair_reset(mut log: ConstraintLog) {
+    if log.repair_idx.len() == 0 { return }
+    log.repair_idx[0].rule_slots = std.SecureMap.with_key<Vec<u8>, u64>(log.hash_key)
+    log.repair_idx[0].rule_counts = []
+    log.repair_idx[0].override_seen = false
+    log.repair_idx[0].seen_epoch = .None
+    debt_repair_clear_hints(mut log.repair_idx[0], true, log.hash_key)
+    debt_repair_clear_index(mut log.repair_idx[0], true, log.hash_key)
+}
+
+priv fn debt_rule_inc(mut log: ConstraintLog, rk: [u8]) {
+    debt_repair_ensure(mut log)
+    let slot = debt_slot_ensure(mut log.repair_idx[0].rule_slots, mut log.repair_idx[0].rule_counts, rk)
+    log.repair_idx[0].rule_counts[slot] += 1
+}
+
+priv fn debt_rule_dec(mut r: DebtRepair, rk: [u8]) fails { Error } {
+    let .Some(pos) = r.rule_slots.index_of_slice_opt(rk) else { fail Error.Corrupt }
+    let slot = r.rule_slots.values_view()[pos]
+    if slot >= r.rule_counts.len() || r.rule_counts[slot] == 0 { fail Error.Corrupt }
+    r.rule_counts[slot] -= 1
+}
+
+priv fn debt_rule_count(log: ConstraintLog, rk: [u8]) -> u64 {
+    if log.repair_idx.len() == 0 { return 0 }
+    let .Some(pos) = log.repair_idx[0].rule_slots.index_of_slice_opt(rk) else { return 0 }
+    let slot = log.repair_idx[0].rule_slots.values_view()[pos]
+    log.repair_idx[0].rule_counts[slot]
+}
+
+priv fn debt_entry_immediate(log: ConstraintLog, at: u64) -> bool fails { Error } {
+    if !debt_meta_ok(log) || at >= log.delta_immediate.len() { fail Error.Corrupt }
+    log.delta_immediate[at]
+}
+
+/// Record a new live transition. The map indexes the surviving Open for
+/// each physical child.
+priv fn open_debt(mut log: ConstraintLog, move v: Violation, immediate: bool) fails { Error } {
+    if !debt_meta_ok(log) { fail Error.Corrupt }
+    let b = violation_key(v)
+    let active = log.live.index_of_slice_opt(b.view_of()) is .Some
+    if active { return }
+    charge(mut log.retained, debt_cost(b))?
+    debt_rule_inc(mut log, b.view_range(0, 12))
+    log.live.insert(b.into_vec(), log.changes.len())
+    log.prev_open.push(0)
+    log.delta_immediate.push(immediate)
+    log.delta_live.push(true)
+    log.changes.push(.Open(move v))
+    if immediate { log.immediate_live += 1 }
+}
+
+/// Record a new live transition and anchor `seen_epoch` when a live batch starts,
+/// so a subsequent schema change before the first reconciliation triggers a rescan.
+priv fn open_debt_at(mut log: ConstraintLog, move v: Violation, immediate: bool, epoch: Epoch) fails { Error } {
+    let was_empty = log.live.len() == 0
+    open_debt(mut log, move v, immediate)?
+    if was_empty && log.live.len() > 0 && log.repair_idx.len() > 0 {
+        log.repair_idx[0].seen_epoch = .Some(epoch)
+    }
+}
+
+/// Record resolution of a live transition, retaining the identity needed for rewind.
+priv fn resolve_debt(mut log: ConstraintLog, move v: Violation) fails { Error } {
+    if !debt_meta_ok(log) { fail Error.Corrupt }
+    let b = violation_key(v)
+    let .Some(pos) = log.live.index_of_slice_opt(b.view_of()) else { return }
+    let open_at = log.live.values_view()[pos]
+    if open_at >= log.delta_immediate.len() || !log.delta_live[open_at] { fail Error.Corrupt }
+    let was_immediate = log.delta_immediate[open_at]
+    if was_immediate && log.immediate_live == 0 { fail Error.Corrupt }
+    if log.repair_idx.len() == 0 { fail Error.Corrupt }
+    charge(mut log.retained, debt_cost(b))?
+    debt_rule_dec(mut log.repair_idx[0], b.view_range(0, 12))?
+    let .Some(removed_at) = log.live.remove(b.into_vec()) else { fail Error.Corrupt }
+    if removed_at != open_at { fail Error.Corrupt }
+    log.delta_live[open_at] = false
+    log.prev_open.push(open_at)
+    log.delta_immediate.push(was_immediate)
+    log.delta_live.push(false)
+    log.changes.push(.Resolve(move v))
+    if was_immediate { log.immediate_live -= 1 }
+    if log.live.len() == 0 { debt_repair_reset(mut log) }
+}
+
+priv fn debt_mark(mut log: ConstraintLog, level: LevelId) {
+    log.marks.push(DebtMark { at: level, changes: log.changes.len() })
+    if log.repair_idx.len() > 0 {
+        let st = debt_repair_snapshot(log.repair_idx[0])
+        log.repair_idx[0].mark_states.push(st)
+    }
+}
+
+priv fn debt_point(log: ConstraintLog, level: LevelId) -> DebtMark fails { Error } {
+    if level.raw.to_u64() >= log.marks.len() { fail Error.Corrupt }
+    let mark = log.marks[level.raw]
+    if mark.at != level || mark.changes > log.changes.len() { fail Error.Corrupt }
+    mark
+}
+
+/// Reverse only the deltas above `level` (`mark.changes == 0` clears directly
+/// and avoids replay). Because `SecureMap.remove` swap-removes and `SecureMap.insert`
+/// re-appends at the end, rewinding a mid-map `Resolve` does not preserve
+/// `live`'s dense iteration order; it is deterministic and restores the exact
+/// key-to-open-index mapping, `retained` charge, and `immediate_live` count
+/// without replaying from 0.
+priv fn debt_rewind(mut log: ConstraintLog, level: LevelId) fails { Error } {
+    let mark = debt_point(log, level)?
+    if !debt_meta_ok(log) { fail Error.Corrupt }
+    let target = level.raw.to_u64()
+    log.marks.truncate(target + 1)
+    if log.repair_idx.len() > 0 {
+        let saved = log.repair_idx[0].mark_states[target]
+        log.repair_idx[0].mark_states.truncate(target + 1)
+        log.repair_idx[0].override_seen = saved.override_seen
+        log.repair_idx[0].seen_epoch = saved.seen_epoch
+        debt_repair_clear_hints(mut log.repair_idx[0], false, log.hash_key)
+    }
+    let old_len = log.changes.len()
+    if mark.changes == old_len {
+        if log.live.len() == 0 { debt_repair_reset(mut log) }
+        return
+    }
+    if mark.changes == 0 {
+        log.changes.truncate(0)
+        log.prev_open.truncate(0)
+        log.delta_immediate.truncate(0)
+        log.delta_live.truncate(0)
+        log.live = std.SecureMap.with_key<Vec<u8>, u64>(log.hash_key)
+        log.retained = 0
+        log.immediate_live = 0
+        debt_repair_reset(mut log)
+        return
+    }
+    let clear_idx = log.repair_idx.len() > 0 &&
+        log.repair_idx[0].index_valid &&
+        mark.changes < log.repair_idx[0].index_built_at
+    let i = old_len
+    while i > mark.changes {
+        i -= 1
+        let imm = log.delta_immediate[i]
+        let prev = log.prev_open[i]
+        let is_open = log.changes[i] is .Open
+        let b = match log.changes[i] {
+            .Open(v) => violation_key(v)
+            .Resolve(v) => violation_key(v)
+        }
+        let cost = debt_cost(b)
+        if is_open {
+            if cost > log.retained { fail Error.Corrupt }
+            if imm && log.immediate_live == 0 { fail Error.Corrupt }
+            if log.repair_idx.len() == 0 { fail Error.Corrupt }
+            debt_rule_dec(mut log.repair_idx[0], b.view_range(0, 12))?
+            let .Some(open_at) = log.live.remove(b.into_vec()) else { fail Error.Corrupt }
+            if open_at != i { fail Error.Corrupt }
+            if log.repair_idx[0].index_valid && i < log.repair_idx[0].index_cursor {
+                clear_idx = true
+            }
+            log.retained -= cost
+            if imm { log.immediate_live -= 1 }
+        } else {
+            if prev >= i { fail Error.Corrupt }
+            let prev_is_open = log.changes[prev] is .Open
+            if !prev_is_open || log.delta_immediate[prev] != imm || log.delta_live[prev] { fail Error.Corrupt }
+            if cost > log.retained { fail Error.Corrupt }
+            let existed = log.live.index_of_slice_opt(b.view_of()) is .Some
+            if existed { fail Error.Corrupt }
+            debt_rule_inc(mut log, b.view_range(0, 12))
+            log.live.insert(b.into_vec(), prev)
+            log.delta_live[prev] = true
+            log.retained -= cost
+            if imm { log.immediate_live += 1 }
+        }
+    }
+    log.changes.truncate(mark.changes)
+    log.prev_open.truncate(mark.changes)
+    log.delta_immediate.truncate(mark.changes)
+    log.delta_live.truncate(mark.changes)
+    if log.live.len() == 0 {
+        debt_repair_reset(mut log)
+    } else if clear_idx {
+        if log.repair_idx.len() > 0 { debt_repair_clear_index(mut log.repair_idx[0], false, log.hash_key) }
+    } else if log.repair_idx.len() > 0 && log.repair_idx[0].index_valid && log.repair_idx[0].index_cursor > mark.changes {
+        log.repair_idx[0].index_cursor = mark.changes
+    }
+}
+
+/// The root baseline is always empty. Once it is the only mark, pairs
+/// which cancel can be dropped without changing any rollback destination.
+priv fn debt_release(mut log: ConstraintLog, level: LevelId) fails { Error } {
+    let _ = debt_point(log, level)?
+    if !debt_meta_ok(log) { fail Error.Corrupt }
+    let target = level.raw.to_u64()
+    log.marks.truncate(target)
+    if log.repair_idx.len() > 0 { log.repair_idx[0].mark_states.truncate(target) }
+    if log.marks.len() != 1 || log.changes.len() <= 2 * log.live.len() { return }
+    let active: Vec<bool> = []
+    for _ in log.changes { active.push(false) }
+    for i in log.live.values_view() { active[i] = true }
+    let old = move log.changes
+    log.changes = []
+    let old_imm = move log.delta_immediate
+    log.delta_immediate = []
+    log.prev_open = []
+    log.delta_live = []
+    log.live = std.SecureMap.with_key<Vec<u8>, u64>(log.hash_key)
+    log.retained = 0
+    log.immediate_live = 0
+    let keep_state = if log.repair_idx.len() > 0 { debt_repair_snapshot(log.repair_idx[0]) } else { DebtMarkState {} }
+    debt_repair_reset(mut log)
+    if keep_state.override_seen || (keep_state.seen_epoch is .Some) {
+        debt_repair_ensure(mut log)
+        log.repair_idx[0].override_seen = keep_state.override_seen
+        log.repair_idx[0].seen_epoch = keep_state.seen_epoch
+    }
+    let i = 0u64
+    for delta in move old {
+        if active[i] {
+            let .Open(v) = move delta else { fail Error.Corrupt }
+            open_debt(mut log, move v, old_imm[i])?
+        }
+        i += 1
+    }
+    if log.live.len() == 0 { debt_repair_reset(mut log) }
+}
+
+priv fn copy_violation(v: Violation) -> Violation {
+    let child: SavedKey = match v.child {
+        .Rowid(id) => .Rowid(id)
+        .Record(raw, n) => .Record(std.bytes.Bytes.from_vec(own_bytes(raw.view_of())), n)
+    }
+    Violation { rule: v.rule, child, overridden: v.overridden }
+}
+
+/// Turning defer_foreign_keys off explicitly clears even declared debt in
+/// SQLite. Keep this operation reversible across a savepoint nonetheless.
+priv fn clear_debt(mut log: ConstraintLog) fails { Error } {
+    let from = log.changes.len()
+    let saved_state = if log.repair_idx.len() > 0 { debt_repair_snapshot(log.repair_idx[0]) } else { DebtMarkState {} }
+    let run = try {
+        while log.live.len() > 0 {
+            let at = log.live.values_view()[0]
+            let .Open(v) = log.changes[at] else { fail Error.Corrupt }
+            let item = copy_violation(v)
+            resolve_debt(mut log, move item)?
+        }
+    }
+    if run is .Err(e) {
+        let level = LevelId { raw: log.marks.len().to_u32() }
+        log.marks.push(DebtMark { at: level, changes: from })
+        if log.repair_idx.len() > 0 { log.repair_idx[0].mark_states.push(saved_state) }
+        debt_rewind(mut log, level)?
+        debt_release(mut log, level)?
+        fail e
+    }
+}
+
+/// Never veto a transaction because an unrelated, pre-existing orphan is
+/// visible. Only the surviving transitions are re-read, against Current.
+priv fn check_debt(mut p: Pager, cat: Catalog, log: ConstraintLog, when: CheckTime) needs { std.sys.Fs } fails { Error } {
+    if !debt_meta_ok(log) { fail Error.Corrupt }
+    if log.live.len() == 0 || (when == .Statement && log.immediate_live == 0) { return }
+    let d = decode_new()
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    let facts = empty_evidence()
+    for at in log.live.values_view() {
+        let .Open(v) = log.changes[at] else { fail Error.Corrupt }
+        let rule = rule_by_key(objects, v.rule)?
+        if when == .Statement && (v.overridden || rule.timing == .Deferred) { continue }
+        if current_child(mut p, cat, rule.owner, v.child, mut d)? is .Some(child) {
+            if foreign_missing(mut p, cat, rule, child, facts, mut d, true)? { fail_constraint(mut p, EXT_CONSTRAINT_FOREIGNKEY)? }
+        }
+        // A savepoint may have restored an overridden obligation while
+        // the connection flag stayed OFF. Only actions in its own timing
+        // channel can pay it (or an explicit OFF can clear the counter).
+        if v.overridden { fail_constraint(mut p, EXT_CONSTRAINT_FOREIGNKEY)? }
+    }
+}
+
+priv fn debt_append_rule_tag(tag: u8, rule: RuleKey, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_byte(tag)
+    out.push_u64_le(rule.owner.rowid.to_u64())
+    out.push_u32_le(rule.ordinal)
+}
+
+priv fn debt_spec_can_key(spec: TreeSpec, n: u64) -> bool {
+    if n == 0 || n > spec.order.len() || n > spec.slots.len() { return false }
+    for i in 0..n {
+        let term = spec.order[i]
+        if term.field.to_u64() != i || term.coll is .Unknown { return false }
+    }
+    true
+}
+
+priv fn debt_push_owned_key(v: OwnedVal, coll: Collation, mut out: std.bytes.Bytes) -> bool {
+    if coll is .Unknown { return false }
+    let bytes: [u8] = match v {
+        .Text(s) => s.view_of()
+        .Blob(s) => s.view_of()
+        _ => b""
+    }
+    if bytes.len > DEBT_KEY_MAX_BYTES || out.len() + 9u64 + bytes.len > DEBT_KEY_MAX_BYTES {
+        return false
+    }
+    let buf = Buf { row: bytes, lits: b"", agg: b"" }
+    append_key(owned_ref(v, 0, .Row), buf, coll, mut out)
+    true
+}
+
+/// Compare parent key terms under `spec.order`'s actual lookup collation rather
+/// than the column declaration, matching `foreign_missing` even when an implicit
+/// PRIMARY KEY overrides its column's collation.
+priv fn debt_same_parent_key(spec: TreeSpec, key: ParentKey, old: WriteRow, next: WriteRow) -> bool {
+    if spec.kind is .Rowids { return old.id == next.id }
+    let n = key.pairs.len()
+    if !debt_spec_can_key(spec, n) { return false }
+    for i in 0..n {
+        let coll = spec.order[i].coll
+        match key.pairs[i].parent {
+            .Rowid => { if old.id != next.id { return false } }
+            .Column(col) => {
+                let ci = col.raw.to_u64()
+                if ci >= old.vals.len() || ci >= next.vals.len() { return false }
+                if !(compare_owned(old.vals[col.raw], next.vals[col.raw], coll) is .Equal) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn debt_encode_parent(spec: TreeSpec, key: ParentKey, rk: RuleKey, row: WriteRow,
+                           mut out: std.bytes.Bytes) -> bool {
+    debt_append_rule_tag(DEBT_TAG_KEY, rk, mut out)
+    if spec.kind is .Rowids {
+        out.push_u64_le(row.id.to_u64())
+        return true
+    }
+    let n = key.pairs.len()
+    if !debt_spec_can_key(spec, n) { return false }
+    for i in 0..n {
+        let coll = spec.order[i].coll
+        match key.pairs[i].parent {
+            .Rowid => {
+                if !debt_push_owned_key(OwnedVal.Int(row.id), coll, mut out) { return false }
+            }
+            .Column(col) => {
+                if col.raw.to_u64() >= row.vals.len() { return false }
+                if !debt_push_owned_key(row.vals[col.raw], coll, mut out) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn debt_encode_child(cat: Catalog, rule: ReferenceRule, rk: RuleKey, child: WriteRow,
+                          mut out: std.bytes.Bytes) -> DebtKeyKind {
+    let .Some(key) = rule.resolved else { return .Unindexed }
+    let t = cat.schema.tables[rule.owner.raw]
+    let spec = cat.trees[key.tree.raw]
+    debt_append_rule_tag(DEBT_TAG_KEY, rk, mut out)
+    if spec.kind is .Rowids {
+        let v = reference_value(t, child, key.pairs[0].child)
+        let .Int(id) = coerce_rowid(move v) else { return .Unmatchable }
+        out.push_u64_le(id.to_u64())
+        return .Keyed
+    }
+    let n = key.pairs.len()
+    if !debt_spec_can_key(spec, n) { return .Unindexed }
+    for i in 0..n {
+        let op = reference_operand(t, child, key.pairs[i])
+        if !debt_push_owned_key(op, spec.order[i].coll, mut out) { return .Unindexed }
+    }
+    .Keyed
+}
+
+priv fn debt_hint_rule_slot(mut r: DebtRepair, rk_tag: [u8]) -> Option<u64> {
+    if r.hint_slots.index_of_slice_opt(rk_tag) is .Some(pos) {
+        return .Some(r.hint_slots.values_view()[pos])
+    }
+    let cost = DEBT_ENTRY_OVERHEAD + rk_tag.len
+    if cost > DEBT_HINT_MAX_BYTES - r.hint_bytes {
+        r.full = true
+        return .None
+    }
+    r.hint_bytes += cost
+    let slot = r.hint_vals.len()
+    r.hint_slots.insert(own_bytes(rk_tag), slot)
+    r.hint_vals.push(0)
+    .Some(slot)
+}
+
+/// Record a parent-side write for deferred reconciliation, skipping rules with
+/// no live obligations and non-key parent updates in O(1).
+priv fn note_parent_repair(cat: Catalog, rule: ReferenceRule, key: ParentKey, old: Option<WriteRow>,
+                           next: WriteRow, mut state: RuleState) fails { Error } {
+    if state.log.live.len() == 0 { return }
+    let need_full = state.log.repair_idx.len() > 0 &&
+        ((state.defer_all && state.log.repair_idx[0].override_seen) ||
+            state.log.repair_idx[0].seen_epoch != .Some(cat.epoch))
+    if need_full {
+        if !state.repair { debt_repair_clear_hints(mut state.log.repair_idx[0], false, state.log.hash_key); state.repair = true }
+        state.log.repair_idx[0].full = true
+        return
+    }
+    let rk = rule_key(cat, rule)?
+    let rbuf = std.bytes.Bytes.with_capacity(13)
+    debt_append_rule_tag(DEBT_TAG_RULE, rk, mut rbuf)
+    let live_for_rule = debt_rule_count(state.log, rbuf.view_range(1, 13))
+    if live_for_rule == 0 { return }
+    let spec = cat.trees[key.tree.raw]
+    if old is .Some(prev) && debt_same_parent_key(spec, key, prev, next) { return }
+    if !state.repair {
+        debt_repair_ensure(mut state.log)
+        debt_repair_clear_hints(mut state.log.repair_idx[0], false, state.log.hash_key)
+        state.log.repair_idx[0].targeted = true
+        state.repair = true
+    }
+    if state.log.repair_idx.len() == 0 || !state.log.repair_idx[0].targeted || state.log.repair_idx[0].full {
+        return
+    }
+    let .Some(rslot) = debt_hint_rule_slot(mut state.log.repair_idx[0], rbuf.view_of()) else { return }
+    if state.log.repair_idx[0].hint_vals[rslot] == DEBT_RULE_PROMOTED { return }
+    let kbuf = std.bytes.Bytes.with_capacity(32)
+    if !debt_encode_parent(spec, key, rk, next, mut kbuf) {
+        state.log.repair_idx[0].hint_vals[rslot] = DEBT_RULE_PROMOTED
+        return
+    }
+    if state.log.repair_idx[0].hint_slots.index_of_slice_opt(kbuf.view_of()) is .Some { return }
+    let kcost = DEBT_ENTRY_OVERHEAD + kbuf.len()
+    let next_hits = state.log.repair_idx[0].hint_vals[rslot] + 1
+    if kcost > DEBT_HINT_MAX_BYTES - state.log.repair_idx[0].hint_bytes || (next_hits >= live_for_rule && next_hits >= 16) {
+        state.log.repair_idx[0].hint_vals[rslot] = DEBT_RULE_PROMOTED
+        return
+    }
+    state.log.repair_idx[0].hint_vals[rslot] = next_hits
+    state.log.repair_idx[0].hint_bytes += kcost
+    let kslot = state.log.repair_idx[0].hint_vals.len()
+    state.log.repair_idx[0].hint_slots.insert(kbuf.into_vec(), kslot)
+    state.log.repair_idx[0].hint_vals.push(0)
+}
+
+priv fn debt_index_push(mut r: DebtRepair, key: [u8], at: u64) -> bool {
+    if r.index_map.index_of_slice_opt(key) is .Some(pos) {
+        if 8u64 > DEBT_INDEX_MAX_BYTES - r.index_bytes { return false }
+        r.index_buckets[r.index_map.values_view()[pos]].push(at)
+        r.index_bytes += 8u64
+        return true
+    }
+    let cost = DEBT_ENTRY_OVERHEAD + key.len
+    if cost > DEBT_INDEX_MAX_BYTES - r.index_bytes { return false }
+    let bi = r.index_buckets.len()
+    r.index_map.insert(own_bytes(key), bi)
+    r.index_buckets.push([at])
+    r.index_bytes += cost
+    true
+}
+
+priv fn debt_index_one(mut p: Pager, cat: Catalog, objects: SqlObjects, v: Violation, at: u64,
+                       mut d: Decode, mut kbuf: std.bytes.Bytes, mut rbuf: std.bytes.Bytes,
+                       mut r: DebtRepair) needs { std.sys.Fs } fails { Error } {
+    r.index_scans += 1
+    let rule = rule_by_key(objects, v.rule)?
+    let row_opt = current_child(mut p, cat, rule.owner, v.child, mut d)?
+    let is_orphan = match row_opt { .None => true, .Some(row) => exempt(rule, row) }
+    if is_orphan {
+        if 8u64 > DEBT_INDEX_MAX_BYTES - r.index_bytes { r.index_overflow = true; return }
+        r.index_orphans.push(at); r.index_bytes += 8u64; r.index_entries += 1
+        return
+    }
+    let .Some(row) = row_opt else { fail Error.Corrupt }
+    let kind = debt_encode_child(cat, rule, v.rule, row, mut kbuf)
+    if kind is .Unmatchable { return }
+    debt_append_rule_tag(DEBT_TAG_RULE, v.rule, mut rbuf)
+    if !debt_index_push(mut r, rbuf.view_of(), at) { r.index_overflow = true; return }
+    if !(kind is .Keyed) { rbuf.set(0, DEBT_TAG_UNINDEXED) }
+    let ok = if kind is .Keyed { debt_index_push(mut r, kbuf.view_of(), at) } else { debt_index_push(mut r, rbuf.view_of(), at) }
+    if !ok { r.index_overflow = true; return }
+    r.index_entries += 1
+}
+
+priv fn debt_index_mark_overflow(mut r: DebtRepair, epoch: Epoch, changes_len: u64, live_len: u64, hash_key: std.crypto.SipKey) {
+    debt_repair_clear_index(mut r, true, hash_key)
+    r.index_valid = true; r.index_overflow = true; r.index_epoch = .Some(epoch)
+    r.index_built_at = changes_len; r.index_cursor = changes_len; r.index_entries = live_len
+}
+
+priv fn debt_index_needs_rebuild(r: DebtRepair, epoch: Epoch, live_len: u64) -> bool {
+    !r.index_valid || r.index_epoch != .Some(epoch) || r.index_entries > live_len * 2u64 + 64u64
+}
+
+priv fn debt_index_sync(mut p: Pager, cat: Catalog, objects: SqlObjects, log: ConstraintLog,
+                        mut r: DebtRepair, mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
+    let target_len = log.changes.len()
+    let live_len = log.live.len()
+    let need_rebuild = debt_index_needs_rebuild(r, cat.epoch, live_len)
+    if !need_rebuild && r.index_overflow { return false }
+    let kbuf = std.bytes.Bytes.with_capacity(32)
+    let rbuf = std.bytes.Bytes.with_capacity(13)
+    if need_rebuild {
+        debt_repair_clear_index(mut r, false, log.hash_key)
+        for at in log.live.values_view() {
+            if at >= target_len { fail Error.Corrupt }
+            let .Open(v) = log.changes[at] else { fail Error.Corrupt }
+            debt_index_one(mut p, cat, objects, v, at, mut d, mut kbuf, mut rbuf, mut r)?
+            if r.index_overflow {
+                debt_index_mark_overflow(mut r, cat.epoch, target_len, live_len, log.hash_key)
+                return false
+            }
+        }
+        r.index_valid = true
+        r.index_epoch = .Some(cat.epoch)
+        r.index_built_at = target_len
+        r.index_cursor = target_len
+        return true
+    }
+    while r.index_cursor < target_len {
+        let at = r.index_cursor
+        if log.delta_live[at] {
+            let .Open(v) = log.changes[at] else { fail Error.Corrupt }
+            debt_index_one(mut p, cat, objects, v, at, mut d, mut kbuf, mut rbuf, mut r)?
+            if r.index_overflow {
+                debt_index_mark_overflow(mut r, cat.epoch, target_len, live_len, log.hash_key)
+                return false
+            }
+        } else if log.changes[at] is .Open {
+            r.index_built_at = target_len
+        }
+        r.index_cursor = at + 1
+    }
+    true
+}
+
+priv fn debt_append_bucket(r: DebtRepair, live: [bool], key: [u8], mut out: Vec<u64>) {
+    let .Some(pos) = r.index_map.index_of_slice_opt(key) else { return }
+    let bi = r.index_map.values_view()[pos]
+    for at in r.index_buckets[bi] {
+        if at < live.len && live[at] { out.push(at) }
+    }
+}
+
+priv fn debt_collect_candidates(r: DebtRepair, live: [bool], mut out: Vec<u64>) {
+    for at in r.index_orphans {
+        if at < live.len && live[at] { out.push(at) }
+    }
+    let probe = std.bytes.Bytes.with_capacity(13)
+    let keys = r.hint_slots.keys_view()
+    let vals = r.hint_slots.values_view()
+    for i in 0..keys.len {
+        let k = keys[i].view_of()
+        if k.len < 13 { continue }
+        let tag = k[0]
+        if tag == DEBT_TAG_RULE {
+            if r.hint_vals[vals[i]] == DEBT_RULE_PROMOTED {
+                debt_append_bucket(r, live, k, mut out)
+            } else {
+                probe.clear()
+                probe.push_byte(DEBT_TAG_UNINDEXED)
+                probe.push_bytes(k[1..13])
+                debt_append_bucket(r, live, probe.view_of(), mut out)
+            }
+        } else if tag == DEBT_TAG_KEY {
+            probe.clear()
+            probe.push_byte(DEBT_TAG_RULE)
+            probe.push_bytes(k[1..13])
+            if r.hint_slots.index_of_slice_opt(probe.view_of()) is .Some(rpos) {
+                if r.hint_vals[vals[rpos]] == DEBT_RULE_PROMOTED { continue }
+            }
+            debt_append_bucket(r, live, k, mut out)
+        }
+    }
+}
+
+priv fn debt_promoted_live(r: DebtRepair) -> u64 {
+    let total = 0u64
+    let keys = r.hint_slots.keys_view()
+    let vals = r.hint_slots.values_view()
+    for i in 0..keys.len {
+        let k = keys[i].view_of()
+        if k.len == 13 && k[0] == DEBT_TAG_RULE && r.hint_vals[vals[i]] == DEBT_RULE_PROMOTED {
+            if r.rule_slots.index_of_slice_opt(k[1..13]) is .Some(rpos) {
+                let rslot = r.rule_slots.values_view()[rpos]
+                total += r.rule_counts[rslot]
+            }
+        }
+    }
+    total
+}
+
+priv fn reconcile_check_at(mut p: Pager, cat: Catalog, objects: SqlObjects, facts: Evidence,
+                           at: u64, mut state: RuleState, mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    if at >= state.log.delta_live.len() || !state.log.delta_live[at] { return }
+    let overridden = match state.log.changes[at] {
+        .Open(v) => v.overridden
+        .Resolve(_) => fail Error.Corrupt
+    }
+    if overridden && !state.defer_all {
+        debt_repair_ensure(mut state.log)
+        state.log.repair_idx[0].override_seen = true
+        return
+    }
+    state.log.repair_checks += 1
+    let .Open(v) = state.log.changes[at] else { fail Error.Corrupt }
+    let rule = rule_by_key(objects, v.rule)?
+    if current_child(mut p, cat, rule.owner, v.child, mut d)? is .Some(row) &&
+        foreign_missing(mut p, cat, rule, row, facts, mut d, true)? { return }
+    let item = copy_violation(v)
+    resolve_debt(mut state.log, move item)?
+}
+
+/// A parent write can pay multiple outstanding obligations, including in
+/// a self-referential multi-row INSERT. Fold those repairs once per SQL
+/// statement, not once per written row. Every resolution is rollbackable.
+priv fn reconcile_debt(mut p: Pager, cat: Catalog, facts: Evidence, mut state: RuleState) needs { std.sys.Fs } fails { Error } {
+    if !state.repair { return }
+    state.repair = false
+    if !debt_meta_ok(state.log) { fail Error.Corrupt }
+    let live_len = state.log.live.len()
+    if live_len == 0 {
+        debt_repair_reset(mut state.log)
+        return
+    }
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    let d = decode_new()
+    let do_full = state.log.repair_idx.len() == 0
+    let candidates: Vec<u64> = []
+    if !do_full {
+        let rvec = move state.log.repair_idx
+        state.log.repair_idx = []
+        let run = try {
+            if !rvec[0].targeted || rvec[0].full || (state.defer_all && rvec[0].override_seen) ||
+                rvec[0].seen_epoch != .Some(cat.epoch) ||
+                (debt_index_needs_rebuild(rvec[0], cat.epoch, live_len) && debt_promoted_live(rvec[0]) * 2 >= live_len) {
+                do_full = true
+            } else if debt_index_sync(mut p, cat, objects, state.log, mut rvec[0], mut d)? {
+                debt_collect_candidates(rvec[0], state.log.delta_live.view_of(), mut candidates)
+            } else {
+                do_full = true
+            }
+        }
+        debt_repair_clear_hints(mut rvec[0], false, state.log.hash_key)
+        if run is .Err(e) {
+            debt_repair_clear_index(mut rvec[0], true, state.log.hash_key)
+            state.log.repair_idx = move rvec
+            fail e
+        }
+        state.log.repair_idx = move rvec
+    }
+    if do_full {
+        for i in state.log.live.values_view() { candidates.push(i) }
+    }
+    for at in candidates {
+        reconcile_check_at(mut p, cat, objects, facts, at, mut state, mut d)?
+    }
+    if do_full && state.log.repair_idx.len() > 0 {
+        if state.log.live.len() > 0 { state.log.repair_idx[0].seen_epoch = .Some(cat.epoch) }
+        if state.defer_all { state.log.repair_idx[0].override_seen = false }
+    }
+}

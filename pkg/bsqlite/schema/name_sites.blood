@@ -1,0 +1,168 @@
+namespace bsqlite
+
+/// Only a stored definition's dependency pass records these. The expression
+/// binder still decides which name is a column, an alias or a truth literal.
+/// Keep original token coordinates separate from the decoded name arena.
+@derive(Copy)
+priv enum TokenRole { Source(u32), Qualifier(ExprId), Field(ExprId), Join(u32) }
+@derive(Copy)
+struct TokenSite { role: TokenRole, span: StrSpan }
+@derive(Copy)
+priv struct BoundUse { table: TableId, part: RefPart, span: StrSpan }
+
+priv fn token_span(token: Token, base: u64) -> StrSpan fails { Error } {
+    if base > 1_048_576 || tok_after(token) > 1_048_576 - base { fail Error.ResourceLimit }
+    StrSpan { off: (base + token.off).to_u32(), len: token.len.to_u32() }
+}
+
+priv fn remember_token(mut q: Query, p: Parser, role: TokenRole, t: Token) fails { Error } {
+    let .Some(base) = fragment_base(p, 0) else { fail Error.Corrupt }
+    q.sites.push(TokenSite { role, span: token_span(t, base)? })
+}
+
+/// A USING column names both sides. Even when both are the same physical
+/// table SQLite won't rename it. Record the actual two bound slots instead
+/// of guessing from spellings in the other joins of this query.
+priv fn remember_join(mut q: Query, slot: u32) {
+    q.sites.push(TokenSite { role: .Join(slot), span: StrSpan { off: 0, len: 0 } })
+}
+
+/// A correlated operand is resolved in the parent. Its original byte offset
+/// travels with it; the old node is now a constant and cannot yield a site.
+priv fn lift_sites(mut q: Query, probe: ExprId, child: Query, e: ExprId) {
+    for site in child.sites {
+        match site.role {
+            .Qualifier(id) => if id == e { q.sites.push(TokenSite { role: .Qualifier(probe), span: site.span }) },
+            .Field(id) => if id == e { q.sites.push(TokenSite { role: .Field(probe), span: site.span }) },
+            _ => (),
+        }
+    }
+}
+
+priv fn wildcard_source(q: Query, e: ExprId) -> u32 fails { Error } {
+    let found: Option<u32> = .None
+    for i in 0..q.sources.len() {
+        if !in_scope(q, i.to_u32(), q.exprs[e.raw].qualifier, false) { continue }
+        if found is .Some { fail Error.Ambiguous }
+        found = .Some(i.to_u32())
+    }
+    let .Some(i) = found else { fail Error.NotFound }
+    i
+}
+
+priv fn resolve_sites(q: Query, schema: Schema, t: TableRef, mut refs: Vec<BoundUse>) fails { Error } {
+    for site in q.sites {
+        let column: Option<u32> = .None
+        let src = match site.role {
+            .Source(i) => i,
+            .Join(slot) => { column = .Some(slot); t.cols[slot].source }
+            .Field(e) | .Qualifier(e) => match q.exprs[e.raw].kind {
+                .Col(slot) => {
+                    if site.role is .Field && !(t.cols[slot].visibility is .Rowid) { column = .Some(slot) }
+                    t.cols[slot].source
+                }
+                .Rowid => 0u32,
+                .Star => wildcard_source(q, e)?,
+                _ => continue,
+            },
+        }
+        if site.role is .Field && column is .None { continue }
+        if bound_site_use(q, schema, t, src, column, site.role is .Qualifier, site.span)? is .Some(u) {
+            refs.push(u)
+        }
+    }
+}
+
+priv fn bound_site_use(q: Query, schema: Schema, t: TableRef, src: u32, column: Option<u32>, is_qualifier: bool, span: StrSpan) -> Option<BoundUse> fails { Error } {
+    if src.to_u64() >= q.sources.len() { fail Error.Corrupt }
+    let source = q.sources[src]
+    if !source.is_main_table || (is_qualifier && source.alias is .Some) { return .None }
+    let .Some(ti) = schema.table_index(source.name) else { return .None }
+    let part: RefPart = if column is .Some(slot) {
+        let .Some(ci) = schema.tables[ti].col_index(t.cols[slot].name) else { fail Error.Corrupt }
+        .Column(ColumnId { raw: ci.to_u32() })
+    } else { .Object }
+    .Some(BoundUse { table: TableId { raw: ti.to_u32() }, part, span })
+}
+
+priv fn view_uses(mut p: Pager, schema: Schema, i: u64) -> Vec<BoundUse> needs { std.sys.Fs } fails { Error } {
+    let view = schema.views[i]
+    let slots = SlotSource { uses: [], base: .Some(view.body_at.to_u64()) }
+    let q = read_syntax(view.sql, [], .Some(slots), .Track)?
+    let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Describe([]), view_stack: [i], tracking: true, hash_key: schema.hash_key }
+    let rel = relation()
+    let out = Output.memory()
+    let _ = run_query(mut p, mut q, schema, mut env, Run { destination: .Typed }, mut rel, mut out)?
+    if view.columns.len() > 0 && view.columns.len() != rel.cols.len() { fail Error.Unsupported }
+    take_resolved(mut env)
+}
+
+priv fn take_resolved(mut env: Scope) -> Vec<BoundUse> {
+    let refs = move env.resolved
+    env.resolved = []
+    move refs
+}
+
+priv fn table_ids(objects: SqlObjects) -> Vec<ObjectRef> fails { Error } {
+    let ids: Vec<ObjectRef> = []
+    for entry in objects.order {
+        if entry.slot is .Table(table) {
+            if table.raw.to_u64() != ids.len() { fail Error.Corrupt }
+            ids.push(entry.id)
+        }
+    }
+    ids
+}
+
+priv fn bind_uses(mut objects: SqlObjects, ids: [ObjectRef], source: ObjectRef, refs: [BoundUse]) fails { Error } {
+    if objects.names.len() + objects.joins.len() + refs.len > MAX_RETAINED / 64 { fail Error.ResourceLimit }
+    for item in refs {
+        if item.table.raw.to_u64() >= ids.len { fail Error.Corrupt }
+        let target = ids[item.table.raw]
+        if item.span.len == 0 && item.part is .Column(col) { objects.joins.push((target, col)) }
+        else { objects.names.push(NameUse { source, span: item.span, target, part: item.part }) }
+    }
+}
+
+/// View binding needs a pager for the same root/lease checks as describe.
+/// Cache only a completed pass, stamp it by keeping it inside its catalog.
+/// A missing/circular dependency is legal until the ALTER actually runs.
+priv fn prepare_names(mut s: Session, sql: str) needs { std.sys.Fs } fails { Error } {
+    let d = Ddl { b: sql, at: 0 }
+    if !d.accept("ALTER") { return }
+    d.expect("TABLE")?
+    let _ = object_name(mut d)?
+    if !d.is_word("RENAME") { return }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    let .Some(old) = cat.objects else { fail Error.Corrupt }
+    if !(old.state is .Deferred) { return }
+    let ids = table_ids(old)?
+    let resolved = SqlObjects { order: old.order.clone(), state: .Resolved }
+    for entry in old.order {
+        if entry.slot is .View(i) {
+            let uses = try { view_uses(mut s.pager, cat.schema, i.to_u64())? } catch {
+                e => {
+                    if !(e is .Sql || e is .Unsupported || e is .NotFound || e is .Ambiguous) { fail e }
+                    resolved.state = .InvalidView
+                    break
+                }
+            }
+            bind_uses(mut resolved, ids.view_of(), entry.id, uses.view_of())?
+        }
+    }
+    let held = move s.catalog
+    s.catalog = .None
+    match move held {
+        .Some(c) => {
+            let held_objects = move c.objects
+            c.objects = .None
+            match move held_objects {
+                .Some(o) => { resolved.references = move o.references; resolved.triggers = move o.triggers }
+                .None => fail Error.Corrupt,
+            }
+            c.objects = .Some(move resolved)
+            s.catalog = .Some(move c)
+        }
+        .None => fail Error.Corrupt,
+    }
+}

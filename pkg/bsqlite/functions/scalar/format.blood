@@ -1,0 +1,968 @@
+/// `bsqlite` scalar hex/base formatting helpers and `eval_printf`.
+namespace bsqlite
+
+priv fn hex_digit(c: u8) -> i64 {
+    match std.enc.hex_nibble(c) {
+        .Some(v) => v.to_i64()
+        .None => -1
+    }
+}
+
+priv fn eval_unhex(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let x: Val = arg_at(q, row, args, 0, mut tmp)?
+    let y: Val = if args.len > 1 { arg_at(q, row, args, 1, mut tmp)? } else { Val.Null }
+    if x is .Null || (args.len > 1 && y is .Null) { return Val.Null }
+    let buf: Buf = row.buf(q, tmp)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ry: std.bytes.Bytes = std.bytes.Bytes.new()
+    let src: [u8] = until_nul(arg_text(x, buf, mut rx))
+    let skip: [u8] = if args.len > 1 { until_nul(arg_text(y, buf, mut ry)) } else { b"" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < src.len {
+        let d: i64 = hex_digit(src[i])
+        if d >= 0 {
+            if i + 1 >= src.len { return Val.Null }
+            let d2: i64 = hex_digit(src[i + 1])
+            if d2 < 0 { return Val.Null }
+            out.push_byte(((d << 4) | d2).to_u8())
+            i += 2
+        } else {
+            let found: bool = for c in skip { if c == src[i] { break true } } else { false }
+            if !found { return Val.Null }
+            i += 1
+        }
+    }
+    computed(out.view_of(), false, mut tmp)?
+}
+
+@inline
+priv fn check_tmp_fit(at: u64, count: u64) fails { Error } {
+    if count > MAX_BUFFERED_RECORD || at > MAX_BUFFERED_RECORD || count > MAX_BUFFERED_RECORD - at {
+        fail Error.ResourceLimit
+    }
+}
+
+priv fn eval_zeroblob(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let x: Val = arg_at(q, row, args, 0, mut tmp)?
+    let buf: Buf = row.buf(q, tmp)
+    let mut_n: i64 = integer_value(x, buf)
+    if mut_n < 0 { mut_n = 0 }
+    let count: u64 = mut_n.to_u64()
+    let at: u64 = tmp.len()
+    check_tmp_fit(at, count)?
+    push_repeat_byte(mut tmp, 0u8, count)
+    byte_value(false, at.to_u32(), count.to_u32(), .Computed)
+}
+
+priv fn eval_concat(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes, sep: bool) -> Val fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first_sep: u64 = if sep { 1 } else { 0 }
+    let sep_bytes: Vec<u8> = []
+    if sep {
+        let sval: Val = arg_at(q, row, args, 0, mut tmp)?
+        if sval is .Null { return Val.Null }
+        let sbuf: Buf = row.buf(q, tmp)
+        let rsep: std.bytes.Bytes = std.bytes.Bytes.new()
+        let sb: [u8] = arg_text(sval, sbuf, mut rsep)
+        if sb.len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+        sep_bytes.push_bytes(sb)
+    }
+    let any: bool = false
+    let i: u64 = first_sep
+    while i < args.len {
+        let v: Val = arg_at(q, row, args, i, mut tmp)?
+        if !(v is .Null) {
+            if sep && any { push_bounded(mut out, sep_bytes.view_of())? }
+            let buf: Buf = row.buf(q, tmp)
+            let rv: std.bytes.Bytes = std.bytes.Bytes.new()
+            let chunk: [u8] = arg_text(v, buf, mut rv)
+            push_bounded(mut out, chunk)?
+            any = true
+        }
+        i += 1
+    }
+    computed(out.view_of(), true, mut tmp)?
+}
+
+/// Match `tc` against the glob `[...]` class at `p[at]` (`at < p.len`), charging `steps` against `limit`.
+priv fn glob_bracket(tc: i64, p: [u8], at: u64, mut steps: u64, limit: u64) -> Option<(bool, u64)> fails { Error } {
+    if steps > limit { fail Error.ResourceLimit }
+    let pos: u64 = at + 1
+    let neg: bool = pos < p.len && p[pos] == '^'
+    let k: u64 = if neg { pos + 1 } else { pos }
+    let start: u64 = k
+    let scan: u64 = if k < p.len && p[k] == ']' { k + 1 } else { k }
+    let avail: u64 = p.len - scan
+    let rem: u64 = limit - steps
+    let stop: u64 = if avail > rem { scan + rem } else { p.len }
+    let close: u64 = std.bytes.find_byte(p, scan, stop, ']')
+    if close == stop {
+        if avail > rem { fail Error.ResourceLimit }
+        steps += avail
+        return .None
+    }
+    steps += close - scan + 1
+    let m: u64 = start
+    while m < close {
+        if steps == limit { fail Error.ResourceLimit }
+        steps += 1
+        let cp1: i64 = utf8_code_at(p, m)
+        let n1: u64 = utf8_step(p, m)
+        if n1 < close && p[n1] == '-' && n1 + 1 < close {
+            let cp2: i64 = utf8_code_at(p, n1 + 1)
+            let n2: u64 = utf8_step(p, n1 + 1)
+            if tc >= cp1 && tc <= cp2 { return .Some((!neg, close + 1)) }
+            m = n2
+        } else {
+            if tc == cp1 { return .Some((!neg, close + 1)) }
+            m = n1
+        }
+    }
+    .Some((neg, close + 1))
+}
+
+priv fn glob_match(t: [u8], p: [u8]) -> bool fails { Error } {
+    check_pattern_len(p.len)?
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0
+    let steps: u64 = 0
+    let limit: u64 = pattern_step_limit(t.len, p.len)
+    while ti < t.len || pi < p.len {
+        steps += 1
+        if steps > limit { fail Error.ResourceLimit }
+        if pi < p.len {
+            let c: u8 = p[pi]
+            if c == '*' {
+                pi += 1
+                star_p = .Some(pi)
+                star_t = ti
+                continue
+            }
+            if ti < t.len {
+                let tw: u64 = utf8_step(t, ti)
+                if c == '?' {
+                    ti = tw
+                    pi += 1
+                    continue
+                }
+                if c == '[' {
+                    let tc: i64 = utf8_code_at(t, ti)
+                    match glob_bracket(tc, p, pi, mut steps, limit)? {
+                        .Some((ok, next)) => {
+                            if ok {
+                                ti = tw
+                                pi = next
+                                continue
+                            }
+                        }
+                        .None => {
+                            if p[pi] == t[ti] {
+                                ti = tw
+                                pi += 1
+                                continue
+                            }
+                        }
+                    }
+                } else {
+                    let pw: u64 = utf8_step(p, pi)
+                    if pw - pi == tw - ti && bytes_match_at(t, ti, p[pi..pw]) {
+                        ti = tw
+                        pi = pw
+                        continue
+                    }
+                }
+            }
+        }
+        let .Some(rp) = star_p else { return false }
+        if star_t >= t.len { return false }
+        star_t = utf8_step(t, star_t)
+        ti = star_t
+        pi = rp
+    }
+    true
+}
+
+priv fn eval_glob(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let pat: Val = arg_at(q, row, args, 0, mut tmp)?
+    let s: Val = arg_at(q, row, args, 1, mut tmp)?
+    if pat is .Null || s is .Null { return Val.Null }
+    let buf: Buf = row.buf(q, tmp)
+    let rp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rs: std.bytes.Bytes = std.bytes.Bytes.new()
+    let p: [u8] = until_nul(arg_text(pat, buf, mut rp))
+    let t: [u8] = until_nul(arg_text(s, buf, mut rs))
+    truth_int(glob_match(t, p)?)
+}
+
+priv fn eval_like_fn(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let pat: Val = arg_at(q, row, args, 0, mut tmp)?
+    let s: Val = arg_at(q, row, args, 1, mut tmp)?
+    let esc: Val = if args.len > 2 { arg_at(q, row, args, 2, mut tmp)? } else { Val.Null }
+    let buf: Buf = row.buf(q, tmp)
+    let rp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pat_b: [u8] = arg_text(pat, buf, mut rp)
+    check_pattern_len(pat_b.len)?
+    let re: std.bytes.Bytes = std.bytes.Bytes.new()
+    let e: [u8] = if args.len > 2 {
+        if esc is .Null { return Val.Null }
+        until_nul(arg_text(esc, buf, mut re))
+    } else { b"" }
+    if args.len > 2 && (e.len == 0 || sqlite_utf8_step(e, 0) != e.len) { fail Error.Unsupported }
+    if pat is .Null || s is .Null { return Val.Null }
+    let rs: std.bytes.Bytes = std.bytes.Bytes.new()
+    truth_int(like_match(until_nul(arg_text(s, buf, mut rs)), until_nul(pat_b), e)?)
+}
+
+priv fn eval_unicode(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let x: Val = arg_at(q, row, args, 0, mut tmp)?
+    if x is .Null { return Val.Null }
+    let buf: Buf = row.buf(q, tmp)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let s: [u8] = until_nul(arg_text(x, buf, mut rx))
+    if s.len == 0 { return Val.Null }
+    Val.Int(sqlite_utf8_read(s, 0).0.to_i64())
+}
+
+priv fn random_word(seed: u64) -> u64 {
+    std.rand.splitmix_mix(seed.wrapping_add(std.rand.SPLITMIX_GAMMA))
+}
+
+priv fn eval_core(q: Query, row: RowView, f: CoreFn, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    match f {
+        .Substr => return eval_substr(q, row, args, mut tmp)?,
+        .Instr => return eval_instr(q, row, args, mut tmp)?,
+        .Replace => return eval_replace(q, row, args, mut tmp)?,
+        .Trim => return eval_trim(q, row, args, mut tmp, .Both)?,
+        .LTrim => return eval_trim(q, row, args, mut tmp, .Left)?,
+        .RTrim => return eval_trim(q, row, args, mut tmp, .Right)?,
+        .Round => return eval_round(q, row, args, mut tmp)?,
+        .Sign => return eval_sign(q, row, args, mut tmp)?,
+        .Quote => return eval_quote(q, row, args, mut tmp)?,
+        .Unhex => return eval_unhex(q, row, args, mut tmp)?,
+        .Zeroblob => return eval_zeroblob(q, row, args, mut tmp)?,
+        .Likely | .Unlikely => return arg_at(q, row, args, 0, mut tmp)?,
+        .Likelihood => return arg_at(q, row, args, 0, mut tmp)?,
+        .Printf => return eval_printf(q, row, args, mut tmp)?,
+        .Concat => return eval_concat(q, row, args, mut tmp, false)?,
+        .ConcatWs => return eval_concat(q, row, args, mut tmp, true)?,
+        .Glob => return eval_glob(q, row, args, mut tmp)?,
+        .FtsMatch => fail Error.Unsupported,
+        .FtsCheck => return fts_check_missing(q, row, args, mut tmp)?,
+        .Like => return eval_like_fn(q, row, args, mut tmp)?,
+        .Unicode => return eval_unicode(q, row, args, mut tmp)?,
+        .Changes => return Val.Int(row.sql.changes),
+        .TotalChanges => return Val.Int(row.sql.total_changes),
+        .LastInsertRowid => return Val.Int(row.sql.last_insert_rowid),
+        .SqliteVersion => return computed(b"3.55.0", true, mut tmp)?,
+        .Random => {
+            let seed: u64 = clock_mono_ns() ^ clock_wall_ns().to_u64().wrapping_mul(0x9e3779b97f4a7c15)
+            return Val.Int(random_word(seed).to_i64())
+        }
+        .RandomBlob => {
+            let nval: Val = arg_at(q, row, args, 0, mut tmp)?
+            let nbuf: Buf = row.buf(q, tmp)
+            let mut_n: i64 = if nval is .Null { 1 } else { integer_value(nval, nbuf) }
+            if mut_n < 1 { mut_n = 1 }
+            let count: u64 = mut_n.to_u64()
+            let at: u64 = tmp.len()
+            check_tmp_fit(at, count)?
+            let seed: u64 = clock_mono_ns() ^ clock_wall_ns().to_u64().wrapping_mul(0x9e3779b97f4a7c15)
+            let _: u64 = tmp.write_spare(count, |mut sw: std.bytes.SpareWriter| -> () {
+                let k: u64 = 0u64
+                while k + 8u64 <= count {
+                    seed = seed.wrapping_add(std.rand.SPLITMIX_GAMMA)
+                    let w: u64 = std.rand.splitmix_mix(seed)
+                    sw.push((w >> 56u64).to_u8())
+                    sw.push((w >> 48u64).to_u8())
+                    sw.push((w >> 40u64).to_u8())
+                    sw.push((w >> 32u64).to_u8())
+                    sw.push((w >> 24u64).to_u8())
+                    sw.push((w >> 16u64).to_u8())
+                    sw.push((w >> 8u64).to_u8())
+                    sw.push(w.to_u8())
+                    k += 8u64
+                }
+                if k < count {
+                    seed = seed.wrapping_add(std.rand.SPLITMIX_GAMMA)
+                    let w: u64 = std.rand.splitmix_mix(seed)
+                    let rem: u64 = count - k
+                    for j in 0u64..rem { sw.push((w >> ((7u64 - j) * 8u64)).to_u8()) }
+                }
+            })
+            return byte_value(false, at.to_u32(), count.to_u32(), .Computed)
+        }
+        .Soundex => return eval_soundex(q, row, args, mut tmp)?,
+    }
+    Val.Null
+}
+
+priv fn soundex_digit(c: u8) -> u8 {
+    let u: u8 = std.text.ascii_upper(c)
+    if u == 'B' || u == 'F' || u == 'P' || u == 'V' { return 1 }
+    if u == 'C' || u == 'G' || u == 'J' || u == 'K' || u == 'Q' || u == 'S' || u == 'X' || u == 'Z' { return 2 }
+    if u == 'D' || u == 'T' { return 3 }
+    if u == 'L' { return 4 }
+    if u == 'M' || u == 'N' { return 5 }
+    if u == 'R' { return 6 }
+    0
+}
+
+priv fn eval_soundex(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let x: Val = arg_at(q, row, args, 0, mut tmp)?
+    if x is .Null { return computed(b"?000", true, mut tmp)? }
+    let buf: Buf = row.buf(q, tmp)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let s: [u8] = until_nul(arg_text(x, buf, mut rx))
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+    let i: u64 = 0
+    let started: bool = false
+    let prev: u8 = 0
+    while i < s.len && out.len() < 4 {
+        let c: u8 = s[i]
+        let letter: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        if !letter {
+            i += 1
+            continue
+        }
+        let upc: u8 = std.text.ascii_upper(c)
+        if !started {
+            out.push_byte(upc)
+            prev = soundex_digit(c)
+            started = true
+        } else {
+            let d: u8 = soundex_digit(c)
+            if d != 0 && d != prev { out.push_byte('0' + d) }
+            if !(upc == 'H' || upc == 'W') { prev = d }
+        }
+        i += 1
+    }
+    if !started { return computed(b"?000", true, mut tmp)? }
+    while out.len() < 4 { out.push_byte('0') }
+    computed(out.view_of(), true, mut tmp)?
+}
+
+// ---- mathematical functions ---------------------------------------------------
+
+priv const LN2: f64 = 0.6931471805599453
+
+priv fn math_result(f: f64) -> Val {
+    if std.f64.is_nan(f) { Val.Null } else { Val.Real(f) }
+}
+
+priv fn eval_math(q: Query, row: RowView, f: MathFn, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    if f is .Pi { return Val.Real(std.f64.PI) }
+    if f is .Atan2 || f is .Mod || f is .Pow || (f is .Log && args.len == 2) {
+        let a: Val = arg_at(q, row, args, 0, mut tmp)?
+        let b: Val = arg_at(q, row, args, 1, mut tmp)?
+        let buf: Buf = row.buf(q, tmp)
+        let .Some(x) = val_real_whole(a, buf) else { return Val.Null }
+        let .Some(y) = val_real_whole(b, buf) else { return Val.Null }
+        if std.f64.is_nan(x) || std.f64.is_nan(y) { return Val.Null }
+        if f is .Atan2 { return math_result(std.f64.atan2(x, y)) }
+        if f is .Pow { return math_result(std.f64.pow(x, y)) }
+        if f is .Mod {
+            if y == 0.0 { return Val.Null }
+            return math_result(x % y)
+        }
+        // log(base, x)
+        if x <= 0.0 || x == 1.0 || y <= 0.0 { return Val.Null }
+        return math_result(std.f64.ln(y) / std.f64.ln(x))
+    }
+    let av: Val = arg_at(q, row, args, 0, mut tmp)?
+    let buf: Buf = row.buf(q, tmp)
+    let .Some(x) = val_real_whole(av, buf) else { return Val.Null }
+    if std.f64.is_nan(x) { return Val.Null }
+    let r: f64 = match f {
+        .Acos => if x < -1.0 || x > 1.0 { return Val.Null } else { std.f64.acos(x) },
+        .Acosh => if x < 1.0 {
+            return Val.Null
+        } else if x >= 1.0e8 {
+            std.f64.ln(x) + LN2
+        } else {
+            let t: f64 = x - 1.0
+            std.f64.log1p(t + std.f64.sqrt(2.0 * t + t * t))
+        },
+        .Asin => if x < -1.0 || x > 1.0 { return Val.Null } else { std.f64.asin(x) },
+        .Asinh => {
+            let ax: f64 = std.f64.abs(x)
+            if ax < 1.0e-8 {
+                x
+            } else {
+                let res: f64 = if ax >= 1.0e8 {
+                    std.f64.ln(ax) + LN2
+                } else {
+                    let sq: f64 = ax * ax
+                    std.f64.log1p(ax + sq / (std.f64.sqrt(sq + 1.0) + 1.0))
+                }
+                std.f64.copysign(res, x)
+            }
+        }
+        .Atan => std.f64.atan(x),
+        .Atanh => if x <= -1.0 || x >= 1.0 {
+            return Val.Null
+        } else {
+            let ax: f64 = std.f64.abs(x)
+            std.f64.copysign(0.5 * std.f64.log1p((2.0 * ax) / (1.0 - ax)), x)
+        },
+        .Ceil => std.f64.ceil(x),
+        .Cos => std.f64.cos(x),
+        .Cosh => std.f64.cosh(x),
+        .Degrees => x * 57.29577951308232,
+        .Exp => std.f64.exp(x),
+        .Floor => std.f64.floor(x),
+        .Ln => if x <= 0.0 { return Val.Null } else { std.f64.ln(x) },
+        .Log => if x <= 0.0 { return Val.Null } else { std.f64.log10(x) },
+        .Log10 => if x <= 0.0 { return Val.Null } else { std.f64.log10(x) },
+        .Log2 => if x <= 0.0 { return Val.Null } else { std.f64.log2(x) },
+        .Radians => x * 0.017453292519943295,
+        .Sin => std.f64.sin(x),
+        .Sinh => std.f64.sinh(x),
+        .Sqrt => if x < 0.0 { return Val.Null } else { std.f64.sqrt(x) },
+        .Tan => std.f64.tan(x),
+        .Tanh => std.f64.tanh(x),
+        .Trunc => std.f64.trunc(x),
+        _ => return Val.Null,
+    }
+    math_result(r)
+}
+
+// ---- printf/format ------------------------------------------------------------
+
+priv fn push_u64_digits(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0 { out.push_byte('0'); return }
+    out.push_u64(v)
+}
+
+priv fn push_u64_base(mut out: std.bytes.Bytes, v: u64, base: u64, upper_hex: bool) {
+    if v == 0u64 { out.push_byte('0'); return }
+    let tmp: [u8; 67] = [0u8; 67]
+    let n: u64 = 0u64
+    let x: u64 = v
+    while x > 0u64 {
+        let d: u64 = x % base
+        x = x / base
+        let c: u8 = if d < 10u64 { 48u8 + d.to_u8() } else if upper_hex { 65u8 + (d - 10u64).to_u8() } else { 97u8 + (d - 10u64).to_u8() }
+        tmp[n] = c
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(tmp[n])
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FieldPad { Right, Left, Zero }
+
+priv fn emit_field(mut out: std.bytes.Bytes, prefix: [u8], body: [u8], width: u64, pad_mode: FieldPad) fails { Error } {
+    let total: u64 = prefix.len + body.len
+    let needed: u64 = if total >= width { total } else { width }
+    if needed > MAX_BUFFERED_RECORD || out.len() > MAX_BUFFERED_RECORD - needed {
+        fail Error.ResourceLimit
+    }
+    if total >= width {
+        out.push_bytes(prefix)
+        out.push_bytes(body)
+        return
+    }
+    let pad: u64 = width - total
+    if pad_mode is .Left {
+        out.push_bytes(prefix)
+        out.push_bytes(body)
+        push_repeat_byte(mut out, ' ', pad)
+    } else if pad_mode is .Zero {
+        out.push_bytes(prefix)
+        push_repeat_byte(mut out, '0', pad)
+        out.push_bytes(body)
+    } else {
+        push_repeat_byte(mut out, ' ', pad)
+        out.push_bytes(prefix)
+        out.push_bytes(body)
+    }
+}
+
+priv fn emit_field_measured(mut out: std.bytes.Bytes, body: [u8], width: u64, measured: u64, left: bool) fails { Error } {
+    let pad: u64 = if width > measured { width - measured } else { 0 }
+    if body.len > MAX_BUFFERED_RECORD || pad > MAX_BUFFERED_RECORD - body.len ||
+        out.len() > MAX_BUFFERED_RECORD - (body.len + pad) {
+        fail Error.ResourceLimit
+    }
+    if !left { push_repeat_byte(mut out, ' ', pad) }
+    out.push_bytes(body)
+    if left { push_repeat_byte(mut out, ' ', pad) }
+}
+
+priv fn push_grouped_digits(mut out: std.bytes.Bytes, raw: [u8], min_digits: u64, comma: bool) fails { Error } {
+    let dlen: u64 = if raw.len < min_digits { min_digits } else { raw.len }
+    let commas: u64 = if comma && dlen > 3 { (dlen - 1) / 3 } else { 0 }
+    if dlen > MAX_BUFFERED_RECORD || commas > MAX_BUFFERED_RECORD - dlen ||
+        out.len() > MAX_BUFFERED_RECORD - (dlen + commas) {
+        fail Error.ResourceLimit
+    }
+    let lead: u64 = dlen - raw.len
+    for k in 0..dlen {
+        if comma && k > 0 && (dlen - k) % 3 == 0 { out.push_byte(',') }
+        out.push_byte(if k < lead { '0' } else { raw[k - lead] })
+    }
+}
+
+/// Applies SQLite's `!` (`flag_altform2`) trimming to a finite formatted float body:
+/// strips trailing fractional zeros while keeping `.0` when no fractional digit remains.
+priv fn apply_float_alt2(body: [u8]) -> Option<std.bytes.Bytes> fails { Error } {
+    let exp_at: u64 = body.len
+    let dot_at: Option<u64> = .None
+    for k in 0..body.len {
+        let ch: u8 = body[k]
+        if ch == 'e' || ch == 'E' { exp_at = k; break }
+        if ch == '.' && dot_at is .None { dot_at = .Some(k) }
+    }
+    let mant_end: u64 = exp_at
+    let add_dot: bool = true
+    let add_zero: bool = true
+    if dot_at is .Some(d) {
+        add_dot = false
+        while mant_end > d + 1 && body[mant_end - 1] == '0' { mant_end -= 1 }
+        add_zero = mant_end == d + 1
+    }
+    if !add_dot && !add_zero && mant_end == exp_at { return .None }
+    let extra: u64 = (if add_dot { 1 } else { 0 }) + (if add_zero { 1 } else { 0 })
+    let exp_len: u64 = body.len - exp_at
+    let kept: u64 = mant_end + exp_len
+    if kept > MAX_BUFFERED_RECORD || extra > MAX_BUFFERED_RECORD - kept {
+        fail Error.ResourceLimit
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(kept + extra)
+    out.push_bytes(body[0..mant_end])
+    if add_dot { out.push_byte('.') }
+    if add_zero { out.push_byte('0') }
+    out.push_bytes(body[exp_at..body.len])
+    .Some(move out)
+}
+
+priv fn group_float_int(body: [u8]) -> Option<std.bytes.Bytes> fails { Error } {
+    let int_len: u64 = body.len
+    for k in 0..body.len {
+        let ch: u8 = body[k]
+        if ch == 'e' || ch == 'E' { return .None }
+        if ch == '.' { int_len = k; break }
+    }
+    if int_len <= 3 { return .None }
+    let commas: u64 = (int_len - 1) / 3
+    if body.len > MAX_BUFFERED_RECORD || commas > MAX_BUFFERED_RECORD - body.len {
+        fail Error.ResourceLimit
+    }
+    let grouped: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len + commas)
+    push_grouped_digits(mut grouped, body[0..int_len], int_len, true)?
+    grouped.push_bytes(body[int_len..body.len])
+    .Some(move grouped)
+}
+
+/// Decodes one UTF-8 character with SQLite's `sqlite3Utf8Read` rule and returns
+/// `(codepoint, next_offset)`. Bytes below `0xC0` return directly; lead bytes
+/// `>= 0xC0` absorb trailing `0x80..0xBF` bytes with 32-bit wrapping and map
+/// `< 0x80` and surrogates to `0xFFFD`.
+@inline @overflow(wrap)
+priv fn sqlite_utf8_read(s: [u8], at: u64) -> (u32, u64) {
+    let lead: u8 = s[at]
+    let i: u64 = at + 1
+    if lead < 0xC0u8 { return (lead.to_u32(), i) }
+    let init: u8 = if lead < 0xE0u8 { lead & 0x1Fu8 }
+        else if lead < 0xF0u8 { lead & 0x0Fu8 }
+        else if lead < 0xF8u8 { lead & 0x07u8 }
+        else if lead < 0xFCu8 { lead & 0x03u8 }
+        else if lead < 0xFEu8 { lead & 0x01u8 }
+        else { 0u8 }
+    let c: u32 = init.to_u32()
+    while i < s.len && (s[i] & 0xC0u8) == 0x80u8 {
+        c = (c << 6u32) + (s[i] & 0x3Fu8).to_u32()
+        i += 1
+    }
+    if c < 0x80u32 || (c & 0xFFFF_F800u32) == 0xD800u32 {
+        c = 0xFFFDu32
+    }
+    (c, i)
+}
+
+/// Advances past one UTF-8 character using SQLite's `SQLITE_SKIP_UTF8` rule:
+/// consumes 1 byte, and when that byte is `>= 0xC0`, skips trailing continuation bytes.
+priv fn sqlite_utf8_step(s: [u8], at: u64) -> u64 {
+    if at >= s.len { return s.len }
+    let lead: u8 = s[at]
+    let i: u64 = at + 1
+    if lead >= 0xC0u8 {
+        while i < s.len && (s[i] & 0xC0u8) == 0x80u8 { i += 1 }
+    }
+    i
+}
+
+priv fn printf_slice_end(s: [u8], limit: Option<u64>, by_char: bool) -> u64 {
+    let .Some(prec) = limit else { return s.len }
+    if !by_char { return if prec < s.len { prec } else { s.len } }
+    let at: u64 = 0
+    let rem: u64 = prec
+    while rem > 0 && at < s.len {
+        at = sqlite_utf8_step(s, at)
+        rem -= 1
+    }
+    at
+}
+
+priv fn push_exp_suffix(mut out: std.bytes.Bytes, exp: i64, upper: bool) {
+    out.push_byte(if upper { 'E' } else { 'e' })
+    let ae: i64 = if exp < 0 { 0 - exp } else { exp }
+    out.push_byte(if exp < 0 { '-' } else { '+' })
+    if ae < 10 { out.push_byte('0') }
+    out.push_u64(ae.to_u64())
+}
+
+priv fn exp_body(mag: f64, prec: u64, upper: bool, mut out: std.bytes.Bytes) {
+    let p: u64 = if prec > 18 { 18 } else { prec }
+    if mag == 0.0 {
+        out.push_byte('0')
+        if p > 0 {
+            out.push_byte('.')
+            push_repeat_byte(mut out, '0', p)
+        }
+        push_exp_suffix(mut out, 0, upper)
+        return
+    }
+    let scaled: f64 = mag
+    let exp: i64 = 0
+    while scaled >= 10.0 { scaled /= 10.0; exp += 1 }
+    while scaled < 1.0 { scaled *= 10.0; exp -= 1 }
+    let s0: str = std.text.fmt_f64_fixed(scaled, p)
+    let b0: [u8] = s0
+    let s: str = if b0.len >= 2 && b0[0] == '1' && b0[1] == '0' {
+        scaled /= 10.0
+        exp += 1
+        std.text.fmt_f64_fixed(scaled, p)
+    } else { s0 }
+    out.push_bytes(s)
+    push_exp_suffix(mut out, exp, upper)
+}
+
+priv fn sci_digits(mag: f64, sig: u64) -> (std.bytes.Bytes, i64) {
+    let digits: std.bytes.Bytes = std.bytes.Bytes.new()
+    let p: u64 = if sig > 18 { 18 } else if sig == 0 { 1 } else { sig }
+    if mag == 0.0 {
+        push_repeat_byte(mut digits, '0', p)
+        return (digits, 0)
+    }
+    let scaled: f64 = mag
+    let exp: i64 = 0
+    while scaled >= 10.0 { scaled /= 10.0; exp += 1 }
+    while scaled < 1.0 { scaled *= 10.0; exp -= 1 }
+    let s0: str = std.text.fmt_f64_fixed(scaled, p - 1)
+    let b0: [u8] = s0
+    let s: str = if b0.len >= 2 && b0[0] == '1' && b0[1] == '0' {
+        scaled /= 10.0
+        exp += 1
+        std.text.fmt_f64_fixed(scaled, p - 1)
+    } else { s0 }
+    let sb: [u8] = s
+    for c in sb {
+        if c != '.' && digits.len() < p { digits.push_byte(c) }
+    }
+    while digits.len() < p { digits.push_byte('0') }
+    (digits, exp)
+}
+
+priv fn trim_float_zeros(mut b: std.bytes.Bytes) {
+    let dot: bool = for c in b.view_of() { if c == '.' { break true } } else { false }
+    if !dot { return }
+    while b.len() > 0 && b.byte(b.len() - 1) == '0' { b.truncate(b.len() - 1) }
+    if b.len() > 0 && b.byte(b.len() - 1) == '.' { b.truncate(b.len() - 1) }
+}
+
+@derive(Copy, Eq)
+priv enum NumAlt { Plain, Alt }
+
+priv fn general_body(mag: f64, prec: u64, upper: bool, alt: NumAlt, mut out: std.bytes.Bytes) {
+    let sig: u64 = if prec == 0 { 1 } else if prec > 18 { 18 } else { prec }
+    let (digits, exp) = sci_digits(mag, sig)
+    let sci: bool = exp < -4 || exp >= sig.to_i64()
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    if sci {
+        body.push_byte(digits.byte(0))
+        if sig > 1 || alt is .Alt {
+            body.push_byte('.')
+            for i in 1..sig { body.push_byte(digits.byte(i)) }
+        }
+        if !(alt is .Alt) { trim_float_zeros(mut body) }
+        push_exp_suffix(mut body, exp, upper)
+    } else {
+        if exp >= 0 {
+            let int_digits: u64 = (exp + 1).to_u64()
+            if int_digits >= sig {
+                for i in 0..sig { body.push_byte(digits.byte(i)) }
+                for _ in sig..int_digits { body.push_byte('0') }
+                if alt is .Alt { body.push_byte('.') }
+            } else {
+                for i in 0..int_digits { body.push_byte(digits.byte(i)) }
+                body.push_byte('.')
+                for i in int_digits..sig { body.push_byte(digits.byte(i)) }
+            }
+        } else {
+            body.push_byte('0')
+            body.push_byte('.')
+            push_repeat_byte(mut body, '0', (0 - exp - 1).to_u64())
+            for i in 0..sig { body.push_byte(digits.byte(i)) }
+        }
+        if !(alt is .Alt) { trim_float_zeros(mut body) }
+    }
+    out.push_bytes(body.view_of())
+}
+
+priv fn printf_real(v: Val, buf: Buf) -> f64 {
+    if v is .Null { return 0.0 }
+    real_of(numeric(v, buf))
+}
+
+priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let fval: Val = arg_at(q, row, args, 0, mut tmp)?
+    if fval is .Null { return Val.Null }
+    let fmt_owned: Vec<u8> = []
+    {
+        let fbuf: Buf = row.buf(q, tmp)
+        let fmt_render: std.bytes.Bytes = std.bytes.Bytes.new()
+        fmt_owned.push_bytes(until_nul(arg_text(fval, fbuf, mut fmt_render)))
+    }
+    let fmt: [u8] = fmt_owned.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let argi: u64 = 1
+    let early: bool = false
+    while i < fmt.len {
+        let c: u8 = fmt[i]
+        if c != '%' {
+            if out.len() >= MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= fmt.len { return Val.Null }
+        if fmt[i] == '%' {
+            if out.len() >= MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+            out.push_byte('%')
+            i += 1
+            continue
+        }
+        let left: bool = false
+        let plus: bool = false
+        let space: bool = false
+        let zero: bool = false
+        let alt: bool = false
+        let alt2: bool = false
+        let comma: bool = false
+        loop {
+            if i >= fmt.len { break }
+            let fc: u8 = fmt[i]
+            if fc == '-' { left = true; i += 1 }
+            else if fc == '+' { plus = true; i += 1 }
+            else if fc == ' ' { space = true; i += 1 }
+            else if fc == '0' { zero = true; i += 1 }
+            else if fc == '#' { alt = true; i += 1 }
+            else if fc == '!' { alt2 = true; i += 1 }
+            else if fc == ',' { comma = true; i += 1 }
+            else { break }
+        }
+        let width: u64 = 0
+        if i < fmt.len && fmt[i] == '*' {
+            i += 1
+            let wv: Val = arg_at(q, row, args, argi, mut tmp)?
+            argi += 1
+            let wb: Buf = row.buf(q, tmp)
+            let w: i64 = integer_value(wv, wb)
+            if w < 0 {
+                left = true
+                if w == std.i64.MIN { fail Error.ResourceLimit }
+                let mag: u64 = (0 - w).to_u64()
+                if mag > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+                width = mag
+            } else {
+                let mag: u64 = w.to_u64()
+                if mag > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+                width = mag
+            }
+        } else {
+            while i < fmt.len && is_digit(fmt[i]) {
+                let d: u64 = (fmt[i] - '0').to_u64()
+                if width > (MAX_BUFFERED_RECORD - d) / 10 { fail Error.ResourceLimit }
+                width = width * 10 + d
+                i += 1
+            }
+        }
+        let has_prec: bool = false
+        let prec: u64 = 0
+        if i < fmt.len && fmt[i] == '.' {
+            i += 1
+            has_prec = true
+            if i < fmt.len && fmt[i] == '*' {
+                i += 1
+                let pv: Val = arg_at(q, row, args, argi, mut tmp)?
+                argi += 1
+                let pb: Buf = row.buf(q, tmp)
+                let p: i64 = integer_value(pv, pb)
+                if p == std.i64.MIN {
+                    prec = 0
+                } else {
+                    let mag: u64 = if p < 0 { (0 - p).to_u64() } else { p.to_u64() }
+                    if mag > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+                    prec = mag
+                }
+            } else {
+                while i < fmt.len && is_digit(fmt[i]) {
+                    let d: u64 = (fmt[i] - '0').to_u64()
+                    if prec > (MAX_BUFFERED_RECORD - d) / 10 { fail Error.ResourceLimit }
+                    prec = prec * 10 + d
+                    i += 1
+                }
+            }
+        }
+        while i < fmt.len && (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'j' || fmt[i] == 't') { i += 1 }
+        if i >= fmt.len { return Val.Null }
+        let conv: u8 = fmt[i]
+        i += 1
+        if conv == 'n' { continue }
+        let v: Val = arg_at(q, row, args, argi, mut tmp)?
+        argi += 1
+        let buf: Buf = row.buf(q, tmp)
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        let prefix: std.bytes.Bytes = std.bytes.Bytes.new()
+        let mut_zero: bool = zero
+        if conv == 'd' || conv == 'i' || conv == 'u' {
+            let n: i64 = integer_value(v, buf)
+            let neg: bool = (conv == 'd' || conv == 'i') && n < 0
+            let mag: u64 = if neg {
+                (0 - (n + 1)).to_u64() + 1
+            } else if conv == 'u' { n.to_u64() } else {
+                if n < 0 { (0 - (n + 1)).to_u64() + 1 } else { n.to_u64() }
+            }
+            if neg { prefix.push_byte('-') }
+            else if conv != 'u' && plus { prefix.push_byte('+') }
+            else if conv != 'u' && space { prefix.push_byte(' ') }
+            let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_u64_digits(mut raw, mag)
+            let min_digits: u64 = if has_prec { prec } else { 1 }
+            if mut_zero && width > prefix.len() {
+                let zw: u64 = width - prefix.len()
+                if zw > min_digits { min_digits = zw }
+            }
+            push_grouped_digits(mut body, raw.view_of(), min_digits, comma)?
+            emit_field(mut out, prefix.view_of(), body.view_of(), width, if left { .Left } else { .Right })?
+        } else if conv == 'x' || conv == 'X' || conv == 'p' || conv == 'o' {
+            let n: i64 = integer_value(v, buf)
+            let mag: u64 = n.to_u64()
+            let base: u64 = if conv == 'o' { 8 } else { 16 }
+            let upper_hex: bool = conv == 'X' || conv == 'p'
+            if has_prec {
+                let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+                push_u64_base(mut raw, mag, base, upper_hex)
+                if raw.len() < prec {
+                    if prec > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+                    for _ in raw.len()..prec { body.push_byte('0') }
+                }
+                body.push_bytes(raw.view_of())
+            } else {
+                push_u64_base(mut body, mag, base, upper_hex)
+            }
+            if alt && mag != 0 {
+                prefix.push_byte('0')
+                if conv != 'o' { prefix.push_byte(if conv == 'X' { 'X' } else { 'x' }) }
+            }
+            let pad_mode: FieldPad = if mut_zero { .Zero } else if left { .Left } else { .Right }
+            emit_field(mut out, prefix.view_of(), body.view_of(), width, pad_mode)?
+        } else if conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' {
+            let x: f64 = printf_real(v, buf)
+            let neg: bool = x < 0.0
+            let mag: f64 = std.f64.abs(x)
+            if std.f64.is_nan(x) {
+                body.push_str("NaN")
+            } else if std.f64.is_infinite(x) {
+                body.push_str("Inf")
+            } else if conv == 'f' {
+                let dec: u64 = if has_prec { if prec > 18 { 18 } else { prec } } else { 6 }
+                let s: str = std.text.fmt_f64_fixed(mag, dec)
+                body.push_str(s)
+            } else if conv == 'e' || conv == 'E' {
+                let dec: u64 = if has_prec { prec } else { 6 }
+                exp_body(mag, dec, conv == 'E', mut body)
+            } else {
+                let gp: u64 = if has_prec { prec } else { 6 }
+                general_body(mag, gp, conv == 'G', if alt { .Alt } else { .Plain }, mut body)
+            }
+            let finite: bool = !std.f64.is_nan(x) && !std.f64.is_infinite(x)
+            if alt2 && finite && (conv == 'f' || conv == 'e' || conv == 'E' || !alt) {
+                if apply_float_alt2(body.view_of())? is .Some(trimmed) { body = move trimmed }
+            }
+            if comma && finite && (conv == 'f' || conv == 'g' || conv == 'G') {
+                if group_float_int(body.view_of())? is .Some(grouped) { body = move grouped }
+            }
+            if neg { prefix.push_byte('-') }
+            else if plus { prefix.push_byte('+') }
+            else if space { prefix.push_byte(' ') }
+            let pad_mode: FieldPad = if left { .Left } else if mut_zero { .Zero } else { .Right }
+            emit_field(mut out, prefix.view_of(), body.view_of(), width, pad_mode)?
+        } else if conv == 's' || conv == 'z' {
+            let rv: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: [u8] = if v is .Null { b"" } else { until_nul(arg_text(v, buf, mut rv)) }
+            let cut: u64 = printf_slice_end(s, if has_prec { .Some(prec) } else { .None }, alt2)
+            let slice: [u8] = s[0..cut]
+            let measured: u64 = if alt2 { utf8_noncont_count(slice) } else { slice.len }
+            emit_field_measured(mut out, slice, width, measured, left)?
+        } else if conv == 'c' {
+            if v is .Null {
+                early = true
+                break
+            }
+            let repeat: u64 = if has_prec && prec > 1 { prec } else { 1 }
+            let rv: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: [u8] = until_nul(arg_text(v, buf, mut rv))
+            if s.len == 0 {
+                if repeat > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+                push_repeat_byte(mut body, 0u8, repeat)
+            } else {
+                let w: u64 = sqlite_utf8_step(s, 0)
+                if w > 4 { w = 4 }
+                if w > MAX_BUFFERED_RECORD / repeat { fail Error.ResourceLimit }
+                let ch: [u8] = s[0..w]
+                for _ in 0..repeat { body.push_bytes(ch) }
+            }
+            // SQLite emits the final character through the UTF-8-counted path when repeat == 1
+            // or left-justified, so a lone continuation byte contributes 0 to width there.
+            let is_cont: bool = s.len > 0 && (s[0] & 0xC0u8) == 0x80u8
+            let measured: u64 = if is_cont && (repeat == 1 || left) { repeat - 1 } else { repeat }
+            emit_field_measured(mut out, body.view_of(), width, measured, left)?
+        } else if conv == 'q' || conv == 'Q' || conv == 'w' {
+            if v is .Null {
+                let raw_null: [u8] = if conv == 'Q' { b"NULL" } else { b"(NULL)" }
+                let cut: u64 = if has_prec && prec < raw_null.len { prec } else { raw_null.len }
+                body.push_bytes(raw_null[0..cut])
+            } else {
+                let rv: std.bytes.Bytes = std.bytes.Bytes.new()
+                let s0: [u8] = until_nul(arg_text(v, buf, mut rv))
+                let cut: u64 = printf_slice_end(s0, if has_prec { .Some(prec) } else { .None }, alt2)
+                let s: [u8] = s0[0..cut]
+                if s.len > (MAX_BUFFERED_RECORD - 2) / 2 { fail Error.ResourceLimit }
+                let quote_char: u8 = if conv == 'w' { '"' } else { '\'' }
+                if conv == 'Q' { body.push_byte('\'') }
+                for c in s {
+                    if c == quote_char { body.push_byte(quote_char) }
+                    body.push_byte(c)
+                }
+                if conv == 'Q' { body.push_byte('\'') }
+            }
+            let bview: [u8] = body.view_of()
+            let measured: u64 = if alt2 { utf8_noncont_count(bview) } else { bview.len }
+            emit_field_measured(mut out, bview, width, measured, left)?
+        } else {
+            return Val.Null
+        }
+    }
+    if out.len() == 0 && !early { return Val.Null }
+    computed(out.view_of(), true, mut tmp)?
+}

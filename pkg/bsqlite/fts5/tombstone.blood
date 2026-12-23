@@ -1,0 +1,243 @@
+/// SQLite FTS5 v4 V2 (`contentless_delete=1`) per-segment tombstone hash tables.
+///
+/// Format matches `ext/fts5/fts5_index.c`:
+/// - Rowid in `<t>_data`: `((segid + (1 << 16)) << 37) | ipg`.
+/// - Header (8 bytes): `[sz_key (4 | 8), rowid0_flag, 0, 0, be32(n_elem)]`.
+/// - Body: `n_slot` big-endian 4-byte or 8-byte open-addressed linear-probing slots
+///   (`0` denotes empty; rowid `0` lives in `page[1]`).
+namespace bsqlite
+
+priv const FTS_TOMB_MINSLOT: u64 = 32
+priv const FTS_TOMB_MAX_PAGES: u64 = 16_384
+
+@inline
+priv fn fts_tomb_rowid(segid: u64, ipg: u64) -> i64 {
+    (((segid + 65_536u64) << 37u64) | ipg).to_i64()
+}
+
+/// Decode `(sz_key, n_slot)` from a tombstone hash page, failing closed on invalid headers.
+/// Deliberately stricter than SQLite's `TOMBSTONE_KEYSIZE`/`TOMBSTONE_NSLOT` macros (which map
+/// non-4 key bytes to 8 and cap synthetic `nn <= 16` pages to 1 slot); writers always emit at
+/// least `FTS_TOMB_MINSLOT` (32) slots, so all valid SQLite pages (`>= 136` bytes) match verbatim.
+priv fn fts_tomb_page_shape(page: [u8]) -> (u64, u64) fails { Error } {
+    if page.len < 8 { fail Error.Corrupt }
+    let sz_key: u64 = match page[0] {
+        4u8 => 4u64,
+        8u8 => 8u64,
+        _ => fail Error.Corrupt,
+    }
+    let body = page.len - 8
+    if body == 0 || body % sz_key != 0 { fail Error.Corrupt }
+    (sz_key, body / sz_key)
+}
+
+priv fn fts_tomb_page_has(page: [u8], n_pg: u64, key: u64) -> bool fails { Error } {
+    let (sz_key, n_slot) = fts_tomb_page_shape(page)?
+    if key == 0u64 { return page[1] != 0u8 }
+    let slot = (key / n_pg) % n_slot
+    let step: u64 = 0
+    while step < n_slot {
+        let off = 8 + slot * sz_key
+        let got: u64 = if sz_key == 4 { be32(page, off)?.to_u64() } else { be64(page, off)? }
+        if got == 0u64 { return false }
+        if got == key { return true }
+        slot = (slot + 1) % n_slot
+        step += 1
+    }
+    fail Error.Corrupt
+}
+
+/// Cached lazy-loaded tombstone hash pages for a single FTS5 segment.
+priv struct FtsTombCache {
+    segid: u64,
+    n_pg: u64,
+    pages: Vec<Option<Vec<u8>>>,
+    retained: u64 = 0,
+}
+
+priv fn fts_tomb_cache_new(seg: FtsSeg) -> FtsTombCache {
+    FtsTombCache { segid: seg.segid, n_pg: seg.n_pg_tombstone, pages: [] }
+}
+
+priv fn fts_tomb_is_deleted(mut p: Pager, sh: FtsShadows, mut tc: FtsTombCache, rowid: i64, mut retained: u64, mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
+    if tc.n_pg == 0 { return false }
+    if tc.n_pg > FTS_TOMB_MAX_PAGES { fail Error.ResourceLimit }
+    if tc.pages.len() == 0 {
+        let slots_bytes = tc.n_pg * 32u64
+        charge(mut retained, slots_bytes)?
+        if retained > MAX_RETAINED { fail Error.ResourceLimit }
+        tc.retained += slots_bytes
+        tc.pages = Vec.filled(tc.n_pg, .None)
+    }
+    let key = rowid.to_u64()
+    let ipg = key % tc.n_pg
+    if tc.pages[ipg] is .None {
+        let .Some(raw) = fts_get_blob(mut p, sh.data, fts_tomb_rowid(tc.segid, ipg), mut d)? else { fail Error.Corrupt }
+        let _ = fts_tomb_page_shape(raw.view_of())?
+        let raw_len = raw.len()
+        charge(mut retained, raw_len)?
+        if retained > MAX_RETAINED { fail Error.ResourceLimit }
+        tc.retained += raw_len
+        tc.pages[ipg] = .Some(move raw)
+    }
+    let .Some(page) = tc.pages[ipg] else { return false }
+    fts_tomb_page_has(page.view_of(), tc.n_pg, key)?
+}
+
+priv fn fts_tomb_cache_release(mut tc: FtsTombCache, mut retained: u64) {
+    tc.pages = []
+    if retained >= tc.retained { retained -= tc.retained } else { retained = 0 }
+    tc.retained = 0
+}
+
+/// Insert `key` into a single tombstone page. Returns:
+/// - `0`: inserted (or already present)
+/// - `1`: page at/above 50% load and `!force`
+/// - `2`: 4-byte page cannot store `key > 0xFFFF_FFFF`
+priv fn fts_tomb_add_to_page(mut page: Vec<u8>, force: bool, n_pg: u64, key: u64) -> u8 fails { Error } {
+    let (sz_key, n_slot) = fts_tomb_page_shape(page.view_of())?
+    if sz_key == 4 && key > 0xffff_ffffu64 { return 2u8 }
+    if key == 0u64 {
+        page[1] = 1u8
+        return 0u8
+    }
+    let n_elem = be32(page.view_of(), 4)?.to_u64()
+    let slot = (key / n_pg) % n_slot
+    // Avoid duplicating an existing entry if replayed.
+    let probe = slot
+    let seen: u64 = 0
+    while seen < n_slot {
+        let off = 8 + probe * sz_key
+        let got: u64 = if sz_key == 4 { be32(page.view_of(), off)?.to_u64() } else { be64(page.view_of(), off)? }
+        if got == 0u64 { break }
+        if got == key { return 0u8 }
+        probe = (probe + 1) % n_slot
+        seen += 1
+    }
+    if seen >= n_slot { fail Error.Corrupt }
+    if !force && n_elem >= n_slot / 2 { return 1u8 }
+    let next_elem = if n_elem < std.u32.MAX.to_u64() { (n_elem + 1).to_u32() } else { std.u32.MAX }
+    std.bytes.store_u32_be_slice(mut page, 4, next_elem)
+    let off = 8 + probe * sz_key
+    if sz_key == 4 {
+        std.bytes.store_u32_be_slice(mut page, off, key.to_u32())
+    } else {
+        std.bytes.store_u64_be_slice(mut page, off, key)
+    }
+    0u8
+}
+
+priv fn fts_tomb_rehash(
+    mut p: Pager,
+    sh: FtsShadows,
+    seg: FtsSeg,
+    cached_pg: Option<Vec<u8>>,
+    cached_idx: u64,
+    sz_key: u64,
+    mut out: Vec<Vec<u8>>,
+    mut d: Decode,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let n_out = out.len()
+    let oi: u64 = 0
+    while oi < n_out {
+        out[oi][0] = sz_key.to_u8()
+        std.bytes.store_u32_be_slice(mut out[oi], 4, 0u32)
+        oi += 1
+    }
+    let ii: u64 = 0
+    while ii < seg.n_pg_tombstone {
+        let cur: Vec<u8> = if cached_pg is .Some(cp) && ii == cached_idx {
+            cp.clone()
+        } else {
+            let .Some(raw) = fts_get_blob(mut p, sh.data, fts_tomb_rowid(seg.segid, ii), mut d)? else { fail Error.Corrupt }
+            move raw
+        }
+        let (in_sz, in_slots) = fts_tomb_page_shape(cur.view_of())?
+        if in_sz > sz_key { fail Error.Corrupt }
+        let si: u64 = 0
+        while si < in_slots {
+            let off = 8 + si * in_sz
+            let val: u64 = if in_sz == 4 { be32(cur.view_of(), off)?.to_u64() } else { be64(cur.view_of(), off)? }
+            if val != 0u64 {
+                let dst = val % n_out
+                let rc = fts_tomb_add_to_page(mut out[dst], false, n_out, val)?
+                if rc == 2u8 { fail Error.Corrupt }
+                if rc != 0u8 { return false }
+            }
+            si += 1
+        }
+        if ii == 0 && cur[1] != 0u8 {
+            out[0][1] = cur[1]
+        }
+        ii += 1
+    }
+    true
+}
+
+/// Add a tombstone for `rowid` to segment `seg`, growing/rehashing its hash pages
+/// using SQLite's exact sizing schedule. Returns `true` if `seg.n_pg_tombstone` changed.
+priv fn fts_tomb_add(mut p: Pager, sh: FtsShadows, mut seg: FtsSeg, pgsz: u64, rowid: i64, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    let key = rowid.to_u64()
+    let cached_pg: Option<Vec<u8>> = .None
+    let cached_idx: u64 = std.u64.MAX
+    if seg.n_pg_tombstone > 0 {
+        let ipg = key % seg.n_pg_tombstone
+        let .Some(pg) = fts_get_blob(mut p, sh.data, fts_tomb_rowid(seg.segid, ipg), mut tmp.decode)? else { fail Error.Corrupt }
+        if fts_tomb_add_to_page(mut pg, false, seg.n_pg_tombstone, key)? == 0u8 {
+            fts_put_blob(mut p, sh.data, fts_tomb_rowid(seg.segid, ipg), pg.view_of(), mut tmp)?
+            return false
+        }
+        cached_idx = ipg
+        cached_pg = .Some(move pg)
+    }
+    let sz_key: u64 = match cached_pg {
+        .Some(pg) => fts_tomb_page_shape(pg.view_of())?.0,
+        .None => 4u64,
+    }
+    if key > 0xffff_ffffu64 { sz_key = 8u64 }
+    let usable = if pgsz > 8 { (pgsz - 8) / sz_key } else { 0u64 }
+    let slots_per_page = if usable > FTS_TOMB_MINSLOT { usable } else { FTS_TOMB_MINSLOT }
+    let n_out: u64 = 0
+    let n_slot: u64 = 0
+    if seg.n_pg_tombstone == 0 {
+        n_out = 1
+        n_slot = FTS_TOMB_MINSLOT
+    } else if seg.n_pg_tombstone == 1 {
+        let .Some(pg0) = cached_pg else { fail Error.Corrupt }
+        let n_elem = be32(pg0.view_of(), 4)?.to_u64()
+        if n_elem <= slots_per_page / 4 {
+            n_out = 1
+            let grown = n_elem * 4
+            n_slot = if grown > FTS_TOMB_MINSLOT { grown } else { FTS_TOMB_MINSLOT }
+        }
+    }
+    if n_out == 0 {
+        n_out = seg.n_pg_tombstone * 2 + 1
+        n_slot = slots_per_page
+    }
+    loop {
+        if n_out > FTS_TOMB_MAX_PAGES { fail Error.ResourceLimit }
+        let sz_page = 8 + n_slot * sz_key
+        if sz_page > MAX_RETAINED / n_out { fail Error.ResourceLimit }
+        let pages: Vec<Vec<u8>> = Vec.with_capacity(n_out)
+        let i: u64 = 0
+        while i < n_out {
+            pages.push(Vec.filled(sz_page, 0u8))
+            i += 1
+        }
+        if fts_tomb_rehash(mut p, sh, seg, cached_pg, cached_idx, sz_key, mut pages, mut tmp.decode)? {
+            let dst = key % n_out
+            if fts_tomb_add_to_page(mut pages[dst], true, n_out, key)? != 0u8 { fail Error.Corrupt }
+            let wi: u64 = 0
+            while wi < n_out {
+                fts_put_blob(mut p, sh.data, fts_tomb_rowid(seg.segid, wi), pages[wi].view_of(), mut tmp)?
+                wi += 1
+            }
+            let changed = seg.n_pg_tombstone != n_out
+            seg.n_pg_tombstone = n_out
+            return changed
+        }
+        n_slot = slots_per_page
+        n_out = n_out * 2 + 1
+    }
+}

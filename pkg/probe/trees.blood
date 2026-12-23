@@ -1,0 +1,85 @@
+/// Fills and reads a database through its trees.
+namespace probe.trees
+
+const ITEMS: str = "CREATE TABLE items ( id TEXT PRIMARY KEY, bytes BLOB NOT NULL, at INTEGER NOT NULL ) STRICT"
+
+fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+fn describe(rows: [bsqlite.SchemaRow]) -> Vec<bsqlite.TreeTable> fails { bsqlite.Error } {
+    if rows.len == 0 { return [] }
+    let roots: Vec<u32> = []
+    for r in rows { roots.push(match r.vals[3] { .Int(n) => n.to_u32(), _ => fail bsqlite.Error.Corrupt }) }
+    let columns: Vec<bsqlite.TreeColumn> = [
+        bsqlite.TreeColumn { holds: .Text, required: true }, bsqlite.TreeColumn { holds: .Blob, required: true }, bsqlite.TreeColumn { holds: .Int, required: true },
+    ]
+    [bsqlite.TreeTable { rows: bsqlite.Tree.rows(roots[0], 3, .None), columns, indexes: [(bsqlite.Tree.index(roots[1], [0], true), [0])] }]
+}
+
+fn fill(path: str, times: u64, tell: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let t = bsqlite.Trees.open_checked(path, { rows => describe(rows)? })?
+    defer bsqlite.Trees.close(move t)
+    t.set_busy_timeout(1000)
+    t.use_wal()?
+    t.set_full_sync()
+    t.set_cache(2000)?
+    let schema = t.root_tree()
+    if t.user_version() == 0 {
+        t.begin_write()?
+        let table = t.make(false)?
+        let index = t.make(true)?
+        t.add_row(schema, 1, [text("table"), text("items"), text("items"), .Int(table.to_i64()), text(ITEMS)])?
+        t.add_row(schema, 2, [text("index"), text("sqlite_autoindex_items_1"), text("items"), .Int(index.to_i64()), .Null])?
+        t.schema_changed()?
+        t.set_user_version(1)?
+        t.commit()?
+    }
+    t.begin_read()?
+    let place = t.start(schema, false)?
+    let roots: Vec<u32> = []
+    while !place.is_end() {
+        roots.push(match t.values(schema, place)?[3] { .Int(n) => n.to_u32(), _ => 0 })
+        t.next(schema, mut place)?
+    }
+    t.end_read()
+    let rows = bsqlite.Tree.rows(roots[0], 3, .None)
+    let ids = bsqlite.Tree.index(roots[1], [0], true)
+    for i in 0..times {
+        t.begin_write()?
+        let id = "item ${i % 97}"
+        let at = t.find(ids, [text(id)], false)?
+        let row = [text(id), bsqlite.OwnedVal.Blob(Vec.filled(i * 37 % 9000, i.to_u8())), bsqlite.OwnedVal.Int(i.to_i64())]
+        let old: Option<i64> = .None
+        if !at.is_end() {
+            let entry = t.values(ids, at)?
+            if entry[0].as_str() == .Some(id) { old = entry[1].as_i64() }
+        }
+        match old {
+            .Some(rowid) => if i % 5 == 0 { t.remove_entry(ids, rowid, row)?; t.remove_row(rows, rowid)? } else { t.replace_row(rows, rowid, row)? },
+            .None => {
+                let last = t.start(rows, true)?
+                let rowid = if last.is_end() { 1 } else { t.rowid(rows, last)? + 1 }
+                t.add_row(rows, rowid, row)?
+                t.add_entry(ids, rowid, row)?
+            }
+        }
+        if i % 11 == 3 { t.rollback()? } else { t.commit()? }
+        if tell { std.sys.Stdio.eprintln("$i") }
+    }
+    let count: u64 = 0
+    let bytes: u64 = 0
+    t.begin_read()?
+    let place = t.seek_row(rows, 0)?
+    while !place.is_end() {
+        count += 1
+        bytes += t.length(rows, place, 1)?
+        t.next(rows, mut place)?
+    }
+    t.end_read()
+    let _ = t.empty_log()?
+    "$count rows, $bytes bytes"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    
+    match (try fill(std.sys.Env.arg(0) ?? "", std.num.parse_u64(std.sys.Env.arg(1) ?? "") ?? 0, std.sys.Env.arg(2) is .Some)) { .Ok(s) => { std.sys.Stdio.eprintln(s); 0 }, .Err(e) => { std.sys.Stdio.eprintln(bsqlite.error_text(e)); 1 } }
+}

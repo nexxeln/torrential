@@ -1,0 +1,193 @@
+namespace bsqlite
+
+/// A prepared VALUES list contains one operand per field. Only computed
+/// fields need an expression arena; literals and slot references are flat.
+/// Scripts keep no list, no matter how many rows pass through the decoder.
+priv struct ValueList { priv fields: Vec<ValueField>, priv expressions: Vec<Query> }
+priv enum ValueField { Literal(OwnedVal), Slot(ParamId), Scalar(u64) }
+
+priv fn slot_source(src: Option<SlotSource>, at: u64) -> Option<SlotSource> from { src } {
+    if src is .Some(slots) { return .Some(SlotSource { uses: slots.uses, base: .Some(at) }) }
+    .None
+}
+
+/// Parse one standalone SQL expression directly with `parse_expr` + `end_statement`
+/// (never wrapping `"SELECT $sql"`), rejecting empty input, trailing tokens,
+/// aggregates, window syntax, subqueries, and ordered-set aggregates.
+priv fn parse_single_expr(sql: [u8], slots: Option<SlotSource>, syntax: SyntaxUse) -> Query fails { Error } {
+    if sql.len == 0 { fail Error.Sql { at: 0 } }
+    let toks: Vec<Token> = tokenize(sql)?
+    if syntax == .StoredRead && toks.len() > MAX_STORED_READ_TOKENS { fail Error.ResourceLimit }
+    let p = Parser { b: sql, toks: move toks, params: [], pos: 0, slots, syntax }
+    let q = empty_query()
+    let expr = parse_expr(mut p, mut q, 0)?
+    end_statement(p)?
+    if q.agg_args.len() != 0 || has_win_syntax(q) || q.subqueries.len() != 0 || q.has_ordered_agg {
+        fail Error.Unsupported
+    }
+    if p.parameter_uses != 1 { q.parameter = .None }
+    q.cols.push(ProjCol { expr, alias: .None, is_star: false })
+    q.projected = q.exprs.len()
+    q
+}
+
+priv fn tuple_scalar(sql: [u8], uses: [SlotUse], at: u64) -> Query fails { Error } {
+    let q = parse_single_expr(sql, .Some(SlotSource { uses, base: .Some(at) }), .Direct)?
+    bind_query(mut q, TableRef { cols: [], root: 0, rowid_alias: .None })?
+    q
+}
+
+priv fn value_field(b: [u8], uses: [SlotUse], start: Token, mut next: Token, mut list: ValueList, mut retained: u64) fails { Error } {
+    charge(mut retained, 64)?
+    if is_param_sigil(b, start) {
+        let site = slot_at(uses, start.off)?
+        next = lex_at(b, site.end)
+        if tok_punct(b, next, ',') || tok_punct(b, next, ')') {
+            list.fields.push(.Slot(site.slot))
+            return
+        }
+    }
+    if (start.kind == TK_STR || start.kind == TK_NUM || tok_is(b, start, "NULL")) &&
+        (tok_punct(b, next, ',') || tok_punct(b, next, ')')) {
+        let empty = WriteRow { id: 0, vals: [] }
+        let value = insert_value(b, start, mut next, .Rowid, mut empty, SqlState {})?
+        charge(mut retained, binding_bytes(value))?
+        list.fields.push(.Literal(move value))
+        return
+    }
+    value_end(b, start, mut next)?
+    let q = tuple_scalar(b[start.off..next.off], uses, start.off)?
+    charge(mut retained, 1024 + ss_query_bytes(q) + 128 * q.exprs.len())?
+    list.fields.push(.Scalar(list.expressions.len()))
+    list.expressions.push(move q)
+}
+
+/// An open script normally decodes a VALUES list as it mutates the table.
+/// A policy or trigger may retain the prefix or roll back the root on the
+/// first conflict. Validate the *whole* list first on that path, including
+/// cache hits with a different tail. Do not evaluate any expression yet.
+priv fn validate_script_values(cat: Catalog, plan: InsertProgram, sql: str) fails { Error } {
+    if !(plan.input is .Values) { return }
+    let triggers = cat.objects is .Some(o) && o.triggers.len() != 0
+    if !triggers && !statement_policy(plan.policy) { return }
+    if plan.suffix_bytes > sql.len { fail Error.Corrupt }
+    let stop = sql.len - plan.suffix_bytes
+    let at = tok_after(ss_source(sql))
+    if at > stop { fail Error.Sql { at: stop } }
+    let _ = plan_values(sql[0..stop], at, plan.targets.len(), [], false)?
+}
+
+priv fn plan_values(sql: [u8], at: u64, width: u64, uses: [SlotUse], retain: bool) -> ValueList fails { Error } {
+    let list = ValueList { fields: [], expressions: [] }
+    let next = lex_at(sql, at)
+    let retained = 0u64
+    loop {
+        if !tok_punct(sql, next, '(') || width == 0 { fail Error.Sql { at: next.off } }
+        for j in 0..width {
+            if j > 0 && !tok_punct(sql, next, ',') { fail Error.Sql { at: next.off } }
+            let start = lex_at(sql, tok_after(next))
+            next = lex_at(sql, tok_after(start))
+            value_field(sql, uses, start, mut next, mut list, mut retained)?
+            if !retain {
+                list.fields.clear()
+                list.expressions.clear()
+                retained = 0
+            }
+        }
+        if !tok_punct(sql, next, ')') { fail Error.Sql { at: next.off } }
+        next = lex_at(sql, tok_after(next))
+        if next.kind == TK_END { break }
+        if !tok_punct(sql, next, ',') { fail Error.Sql { at: next.off } }
+        next = lex_at(sql, tok_after(next))
+    }
+    list
+}
+
+priv fn scalar_field(src: Query, params: [OwnedVal], mut tmp: std.bytes.Bytes, sql: SqlState) -> OwnedVal fails { Error } {
+    let q = src.clone()
+    resolve_operands(mut q, params)?
+    let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
+    let row = RowView { table: tab, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], sql }
+    tmp.clear()
+    let v = eval_expr(q, row, q.cols[0].expr, mut tmp)?
+    let buf = Buf { row: b"", lits: q.lits.view_of(), agg: tmp.view_of() }
+    owned_of(v, buf)
+}
+
+priv fn bind_tuple(list: ValueList, params: [OwnedVal], at: u64, width: u64, mut tmp: std.bytes.Bytes, mut vals: Vec<OwnedVal>, sql: SqlState) fails { Error } {
+    if at + width > list.fields.len() || width == 0 { fail Error.Corrupt }
+    let data = 0u64
+    for i in at..(at + width) {
+        match list.fields[i] {
+            .Slot(id) => {
+                if id.raw.to_u64() >= params.len { fail Error.Corrupt }
+                data += binding_bytes(params[id.raw])
+                if data > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+                vals.push(params[id.raw].clone())
+            }
+            .Literal(value) => {
+                data += binding_bytes(value)
+                if data > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+                vals.push(value.clone())
+            }
+            .Scalar(index) => {
+                if index >= list.expressions.len() { fail Error.Corrupt }
+                let value = scalar_field(list.expressions[index], params, mut tmp, sql)?
+                data += binding_bytes(value)
+                if data > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+                vals.push(move value)
+            }
+        }
+    }
+}
+
+/// Name binding and dependency analysis are stable for the layout. Only
+/// now can a comparison be folded to a typed seek (or stay a predicate).
+priv fn specialize_write(mut q: Query, t: Table, values: [OwnedVal]) fails { Error } {
+    if q.operands.len() == 0 { return }
+    resolve_operands(mut q, values)?
+    for i in 0..q.exprs.len() {
+        if q.exprs[i].kind is .Bin(bn) && fold_comparison(q, writable_ref(t), bn) is .Some(cmp) {
+            q.exprs[i].kind = cmp
+        }
+    }
+}
+
+priv fn bound_returning(template: Option<Query>, t: Table, values: [OwnedVal]) -> Option<Query> fails { Error } {
+    let .Some(src) = template else { return .None }
+    let q = src.clone()
+    specialize_write(mut q, t, values)?
+    .Some(move q)
+}
+
+priv fn returning_columns(returning: Option<Query>, t: Table) -> Vec<ColSpec> {
+    let rel = relation()
+    if returning is .Some(q) { describe(q, writable_ref(t), mut rel) }
+    move rel.cols
+}
+
+priv fn prepare_change(mut p: Pager, cat: Catalog, sql: [u8], first: Token, ret: InsertTail, params: SlotPlan, views: [ViewSource],
+                  mut columns: Vec<ColSpec>, mut fragments: Vec<ReadFragment>) -> Program needs { std.sys.Fs } fails { Error } {
+    let slots = SlotSource { uses: params.uses.view_of(), base: .Some(0) }
+    let prog = if tok_is(sql, first, "UPDATE") || tok_is(sql, first, "DELETE") {
+        compile_change(sql, cat, tok_is(sql, first, "UPDATE"), .Some(slots), views)?
+    } else { compile_insert(sql, cat, .Some(ret), .Some(slots), views)? }
+    attach_deferred_flags(mut p, cat, views, mut prog)?
+    prog.parameter_count = params.count
+    columns = match prog.body {
+        .Update(m) | .Delete(m) => {
+            if m.returning is .Some { returning_columns(m.returning, target_meta(cat, views, m.target)?) }
+            else { [] }
+        }
+        .Insert(i) => {
+            if i.input is .Select(src) {
+                let input = describe_read(mut p, cat.schema, src, slots.uses, mut fragments)?
+                if input.len() != i.targets.len() { fail Error.Usage }
+            }
+            if i.returning is .Some { returning_columns(i.returning, target_meta(cat, views, i.target)?) }
+            else { [] }
+        }
+        .Select(_) => fail Error.Corrupt,
+    }
+    prog
+}

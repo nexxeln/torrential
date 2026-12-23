@@ -1,0 +1,10 @@
+/// An experiment, not part of torrential: Blood's bsqlite with a way to its trees that needs no SQL.
+///
+/// Copied without its tests from https://github.com/anomalyco/blood, pkg/bsqlite, at v0.0.19
+/// (2d107f137191b2c89b36998034017627a48fbf34), under the MIT licence in LICENSE. Changed here: `trees.blood` is new, and in
+/// `database.blood` `sync_shm_map` and `drop_db_maps` are split so that both ways share them.
+Package {
+    name: "bsqlite"
+    src: "."
+    caps: [.Clock, .Fs, .Stdio]
+}

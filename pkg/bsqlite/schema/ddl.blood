@@ -1,0 +1,1031 @@
+namespace bsqlite;
+
+// The write side of the catalog: strict CREATE TABLE / CREATE INDEX metadata.
+// Nothing here touches a page; it validates one statement and describes the rows the
+// writer must materialize, so a malformed or unsupported definition never reaches disk.
+//
+// write_table reuses parse_create_table for the physical column description, but
+// parses every constraint itself: defaults must be literals, collations must be known,
+// and generated columns, AUTOINCREMENT and partial or expression indexes
+// are refused instead of being approximated.
+
+/// STRICT distinguishes BLOB from ANY even though both have blob affinity.
+@derive(Copy)
+priv enum StrictClass { Int, Real, Text, Blob, Any }
+
+/// SQLite's on-disk STRICT rule for one stored serial. NULL is a NOT NULL
+/// question, and REAL also holds an integral value stored as an integer.
+priv fn strict_admits(c: StrictClass, ty: u64) -> bool {
+    if ty == 0 { return true }
+    match c {
+        .Int => serial_is_int(ty)
+        .Real => serial_is_int(ty) || ty == 7
+        .Text => serial_is_text(ty)
+        .Blob => serial_is_blob(ty)
+        .Any => true
+    }
+}
+
+/// Everything a CREATE TABLE statement defines for the writer.
+priv struct WriteDef {
+    /// The table as it will be stored: root page 0, canonical SQL, parsed columns.
+    pub table: Table,
+    /// One entry per declared column: it may never hold NULL.
+    pub required: Vec<bool>,
+    /// Empty for an ordinary table; otherwise one class per declared column.
+    priv strict: Vec<StrictClass> = [],
+    /// CHECK expressions with the keyword and outer parentheses removed, in order.
+    pub checks: Vec<str>,
+    /// The primary key's index columns in physical order, empty for a rowid alias.
+    pub primary: Vec<IndexKey>,
+    pub primary_index: Option<u64>,
+    /// Automatic indexes in sqlite_autoindex_<table>_<n> order; SQL text is empty.
+    pub autos: Vec<DbIndex>,
+    priv has_references: bool = false,
+}
+
+/// A parsed name with its optional schema qualifier (both raw tokens).
+@derive(Copy)
+priv struct DdlName {
+    priv schema: Option<Token>,
+    priv name: Token,
+}
+
+/// One column's facts that the write layer must know before the physical ColSpec.
+priv struct ColDdl {
+    priv name: str,
+    priv at: u64,
+    priv not_null: bool = false,
+    priv coll: Collation = .Binary,
+}
+
+/// One PRIMARY KEY or UNIQUE constraint in statement order.
+priv struct KeyDef {
+    priv primary: bool,
+    /// A column constraint is written after its column; a table constraint is not.
+    priv column_level: bool,
+    priv at: u64,
+    priv parts: Vec<KeyPart>,
+}
+
+/// One indexed column inside a table constraint.
+@derive(Copy)
+priv struct KeyPart {
+    priv column: u64,
+    priv coll: Option<Collation> = .None,
+    priv desc: bool = false,
+    priv autoincrement: bool = false,
+}
+
+/// The uniqueness signature SQLite compares when it folds duplicate indexes.
+@derive(Copy, Eq)
+priv struct KeySig {
+    priv column: u32,
+    priv coll: Collation,
+}
+
+/// An index the statement creates (or the embedded WITHOUT ROWID primary tree).
+priv struct LiveIndex {
+    priv sig: Vec<KeySig>,
+    priv full: Vec<IndexKey>,
+    priv auto: bool,
+    priv number: u64,
+    priv primary: bool = false,
+}
+
+/// A token cursor over one statement; at always advances through the raw bytes.
+@derive(Copy)
+struct Ddl {
+    b: [u8],
+    at: u64,
+}
+
+fn Ddl.peek(d: Ddl) -> Token { lex_at(d.b, d.at) }
+
+fn Ddl.take(mut d: Ddl) -> Token {
+    let t: Token = d.peek()
+    d.at = tok_after(t)
+    t
+}
+
+fn Ddl.is_word(d: Ddl, word: str) -> bool { tok_is(d.b, d.peek(), word) }
+
+fn Ddl.punct(d: Ddl, c: u8) -> bool { tok_punct(d.b, d.peek(), c) }
+
+fn Ddl.accept(mut d: Ddl, word: str) -> bool {
+    if !d.is_word(word) { return false }
+    d.take()
+    true
+}
+
+fn Ddl.expect(mut d: Ddl, word: str) fails { Error } {
+    let t: Token = d.peek()
+    if !tok_is(d.b, t, word) { fail Error.Sql { at: t.off } }
+    let _ = d.take()
+}
+
+fn Ddl.take_name(mut d: Ddl) -> Token fails { Error } {
+    let t: Token = d.peek()
+    if !is_ident_token(t) && t.kind != TK_STR { fail Error.Sql { at: t.off } }
+    if t.kind == TK_IDENT && ddl_word_in(d.b, t, DDL_NAME_WORDS) { fail Error.Sql { at: t.off } }
+    d.take()
+    t
+}
+
+priv fn ddl_qualified(mut d: Ddl) -> DdlName fails { Error } {
+    let first: Token = d.take_name()?
+    if !d.punct('.') { return DdlName { schema: .None, name: first } }
+    d.take()
+    let second: Token = d.take_name()?
+    DdlName { schema: .Some(first), name: second }
+}
+
+priv fn ddl_if_clause(mut d: Ddl, create: bool) fails { Error } {
+    if !d.accept("IF") { return }
+    if create {
+        d.expect("NOT")?
+    } else if d.is_word("NOT") {
+        fail Error.Sql { at: d.peek().off }
+    }
+    d.expect("EXISTS")?
+}
+
+/// Words SQLite refuses in an unquoted object, column or constraint name.
+priv const DDL_NAME_WORDS: [str; 58] = [
+    "INDEX", "ESCAPE", "CHECK", "FOREIGN", "ADD", "AS",
+    "SELECT", "TABLE", "THEN", "DEFERRABLE", "ELSE", "DELETE",
+    "OR", "ISNULL", "INTERSECT", "NOTNULL", "NOT", "NULL",
+    "EXCEPT", "TRANSACTION", "ON", "ALTER", "EXISTS", "CONSTRAINT",
+    "INTO", "SET", "HAVING", "REFERENCES", "UNIQUE", "BETWEEN",
+    "NOTHING", "GROUP", "DEFAULT", "CASE", "COLLATE", "CREATE",
+    "JOIN", "INSERT", "DISTINCT", "IS", "UPDATE", "VALUES",
+    "WHEN", "WHERE", "AND", "DROP", "AUTOINCREMENT", "TO",
+    "IN", "COMMIT", "FROM", "LIMIT", "ORDER", "RETURNING",
+    "UNION", "USING", "ALL", "PRIMARY",
+]
+
+/// Words SQLite refuses in an unquoted declared type.
+priv const DDL_TYPE_WORDS: [str; 64] = [
+    "DEFERRABLE", "INDEXED", "INDEX", "ESCAPE", "CHECK", "FOREIGN", "ADD",
+    "AS", "SELECT", "TABLE", "LEFT", "THEN", "ELSE",
+    "DELETE", "OR", "ISNULL", "INTERSECT", "NOTNULL", "NOT",
+    "EXCEPT", "TRANSACTION", "ON", "NATURAL", "ALTER", "EXISTS",
+    "CONSTRAINT", "INTO", "SET", "HAVING", "INNER", "REFERENCES",
+    "OUTER", "BETWEEN", "NOTHING", "GROUP", "DEFAULT", "CASE",
+    "COLLATE", "CREATE", "JOIN", "INSERT", "DISTINCT", "IS",
+    "UPDATE", "VALUES", "WHEN", "WHERE", "AND", "DROP",
+    "AUTOINCREMENT", "TO", "IN", "COMMIT", "CROSS", "FROM",
+    "FULL", "LIMIT", "ORDER", "RETURNING", "RIGHT", "UNION",
+    "USING", "ALL", "PRIMARY",
+]
+
+priv fn ddl_word_in(b: [u8], t: Token, words: [str]) -> bool {
+    if t.kind != TK_IDENT { return false }
+    for word in words { if tok_is(b, t, word) { return true } }
+    false
+}
+
+priv fn ddl_reserved(name: str, at: u64) fails { Error } {
+    if admit_prefix(name, "SQLITE_") { fail Error.Sql { at } }
+}
+
+priv fn ddl_col_constraint_start(b: [u8], t: Token) -> bool {
+    tok_is(b, t, "CONSTRAINT") || tok_is(b, t, "PRIMARY") || tok_is(b, t, "NOT") ||
+        tok_is(b, t, "NULL") || tok_is(b, t, "UNIQUE") || tok_is(b, t, "CHECK") ||
+        tok_is(b, t, "DEFAULT") || tok_is(b, t, "COLLATE") || tok_is(b, t, "REFERENCES") ||
+        tok_is(b, t, "GENERATED") || tok_is(b, t, "AS") || tok_is(b, t, "FOREIGN")
+}
+
+priv fn ddl_table_constraint_start(b: [u8], t: Token) -> bool {
+    tok_is(b, t, "CONSTRAINT") || tok_is(b, t, "PRIMARY") || tok_is(b, t, "UNIQUE") ||
+        tok_is(b, t, "CHECK") || tok_is(b, t, "FOREIGN")
+}
+
+priv fn ddl_slice(b: [u8], from: u64, to: u64) -> str fails { Error } {
+    let end: u64 = to
+    while end > from && is_space(b[end - 1]) { end -= 1 }
+    try { std.text.from_utf8_slice(b[from..end])? } catch {
+        std.Malformed { .. } => fail Error.Sql { at: from }
+    }
+}
+
+priv fn ddl_canonical(prefix: str, raw_name: str, rest: [u8]) -> str fails { Error } {
+    let out: str = std.text.with_capacity(prefix.len() + raw_name.len() + rest.len() + 1)
+    std.text.push(mut out, prefix)
+    std.text.push(mut out, raw_name)
+    std.text.push(mut out, ddl_slice(rest, 0, rest.len())?)
+    out
+}
+
+priv fn ddl_finish(b: [u8], at: u64) fails { Error } {
+    let t: Token = lex_at(b, at)
+    let p: u64 = if tok_punct(b, t, ';') { tok_after(t) } else { at }
+    let e: Token = lex_at(b, p)
+    if e.kind != TK_END { fail Error.Sql { at: e.off } }
+}
+
+priv fn ddl_end_segment(b: [u8], at: u64, to: u64) fails { Error } {
+    let t: Token = lex_at(b, at)
+    if t.kind != TK_END && t.off < to { fail Error.Sql { at: t.off } }
+}
+
+priv fn ddl_conflict(mut d: Ddl, to: u64) fails { Error } {
+    if !d.is_word("ON") { return }
+    d.take()
+    d.expect("CONFLICT")?
+    let t: Token = d.peek()
+    if !tok_is(d.b, t, "ABORT") { fail Error.Unsupported }
+    if tok_after(t) > to { fail Error.Sql { at: t.off } }
+    let _ = d.take()
+}
+
+priv fn ddl_type_args(b: [u8], open: u64, close: u64) -> bool {
+    let items: Vec<(u64, u64)> = split_items(b, open + 1, close)
+    if items.len() == 0 || items.len() > 2 { return false }
+    for item in items {
+        let t: Token = lex_at(b, item.0)
+        let p: u64 = if tok_punct(b, t, '+') || tok_punct(b, t, '-') { tok_after(t) } else { item.0 }
+        let n: Token = lex_at(b, p)
+        if n.kind != TK_NUM { return false }
+        if tok_after(n) > item.1 { return false }
+        let nx: Token = lex_at(b, tok_after(n))
+        if nx.kind != TK_END && nx.off < item.1 { return false }
+    }
+    true
+}
+
+/// Consumes a declared type: name+ [(signed-number [, signed-number])].
+priv fn ddl_type(b: [u8], from: u64, to: u64) -> u64 fails { Error } {
+    let p: u64 = from
+    let names: u64 = 0
+    while p < to {
+        let t: Token = lex_at(b, p)
+        if t.kind == TK_END || t.off >= to { break }
+        if t.kind == TK_BAD || tok_after(t) > to { fail Error.Sql { at: t.off } }
+        if ddl_col_constraint_start(b, t) { break }
+        if t.kind == TK_IDENT || t.kind == TK_QUOTED || t.kind == TK_STR {
+            if t.kind == TK_IDENT && ddl_word_in(b, t, DDL_TYPE_WORDS) {
+                fail Error.Sql { at: t.off }
+            }
+            names += 1
+            p = tok_after(t)
+            if p > to { fail Error.Sql { at: t.off } }
+            continue
+        }
+        if tok_punct(b, t, '(') {
+            if names == 0 { fail Error.Sql { at: t.off } }
+            let close: u64 = find_close_paren(b, t.off)
+            if close >= to || close >= b.len() { fail Error.Sql { at: t.off } }
+            if !ddl_type_args(b, t.off, close) { fail Error.Sql { at: t.off } }
+            p = close + 1
+            if p < to {
+                let nx: Token = lex_at(b, p)
+                if nx.kind == TK_END || nx.off >= to { return p }
+                if nx.kind == TK_BAD || tok_after(nx) > to || !ddl_col_constraint_start(b, nx) {
+                    fail Error.Sql { at: nx.off }
+                }
+            }
+            return p
+        }
+        fail Error.Sql { at: t.off }
+    }
+    if names == 0 { fail Error.Sql { at: from } }
+    p
+}
+
+/// Returns a parenthesized CHECK or GENERATED expression's text and the offset just past ')'.
+priv fn ddl_check(b: [u8], open: Token, to: u64) -> (str, u64) fails { Error } {
+    let close: u64 = find_close_paren(b, open.off)
+    if close >= to || close >= b.len() { fail Error.Sql { at: open.off } }
+    let close_t: Token = lex_at(b, close)
+    if !tok_punct(b, close_t, ')') { fail Error.Sql { at: open.off } }
+    let meaningful: u64 = 0
+    let p: u64 = open.off + 1
+    while p < close {
+        let t: Token = lex_at(b, p)
+        if t.kind == TK_END || t.off >= close { break }
+        if t.kind == TK_BAD { fail Error.Sql { at: t.off } }
+        meaningful += 1
+        p = tok_after(t)
+    }
+    if meaningful == 0 { fail Error.Sql { at: open.off } }
+    let raw: str = raw_text(b, Token { kind: TK_IDENT, off: open.off + 1, len: close - open.off - 1 })
+    (raw.trim(), close + 1)
+}
+
+priv fn ddl_col_index(cols: [ColDdl], name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < cols.len() {
+        if name_eq(cols[i].name, name) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn ddl_col_index_in(cols: [ColDdl], col_idx: std.SecureMap<str, u64>, name: str) -> Option<u64> {
+    if !col_idx.is_empty() { col_idx.get_cloned_str(admit_fold_name(name)) } else { ddl_col_index(cols, name) }
+}
+
+/// Parses a table constraint's indexed-column list; plain columns only.
+priv fn ddl_key_parts_in(b: [u8], open: u64, close: u64, cols: [ColDdl], col_idx: std.SecureMap<str, u64>, allow_auto: bool) -> Vec<KeyPart> fails { Error } {
+    let parts: Vec<KeyPart> = []
+    let items: Vec<(u64, u64)> = split_items(b, open + 1, close)
+    if items.len() == 0 || items.len() > 2_000 { fail Error.Unsupported }
+    for item in items {
+        let part = plain_key(b, item, allow_auto)?
+        let .Some(column) = ddl_col_index_in(cols, col_idx, span_text(b, part.field)) else {
+            fail Error.Sql { at: part.field.off }
+        }
+        parts.push(KeyPart { column, coll: part.coll, desc: part.desc, autoincrement: part.autoincrement })
+    }
+    parts
+}
+
+/// Parses one column definition and appends its facts, keys and checks.
+priv fn ddl_column(b: [u8], from: u64, to: u64, column: u64, mut cols: Vec<ColDdl>, mut keys: Vec<KeyDef>, mut checks: Vec<str>, mut sites: DefinitionSites) fails { Error } {
+    let d: Ddl = Ddl { b, at: from }
+    let name_tok: Token = d.take_name()?
+    if tok_after(name_tok) > to { fail Error.Sql { at: name_tok.off } }
+    let name: str = span_text(b, name_tok)
+    let col: ColDdl = ColDdl { name, at: name_tok.off }
+    let named: Option<Token> = .None
+    let start = d.at
+    let seen: bool = false
+    while d.at < to {
+        let t: Token = d.peek()
+        if t.kind == TK_END || t.off >= to { break }
+        if t.kind == TK_BAD || tok_after(t) > to { fail Error.Sql { at: t.off } }
+        if !seen && !ddl_col_constraint_start(b, t) {
+            d.at = ddl_type(b, d.at, to)?
+            continue
+        }
+        if named is .None { start = d.at }
+        seen = true
+        if tok_is(b, t, "CONSTRAINT") {
+            d.take()
+            let cn: Token = d.take_name()?
+            named = .Some(cn)
+            if tok_after(cn) > to { fail Error.Sql { at: cn.off } }
+            let next: Token = d.peek()
+            if !ddl_col_constraint_start(b, next) || tok_is(b, next, "CONSTRAINT") {
+                fail Error.Sql { at: next.off }
+            }
+            continue
+        }
+        d.take()
+        if tok_is(b, t, "PRIMARY") {
+            let key: Token = d.peek()
+            if !tok_is(b, key, "KEY") || tok_after(key) > to { fail Error.Sql { at: key.off } }
+            d.take()
+            let desc: bool = false
+            if d.is_word("DESC") {
+                d.take()
+                desc = true
+            } else if d.is_word("ASC") {
+                d.take()
+            }
+            ddl_conflict(mut d, to)?
+            if d.is_word("AUTOINCREMENT") {
+                if desc { fail Error.Sql { at: d.peek().off } }
+                d.take()
+            }
+            let part: KeyPart = KeyPart { column, coll: .None, desc }
+            keys.push(KeyDef { primary: true, column_level: true, at: t.off, parts: [part] })
+        } else if tok_is(b, t, "NOT") {
+            d.expect("NULL")?
+            ddl_conflict(mut d, to)?
+            col.not_null = true
+        } else if tok_is(b, t, "NULL") {
+            ddl_conflict(mut d, to)?
+        } else if tok_is(b, t, "UNIQUE") {
+            ddl_conflict(mut d, to)?
+            let part: KeyPart = KeyPart { column, coll: .None, desc: false }
+            keys.push(KeyDef { primary: false, column_level: true, at: t.off, parts: [part] })
+        } else if tok_is(b, t, "CHECK") {
+            let open: Token = d.peek()
+            if !tok_punct(b, open, '(') || tok_after(open) > to { fail Error.Sql { at: open.off } }
+            let (text, next) = ddl_check(b, open, to)?
+            checks.push(text)
+            d.at = next
+        } else if tok_is(b, t, "DEFAULT") {
+            let first = d.peek()
+            let value_head = first
+            while tok_punct(b, value_head, '(') { value_head = lex_at(b, tok_after(value_head)) }
+            if value_head != first && value_head.kind == TK_QUOTED { fail Error.Unsupported }
+            if tok_punct(b, value_head, '+') || tok_punct(b, value_head, '-') {
+                let arg = lex_at(b, tok_after(value_head))
+                if arg.kind != TK_NUM && !tok_is(b, arg, "NULL") { fail Error.Unsupported }
+            }
+            let (value, next) = parse_default(b, d.at, to, 0)
+            if value is .Blob(hex) {
+                let bytes: Vec<u8> = []
+                let _ = decode_blob(mut bytes, hex, first.off)?
+            }
+            if value is .Unsupported || next <= d.at || next > to {
+                fail Error.Unsupported
+            }
+            d.at = next
+            let nx: Token = d.peek()
+            if nx.kind != TK_END && nx.off < to && !ddl_col_constraint_start(b, nx) {
+                fail Error.Sql { at: nx.off }
+            }
+        } else if tok_is(b, t, "COLLATE") {
+            let n: Token = d.take_name()?
+            let c: Collation = collation(span_text(b, n))
+            if c is .Unknown { fail Error.Unsupported }
+            col.coll = c
+        } else if tok_is(b, t, "REFERENCES") {
+            let clause = ddl_reference(mut d, to, [ColumnId { raw: column.to_u32() }], [])?
+            sites.references.push(move clause)
+        } else if tok_is(b, t, "GENERATED") || tok_is(b, t, "AS") {
+            if tok_is(b, t, "GENERATED") {
+                if d.is_word("ALWAYS") { d.take() }
+                d.expect("AS")?
+            }
+            let open: Token = d.peek()
+            if !tok_punct(b, open, '(') || tok_after(open) > to { fail Error.Sql { at: open.off } }
+            let (_, next) = ddl_check(b, open, to)?
+            d.at = next
+            if d.is_word("STORED") || d.is_word("VIRTUAL") { let _ = d.take(); }
+        } else if tok_is(b, t, "FOREIGN") {
+            fail Error.Sql { at: t.off }
+        } else {
+            fail Error.Sql { at: t.off }
+        }
+        if sites.collect {
+            let following = d.peek()
+            let next = if following.off < to { following.off } else { to }
+            sites.rules.push(RuleSite { column: .Some(column), name: named, keyword: t, start, end: d.at, next, to })
+        }
+        named = .None
+    }
+    ddl_end_segment(b, d.at, to)?
+    cols.push(col)
+}
+
+priv fn ddl_table_key_in(b: [u8], mut d: Ddl, cols: [ColDdl], col_idx: std.SecureMap<str, u64>, to: u64, at: u64, primary: bool) -> KeyDef fails { Error } {
+    let open: Token = d.peek()
+    if !tok_punct(b, open, '(') || tok_after(open) > to { fail Error.Sql { at: open.off } }
+    let close: u64 = find_close_paren(b, open.off)
+    if close >= to || close >= b.len() { fail Error.Sql { at: open.off } }
+    if !tok_punct(b, lex_at(b, close), ')') { fail Error.Sql { at: open.off } }
+    let parts: Vec<KeyPart> = ddl_key_parts_in(b, open.off, close, cols, col_idx, primary)?
+    d.at = close + 1
+    ddl_conflict(mut d, to)?
+    if primary && d.is_word("AUTOINCREMENT") { fail Error.Sql { at: d.peek().off } }
+    ddl_end_segment(b, d.at, to)?
+    KeyDef { primary, column_level: false, at, parts }
+}
+
+/// Parses one table constraint (PRIMARY KEY, UNIQUE or CHECK) and appends it.
+priv fn ddl_table_constraint(b: [u8], from: u64, to: u64, cols: [ColDdl], mut keys: Vec<KeyDef>, mut checks: Vec<str>, mut sites: DefinitionSites) fails { Error } {
+    let empty: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(default_hash_key())
+    ddl_table_constraint_in(b, from, to, cols, empty, mut keys, mut checks, mut sites)?
+}
+
+priv fn ddl_table_constraint_in(b: [u8], from: u64, to: u64, cols: [ColDdl], col_idx: std.SecureMap<str, u64>, mut keys: Vec<KeyDef>, mut checks: Vec<str>, mut sites: DefinitionSites) fails { Error } {
+    let d: Ddl = Ddl { b, at: from }
+    let named: Option<Token> = .None
+    if d.is_word("CONSTRAINT") {
+        d.take()
+        let cn: Token = d.take_name()?
+        named = .Some(cn)
+        if tok_after(cn) > to { fail Error.Sql { at: cn.off } }
+    }
+    let kw: Token = d.peek()
+    if tok_is(b, kw, "PRIMARY") {
+        d.take()
+        d.expect("KEY")?
+        keys.push(ddl_table_key_in(b, mut d, cols, col_idx, to, kw.off, true)?)
+    } else if tok_is(b, kw, "UNIQUE") {
+        d.take()
+        keys.push(ddl_table_key_in(b, mut d, cols, col_idx, to, kw.off, false)?)
+    } else if tok_is(b, kw, "CHECK") {
+        d.take()
+        let open: Token = d.peek()
+        if !tok_punct(b, open, '(') || tok_after(open) > to { fail Error.Sql { at: open.off } }
+        let (text, next) = ddl_check(b, open, to)?
+        checks.push(text)
+        d.at = next
+        ddl_conflict(mut d, to)?
+        ddl_end_segment(b, d.at, to)?
+    } else if tok_is(b, kw, "FOREIGN") {
+        d.take()
+        d.expect("KEY")?
+        let parts = reference_names(mut d)?
+        let columns: Vec<ColumnId> = []
+        for part in parts {
+            let .Some(i) = ddl_col_index_in(cols, col_idx, span_text(b, part)) else { fail Error.Sql { at: part.off } }
+            columns.push(ColumnId { raw: i.to_u32() })
+        }
+        d.expect("REFERENCES")?
+        let clause = ddl_reference(mut d, to, move columns, move parts)?
+        sites.references.push(move clause)
+        ddl_end_segment(b, d.at, to)?
+    } else {
+        fail Error.Sql { at: kw.off }
+    }
+    if sites.collect {
+        sites.rules.push(RuleSite { column: .None, name: named, keyword: kw, start: from, end: d.at, next: to, to })
+    }
+}
+
+priv fn ddl_sig_eq(a: [KeySig], b: [KeySig]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i].column != b[i].column || a[i].coll != b[i].coll { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ddl_auto_name(table: str, n: u64) -> str {
+    let out: str = std.text.with_capacity(17 + table.len() + 8)
+    std.text.push(mut out, "sqlite_autoindex_")
+    std.text.push(mut out, table)
+    std.text.push(mut out, "_")
+    std.text.push_u64(mut out, n)
+    out
+}
+
+/// Builds the automatic-index set. A later primary key absorbs an identical earlier
+/// unique index (keeping its name, number and sort order); a duplicate unique is
+/// dropped; a WITHOUT ROWID primary key occupies a number but stores no index row.
+priv fn ddl_sig_key(sig: [KeySig]) -> str {
+    let out: str = std.text.with_capacity(sig.len() * 6)
+    for part in sig {
+        std.text.push_u64(mut out, part.column.to_u64())
+        std.text.push(mut out, match part.coll { .Binary => "b,", .NoCase => "n,", .RTrim => "r,", .Unknown => "u," })
+    }
+    out
+}
+
+priv fn ddl_autos(keys: [KeyDef], specs: [ColSpec], table: str, alias: Option<u64>, without_rowid: bool, hash_key: std.crypto.SipKey, mut out: Vec<DbIndex>) -> (Vec<IndexKey>, Option<u64>) {
+    let lives: Vec<LiveIndex> = []
+    let use_map: bool = keys.len() > 16
+    // keys.len() is not bounded by segs.len() <= 16_384: ddl_column appends one entry per repeated inline UNIQUE (bounded instead by MAX_SQL_BYTES); cap initial capacity and let SecureMap grow on demand.
+    let sig_cap: u64 = if keys.len() > 2_048 { 2_048 } else { keys.len() }
+    let sig_idx: std.SecureMap<str, u64> = if use_map { std.SecureMap.with_key_and_capacity<str, u64>(hash_key, sig_cap) } else { std.SecureMap.with_key<str, u64>(hash_key) }
+    let next: u64 = 0
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let kd: KeyDef = keys[ki]
+        let full: Vec<IndexKey> = []
+        let sig: Vec<KeySig> = []
+        for part in kd.parts {
+            let coll: Collation = match part.coll {
+                .Some(c) => c
+                .None => specs[part.column].coll
+            }
+            full.push(IndexKey { column: part.column.to_u32(), coll, desc: part.desc })
+            sig.push(KeySig { column: part.column.to_u32(), coll })
+        }
+        let sig_k: str = if use_map { ddl_sig_key(sig.view_of()) } else { "" }
+        let found: Option<u64> = if use_map {
+            sig_idx.get_cloned_str(sig_k)
+        } else {
+            let f: Option<u64> = .None
+            let li: u64 = 0
+            while li < lives.len() {
+                if ddl_sig_eq(lives[li].sig, sig) { f = .Some(li); break }
+                li += 1
+            }
+            f
+        }
+        if kd.primary {
+            if alias is .Some(a) {
+                // INTEGER PRIMARY KEY is the rowid itself: no index, no number.
+                ()
+            } else if found is .Some(m) {
+                let mi: u64 = m
+                lives[mi].primary = true
+                if without_rowid { lives[mi].auto = false }
+            } else {
+                next += 1
+                let live: LiveIndex = LiveIndex {
+                    sig, full, auto: !without_rowid, number: next, primary: true,
+                }
+                if use_map { sig_idx.insert(move sig_k, lives.len()) }
+                lives.push(live)
+            }
+        } else if found is .None {
+            next += 1
+            if use_map { sig_idx.insert(move sig_k, lives.len()) }
+            lives.push(LiveIndex { sig, full, auto: true, number: next })
+        }
+        ki += 1
+    }
+    let primary: Vec<IndexKey> = []
+    let number: Option<u64> = .None
+    for live in lives {
+        if live.primary {
+            number = .Some(live.number)
+            for key in live.full {
+                if !without_rowid || key_slot(primary, key) is .None { primary.push(key) }
+            }
+        }
+        if live.auto { out.push(ddl_auto_index(table, live)) }
+    }
+    (primary, number)
+}
+
+priv fn ddl_auto_index(table: str, live: LiveIndex) -> DbIndex {
+    let ix_keys: Vec<IndexKey> = live.full.clone()
+    DbIndex {
+        name: ddl_auto_name(table, live.number),
+        table: table.clone(),
+        root: 0,
+        unique: true,
+        layout: IndexLayout { arity: ix_keys.len(), keys: ix_keys },
+        sql: "",
+    }
+}
+
+priv fn ddl_strict_type(decl: str, at: u64) -> StrictClass fails { Error } {
+    let t: str = decl.trim()
+    if name_eq(t, "INT") || name_eq(t, "INTEGER") { return .Int }
+    if name_eq(t, "REAL") { return .Real }
+    if name_eq(t, "TEXT") { return .Text }
+    if name_eq(t, "BLOB") { return .Blob }
+    if name_eq(t, "ANY") { return .Any }
+    fail Error.Sql { at }
+}
+
+/// Parses and validates CREATE TABLE [IF NOT EXISTS] [main.]name (...) (rejecting TEMP/TEMPORARY).
+/// Delegates with the all-zero `default_hash_key()` (`b1430`); keyed callers use `write_table_with_key`.
+priv fn write_table(sql: str) -> WriteDef fails { Error } {
+    write_table_with_key(sql, default_hash_key())?
+}
+
+/// Parses and validates CREATE TABLE [IF NOT EXISTS] [main.]name (...) using `key` for its keyed parse maps (rejecting TEMP/TEMPORARY).
+priv fn write_table_with_key(sql: str, key: std.crypto.SipKey) -> WriteDef fails { Error } {
+    let sites = DefinitionSites {}
+    table_definition_with_key(sql, mut sites, key)?
+}
+
+
+priv fn table_definition_with_key(sql: str, mut sites: DefinitionSites, hash_key: std.crypto.SipKey) -> WriteDef fails { Error } {
+    let b: [u8] = sql
+    if sql.len() == 0 { fail Error.Sql { at: 0 } }
+    if sql.len() > MAX_SQL_BYTES { fail Error.Unsupported }
+    let d: Ddl = Ddl { b, at: 0 }
+    d.expect("CREATE")?
+    if d.is_word("TEMP") || d.is_word("TEMPORARY") { fail Error.Unsupported }
+    d.expect("TABLE")?
+    ddl_if_clause(mut d, true)?
+    let q: DdlName = ddl_qualified(mut d)?
+    if q.schema is .Some(s) {
+        if !name_eq(span_text(b, s), "main") { fail Error.Unsupported }
+    }
+    let name: str = span_text(b, q.name)
+    if !name_eq(name, "sqlite_sequence") { ddl_reserved(name, q.name.off)? }
+    let after_name: u64 = tok_after(q.name)
+    if d.is_word("AS") { fail Error.Unsupported }
+    let open_t: Token = d.peek()
+    if !tok_punct(b, open_t, '(') { fail Error.Sql { at: open_t.off } }
+    let open: u64 = open_t.off
+    let close: u64 = find_close_paren(b, open)
+    if close >= b.len() { fail Error.Sql { at: open } }
+    if !tok_punct(b, lex_at(b, close), ')') { fail Error.Sql { at: open } }
+    let segs: Vec<(u64, u64)> = split_items(b, open + 1, close)
+    if segs.len() == 0 { fail Error.Sql { at: open } }
+    if segs.len() > 16_384 { fail Error.Unsupported }
+    let cols: Vec<ColDdl> = []
+    let keys: Vec<KeyDef> = []
+    let checks: Vec<str> = []
+    let seen_table: bool = false
+    let col_idx: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(hash_key)
+    let si: u64 = 0
+    while si < segs.len() {
+        let from: u64 = segs[si].0
+        let to: u64 = segs[si].1
+        let start: Token = lex_at(b, from)
+        if start.kind == TK_END || start.kind == TK_BAD || start.off >= to {
+            fail Error.Sql { at: if start.kind == TK_END { from } else { start.off } }
+        }
+        if ddl_table_constraint_start(b, start) {
+            // Loop invariant: cols.len() <= 2_000 from here on.
+            if !seen_table && cols.len() >= 16 {
+                col_idx = std.SecureMap.with_key_and_capacity<str, u64>(hash_key, cols.len())
+                for ci in 0..cols.len() {
+                    let k: str = admit_fold_name(cols[ci].name)
+                    if !col_idx.contains_str(k) { col_idx.insert(move k, ci) }
+                }
+            }
+            seen_table = true
+            ddl_table_constraint_in(b, from, to, cols, col_idx, mut keys, mut checks, mut sites)?
+        } else {
+            if seen_table { fail Error.Sql { at: start.off } }
+            ddl_column(b, from, to, cols.len(), mut cols, mut keys, mut checks, mut sites)?
+            if cols.len() > 2_000 { fail Error.Unsupported }
+        }
+        si += 1
+    }
+    if sites.collect {
+        sites.table = .Some(q.name)
+        sites.close = close
+        sites.segments = move segs
+    }
+    if cols.len() == 0 { fail Error.Sql { at: open } }
+    d.at = close + 1
+    let without_rowid: bool = false
+    let strict: bool = false
+    let without_at: u64 = close
+    let have_opt: bool = false
+    loop {
+        let t: Token = d.peek()
+        if t.kind == TK_END || tok_punct(b, t, ';') { break }
+        if have_opt {
+            if !d.punct(',') { fail Error.Sql { at: t.off } }
+            d.take()
+        }
+        let opt_at: u64 = d.peek().off
+        if d.accept("WITHOUT") {
+            without_at = opt_at
+            d.expect("ROWID")?
+            without_rowid = true
+        } else if d.accept("STRICT") {
+            strict = true
+        } else {
+            fail Error.Sql { at: opt_at }
+        }
+        have_opt = true
+    }
+    let rest_end: u64 = d.at
+    ddl_finish(b, d.at)?
+    let pk: Option<u64> = .None
+    let pk_count: u64 = 0
+    let ki: u64 = 0
+    while ki < keys.len() {
+        if keys[ki].primary {
+            pk_count += 1
+            if pk_count == 2 { fail Error.Sql { at: keys[ki].at } }
+            pk = .Some(ki)
+        }
+        ki += 1
+    }
+    if without_rowid && pk is .None { fail Error.Sql { at: without_at } }
+    if cols.len() >= 16 {
+        let dup_idx: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(hash_key, cols.len())
+        let best_i: u64 = std.u64.MAX
+        let best_at: u64 = 0
+        for j in 0..cols.len() {
+            let k: str = admit_fold_name(cols[j].name)
+            if dup_idx.get_cloned_str(k) is .Some(pi) {
+                if pi < best_i { best_i = pi; best_at = cols[j].at }
+            } else {
+                dup_idx.insert(move k, j)
+            }
+        }
+        if best_i != std.u64.MAX { fail Error.Sql { at: best_at } }
+    } else {
+        let i: u64 = 0
+        while i < cols.len() {
+            let j: u64 = i + 1
+            while j < cols.len() {
+                if name_eq(cols[i].name, cols[j].name) { fail Error.Sql { at: cols[j].at } }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    let canonical: str = ddl_canonical("CREATE TABLE ", raw_text(b, q.name), b[after_name..rest_end])?
+    let specs: Vec<ColSpec> = parse_create_table(canonical)
+    if specs.len() != cols.len() { fail Error.Sql { at: open } }
+    for si in 0..specs.len() {
+        if !name_eq(specs[si].name, cols[si].name) { fail Error.Sql { at: cols[si].at } }
+    }
+    let alias: Option<u64> = .None
+    if pk is .Some(p) {
+        if keys[p].parts.len() == 1 {
+            let part: KeyPart = keys[p].parts[0]
+            if decl_eq_integer(specs[part.column].decl) && !(keys[p].column_level && part.desc) {
+                // SQLite first treats this as a rowid alias. Conversion to
+                // WITHOUT ROWID creates its primary index after all UNIQUEs.
+                if without_rowid {
+                    let deferred = try { keys.remove(p)? } catch { e => fail Error.Corrupt }
+                    // Reconstructed as an index on the bare alias column.
+                    deferred.parts[0].coll = .None
+                    keys.push(move deferred)
+                } else { alias = .Some(part.column) }
+            }
+        }
+    }
+    let is_pk: Vec<bool> = Vec.filled(cols.len(), false)
+    for kd in keys {
+        if kd.primary {
+            for part in kd.parts { is_pk[part.column] = true }
+        }
+    }
+    let classes: Vec<StrictClass> = []
+    for si in 0..specs.len() {
+        let member: u64 = si
+        specs[si].pk = is_pk[member]
+        specs[si].integer_pk = false
+        if alias is .Some(a) {
+            if a == member { specs[si].integer_pk = true }
+        }
+        if strict {
+            let class = ddl_strict_type(specs[si].decl, cols[si].at)?
+            if class is .Any { specs[si].affinity = .Blob }
+            classes.push(class)
+        }
+    }
+    let required: Vec<bool> = []
+    for si in 0..cols.len() {
+        let member: u64 = si
+        let is_alias: bool = false
+        if alias is .Some(a) { if a == member { is_alias = true } }
+        let req: bool = cols[si].not_null ||
+            (is_pk[member] && !is_alias && (without_rowid || strict))
+        required.push(req)
+    }
+    let rowid_alias: Option<u32> = .None
+    if alias is .Some(a) { rowid_alias = .Some(a.to_u32()) }
+    let autoinc: Option<u32> = .None
+    let plain_cols: u64 = 0
+    for si in 0..specs.len() {
+        if !specs[si].generated { plain_cols += 1 }
+    }
+    if plain_cols == 0 { fail Error.Sql { at: open } }
+    for si in 0..specs.len() {
+        if specs[si].generated {
+            if !(specs[si].dflt is .None) { fail Error.Sql { at: cols[si].at } }
+            if specs[si].pk { fail Error.Sql { at: cols[si].at } }
+            if specs[si].generated_expr.len == 0 { fail Error.Sql { at: cols[si].at } }
+        }
+        if specs[si].autoincrement {
+            if without_rowid || specs[si].generated || !(specs[si].pk && alias == .Some(si) && decl_eq_integer(specs[si].decl)) {
+                fail Error.Sql { at: cols[si].at }
+            }
+            if autoinc is .Some { fail Error.Sql { at: cols[si].at } }
+            autoinc = .Some(si.to_u32())
+        }
+    }
+    let autos: Vec<DbIndex> = []
+    let (primary, primary_index) = ddl_autos(keys, specs, name, alias, without_rowid, hash_key, mut autos)
+    let table: Table = Table {
+        name, root: 0, sql: canonical, cols: specs, rowid_alias, without_rowid, autoincrement: autoinc,
+    }
+    populate_generated(mut table)?
+    WriteDef { table, required, strict: classes, checks, primary, primary_index, autos, has_references: sites.references.len() != 0 }
+}
+
+/// Parses and validates CREATE [UNIQUE] INDEX [IF NOT EXISTS] [main.]name ON table (...) [WHERE predicate].
+/// Expression index keys are refused (only table columns with optional COLLATE and ASC/DESC are accepted).
+/// Partial-index `WHERE` predicates are accepted when non-empty and validated by `bind_partial_expr`
+/// (a single scalar expression over `table`; qualified columns and `rowid` are permitted, while
+/// parameters, subqueries, aggregates, window functions, non-deterministic functions (including
+/// date/time calls with literal `'now'`, `'localtime'`, `'utc'`, or `'subsec'` arguments;
+/// non-literal date/time arguments are not statically rejected), unbalanced parentheses, and trailing
+/// `LIMIT`/`OFFSET` clauses are refused),
+/// stored in `DbIndex.predicate`, and maintained on writes. The planner uses a partial index only for
+/// explicit `INDEXED BY` on a direct single-table query whose `WHERE` syntactically implies its predicate.
+priv fn write_index(sql: str, table: Table) -> DbIndex fails { Error } {
+    let b: [u8] = sql
+    if sql.len() == 0 { fail Error.Sql { at: 0 } }
+    if sql.len() > MAX_SQL_BYTES { fail Error.Unsupported }
+    let d: Ddl = Ddl { b, at: 0 }
+    d.expect("CREATE")?
+    if d.is_word("TEMP") || d.is_word("TEMPORARY") { fail Error.Unsupported }
+    let unique: bool = d.accept("UNIQUE")
+    d.expect("INDEX")?
+    ddl_if_clause(mut d, true)?
+    let q: DdlName = ddl_qualified(mut d)?
+    if q.schema is .Some(s) {
+        if !name_eq(span_text(b, s), "main") { fail Error.Unsupported }
+    }
+    let name: str = span_text(b, q.name)
+    ddl_reserved(name, q.name.off)?
+    let after_name: u64 = tok_after(q.name)
+    d.expect("ON")?
+    let on: Token = d.take_name()?
+    if !name_eq(span_text(b, on), table.name) { fail Error.Sql { at: on.off } }
+    if d.punct('.') { fail Error.Sql { at: d.peek().off } }
+    let open: Token = d.peek()
+    if !tok_punct(b, open, '(') { fail Error.Sql { at: open.off } }
+    let close: u64 = find_close_paren(b, open.off)
+    if close >= b.len() { fail Error.Sql { at: open.off } }
+    if !tok_punct(b, lex_at(b, close), ')') { fail Error.Sql { at: open.off } }
+    let items: Vec<(u64, u64)> = split_items(b, open.off + 1, close)
+    if items.len() == 0 || items.len() > 2_000 { fail Error.Unsupported }
+    let keys: Vec<IndexKey> = []
+    for item in items {
+        let kd: Ddl = Ddl { b, at: item.0 }
+        let t: Token = kd.peek()
+        if !index_column_token(b, t) || tok_after(t) > item.1 { fail Error.Unsupported }
+        let .Some(ci) = table.col_index(span_text(b, t)) else {
+            // This may be a function or a literal, not a broken column reference.
+            // SQLite can store a double-quoted string when no column matches.
+            if tok_punct(b, lex_at(b, tok_after(t)), '(') ||
+                tok_is(b, t, "TRUE") || tok_is(b, t, "FALSE") ||
+                (t.kind == TK_QUOTED && b[t.off] == '"') { fail Error.Unsupported }
+            fail Error.Sql { at: t.off }
+        }
+        kd.take()
+        let coll: Collation = table.cols[ci].coll
+        if kd.is_word("COLLATE") {
+            kd.take()
+            let n: Token = kd.take_name()?
+            let c: Collation = collation(span_text(b, n))
+            if c is .Unknown { fail Error.Unsupported }
+            coll = c
+        }
+        let desc: bool = false
+        if kd.is_word("DESC") {
+            kd.take()
+            desc = true
+        } else if kd.is_word("ASC") {
+            kd.take()
+        }
+        let rest: Token = kd.peek()
+        if rest.kind != TK_END && rest.off < item.1 { fail Error.Unsupported }
+        keys.push(IndexKey { column: ci.to_u32(), coll, desc })
+    }
+    let rest_end: u64 = close + 1
+    let after: Ddl = Ddl { b, at: rest_end }
+    let predicate: str = ""
+    if after.is_word("WHERE") {
+        let w: Token = after.take()
+        let p_at: u64 = tok_after(w)
+        let p_end: u64 = sql_extent(b, p_at)?.end
+        if p_at >= p_end { fail Error.Sql { at: p_at } }
+        predicate = raw_text(b, Token { kind: TK_IDENT, off: p_at, len: p_end - p_at }).trim()
+        if predicate.len == 0 { fail Error.Sql { at: p_at } }
+        rest_end = p_end
+    }
+    ddl_finish(b, rest_end)?
+    if predicate.len > 0 {
+        let _ = bind_partial_expr(table, predicate)?
+    }
+    let prefix: str = if unique { "CREATE UNIQUE INDEX " } else { "CREATE INDEX " }
+    let canonical: str = ddl_canonical(prefix, raw_text(b, q.name), b[after_name..rest_end])?
+    DbIndex {
+        name, table: table.name.clone(), root: 0, unique,
+        layout: IndexLayout { arity: keys.len(), keys }, sql: canonical, predicate,
+    }
+}
+
+/// The object name a CREATE [UNIQUE] TABLE|INDEX or DROP TABLE|INDEX statement acts on.
+/// IF NOT EXISTS and IF EXISTS are accepted, and any schema qualifier is returned past.
+/// Rejects DROP TABLE targeting sqlite_master/sqlite_schema (unqualified, main, or temp)
+/// or sqlite_temp_master/sqlite_temp_schema (unqualified or temp).
+priv fn ddl_name(sql: str) -> str fails { Error } {
+    let b: [u8] = sql
+    if sql.len() == 0 { fail Error.Sql { at: 0 } }
+    if sql.len() > MAX_SQL_BYTES { fail Error.Unsupported }
+    let d: Ddl = Ddl { b, at: 0 }
+    let verb: Token = d.peek()
+    if tok_is(b, verb, "CREATE") {
+        d.take()
+        if d.is_word("TEMP") || d.is_word("TEMPORARY") {
+            d.take()
+            if d.is_word("INDEX") { fail Error.Sql { at: d.peek().off } }
+        }
+        let kind: bool = false
+        if d.accept("UNIQUE") {
+            d.expect("INDEX")?
+            kind = true
+        } else if d.is_word("TABLE") || d.is_word("INDEX") {
+            if d.is_word("INDEX") { kind = true }
+            d.take()
+        } else {
+            fail Error.Unsupported
+        }
+        ddl_if_clause(mut d, true)?
+        let q: DdlName = ddl_qualified(mut d)?
+        let name: str = span_text(b, q.name)
+        let after: Token = d.peek()
+        if kind {
+            if !tok_is(b, after, "ON") { fail Error.Sql { at: after.off } }
+        } else if !tok_punct(b, after, '(') && !tok_is(b, after, "AS") {
+            fail Error.Sql { at: after.off }
+        }
+        return name
+    }
+    if tok_is(b, verb, "DROP") {
+        d.take()
+        let is_table: bool = d.is_word("TABLE")
+        if !is_table && !d.is_word("INDEX") { fail Error.Unsupported }
+        d.take()
+        ddl_if_clause(mut d, false)?
+        let q: DdlName = ddl_qualified(mut d)?
+        ddl_finish(b, d.at)?
+        let name: str = span_text(b, q.name)
+        if is_table {
+            let schema: Option<str> = match q.schema {
+                .Some(s) => .Some(span_text(b, s)),
+                .None => .None,
+            }
+            let is_main: bool = match schema { .None => true, .Some(s) => name_eq(s, "main") }
+            let is_temp: bool = match schema { .None => true, .Some(s) => name_eq(s, "temp") }
+            if ((is_main || is_temp) && (name_eq(name, "sqlite_master") || name_eq(name, "sqlite_schema"))) ||
+                (is_temp && (name_eq(name, "sqlite_temp_master") || name_eq(name, "sqlite_temp_schema"))) {
+                fail Error.Sql { at: q.name.off }
+            }
+        }
+        return name
+    }
+    fail Error.Unsupported
+}

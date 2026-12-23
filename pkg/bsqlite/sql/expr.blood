@@ -1,0 +1,858 @@
+/// `bsqlite` SQL date-arity and expression/subquery-row parsing.
+namespace bsqlite;
+
+priv fn date_arity(f: DateFn, n: u64) -> bool {
+    match f {
+        .Date | .Time | .Datetime | .JulianDay | .UnixEpoch => n >= 0,
+        .Strftime => n >= 1,
+        .Timediff => n == 2,
+        .CurrentDate | .CurrentTime | .CurrentTimestamp => n == 0,
+    }
+}
+
+priv fn json_of(name: str) -> Option<JsonFn> {
+    if name_eq(name, "json") { return .Some(.Json) }
+    if name_eq(name, "json_valid") { return .Some(.JsonValid) }
+    if name_eq(name, "json_type") { return .Some(.JsonType) }
+    if name_eq(name, "json_extract") { return .Some(.JsonExtract) }
+    if name_eq(name, "json_array") { return .Some(.JsonArray) }
+    if name_eq(name, "json_object") { return .Some(.JsonObject) }
+    if name_eq(name, "json_array_length") { return .Some(.JsonArrayLength) }
+    if name_eq(name, "json_quote") { return .Some(.JsonQuote) }
+    if name_eq(name, "json_set") { return .Some(.JsonSet) }
+    if name_eq(name, "json_insert") { return .Some(.JsonInsert) }
+    if name_eq(name, "json_replace") { return .Some(.JsonReplace) }
+    if name_eq(name, "json_remove") { return .Some(.JsonRemove) }
+    if name_eq(name, "json_patch") { return .Some(.JsonPatch) }
+    if name_eq(name, "json_error_position") { return .Some(.JsonErrorPosition) }
+    .None
+}
+
+priv fn json_arity(f: JsonFn, n: u64) -> bool {
+    match f {
+        .Json | .JsonQuote => n == 1,
+        .JsonValid => n >= 1 && n <= 2,
+        .JsonType | .JsonArrayLength => n >= 1 && n <= 2,
+        .JsonExtract => n >= 2,
+        .JsonArray => true,
+        .JsonObject => n % 2 == 0,
+        .JsonSet | .JsonInsert | .JsonReplace => n >= 1 && n % 2 == 1,
+        .JsonRemove => n >= 1,
+        .JsonPatch => n == 2,
+        .JsonErrorPosition => n == 1,
+    }
+}
+
+priv fn math_of(name: str) -> Option<MathFn> {
+    if name_eq(name, "acos") { return .Some(.Acos) }
+    if name_eq(name, "acosh") { return .Some(.Acosh) }
+    if name_eq(name, "asin") { return .Some(.Asin) }
+    if name_eq(name, "asinh") { return .Some(.Asinh) }
+    if name_eq(name, "atan") { return .Some(.Atan) }
+    if name_eq(name, "atan2") { return .Some(.Atan2) }
+    if name_eq(name, "atanh") { return .Some(.Atanh) }
+    if name_eq(name, "ceil") || name_eq(name, "ceiling") { return .Some(.Ceil) }
+    if name_eq(name, "cos") { return .Some(.Cos) }
+    if name_eq(name, "cosh") { return .Some(.Cosh) }
+    if name_eq(name, "degrees") { return .Some(.Degrees) }
+    if name_eq(name, "exp") { return .Some(.Exp) }
+    if name_eq(name, "floor") { return .Some(.Floor) }
+    if name_eq(name, "ln") { return .Some(.Ln) }
+    if name_eq(name, "log") { return .Some(.Log) }
+    if name_eq(name, "log10") { return .Some(.Log10) }
+    if name_eq(name, "log2") { return .Some(.Log2) }
+    if name_eq(name, "mod") { return .Some(.Mod) }
+    if name_eq(name, "pi") { return .Some(.Pi) }
+    if name_eq(name, "pow") || name_eq(name, "power") { return .Some(.Pow) }
+    if name_eq(name, "radians") { return .Some(.Radians) }
+    if name_eq(name, "sin") { return .Some(.Sin) }
+    if name_eq(name, "sinh") { return .Some(.Sinh) }
+    if name_eq(name, "sqrt") { return .Some(.Sqrt) }
+    if name_eq(name, "tan") { return .Some(.Tan) }
+    if name_eq(name, "tanh") { return .Some(.Tanh) }
+    if name_eq(name, "trunc") { return .Some(.Trunc) }
+    .None
+}
+
+priv fn math_arity(f: MathFn, n: u64) -> bool {
+    match f {
+        .Atan2 | .Mod | .Pow => n == 2,
+        .Log => n == 1 || n == 2,
+        .Pi => n == 0,
+        _ => n == 1,
+    }
+}
+
+priv fn parse_call(mut p: Parser, mut q: Query, name: str) -> ExprId fails { Error } {
+    let at: u64 = p.peek().off
+    p.expect_punct('(')?
+    if p.syntax == .StoredRead && !name_eq(name, "cast") {
+        // CREATE VIEW checks grammar, not function existence or arity.
+        // This syntax-only arena is discarded and never executed.
+        if p.punct('*') { p.pos += 1; p.expect_punct(')')? }
+        else {
+            let _ = p.consume("DISTINCT") || p.consume("ALL")
+            let _ = arguments(mut p, mut q)?
+        }
+        if p.consume("FILTER") {
+            p.expect_punct('(')?
+            p.expect("WHERE")?
+            let _ = parse_expr(mut p, mut q, 0)?
+            p.expect_punct(')')?
+        }
+        if is_over_clause(p) {
+            let _ = parse_over(mut p, mut q)?
+        }
+        return push_node(mut q, .Lit(.Null))
+    }
+    if name_eq(name, "string_agg") { return parse_aggregate(mut p, mut q, .Concat, true)? }
+    if name_eq(name, "json_group_array") || name_eq(name, "json_group_object") {
+        let two: bool = name_eq(name, "json_group_object")
+        let id: ExprId = parse_aggregate(mut p, mut q, if two { .Concat } else { .Sum }, two)?
+        q.has_ordered_agg = true
+        return id
+    }
+    if aggregate_of(name) is .Some(func) { return parse_aggregate(mut p, mut q, func, false)? }
+    if win_fn_of(name) is .Some(wf) { return parse_builtin_window(mut p, mut q, wf, at)? }
+    if name_eq(name, "cast") {
+        let e: ExprId = parse_expr(mut p, mut q, 0)?
+        p.expect("AS")?
+        let decl: str = parse_type_name(mut p)?
+        p.expect_punct(')')?
+        if is_over_clause(p) { fail Error.Sql { at: p.peek().off } }
+        return scalar_call(mut q, Scalar.Cast(affinity_of(decl)), [e])
+    }
+    let args: Vec<ExprId> = arguments(mut p, mut q)?
+    let scalar_id: ExprId = parse_scalar_call(mut p, mut q, name, at, move args)?
+    if is_over_clause(p) { fail Error.Sql { at: p.peek().off } }
+    scalar_id
+}
+
+priv fn parse_scalar_call(mut _p: Parser, mut q: Query, name: str, at: u64, move args: Vec<ExprId>) -> ExprId fails { Error } {
+    let n: u64 = args.len()
+    if name_eq(name, "coalesce") && n >= 2 { return scalar_call(mut q, .Coalesce, move args) }
+    if name_eq(name, "ifnull") && n == 2 { return scalar_call(mut q, .Coalesce, move args) }
+    if name_eq(name, "nullif") && n == 2 { return scalar_call(mut q, .NullIf, move args) }
+    if name_eq(name, "iif") || name_eq(name, "if") {
+        if n < 2 { fail Error.Sql { at } }
+        if n % 2 == 0 { args.push(push_node(mut q, ExprKind.Lit(Val.Null))) }
+        return scalar_call(mut q, .If, move args)
+    }
+    if name_eq(name, "char") { return scalar_call(mut q, .Char, move args) }
+    if n == 1 {
+        if name_eq(name, "length") { return scalar_call(mut q, .Length, move args) }
+        if name_eq(name, "octet_length") { return scalar_call(mut q, .Octets, move args) }
+        if name_eq(name, "typeof") { return scalar_call(mut q, .TypeOf, move args) }
+        if name_eq(name, "abs") { return scalar_call(mut q, .Abs, move args) }
+        if name_eq(name, "upper") { return scalar_call(mut q, .Upper, move args) }
+        if name_eq(name, "lower") { return scalar_call(mut q, .Lower, move args) }
+        if name_eq(name, "hex") { return scalar_call(mut q, .Hex, move args) }
+    }
+    if core_of(name) is .Some(f) {
+        if !core_arity(f, n) { fail Error.Sql { at } }
+        if f is .Likelihood {
+            let prob: ExprNode = q.exprs[args[1].raw]
+            let ok: bool = prob.collate is .None && prob.kind is .Lit(.Real(r)) &&
+                r >= 0.0 && r <= 1.0 && r.to_bits() != std.f64.SIGN
+            if !ok { fail Error.Sql { at } }
+        }
+        return scalar_call(mut q, .Core(f), move args)
+    }
+    if date_of(name) is .Some(f) {
+        if !date_arity(f, n) { fail Error.Sql { at } }
+        return scalar_call(mut q, .Date(f), move args)
+    }
+    if json_of(name) is .Some(f) {
+        if !json_arity(f, n) { fail Error.Sql { at } }
+        return scalar_call(mut q, .Json(f), move args)
+    }
+    if math_of(name) is .Some(f) {
+        if !math_arity(f, n) { fail Error.Sql { at } }
+        return scalar_call(mut q, .Math(f), move args)
+    }
+    if n != 1 { fail Error.Sql { at } }
+    fail Error.Unsupported
+}
+
+/// An unquoted expression head is not always a name. In particular,
+/// keywords before `.*` don't go through the single-column parser.
+priv fn stored_reference(b: [u8], t: Token, call: bool) fails { Error } {
+    if ddl_word_in(b, t, DDL_NAME_WORDS) || (tok_is(b, t, "CAST") && !call) || tok_is(b, t, "RAISE") {
+        fail Error.Sql { at: t.off }
+    }
+    if tok_is(b, t, "CURRENT_DATE") || tok_is(b, t, "CURRENT_TIME") || tok_is(b, t, "CURRENT_TIMESTAMP") {
+        fail Error.Unsupported
+    }
+}
+
+priv fn parse_primary(mut p: Parser, mut q: Query) -> ExprId fails { Error } {
+    let t: Token = p.take()
+    if is_param_sigil(p.b, t) {
+        let id = parse_operand(mut p, mut q, t)?
+        p.parameter_uses += 1
+        q.parameter = .Some(id)
+        return id
+    }
+    let b: [u8] = p.b
+    if t.kind == TK_NUM { return parse_number(mut q, b, t)? }
+    if t.kind == TK_STR {
+        let v: Val = push_lit_bytes(mut q.lits, span_text(b, t))?
+        return push_node(mut q, ExprKind.Lit(v))
+    }
+    if t.kind == TK_BLOB {
+        let v: Val = decode_blob(mut q.lits, span_text(b, t), t.off)?
+        return push_node(mut q, ExprKind.Lit(v))
+    }
+    if t.kind == TK_PUNCT {
+        if tok_punct(b, t, '(') {
+            if p.word("SELECT") || p.word("WITH") || p.word("VALUES") { return parse_nested(mut p, mut q, .ScalarValue)? }
+            let inner: ExprId = parse_expr(mut p, mut q, 0)?
+            p.expect_punct(')')?
+            return inner
+        }
+        if tok_punct(b, t, '-') {
+            let nt: Token = p.peek()
+            if nt.kind == TK_NUM {
+                match neg_int_min(b, nt) {
+                    .Some(v) => {
+                        p.pos += 1
+                        return push_node(mut q, ExprKind.Lit(Val.Int(v)))
+                    }
+                    .None => ()
+                }
+            }
+            let inner: ExprId = parse_expr(mut p, mut q, 11)?
+            if is_negated_hex_min(q, inner) { fail Error.Sql { at: t.off } }
+            if q.exprs[inner.raw].collate is .None && q.exprs[inner.raw].kind is .Lit(v) && v is .Int(i) && i != std.i64.MIN {
+                return push_node(mut q, ExprKind.Lit(Val.Int(0 - i)))
+            }
+            return push_node(mut q, ExprKind.Neg(inner))
+        }
+        if tok_punct(b, t, '~') {
+            let e: ExprId = parse_expr(mut p, mut q, 11)?
+            return scalar_call(mut q, Scalar.BitNot, [e])
+        }
+        if tok_punct(b, t, '+') {
+            let e: ExprId = parse_expr(mut p, mut q, 11)?
+            return push_node(mut q, ExprKind.Positive(e))
+        }
+        fail Error.Sql { at: t.off }
+    }
+    if !is_ident_token(t) { fail Error.Sql { at: t.off } }
+    if tok_is(b, t, "NULL") { return push_node(mut q, ExprKind.Lit(Val.Null)) }
+    if tok_is(b, t, "NOT") {
+        let inner: ExprId = parse_expr(mut p, mut q, 3)?
+        return push_node(mut q, ExprKind.Not(inner))
+    }
+    if tok_is(b, t, "CURRENT_DATE") { return scalar_call(mut q, Scalar.Date(.CurrentDate), []) }
+    if tok_is(b, t, "CURRENT_TIME") { return scalar_call(mut q, Scalar.Date(.CurrentTime), []) }
+    if tok_is(b, t, "CURRENT_TIMESTAMP") { return scalar_call(mut q, Scalar.Date(.CurrentTimestamp), []) }
+    if tok_is(b, t, "CASE") { return parse_case(mut p, mut q)? }
+    if tok_is(b, t, "EXISTS") {
+        p.expect_punct('(')?
+        return parse_nested(mut p, mut q, .Exists)?
+    }
+    if p.syntax != .Direct { stored_reference(b, t, p.punct('('))? }
+    let name: str = span_text(b, t)
+    if p.punct('.') {
+        p.pos += 1
+        let second: str = p.ident()?
+        if p.punct('.') {
+            p.pos += 1
+            let third: str = p.ident()?
+            if !name_eq(name, "main") { fail Error.NotFound }
+            let qualifier: StrSpan = intern(mut q, second)
+            let span: StrSpan = intern(mut q, third)
+            let e: ExprId = push_node(mut q, ExprKind.Name(span))
+            q.exprs[e.raw].qualifier = .Some(qualifier)
+            q.exprs[e.raw].in_main = true
+            if p.syntax == .Track {
+                remember_token(mut q, p, .Qualifier(e), p.toks[p.pos - 3])?
+                remember_token(mut q, p, .Field(e), p.toks[p.pos - 1])?
+            }
+            return e
+        }
+        let qualifier: StrSpan = intern(mut q, name)
+        let span: StrSpan = intern(mut q, second)
+        let e: ExprId = push_node(mut q, ExprKind.Name(span))
+        q.exprs[e.raw].qualifier = .Some(qualifier)
+        if p.syntax == .Track {
+            remember_token(mut q, p, .Qualifier(e), t)?
+            remember_token(mut q, p, .Field(e), p.toks[p.pos - 1])?
+        }
+        return e
+    }
+    if p.punct('(') {
+        if t.kind == TK_QUOTED && name_eq(name, "cast") { fail Error.Unsupported }
+        return parse_call(mut p, mut q, name)?
+    }
+    let span: StrSpan = intern(mut q, name)
+    let e = push_node(mut q, ExprKind.Name(span))
+    if t.kind == TK_QUOTED { q.exprs[e.raw].hint |= EXPR_HINT_QUOTED }
+    if p.syntax == .Track { remember_token(mut q, p, .Field(e), t)? }
+    e
+}
+
+/// Returns extra wrapping '(' count when IN (...) directly encloses a single
+/// SELECT/WITH/VALUES query (e.g. `x IN ((SELECT ...))`), or None for an expression list.
+priv fn in_subquery_parens(p: Parser) -> Option<u64> fails { Error } {
+    let extra: u64 = 0
+    while tok_punct(p.b, p.peek_at(extra), '(') {
+        extra += 1
+        if p.depth.to_u64() + extra >= MAX_EXPR_DEPTH.to_u64() { fail Error.Unsupported }
+    }
+    if !p.word_at(extra, "SELECT") && !p.word_at(extra, "WITH") && !p.word_at(extra, "VALUES") {
+        return .None
+    }
+    if extra == 0 { return .Some(0) }
+    let idx: u64 = p.pos + extra
+    let depth: u64 = 0
+    while idx < p.toks.len() {
+        let t: Token = p.toks[idx]
+        if tok_punct(p.b, t, '(') { depth += 1 }
+        else if tok_punct(p.b, t, ')') {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        idx += 1
+    }
+    for k in 0..(extra + 1) {
+        if idx + k >= p.toks.len() || !tok_punct(p.b, p.toks[idx + k], ')') {
+            return .None
+        }
+    }
+    .Some(extra)
+}
+
+priv fn parse_in(mut p: Parser, mut q: Query, operand: ExprId, negated: bool) -> ExprId fails { Error } {
+    if !p.punct('(') {
+        let (sql, base, _) = parse_bare_in_table(mut p)?
+        return push_subquery(mut q, move sql, base, SubqueryKind.Membership(operand, negated), [], p.seen_with)
+    }
+    p.pos += 1
+    if in_subquery_parens(p)? is .Some(extra) {
+        p.pos += extra
+        let e: ExprId = parse_nested(mut p, mut q, SubqueryKind.Membership(operand, negated))?
+        for _ in 0..extra { p.expect_punct(')')? }
+        return e
+    }
+    let args: Vec<ExprId> = arguments(mut p, mut q)?
+    let first: u32 = q.args.len().to_u32()
+    let count: u32 = args.len().to_u32()
+    q.args.append_move(move args)
+    push_node(mut q, ExprKind.InList(InList { operand, first, count, negated }))
+}
+
+priv fn paren_followed_by_word(b: [u8], toks: [Token], open_idx: u64, word: str) -> bool {
+    match find_matching_rparen(b, toks, open_idx) {
+        .Some(close) => close + 1 < toks.len && tok_is(b, toks[close + 1], word),
+        .None => false,
+    }
+}
+
+priv fn find_matching_rparen(b: [u8], toks: [Token], open_idx: u64) -> Option<u64> {
+    if open_idx >= toks.len || !tok_punct(b, toks[open_idx], '(') { return .None }
+    let depth: u64 = 0
+    let i: u64 = open_idx
+    while i < toks.len {
+        let t: Token = toks[i]
+        if tok_punct(b, t, '(') { depth += 1 }
+        else if tok_punct(b, t, ')') {
+            if depth == 1 { return .Some(i) }
+            depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// If `toks[start]` starts a parenthesized row value `(e1, e2, ...)` (possibly
+/// wrapped in redundant matching outer parens like `((e1, e2))`), return the
+/// count of redundant outer paren pairs. Pure token lookahead, no side effects.
+priv fn paren_row_unwrap(b: [u8], toks: [Token], start: u64) -> Option<u64> {
+    let extra: u64 = 0
+    let cur: u64 = start
+    while extra < MAX_EXPR_DEPTH.to_u64() {
+        let .Some(close) = find_matching_rparen(b, toks, cur) else { return .None }
+        if cur + 1 >= close { return .None }
+        let inner: Token = toks[cur + 1]
+        if inner.kind == TK_IDENT &&
+            (tok_is(b, inner, "SELECT") || tok_is(b, inner, "WITH") || tok_is(b, inner, "VALUES")) {
+            return .None
+        }
+        if tok_punct(b, inner, '(') {
+            if find_matching_rparen(b, toks, cur + 1) == .Some(close - 1) {
+                cur += 1
+                extra += 1
+                continue
+            }
+        }
+        let depth: u64 = 0
+        let i: u64 = cur + 1
+        while i < close {
+            let t: Token = toks[i]
+            if tok_punct(b, t, '(') { depth += 1 }
+            else if tok_punct(b, t, ')') {
+                if depth == 0 { return .None }
+                depth -= 1
+            } else if depth == 0 && tok_punct(b, t, ',') {
+                return .Some(extra)
+            }
+            i += 1
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn is_select_proj_end(b: [u8], t: Token) -> bool {
+    if t.kind != TK_IDENT { return false }
+    tok_is(b, t, "FROM") || tok_is(b, t, "WHERE") || tok_is(b, t, "GROUP") ||
+    tok_is(b, t, "HAVING") || tok_is(b, t, "ORDER") || tok_is(b, t, "LIMIT") ||
+    tok_is(b, t, "UNION") || tok_is(b, t, "INTERSECT") || tok_is(b, t, "EXCEPT") ||
+    tok_is(b, t, "WINDOW")
+}
+
+priv const SUB_NONE: u8 = 0
+priv const SUB_ONE: u8 = 1
+priv const SUB_STAR_WHERE: u8 = 2
+priv const SUB_STAR: u8 = 3
+priv const SUB_MULTI: u8 = 4
+
+/// Classify a subquery body `toks[start..close]`: `SUB_NONE` = not a subquery,
+/// `SUB_ONE` = definitely 1-column (no comma or wildcard `*`),
+/// `SUB_STAR_WHERE` = wildcard `*` with `WHERE`,
+/// `SUB_STAR` = unguarded wildcard `*`, `SUB_MULTI` = definitely multi-column.
+priv fn subquery_multi_at(b: [u8], toks: [Token], start: u64, close: u64) -> u8 {
+    let i: u64 = start
+    if i < close && tok_is(b, toks[i], "WITH") {
+        i += 1
+        if i < close && tok_is(b, toks[i], "RECURSIVE") { i += 1 }
+        loop {
+            if i >= close || !is_ident_token(toks[i]) { return SUB_ONE }
+            i += 1
+            if i < close && tok_punct(b, toks[i], '(') {
+                let .Some(c) = find_matching_rparen(b, toks, i) else { return SUB_ONE }
+                i = c + 1
+            }
+            if i >= close || !tok_is(b, toks[i], "AS") { return SUB_ONE }
+            i += 1
+            if i < close && tok_is(b, toks[i], "NOT") { i += 1 }
+            if i < close && tok_is(b, toks[i], "MATERIALIZED") { i += 1 }
+            let .Some(body_end) = find_matching_rparen(b, toks, i) else { return SUB_ONE }
+            i = body_end + 1
+            if i < close && tok_punct(b, toks[i], ',') { i += 1 } else { break }
+        }
+    }
+    if i >= close { return SUB_NONE }
+    if tok_is(b, toks[i], "VALUES") {
+        i += 1
+        let .Some(vc) = find_matching_rparen(b, toks, i) else { return SUB_ONE }
+        let depth: u64 = 0
+        let k: u64 = i + 1
+        while k < vc {
+            if tok_punct(b, toks[k], '(') { depth += 1 }
+            else if tok_punct(b, toks[k], ')') {
+                if depth == 0 { break }
+                depth -= 1
+            } else if depth == 0 && tok_punct(b, toks[k], ',') { return SUB_MULTI }
+            k += 1
+        }
+        return SUB_ONE
+    }
+    if !tok_is(b, toks[i], "SELECT") { return SUB_NONE }
+    i += 1
+    if i < close && (tok_is(b, toks[i], "DISTINCT") || tok_is(b, toks[i], "ALL")) { i += 1 }
+    let proj_start: u64 = i
+    let depth: u64 = 0
+    let saw_star: bool = false
+    while i < close {
+        let t: Token = toks[i]
+        if tok_punct(b, t, '(') { depth += 1 }
+        else if tok_punct(b, t, ')') {
+            if depth == 0 { break }
+            depth -= 1
+        } else if depth == 0 {
+            if tok_punct(b, t, ',') { return SUB_MULTI }
+            // Only a bare leading `*` or `qual.*` is a wildcard, never binary multiply.
+            if tok_punct(b, t, '*') && (i == proj_start || tok_punct(b, toks[i - 1], '.')) {
+                saw_star = true
+            }
+            if is_select_proj_end(b, t) { break }
+        }
+        i += 1
+    }
+    if !saw_star { return SUB_ONE }
+    while i < close {
+        let t: Token = toks[i]
+        if tok_punct(b, t, '(') { depth += 1 }
+        else if tok_punct(b, t, ')') {
+            if depth == 0 { break }
+            depth -= 1
+        } else if depth == 0 && tok_is(b, t, "WHERE") {
+            return SUB_STAR_WHERE
+        }
+        i += 1
+    }
+    SUB_STAR
+}
+
+priv fn cmp_op_prec(op: u8) -> u8 {
+    if op == CMP_IS || op == CMP_IS_NOT || op == ROW_OP_BETWEEN { 4 }
+    else { unprec(op) }
+}
+
+priv fn token_tighter_than(b: [u8], t: Token, op_prec: u8) -> bool {
+    if t.kind == TK_END { return false }
+    if tok_is(b, t, "COLLATE") { return true }
+    let op: u8 = punct_op(b, t)
+    op != 0 && unprec(op) > op_prec
+}
+
+priv fn reject_tighter_rhs(p: Parser, op_prec: u8) fails { Error } {
+    let t: Token = p.peek()
+    if token_tighter_than(p.b, t, op_prec) { fail Error.Sql { at: t.off } }
+}
+
+@derive(Copy)
+priv struct ParenSubInfo { priv multi: u8, priv extra: u64, priv after: u64 }
+
+priv fn paren_subquery_info(b: [u8], toks: [Token], start: u64) -> ParenSubInfo {
+    let .Some(outer_close) = find_matching_rparen(b, toks, start) else {
+        return ParenSubInfo { multi: 0, extra: 0, after: start }
+    }
+    let extra: u64 = 0
+    let cur: u64 = start
+    let close: u64 = outer_close
+    while extra < MAX_EXPR_DEPTH.to_u64() {
+        if cur + 1 >= close { return ParenSubInfo { multi: 0, extra: 0, after: start } }
+        let inner: Token = toks[cur + 1]
+        if inner.kind == TK_IDENT &&
+            (tok_is(b, inner, "SELECT") || tok_is(b, inner, "WITH") || tok_is(b, inner, "VALUES")) {
+            let m: u8 = subquery_multi_at(b, toks, cur + 1, close)
+            return ParenSubInfo { multi: m, extra, after: outer_close + 1 }
+        }
+        if tok_punct(b, inner, '(') && find_matching_rparen(b, toks, cur + 1) == .Some(close - 1) {
+            cur += 1
+            close -= 1
+            extra += 1
+            continue
+        }
+        return ParenSubInfo { multi: 0, extra: 0, after: start }
+    }
+    ParenSubInfo { multi: 0, extra: 0, after: start }
+}
+
+priv fn parse_row_tuple(mut p: Parser, mut q: Query) -> Vec<ExprId> fails { Error } {
+    let at: u64 = p.peek().off
+    let .Some(extra) = paren_row_unwrap(p.b, p.toks.view_of(), p.pos) else { fail Error.Sql { at } }
+    if p.depth.to_u64() + extra + 1 >= MAX_EXPR_DEPTH.to_u64() { fail Error.Unsupported }
+    p.depth += (extra + 1).to_u32()
+    p.pos += extra + 1
+    let elems: Vec<ExprId> = arguments(mut p, mut q)?
+    for _ in 0..extra { p.expect_punct(')')? }
+    p.depth -= (extra + 1).to_u32()
+    if elems.len() < 2 { fail Error.Sql { at } }
+    elems
+}
+
+priv struct RawSub { priv sql: str, priv base: Option<u64>, priv uses: Vec<SlotUse>, priv at: u32, priv after_with: bool }
+
+priv fn parse_raw_sub(mut p: Parser, extra: u64) -> RawSub fails { Error } {
+    let at: u32 = p.peek().off.to_u32()
+    if p.depth.to_u64() + extra >= MAX_EXPR_DEPTH.to_u64() { fail Error.Unsupported }
+    p.pos += extra + 1
+    let base: Option<u64> = fragment_base(p, p.peek().off)
+    let after_with: bool = p.seen_with
+    let sql: str = p.nested()?
+    let uses: Vec<SlotUse> = []
+    if p.slots is .Some(src) {
+        for use in src.uses { uses.push(use) }
+    }
+    for _ in 0..extra { p.expect_punct(')')? }
+    RawSub { sql, base, uses, at, after_with }
+}
+
+@derive(Copy)
+priv struct RowSubSpec {
+    priv first: u32 = 0,
+    priv count: u32 = 0,
+    priv op: u8 = 0,
+    priv negated: bool = false,
+    priv swapped: bool = false,
+    priv pair: u8 = 0,
+    priv arms: u32 = 0,
+}
+
+priv fn push_row_sub(mut q: Query, move raw: RawSub, first_probe: ExprId, spec: RowSubSpec) -> ExprId {
+    let target: ExprId = push_subquery(mut q, move raw.sql, raw.base, SubqueryKind.Membership(first_probe, spec.negated), move raw.uses, raw.after_with)
+    let i: u64 = q.subqueries.len() - 1
+    q.subqueries[i].row_first = spec.first
+    q.subqueries[i].row_count = spec.count
+    q.subqueries[i].row_op = spec.op
+    q.subqueries[i].row_swapped = spec.swapped
+    q.subqueries[i].row_pair = spec.pair
+    q.subqueries[i].row_arms = spec.arms
+    q.subqueries[i].row_at = raw.at
+    target
+}
+
+priv fn parse_bare_in_table(mut p: Parser) -> (str, Option<u64>, u32) fails { Error } {
+    let first: Token = p.peek()
+    let name: str = p.ident()?
+    if first.kind == TK_IDENT && ddl_word_in(p.b, first, DDL_NAME_WORDS) { fail Error.Sql { at: first.off } }
+    let last: Token = first
+    if p.punct('.') {
+        if !name_eq(name, "main") { fail Error.Unsupported }
+        p.pos += 1
+        last = p.peek()
+        let _ = p.ident()?
+        if last.kind == TK_IDENT && ddl_word_in(p.b, last, DDL_NAME_WORDS) { fail Error.Sql { at: last.off } }
+    }
+    if p.punct('(') { fail Error.Unsupported }
+    let raw: str = raw_text(p.b, Token { kind: TK_IDENT, off: first.off, len: tok_after(last) - first.off })
+    let base: Option<u64> = if p.syntax == .Track {
+        match fragment_base(p, first.off) {
+            .Some(b) => if b >= 14 { .Some(b - 14) } else { fail Error.Corrupt },
+            .None => .None,
+        }
+    } else { .None }
+    ("SELECT * FROM $raw", base, first.off.to_u32())
+}
+
+priv fn parse_row_cmp_rhs(mut p: Parser, mut q: Query, move lhs: Vec<ExprId>, op: u8) -> ExprId fails { Error } {
+    let w: u32 = lhs.len().to_u32()
+    let fp: ExprId = lhs[0]
+    let rat: u64 = p.peek().off
+    let op_prec: u8 = cmp_op_prec(op)
+    if paren_row_unwrap(p.b, p.toks.view_of(), p.pos) is .Some(_) {
+        let rhs: Vec<ExprId> = parse_row_tuple(mut p, mut q)?
+        if rhs.len() != w.to_u64() { fail Error.Sql { at: rat } }
+        reject_tighter_rhs(p, op_prec)?
+        let first: u32 = q.args.len().to_u32()
+        q.args.append_move(move lhs)
+        q.args.append_move(move rhs)
+        return push_row_test(mut q, fp, first, w, TestKind.RowListCmp(op))
+    }
+    let info: ParenSubInfo = paren_subquery_info(p.b, p.toks.view_of(), p.pos)
+    if info.multi != SUB_NONE {
+        let raw: RawSub = parse_raw_sub(mut p, info.extra)?
+        reject_tighter_rhs(p, op_prec)?
+        let first: u32 = q.args.len().to_u32()
+        q.args.append_move(move lhs)
+        return push_row_sub(mut q, move raw, fp, RowSubSpec { first, count: w, op })
+    }
+    fail Error.Sql { at: rat }
+}
+
+priv fn parse_row_in_rhs(mut p: Parser, mut q: Query, move lhs: Vec<ExprId>, negated: bool, at: u64) -> ExprId fails { Error } {
+    let w: u32 = lhs.len().to_u32()
+    let fp: ExprId = lhs[0]
+    if !p.punct('(') {
+        let (sql, base, _) = parse_bare_in_table(mut p)?
+        let first: u32 = q.args.len().to_u32()
+        q.args.append_move(move lhs)
+        return push_row_sub(mut q, RawSub { sql, base, uses: [], at: at.to_u32(), after_with: p.seen_with }, fp, RowSubSpec { first, count: w, negated })
+    }
+    p.pos += 1
+    if in_subquery_parens(p)? is .Some(extra) {
+        p.pos += extra
+        let base: Option<u64> = fragment_base(p, p.peek().off)
+        let after_with: bool = p.seen_with
+        let sql: str = p.nested()?
+        let uses: Vec<SlotUse> = []
+        if p.slots is .Some(src) {
+            for use in src.uses { uses.push(use) }
+        }
+        for _ in 0..extra { p.expect_punct(')')? }
+        let first: u32 = q.args.len().to_u32()
+        q.args.append_move(move lhs)
+        return push_row_sub(mut q, RawSub { sql, base, uses, at: at.to_u32(), after_with }, fp, RowSubSpec { first, count: w, negated })
+    }
+    if p.punct(')') {
+        p.pos += 1
+        let first: u32 = q.args.len().to_u32()
+        q.args.append_move(move lhs)
+        return push_row_test(mut q, fp, first, w, TestKind.RowListIn(negated, 0))
+    }
+    let all: Vec<ExprId> = lhs
+    let rows: u32 = 0
+    loop {
+        let item_at: u64 = p.peek().off
+        if paren_row_unwrap(p.b, p.toks.view_of(), p.pos) is .None { fail Error.Sql { at: item_at } }
+        let tup: Vec<ExprId> = parse_row_tuple(mut p, mut q)?
+        if tup.len() != w.to_u64() { fail Error.Sql { at: item_at } }
+        all.append_move(move tup)
+        rows += 1
+        if p.punct(',') { p.pos += 1 } else { break }
+    }
+    p.expect_punct(')')?
+    let first: u32 = q.args.len().to_u32()
+    q.args.append_move(move all)
+    // Keep rows == 1 as RowListIn so explicit COLLATE propagation matches SQLite
+    // (LHS-only, never RHS), while eval_row_set still compares 1-element IN with `=`.
+    push_row_test(mut q, fp, first, w, TestKind.RowListIn(negated, rows))
+}
+
+/// Classify a subquery lower bound of a row-value `BETWEEN`:
+/// definitely 1-column subqueries (or missing `AND` / non-row upper bounds) fail
+/// with `Error.Sql`; plausible multi-column bounds fail with `Error.Unsupported`.
+priv fn fail_row_between_sub_lo(p: Parser, lo_pos: u64, lo_info: ParenSubInfo) fails { Error } {
+    let lo_at: u64 = p.toks[lo_pos].off
+    if lo_info.multi < SUB_STAR_WHERE { fail Error.Sql { at: lo_at } }
+    let n: u64 = p.toks.len()
+    if lo_info.after >= n || !tok_is(p.b, p.toks[lo_info.after], "AND") {
+        let at: u64 = if lo_info.after < n { p.toks[lo_info.after].off } else { lo_at }
+        fail Error.Sql { at }
+    }
+    let hi_pos: u64 = lo_info.after + 1
+    if hi_pos >= n { fail Error.Sql { at: lo_at } }
+    if paren_row_unwrap(p.b, p.toks.view_of(), hi_pos) is .Some(_) {
+        fail Error.Unsupported
+    }
+    if paren_subquery_info(p.b, p.toks.view_of(), hi_pos).multi >= SUB_STAR_WHERE {
+        fail Error.Unsupported
+    }
+    fail Error.Sql { at: p.toks[hi_pos].off }
+}
+
+priv fn parse_row_expr(mut p: Parser, mut q: Query, min_prec: u8, at: u64) -> ExprId fails { Error } {
+    let lhs: Vec<ExprId> = parse_row_tuple(mut p, mut q)?
+    let w: u32 = lhs.len().to_u32()
+    let fp: ExprId = lhs[0]
+    if p.word("COLLATE") { fail Error.Sql { at: p.peek().off } }
+    if min_prec <= 4 {
+        if p.consume("IS") {
+            let negated: bool = p.consume("NOT")
+            if p.consume("DISTINCT") { p.expect("FROM")?; negated = !negated }
+            if p.word("NULL") { fail Error.Sql { at: p.peek().off } }
+            return parse_row_cmp_rhs(mut p, mut q, move lhs, if negated { CMP_IS_NOT } else { CMP_IS })?
+        }
+        let negated: bool = p.word("NOT") && (p.word_at(1, "IN") || p.word_at(1, "BETWEEN"))
+        if negated { p.pos += 1 }
+        if p.consume("IN") {
+            return parse_row_in_rhs(mut p, mut q, move lhs, negated, at)?
+        }
+        if p.consume("BETWEEN") {
+            let lo_at: u64 = p.peek().off
+            if paren_row_unwrap(p.b, p.toks.view_of(), p.pos) is .None {
+                let lo_info: ParenSubInfo = paren_subquery_info(p.b, p.toks.view_of(), p.pos)
+                if lo_info.multi != SUB_NONE { fail_row_between_sub_lo(p, p.pos, lo_info)? }
+                fail Error.Sql { at: lo_at }
+            }
+            let lo: Vec<ExprId> = parse_row_tuple(mut p, mut q)?
+            if lo.len() != w.to_u64() { fail Error.Sql { at: lo_at } }
+            reject_tighter_rhs(p, 4)?
+            p.expect("AND")?
+            let hi_at: u64 = p.peek().off
+            if paren_row_unwrap(p.b, p.toks.view_of(), p.pos) is .None {
+                if paren_subquery_info(p.b, p.toks.view_of(), p.pos).multi >= SUB_STAR_WHERE { fail Error.Unsupported }
+                fail Error.Sql { at: hi_at }
+            }
+            let hi: Vec<ExprId> = parse_row_tuple(mut p, mut q)?
+            if hi.len() != w.to_u64() { fail Error.Sql { at: hi_at } }
+            reject_tighter_rhs(p, 4)?
+            let first: u32 = q.args.len().to_u32()
+            q.args.append_move(move lhs)
+            q.args.append_move(move lo)
+            q.args.append_move(move hi)
+            return push_row_test(mut q, fp, first, w, TestKind.RowListBetween(negated))
+        }
+    }
+    let op: u8 = punct_op(p.b, p.peek())
+    if op >= CMP_EQ && op <= CMP_GE && unprec(op) >= min_prec {
+        p.pos += 1
+        return parse_row_cmp_rhs(mut p, mut q, move lhs, op)?
+    }
+    fail Error.Sql { at }
+}
+
+priv fn try_parse_subquery_row_expr(mut p: Parser, mut q: Query, min_prec: u8) -> Option<ExprId> fails { Error } {
+    let info: ParenSubInfo = paren_subquery_info(p.b, p.toks.view_of(), p.pos)
+    if info.multi == 0 { return .None }
+    let n: u64 = p.toks.len()
+    let after: u64 = info.after
+    if after >= n { return .None }
+    let t: Token = p.toks[after]
+    if min_prec <= 4 && tok_is(p.b, t, "IS") {
+        let neg: bool = false
+        let rp: u64 = after + 1
+        if rp < n && tok_is(p.b, p.toks[rp], "NOT") { neg = true; rp += 1 }
+        if rp < n && tok_is(p.b, p.toks[rp], "DISTINCT") {
+            rp += 1
+            if rp >= n || !tok_is(p.b, p.toks[rp], "FROM") { return .None }
+            rp += 1
+            neg = !neg
+        }
+        if rp >= n || tok_is(p.b, p.toks[rp], "NULL") { return .None }
+        let op: u8 = if neg { CMP_IS_NOT } else { CMP_IS }
+        return finish_subquery_row_cmp(mut p, mut q, info, op, rp)?
+    }
+    let op: u8 = punct_op(p.b, t)
+    if op >= CMP_EQ && op <= CMP_GE && unprec(op) >= min_prec {
+        return finish_subquery_row_cmp(mut p, mut q, info, op, after + 1)?
+    }
+    if min_prec <= 4 {
+        let neg: bool = tok_is(p.b, t, "NOT")
+        let kw_pos: u64 = if neg { after + 1 } else { after }
+        if kw_pos >= n { return .None }
+        let kw: Token = p.toks[kw_pos]
+        if info.multi >= SUB_STAR && tok_is(p.b, kw, "IN") {
+            let rp: u64 = kw_pos + 1
+            if rp >= n { return .None }
+            let rinfo: ParenSubInfo = paren_subquery_info(p.b, p.toks.view_of(), rp)
+            if rinfo.multi != SUB_NONE {
+                if info.multi == SUB_MULTI || rinfo.multi >= SUB_STAR {
+                    let lraw: RawSub = parse_raw_sub(mut p, info.extra)?
+                    p.pos = rp
+                    let rraw: RawSub = parse_raw_sub(mut p, rinfo.extra)?
+                    let d1: ExprId = push_node(mut q, ExprKind.Lit(Val.Null))
+                    let ltarget: ExprId = push_row_sub(mut q, move lraw, d1, RowSubSpec { pair: 1 })
+                    let d2: ExprId = push_node(mut q, ExprKind.Lit(Val.Null))
+                    return .Some(push_row_sub(mut q, move rraw, d2, RowSubSpec { first: ltarget.raw, swapped: neg, pair: 2 }))
+                }
+                return .None
+            }
+            if !tok_punct(p.b, p.toks[rp], '(') {
+                let lraw: RawSub = parse_raw_sub(mut p, info.extra)?
+                p.pos = rp
+                let (sql, base, rat) = parse_bare_in_table(mut p)?
+                let d1: ExprId = push_node(mut q, ExprKind.Lit(Val.Null))
+                let ltarget: ExprId = push_row_sub(mut q, move lraw, d1, RowSubSpec { pair: 1 })
+                let d2: ExprId = push_node(mut q, ExprKind.Lit(Val.Null))
+                return .Some(push_row_sub(mut q, RawSub { sql, base, uses: [], at: rat, after_with: p.seen_with }, d2, RowSubSpec { first: ltarget.raw, swapped: neg, pair: 2 }))
+            }
+            return .None
+        }
+        if tok_is(p.b, kw, "BETWEEN") {
+            let lo_pos: u64 = kw_pos + 1
+            if info.multi == SUB_MULTI && lo_pos < n {
+                let lo_info: ParenSubInfo = paren_subquery_info(p.b, p.toks.view_of(), lo_pos)
+                if lo_info.multi != SUB_NONE { fail_row_between_sub_lo(p, lo_pos, lo_info)? }
+            }
+            if paren_row_unwrap(p.b, p.toks.view_of(), lo_pos) is .Some(_) &&
+                (info.multi == SUB_MULTI || paren_followed_by_word(p.b, p.toks.view_of(), lo_pos, "AND")) {
+                let raw: RawSub = parse_raw_sub(mut p, info.extra)?
+                p.pos = lo_pos
+                let lo: Vec<ExprId> = parse_row_tuple(mut p, mut q)?
+                reject_tighter_rhs(p, 4)?
+                p.expect("AND")?
+                let hi_at: u64 = p.peek().off
+                if paren_row_unwrap(p.b, p.toks.view_of(), p.pos) is .None {
+                    if paren_subquery_info(p.b, p.toks.view_of(), p.pos).multi >= SUB_STAR_WHERE { fail Error.Unsupported }
+                    fail Error.Sql { at: hi_at }
+                }
+                let hi: Vec<ExprId> = parse_row_tuple(mut p, mut q)?
+                if hi.len() != lo.len() { fail Error.Sql { at: hi_at } }
+                reject_tighter_rhs(p, 4)?
+                let w: u32 = lo.len().to_u32()
+                let fp: ExprId = lo[0]
+                let first: u32 = q.args.len().to_u32()
+                q.args.append_move(move lo)
+                q.args.append_move(move hi)
+                return .Some(push_row_sub(mut q, move raw, fp, RowSubSpec { first, count: w, op: ROW_OP_BETWEEN, swapped: neg }))
+            }
+        }
+    }
+    .None
+}

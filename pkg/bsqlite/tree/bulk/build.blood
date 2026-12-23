@@ -1,0 +1,602 @@
+/// Pure streaming bottom-up B-tree builder (`builder`, `feed`, `pending_page`) and
+/// database build sinks (`build_sorted`, `IntKeys`) for `bulk.blood`.
+namespace bsqlite;
+
+// ---- pure streaming builder ------------------------------------------------
+//
+// Level 0 holds leaf cells, level h > 0 the dividers for level h - 1. Each
+// level keeps its pending cells in BuilderLevel.left (right is scratch). A
+// level whose pending cells exceed two pages emits its fullest legal first
+// page at once and moves that page's divider up, so a level never holds more
+// than about two pages of cells. Finish partitions every level bottom-up with
+// the spine's partition, which rebalances the last groups, and the fixed root
+// is formed last. Overflow chains stream page by page with at most two
+// addresses outstanding.
+
+/// A pure streaming builder for one tree whose fixed root is root.
+priv fn builder(root: PageId, kind: PayloadKind, g: Geometry) -> Builder {
+    let leaf: NodeKind = if kind is .Table { .TableLeaf } else { .IndexLeaf }
+    let first = BuilderLevel { height: 1, used: 0, left: neighborhood_new(), right: neighborhood_new() }
+    Builder {
+        root, kind: leaf, geometry: g, levels: [first], pending: encoded_new(), previous: .None,
+        bk_phase: .Input, bk_wait: .Idle, bk_rowid: 0, bk_payload: std.bytes.Bytes.new(),
+        bk_body: std.bytes.Bytes.new(), bk_local: 0, bk_need: 0, bk_done: 0,
+        bk_cur: .None, bk_next: .None, bk_first: .None, bk_level: 0, bk_part: 0, bk_parts: 0,
+        bk_job: neighborhood_new(), bk_div: std.bytes.Bytes.new(), bk_div_rowid: .None,
+    }
+}
+
+priv fn bk_kind(b: Builder, level: u64) -> NodeKind {
+    if level == 0 { b.kind } else { bl_parent_kind(b.kind) }
+}
+
+priv fn bk_copy_cell(src: Neighborhood, i: u64, mut dst: Neighborhood) fails { Error } {
+    if i >= src.cells.len() { fail Error.Corrupt }
+    let c = src.cells[i]
+    nb_push(mut dst, nb_body(src, i)?, c.left, c.rowid)?
+}
+
+/// Drop the first k pending cells of a level, keeping its right child.
+priv fn bk_drop(mut lv: BuilderLevel, k: u64) fails { Error } {
+    let n = lv.left.cells.len()
+    if k > n { fail Error.Corrupt }
+    let keep = lv.left.right
+    nb_clear(mut lv.right)
+    for i in k..n { bk_copy_cell(lv.left, i, mut lv.right)? }
+    let scratch = move lv.left
+    lv.left = move lv.right
+    lv.right = move scratch
+    lv.left.right = keep
+    nb_clear(mut lv.right)
+}
+
+priv fn bk_ensure_level(mut b: Builder, level: u64) {
+    while b.levels.len() <= level {
+        let h = b.levels.len() + 1
+        b.levels.push(BuilderLevel { height: h.to_u32(), used: 0, left: neighborhood_new(), right: neighborhood_new() })
+    }
+}
+
+/// Save the divider that follows a page ending before cell end: a table
+/// leaf's fence (its last rowid), or the promoted cell at end.
+priv fn bk_save_divider(mut b: Builder, level: u64, end: u64) fails { Error } {
+    let kind = bk_kind(b, level)
+    b.bk_div.clear()
+    if kind is .TableLeaf {
+        if end == 0 { fail Error.Corrupt }
+        let .Some(r) = b.levels[level].left.cells[end - 1].rowid else { fail Error.Corrupt }
+        put_varint(mut b.bk_div, r.to_u64())
+        b.bk_div_rowid = .Some(r)
+        return
+    }
+    if end >= b.levels[level].left.cells.len() { fail Error.Corrupt }
+    b.bk_div.push_bytes(nb_body(b.levels[level].left, end)?)
+    b.bk_div_rowid = b.levels[level].left.cells[end].rowid
+}
+
+/// Install the saved divider one level up with its left child.
+priv fn bk_push_divider(mut b: Builder, level: u64, child: PageId) fails { Error } {
+    bk_ensure_level(mut b, level + 1)
+    bk_add(mut b.levels[level + 1], bl_parent_kind(b.kind), b.bk_div.view_of(), .Some(child), b.bk_div_rowid)?
+}
+
+/// Maintain the exact cost at the only two append sites. A flush removes
+/// its prefix (including any promoted divider) before the next append.
+priv fn bk_add(mut lv: BuilderLevel, kind: NodeKind, body: [u8], child: Option<PageId>, key: Option<i64>) fails { Error } {
+    let c = nb_cell(mut lv.left, body, child, key)?
+    lv.used += bl_cost(c, kind)
+    lv.left.cells.push(c)
+}
+
+/// A local payload is borrowed directly; overflow keeps its owner
+/// until the last link has been written.
+priv fn bk_push_leaf(mut lv: BuilderLevel, kind: NodeKind, rowid: i64, payload: [u8], first: Option<PageId>, u: u64, mut body: std.bytes.Bytes) fails { Error } {
+    let key: Option<i64> = if kind is .TableLeaf { .Some(rowid) } else { .None }
+    cell_body(kind, key, payload, first, u, mut body)?
+    bk_add(mut lv, kind, body.view_of(), .None, key)?
+}
+
+/// The lowest level whose pending cells exceed two child pages.
+priv fn bk_overfull(b: Builder) -> Option<u64> fails { Error } {
+    let u = b.geometry.usable
+    for l in 0..b.levels.len() {
+        let kind = bk_kind(b, l)
+        let cap = node_capacity(kind, u, .Child)?
+        if b.levels[l].used > 2 * cap { return .Some(l) }
+    }
+    .None
+}
+
+/// Stage the fullest legal first page of an overfull level as the job and ask
+/// for its address.
+priv fn bk_greedy(mut b: Builder, level: u64) -> Demand fails { Error } {
+    let u = b.geometry.usable
+    let kind = bk_kind(b, level)
+    let cap = node_capacity(kind, u, .Child)?
+    let promote = bl_promotes(kind)
+    let n = b.levels[level].left.cells.len()
+    let used = 0u64
+    let e = 0u64
+    while e < n {
+        let c = bl_cost(b.levels[level].left.cells[e], kind)
+        if used + c > cap { break }
+        used += c
+        e += 1
+    }
+    if e == 0 || e >= n { fail Error.Corrupt }
+    nb_clear(mut b.bk_job)
+    for i in 0..e { bk_copy_cell(b.levels[level].left, i, mut b.bk_job)? }
+    b.bk_job.right = if promote { b.levels[level].left.cells[e].left } else { .None }
+    b.bk_job.cuts.push(e.to_u32())
+    bk_save_divider(mut b, level, e)?
+    if promote { used += bl_cost(b.levels[level].left.cells[e], kind) }
+    b.levels[level].used -= used
+    bk_drop(mut b.levels[level], if promote { e + 1 } else { e })?
+    b.bk_level = level
+    b.bk_wait = .Address
+    .Allocate((level + 1).to_u32())
+}
+
+/// Split a group that fits one child page but not the fixed root into two
+/// parts around the most even cut, so the root keeps a real divider.
+priv fn bk_halve(mut nb: Neighborhood, kind: NodeKind) fails { Error } {
+    let promote = bl_promotes(kind)
+    let n = nb.cells.len()
+    let costs: Vec<u64> = [0]
+    for i in 0..n { costs.push(costs[i] + bl_cost(nb.cells[i], kind)) }
+    let best = 0u64
+    let worst = costs[n]
+    let last = if promote { n - 1 } else { n }
+    for e in 1..last {
+        let rest_start = if promote { e + 1 } else { e }
+        let w = std.num.max(costs[e], costs[n] - costs[rest_start])
+        if best == 0 || w < worst {
+            best = e
+            worst = w
+        }
+    }
+    if best == 0 { fail Error.Corrupt }
+    nb.cuts.clear()
+    nb.cuts.push(best.to_u32())
+    nb.cuts.push(n.to_u32())
+}
+
+/// Plan the next finishing level, or move to the root. .None means the state
+/// advanced without a demand.
+priv fn bk_finish(mut b: Builder) -> Option<Demand> fails { Error } {
+    let u = b.geometry.usable
+    let l = b.bk_level
+    let top = b.levels.len() - 1
+    if l > top { fail Error.Corrupt }
+    let kind = bk_kind(b, l)
+    if b.bk_parts == 0 {
+        let n = b.levels[l].left.cells.len()
+        if l == top {
+            let site: NodeSite = .Root(b.root)
+            if bl_used(b.levels[l].left, kind) <= node_capacity(kind, u, site)? && count_ok(site, kind, n.to_u32()) {
+                b.bk_phase = .Root
+                return .None
+            }
+        }
+        partition(mut b.levels[l].left, kind, u.to_u32(), .Child)?
+        if l == top && b.levels[l].left.cuts.len() == 1 {
+            let promote = bl_promotes(kind)
+            if n >= (if promote { 3u64 } else { 2u64 }) {
+                bk_halve(mut b.levels[l].left, kind)?
+            } else if promote || b.root.raw != 1 {
+                // Only page 1 lacks room for one ordinary cell; it takes a
+                // zero-cell table top over that single child.
+                fail Error.ResourceLimit
+            }
+        }
+        b.bk_parts = b.levels[l].left.cuts.len()
+        b.bk_part = 0
+        bk_ensure_level(mut b, l + 1)
+    }
+    if b.bk_part < b.bk_parts {
+        b.bk_wait = .Address
+        return .Some(.Allocate((l + 1).to_u32()))
+    }
+    nb_clear(mut b.levels[l].left)
+    b.levels[l].used = 0
+    b.bk_level = l + 1
+    b.bk_parts = 0
+    .None
+}
+
+/// Encode the job page (streaming) or the next finishing part at id, and move
+/// its divider (or, for a level's last part, the right child) up.
+priv fn bk_place(mut b: Builder, id: PageId) -> Demand fails { Error } {
+    if id.raw < 2 || id == b.root { fail Error.Corrupt }
+    let u = b.geometry.usable
+    let l = b.bk_level
+    let kind = bk_kind(b, l)
+    if b.bk_phase is .Flush {
+        encode_node(b.bk_job, 0, kind, u.to_u32(), .Child, mut b.pending)?
+        bk_push_divider(mut b, l, id)?
+        nb_clear(mut b.bk_job)
+    } else {
+        let t = b.bk_part
+        encode_node(b.levels[l].left, t.to_u32(), kind, u.to_u32(), .Child, mut b.pending)?
+        if t + 1 < b.bk_parts {
+            bk_save_divider(mut b, l, b.levels[l].left.cuts[t].to_u64())?
+            bk_push_divider(mut b, l, id)?
+        } else {
+            bk_ensure_level(mut b, l + 1)
+            b.levels[l + 1].left.right = .Some(id)
+        }
+    }
+    if b.pending.bytes.len() != u { fail Error.Corrupt }
+    b.bk_wait = .Written
+    .Emit(id)
+}
+
+/// Encode the fixed root from the top level into the usable image.
+priv fn bk_root(mut b: Builder) -> Demand fails { Error } {
+    let u = b.geometry.usable
+    let top = b.levels.len() - 1
+    let kind = bk_kind(b, top)
+    let n = b.levels[top].left.cells.len()
+    b.levels[top].left.cuts.clear()
+    b.levels[top].left.cuts.push(n.to_u32())
+    encode_node(b.levels[top].left, 0, kind, u.to_u32(), .Root(b.root), mut b.pending)?
+    let low = page_header_off(b.root.raw)
+    if low > u || b.pending.bytes.len() != u - low { fail Error.Corrupt }
+    b.bk_body.clear()
+    b.bk_body.push_bytes(b.pending.bytes.view_of())
+    b.pending.bytes.clear()
+    b.pending.bytes.resize(u, 0)
+    b.pending.bytes.copy_from_slice(low, b.bk_body.view_of(), 0, u - low)
+    b.bk_wait = .Written
+    .Emit(b.root)
+}
+
+/// The next overflow page of the cell in flight: its address, its successor's
+/// address when one follows, then the page itself.
+priv fn bk_chain(mut b: Builder) -> Demand fails { Error } {
+    let u = b.geometry.usable
+    if b.bk_cur is .None || (b.bk_done + 1 < b.bk_need && b.bk_next is .None) {
+        b.bk_wait = .Address
+        return .Allocate(0)
+    }
+    let .Some(cur) = b.bk_cur else { fail Error.Corrupt }
+    let cap = u - 4
+    let from = b.bk_local + b.bk_done * cap
+    let total = b.bk_payload.len()
+    if from >= total { fail Error.Corrupt }
+    let take = std.num.min(cap, total - from)
+    let link: u32 = match b.bk_next {
+        .Some(n) => n.raw
+        .None => 0
+    }
+    b.pending.bytes.clear()
+    b.pending.bytes.resize(u, 0)
+    b.pending.bytes.put_u32_be(0, link)
+    b.pending.bytes.copy_from_slice(4, b.bk_payload.view_of(), from, take)
+    b.bk_wait = .Written
+    .Emit(cur)
+}
+
+priv fn bk_step(mut b: Builder) -> Demand fails { Error } {
+    loop {
+        match b.bk_phase {
+            .Input => return .More
+            .Done => return .Done
+            .Chain => return bk_chain(mut b)?
+            .Root => return bk_root(mut b)?
+            .Flush => {
+                match bk_overfull(b)? {
+                    .Some(l) => return bk_greedy(mut b, l)?
+                    .None => { b.bk_phase = .Input }
+                }
+            }
+            .Finish => {
+                if bk_finish(mut b)? is .Some(d) { return d }
+            }
+        }
+    }
+}
+
+/// Advance the builder protocol. More accepts the next Cell (rowid, payload;
+/// the rowid is ignored for index trees) or Finish. Allocate(height) asks for
+/// one page (0 overflow, 1 leaf, then higher), answered by Address. Emit(id)
+/// lends pending_page until Written. Done is terminal; the fixed root is last.
+priv fn feed(mut b: Builder, input: Feed) -> Demand fails { Error } {
+    match input {
+        .Cell(rowid, payload) => {
+            if !(b.bk_phase is .Input) || !(b.bk_wait is .Idle) { fail Error.Corrupt }
+            if payload.len == 0 { fail Error.Corrupt }
+            if b.kind is .TableLeaf {
+                if b.previous is .Some(prev) {
+                    let .Rowid(r) = prev else { fail Error.Corrupt }
+                    if rowid <= r { fail Error.Corrupt }
+                }
+                b.previous = .Some(.Rowid(rowid))
+            }
+            let u = b.geometry.usable
+            let pk: PayloadKind = if b.kind is .TableLeaf { .Table } else { .Index }
+            b.bk_rowid = rowid
+            b.bk_local = local_payload_size(pk, payload.len, u)
+            b.bk_need = if b.bk_local < payload.len { (payload.len - b.bk_local + u - 5) / (u - 4) } else { 0 }
+            b.bk_done = 0
+            b.bk_cur = .None
+            b.bk_next = .None
+            b.bk_first = .None
+            if b.bk_need == 0 {
+                bk_push_leaf(mut b.levels[0], b.kind, rowid, payload, .None, u, mut b.bk_body)?
+                // Only the leaf changed since the previous More.
+                if b.levels[0].used <= 2 * node_capacity(b.kind, u, .Child)? { return .More }
+                b.bk_phase = .Flush
+            } else {
+                b.bk_payload.clear()
+                b.bk_payload.push_bytes(payload)
+                b.bk_phase = .Chain
+            }
+            bk_step(mut b)?
+        }
+        .Finish => {
+            if !(b.bk_phase is .Input) || !(b.bk_wait is .Idle) { fail Error.Corrupt }
+            b.bk_phase = .Finish
+            b.bk_level = 0
+            b.bk_parts = 0
+            bk_step(mut b)?
+        }
+        .Address(id) => {
+            if !(b.bk_wait is .Address) { fail Error.Corrupt }
+            b.bk_wait = .Idle
+            if b.bk_phase is .Chain {
+                if id.raw < 2 || id == b.root { fail Error.Corrupt }
+                if b.bk_cur is .None {
+                    b.bk_cur = .Some(id)
+                    b.bk_first = .Some(id)
+                } else {
+                    b.bk_next = .Some(id)
+                }
+                return bk_step(mut b)?
+            }
+            if b.bk_phase is .Flush || b.bk_phase is .Finish { return bk_place(mut b, id)? }
+            fail Error.Corrupt
+        }
+        .Written => {
+            if !(b.bk_wait is .Written) { fail Error.Corrupt }
+            b.bk_wait = .Idle
+            match b.bk_phase {
+                .Chain => {
+                    b.bk_done += 1
+                    b.bk_cur = b.bk_next
+                    b.bk_next = .None
+                    if b.bk_done == b.bk_need {
+                        if b.bk_cur is .Some { fail Error.Corrupt }
+                        bk_push_leaf(mut b.levels[0], b.kind, b.bk_rowid, b.bk_payload.view_of(), b.bk_first, b.geometry.usable, mut b.bk_body)?
+                        b.bk_payload.clear()
+                        b.bk_phase = .Flush
+                    }
+                }
+                .Finish => { b.bk_part += 1 }
+                .Root => {
+                    b.bk_phase = .Done
+                    b.pending.bytes.clear()
+                    return .Done
+                }
+                .Flush => ()
+                _ => fail Error.Corrupt
+            }
+            bk_step(mut b)?
+        }
+    }
+}
+
+/// The usable image [0, U) of the page being emitted. For page 1 bytes
+/// [0, 100) are not part of the node: a sink keeps its own header there.
+priv fn pending_page(b: Builder) -> [u8] from { b } { b.pending.bytes.view_of() }
+
+// ---- database sinks --------------------------------------------------------
+
+/// Write one emitted image [low, U) into a page through the write barrier.
+priv fn bk_write(mut p: Pager, id: PageId, cause: WriteCause, view: [u8]) needs { std.sys.Fs } fails { Error } {
+    let u = p.pool.geometry.usable
+    let low = page_header_off(id.raw)
+    if view.len != u || low > u { fail Error.Corrupt }
+    let permit = permit_page(p, id, cause)?
+    let w = writable(mut p, move permit)?
+    patch_page(mut p, move w, .Replace(low.to_u32(), view[low..u]))?
+}
+
+priv fn bk_payload_kind(spec: TreeSpec) -> PayloadKind {
+    if node_table_tree(spec.kind) { .Table } else { .Index }
+}
+
+/// Grant one builder page. allocate_page initializes it through the write
+/// barrier; the builder now owns the address, so the right is consumed at once
+/// (a failed build poisons the pager and nothing is published).
+priv fn bk_grant(mut p: Pager, spec: TreeSpec, height: u32) -> PageId needs { std.sys.Fs } fails { Error } {
+    let use_as: PageUse = if height == 0 { .Overflow(spec.id) } else { .Node(spec.id) }
+    let grant = allocate_page(mut p, use_as)?
+    let id = detached_page(grant)
+    attach_page(mut p, move grant, spec.root, 0)?
+    id
+}
+
+/// Does any of the first n key terms of record key hold NULL?
+priv fn bk_null_prefix(spec: TreeSpec, key: [u8], n: u32, mut rec: Rec) -> bool fails { Error } {
+    rec_fill(key, spec.slots.len(), mut rec)?
+    for t in 0..n.to_u64() {
+        if rec_val(key, rec, spec.order[t].field.to_u64())? is .Null { return true }
+    }
+    false
+}
+
+/// One read-only pass over the sealed stream, rewound afterwards: every item
+/// is an Add for spec in strictly ascending order (else Corrupt); a WITHOUT
+/// ROWID primary term is never NULL, and a unique prefix repeats only when it
+/// holds a NULL, which never conflicts (else Constraint).
+priv fn bk_sorted_check(mut p: Pager, spec: TreeSpec, mut rows: Sorter, unique: u32, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let start = rows.position
+    let terms = spec.order.len().to_u32()
+    let clustered = spec.kind is .Clustered
+    let key = std.bytes.Bytes.new()
+    let prev = std.bytes.Bytes.new()
+    let have = false
+    while sort_next(mut p.work, mut rows, mut key)? is .Some(it) {
+        if it.tree != spec.id || !(it.kind is .Add) { fail Error.Corrupt }
+        if clustered && bk_null_prefix(spec, key.view_of(), terms, mut tmp.decode.right)? { fail_constraint(mut p, EXT_CONSTRAINT_NOTNULL)? }
+        if have {
+            let ord = compare_split(spec, prev.view_of(), key.view_of(), terms, mut tmp.decode.left, mut tmp.decode.right)?
+            if ord is .Greater { fail Error.Corrupt }
+            if unique != 0 && !bk_null_prefix(spec, key.view_of(), unique, mut tmp.decode.right)? {
+                let head = compare_split(spec, prev.view_of(), key.view_of(), unique, mut tmp.decode.left, mut tmp.decode.right)?
+                if head is .Equal { fail_constraint(mut p, if clustered { EXT_CONSTRAINT_PRIMARYKEY } else { EXT_CONSTRAINT_UNIQUE })? }
+            }
+            if ord is .Equal { fail Error.Corrupt }
+        }
+        prev.clear()
+        prev.push_bytes(key.view_of())
+        have = true
+    }
+    rows.position = start
+}
+
+/// Build the sealed sorter's items for spec.id into spec's empty index-format
+/// root, in order, through allocate_page and the write barrier. A declared
+/// unique prefix (spec.unique) that repeats without a NULL, or a NULL WITHOUT
+/// ROWID primary term, is Constraint; disorder is Corrupt. Both are found
+/// before any page is written, leaving the pager editable.
+priv fn build_sorted(mut p: Pager, spec: TreeSpec, mut rows: Sorter, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    if node_table_tree(spec.kind) { fail Error.Unsupported }
+    let terms = spec.order.len().to_u32()
+    if terms == 0 { fail Error.Unsupported }
+    let unique: u32 = match spec.unique {
+        .Terms(n) => {
+            if n == 0 || n > terms { fail Error.Corrupt }
+            n
+        }
+        .None => 0
+    }
+    let empty = tr_node(mut p, spec, .Current, spec.root)?
+    if empty.count != 0 || !(empty.kind is .IndexLeaf) { fail Error.Corrupt }
+    // Every SQL error is found before the first page moves, so it leaves the
+    // transaction live for ROLLBACK TO; only a later failure is close-only.
+    bk_sorted_check(mut p, spec, mut rows, unique, mut tmp)?
+    errdefer { p.phase = .Poisoned }
+    let b = builder(spec.root, .Index, p.pool.geometry)
+    let key = std.bytes.Bytes.new()
+    let input: Feed = .Finish
+    if sort_next(mut p.work, mut rows, mut key)? is .Some(_) { input = .Cell(0, key.view_of()) }
+    loop {
+        match feed(mut b, input)? {
+            .More => {
+                input = .Finish
+                if sort_next(mut p.work, mut rows, mut key)? is .Some(_) { input = .Cell(0, key.view_of()) }
+            }
+            .Allocate(h) => input = .Address(bk_grant(mut p, spec, h)?)
+            .Emit(id) => {
+                overwrite_usable(mut p, id, pending_page(b))?
+                input = .Written
+            }
+            .Done => return
+        }
+    }
+}
+
+/// The most bytes the integer-key path holds, 16 per row (a key and a rowid),
+/// which also keeps every row index inside a packed key's low PACK_IDX_BITS.
+priv const BK_INT_KEY_MEM: u64 = 16 << PACK_IDX_BITS
+
+/// The entries of a (key, rowid) index whose keys are integers or NULL, in
+/// index order: NULL rows' rowids, and the others' rowids with packed keys
+/// sorted by key (direction-encoded, less lo) and then row index.
+priv struct IntKeys { pub nulls: Vec<i64>, pub rowids: Vec<i64>, pub packed: Vec<u64>, pub lo: u64, pub desc: bool }
+
+/// The keys of index `tree` when it is a plain BINARY key column of a rowid
+/// table read from local leading fields, every value is an integer or NULL,
+/// their span packs beside a row index and they fit BK_INT_KEY_MEM. `.None`
+/// leaves the build to the general sorter; nothing is written either way.
+priv fn bk_int_keys(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId) -> Option<IntKeys> needs { std.sys.Fs } fails { Error } {
+    let t = cat.schema.tables[ti]
+    let primary = cat.trees[cat.tables[ti].primary.raw]
+    let spec = cat.trees[tree.raw]
+    if !(primary.kind is .Rowids(_)) || spec.partial is .Some(_) || t.generated.len() != 0 { return .None }
+    if spec.slots.len() != 2 || spec.order.len() != 2 || !(spec.slots[1] is .Rowid) || !(spec.order[0].coll is .Binary) { return .None }
+    if !(spec.unique is .None | .Terms(1)) { return .None }
+    let .Column(c) = spec.slots[0] else { return .None }
+    let .Some((col, _)) = local_col(writable_ref(t), c.raw) else { return .None }
+    let desc = spec.order[0].direction is .Desc
+    let k = IntKeys { nulls: [], rowids: [], packed: [], lo: std.u64.MAX, desc }
+    let hi = 0u64
+    let f = LocalFields.empty()
+    let cur = TableCursor.open(p, primary.root.raw, false)
+    while next_leaf(mut cur, mut p)? is .Some(leaf) {
+        let page = leaf.view(p)?
+        for i in 0..leaf.layout.count {
+            let .Row(rowid, payload) = cur.local_cell(page, leaf.layout, i)? else { return .None }
+            if 16 * (k.nulls.len() + k.rowids.len() + 1) > BK_INT_KEY_MEM { return .None }
+            if col.need() > 0 { f.read(payload, col.need())? }
+            match f.num(payload, rowid, col) {
+                .Int(v) => {
+                    let u = encode_int_sort_key(v, desc)
+                    k.lo = std.num.min(k.lo, u)
+                    hi = std.num.max(hi, u)
+                    k.packed.push(u)
+                    k.rowids.push(rowid)
+                }
+                .Null => k.nulls.push(rowid),
+                .Other => return .None,
+            }
+        }
+    }
+    if k.lo <= hi && hi - k.lo >= 1u64 << (64 - PACK_IDX_BITS) { return .None }
+    for i in 0..k.packed.len() { k.packed[i] = ((k.packed[i] - k.lo) << PACK_IDX_BITS) | i }
+    k.packed.sort_u64()
+    .Some(k)
+}
+
+/// Encode entry `at` in index order into rec: NULLs first ascending, last
+/// descending, equal keys in rowid order. False past the last entry.
+priv fn IntKeys.record(k: IntKeys, at: u64, mut rec: std.bytes.Bytes) -> bool {
+    let lead = if k.desc { 0 } else { k.nulls.len() }
+    if at >= lead && at - lead < k.packed.len() {
+        let x = k.packed[at - lead]
+        let key = encode_int_sort_key(((x >> PACK_IDX_BITS) + k.lo).to_i64(), k.desc).to_i64()
+        put_index_int_record(.Some(key), k.rowids[x & ((1u64 << PACK_IDX_BITS) - 1)], mut rec)
+        return true
+    }
+    let j = if k.desc { at - k.packed.len() } else { at }
+    if j >= k.nulls.len() { return false }
+    put_index_int_record(.None, k.nulls[j], mut rec)
+    true
+}
+
+/// build_sorted for keys already sorted in memory: a repeated non-NULL key
+/// under a unique prefix is Constraint before any page is written.
+priv fn build_sorted_int_keys(mut p: Pager, spec: TreeSpec, k: IntKeys) needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    let empty = tr_node(mut p, spec, .Current, spec.root)?
+    if empty.count != 0 || !(empty.kind is .IndexLeaf) { fail Error.Corrupt }
+    if spec.unique is .Terms(1) {
+        for i in 0..k.packed.len() {
+            if i > 0 && k.packed[i] >> PACK_IDX_BITS == k.packed[i - 1] >> PACK_IDX_BITS { fail_constraint(mut p, if spec.kind is .Clustered { EXT_CONSTRAINT_PRIMARYKEY } else { EXT_CONSTRAINT_UNIQUE })? }
+        }
+    }
+    errdefer { p.phase = .Poisoned }
+    let b = builder(spec.root, .Index, p.pool.geometry)
+    let rec = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let input: Feed = .Finish
+    if k.record(at, mut rec) { input = .Cell(0, rec.view_of()) }
+    loop {
+        match feed(mut b, input)? {
+            .More => {
+                at += 1
+                input = .Finish
+                if k.record(at, mut rec) { input = .Cell(0, rec.view_of()) }
+            }
+            .Allocate(h) => input = .Address(bk_grant(mut p, spec, h)?)
+            .Emit(id) => {
+                overwrite_usable(mut p, id, pending_page(b))?
+                input = .Written
+            }
+            .Done => return
+        }
+    }
+}

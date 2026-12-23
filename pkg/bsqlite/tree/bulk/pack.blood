@@ -1,0 +1,112 @@
+/// Pure public in-memory pack sink (`pack_tree`) and its geometry/slot validation
+/// helpers for `bulk.blood`.
+namespace bsqlite;
+
+// ---- the pure public pack sink --------------------------------------------
+
+/// Validate the page size independently of any header.
+priv fn bk_page_size(ps: u64) -> bool {
+    if ps < MIN_PAGE_SIZE || ps > MAX_PAGE_SIZE { return false }
+    if ps % 2 != 0 { return false }
+    let probe = MIN_PAGE_SIZE
+    while probe < ps { probe *= 2 }
+    probe == ps
+}
+
+priv fn bk_field(s: i64) -> Field fails { Error } {
+    if s == -1 { return .NullAlias }
+    if s == -2 { return .Rowid }
+    if s < 0 { fail Error.Usage }
+    if s > 4_294_967_295 { fail Error.Usage }
+    .Column(ColumnId { raw: s.to_u32() })
+}
+
+priv fn bk_row_index(order: [u64], rows: [WriteRow], j: u64) -> u64 fails { Error } {
+    if order.len == 0 {
+        if j >= rows.len { fail Error.Usage }
+        return j
+    }
+    if j >= order.len { fail Error.Usage }
+    let ri = order[j]
+    if ri >= rows.len { fail Error.Usage }
+    ri
+}
+
+/// Append a whole table or index tree to image, rooted at root, leaving page 1's
+/// first 100 bytes and every page's [U, S) bytes untouched. rows are taken in
+/// order ([] = all rows); slots: [] = declared values, -1 NULL, -2 rowid, k column k.
+/// Non-increasing table rowids are Corrupt; bad geometry or root is Usage.
+priv fn pack_tree(mut image: Vec<u8>, ps: u64, root: u32, kind: PayloadKind,
+                 rows: Vec<WriteRow>, order: Vec<u64>, slots: Vec<i64>) fails { Error } {
+    if !bk_page_size(ps) { fail Error.Usage }
+    if root == 0 { fail Error.Usage }
+    if image.len() == 0 || image.len() % ps != 0 { fail Error.Usage }
+    let pages0 = image.len() / ps
+    if root.to_u64() > pages0 { fail Error.Usage }
+    if image.len() > MAX_PACK_IMAGE { fail Error.ResourceLimit }
+    let reserved = image[20].to_u64()
+    if reserved >= ps || ps - reserved < MIN_USABLE_SIZE { fail Error.Usage }
+    let g = geometry(ps, image[20])?
+    let usable = g.usable
+    let fields: Vec<Field> = []
+    for s in slots { fields.push(bk_field(s)?) }
+    let seq = if order.len() > 0 { order.len() } else { rows.len() }
+    let prev = 0i64
+    let has = false
+    let scan = 0u64
+    while scan < seq {
+        let ri = bk_row_index(order.view_of(), rows.view_of(), scan)?
+        if kind is .Table {
+            let id = rows[ri].id
+            if has && id <= prev { fail Error.Corrupt }
+            prev = id
+            has = true
+        }
+        scan += 1
+    }
+    let b = builder(PageId { raw: root }, kind, g)
+    let payload = std.bytes.Bytes.new()
+    let input: Feed = .Finish
+    let j = 0u64
+    if seq > 0 {
+        let ri = bk_row_index(order.view_of(), rows.view_of(), 0)?
+        put_record(rows[ri].vals.view_of(), rows[ri].id, fields.view_of(), mut payload)?
+        input = .Cell(rows[ri].id, payload.view_of())
+    }
+    loop {
+        match feed(mut b, input)? {
+            .More => {
+                j += 1
+                input = .Finish
+                if j < seq {
+                    let ri = bk_row_index(order.view_of(), rows.view_of(), j)?
+                    put_record(rows[ri].vals.view_of(), rows[ri].id, fields.view_of(), mut payload)?
+                    input = .Cell(rows[ri].id, payload.view_of())
+                }
+            }
+            .Allocate(_) => {
+                if image.len() > MAX_PACK_IMAGE - ps { fail Error.ResourceLimit }
+                let zeros = std.bytes.Bytes.zeroed(ps)
+                image.push_bytes(zeros.view_of())
+                let next = image.len() / ps
+                if next > 0xffff_fffe { fail Error.ResourceLimit }
+                input = .Address(PageId { raw: next.to_u32() })
+            }
+            .Emit(id) => {
+                let view = pending_page(b)
+                let low = page_header_off(id.raw)
+                if view.len != usable || low > usable { fail Error.Corrupt }
+                if id.raw == 0 || id.raw.to_u64() > image.len() / ps { fail Error.Corrupt }
+                let base = (id.raw.to_u64() - 1) * ps
+                if base > image.len() || usable > image.len() - base { fail Error.Corrupt }
+                let k = low
+                while k < usable {
+                    image[base + k] = view[k]
+                    k += 1
+                }
+                input = .Written
+            }
+            .Done => return
+        }
+    }
+}

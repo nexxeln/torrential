@@ -1,0 +1,539 @@
+/// Checked B-tree node and cell access, payload loading (`load_payload`), key ordering,
+/// and rowid/key slot binary search for `tree.blood`.
+namespace bsqlite;
+
+// ---- node access -------------------------------------------------------------
+
+@inline
+priv fn tr_leaf(kind: NodeKind) -> bool { kind is .TableLeaf || kind is .IndexLeaf }
+
+/// Header fields of one node checked against its page, tree and site. Cursor reads use
+/// this; each cell they dereference is checked by checked_cell.
+priv fn tr_head(page: [u8], id: PageId, g: Geometry, spec: TreeSpec) -> Node fails { Error } {
+    let u = g.usable
+    if u > page.len { fail Error.Corrupt }
+    let h = page_header_off(id.raw)
+    if !span_ok(page, h, 8) { fail Error.Corrupt }
+    let mark = page[h]
+    let kind = node_kind(mark)?
+    if node_table_tree(spec.kind) != (kind is .TableLeaf || kind is .TableBranch) { fail Error.Corrupt }
+    let first = h + page_hdr_len(mark)
+    let count = be16(page, h + 3)?.to_u64()
+    let start = be16(page, h + 5)?.to_u64()
+    let content = if start == 0 {
+        if u != MAX_PAGE_SIZE { fail Error.Corrupt }
+        MAX_PAGE_SIZE
+    } else { start }
+    if content > u || first + count * 2 > content || count * 4 > u - content { fail Error.Corrupt }
+    let block = be16(page, h + 1)?.to_u64()
+    if page[h + 7] > 60 || (block != 0 && (block <= content || block + 4 > u)) { fail Error.Corrupt }
+    let site: NodeSite = if spec.root == id { .Root(id) } else { .Child }
+    if !count_ok(site, kind, count.to_u32()) { fail Error.Corrupt }
+    if count == 0 && (kind is .TableBranch) && !(spec.kind is .Schema) { fail Error.Corrupt }
+    let right: Option<PageId> = if tr_leaf(kind) { .None } else {
+        if !span_ok(page, h, 12) { fail Error.Corrupt }
+        .Some(node_page_ref(g, id, be32(page, h + 8)?)?)
+    }
+    Node { kind, first: first.to_u32(), count: count.to_u32(), content: content.to_u32(), right, free_bytes: 0 }
+}
+
+@inline
+priv fn tr_cell_at(page: [u8], id: PageId, g: Geometry, n: Node, slot: u32) -> (LocalCell, Option<Payload>) fails { Error } {
+    if slot >= n.count { fail Error.Corrupt }
+    let off = be16(page, n.first.to_u64() + 2 * slot.to_u64())?.to_u64()
+    if off < n.content.to_u64() || off >= g.usable { fail Error.Corrupt }
+    checked_cell(page, id, g, n.kind, off.to_u32())?
+}
+
+/// tr_cell_at for callers that already proved valid_geometry(g), page_id(g, id),
+/// and n's directory bounds against usable slice `bytes`.
+@inline
+priv fn tr_cell_fast(bytes: [u8], id: PageId, g: Geometry, n: Node, slot: u32) -> (LocalCell, Option<Payload>) fails { Error } {
+    if slot >= n.count { fail Error.Corrupt }
+    let at = n.first.to_u64() + 2 * slot.to_u64()
+    let off = (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+    if off < n.content.to_u64() || off >= bytes.len { fail Error.Corrupt }
+    node_cell(bytes, id, g, n.kind, off.to_u32())?
+}
+
+/// The cell body without a child prefix or padding: [start, stop) in the page.
+priv fn tr_body(page: [u8], cell: LocalCell, data: Option<Payload>) -> (u64, u64) fails { Error } {
+    let start = cell.begin.to_u64() + if cell.left is .Some { 4u64 } else { 0u64 }
+    let stop: u64 = match data {
+        .Some(d) => d.off.to_u64() + d.local.to_u64() + if d.first is .Some { 4u64 } else { 0u64 }
+        .None => {
+            let (_, next) = cell_varint(page, start)?
+            next
+        }
+    }
+    if stop < start || stop > cell.end.to_u64() { fail Error.Corrupt }
+    (start, stop)
+}
+
+priv fn tr_view_head(p: Pager, t: Ticket, id: PageId, spec: TreeSpec) -> Node fails { Error } {
+    tr_head(page_view(p, t)?, id, p.pool.geometry, spec)?
+}
+
+priv fn tr_node(mut p: Pager, spec: TreeSpec, at: VisibilityAt, id: PageId) -> Node needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, id, at, .Seek)?
+    tr_view_head(p, t, id, spec)?
+}
+
+/// Full layout audit for diagnostics and tests.
+priv fn tr_checked(mut p: Pager, spec: TreeSpec, id: PageId, mut check: LayoutScratch) -> Node needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, id, .Current, .Seek)?
+    check_node(page_view(p, t)?, id, p.pool.geometry, spec, mut check)?
+}
+
+priv fn tr_cell_view(p: Pager, t: Ticket, id: PageId, n: Node, slot: u32) -> (LocalCell, Option<Payload>) fails { Error } {
+    tr_cell_at(page_view(p, t)?, id, p.pool.geometry, n, slot)?
+}
+
+priv fn tr_cell(mut p: Pager, at: VisibilityAt, id: PageId, n: Node, slot: u32) -> (LocalCell, Option<Payload>) needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, id, at, .Seek)?
+    tr_cell_view(p, t, id, n, slot)?
+}
+
+/// Child ordinal k of a branch read from an already-fetched ticket.
+@inline
+priv fn tr_child_view(p: Pager, t: Ticket, id: PageId, n: Node, k: u32) -> PageId fails { Error } {
+    if tr_leaf(n.kind) || k > n.count { fail Error.Corrupt }
+    if k == n.count {
+        let .Some(r) = n.right else { fail Error.Corrupt }
+        return r
+    }
+    let (cell, _) = tr_cell_view(p, t, id, n, k)?
+    let .Some(left) = cell.left else { fail Error.Corrupt }
+    left
+}
+
+/// Child ordinal k of a branch: the left link of cell k, or the right child at k == count.
+priv fn tr_child(mut p: Pager, at: VisibilityAt, id: PageId, n: Node, k: u32) -> PageId needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, id, at, .Seek)?
+    tr_child_view(p, t, id, n, k)?
+}
+
+priv fn tr_copy(p: Pager, t: Ticket, from: u64, len: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let page = page_view(p, t)?
+    if from > page.len || len > page.len - from { fail Error.Corrupt }
+    out.push_bytes(page[from..from + len])
+}
+
+/// Copy len bytes at from of one overflow page and return its raw next link.
+priv fn tr_copy_link(p: Pager, t: Ticket, from: u64, len: u64, mut out: std.bytes.Bytes) -> u32 fails { Error } {
+    let page = page_view(p, t)?
+    let u = p.pool.geometry.usable
+    if from < 4 || from > u || len > u - from { fail Error.Corrupt }
+    out.push_bytes(page[from..from + len])
+    be32(page, 0)?
+}
+
+/// The whole payload of one cell, local prefix then its checked chain, into out (cleared).
+priv fn load_payload(mut p: Pager, at: VisibilityAt, data: Payload, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if p.stepped && data.total > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    out.clear()
+    let w = walk_payload(data)?
+    pull_payload(mut p, at, mut w, data.total, mut out)?
+}
+
+/// Order of the cell at slot against key (Less: cell sorts before key).
+priv fn tr_order(mut p: Pager, spec: TreeSpec, at: VisibilityAt, id: PageId, n: Node, slot: u32, key: Key, mut tmp: Decode) -> Ordering needs { std.sys.Fs } fails { Error } {
+    let (cell, data) = tr_cell(mut p, at, id, n, slot)?
+    match key {
+        .Rowid(r) => {
+            let .Some(k) = cell.rowid else { fail Error.Corrupt }
+            k.cmp(r)
+        }
+        .Record(bytes, terms) => {
+            let .Some(d) = data else { fail Error.Corrupt }
+            load_payload(mut p, at, d, mut tmp.bytes)?
+            compare_split(spec, tmp.bytes.view_of(), bytes, terms, mut tmp.left, mut tmp.right)?
+        }
+    }
+}
+
+/// The rowid key of directory entry slot of a table node in the usable page.
+@cold
+priv fn tr_leaf_key_slow(bytes: [u8], off: u64, mut ok: bool) -> i64 {
+    let key = if bytes[off] < 0x80 { off + 1 } else {
+        let (_, next) = page_varint_slow(bytes, off)
+        next
+    }
+    if key == 0 || key >= bytes.len { ok = false; return 0 }
+    let (rowid, end) = page_varint(bytes, key)
+    if end == 0 { ok = false; return 0 }
+    rowid.to_i64()
+}
+
+/// A probe reads only the key varint, as SQLite's binary search does; the
+/// landing cell is checked in full (tr_cell_at) before its body or child
+/// link is used.
+@inline @overflow(wrap)
+priv fn tr_leaf_key(bytes: [u8], first: u64, content: u64, slot: u32, mut ok: bool) -> i64 {
+    let u = bytes.len
+    if u > MAX_PAGE_SIZE || first > u { ok = false; return 0 }
+    let at = first + (slot.to_u64() << 1)
+    if u < 2 || at > u - 2 { ok = false; return 0 }
+    let off = std.bytes.load_u16_be(bytes, at).to_u64()
+    if off < content || off >= u { ok = false; return 0 }
+    if off + 4 <= u {
+        let w = std.bytes.load_u32_be(bytes, off)
+        if (w & 0x8000_0000) == 0 && (w & 0x0080_8080) != 0x0080_8080 {
+            let r0 = ((w >> 16) & 0x7f).to_u64()
+            let r1 = ((w >> 8) & 0x7f).to_u64()
+            let r2 = (w & 0x7f).to_u64()
+            let v1 = (r0 << 7) | r1
+            let v2 = (v1 << 7) | r2
+            let v12 = if (w & 0x0000_8000) == 0 { v1 } else { v2 }
+            return (if (w & 0x0080_0000) == 0 { r0 } else { v12 }).to_i64()
+        }
+    }
+    tr_leaf_key_slow(bytes, off, mut ok)
+}
+
+@inline
+priv fn tr_branch_key(bytes: [u8], first: u64, content: u64, slot: u32, mut ok: bool) -> i64 {
+    let at = first + 2 * slot.to_u64()
+    let off = (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+    if off < content || off + 4 >= bytes.len { ok = false; return 0 }
+    let key = off + 4
+    if key + 4 <= bytes.len {
+        let w = std.bytes.load_u32_be(bytes, key)
+        if (w & 0x8080_8000) != 0x8080_8000 {
+            let r0 = ((w >> 24) & 0x7f).to_u64()
+            let r1 = ((w >> 16) & 0x7f).to_u64()
+            let r2 = ((w >> 8) & 0x7f).to_u64()
+            let v1 = (r0 << 7) | r1
+            let v2 = (v1 << 7) | r2
+            let v12 = if (w & 0x0080_0000) == 0 { v1 } else { v2 }
+            return (if (w & 0x8000_0000) == 0 { r0 } else { v12 }).to_i64()
+        }
+    }
+    let (rowid, end) = page_varint(bytes, key)
+    if end == 0 { ok = false; return 0 }
+    rowid.to_i64()
+}
+
+@derive(Copy)
+priv enum SlotKind { Leaf, Branch }
+
+@inline
+priv fn tr_slot_key(bytes: [u8], first: u64, content: u64, slot: u32, kind: SlotKind, mut ok: bool) -> i64 {
+    match kind {
+        .Leaf => tr_leaf_key(bytes, first, content, slot, mut ok),
+        .Branch => tr_branch_key(bytes, first, content, slot, mut ok),
+    }
+}
+
+/// First slot in a proven `TableLeaf` or `TableBranch` whose rowid is `>= target`, or `count`.
+/// Returns `NO_FRAME` (`0xffff_ffff`) on corrupt pointer/varint (single-register return).
+@inline
+priv fn tr_slot_ge(bytes: [u8], first: u64, content: u64, count: u32, target: i64, kind: SlotKind) -> u32 {
+    if content > bytes.len || first + count.to_u64() * 2 > content { return NO_FRAME }
+    let ok = true
+    let (lo, hi) = (0u32, count)
+    if count >= 8 {
+        let low = tr_slot_key(bytes, first, content, 0, kind, mut ok)
+        if !ok { return NO_FRAME }
+        if target <= low { return 0 }
+        let high = tr_slot_key(bytes, first, content, count - 1, kind, mut ok)
+        if !ok { return NO_FRAME }
+        if target > high { return count }
+        lo = 1; hi = count - 1
+        let width = high.to_u64().wrapping_sub(low.to_u64())
+        if high > low && width <= 0xffff_ffff {
+            let delta = target.to_u64().wrapping_sub(low.to_u64())
+            let i = if (kind is .Leaf) && width == count.to_u64() - 1 {
+                delta.to_u32()
+            } else {
+                (1 + (delta - 1) * (count.to_u64() - 1) / width).to_u32()
+            }
+            if i >= 1 && i < count {
+                let right = tr_slot_key(bytes, first, content, i, kind, mut ok)
+                if !ok { return NO_FRAME }
+                if right < target {
+                    lo = i + 1
+                    if i + 8 < hi {
+                        let gk = tr_slot_key(bytes, first, content, i + 8, kind, mut ok)
+                        if !ok { return NO_FRAME }
+                        if gk >= target { hi = i + 8 } else { lo = i + 9 }
+                    }
+                } else {
+                    let left = tr_slot_key(bytes, first, content, i - 1, kind, mut ok)
+                    if !ok { return NO_FRAME }
+                    if left < target { return i }
+                    hi = i - 1
+                    if hi > lo + 8 {
+                        let j = hi - 8
+                        let gk = tr_slot_key(bytes, first, content, j, kind, mut ok)
+                        if !ok { return NO_FRAME }
+                        if gk < target { lo = j + 1 } else { hi = j }
+                    }
+                }
+            }
+        }
+    }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let k = tr_slot_key(bytes, first, content, mid, kind, mut ok)
+        if !ok { return NO_FRAME }
+        if k < target { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// First slot in a proven `TableLeaf` whose rowid is `>= target`, or `count`.
+/// Returns `NO_FRAME` (`0xffff_ffff`) on corrupt pointer/varint (single-register return).
+priv fn tr_leaf_slot_ge(bytes: [u8], first: u64, content: u64, count: u32, target: i64) -> u32 {
+    tr_slot_ge(bytes, first, content, count, target, .Leaf)
+}
+
+/// First slot in a proven `TableBranch` whose rowid is `>= target`, or `count`.
+/// Returns `NO_FRAME` (`0xffff_ffff`) on corrupt pointer/varint (single-register return).
+priv fn tr_branch_slot_ge(bytes: [u8], first: u64, content: u64, count: u32, target: i64) -> u32 {
+    tr_slot_ge(bytes, first, content, count, target, .Branch)
+}
+
+/// How a rowid search reads each probe: Key reads only the key varint and
+/// is for an edit of a proven snapshot (vs_proven), whose cells admission
+/// already checked; Cell checks every probed cell in full, so a malformed
+/// one is Corrupt wherever the search lands.
+@derive(Copy)
+priv enum Probe { Key, Cell }
+
+/// Checked binary search when the snapshot is not proven (every probed cell is validated).
+priv fn tr_rowid_slot_checked(bytes: [u8], id: PageId, g: Geometry, n: Node, target: i64, strict: bool) -> u32 fails { Error } {
+    if !valid_geometry(g) { fail Error.Corrupt }
+    let _ = page_id(g, id.raw.to_u64(), MAX_DB_PAGES)?
+    let (lo, hi) = (0u32, n.count)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let (cell, _) = tr_cell_fast(bytes, id, g, n, mid)?
+        let .Some(r) = cell.rowid else { fail Error.Corrupt }
+        if r < target || (strict && r == target) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// First slot whose rowid is >= target (> when strict).
+@inline
+priv fn tr_rowid_slot(page: [u8], id: PageId, g: Geometry, n: Node, target: i64, strict: bool, probe: Probe) -> u32 fails { Error } {
+    let usable = g.usable
+    if usable > page.len { fail Error.Corrupt }
+    let (bytes, first, content, count) = (page[0..usable], n.first.to_u64(), n.content.to_u64(), n.count)
+    if content > usable || first + count.to_u64() * 2 > content { fail Error.Corrupt }
+    if probe is .Cell { return tr_rowid_slot_checked(bytes, id, g, n, target, strict)? }
+    let want = if strict {
+        if target == std.i64.MAX { return count }
+        target + 1
+    } else { target }
+    let r = match n.kind {
+        .TableLeaf => tr_leaf_slot_ge(bytes, first, content, count, want),
+        .TableBranch => tr_branch_slot_ge(bytes, first, content, count, want),
+        _ => fail Error.Corrupt,
+    }
+    if r == NO_FRAME { fail Error.Corrupt }
+    r
+}
+
+/// Rowid probes read keys only in an edit of the proven snapshot.
+@inline
+priv fn tr_probe(p: Pager) -> Probe { if p.phase is .Editing && vs_proven(p) { .Key } else { .Cell } }
+
+/// Checked index-node header (`IndexLeaf` or `IndexBranch`) matching `tr_head`.
+@inline @overflow(wrap)
+priv fn tr_index_head(page: [u8], id: PageId, g: Geometry, spec: TreeSpec) -> Node fails { Error } {
+    let u = g.usable
+    if u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || u > page.len { fail Error.Corrupt }
+    let h = if id.raw == 1 { DB_HEADER_LEN } else { 0u64 }
+    if h + 8 > u { fail Error.Corrupt }
+    let w = std.bytes.load_u64_be(page, h)
+    let mark = (w >> 56).to_u8()
+    let (kind, first): (NodeKind, u64) = if mark == PAGE_LEAF_INDEX { (.IndexLeaf, h + 8) }
+        else if mark == PAGE_INTERIOR_INDEX { (.IndexBranch, h + 12) }
+        else { fail Error.Corrupt }
+    if first > u { fail Error.Corrupt }
+    let (count, start) = ((w >> 24) & 0xffff, (w >> 8) & 0xffff)
+    let content = if start == 0 {
+        if u != MAX_PAGE_SIZE { fail Error.Corrupt }
+        MAX_PAGE_SIZE
+    } else { start }
+    if content > u || first + (count << 1) > content || (count << 2) > u - content { fail Error.Corrupt }
+    let block = (w >> 40) & 0xffff
+    if (w & 0xff) > 60 || (block != 0 && (block <= content || block + 4 > u)) { fail Error.Corrupt }
+    if count == 0 && (spec.root != id || (kind is .IndexBranch)) { fail Error.Corrupt }
+    let right: Option<PageId> = if kind is .IndexLeaf { .None } else {
+        .Some(node_page_ref(g, id, std.bytes.load_u32_be(page, h + 8))?)
+    }
+    Node { kind, first: first.to_u32(), count: count.to_u32(), content: content.to_u32(), right, free_bytes: 0 }
+}
+
+/// Child ordinal `k` of a proven `IndexBranch` inside usable slice `bytes`, avoiding
+/// `node_cell` / `checked_cell` for wholly local separator cells.
+@inline
+priv fn tr_index_child_fast(bytes: [u8], id: PageId, g: Geometry, n: Node, k: u32, max_local: u64, lock_pg: u32) -> PageId fails { Error } {
+    if k > n.count { fail Error.Corrupt }
+    if k == n.count {
+        let .Some(r) = n.right else { fail Error.Corrupt }
+        return r
+    }
+    let u = bytes.len
+    let off = std.bytes.load_u16_be(bytes, n.first.to_u64() + 2 * k.to_u64()).to_u64()
+    if off >= n.content.to_u64() && off + 4 <= u {
+        let ch = std.bytes.load_u32_be(bytes, off)
+        if ch > 1 && ch != id.raw && ch != lock_pg && ch.to_u64() <= MAX_DB_PAGES {
+            let (total, body) = if off + 4 < u && bytes[off + 4] < 0x80 {
+                (bytes[off + 4].to_u64(), off + 5)
+            } else {
+                page_varint(bytes, off + 4)
+            }
+            if body != 0 && body <= u && total != 0 && total <= max_local && total <= u - body {
+                return PageId { raw: ch }
+            }
+        }
+    }
+    let (cell, _) = tr_cell_fast(bytes, id, g, n, k)?
+    let .Some(left) = cell.left else { fail Error.Corrupt }
+    left
+}
+
+/// General zero-copy binary search loop for local index cells (handles all collations,
+/// multi-byte varints/serials, up to 8 terms, and non-sequential/repeated fields).
+priv fn tr_record_slot_gen(bytes: [u8], id_raw: u32, lock_pg: u32, first: u64, content: u64,
+                      count: u32, kind: SlotKind, max_local: u64,
+                      probe: KeyProbe, right: [u8], strict: bool,
+                      mut lo: u32, mut hi: u32, mut eq_slot: u32) -> bool {
+    let u = bytes.len
+    let branch = kind is .Branch
+    let (l, h, eq) = (lo, hi, eq_slot)
+    while l < h {
+        let mid = l + ((h - l) >> 1)
+        let at = first + 2 * mid.to_u64()
+        let off = (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+        if off < content || off >= u || off + 4 > u { break }
+        let start = if branch {
+            let ch = std.bytes.load_u32_be(bytes, off)
+            if ch <= 1 || ch == id_raw || ch == lock_pg || ch.to_u64() > MAX_DB_PAGES { break }
+            off + 4
+        } else { off }
+        let (total, body) = if start < u && bytes[start] < 0x80 {
+            (bytes[start].to_u64(), start + 1)
+        } else {
+            page_varint(bytes, start)
+        }
+        if body == 0 || body > u || total == 0 || total > max_local || total > u - body { break }
+        let ord = compare_probe_local(probe, bytes[body..body + total], right)
+        if ord == KP_FALLBACK { break }
+        if ord < 0 || (strict && ord == 0) {
+            l = mid + 1
+        } else {
+            if ord == 0 { eq = mid }
+            h = mid
+        }
+    }
+    lo = l; hi = h; eq_slot = eq
+    l == h
+}
+
+/// Pure binary search of an index node (`IndexLeaf` or `IndexBranch`) over a borrowed
+/// usable page slice `bytes` against a pre-decoded `probe`. Advances `(lo, hi)` and
+/// records `eq_slot` whenever `!strict` observes equality. Returns `false` at the first
+/// overflow, malformed, or out-of-fast-path cell so the caller can invoke `tr_order`.
+@inline
+priv fn tr_record_slot(bytes: [u8], id_raw: u32, lock_pg: u32, first: u64, content: u64,
+                  count: u32, kind: SlotKind, max_local: u64,
+                  probe: KeyProbe, right: [u8], strict: bool,
+                  mut lo: u32, mut hi: u32, mut eq_slot: u32) -> bool {
+    let u = bytes.len
+    if u > MAX_PAGE_SIZE || count > 32768 || content > u || first > content ||
+       count.to_u64() * 2 > content - first || hi > count || lo > hi {
+        return false
+    }
+    if probe.seq && lo < hi {
+        let sflag: u8 = if strict { 1u8 } else { 0u8 }
+        if probe.terms == 1 {
+            let rt0 = probe.r_types[0]
+            let flags = sflag | ((probe.desc_mask & 1) << 1)
+            if probe.colls[0] == 0 && kp_is_text(rt0) {
+                let ro0 = probe.r_offs[0].to_u64()
+                let rw0 = (rt0 - 13) >> 1
+                if kp_slot_text1(bytes, id_raw, lock_pg, first, content, count, kind, max_local,
+                    right[ro0..ro0 + rw0], flags, mut lo, mut hi, mut eq_slot) {
+                    return true
+                }
+            } else if kp_is_int(rt0) {
+                if kp_slot_int1(bytes, id_raw, lock_pg, first, content, count, kind, max_local,
+                    probe.r_ints[0], flags, mut lo, mut hi, mut eq_slot) {
+                    return true
+                }
+            }
+        } else if probe.terms == 2 {
+            let rt0 = probe.r_types[0]
+            let rt1 = probe.r_types[1]
+            let flags = sflag | ((probe.desc_mask & 3) << 1)
+            if probe.colls[0] == 0 && kp_is_text(rt0) && kp_is_int(rt1) {
+                let ro0 = probe.r_offs[0].to_u64()
+                let rw0 = (rt0 - 13) >> 1
+                if kp_slot_text_int2(bytes, id_raw, lock_pg, first, content, count, kind, max_local,
+                    right[ro0..ro0 + rw0], probe.r_ints[1], flags, mut lo, mut hi, mut eq_slot) {
+                    return true
+                }
+            } else if kp_is_int(rt0) && kp_is_int(rt1) {
+                if kp_slot_int_int2(bytes, id_raw, lock_pg, first, content, count, kind, max_local,
+                    probe.r_ints[0], probe.r_ints[1], flags, mut lo, mut hi, mut eq_slot) {
+                    return true
+                }
+            }
+        }
+    }
+    tr_record_slot_gen(bytes, id_raw, lock_pg, first, content, count, kind, max_local,
+        probe, right, strict, mut lo, mut hi, mut eq_slot)
+}
+
+/// Cold continuation of an index binary search after hitting an overflow, malformed, or
+/// non-fast-path cell at `mid = lo + ((hi - lo) >> 1)`. Refreshes `t` after every
+/// `tr_order` so callers retain a valid ticket even under a tiny 4-frame pool.
+priv fn tr_search_record_slow(mut p: Pager, spec: TreeSpec, at: VisibilityAt, id: PageId,
+                         mut t: Ticket, n: Node, probe: KeyProbe, right: [u8], terms: u32,
+                         strict: bool, mut lo: u32, mut hi: u32, mut eq_slot: u32,
+                         mut tmp: Decode) -> (u32, bool) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let u = g.usable
+    let branch = n.kind is .IndexBranch
+    let sk: SlotKind = if branch { .Branch } else { .Leaf }
+    let fast_ok = probe.valid && ((n.kind is .IndexLeaf) || branch) && valid_geometry(g) &&
+        id.raw != 0 && id.raw.to_u64() <= MAX_DB_PAGES && !is_lock_page(g, id.raw.to_u64())
+    let max_local = if fast_ok { (u - 12) * 64 / 255 - 23 } else { 0u64 }
+    let lock_pg = if fast_ok { lock_page(g).to_u32() } else { 0u32 }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let o = tr_order(mut p, spec, at, id, n, mid, .Record(right, terms), mut tmp)?
+        if o is .Less || (strict && o is .Equal) {
+            lo = mid + 1
+        } else {
+            if o is .Equal { eq_slot = mid }
+            hi = mid
+        }
+        // Overflow reads inside `tr_order` may evict `t` under a tiny pool.
+        t = fetch(mut p, id, at, .Seek)?
+        if fast_ok && lo < hi {
+            let done = {
+                let page = page_view(p, t)?
+                if u <= page.len {
+                    tr_record_slot(page[0..u], id.raw, lock_pg, n.first.to_u64(), n.content.to_u64(),
+                        n.count, sk, max_local, probe, right, strict, mut lo, mut hi, mut eq_slot)
+                } else { false }
+            }
+            if done { break }
+        }
+    }
+    (lo, eq_slot == lo)
+}
+
+priv fn tr_key_fits(spec: TreeSpec, key: Key) fails { Error } {
+    let table = node_table_tree(spec.kind)
+    match key {
+        .Rowid(_) => if !table { fail Error.Corrupt }
+        .Record(_, terms) => if table || terms == 0 || terms.to_u64() > spec.order.len() { fail Error.Corrupt }
+    }
+}

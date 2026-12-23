@@ -1,0 +1,786 @@
+namespace bsqlite
+
+priv const BEST_NONE: u8 = 0
+priv const BEST_INT: u8 = 1
+priv const BEST_REAL: u8 = 2
+priv const BEST_OWNED: u8 = 3
+
+priv const KEY_ONLY_UNKNOWN: u8 = 0
+priv const KEY_ONLY_NO: u8 = 1
+priv const KEY_ONLY_YES: u8 = 2
+priv const KEY_ONLY_MULTI: u8 = 3
+priv const KEY_ONLY_MAX_COLS: u64 = 8
+
+priv const GROUP_SLOT_EMPTY: u64 = 0
+priv const GROUP_SLOT_TAG_MASK: u64 = 0xffff_ffff_0000_0000u64
+priv const GROUP_SLOT_ID_MASK: u64 = 0x0000_0000_ffff_ffffu64
+priv const GROUP_INDEX_INIT_CAP: u64 = 16
+priv const GROUP_INDEX_MAX_GROUPS: u64 = 0xffff_fffeu64
+
+/// Open-addressing hash index for distinct group keys stored contiguously in
+/// `key_arena`. Each non-empty `u64` slot stores the high 32 bits of the key's
+/// hash in bits 32..63 and the 1-based group id (`gid + 1`) in bits 0..31;
+/// `0` marks an empty slot. `key_offs` is empty while 0 groups are indexed and
+/// otherwise holds `count + 1` byte offsets so group `g` spans
+/// `key_arena[key_offs[g]..key_offs[g + 1]]`.
+priv struct GroupIndex {
+    priv slots: Vec<u64> = [],
+    priv key_arena: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv key_offs: Vec<u32> = [],
+    priv hash_key: std.crypto.SipKey,
+}
+
+/// Integer sums stay exact until overflow or a non-integer input. A pure
+/// integer overflow is reported at the end of the group, not silently rounded.
+/// Rare per-aggregate state (`DISTINCT` sets, `GROUP_CONCAT` buffers, and
+/// non-numeric `MIN`/`MAX` winners) lives lazily in `AggAux` behind 1-based
+/// indices (`0` means unallocated), keeping each slot compact and zero-alloc.
+/// For `MIN`/`MAX`, integer and real winners reuse `isum` and `sum` (tagged by
+/// `best_tag`), since those fields are only touched by `SUM`/`AVG`/`TOTAL`.
+@derive(Copy)
+priv struct AggState {
+    priv count: u64 = 0,
+    priv isum: i64 = 0,
+    priv sum: f64 = 0.0,
+    priv correction: f64 = 0.0,
+    priv text_id: u32 = 0,
+    priv seen_id: u32 = 0,
+    priv best_id: u32 = 0,
+    priv best_tag: u8 = 0,
+    priv real: bool = false,
+    priv overflow: bool = false,
+}
+
+/// Out-of-line pools for aggregate state that is absent on the common path.
+priv struct AggAux {
+    priv texts: Vec<std.bytes.Bytes> = [],
+    priv seen: Vec<std.SecureMap<Vec<u8>, u8>> = [],
+    priv bests: Vec<OwnedVal> = [],
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv hash_key: std.crypto.SipKey,
+}
+
+/// Ungrouped queries (`q.group_by.len() == 0`) keep their single group's states
+/// in `Group.aggs` so direct ungrouped scan paths can index `groups[0].aggs`.
+/// Grouped queries leave `Group.aggs` empty and store all states contiguously
+/// in `Buckets.aggs` at `gi * n_aggs + a`. Sampled row payloads and metadata
+/// live as slices in `Buckets`'s flat arenas rather than per-group vectors.
+priv struct Group {
+    priv aggs: Vec<AggState>,
+    priv rowid: i64,
+    priv sample_off: u32 = 0,
+    priv sample_len: u32 = 0,
+    priv sample_cap: u32 = 0,
+    priv rec_off: u32 = 0,
+    priv rec_len: u32 = 0,
+    priv rec_cap: u32 = 0,
+    priv val_off: u32 = 0,
+    priv val_len: u32 = 0,
+    priv val_cap: u32 = 0,
+    priv missing: bool = true,
+    priv sampled: bool = false,
+}
+
+priv struct Buckets {
+    priv groups: Vec<Group>,
+    priv index: GroupIndex,
+    priv key: std.bytes.Bytes,
+    priv retained: u64 = 0,
+    priv aggs: Vec<AggState> = [],
+    priv aux: AggAux,
+    priv sample_bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv sample_types: Vec<u64> = [],
+    priv sample_offs: Vec<u64> = [],
+    priv sample_vals: Vec<Val> = [],
+    priv dead_sample_bytes: u64 = 0,
+    priv dead_sample_recs: u64 = 0,
+    priv dead_sample_vals: u64 = 0,
+    priv key_only: u8 = 0,
+    priv key_col: u32 = 0,
+    priv key_cols: [u32; 8] = [0; 8],
+    priv key_col_count: u8 = 0,
+    priv poison_errs: Vec<KeyErr> = [],
+}
+
+@inline
+priv fn new_buckets_with_key(hash_key: std.crypto.SipKey) -> Buckets {
+    Buckets { groups: [], index: GroupIndex { hash_key }, key: std.bytes.Bytes.new(), aux: AggAux { hash_key } }
+}
+
+/// Keyed constructor is `new_buckets_with_key`; passes the all-zero `SipKey`.
+@inline
+priv fn new_buckets() -> Buckets {
+    new_buckets_with_key(default_hash_key())
+}
+
+@inline(always)
+priv fn group_key_hash_with(hash_key: std.crypto.SipKey, key: [u8]) -> u64 {
+    hash_key.hash13(key)
+}
+
+/// Keyed hash is `group_key_hash_with`; passes the all-zero `SipKey`.
+@inline(always)
+priv fn group_key_hash(key: [u8]) -> u64 {
+    group_key_hash_with(default_hash_key(), key)
+}
+
+@inline(always)
+priv fn group_index_len(idx: GroupIndex) -> u64 {
+    let n: u64 = idx.key_offs.len()
+    if n == 0 { 0 } else { n - 1 }
+}
+
+@inline(always)
+priv fn group_offs_len(offs: [u32]) -> u64 {
+    if offs.len == 0 { 0 } else { offs.len - 1 }
+}
+
+/// Inline byte equality for short canonical group keys (up to 64 bytes, with a
+/// 2-load fast path for 9-byte `KEY_INT`), avoiding out-of-line `common_prefix_len`.
+@inline(always)
+@overflow(wrap)
+priv fn group_key_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len
+    if n != b.len { return false }
+    if n == 9 { return a[0] == b[0] && std.bytes.load_u64_le(a, 1) == std.bytes.load_u64_le(b, 1) }
+    if n <= 64 {
+        let i: u64 = 0
+        while i + 8 <= n {
+            if std.bytes.load_u64_le(a, i) != std.bytes.load_u64_le(b, i) { return false }
+            i += 8
+        }
+        if i < n {
+            if n >= 8 { return std.bytes.load_u64_le(a, n - 8) == std.bytes.load_u64_le(b, n - 8) }
+            while i < n {
+                if a[i] != b[i] { return false }
+                i += 1
+            }
+        }
+        return true
+    }
+    std.bytes.eq(a, b)
+}
+
+/// Inline copy of `src` into `dst[at..at + src.len]` using 8-byte unaligned moves.
+/// Caller guarantees `at + src.len <= dst.len`.
+@inline(always)
+@overflow(trap)
+priv fn copy_small_key(mut dst: [u8], at: u64, src: [u8]) {
+    if src.len > 0u64 { let _ = std.slice.copy_bytes(mut dst[at..at + src.len], src) }
+}
+
+/// Probe for `key` with precomputed `hash`. Returns `(found, slot_or_gid)`:
+/// when `found` is true, the second element is the matching 0-based `gid`;
+/// when false, it is the empty slot index (meaningful when `slots.len > 0`).
+@inline(always)
+@overflow(wrap)
+priv fn group_index_probe(slots: [u64], arena: [u8], offs: [u32], key: [u8], hash: u64) -> (bool, u64) {
+    let cap: u64 = slots.len
+    if cap == 0 { return (false, 0) }
+    let mask: u64 = cap - 1
+    let tag: u64 = hash & GROUP_SLOT_TAG_MASK
+    let pos: u64 = hash & mask
+    for _ in 0..cap {
+        let s: u64 = slots[pos]
+        if s == GROUP_SLOT_EMPTY { return (false, pos) }
+        if (s & GROUP_SLOT_TAG_MASK) == tag {
+            let gid: u64 = (s & GROUP_SLOT_ID_MASK) - 1
+            let ks: u64 = offs[gid].to_u64()
+            let ke: u64 = offs[gid + 1].to_u64()
+            if ke - ks == key.len && group_key_eq(arena[ks..ke], key) {
+                return (true, gid)
+            }
+        }
+        pos = (pos + 1) & mask
+    }
+    (false, 0)
+}
+
+@cold
+@overflow(wrap)
+priv fn group_index_grow(mut idx: GroupIndex) {
+    let old_cap: u64 = idx.slots.len()
+    let new_cap: u64 = if old_cap == 0 { GROUP_INDEX_INIT_CAP } else { old_cap * 2 }
+    let next: Vec<u64> = Vec.filled(new_cap, GROUP_SLOT_EMPTY)
+    let mask: u64 = new_cap - 1
+    let count: u64 = group_index_len(idx)
+    let arena: [u8] = idx.key_arena.view_of()
+    let offs: [u32] = idx.key_offs.view_of()
+    for gid in 0..count {
+        let h: u64 = group_key_hash_with(idx.hash_key, arena[offs[gid].to_u64()..offs[gid + 1].to_u64()])
+        let entry: u64 = (h & GROUP_SLOT_TAG_MASK) | (gid + 1)
+        let pos: u64 = h & mask
+        while next[pos] != GROUP_SLOT_EMPTY {
+            pos = (pos + 1) & mask
+        }
+        next[pos] = entry
+    }
+    idx.slots = move next
+}
+
+/// Append a new distinct `key` into `idx` at `slot_hint`, growing `slots` first
+/// to keep load factor at most 0.70. Caller enforces `GROUP_INDEX_MAX_GROUPS`
+/// and `key_arena.len() + key.len <= std.u32.MAX`.
+@inline
+@overflow(wrap)
+priv fn group_index_insert_hashed(mut idx: GroupIndex, key: [u8], hash: u64, slot_hint: u64) -> u64 {
+    let gid: u64 = group_index_len(idx)
+    let cap: u64 = idx.slots.len()
+    let pos: u64 = slot_hint
+    if cap == 0 || (gid + 1) * 10 > cap * 7 {
+        group_index_grow(mut idx)
+        let mask: u64 = idx.slots.len() - 1
+        pos = hash & mask
+        while idx.slots[pos] != GROUP_SLOT_EMPTY {
+            pos = (pos + 1) & mask
+        }
+    }
+    if idx.key_offs.len() == 0 {
+        idx.key_offs.push(0u32)
+    }
+    if key.len > 0 {
+        idx.key_arena.push_bytes(key)
+    }
+    idx.key_offs.push(idx.key_arena.len().to_u32())
+    idx.slots[pos] = (hash & GROUP_SLOT_TAG_MASK) | (gid + 1)
+    gid
+}
+
+priv fn push_group(q: Query, mut buckets: Buckets) {
+    let n: u64 = q.agg_args.len()
+    if q.group_by.len() == 0 {
+        let aggs: Vec<AggState> = Vec.with_capacity(n)
+        for _ in 0..n { aggs.push(AggState {}) }
+        buckets.groups.push(Group { aggs, rowid: 0, missing: true })
+    } else {
+        for _ in 0..n { buckets.aggs.push(AggState {}) }
+        buckets.groups.push(Group { aggs: [], rowid: 0, missing: true })
+    }
+}
+
+/// Neumaier compensation keeps small terms when large inputs cancel.
+priv fn accumulate(mut a: AggState, value: f64) {
+    let sum: f64 = a.sum + value
+    if std.f64.abs(a.sum) > std.f64.abs(value) {
+        a.correction += (a.sum - sum) + value
+    } else {
+        a.correction += (value - sum) + a.sum
+    }
+    a.sum = sum
+}
+
+priv fn accumulate_int(mut a: AggState, value: i64) {
+    if value > 9_007_199_254_740_991 || value < -9_007_199_254_740_991 {
+        let low: i64 = value % 16384
+        accumulate(mut a, (value - low).to_f64())
+        accumulate(mut a, low.to_f64())
+    } else { accumulate(mut a, value.to_f64()) }
+}
+
+/// Stay exact while the sum fits. Overflow leaves the state untouched so the
+/// numeric step can seed compensation from the last exact sum.
+@inline(always)
+priv fn exact_term(mut a: AggState, i: i64) -> bool {
+    if a.real { return false }
+    let .Some(next) = add_i(a.isum, i) else { return false }
+    a.isum = next
+    true
+}
+
+priv fn add_number(mut a: AggState, v: Val, buf: Buf) {
+    let num: Val = if is_text(v) {
+        parse_numeric(val_bytes(v, buf), true) ?? Val.Real(real_of(numeric(v, buf)))
+    } else { v }
+    if num is .Int(i) && !a.real {
+        if exact_term(mut a, i) { return }
+        a.overflow = true
+    }
+    if !a.real {
+        let seed: i64 = a.isum
+        a.real = true
+        accumulate_int(mut a, seed)
+    }
+    if num is .Int(i) { accumulate_int(mut a, i) }
+    else {
+        a.overflow = false
+        accumulate(mut a, real_of(numeric(num, buf)))
+    }
+}
+
+/// Compare borrowed candidates; only the winner needs a copy.
+priv fn beats(v: Val, buf: Buf, best: OwnedVal, func: Aggregate, coll: Collation) -> bool {
+    if best is .Null { return true }
+    let w: Val = owned_ref(best, 0, .Literals)
+    let bytes: [u8] = match best { .Text(s) => s.view_of(), .Blob(s) => s.view_of(), _ => b"" }
+    let ord: Ordering = if is_text(v) && is_text(w) {
+        compare_text(val_bytes(v, buf), bytes, coll)
+    } else if class_rank(v) == 3 && class_rank(w) == 3 {
+        bytes_cmp(val_bytes(v, buf), bytes)
+    } else {
+        // Mixed classes compare by class alone; numeric pairs need no bytes.
+        sort_cmp(v, w, buf)
+    }
+    if func is .Min { ord is .Less } else { ord is .Greater }
+}
+
+@inline
+priv fn beats_state(v: Val, buf: Buf, a: AggState, aux: AggAux, func: Aggregate, coll: Collation) -> bool {
+    if a.best_tag == BEST_NONE { return true }
+    if a.best_tag == BEST_INT {
+        if v is .Int(i) { return if func is .Min { i < a.isum } else { i > a.isum } }
+        return beats(v, buf, OwnedVal.Int(a.isum), func, coll)
+    }
+    if a.best_tag == BEST_REAL { return beats(v, buf, OwnedVal.Real(a.sum), func, coll) }
+    beats(v, buf, aux.bests[a.best_id.to_u64() - 1], func, coll)
+}
+
+@inline
+priv fn best_bytes_len(a: AggState, aux: AggAux) -> u64 {
+    if a.best_tag != BEST_OWNED { return 0 }
+    match aux.bests[a.best_id.to_u64() - 1] { .Text(s) => s.len(), .Blob(s) => s.len(), _ => 0 }
+}
+
+priv fn set_best(v: Val, buf: Buf, mut a: AggState, mut aux: AggAux) {
+    if v is .Int(i) {
+        if a.best_tag == BEST_OWNED { aux.bests[a.best_id.to_u64() - 1] = OwnedVal.Null }
+        a.best_tag = BEST_INT
+        a.isum = i
+        return
+    }
+    if v is .Real(f) {
+        if a.best_tag == BEST_OWNED { aux.bests[a.best_id.to_u64() - 1] = OwnedVal.Null }
+        a.best_tag = BEST_REAL
+        a.sum = f
+        return
+    }
+    let ov: OwnedVal = owned_of(v, buf)
+    if a.best_id != 0 {
+        aux.bests[a.best_id.to_u64() - 1] = move ov
+    } else {
+        aux.bests.push(move ov)
+        a.best_id = aux.bests.len().to_u32()
+    }
+    a.best_tag = BEST_OWNED
+}
+
+priv fn concat_value(v: Val, buf: Buf, mut bytes: std.bytes.Bytes, mut retained: u64) fails { Error } {
+    let n: u64 = bytes.len()
+    if val_bytes(v, buf).len + n > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    push_val(v, buf, mut bytes)
+    charge(mut retained, bytes.len() - n)?
+}
+
+priv fn add_distinct(v: Val, buf: Buf, coll: Collation, mut state: AggState, mut aux: AggAux, mut retained: u64) -> bool fails { Error } {
+    aux.scratch.clear()
+    append_key(v, buf, coll, mut aux.scratch)
+    let kv: [u8] = aux.scratch.view_of()
+    if state.seen_id == 0 {
+        charge(mut retained, kv.len + 64)?
+        let m: std.SecureMap<Vec<u8>, u8> = std.SecureMap.with_key<Vec<u8>, u8>(aux.hash_key)
+        m.insert(own_bytes(kv), 1)
+        aux.seen.push(move m)
+        state.seen_id = aux.seen.len().to_u32()
+        return true
+    }
+    let si: u64 = state.seen_id.to_u64() - 1
+    if aux.seen[si].index_of_slice_opt(kv) is .Some { return false }
+    charge(mut retained, kv.len + 64)?
+    aux.seen[si].insert(own_bytes(kv), 1)
+    true
+}
+
+priv fn add_concat(spec: AggArg, v: Val, separator: Val, buf: Buf, count: u64, mut state: AggState, mut aux: AggAux, mut retained: u64) fails { Error } {
+    if state.text_id == 0 {
+        aux.texts.push(std.bytes.Bytes.new())
+        state.text_id = aux.texts.len().to_u32()
+    }
+    let ti: u64 = state.text_id.to_u64() - 1
+    if count > 1 {
+        if spec.separator is .Some { concat_value(separator, buf, mut aux.texts[ti], mut retained)? }
+        else { charge(mut retained, 1)?; aux.texts[ti].push_byte(',') }
+    }
+    concat_value(v, buf, mut aux.texts[ti], mut retained)?
+}
+
+priv fn add_agg(spec: AggArg, v: Val, separator: Val, buf: Buf, coll: Collation, mut state: AggState, mut aux: AggAux, mut retained: u64) -> bool fails { Error } {
+    if v is .Null { return (spec.func is .Min | .Max) && state.best_tag == BEST_NONE }
+    if spec.distinct && !add_distinct(v, buf, coll, mut state, mut aux, mut retained)? { return false }
+    state.count += 1
+    match spec.func {
+        .Count => (),
+        .Concat => add_concat(spec, v, separator, buf, state.count, mut state, mut aux, mut retained)?,
+        .Sum | .Avg | .Total => add_number(mut state, v, buf),
+        .Min | .Max => {
+            if beats_state(v, buf, state, aux, spec.func, coll) {
+                let old: u64 = best_bytes_len(state, aux)
+                let add: u64 = val_bytes(v, buf).len
+                if add > old { charge(mut retained, add - old)? } else { retained -= old - add }
+                set_best(v, buf, mut state, mut aux)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Finalize a scalar aggregate (`COUNT`, `SUM`, `AVG`, `TOTAL`) without touching
+/// `aux` or `tmp`.
+@inline
+priv fn scalar_group_result(a: AggState, func: Aggregate) -> Val fails { Error } {
+    if func is .Count { return Val.Int(a.count.to_i64()) }
+    if a.count == 0 { return if func is .Total { Val.Real(0.0) } else { Val.Null } }
+    if func is .Sum {
+        if a.overflow { fail Error.IntegerOverflow }
+        if !a.real { return Val.Int(a.isum) }
+    }
+    let sum: f64 = if a.real { a.sum } else { a.isum.to_f64() }
+    if std.f64.abs(a.correction) < std.f64.INFINITY { sum += a.correction }
+    if std.f64.is_nan(sum) { return Val.Null }
+    if func is .Avg { return Val.Real(sum / a.count.to_f64()) }
+    Val.Real(sum)
+}
+
+priv fn group_result(a: AggState, func: Aggregate, aux: AggAux, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    if func is .Count { return Val.Int(a.count.to_i64()) }
+    if func is .Min | .Max {
+        if a.best_tag == BEST_NONE { return Val.Null }
+        if a.best_tag == BEST_INT { return Val.Int(a.isum) }
+        if a.best_tag == BEST_REAL { return Val.Real(a.sum) }
+        return lend_owned(aux.bests[a.best_id.to_u64() - 1], .Computed, mut tmp)?
+    }
+    if func is .Concat {
+        if a.count == 0 { return Val.Null }
+        let bytes: [u8] = if a.text_id == 0 { b"" } else { aux.texts[a.text_id.to_u64() - 1].view_of() }
+        return computed(bytes, true, mut tmp)?
+    }
+    scalar_group_result(a, func)?
+}
+
+priv fn group_index_exact(q: Query, row: RowView, mut tmp: std.bytes.Bytes, mut buckets: Buckets) -> (u64, bool) fails { Error } {
+    if q.group_by.len() == 0 {
+        if buckets.groups.len() > 0 { return (0, false) }
+        return (group_for_key(q, mut buckets)?, false)
+    }
+    buckets.key.clear()
+    let all_exact: bool = true
+    for e in q.group_by {
+        let v: Val = eval_leaf(q, row, gs_target(q, e), mut tmp)?
+        if v is .Real { all_exact = false }
+        let buf: Buf = row.buf(q, tmp)
+        let bl: u64 = val_bytes(v, buf).len
+        if bl > MAX_RETAINED || buckets.key.len() + 9 > MAX_RETAINED - bl { fail Error.ResourceLimit }
+        append_key(v, buf, expr_coll(q, e), mut buckets.key)
+    }
+    (group_for_key_grouped(q, mut buckets)?, all_exact)
+}
+
+priv fn group_index(q: Query, row: RowView, mut tmp: std.bytes.Bytes, mut buckets: Buckets) -> u64 fails { Error } {
+    let (gi, _) = group_index_exact(q, row, mut tmp, mut buckets)?
+    gi
+}
+
+/// Usable byte capacity of the backing class chosen by `std.bytes.Bytes.with_capacity(n)`
+/// (mirrors `std.rt.buf_class_usable`: `24..4096` across the 15 cached classes leaving 8 trailing
+/// guard bytes, exact `n` above 4096; under `BLOOD_RT_GUARD=1` every allocation stays exact `n`,
+/// which is always `<= arena_slab_cap(n)`).
+@inline
+priv fn arena_slab_cap(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if n <= 24 { return 24 }
+    if n <= 56 { return 56 }
+    if n <= 64 { return 64 }
+    if n <= 96 { return 96 }
+    if n <= 128 { return 128 }
+    if n <= 192 { return 192 }
+    if n <= 256 { return 256 }
+    if n <= 384 { return 384 }
+    if n <= 512 { return 512 }
+    if n <= 768 { return 768 }
+    if n <= 1024 { return 1024 }
+    if n <= 1536 { return 1536 }
+    if n <= 2048 { return 2048 }
+    if n <= 3072 { return 3072 }
+    if n <= 4096 { return 4096 }
+    n
+}
+
+/// Pre-grow `arena` via a fresh bounded allocation so `Bytes.grow` (and `buf_grow_u8`)
+/// cannot double its backing capacity past `MAX_RETAINED`, charging the full usable
+/// capacity into `retained`. Leaves `arena` and `retained` untouched on error.
+@cold
+priv fn group_key_grow_multi(cur_cap: u64, cur_len: u64, want: u64, fixed: u64, mut arena: std.bytes.Bytes, mut retained: u64) fails { Error } {
+    let non_arena: u64 = (retained - cur_cap) + fixed
+    let avail: u64 = MAX_RETAINED - non_arena
+    let min_cap: u64 = arena_slab_cap(want)
+    if min_cap > avail { fail Error.ResourceLimit }
+    let doubled: u64 = if cur_cap == 0 {
+        std.num.max(want, 64u64)
+    } else if cur_cap > MAX_RETAINED / 2 {
+        MAX_RETAINED
+    } else {
+        std.num.max(want, cur_cap * 2)
+    }
+    let doubled_cap: u64 = arena_slab_cap(doubled)
+    let next_cap: u64 = if doubled_cap <= avail {
+        doubled_cap
+    } else {
+        let half: u64 = cur_cap + (avail - cur_cap) / 2
+        let mid_cap: u64 = arena_slab_cap(std.num.max(want, half))
+        if mid_cap <= avail { mid_cap } else { min_cap }
+    }
+    let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(next_cap)
+    let actual_cap: u64 = next.cap()
+    if actual_cap < want || actual_cap > avail { fail Error.ResourceLimit }
+    if cur_len > 0 { next.push_bytes(arena.view_of()) }
+    arena = move next
+    retained = non_arena + actual_cap
+}
+
+/// Charge a new `KEY_ONLY_MULTI` group against `retained`, keeping `retained >= arena.cap()`
+/// and `retained <= MAX_RETAINED`. Callers always initialize `key_only` via `init_key_only`
+/// before the first insert, so `arena.cap()` is charged from the very first allocation.
+@inline
+priv fn group_key_charge_multi(n_aggs: u64, key_len: u64, mut arena: std.bytes.Bytes, mut retained: u64) fails { Error } {
+    if n_aggs > (MAX_RETAINED - 224) / 224 { fail Error.ResourceLimit }
+    let fixed: u64 = 224 + 224 * n_aggs
+    let cur_cap: u64 = arena.cap()
+    let cur_len: u64 = arena.len()
+    if retained < cur_cap { fail Error.Corrupt }
+    if retained > MAX_RETAINED - fixed { fail Error.ResourceLimit }
+    let want: u64 = cur_len + key_len
+    if want <= cur_cap {
+        retained += fixed
+        return
+    }
+    group_key_grow_multi(cur_cap, cur_len, want, fixed, mut arena, mut retained)?
+}
+
+@cold
+priv fn group_for_key_insert_slice(q: Query, kv: [u8], h: u64, slot_hint: u64, mut buckets: Buckets) -> u64 fails { Error } {
+    let id: u64 = buckets.groups.len()
+    if group_index_len(buckets.index) != id { fail Error.Corrupt }
+    if id >= GROUP_INDEX_MAX_GROUPS || kv.len > std.u32.MAX.to_u64() - buckets.index.key_arena.len() {
+        fail Error.ResourceLimit
+    }
+    if buckets.key_only == KEY_ONLY_MULTI {
+        group_key_charge_multi(q.agg_args.len(), kv.len, mut buckets.index.key_arena, mut buckets.retained)?
+    } else {
+        charge(mut buckets.retained, kv.len + 224 + 224 * q.agg_args.len())?
+    }
+    let _ = group_index_insert_hashed(mut buckets.index, kv, h, slot_hint)
+    push_group(q, mut buckets)
+    id
+}
+
+@cold
+priv fn group_for_key_insert(q: Query, h: u64, slot_hint: u64, mut buckets: Buckets) -> u64 fails { Error } {
+    let id: u64 = buckets.groups.len()
+    let key_len: u64 = buckets.key.len()
+    if group_index_len(buckets.index) != id { fail Error.Corrupt }
+    if id >= GROUP_INDEX_MAX_GROUPS || key_len > std.u32.MAX.to_u64() - buckets.index.key_arena.len() {
+        fail Error.ResourceLimit
+    }
+    if buckets.key_only == KEY_ONLY_MULTI {
+        group_key_charge_multi(q.agg_args.len(), key_len, mut buckets.index.key_arena, mut buckets.retained)?
+    } else {
+        charge(mut buckets.retained, key_len + 224 + 224 * q.agg_args.len())?
+    }
+    let kv: [u8] = buckets.key.view_of()
+    let _ = group_index_insert_hashed(mut buckets.index, kv, h, slot_hint)
+    push_group(q, mut buckets)
+    id
+}
+
+/// Resolve a canonical key slice directly without writing `buckets.key`.
+/// Caller must ensure `q.group_by.len() > 0` and not inspect `buckets.key` after.
+priv fn group_for_key_slice(q: Query, kv: [u8], mut buckets: Buckets) -> u64 fails { Error } {
+    let h: u64 = group_key_hash_with(buckets.index.hash_key, kv)
+    let (found, slot_or_gid) = group_index_probe(
+        buckets.index.slots.view_of(),
+        buckets.index.key_arena.view_of(),
+        buckets.index.key_offs.view_of(),
+        kv,
+        h,
+    )
+    if found { return slot_or_gid }
+    group_for_key_insert_slice(q, kv, h, slot_or_gid, mut buckets)?
+}
+
+/// Resolve a canonical key stored in `buckets.key` (`q.group_by.len() > 0`).
+priv fn group_for_key_grouped(q: Query, mut buckets: Buckets) -> u64 fails { Error } {
+    let kv: [u8] = buckets.key.view_of()
+    let h: u64 = group_key_hash_with(buckets.index.hash_key, kv)
+    let (found, slot_or_gid) = group_index_probe(
+        buckets.index.slots.view_of(),
+        buckets.index.key_arena.view_of(),
+        buckets.index.key_offs.view_of(),
+        kv,
+        h,
+    )
+    if found { return slot_or_gid }
+    group_for_key_insert(q, h, slot_or_gid, mut buckets)?
+}
+
+/// Both scans resolve a canonical key here, including the retained-byte charge.
+priv fn group_for_key(q: Query, mut buckets: Buckets) -> u64 fails { Error } {
+    if q.group_by.len() == 0 {
+        if buckets.groups.len() > 0 { return 0 }
+        charge(mut buckets.retained, 224 + 224 * q.agg_args.len())?
+        push_group(q, mut buckets)
+        return 0
+    }
+    group_for_key_grouped(q, mut buckets)?
+}
+
+priv fn compact_sample_bytes(mut buckets: Buckets) {
+    let live: u64 = 0
+    for i in 0..buckets.groups.len() { live += buckets.groups[i].sample_len.to_u64() }
+    let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(live)
+    let src: [u8] = buckets.sample_bytes.view_of()
+    for g in mut buckets.groups {
+        let n: u64 = g.sample_len.to_u64()
+        let off: u64 = g.sample_off.to_u64()
+        g.sample_off = next.len().to_u32()
+        g.sample_cap = n.to_u32()
+        if n > 0 { next.push_bytes(src[off..(off + n)]) }
+    }
+    buckets.sample_bytes = move next
+    buckets.dead_sample_bytes = 0
+}
+
+priv fn compact_sample_recs(mut buckets: Buckets) {
+    let live: u64 = 0
+    for i in 0..buckets.groups.len() { live += buckets.groups[i].rec_len.to_u64() }
+    let next_t: Vec<u64> = Vec.with_capacity(live)
+    let next_o: Vec<u64> = Vec.with_capacity(live)
+    for g in mut buckets.groups {
+        let n: u64 = g.rec_len.to_u64()
+        let off: u64 = g.rec_off.to_u64()
+        g.rec_off = next_t.len().to_u32()
+        g.rec_cap = n.to_u32()
+        for k in 0..n {
+            next_t.push(buckets.sample_types[off + k])
+            next_o.push(buckets.sample_offs[off + k])
+        }
+    }
+    buckets.sample_types = move next_t
+    buckets.sample_offs = move next_o
+    buckets.dead_sample_recs = 0
+}
+
+priv fn compact_sample_vals(mut buckets: Buckets) {
+    let live: u64 = 0
+    for i in 0..buckets.groups.len() { live += buckets.groups[i].val_len.to_u64() }
+    let next: Vec<Val> = Vec.with_capacity(live)
+    for g in mut buckets.groups {
+        let n: u64 = g.val_len.to_u64()
+        let off: u64 = g.val_off.to_u64()
+        g.val_off = next.len().to_u32()
+        g.val_cap = n.to_u32()
+        for k in 0..n { next.push(buckets.sample_vals[off + k]) }
+    }
+    buckets.sample_vals = move next
+    buckets.dead_sample_vals = 0
+}
+
+priv fn save_sample(row: RowView, gi: u64, mut buckets: Buckets) fails { Error } {
+    let old_bytes: u64 = buckets.groups[gi].sample_len.to_u64() + 16 * buckets.groups[gi].rec_len.to_u64() + 24 * buckets.groups[gi].val_len.to_u64()
+    let pn: u64 = row.payload.len
+    let rn: u64 = row.types.len
+    let vn: u64 = row.values.len
+    let new_bytes: u64 = pn + 16 * rn + 24 * vn
+    if new_bytes > old_bytes { charge(mut buckets.retained, new_bytes - old_bytes)? }
+    else { buckets.retained -= old_bytes - new_bytes }
+
+    if pn == 0 {
+        buckets.groups[gi].sample_len = 0
+    } else if pn <= buckets.groups[gi].sample_cap.to_u64() {
+        buckets.sample_bytes.copy_from_slice(buckets.groups[gi].sample_off.to_u64(), row.payload, 0, pn)
+        buckets.groups[gi].sample_len = pn.to_u32()
+    } else {
+        buckets.dead_sample_bytes += buckets.groups[gi].sample_cap.to_u64()
+        buckets.groups[gi].sample_len = 0
+        buckets.groups[gi].sample_cap = 0
+        let used: u64 = buckets.sample_bytes.len()
+        if used > 65536 && (buckets.dead_sample_bytes * 2 > used || used > buckets.retained * 2 + 65536) {
+            compact_sample_bytes(mut buckets)
+        } else if used > std.u32.MAX.to_u64() - pn {
+            compact_sample_bytes(mut buckets)
+        }
+        let off: u64 = buckets.sample_bytes.len()
+        buckets.sample_bytes.push_bytes(row.payload)
+        buckets.groups[gi].sample_off = off.to_u32()
+        buckets.groups[gi].sample_len = pn.to_u32()
+        buckets.groups[gi].sample_cap = pn.to_u32()
+    }
+
+    if rn == 0 {
+        buckets.groups[gi].rec_len = 0
+    } else if rn <= buckets.groups[gi].rec_cap.to_u64() {
+        let off: u64 = buckets.groups[gi].rec_off.to_u64()
+        for k in 0..rn {
+            buckets.sample_types[off + k] = row.types[k]
+            buckets.sample_offs[off + k] = row.offsets[k]
+        }
+        buckets.groups[gi].rec_len = rn.to_u32()
+    } else {
+        buckets.dead_sample_recs += buckets.groups[gi].rec_cap.to_u64()
+        buckets.groups[gi].rec_len = 0
+        buckets.groups[gi].rec_cap = 0
+        let used: u64 = buckets.sample_types.len()
+        if used > 4096 && (buckets.dead_sample_recs * 2 > used || used * 16 > buckets.retained * 2 + 65536) {
+            compact_sample_recs(mut buckets)
+        } else if used > std.u32.MAX.to_u64() - rn {
+            compact_sample_recs(mut buckets)
+        }
+        let off: u64 = buckets.sample_types.len()
+        buckets.sample_types.reserve(rn)
+        buckets.sample_offs.reserve(rn)
+        for k in 0..rn {
+            buckets.sample_types.push(row.types[k])
+            buckets.sample_offs.push(row.offsets[k])
+        }
+        buckets.groups[gi].rec_off = off.to_u32()
+        buckets.groups[gi].rec_len = rn.to_u32()
+        buckets.groups[gi].rec_cap = rn.to_u32()
+    }
+
+    if vn == 0 {
+        buckets.groups[gi].val_len = 0
+    } else if vn <= buckets.groups[gi].val_cap.to_u64() {
+        let off: u64 = buckets.groups[gi].val_off.to_u64()
+        for k in 0..vn { buckets.sample_vals[off + k] = row.values[k] }
+        buckets.groups[gi].val_len = vn.to_u32()
+    } else {
+        buckets.dead_sample_vals += buckets.groups[gi].val_cap.to_u64()
+        buckets.groups[gi].val_len = 0
+        buckets.groups[gi].val_cap = 0
+        let used: u64 = buckets.sample_vals.len()
+        if used > 4096 && (buckets.dead_sample_vals * 2 > used || used * 24 > buckets.retained * 2 + 65536) {
+            compact_sample_vals(mut buckets)
+        } else if used > std.u32.MAX.to_u64() - vn {
+            compact_sample_vals(mut buckets)
+        }
+        let off: u64 = buckets.sample_vals.len()
+        buckets.sample_vals.reserve(vn)
+        for k in 0..vn { buckets.sample_vals.push(row.values[k]) }
+        buckets.groups[gi].val_off = off.to_u32()
+        buckets.groups[gi].val_len = vn.to_u32()
+        buckets.groups[gi].val_cap = vn.to_u32()
+    }
+}
+
+priv fn is_last_minmax_agg(q: Query, at: u64) -> bool {
+    for j in (at + 1)..q.agg_args.len() {
+        if q.agg_args[j].func is .Min | .Max { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn key_col_index(cols: [u32; 8], count: u64, ci: u32) -> i64 {
+    for k in 0..count {
+        if cols[k] == ci { return k.to_i64() }
+    }
+    -1i64
+}

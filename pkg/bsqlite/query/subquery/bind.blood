@@ -1,0 +1,1008 @@
+/// `bsqlite` subquery row-set binding, reachability, and expression column-ref helpers.
+namespace bsqlite
+
+priv fn bind_row_set(mut q: Query, sub_i: u64, target: ExprId, probe: ExprId, kind: TestKind, inner_first: bool, rel: Relation) fails { Error } {
+    let sub = q.subqueries[sub_i]
+    let at: u64 = sub.row_at.to_u64()
+    let id: u32 = q.sets.len().to_u32()
+    if kind is .RowScalar {
+        let k: u64 = sub.row_count.to_u64()
+        if rel.cols.len() != k + 1 { fail Error.Sql { at } }
+        let keys: Vec<Val> = []
+        let payload: Vec<Val> = []
+        for row in rel.rows {
+            keys.push(subquery_value(row.vals[k], mut q.lits)?)
+            for j in 0..k { payload.push(subquery_value(row.vals[j], mut q.lits)?) }
+        }
+        let cols_aff: Vec<Affinity> = []
+        for j in 0..k { cols_aff.push(rel.cols[j].affinity) }
+        let row_errs: Vec<SetRowErr> = []
+        let poison_keys: Vec<Val> = []
+        let poison_errs: Vec<Error> = []
+        collect_deferred_errs(mut q, rel, mut row_errs, mut poison_keys, mut poison_errs)?
+        q.sets.push(Membership {
+            keys, payload, row_errs, poison_keys, poison_errs,
+            index: std.SecureMap.with_key<Vec<u8>, u64>(default_hash_key()),
+            aff: rel.cols[k].affinity, coll: rel.cols[k].coll,
+            inner_first, width: k.to_u32(), probe_first: sub.row_first, cols_aff,
+        })
+        q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id, kind })
+        return
+    }
+    if sub.row_pair == 1 {
+        let k: u64 = rel.cols.len()
+        let keys: Vec<Val> = []
+        if rel.rows.len() > 0 {
+            for j in 0..k { keys.push(subquery_value(rel.rows[0].vals[j], mut q.lits)?) }
+        }
+        let cols_aff: Vec<Affinity> = []
+        for j in 0..k { cols_aff.push(rel_in_aff(rel, j)) }
+        q.sets.push(Membership {
+            keys, payload: [],
+            index: std.SecureMap.with_key<Vec<u8>, u64>(default_hash_key()),
+            aff: .None, coll: .Binary,
+            inner_first: false, width: k.to_u32(), probe_first: 0, cols_aff,
+            compound_rhs: rel.is_compound,
+        })
+        q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id, kind: TestKind.RowHold })
+        return
+    }
+    if sub.row_pair == 2 {
+        let lhs_target: u64 = sub.row_first.to_u64()
+        let .SetTest(lhs_st) = q.exprs[lhs_target].kind else { fail Error.Corrupt }
+        if !(lhs_st.kind is .RowHold) { fail Error.Corrupt }
+        let k: u64 = q.sets[lhs_st.id].width.to_u64()
+        if rel.cols.len() != k { fail Error.Sql { at } }
+        let keys: Vec<Val> = []
+        let cols_aff: Vec<Affinity> = []
+        let cols_coll: Vec<Collation> = []
+        for j in 0..k { cols_aff.push(rel_in_aff(rel, j)) }
+        if sub.row_op != 0 {
+            if rel.rows.len() > 0 {
+                for j in 0..k { keys.push(subquery_value(rel.rows[0].vals[j], mut q.lits)?) }
+            }
+        } else {
+            for row in rel.rows {
+                for j in 0..k { keys.push(subquery_value(row.vals[j], mut q.lits)?) }
+            }
+            for j in 0..k {
+                if rel_in_has_agg_ep(rel, j) { fail Error.Unsupported }
+                cols_coll.push(rel_in_coll(rel, j))
+            }
+        }
+        // Both sides are uncorrelated, so fold the comparison/membership once to a
+        // constant Val for O(1) per-outer-row evaluation (avoiding per-row scans).
+        let lhs_set: Membership = q.sets[lhs_st.id]
+        let aff_mode: RowAffMode = if lhs_set.compound_rhs || rel.is_compound { .Combined } else { .Side }
+        let lits: [u8] = q.lits.view_of()
+        let res: Val = if sub.row_op != 0 {
+            eval_row_pair_cmp(sub.row_op, k, lhs_set.keys.view_of(), lhs_set.cols_aff.view_of(), keys.view_of(), cols_aff.view_of(), lits, .Side)
+        } else {
+            eval_row_pair_in(sub.row_swapped, k, lhs_set.keys.view_of(), lhs_set.cols_aff.view_of(), keys.view_of(), cols_aff.view_of(), cols_coll.view_of(), lits, aff_mode)
+        }
+        q.exprs[target.raw].kind = ExprKind.Lit(res)
+        return
+    }
+    let k: u64 = sub.row_count.to_u64()
+    if rel.cols.len() != k { fail Error.Sql { at } }
+    let keys: Vec<Val> = []
+    let cols_aff: Vec<Affinity> = []
+    let cols_coll: Vec<Collation> = []
+    let cols_explicit: Vec<bool> = []
+    for j in 0..k { cols_aff.push(rel_in_aff(rel, j)) }
+    let out_kind: TestKind = if sub.row_op == 0 {
+        for row in rel.rows {
+            for j in 0..k { keys.push(subquery_value(row.vals[j], mut q.lits)?) }
+        }
+        for j in 0..k {
+            if rel_in_has_agg_ep(rel, j) { fail Error.Unsupported }
+            cols_coll.push(rel_in_coll(rel, j))
+            cols_explicit.push(rel_in_explicit(rel, j))
+        }
+        let neg: bool = match kind { .In(n) => n, _ => false }
+        TestKind.RowSubIn(neg)
+    } else {
+        if rel.rows.len() > 0 {
+            for j in 0..k { keys.push(subquery_value(rel.rows[0].vals[j], mut q.lits)?) }
+        }
+        if sub.row_op == ROW_OP_BETWEEN { TestKind.RowSubBetween(sub.row_swapped) }
+        else if sub.row_op == ROW_OP_CASE { TestKind.RowSubCase(sub.row_arms) }
+        else { TestKind.RowSubCmp(sub.row_op, sub.row_swapped) }
+    }
+    q.sets.push(Membership {
+        keys, payload: [],
+        index: std.SecureMap.with_key<Vec<u8>, u64>(default_hash_key()),
+        aff: .None, coll: .Binary,
+        inner_first: false, width: k.to_u32(), probe_first: sub.row_first,
+        cols_aff, cols_coll, cols_explicit, compound_rhs: rel.is_compound,
+    })
+    q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id, kind: out_kind })
+}
+
+priv fn bind_set(mut q: Query, target: ExprId, probe: ExprId, kind: TestKind, inner_first: bool, rel: Relation) fails { Error } {
+    if find_sub_by_target(q, target) is .Some(sub_i) {
+        let sub = q.subqueries[sub_i]
+        if kind is .RowScalar || sub.row_count >= 2 || sub.row_pair != 0 {
+            bind_row_set(mut q, sub_i, target, probe, kind, inner_first, rel)?
+            return
+        }
+    }
+    let k: u64 = if kind is .Scalar { 1 } else { 0 }
+    if rel.cols.len() != k + 1 { fail Error.Unsupported }
+    let keys: Vec<Val> = []
+    let payload: Vec<Val> = []
+    for row in rel.rows {
+        keys.push(subquery_value(row.vals[k], mut q.lits)?)
+        if kind is .Scalar { payload.push(subquery_value(row.vals[0], mut q.lits)?) }
+    }
+    let id: u32 = q.sets.len().to_u32()
+    if kind is .In && rel_in_has_agg_ep(rel, k) { fail Error.Unsupported }
+    let coll: Collation = if kind is .In && k < rel.in_coll.len() { rel.in_coll[k] } else { rel.cols[k].coll }
+    let coll_explicit: bool = if kind is .In { rel_in_explicit(rel, k) } else { false }
+    let aff: Affinity = if kind is .In { rel_in_aff(rel, k) } else { rel.cols[k].affinity }
+    let row_errs: Vec<SetRowErr> = []
+    let poison_keys: Vec<Val> = []
+    let poison_errs: Vec<Error> = []
+    if kind is .Scalar {
+        collect_deferred_errs(mut q, rel, mut row_errs, mut poison_keys, mut poison_errs)?
+    }
+    q.sets.push(Membership {
+        keys, payload, row_errs, poison_keys, poison_errs,
+        index: std.SecureMap.with_key<Vec<u8>, u64>(default_hash_key()),
+        aff, coll, coll_explicit, inner_first,
+    })
+    if kind is .Scalar { q.exprs[target.raw].affinity = rel.cols[0].affinity }
+    q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id, kind })
+}
+
+priv fn collect_deferred_errs(mut q: Query, rel: Relation, mut row_errs: Vec<SetRowErr>,
+                              mut poison_keys: Vec<Val>, mut poison_errs: Vec<Error>) fails { Error } {
+    if rel.row_errs.len() == 0 && rel.poison_errs.len() == 0 { return }
+    let ei: u64 = 0
+    for ri in 0..rel.rows.len() {
+        if ei < rel.row_errs.len() && rel.row_errs[ei].ord == rel.rows[ri].ord {
+            let re = rel.row_errs[ei]
+            row_errs.push(SetRowErr { row: ri, err: re.err, skippable: re.skippable })
+            ei += 1
+        }
+    }
+    for pe in rel.poison_errs {
+        poison_keys.push(subquery_value(pe.key, mut q.lits)?)
+        poison_errs.push(pe.err)
+    }
+}
+
+priv fn is_deferrable_sub_err(err: Error) -> bool {
+    err is .IntegerOverflow | .Sql | .ResourceLimit
+}
+
+priv fn bind_deferred_err(mut q: Query, target: ExprId, probe: ExprId, kind: SubqueryKind, aff: Affinity, err: Error) {
+    let p: ExprId = match kind { .Membership(e, _) => e, _ => probe }
+    q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe: p, id: std.u32.MAX, kind: TestKind.DeferredErr(err) })
+    if kind is .ScalarValue { q.exprs[target.raw].affinity = aff }
+}
+
+priv fn enclosing_sub_step(q: Query, cur: ExprId) -> Option<(ExprId, bool)> {
+    for sub in q.subqueries {
+        if sub.target == cur { continue }
+        let hit: bool = match sub.kind {
+            .Membership(operand, _) => expr_reaches(q, operand, cur, 0),
+            _ => false,
+        }
+        if !hit && sub.row_pair == 2 && sub.row_first == cur.raw { hit = true }
+        if !hit && sub.row_count >= 2 && sub.row_pair == 0 {
+            let n: u64 = sub_arg_count(sub)
+            let base: u64 = sub.row_first.to_u64()
+            for k in 0..n {
+                if expr_reaches(q, q.args[base + k], cur, 0) { hit = true; break }
+            }
+        }
+        if hit { return .Some((sub.target, sub.row_op != 0)) }
+    }
+    .None
+}
+
+priv fn enclosing_sub_target(q: Query, target: ExprId) -> ExprId {
+    let cur: ExprId = target
+    let steps: u64 = 0
+    while steps < q.subqueries.len() {
+        let .Some((nt, _)) = enclosing_sub_step(q, cur) else { break }
+        cur = nt
+        steps += 1
+    }
+    cur
+}
+
+priv fn sub_only_in_empty_row_in(q: Query, target: ExprId) -> bool {
+    let root: ExprId = enclosing_sub_target(q, target)
+    for node in q.exprs {
+        if node.kind is .InList(x) && x.count == 0 && expr_reaches(q, x.operand, root, 0) { return true }
+        if node.kind is .SetTest(st) && st.id.to_u64() < q.sets.len() {
+            if st.kind is .RowListIn(_, rows) && rows == 0 {
+                let set: Membership = q.sets[st.id]
+                let base: u64 = set.probe_first.to_u64()
+                for k in 0..set.width.to_u64() {
+                    if expr_reaches(q, q.args[base + k], root, 0) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn sub_reachable_in_value_rows(q: Query, target: ExprId, limit_rows: u64) -> bool {
+    let root: ExprId = enclosing_sub_target(q, target)
+    let end: u64 = if limit_rows < q.value_rows.len() { limit_rows } else { q.value_rows.len() }
+    for r in 0..end {
+        for e in q.value_rows[r] {
+            if expr_reaches(q, e, root, 0) { return true }
+        }
+    }
+    false
+}
+
+priv fn sub_only_in_projection(q: Query, target: ExprId) -> bool {
+    let root: ExprId = enclosing_sub_target(q, target)
+    if q.filter is .Some(fe) && expr_reaches(q, fe, root, 0) { return false }
+    for src in q.sources {
+        if src.on is .Some(oe) && expr_reaches(q, oe, root, 0) { return false }
+    }
+    for ok in q.order {
+        if expr_reaches(q, ok.expr, root, 0) { return false }
+    }
+    for c in q.cols {
+        if c.alias is .Some(alias) && expr_reaches(q, c.expr, root, 0) {
+            for other in q.subqueries {
+                if other.probe.raw.to_u64() >= q.projected { return false }
+            }
+            for j in q.projected..q.exprs.len() {
+                if q.exprs[j].kind is .Name(sp) && q.exprs[j].qualifier is .None &&
+                    name_eq(span_str(q.lits.view_of(), sp), alias) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn sub_in_row_test(q: Query, target: ExprId) -> bool {
+    let root: ExprId = target
+    let steps: u64 = 0
+    while steps < q.subqueries.len() {
+        let .Some((nt, is_row_op)) = enclosing_sub_step(q, root) else { break }
+        if is_row_op { return true }
+        root = nt
+        steps += 1
+    }
+    for node in q.exprs {
+        if node.kind is .SetTest(st) && st.id.to_u64() < q.sets.len() {
+            if st.kind is .RowListIn | .RowSubIn | .In | .RowHold | .DeferredErr { continue }
+            let set: Membership = q.sets[st.id]
+            let n: u64 = row_test_args(set, st.kind)
+            let base: u64 = set.probe_first.to_u64()
+            for k in 0..n {
+                if expr_reaches(q, q.args[base + k], root, 0) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn clone_between_membership(m: Membership, mode: BetweenMode) -> Membership {
+    Membership {
+        keys: m.keys.clone(),
+        payload: m.payload.clone(),
+        index: std.SecureMap.with_key<Vec<u8>, u64>(m.hash_key),
+        has_null: m.has_null,
+        aff: m.aff,
+        coll: m.coll,
+        inner_first: m.inner_first,
+        probe_mode: m.probe_mode,
+        width: m.width,
+        probe_first: m.probe_first,
+        cols_aff: m.cols_aff.clone(),
+        cols_coll: m.cols_coll.clone(),
+        cols_explicit: m.cols_explicit.clone(),
+        compound_rhs: m.compound_rhs,
+        between_mode: mode,
+        null_rows: m.null_rows.clone(),
+        hash_key: m.hash_key,
+    }
+}
+
+priv fn push_cloned_expr(mut q: Query, orig: ExprId, kind: ExprKind) -> ExprId {
+    let id: ExprId = expr_id(q.exprs.len())
+    let node: ExprNode = q.exprs[orig.raw]
+    node.kind = kind
+    q.exprs.push(node)
+    if orig.raw.to_u64() < q.facts.len() { q.facts.push(q.facts[orig.raw]) }
+    id
+}
+
+priv fn build_operand_mask(q: Query) -> Vec<bool> {
+    let mask: Vec<bool> = Vec.filled(q.exprs.len(), false)
+    for op in q.operands {
+        if op.node.raw.to_u64() < mask.len() { mask[op.node.raw] = true }
+    }
+    mask
+}
+
+/// True when `e` depends on a row column, subquery/aggregate, or parameter site.
+/// `was_operand` preserves operand sites after `resolve_operands` rewrites
+/// `.Extension` nodes to `.Lit`.
+priv fn expr_uses_row(q: Query, e: ExprId, depth: u32, was_operand: [bool]) -> bool {
+    if depth >= MAX_EXPR_DEPTH { return true }
+    if e.raw.to_u64() >= q.exprs.len() { return false }
+    if e.raw.to_u64() < was_operand.len && was_operand[e.raw] { return true }
+    let node: ExprNode = q.exprs[e.raw]
+    if node.register_coll is .Some { return true }
+    match node.kind {
+        .Col(_) | .Rowid | .CmpCol(_) | .Name(_) | .Extension(_) | .SetTest(_) | .Agg(_) | .Win(_) => true,
+        .Lit(_) | .Truth(_) | .Star => false,
+        _ => expr_any_std_child(q, node.kind, .UsesRow, depth + 1, [], was_operand),
+    }
+}
+
+@derive(Copy)
+priv enum TmpScope { Bound, Clause }
+
+priv fn col_index_is_virtual(cols: [ColSpec], ci: u32) -> bool {
+    ci != ROWID_COL && (ci.to_u64() >= cols.len || cols[ci].generated_virtual)
+}
+
+priv fn literal_text_len(v: Val) -> u64 {
+    match v {
+        .Null => 0,
+        .Int(_) => 20,
+        .Real(_) => 32,
+        .Text { len, .. } | .LitText { len, .. } | .Blob { len, .. } |
+        .LitBlob { len, .. } | .AggText { len, .. } | .AggBlob { len, .. } |
+        .JsonText { len, .. } => len.to_u64(),
+    }
+}
+
+/// Upper bound in bytes on the text produced by an `||` operand, charging every
+/// intermediate concatenation appended to the per-row scratch buffer `tmp`
+/// against the single shared `budget`.
+priv fn safe_concat_len(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_fails: bool, mut budget: u64) -> Option<u64> {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return .None }
+    match q.exprs[e.raw].kind {
+        .Lit(v) => .Some(literal_text_len(v)),
+        .Truth(_) => .Some(1),
+        .Alias(x) | .Positive(x) => safe_concat_len(q, x, cols, depth + 1, param_fails, mut budget),
+        .Neg(x) => if expr_tmp_ok(q, x, cols, depth + 1, param_fails, .Bound, mut budget) { .Some(32) } else { .None },
+        .Not(x) => if expr_tmp_ok(q, x, cols, depth + 1, param_fails, .Bound, mut budget) { .Some(1) } else { .None },
+        .IsNull(x) => if expr_tmp_ok(q, x.operand, cols, depth + 1, param_fails, .Bound, mut budget) { .Some(1) } else { .None },
+        .Bin(x) if x.op == OP_CONCAT => {
+            let .Some(a) = safe_concat_len(q, x.lhs, cols, depth + 1, param_fails, mut budget) else { return .None }
+            let .Some(b) = safe_concat_len(q, x.rhs, cols, depth + 1, param_fails, mut budget) else { return .None }
+            if a > budget || b > budget - a { return .None }
+            let total: u64 = a + b
+            budget -= total
+            .Some(total)
+        }
+        .Bin(x) if x.op != OP_ARROW && x.op != OP_ARROW2 => {
+            if expr_tmp_ok(q, x.lhs, cols, depth + 1, param_fails, .Bound, mut budget) &&
+                expr_tmp_ok(q, x.rhs, cols, depth + 1, param_fails, .Bound, mut budget) { .Some(32) }
+            else { .None }
+        }
+        // Unbound parameters stay allowed during prepare when `param_fails` is false;
+        // SELECT, non-deferred DML, views, triggers, and deferred DML on non-empty
+        // tables re-check concrete lengths after `resolve_operands`. Prepared deferred
+        // UPDATE/DELETE on an empty table checks in `validate_deferred_query` with
+        // `.Extension` and never evaluates rows at execution, so it cannot write `tmp`.
+        .Extension(_) => if param_fails { .None } else { .Some(0) },
+        _ => .None,
+    }
+}
+
+/// True only when `e` cannot fail or append unbounded bytes to `tmp` and its
+/// cumulative `||` writes fit inside the single shared `budget`.
+priv fn expr_tmp_ok(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_fails: bool, scope: TmpScope, mut budget: u64) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
+    let kind = q.exprs[e.raw].kind
+    if expr_col_is_virtual(q, kind, cols) is .Some(v) { return !v }
+    match kind {
+        .Lit(_) | .Truth(_) | .Rowid => true,
+        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) =>
+            expr_tmp_ok(q, x, cols, depth + 1, param_fails, scope, mut budget),
+        .IsNull(x) => expr_tmp_ok(q, x.operand, cols, depth + 1, param_fails, scope, mut budget),
+        .And(x, y) | .Or(x, y) =>
+            expr_tmp_ok(q, x, cols, depth + 1, param_fails, scope, mut budget) &&
+            expr_tmp_ok(q, y, cols, depth + 1, param_fails, scope, mut budget),
+        .Bin(x) if x.op == OP_CONCAT =>
+            safe_concat_len(q, e, cols, depth, param_fails, mut budget) is .Some,
+        .Bin(x) => x.op != OP_ARROW && x.op != OP_ARROW2 &&
+            expr_tmp_ok(q, x.lhs, cols, depth + 1, param_fails, scope, mut budget) &&
+            expr_tmp_ok(q, x.rhs, cols, depth + 1, param_fails, scope, mut budget),
+        .Between(x) =>
+            expr_tmp_ok(q, x.operand, cols, depth + 1, param_fails, scope, mut budget) &&
+            expr_tmp_ok(q, x.lo, cols, depth + 1, param_fails, scope, mut budget) &&
+            expr_tmp_ok(q, x.hi, cols, depth + 1, param_fails, scope, mut budget),
+        .InList(x) => {
+            let base: u64 = x.first.to_u64()
+            let count: u64 = x.count.to_u64()
+            if count > q.args.len() || base > q.args.len() - count { return false }
+            if !expr_tmp_ok(q, x.operand, cols, depth + 1, param_fails, scope, mut budget) { return false }
+            for k in 0..count {
+                if !expr_tmp_ok(q, q.args[base + k], cols, depth + 1, param_fails, scope, mut budget) { return false }
+            }
+            true
+        }
+        .Call(x) if (scope is .Clause) && (x.func is .SearchedCase | .SimpleCase | .If) => {
+            let base: u64 = x.first.to_u64()
+            let count: u64 = x.count.to_u64()
+            if count > q.args.len() || base > q.args.len() - count { return false }
+            for k in 0..count {
+                if !expr_tmp_ok(q, q.args[base + k], cols, depth + 1, param_fails, scope, mut budget) { return false }
+            }
+            true
+        }
+        .SetTest(st) if (scope is .Clause) && st.id.to_u64() < q.sets.len() &&
+            (st.kind is .RowListBetween | .RowSubBetween) => {
+            let set: Membership = q.sets[st.id]
+            let base: u64 = set.probe_first.to_u64()
+            let count: u64 = row_test_args(set, st.kind)
+            if count > q.args.len() || base > q.args.len() - count { return false }
+            for k in 0..count {
+                if !expr_tmp_ok(q, q.args[base + k], cols, depth + 1, param_fails, scope, mut budget) { return false }
+            }
+            true
+        }
+        .Extension(_) => !param_fails,
+        _ => false,
+    }
+}
+
+priv fn clause_tmp_budget_ok(q: Query, roots: [ExprId], cols: [ColSpec], param_fails: bool) -> bool {
+    let budget: u64 = MAX_BUFFERED_RECORD / 4
+    for r in roots {
+        if !expr_tmp_ok(q, r, cols, 0, param_fails, .Clause, mut budget) { return false }
+    }
+    true
+}
+
+priv fn mark_expr_reach(q: Query, e: ExprId, depth: u32, mut seen: Vec<bool>) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
+    let idx: u64 = e.raw.to_u64()
+    if seen[idx] { return true }
+    seen[idx] = true
+    match q.exprs[idx].kind {
+        .Lit(_) | .Truth(_) | .Rowid | .CmpCol(_) | .Col(_) | .Name(_) | .Star |
+        .Extension(_) | .Agg(_) | .Win(_) => true,
+        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => mark_expr_reach(q, x, depth + 1, mut seen),
+        .IsNull(x) => mark_expr_reach(q, x.operand, depth + 1, mut seen),
+        .And(a, b) | .Or(a, b) => mark_expr_reach(q, a, depth + 1, mut seen) && mark_expr_reach(q, b, depth + 1, mut seen),
+        .Bin(x) => mark_expr_reach(q, x.lhs, depth + 1, mut seen) && mark_expr_reach(q, x.rhs, depth + 1, mut seen),
+        .Between(x) => mark_expr_reach(q, x.operand, depth + 1, mut seen) &&
+            mark_expr_reach(q, x.lo, depth + 1, mut seen) && mark_expr_reach(q, x.hi, depth + 1, mut seen),
+        .Like(x) => mark_expr_reach(q, x.operand, depth + 1, mut seen) &&
+            mark_expr_reach(q, x.pattern, depth + 1, mut seen) &&
+            match x.escape { .Some(es) => mark_expr_reach(q, es, depth + 1, mut seen), .None => true },
+        .InList(x) => {
+            let base: u64 = x.first.to_u64()
+            let count: u64 = x.count.to_u64()
+            if count > q.args.len() || base > q.args.len() - count { return false }
+            if !mark_expr_reach(q, x.operand, depth + 1, mut seen) { return false }
+            for k in 0..count {
+                if !mark_expr_reach(q, q.args[base + k], depth + 1, mut seen) { return false }
+            }
+            true
+        }
+        .Call(x) => {
+            let base: u64 = x.first.to_u64()
+            let count: u64 = x.count.to_u64()
+            if count > q.args.len() || base > q.args.len() - count { return false }
+            for k in 0..count {
+                if !mark_expr_reach(q, q.args[base + k], depth + 1, mut seen) { return false }
+            }
+            true
+        }
+        .SetTest(st) => {
+            if st.id.to_u64() >= q.sets.len() { return false }
+            let set: Membership = q.sets[st.id]
+            if st.kind is .In | .SelfIn | .Exists | .Scalar | .RowScalar {
+                if !mark_expr_reach(q, st.probe, depth + 1, mut seen) { return false }
+            }
+            let base: u64 = set.probe_first.to_u64()
+            let count: u64 = row_test_args(set, st.kind)
+            if count > q.args.len() || base > q.args.len() - count { return false }
+            for k in 0..count {
+                if !mark_expr_reach(q, q.args[base + k], depth + 1, mut seen) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn mark_opt_reach(q: Query, opt: Option<ExprId>, mut seen: Vec<bool>) -> bool {
+    match opt { .Some(e) => mark_expr_reach(q, e, 0, mut seen), .None => true }
+}
+
+priv fn between_expr_fails(q: Query, e: ExprId, cols: [ColSpec], allow_concat: bool, mut budget: u64) -> bool {
+    if !allow_concat { return between_bound_may_fail(q, e, cols, 0) }
+    !expr_tmp_ok(q, e, cols, 0, false, .Bound, mut budget)
+}
+
+/// True when `e` contains an unbound parameter or a subquery target (which may
+/// be lowered to `.Lit(Null)` while describing a statement). Fails closed on
+/// depth overflow, out-of-range indices, and unknown expression kinds.
+priv fn expr_has_param_or_sub(q: Query, e: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
+    let node: ExprNode = q.exprs[e.raw]
+    if (node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, e) is .Some { return true }
+    match node.kind {
+        .Lit(_) | .Truth(_) | .Col(_) | .Rowid | .CmpCol(_) | .Star => false,
+        .Name(_) | .Extension(_) | .SetTest(_) | .Agg(_) | .Win(_) => true,
+        _ => expr_any_std_child(q, node.kind, .ParamOrSub, depth + 1, [], []),
+    }
+}
+
+priv fn between_has_indexed_risk(t: TableRef, q: Query, node: ExprNode, allow_concat: bool, was_operand: [bool], mut budget: u64) -> bool {
+    match node.kind {
+        .Between(x) => {
+            let row_in_bound: bool = expr_uses_row(q, x.lo, 0, was_operand) || expr_uses_row(q, x.hi, 0, was_operand)
+            let has_row: bool = expr_uses_row(q, x.operand, 0, was_operand) || row_in_bound
+            let lo_ep: bool = x.lo.raw.to_u64() < q.facts.len() && q.facts[x.lo.raw].ep_collate
+            let lo_fail: bool = between_expr_fails(q, x.lo, t.cols, allow_concat, mut budget)
+            let hi_fail: bool = between_expr_fails(q, x.hi, t.cols, allow_concat, mut budget)
+            let op_fail: bool = row_in_bound && between_expr_fails(q, x.operand, t.cols, allow_concat, mut budget)
+            let hi_param: bool = if !lo_ep || lo_fail || hi_fail { false }
+                else if allow_concat { expr_has_param_or_sub(q, x.hi, 0) }
+                else { expr_may_fail(q, x.hi, t.cols, 0) }
+            (has_row && (lo_fail || hi_fail || op_fail)) || (lo_ep && (lo_fail || hi_fail || hi_param))
+        }
+        .SetTest(st) if st.id.to_u64() < q.sets.len() => {
+            if st.kind is .RowListBetween | .RowSubBetween {
+                let set: Membership = q.sets[st.id]
+                let w: u64 = set.width.to_u64()
+                let base: u64 = set.probe_first.to_u64()
+                let is_list: bool = st.kind is .RowListBetween
+                let lo_off: u64 = if is_list { w } else { 0 }
+                let row_in_lhs: bool = false
+                let row_in_bound: bool = false
+                let fail_in_lhs: bool = false
+                let fail_in_bound: bool = false
+                let has_lo_ep: bool = false
+                let has_lo_ep_fail: bool = false
+                for j in 0..w {
+                    if is_list {
+                        let lhs: ExprId = q.args[base + j]
+                        if expr_uses_row(q, lhs, 0, was_operand) { row_in_lhs = true }
+                        if between_expr_fails(q, lhs, t.cols, allow_concat, mut budget) { fail_in_lhs = true }
+                    }
+                    let lo: ExprId = q.args[base + lo_off + j]
+                    let hi: ExprId = q.args[base + lo_off + w + j]
+                    if expr_uses_row(q, lo, 0, was_operand) || expr_uses_row(q, hi, 0, was_operand) { row_in_bound = true }
+                    let lo_fail: bool = between_expr_fails(q, lo, t.cols, allow_concat, mut budget)
+                    let hi_fail: bool = between_expr_fails(q, hi, t.cols, allow_concat, mut budget)
+                    if lo_fail || hi_fail { fail_in_bound = true }
+                    if lo.raw.to_u64() < q.facts.len() && q.facts[lo.raw].ep_collate {
+                        has_lo_ep = true
+                    }
+                    let hi_param: bool = if lo_fail || hi_fail { false }
+                        else if allow_concat { expr_has_param_or_sub(q, hi, 0) }
+                        else { expr_may_fail(q, hi, t.cols, 0) }
+                    if lo_fail || hi_fail || hi_param { has_lo_ep_fail = true }
+                }
+                ((row_in_lhs || row_in_bound) && (fail_in_bound || (row_in_bound && fail_in_lhs))) ||
+                    (has_lo_ep && has_lo_ep_fail)
+            } else { false }
+        }
+        _ => false,
+    }
+}
+
+/// Reject non-aggregate row-dependent BETWEEN predicates reached conditionally
+/// in HAVING even when wrapped in COLLATE, since SQLite can push GROUP BY
+/// column predicates into WHERE while leaving short-circuiting disabled.
+priv fn reject_having_collate_between(t: TableRef, q: Query, e: ExprId, depth: u32, was_operand: [bool]) fails { Error } {
+    if depth >= MAX_EXPR_DEPTH { fail Error.Unsupported }
+    if e.raw.to_u64() >= q.exprs.len() { return }
+    let node: ExprNode = q.exprs[e.raw]
+    match node.kind {
+        .Between(_) | .SetTest(_) => {
+            let is_agg: bool = e.raw.to_u64() < q.facts.len() && q.facts[e.raw].aggregate
+            let strict_budget: u64 = 0
+            if !is_agg && between_has_indexed_risk(t, q, node, false, was_operand, mut strict_budget) {
+                fail Error.Unsupported
+            }
+        }
+        .Not(x) => reject_having_collate_between(t, q, x, depth + 1, was_operand)?,
+        .And(a, b) | .Or(a, b) => {
+            reject_having_collate_between(t, q, a, depth + 1, was_operand)?
+            reject_having_collate_between(t, q, b, depth + 1, was_operand)?
+        }
+        .Bin(x) if (x.op == CMP_IS || x.op == CMP_IS_NOT) => {
+            if expr_truth_literal(q, x.rhs) is .Some {
+                reject_having_collate_between(t, q, x.lhs, depth + 1, was_operand)?
+            }
+        }
+        .Alias(inner) => {
+            if (node.hint & EXPR_HINT_STRIP_DECL_COLL) == 0 {
+                reject_having_collate_between(t, q, inner, depth + 1, was_operand)?
+            }
+        }
+        .Call(x) if x.func is .SearchedCase | .If => {
+            let base: u64 = x.first.to_u64()
+            let n: u64 = x.count.to_u64()
+            let k: u64 = 0
+            while k + 1 < n {
+                reject_having_collate_between(t, q, q.args[base + k], depth + 1, was_operand)?
+                k += 2
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Fail closed when any conditional BETWEEN with a row-dependent operand or
+/// bound, or an explicit-COLLATE lower bound, has a potentially failing seek
+/// bound in a query with sources, because
+/// SQLite's planner may evaluate range constraints ahead of the opposite bound
+/// or sibling terms across indexes, integer primary keys, WITHOUT ROWID, OR
+/// plans, pushed HAVING predicates, and views.
+///
+/// `OP_CONCAT` is relaxed solely for conditional `BETWEEN` nodes reachable only
+/// from `WHERE`/`ON` (where `tmp` is cleared before evaluation) and only when all
+/// `WHERE`/`ON` roots together fit within a single shared `MAX_BUFFERED_RECORD / 4`
+/// scratch budget without unbounded `tmp`-writing expressions. `HAVING`, `SELECT`,
+/// `ORDER BY`, `GROUP BY`, and aggregate filters stay fail-closed.
+priv fn reject_indexed_between(t: TableRef, q: Query) fails { Error } {
+    if q.sources.len() == 0 { return }
+    let strict_budget: u64 = 0
+    let check_budget: u64 = MAX_BUFFERED_RECORD / 4
+    let checked_ops: bool = false
+    let was_operand: Vec<bool> = []
+    let checked_clean: bool = false
+    let clean_ok: bool = false
+    let in_clean: Vec<bool> = []
+    let in_other: Vec<bool> = []
+    for i in 0..q.exprs.len() {
+        let node: ExprNode = q.exprs[i]
+        let is_cond: bool = match node.kind {
+            .Between(_) => (node.hint & (EXPR_HINT_BET_TRUE | EXPR_HINT_BET_FALSE)) != 0,
+            .SetTest(st) if st.id.to_u64() < q.sets.len() =>
+                (st.kind is .RowListBetween | .RowSubBetween) &&
+                    (q.sets[st.id].between_mode is .CondTrue | .CondFalse),
+            _ => false,
+        }
+        if !is_cond { continue }
+        if !checked_ops && q.operands.len() > 0 {
+            checked_ops = true
+            was_operand = build_operand_mask(q)
+        }
+        if !between_has_indexed_risk(t, q, node, false, was_operand.view_of(), mut strict_budget) { continue }
+        if !checked_clean {
+            checked_clean = true
+            let n: u64 = q.exprs.len()
+            in_clean = Vec.filled(n, false)
+            in_other = Vec.filled(n, false)
+            let roots: Vec<ExprId> = []
+            if q.filter is .Some(fe) { roots.push(fe) }
+            for s in q.sources {
+                if s.on is .Some(oe) { roots.push(oe) }
+            }
+            let ok: bool = roots.len() > 0 && clause_tmp_budget_ok(q, roots.view_of(), t.cols, false)
+            for r in roots {
+                if ok && !mark_expr_reach(q, r, 0, mut in_clean) { ok = false }
+            }
+            if ok && !mark_opt_reach(q, q.having, mut in_other) { ok = false }
+            for c in q.cols {
+                if ok && !c.is_star && !mark_expr_reach(q, c.expr, 0, mut in_other) { ok = false }
+            }
+            for o in q.order {
+                if ok && !mark_expr_reach(q, o.expr, 0, mut in_other) { ok = false }
+            }
+            for g in q.group_by {
+                if ok && !mark_expr_reach(q, g, 0, mut in_other) { ok = false }
+            }
+            for a in q.agg_args {
+                if ok && (!mark_opt_reach(q, a.arg, mut in_other) ||
+                    !mark_opt_reach(q, a.separator, mut in_other) ||
+                    !mark_opt_reach(q, a.filter, mut in_other)) { ok = false }
+            }
+            for w in q.windows {
+                if ok && (!mark_opt_reach(q, w.agg.arg, mut in_other) ||
+                    !mark_opt_reach(q, w.agg.separator, mut in_other) ||
+                    !mark_opt_reach(q, w.agg.filter, mut in_other) ||
+                    !mark_opt_reach(q, w.arg0, mut in_other) ||
+                    !mark_opt_reach(q, w.arg1, mut in_other) ||
+                    !mark_opt_reach(q, w.arg2, mut in_other)) { ok = false }
+                for k in 0..w.spec.part_count.to_u64() {
+                    if ok && !mark_expr_reach(q, q.win_parts[w.spec.part_first.to_u64() + k], 0, mut in_other) { ok = false }
+                }
+                for k in 0..w.spec.ord_count.to_u64() {
+                    if ok && !mark_expr_reach(q, q.win_orders[w.spec.ord_first.to_u64() + k].expr, 0, mut in_other) { ok = false }
+                }
+                if w.spec.frame is .Some(fr) && ok &&
+                    (!mark_opt_reach(q, fr.start.expr, mut in_other) || !mark_opt_reach(q, fr.end.expr, mut in_other)) { ok = false }
+            }
+            for vr in q.value_rows {
+                for ve in vr {
+                    if ok && !mark_expr_reach(q, ve, 0, mut in_other) { ok = false }
+                }
+            }
+            clean_ok = ok
+        }
+        if !clean_ok || !in_clean[i] || in_other[i] ||
+            between_has_indexed_risk(t, q, node, true, was_operand.view_of(), mut check_budget) {
+            fail Error.Unsupported
+        }
+    }
+    if q.having is .Some(e) {
+        if !checked_ops && q.operands.len() > 0 {
+            checked_ops = true
+            was_operand = build_operand_mask(q)
+        }
+        reject_having_collate_between(t, q, e, 0, was_operand.view_of())?
+    }
+}
+
+priv fn set_between_hint(mut q: Query, e: ExprId, mode: BetweenMode) {
+    let h: u8 = q.exprs[e.raw].hint
+    if (h & EXPR_HINT_BET_TRUE) != 0 { h -= EXPR_HINT_BET_TRUE }
+    if (h & EXPR_HINT_BET_FALSE) != 0 { h -= EXPR_HINT_BET_FALSE }
+    let bit: u8 = if mode is .CondTrue { EXPR_HINT_BET_TRUE }
+        else if mode is .CondFalse { EXPR_HINT_BET_FALSE }
+        else { 0 }
+    q.exprs[e.raw].hint = h | bit
+}
+
+priv fn clone_cond_alias(mut q: Query, e: ExprId, mode: BetweenMode, allow_collate: bool, depth: u32) -> Option<ExprId> {
+    if depth >= MAX_EXPR_DEPTH { return .None }
+    if !allow_collate && q.exprs[e.raw].collate is .Some { return .None }
+    match q.exprs[e.raw].kind {
+        .Between(x) => {
+            let nid: ExprId = push_cloned_expr(mut q, e, ExprKind.Between(x))
+            set_between_hint(mut q, nid, mode)
+            .Some(nid)
+        }
+        .SetTest(st) if st.id.to_u64() < q.sets.len() => {
+            if st.kind is .RowListBetween | .RowSubBetween {
+                let nid: u32 = q.sets.len().to_u32()
+                let cloned = clone_between_membership(q.sets[st.id], mode)
+                q.sets.push(move cloned)
+                return .Some(push_cloned_expr(mut q, e, ExprKind.SetTest(SetTest { probe: st.probe, id: nid, kind: st.kind })))
+            }
+            .None
+        }
+        .Not(x) => {
+            let flipped: BetweenMode = if mode is .CondTrue { .CondFalse } else { .CondTrue }
+            let .Some(nx) = clone_cond_alias(mut q, x, flipped, false, depth + 1) else { return .None }
+            .Some(push_cloned_expr(mut q, e, ExprKind.Not(nx)))
+        }
+        .And(a, b) => {
+            let na: Option<ExprId> = clone_cond_alias(mut q, a, mode, allow_collate, depth + 1)
+            let nb: Option<ExprId> = clone_cond_alias(mut q, b, mode, allow_collate, depth + 1)
+            if na is .None && nb is .None { return .None }
+            .Some(push_cloned_expr(mut q, e, ExprKind.And(na ?? a, nb ?? b)))
+        }
+        .Or(a, b) => {
+            let na: Option<ExprId> = clone_cond_alias(mut q, a, mode, false, depth + 1)
+            let nb: Option<ExprId> = clone_cond_alias(mut q, b, mode, false, depth + 1)
+            if na is .None && nb is .None { return .None }
+            .Some(push_cloned_expr(mut q, e, ExprKind.Or(na ?? a, nb ?? b)))
+        }
+        .Bin(x) if (x.op == CMP_IS || x.op == CMP_IS_NOT) => {
+            if expr_truth_literal(q, x.rhs) is .Some(want) {
+                let target: BetweenMode = if want { .CondTrue } else { .CondFalse }
+                let .Some(nl) = clone_cond_alias(mut q, x.lhs, target, false, depth + 1) else { return .None }
+                return .Some(push_cloned_expr(mut q, e, ExprKind.Bin(ExprBin { op: x.op, lhs: nl, rhs: x.rhs })))
+            }
+            .None
+        }
+        .Alias(inner) => {
+            if (q.exprs[e.raw].hint & EXPR_HINT_STRIP_DECL_COLL) != 0 { return .None }
+            clone_cond_alias(mut q, inner, mode, allow_collate, depth + 1)
+        }
+        _ => .None,
+    }
+}
+
+priv fn mark_cond_expr(mut q: Query, e: ExprId, mode: BetweenMode, allow_collate: bool, depth: u32) {
+    if depth >= MAX_EXPR_DEPTH { return }
+    if !allow_collate && q.exprs[e.raw].collate is .Some { return }
+    match q.exprs[e.raw].kind {
+        .Between(_) => set_between_hint(mut q, e, mode),
+        .Not(x) => {
+            let flipped: BetweenMode = if mode is .CondTrue { .CondFalse } else { .CondTrue }
+            mark_cond_expr(mut q, x, flipped, false, depth + 1)
+        }
+        .And(a, b) => {
+            mark_cond_expr(mut q, a, mode, allow_collate, depth + 1)
+            mark_cond_expr(mut q, b, mode, allow_collate, depth + 1)
+        }
+        .Or(a, b) => {
+            mark_cond_expr(mut q, a, mode, false, depth + 1)
+            mark_cond_expr(mut q, b, mode, false, depth + 1)
+        }
+        .Bin(x) if (x.op == CMP_IS || x.op == CMP_IS_NOT) => {
+            if expr_truth_literal(q, x.rhs) is .Some(want) {
+                let target: BetweenMode = if want { .CondTrue } else { .CondFalse }
+                mark_cond_expr(mut q, x.lhs, target, false, depth + 1)
+            }
+        }
+        .SetTest(st) if st.id.to_u64() < q.sets.len() => {
+            if st.kind is .RowListBetween | .RowSubBetween {
+                q.sets[st.id].between_mode = mode
+            }
+        }
+        .Alias(inner) => {
+            if (q.exprs[e.raw].hint & EXPR_HINT_STRIP_DECL_COLL) != 0 { return }
+            if clone_cond_alias(mut q, inner, mode, allow_collate, depth + 1) is .Some(repl) {
+                q.exprs[e.raw].kind = ExprKind.Alias(repl)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn mark_between_cond(mut q: Query) {
+    let filter_collate: bool = q.cols.len() > 0 || q.sources.len() > 0
+    if q.filter is .Some(e) { mark_cond_expr(mut q, e, .CondTrue, filter_collate, 0) }
+    if q.having is .Some(e) { mark_cond_expr(mut q, e, .CondTrue, false, 0) }
+    for i in 0..q.sources.len() {
+        if q.sources[i].on is .Some(e) { mark_cond_expr(mut q, e, .CondTrue, true, 0) }
+    }
+    for i in 0..q.agg_args.len() {
+        if q.agg_args[i].filter is .Some(e) { mark_cond_expr(mut q, e, .CondTrue, false, 0) }
+    }
+    for i in 0..q.windows.len() {
+        if q.windows[i].agg.filter is .Some(e) { mark_cond_expr(mut q, e, .CondTrue, false, 0) }
+    }
+    for i in 0..q.exprs.len() {
+        if q.exprs[i].kind is .Call(x) && x.func is .SearchedCase | .If {
+            let base: u64 = x.first.to_u64()
+            let n: u64 = x.count.to_u64()
+            let k: u64 = 0
+            while k + 1 < n {
+                mark_cond_expr(mut q, q.args[base + k], .CondTrue, false, 0)
+                k += 2
+            }
+        }
+    }
+}
+
+priv fn col_aff_kind_of(q: Query, e: ExprId, depth: u32) -> ColAffKind {
+    if depth >= MAX_EXPR_DEPTH { return .Unknown }
+    let aff: Affinity = q.facts[e.raw].aff
+    if aff is .Text { return .Text }
+    if numeric_affinity(aff) { return .Num }
+    if aff is .Blob { return .Blob }
+    if (q.exprs[e.raw].hint & EXPR_HINT_SCALAR_SUB) != 0 { return .Unknown }
+    match q.exprs[e.raw].kind {
+        .Lit(v) => if is_num(v) { .Num } else if is_text(v) { .Text } else { .AnyNull },
+        .Truth(_) | .Rowid | .Not(_) | .Neg(_) | .And(_, _) | .Or(_, _) |
+        .IsNull(_) | .InList(_) | .Between(_) | .CmpCol(_) => .Num,
+        .Like(x) => if x.negated { .Num } else { .Unknown },
+        .Alias(x) | .Positive(x) => col_aff_kind_of(q, x, depth + 1),
+        .Bin(x) => if x.op == OP_CONCAT { .Text }
+            else if x.op == OP_ARROW || x.op == OP_ARROW2 { .Unknown }
+            else { .Num },
+        .Call(c) => match c.func {
+            .BitNot => .Num,
+            .SearchedCase | .SimpleCase => {
+                let base: u64 = c.first.to_u64()
+                let n: u64 = c.count.to_u64()
+                let start: u64 = if c.func is .SimpleCase { 1 } else { 0 }
+                let acc: ColAffKind = .AnyNull
+                let k: u64 = start + 1
+                while k < n {
+                    acc = merge_aff_kind(acc, col_aff_kind_of(q, q.args[base + k], depth + 1))
+                    k += 2
+                }
+                if (n - start) % 2 == 1 {
+                    acc = merge_aff_kind(acc, col_aff_kind_of(q, q.args[base + n - 1], depth + 1))
+                }
+                acc
+            }
+            _ => .Unknown,
+        },
+        .SetTest(st) => match st.kind {
+            .RowListCmp | .RowListBetween | .RowListIn | .RowSubCmp |
+            .RowSubIn | .RowSubBetween | .RowScalar | .In | .SelfIn | .Exists => .Num,
+            .RowCase(arms) | .RowSubCase(arms) => {
+                if st.id.to_u64() >= q.sets.len() { return .Unknown }
+                let set: Membership = q.sets[st.id]
+                let w: u64 = set.width.to_u64()
+                let base: u64 = set.probe_first.to_u64() + (if st.kind is .RowCase { w } else { 0 })
+                let acc: ColAffKind = .AnyNull
+                for r in 0..arms.to_u64() {
+                    acc = merge_aff_kind(acc, col_aff_kind_of(q, q.args[base + r * (w + 1) + w], depth + 1))
+                }
+                merge_aff_kind(acc, col_aff_kind_of(q, q.args[base + arms.to_u64() * (w + 1)], depth + 1))
+            }
+            .Scalar | .RowHold | .DeferredErr => .Unknown,
+        },
+        _ => .Unknown,
+    }
+}
+
+priv fn merge_aff_kind(a: ColAffKind, b: ColAffKind) -> ColAffKind {
+    match a {
+        .AnyNull => b,
+        .Text => if b is .Text | .AnyNull { .Text } else { .Blob },
+        .Num => if b is .Num | .AnyNull { .Num } else { .Blob },
+        .Blob | .Unknown => .Blob,
+    }
+}
+
+priv fn merge_col_affinity(a_decl: Affinity, a_kind: ColAffKind, b_decl: Affinity, b_kind: ColAffKind) -> (Affinity, ColAffKind) {
+    let kind: ColAffKind = merge_aff_kind(a_kind, b_kind)
+    if a_decl is .None && b_decl is .None { return (.None, kind) }
+    if a_decl is .Blob || b_decl is .Blob || kind is .Blob | .Unknown { return (.Blob, .Blob) }
+    let decl: Affinity = if !(a_decl is .None) { a_decl } else { b_decl }
+    if decl is .Text {
+        if kind is .Text | .AnyNull { (.Text, .Text) } else { (.Blob, .Blob) }
+    } else if numeric_affinity(decl) {
+        if kind is .Num | .AnyNull { (decl, .Num) } else { (.Blob, .Blob) }
+    } else { (.Blob, .Blob) }
+}
+
+priv fn expr_has_col_ref(q: Query, e: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH { return true }
+    let node: ExprNode = q.exprs[e.raw]
+    if node.register_coll is .Some { return true }
+    match node.kind {
+        .Col(_) | .Rowid | .Agg(_) | .Win(_) => true,
+        .Lit(_) | .Truth(_) | .Star | .CmpCol(_) | .Name(_) | .Extension(_) => false,
+        .Bin(x) if x.op == CMP_IS || x.op == CMP_IS_NOT => true,
+        .InList(x) if x.count == 0 => false,
+        .SetTest(x) => {
+            if x.kind is .RowListIn(_, 0) { return false }
+            if x.kind is .RowListIn { return true }
+            if x.kind is .RowListCmp(op) && (op == CMP_IS || op == CMP_IS_NOT) { return true }
+            if expr_has_col_ref(q, x.probe, depth + 1) { return true }
+            if x.id.to_u64() >= q.sets.len() { return false }
+            let set: Membership = q.sets[x.id]
+            for k in 0..row_test_args(set, x.kind) {
+                if expr_has_col_ref(q, q.args[set.probe_first.to_u64() + k], depth + 1) { return true }
+            }
+            false
+        }
+        _ => expr_any_std_child(q, node.kind, .ColRef, depth + 1, [], []),
+    }
+}
+
+priv fn values_row_plain(q: Query, row: [ExprId], require_no_aff: bool) -> bool {
+    for e in row {
+        let f: ExprFacts = q.facts[e.raw]
+        if f.ep_collate || f.declared is .Some { return false }
+        if require_no_aff && !(f.aff is .None) { return false }
+        if expr_has_col_ref(q, e, 0) { return false }
+        for sub in q.subqueries {
+            if !sub_only_in_empty_row_in(q, sub.target) && expr_reaches(q, e, sub.target, 0) { return false }
+        }
+    }
+    true
+}
+
+/// Return the exclusive end index of SQLite's greedy `VALUES` run starting at `i`
+/// (`> i + 1` when merged into a `SCAN k-ROW VALUES CLAUSE`, else `i + 1`).
+priv fn values_next_run(q: Query, i: u64) -> u64 {
+    let m: u64 = q.value_rows.len()
+    if values_row_plain(q, q.value_rows[i].view_of(), true) &&
+        i + 1 < m && values_row_plain(q, q.value_rows[i + 1].view_of(), false) {
+        let j: u64 = i + 2
+        while j < m && values_row_plain(q, q.value_rows[j].view_of(), false) { j += 1 }
+        return j
+    }
+    i + 1
+}
+
+/// SQLite wraps a compound with `UNION`, `INTERSECT`, or `EXCEPT` in an outer
+/// subquery when any `ORDER BY` term carries an explicit `COLLATE`, dropping
+/// the final arm's comparison metadata in favor of the derived subquery's columns.
+priv fn compound_wraps_order(q: Query) -> bool {
+    if q.order.len() == 0 { return false }
+    let has_set: bool = for arm in q.arms {
+        if arm.op is .Union | .Intersect | .Except { break true }
+    } else { false }
+    if !has_set { return false }
+    for o in q.order {
+        if q.exprs[o.expr.raw].collate is .Some { return true }
+    }
+    false
+}

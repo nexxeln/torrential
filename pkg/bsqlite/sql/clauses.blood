@@ -1,0 +1,829 @@
+/// `bsqlite` SQL subquery-row comparison finishing, clause parsing, and unsupported-clause errors.
+namespace bsqlite;
+
+priv fn finish_subquery_row_cmp(mut p: Parser, mut q: Query, info: ParenSubInfo, op: u8, rp: u64) -> Option<ExprId> fails { Error } {
+    let op_prec: u8 = cmp_op_prec(op)
+    if paren_row_unwrap(p.b, p.toks.view_of(), rp) is .Some(_) {
+        if find_matching_rparen(p.b, p.toks.view_of(), rp) is .Some(rclose) && rclose + 1 < p.toks.len() {
+            let next: Token = p.toks[rclose + 1]
+            let nop: u8 = punct_op(p.b, next)
+            if nop >= CMP_LT && nop <= CMP_GE && unprec(nop) > op_prec {
+                if info.multi == SUB_MULTI { fail Error.Sql { at: next.off } }
+                return .None
+            }
+        }
+        let raw: RawSub = parse_raw_sub(mut p, info.extra)?
+        p.pos = rp
+        let rhs: Vec<ExprId> = parse_row_tuple(mut p, mut q)?
+        reject_tighter_rhs(p, op_prec)?
+        let w: u32 = rhs.len().to_u32()
+        let fp: ExprId = rhs[0]
+        let first: u32 = q.args.len().to_u32()
+        q.args.append_move(move rhs)
+        return .Some(push_row_sub(mut q, move raw, fp, RowSubSpec { first, count: w, op, swapped: true }))
+    }
+    let rinfo: ParenSubInfo = paren_subquery_info(p.b, p.toks.view_of(), rp)
+    if rinfo.multi != SUB_NONE {
+        let definite: bool = info.multi == SUB_MULTI || rinfo.multi == SUB_MULTI
+        // Keep SUB_STAR_WHERE on the scalar path so correlated 1-column
+        // `SELECT * FROM c WHERE c.k = p.k` continues to decorrelate.
+        let star_pair: bool = info.multi == SUB_STAR && rinfo.multi == SUB_STAR
+        if definite || star_pair {
+            if rinfo.after < p.toks.len() && token_tighter_than(p.b, p.toks[rinfo.after], op_prec) {
+                let next: Token = p.toks[rinfo.after]
+                let nop: u8 = punct_op(p.b, next)
+                if info.multi != SUB_MULTI && nop >= CMP_LT && nop <= CMP_GE && unprec(nop) > op_prec {
+                    return .None
+                }
+                if definite { fail Error.Sql { at: next.off } }
+                return .None
+            }
+            let lraw: RawSub = parse_raw_sub(mut p, info.extra)?
+            p.pos = rp
+            let rraw: RawSub = parse_raw_sub(mut p, rinfo.extra)?
+            let d1: ExprId = push_node(mut q, ExprKind.Lit(Val.Null))
+            let ltarget: ExprId = push_row_sub(mut q, move lraw, d1, RowSubSpec { pair: 1 })
+            let d2: ExprId = push_node(mut q, ExprKind.Lit(Val.Null))
+            return .Some(push_row_sub(mut q, move rraw, d2, RowSubSpec { first: ltarget.raw, op, pair: 2 }))
+        }
+    }
+    .None
+}
+
+priv fn parse_row_case_arms(mut p: Parser, mut q: Query, want_w: u32, mut packed: Vec<ExprId>) -> (u32, u32) fails { Error } {
+    if !p.word("WHEN") { fail Error.Sql { at: p.peek().off } }
+    let w: u32 = want_w
+    let arms: u32 = 0
+    while p.consume("WHEN") {
+        let wat: u64 = p.peek().off
+        if paren_row_unwrap(p.b, p.toks.view_of(), p.pos) is .None {
+            if paren_subquery_info(p.b, p.toks.view_of(), p.pos).multi >= SUB_STAR_WHERE { fail Error.Unsupported }
+            fail Error.Sql { at: wat }
+        }
+        let wt: Vec<ExprId> = parse_row_tuple(mut p, mut q)?
+        if w == 0 { w = wt.len().to_u32() }
+        else if wt.len() != w.to_u64() { fail Error.Sql { at: wat } }
+        packed.append_move(move wt)
+        p.expect("THEN")?
+        packed.push(parse_expr(mut p, mut q, 0)?)
+        arms += 1
+    }
+    if p.consume("ELSE") { packed.push(parse_expr(mut p, mut q, 0)?) }
+    else { packed.push(push_node(mut q, ExprKind.Lit(Val.Null))) }
+    p.expect("END")?
+    (w, arms)
+}
+
+priv fn parse_expr(mut p: Parser, mut q: Query, min_prec: u8) -> ExprId fails { Error } {
+    if p.depth >= MAX_EXPR_DEPTH { fail Error.Unsupported }
+    p.depth += 1
+    let lhs: ExprId = if p.punct('(') && paren_row_unwrap(p.b, p.toks.view_of(), p.pos) is .Some(_) {
+        parse_row_expr(mut p, mut q, min_prec, p.peek().off)?
+    } else if p.punct('(') {
+        match try_parse_subquery_row_expr(mut p, mut q, min_prec)? {
+            .Some(e) => e,
+            .None => parse_primary(mut p, mut q)?,
+        }
+    } else {
+        parse_primary(mut p, mut q)?
+    }
+    loop {
+        let t: Token = p.peek()
+        if t.kind == TK_END { break }
+        if min_prec <= 10 && p.consume("COLLATE") {
+            let coll: Collation = collation(type_word(mut p)?)
+            if coll is .Unknown && p.syntax != .StoredRead { fail Error.Unsupported }
+            q.exprs[lhs.raw].collate = .Some(coll)
+            continue
+        }
+        if min_prec <= 4 && (p.word("ISNULL") || p.word("NOTNULL") || (p.word("NOT") && p.word_at(1, "NULL"))) {
+            let negated: bool = !p.word("ISNULL")
+            if p.word("NOT") { p.pos += 1 }
+            p.pos += 1
+            lhs = push_node(mut q, ExprKind.IsNull(BoolArg { operand: lhs, negated }))
+            continue
+        }
+        if min_prec <= 4 && p.consume("IS") {
+            let negated: bool = p.consume("NOT")
+            if p.consume("DISTINCT") { p.expect("FROM")?; negated = !negated }
+            // Parse RHS at precedence 5 so `NULL IS NULL < 1` binds as `NULL IS (NULL < 1)`.
+            // Fold only a literal (optionally parenthesized) `NULL` token; subquery placeholders also start as `Lit(.Null)`.
+            let rhs_pos: u64 = p.pos
+            let rhs: ExprId = parse_expr(mut p, mut q, 5)?
+            let rlo: u64 = rhs_pos
+            let rhi: u64 = p.pos
+            let rtoks: [Token] = p.toks.view_of()
+            while rlo + 1 < rhi && tok_punct(p.b, rtoks[rlo], '(') && tok_punct(p.b, rtoks[rhi - 1], ')') {
+                rlo += 1
+                rhi -= 1
+            }
+            if rlo + 1 == rhi && tok_is(p.b, rtoks[rlo], "NULL") {
+                lhs = push_node(mut q, ExprKind.IsNull(BoolArg { operand: lhs, negated }))
+            } else {
+                let op: u8 = if negated { CMP_IS_NOT } else { CMP_IS }
+                lhs = push_node(mut q, ExprKind.Bin(ExprBin { op, lhs, rhs }))
+            }
+            continue
+        }
+        if min_prec <= 4 {
+            let negated: bool = p.word("NOT") && (p.word_at(1, "IN") || p.word_at(1, "LIKE") || p.word_at(1, "BETWEEN") ||
+                p.word_at(1, "GLOB") || p.word_at(1, "MATCH") || p.word_at(1, "REGEXP"))
+            if negated { p.pos += 1 }
+            if p.word("GLOB") || p.word("REGEXP") { fail Error.Unsupported }
+            if p.consume("MATCH") {
+                if negated || p.syntax is .SchemaExpr { fail Error.Unsupported }
+                let rhs: ExprId = parse_expr(mut p, mut q, 5)?
+                let first: u32 = q.args.len().to_u32()
+                q.args.push(lhs)
+                q.args.push(rhs)
+                lhs = push_node(mut q, ExprKind.Call(Call { func: Scalar.Core(CoreFn.FtsMatch), first, count: 2u32 }))
+                continue
+            }
+            if p.consume("IN") {
+                lhs = parse_in(mut p, mut q, lhs, negated)?
+                continue
+            }
+            if p.consume("BETWEEN") {
+                let lo: ExprId = parse_expr(mut p, mut q, 4)?
+                p.expect("AND")?
+                let hi: ExprId = parse_expr(mut p, mut q, 5)?
+                lhs = push_node(mut q, ExprKind.Between(BetweenArg { operand: lhs, lo, hi, negated }))
+                continue
+            }
+            if p.consume("LIKE") {
+                let pattern: ExprId = parse_expr(mut p, mut q, 5)?
+                let escape: Option<ExprId> = if p.consume("ESCAPE") { .Some(parse_expr(mut p, mut q, 5)?) } else { .None }
+                lhs = push_node(mut q, ExprKind.Like(LikeArg { operand: lhs, pattern, negated, escape }))
+                continue
+            }
+        }
+        let op: u8 = if p.word("AND") { BIN_AND } else if p.word("OR") { BIN_OR } else { punct_op(p.b, t) }
+        if op == 0 { break }
+        let prec: u8 = unprec(op)
+        if prec < min_prec { break }
+        p.pos += 1
+        let rhs: ExprId = parse_expr(mut p, mut q, prec + 1)?
+        if op == BIN_AND { lhs = push_node(mut q, ExprKind.And(lhs, rhs)) }
+        else if op == BIN_OR { lhs = push_node(mut q, ExprKind.Or(lhs, rhs)) }
+        else { lhs = push_node(mut q, ExprKind.Bin(ExprBin { op, lhs, rhs })) }
+    }
+    p.depth -= 1
+    lhs
+}
+
+priv fn parse_alias(mut p: Parser) -> Option<str> fails { Error } {
+    let explicit: bool = p.consume("AS")
+    let t: Token = p.peek()
+    if p.word("SELECT") || p.word("AS") || p.word("FROM") || p.word("INSERT") ||
+        p.word("UPDATE") || p.word("DROP") || p.word("DELETE") || p.word("CREATE") {
+        if explicit { fail Error.Sql { at: t.off } }
+        return .None
+    }
+    if !explicit && (is_projection_end(t, p.b) || unsupported_clause(p.b, t) ||
+        p.word("ON") || p.word("USING") || p.word("INDEXED") || p.word("NOT") || p.word("OUTER") || is_window_clause(p)) { return .None }
+    if t.kind == TK_STR || is_ident_token(t) {
+        if p.syntax != .Direct && ddl_word_in(p.b, t, DDL_NAME_WORDS) { fail Error.Sql { at: t.off } }
+        p.pos += 1
+        return .Some(span_text(p.b, t))
+    }
+    if explicit { fail Error.Sql { at: t.off } }
+    .None
+}
+
+priv fn is_projection_end(t: Token, b: [u8]) -> bool {
+    tok_is(b, t, "FROM") || tok_is(b, t, "WHERE") || tok_is(b, t, "GROUP") || tok_is(b, t, "ORDER") || tok_is(b, t, "HAVING") || tok_is(b, t, "LIMIT") || tok_is(b, t, "OFFSET") || tok_is(b, t, "UNION") || tok_is(b, t, "INTERSECT") || tok_is(b, t, "EXCEPT") || t.kind == TK_END || tok_punct(b, t, ';')
+}
+
+priv fn parse_projection(mut p: Parser, mut q: Query) fails { Error } {
+    loop {
+        let t: Token = p.peek()
+        let qualified: bool = is_ident_token(t) && tok_punct(p.b, p.peek_at(1), '.') && tok_punct(p.b, p.peek_at(2), '*')
+        if qualified || p.punct('*') {
+            let e: ExprId = push_node(mut q, ExprKind.Star)
+            if qualified {
+                if p.syntax != .Direct { stored_reference(p.b, t, false)? }
+                let qualifier: StrSpan = intern(mut q, span_text(p.b, t))
+                q.exprs[e.raw].qualifier = .Some(qualifier)
+                if p.syntax == .Track { remember_token(mut q, p, .Qualifier(e), t)? }
+                p.pos += 2
+            }
+            p.pos += 1
+            q.cols.push(ProjCol { expr: e, alias: .None, is_star: true })
+        } else {
+            let e: ExprId = parse_expr(mut p, mut q, 0)?
+            let label: str = p.fragment(t.off)
+            let alias: Option<str> = parse_alias(mut p)?
+            q.cols.push(ProjCol { expr: e, alias, label, is_star: false })
+        }
+        if !p.punct(',') { break }
+        p.pos += 1
+    }
+    q.projected = q.exprs.len()
+}
+
+/// Recognizes a bare signed integer written as a term: SQLite reads `ORDER BY 1` and
+/// `GROUP BY 2` as the N-th select-list expression, not as a constant.
+priv fn ordinal_of(p: Parser, q: Query, start: u64, e: ExprId) -> Ordinal {
+    if p.pos <= start { return Ordinal { is_ord: false, n: 0, at: 0 } }
+    for idx in start..p.pos {
+        if is_param_sigil(p.b, p.toks[idx]) {
+            return Ordinal { is_ord: false, n: 0, at: 0 }
+        }
+    }
+    let at: u32 = p.toks[start].off.to_u32()
+    let sign: i64 = 1
+    let cur: ExprId = e
+    let steps: u32 = 0
+    while steps < MAX_EXPR_DEPTH {
+        match q.exprs[cur.raw].kind {
+            .Lit(v) => {
+                if v is .Int(n) {
+                    let ord: i64 = if sign < 0 {
+                        if n == std.i64.MIN { -1 } else { 0 - n }
+                    } else { n }
+                    return Ordinal { is_ord: true, n: ord, at }
+                }
+                break
+            }
+            .Positive(inner) => cur = inner,
+            .Neg(inner) => { sign = 0 - sign; cur = inner }
+            _ => break,
+        }
+        steps += 1
+    }
+    Ordinal { is_ord: false, n: 0, at: 0 }
+}
+
+priv fn parse_order(mut p: Parser, mut q: Query) fails { Error } {
+    loop {
+        let start: u64 = p.pos
+        let e: ExprId = parse_expr(mut p, mut q, 0)?
+        let od: Ordinal = ordinal_of(p, q, start, e)
+        if q.arms.len() != 0 && !od.is_ord && !(q.exprs[e.raw].kind is .Name) {
+            fail Error.Unsupported
+        }
+        let desc: bool = false
+        if p.word("DESC") { p.pos += 1; desc = true }
+        else if p.word("ASC") { p.pos += 1 }
+        let nulls: NullPlacement = .Native
+        if p.consume("NULLS") {
+            if p.consume("LAST") { nulls = .Last } else { p.expect("FIRST")?; nulls = .First }
+        }
+        q.order.push(OrderKey { expr: e, desc, nulls, is_ord: od.is_ord, ord: od.n, ord_at: od.at })
+        if p.punct(',') { p.pos += 1 } else { break }
+    }
+}
+
+priv fn limit_term(mut p: Parser) -> LimitTerm fails { Error } {
+    let at: u64 = p.peek().off
+    let lq: Query = empty_query()
+    let e: ExprId = parse_expr(mut p, mut lq, 0)?
+    if lq.agg_args.len() > 0 || has_win(lq) { fail Error.Sql { at } }
+    if lq.subqueries.len() > 0 { fail Error.Unsupported }
+    if lq.sets.len() > 0 { fail Error.Unsupported }
+    if p.syntax == .StoredRead {
+        let Query { exprs, args, lits, facts, operands, .. } = move lq
+        return LimitTerm { exprs, args, literals: lits, facts, sites: operands, root: e, at }
+    }
+    let no_cols: Vec<ColSpec> = []
+    let empty_t: TableRef = TableRef { cols: no_cols.view_of(), rowid_alias: .None, root: 0 }
+    try { bind_query(mut lq, empty_t)? } catch {
+        Error.NotFound => fail Error.Sql { at },
+        err => fail err,
+    }
+    let Query { exprs, args, lits, facts, operands, .. } = move lq
+    LimitTerm { exprs, args, literals: lits, facts, sites: operands, root: e, at }
+}
+
+@derive(Copy)
+priv enum LimitVal { Int(i64), NonInt(u64), NegZero(u64) }
+
+priv fn eval_limit_val(lq: Query, empty_t: TableRef, e: ExprId, at: u64, mut tmp: std.bytes.Bytes) -> LimitVal fails { Error } {
+    let row: RowView = RowView { table: empty_t, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [] }
+    let val: Val = eval_expr(lq, row, e, mut tmp)?
+    if val is .Null { fail Error.Sql { at } }
+    if val is .Int(i) { return .Int(i) }
+    if val is .Real(f) {
+        if real_as_exact_int(f) is .Some(i) { return .Int(i) }
+        return .NonInt(at)
+    }
+    if is_text(val) {
+        let parsed: Val = parse_numeric(val_bytes(val, row.buf(lq, tmp)), true) ?? Val.Null
+        if parsed is .Int(i) { return .Int(i) }
+        if parsed is .Real(f) {
+            // Text is first converted by numeric affinity. A floating
+            // spelling of the lower endpoint stays REAL at this step.
+            if affinity_integer(f, .Text) is .Some(i) { return .Int(i) }
+            if f == 0.0 { return .NegZero(at) }
+        }
+    }
+    .NonInt(at)
+}
+
+/// Eligibility of an unordered compound `LIMIT 1` (without `OFFSET`) for
+/// SQLite's `UNION -> UNION ALL` rewrite. Single-row subquery clamping keeps
+/// only `Bare` (omitted `LIMIT`, optionally parenthesized integer literal `1`,
+/// or a folded non-null `IS NOT NULL` / function-free `NOT IN ()`);
+/// signed forms like `+1` or `-(-1)` are wrapped by SQLite and become `None`.
+@derive(Copy, Eq)
+enum UnionOne { Bare, Signed, None, Unsupported }
+
+priv fn clamp_single_row(mut q: Query) {
+    if q.bad_limit_zero {
+        q.limit = .Some(0)
+        q.bad_limit = .None
+        q.bad_limit_zero = false
+        q.union_one = .None
+        return
+    }
+    if q.limit == .Some(0) { return }
+    q.bad_limit = .None
+    q.limit = .Some(1)
+    if q.union_one == .Signed { q.union_one = .None }
+}
+
+priv fn limit_term_has_ambig_empty_in(term: LimitTerm) -> bool {
+    let has_empty_in: bool = false
+    let has_collate: bool = false
+    for i in 0..term.exprs.len() {
+        let node: ExprNode = term.exprs[i]
+        if node.collate is .Some { has_collate = true }
+        match node.kind {
+            .InList(x) if x.count == 0 => has_empty_in = true,
+            .SetTest(st) if st.kind is .RowListIn(_, rows) && rows == 0 => return true,
+            _ => (),
+        }
+    }
+    has_empty_in && has_collate
+}
+
+priv fn limit_expr_has_fn(term: LimitTerm, e: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH { return true }
+    if term.exprs[e.raw].collate is .Some { return false }
+    match term.exprs[e.raw].kind {
+        .Lit(_) | .Extension(_) | .Col(_) | .Rowid | .Star | .Truth(_) | .CmpCol(_) | .Name(_) => false,
+        .Neg(x) | .Not(x) | .Positive(x) | .Alias(x) => limit_expr_has_fn(term, x, depth + 1),
+        .IsNull(x) => limit_expr_has_fn(term, x.operand, depth + 1),
+        .And(a, b) | .Or(a, b) => limit_expr_has_fn(term, a, depth + 1) || limit_expr_has_fn(term, b, depth + 1),
+        .Bin(x) => x.op == OP_ARROW || x.op == OP_ARROW2 || limit_expr_has_fn(term, x.lhs, depth + 1) || limit_expr_has_fn(term, x.rhs, depth + 1),
+        .Between(x) => limit_expr_has_fn(term, x.operand, depth + 1) ||
+            limit_expr_has_fn(term, x.lo, depth + 1) || limit_expr_has_fn(term, x.hi, depth + 1),
+        .InList(x) => {
+            if limit_expr_has_fn(term, x.operand, depth + 1) { return true }
+            for k in 0..x.count.to_u64() {
+                if limit_expr_has_fn(term, term.args[x.first.to_u64() + k], depth + 1) { return true }
+            }
+            false
+        }
+        .Call(c) => {
+            if !(c.func is .Cast | .SearchedCase | .SimpleCase | .BitNot) { return true }
+            for k in 0..c.count.to_u64() {
+                if limit_expr_has_fn(term, term.args[c.first.to_u64() + k], depth + 1) { return true }
+            }
+            false
+        }
+        .Like(_) | .Agg(_) | .Win(_) | .SetTest(_) => true,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LimitFold { NoLit, NonHexLit, Full }
+
+priv fn limit_expr_nonnull_lit(term: LimitTerm, e: ExprId, depth: u32, fold: LimitFold) -> bool {
+    if depth >= MAX_EXPR_DEPTH { return false }
+    let node: ExprNode = term.exprs[e.raw]
+    if node.collate is .Some { return false }
+    match node.kind {
+        .Lit(v) => fold != .NoLit && !(v is .Null),
+        .Positive(inner) | .Neg(inner) => limit_expr_nonnull_lit(term, inner, depth + 1, fold),
+        .IsNull(_) | .InList(_) => limit_expr_folded_int(term, e, depth + 1, fold) is .Some,
+        _ => false,
+    }
+}
+
+priv fn limit_expr_folded_int(term: LimitTerm, e: ExprId, depth: u32, fold: LimitFold) -> Option<i64> {
+    if depth >= MAX_EXPR_DEPTH { return .None }
+    let node: ExprNode = term.exprs[e.raw]
+    if node.collate is .Some { return .None }
+    match node.kind {
+        .Lit(.Int(i)) => if fold == .Full { .Some(i) } else { .None },
+        .IsNull(x) => if limit_expr_nonnull_lit(term, x.operand, depth + 1, fold) {
+            .Some(if x.negated { 1 } else { 0 })
+        } else { .None },
+        .InList(x) if x.count == 0 => if !limit_expr_has_fn(term, x.operand, depth + 1) {
+            .Some(if x.negated { 1 } else { 0 })
+        } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn limit_term_is_int_lit_one(term: LimitTerm, fold: LimitFold) -> bool {
+    let cur: ExprId = term.root
+    let want: i64 = 1
+    let steps: u32 = 0
+    while steps < MAX_EXPR_DEPTH {
+        let node: ExprNode = term.exprs[cur.raw]
+        if node.collate is .Some { return false }
+        match node.kind {
+            .Positive(inner) => cur = inner,
+            .Neg(inner) => { want = 0 - want; cur = inner }
+            _ => return limit_expr_folded_int(term, cur, steps, fold) == .Some(want),
+        }
+        steps += 1
+    }
+    false
+}
+
+priv fn tokens_bare_num(b: [u8], toks: [Token], start: u64, end: u64) -> bool {
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo + 1 < hi && tok_punct(b, toks[lo], '(') && tok_punct(b, toks[hi - 1], ')') {
+        lo += 1
+        hi -= 1
+    }
+    lo + 1 == hi && toks[lo].kind == TK_NUM
+}
+
+priv fn tokens_no_neg_hex(b: [u8], toks: [Token], start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end {
+        let t: Token = toks[i]
+        if is_hex_token(b, t) {
+            if !(literal_number(b, t) is .Some(.Int(v)) && v >= 0) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn apply_limit_plan(mut q: Query, plan: LimitPlan, values: [OwnedVal]) fails { Error } {
+    if !plan.swap {
+        match limit_eval_val(plan.first, values)? {
+            .Int(count) => {
+                let offset: i64 = if count != 0 && plan.second is .Some(term) { limit_value(term, values)? } else { 0i64 }
+                set_limit(mut q, count, offset, false)
+            }
+            .NonInt(at) => {
+                let offset: i64 = if plan.second is .Some(term) { limit_value(term, values)? } else { 0i64 }
+                q.limit = .None
+                q.offset = if offset > 0 { offset.to_u64() } else { 0 }
+                q.bad_limit = .Some(at)
+                q.bad_limit_zero = false
+                q.union_one = .None
+            }
+            .NegZero(at) => {
+                q.limit = .None
+                q.offset = 0
+                q.bad_limit = .Some(at)
+                q.bad_limit_zero = true
+                q.union_one = .None
+            }
+        }
+    } else {
+        let count_val: LimitVal = if plan.second is .Some(term) { limit_eval_val(term, values)? } else { .Int(0) }
+        match count_val {
+            .Int(count) => {
+                let offset: i64 = if count != 0 { limit_value(plan.first, values)? } else { 0i64 }
+                set_limit(mut q, offset, count, true)
+            }
+            .NonInt(at) => {
+                let offset: i64 = limit_value(plan.first, values)?
+                q.limit = .None
+                q.offset = if offset > 0 { offset.to_u64() } else { 0 }
+                q.bad_limit = .Some(at)
+                q.bad_limit_zero = false
+                q.union_one = .None
+            }
+            .NegZero(at) => {
+                q.limit = .None
+                q.offset = 0
+                q.bad_limit = .Some(at)
+                q.bad_limit_zero = true
+                q.union_one = .None
+            }
+        }
+    }
+}
+
+priv fn parse_limit(mut p: Parser, mut q: Query) fails { Error } {
+    q.has_limit = true
+    let lo: u64 = p.pos
+    let params_before: u64 = p.parameter_uses
+    let first = limit_term(mut p)?
+    let hi: u64 = p.pos
+    let toks: [Token] = p.toks.view_of()
+    let fold: LimitFold = if p.parameter_uses != params_before { .NoLit }
+        else if tokens_no_neg_hex(p.b, toks, lo, hi) { .Full }
+        else { .NonHexLit }
+    let signed_one: bool = limit_term_is_int_lit_one(first, fold)
+    let root_node: ExprNode = first.exprs[first.root.raw]
+    let bare_root: bool = if root_node.kind is .IsNull | .InList { root_node.collate is .None }
+        else { tokens_bare_num(p.b, toks, lo, hi) }
+    let bare_one: bool = signed_one && bare_root
+    let swap = p.punct(',')
+    if swap { p.pos += 1 }
+    let second: Option<LimitTerm> = if swap || p.consume("OFFSET") { .Some(limit_term(mut p)?) } else { .None }
+    q.union_one = if second is .Some { .None }
+        else if limit_term_has_ambig_empty_in(first) { .Unsupported }
+        else if !signed_one { .None }
+        else if bare_one { .Bare }
+        else { .Signed }
+    let plan = LimitPlan { first, second, swap }
+    if p.slots is .Some {
+        q.bounds.push(move plan)
+    } else {
+        apply_limit_plan(mut q, plan, [])?
+    }
+}
+
+priv fn ident_list(mut p: Parser) -> Vec<str> fails { Error } {
+    p.expect_punct('(')?
+    let names: Vec<str> = []
+    loop {
+        names.push(p.ident()?)
+        if !p.punct(',') { break }
+        p.pos += 1
+    }
+    p.expect_punct(')')?
+    names
+}
+
+priv fn parse_ctes(mut p: Parser, mut q: Query) fails { Error } {
+    if p.word("RECURSIVE") { fail Error.Unsupported }
+    loop {
+        let name: str = p.ident()?
+        for c in q.ctes { if name_eq(c.name, name) { fail Error.Sql { at: p.peek().off } } }
+        let columns: Vec<str> = if p.punct('(') { ident_list(mut p)? } else { [] }
+        p.expect("AS")?
+        // Both hints allow a materialized result. Reuse one relation per name.
+        if p.consume("NOT") { p.expect("MATERIALIZED")? }
+        else { let _ = p.consume("MATERIALIZED") }
+        p.expect_punct('(')?
+        let base = fragment_base(p, p.peek().off)
+        let sql: str = p.nested()?
+        q.ctes.push(CommonTable { name, columns, sql, base })
+        if !p.punct(',') { break }
+        p.pos += 1
+    }
+}
+
+priv const JT_INNER: u8 = 1
+priv const JT_CROSS: u8 = 2
+priv const JT_NATURAL: u8 = 4
+priv const JT_LEFT: u8 = 8
+priv const JT_RIGHT: u8 = 16
+priv const JT_OUTER: u8 = 32
+
+priv fn join_modifier_bit(b: [u8], t: Token) -> u8 {
+    if tok_is(b, t, "INNER") { return JT_INNER }
+    if tok_is(b, t, "CROSS") { return JT_CROSS }
+    if tok_is(b, t, "NATURAL") { return JT_NATURAL }
+    if tok_is(b, t, "LEFT") { return JT_LEFT }
+    if tok_is(b, t, "RIGHT") { return JT_RIGHT }
+    if tok_is(b, t, "FULL") { return JT_LEFT | JT_RIGHT }
+    if tok_is(b, t, "OUTER") { return JT_OUTER }
+    0
+}
+
+priv fn parse_join_kind(mut p: Parser) -> Option<(JoinKind, bool)> fails { Error } {
+    let first_at: u64 = p.peek().off
+    let bits: u8 = 0
+    let count: u8 = 0
+    while count < 3 {
+        let bit: u8 = join_modifier_bit(p.b, p.peek())
+        if bit == 0 { break }
+        bits |= bit
+        p.pos += 1
+        count += 1
+    }
+    if bits == 0 && !p.word("JOIN") { return .None }
+    p.expect("JOIN")?
+    let is_inner: bool = (bits & (JT_INNER | JT_CROSS)) != 0
+    let is_outer_side: bool = (bits & (JT_LEFT | JT_RIGHT)) != 0
+    let has_outer: bool = (bits & JT_OUTER) != 0
+    if (is_inner && (is_outer_side || has_outer)) || (has_outer && !is_outer_side) {
+        fail Error.Sql { at: first_at }
+    }
+    if (bits & (JT_NATURAL | JT_RIGHT)) != 0 { fail Error.Unsupported }
+    let kind: JoinKind = if (bits & JT_LEFT) != 0 { .Left } else { .Inner }
+    .Some((kind, (bits & JT_CROSS) != 0))
+}
+
+priv fn parse_sources(mut p: Parser, mut q: Query) fails { Error } {
+    let join: JoinKind = .First
+    let cross: bool = false
+    loop {
+        if q.sources.len() >= 16 { fail Error.Unsupported }
+        let name: str = ""
+        let sql: str = ""
+        let base: Option<u64> = .None
+        let uses: Vec<SlotUse> = []
+        let in_main: bool = false
+        let after_with: bool = p.seen_with
+        if p.punct('(') {
+            p.pos += 1
+            base = fragment_base(p, p.peek().off)
+            if p.slots is .Some(src) {
+                for use in src.uses { uses.push(use) }
+            }
+            sql = p.nested()?
+        } else {
+            name = p.ident()?
+            if p.punct('.') {
+                if !name_eq(name, "main") { fail Error.Unsupported }
+                p.pos += 1
+                name = p.ident()?
+                in_main = true
+            }
+            // Table-valued functions (e.g. json_each, json_tree) are not yet supported; fail
+            // Unsupported rather than Sql so catalog admission does not turn stored views into Corrupt.
+            if p.punct('(') { fail Error.Unsupported }
+            if p.syntax == .Track {
+                let src = q.sources.len().to_u32()
+                remember_token(mut q, p, .Source(src), p.toks[p.pos - 1])?
+            }
+        }
+        let alias: Option<str> = parse_alias(mut p)?
+        let hint: IndexHint = if p.consume("INDEXED") {
+            p.expect("BY")?
+            .Force(p.ident()?)
+        } else if p.consume("NOT") {
+            p.expect("INDEXED")?
+            .Table
+        } else { .Auto }
+        if sql.len > 0 && !(hint is .Auto) { fail Error.Sql { at: p.peek().off } }
+        let on: Option<ExprId> = .None
+        let using_cols: Vec<str> = []
+        if !(join is .First) {
+            if p.consume("ON") { on = .Some(parse_expr(mut p, mut q, 0)?) }
+            else if p.consume("USING") { using_cols = ident_list(mut p)? }
+        }
+        q.sources.push(Source { name, alias, sql, join, cross, on, using_cols, hint, in_main, after_with, base, uses })
+        if p.punct(',') { p.pos += 1; join = .Inner; cross = false; continue }
+        let .Some((next_join, next_cross)) = parse_join_kind(mut p)? else { break }
+        join = next_join
+        cross = next_cross
+    }
+}
+
+@inline
+priv fn empty_query() -> Query {
+    Query {
+        exprs: [], args: [], facts: [], lits: [], cols: [], sources: [], ctes: [], arms: [], subqueries: [], sets: [], value_rows: [],
+        filter: .None, group_by: [], group_ord: [], having: .None, order: [],
+        limit: .None, offset: 0, distinct: false, agg_args: [], resident: [], need_cmp: 0, need: 0,
+        has_agg: false, stream: false, defaults: [],
+    }
+}
+
+/// A VALUES table is an expression matrix, not a text round-trip. Each
+/// column name is the SQLite spelling column1, column2, ... .
+priv fn parse_values(mut p: Parser, mut q: Query) fails { Error } {
+    loop {
+        p.expect_punct('(')?
+        let args: Vec<ExprId> = arguments(mut p, mut q)?
+        if args.len() == 0 || (q.cols.len() > 0 && args.len() != q.cols.len()) {
+            fail Error.Sql { at: p.peek().off }
+        }
+        if q.cols.len() == 0 {
+            for i in 0..args.len() {
+                q.cols.push(ProjCol { expr: args[i], is_star: false, alias: .Some("column${i + 1}") })
+            }
+        }
+        if p.seen_with && q.values_no_merge_from == std.u64.MAX { q.values_no_merge_from = q.value_rows.len() }
+        q.value_rows.push(move args)
+        if !p.punct(',') { break }
+        p.pos += 1
+    }
+    if q.agg_args.len() > 0 || has_win(q) { fail Error.Unsupported }
+    q.projected = q.exprs.len()
+}
+
+priv fn parse_body(mut p: Parser, mut q: Query) fails { Error } {
+    if p.consume("VALUES") {
+        parse_values(mut p, mut q)?
+        if p.word("LIMIT") || p.word("ORDER") { fail Error.Sql { at: p.peek().off } }
+        return
+    }
+    p.expect("SELECT")?
+    if p.consume("DISTINCT") { q.distinct = true } else { let _ = p.consume("ALL") }
+    parse_projection(mut p, mut q)?
+    if p.consume("FROM") { parse_sources(mut p, mut q)? }
+    if p.word("WHERE") {
+        p.pos += 1
+        q.filter = .Some(parse_expr(mut p, mut q, 0)?)
+    }
+    if p.word("GROUP") {
+        p.pos += 1
+        if !p.word("BY") { fail Error.Sql { at: p.peek().off } }
+        p.pos += 1
+        loop {
+            let start: u64 = p.pos
+            let e: ExprId = parse_expr(mut p, mut q, 0)?
+            let od: Ordinal = ordinal_of(p, q, start, e)
+            q.group_ord.push(Ordinal { is_ord: od.is_ord, n: od.n, at: od.at })
+            q.group_by.push(e)
+            if p.punct(',') { p.pos += 1 } else { break }
+        }
+    }
+    if p.word("HAVING") {
+        p.pos += 1
+        q.having = .Some(parse_expr(mut p, mut q, 0)?)
+    }
+    if p.word("WINDOW") {
+        parse_window_clause(mut p, mut q)?
+    }
+}
+
+/// Parses exactly one read statement. No trailing tokens are ignored.
+pub fn bsqlite.internal.parse_select(src: str) -> Query fails { Error } { parse_bound(src, [])? }
+
+@inline
+priv fn parse_select(src: str) -> Query fails { Error } {
+    bsqlite.internal.parse_select(src)?
+}
+
+priv fn parse_bound(src: str, params: [OwnedVal]) -> Query fails { Error } {
+    parse_read(src, params, .None)?
+}
+
+priv fn parse_read(src: [u8], params: [OwnedVal], slots: Option<SlotSource>) -> Query fails { Error } {
+    read_syntax(src, params, slots, .Direct)?
+}
+
+priv fn read_syntax(src: [u8], params: [OwnedVal], slots: Option<SlotSource>, syntax: SyntaxUse) -> Query fails { Error } {
+    let toks: Vec<Token> = tokenize(src)?
+    read_syntax_with(src, move toks, params, slots, syntax)?
+}
+
+/// Fast pre-filter for [[compound_tail]]: returns false only when no token
+/// from `from` onward is UNION, EXCEPT, or INTERSECT.
+priv fn has_set_op(b: [u8], toks: [Token], from: u64) -> bool {
+    for i in from..toks.len {
+        let t = toks[i]
+        if t.kind != TK_IDENT { continue }
+        let c = b[t.off] | 32u8
+        if (t.len == 5 && c == 'u' && tok_is(b, t, "UNION")) ||
+            (t.len == 6 && c == 'e' && tok_is(b, t, "EXCEPT")) ||
+            (t.len == 9 && c == 'i' && tok_is(b, t, "INTERSECT")) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse a read into an empty `q` from tokens the caller already lexed from `src`.
+priv fn read_syntax_into(src: [u8], move toks: Vec<Token>, params: [OwnedVal], slots: Option<SlotSource>, syntax: SyntaxUse, mut q: Query) fails { Error } {
+    // Also bound the flat chains which don't consume parser recursion.
+    // This includes nested fragments, function arity and result lists.
+    if syntax == .StoredRead && toks.len() > MAX_STORED_READ_TOKENS { fail Error.ResourceLimit }
+    let allow_with_dml: bool = syntax == .Direct && slots is .Some(s) && s.base == .Some(0)
+    let p: Parser = Parser { b: src, toks: move toks, params, pos: 0, slots, syntax }
+    if p.consume("WITH") { p.seen_with = true; parse_ctes(mut p, mut q)? }
+    if !p.word("SELECT") && !p.word("VALUES") {
+        if allow_with_dml && q.ctes.len() > 0 &&
+            (p.word("INSERT") || p.word("UPDATE") || p.word("DELETE") || p.word("REPLACE")) {
+            fail Error.Unsupported
+        }
+        fail Error.Sql { at: p.peek().off }
+    }
+    if !(has_set_op(p.b, p.toks.view_of(), p.pos) && compound_tail(mut p, mut q)?) { parse_body(mut p, mut q)? }
+    if p.word("ORDER") {
+        p.pos += 1
+        if !p.word("BY") { fail Error.Sql { at: p.peek().off } }
+        p.pos += 1
+        parse_order(mut p, mut q)?
+    }
+    if p.word("LIMIT") {
+        if p.syntax is .SchemaExpr { fail Error.Sql { at: p.peek().off } }
+        p.pos += 1
+        parse_limit(mut p, mut q)?
+    }
+    if p.punct(';') { p.pos += 1 }
+    let tail: Token = p.peek()
+    if tail.kind != TK_END {
+        if unsupported_clause(p.b, tail) { fail Error.Unsupported }
+        fail Error.Sql { at: tail.off }
+    }
+    if q.has_ordered_agg { fail Error.Unsupported }
+    if p.parameter_uses != 1 { q.parameter = .None }
+}
+
+/// Parse a read from tokens the caller already lexed from `src`.
+priv fn read_syntax_with(src: [u8], move toks: Vec<Token>, params: [OwnedVal], slots: Option<SlotSource>, syntax: SyntaxUse) -> Query fails { Error } {
+    let q: Query = empty_query()
+    read_syntax_into(src, move toks, params, slots, syntax, mut q)?
+    q
+}
+
+/// A trailing keyword this engine knows but cannot execute, reported as `Unsupported`
+/// rather than silently ignored.
+priv fn unsupported_clause(b: [u8], t: Token) -> bool {
+    if t.kind != TK_IDENT { return false }
+    tok_is(b, t, "GLOB") || tok_is(b, t, "COLLATE") || tok_is(b, t, "MATCH") ||
+    tok_is(b, t, "REGEXP") || tok_is(b, t, "UNION") || tok_is(b, t, "INTERSECT") ||
+    tok_is(b, t, "EXCEPT") || tok_is(b, t, "JOIN") || tok_is(b, t, "INNER") ||
+    tok_is(b, t, "LEFT") || tok_is(b, t, "RIGHT") || tok_is(b, t, "FULL") ||
+    tok_is(b, t, "CROSS") || tok_is(b, t, "NATURAL") ||
+    tok_is(b, t, "FILTER") || tok_is(b, t, "ESCAPE")
+}

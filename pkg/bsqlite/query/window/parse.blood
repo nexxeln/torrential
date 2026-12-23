@@ -1,0 +1,566 @@
+/// SQLite window function AST, `OVER` / `WINDOW` clause parsing, and binding/validation.
+namespace bsqlite
+
+priv const MAX_WINDOW_DEFS: u64 = 128
+priv const MAX_WINDOW_EXPRS: u64 = 512
+
+/// Built-in SQLite window function kind, plus `.Agg` for aggregate functions with `OVER`.
+@derive(Copy, Eq, Show)
+priv enum WinFunc {
+    Agg,
+    RowNumber,
+    Rank,
+    DenseRank,
+    PercentRank,
+    CumeDist,
+    Ntile,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    NthValue,
+}
+
+@derive(Copy, Eq, Show)
+priv enum WinFrameUnit { Range, Rows, Groups }
+
+@derive(Copy, Eq, Show)
+priv enum WinBoundKind { UnboundedPreceding, Preceding, CurrentRow, Following, UnboundedFollowing }
+
+@derive(Copy, Eq, Show)
+priv struct WinBound {
+    priv kind: WinBoundKind,
+    priv expr: Option<ExprId> = .None,
+}
+
+@derive(Copy, Eq, Show)
+priv enum WinExclude { Omitted, NoOthers, CurrentRow, Group, Ties }
+
+@derive(Copy, Eq, Show)
+priv struct WinFrame {
+    priv unit: WinFrameUnit,
+    priv start: WinBound,
+    priv end: WinBound,
+    priv exclude: WinExclude = .Omitted,
+}
+
+/// Reusable window definition: either a named `WINDOW w AS (...)` or an inline `OVER (...)`.
+/// `part_first`/`part_count` index into `Query.win_parts`; `ord_first`/`ord_count` index into
+/// `Query.win_orders` (with `is_ord = false`, since bare integers are constants inside `OVER`).
+priv struct WinSpec {
+    priv base_name: Option<StrSpan> = .None,
+    priv part_first: u32 = 0,
+    priv part_count: u32 = 0,
+    priv ord_first: u32 = 0,
+    priv ord_count: u32 = 0,
+    priv frame: Option<WinFrame> = .None,
+    priv at: u32 = 0,
+}
+
+/// One named entry in a `SELECT ... WINDOW name AS (...)` clause.
+struct WinDef {
+    name: StrSpan,
+    spec: WinSpec,
+    at: u32 = 0,
+    expr_start: u32 = 0,
+    expr_end: u32 = 0,
+}
+
+/// One window function invocation `fn(...) [FILTER (...)] OVER (spec | ref_name)`.
+struct WinExpr {
+    func: WinFunc,
+    agg: AggArg = AggArg { func: .Count, arg: .None, separator: .None, filter: .None, distinct: false },
+    arg0: Option<ExprId> = .None,
+    arg1: Option<ExprId> = .None,
+    arg2: Option<ExprId> = .None,
+    ref_name: Option<StrSpan> = .None,
+    spec: WinSpec = WinSpec {},
+    at: u32 = 0,
+    node: ExprId,
+}
+
+@inline
+priv fn has_win(q: Query) -> bool { q.windows.len() > 0 }
+
+@inline
+priv fn has_win_syntax(q: Query) -> bool { q.windows.len() > 0 || q.window_defs.len() > 0 }
+
+priv fn win_fn_of(name: str) -> Option<WinFunc> {
+    if name_eq(name, "row_number") { return .Some(.RowNumber) }
+    if name_eq(name, "rank") { return .Some(.Rank) }
+    if name_eq(name, "dense_rank") { return .Some(.DenseRank) }
+    if name_eq(name, "percent_rank") { return .Some(.PercentRank) }
+    if name_eq(name, "cume_dist") { return .Some(.CumeDist) }
+    if name_eq(name, "ntile") { return .Some(.Ntile) }
+    if name_eq(name, "lag") { return .Some(.Lag) }
+    if name_eq(name, "lead") { return .Some(.Lead) }
+    if name_eq(name, "first_value") { return .Some(.FirstValue) }
+    if name_eq(name, "last_value") { return .Some(.LastValue) }
+    if name_eq(name, "nth_value") { return .Some(.NthValue) }
+    .None
+}
+
+priv fn win_fn_arity(f: WinFunc, n: u64) -> bool {
+    match f {
+        .RowNumber | .Rank | .DenseRank | .PercentRank | .CumeDist => n == 0,
+        .Ntile | .FirstValue | .LastValue => n == 1,
+        .NthValue => n == 2,
+        .Lag | .Lead => n >= 1 && n <= 3,
+        .Agg => false,
+    }
+}
+
+/// True when `t` is a valid base-window name token inside `OVER (base ...)`
+/// (quoted identifier, string literal, or unquoted word outside `DDL_NAME_WORDS`).
+priv fn is_win_base_token(b: [u8], t: Token) -> bool {
+    t.kind == TK_QUOTED || t.kind == TK_STR ||
+        (t.kind == TK_IDENT && !ddl_word_in(b, t, DDL_NAME_WORDS))
+}
+
+/// True when `t` is a valid window name token after `OVER` or `WINDOW`
+/// (SQLite also rejects unquoted `FILTER` and `INDEXED` there).
+priv fn is_win_name_token(b: [u8], t: Token) -> bool {
+    is_win_base_token(b, t) && !tok_is(b, t, "FILTER") && !tok_is(b, t, "INDEXED")
+}
+
+/// True when `p` sits on `OVER` introducing `OVER (...)` or `OVER window_name`
+/// rather than an unquoted column alias (e.g. `SELECT count(*) OVER FROM t`).
+priv fn is_over_clause(p: Parser) -> bool {
+    if !p.word("OVER") { return false }
+    let next: Token = p.peek_at(1)
+    tok_punct(p.b, next, '(') || is_win_base_token(p.b, next)
+}
+
+/// True when `p` sits on `WINDOW name AS (` so `parse_alias` does not consume `WINDOW`
+/// as an alias while still permitting `SELECT 1 WINDOW FROM t`.
+priv fn is_window_clause(p: Parser) -> bool {
+    p.word("WINDOW") &&
+        is_win_base_token(p.b, p.peek_at(1)) &&
+        p.word_at(2, "AS") &&
+        tok_punct(p.b, p.peek_at(3), '(')
+}
+
+priv fn parse_win_bound(mut p: Parser, mut q: Query) -> (WinBound, u64) fails { Error } {
+    let at: u64 = p.peek().off
+    if p.consume("UNBOUNDED") {
+        if p.consume("PRECEDING") { return (WinBound { kind: .UnboundedPreceding }, at) }
+        p.expect("FOLLOWING")?
+        return (WinBound { kind: .UnboundedFollowing }, at)
+    }
+    if p.consume("CURRENT") {
+        p.expect("ROW")?
+        return (WinBound { kind: .CurrentRow }, at)
+    }
+    let e: ExprId = parse_expr(mut p, mut q, 0)?
+    if p.consume("PRECEDING") { return (WinBound { kind: .Preceding, expr: .Some(e) }, at) }
+    p.expect("FOLLOWING")?
+    (WinBound { kind: .Following, expr: .Some(e) }, at)
+}
+
+priv fn parse_win_frame(mut p: Parser, mut q: Query, unit: WinFrameUnit) -> WinFrame fails { Error } {
+    let start: WinBound = WinBound { kind: .UnboundedPreceding }
+    let end: WinBound = WinBound { kind: .CurrentRow }
+    if p.consume("BETWEEN") {
+        let (s, sat) = parse_win_bound(mut p, mut q)?
+        p.expect("AND")?
+        let (e, eat) = parse_win_bound(mut p, mut q)?
+        if s.kind is .UnboundedFollowing { fail Error.Sql { at: sat } }
+        if e.kind is .UnboundedPreceding { fail Error.Sql { at: eat } }
+        if s.kind is .CurrentRow && e.kind is .Preceding { fail Error.Sql { at: eat } }
+        if s.kind is .Following && (e.kind is .Preceding | .CurrentRow) { fail Error.Sql { at: eat } }
+        start = s
+        end = e
+    } else {
+        let (s, sat) = parse_win_bound(mut p, mut q)?
+        if s.kind is .UnboundedFollowing | .Following { fail Error.Sql { at: sat } }
+        start = s
+    }
+    let exclude: WinExclude = .Omitted
+    if p.consume("EXCLUDE") {
+        if p.consume("CURRENT") {
+            p.expect("ROW")?
+            exclude = .CurrentRow
+        } else if p.consume("GROUP") {
+            exclude = .Group
+        } else if p.consume("TIES") {
+            exclude = .Ties
+        } else {
+            p.expect("NO")?
+            p.expect("OTHERS")?
+            exclude = .NoOthers
+        }
+    }
+    WinFrame { unit, start, end, exclude }
+}
+
+priv fn parse_window_spec(mut p: Parser, mut q: Query, at: u64) -> WinSpec fails { Error } {
+    let spec: WinSpec = WinSpec { at: at.to_u32() }
+    if !p.word("PARTITION") && !p.word("ORDER") &&
+        !p.word("ROWS") && !p.word("RANGE") && !p.word("GROUPS") && !p.punct(')') {
+        let bt: Token = p.peek()
+        if !is_win_base_token(p.b, bt) { fail Error.Sql { at: bt.off } }
+        p.pos += 1
+        // SQLite compares window names by raw unstripped token spelling (case-insensitively).
+        spec.base_name = .Some(intern(mut q, raw_text(p.b, bt)))
+    }
+    if p.consume("PARTITION") {
+        p.expect("BY")?
+        let parts: Vec<ExprId> = []
+        loop {
+            parts.push(parse_expr(mut p, mut q, 0)?)
+            if p.punct(',') { p.pos += 1 } else { break }
+        }
+        let first: u32 = q.win_parts.len().to_u32()
+        let count: u32 = parts.len().to_u32()
+        for e in parts { q.win_parts.push(e) }
+        spec.part_first = first
+        spec.part_count = count
+    }
+    if p.consume("ORDER") {
+        p.expect("BY")?
+        let ords: Vec<OrderKey> = []
+        loop {
+            let e: ExprId = parse_expr(mut p, mut q, 0)?
+            let desc: bool = false
+            if p.word("DESC") { p.pos += 1; desc = true }
+            else if p.word("ASC") { p.pos += 1 }
+            let nulls: NullPlacement = .Native
+            if p.consume("NULLS") {
+                if p.consume("LAST") { nulls = .Last } else { p.expect("FIRST")?; nulls = .First }
+            }
+            // Bare integers inside a window ORDER BY are constant expressions, not select-list ordinals.
+            ords.push(OrderKey { expr: e, desc, nulls, is_ord: false, ord: 0, ord_at: 0 })
+            if p.punct(',') { p.pos += 1 } else { break }
+        }
+        let first: u32 = q.win_orders.len().to_u32()
+        let count: u32 = ords.len().to_u32()
+        for ok in ords { q.win_orders.push(ok) }
+        spec.ord_first = first
+        spec.ord_count = count
+    }
+    if p.consume("ROWS") {
+        spec.frame = .Some(parse_win_frame(mut p, mut q, .Rows)?)
+    } else if p.consume("RANGE") {
+        spec.frame = .Some(parse_win_frame(mut p, mut q, .Range)?)
+    } else if p.consume("GROUPS") {
+        spec.frame = .Some(parse_win_frame(mut p, mut q, .Groups)?)
+    }
+    spec
+}
+
+priv fn parse_over(mut p: Parser, mut q: Query) -> (Option<StrSpan>, WinSpec) fails { Error } {
+    let at: u64 = p.peek().off
+    p.expect("OVER")?
+    if p.punct('(') {
+        p.pos += 1
+        let spec: WinSpec = parse_window_spec(mut p, mut q, at)?
+        p.expect_punct(')')?
+        return (.None, spec)
+    }
+    let nt: Token = p.peek()
+    if !is_win_name_token(p.b, nt) { fail Error.Sql { at: nt.off } }
+    p.pos += 1
+    (.Some(intern(mut q, raw_text(p.b, nt))), WinSpec { at: at.to_u32() })
+}
+
+priv fn push_matching_win_defs(q: Query, span: StrSpan, mut marked: Vec<bool>, mut stack: Vec<u64>) {
+    let want: str = span_str(q.lits.view_of(), span)
+    for i in 0..q.window_defs.len() {
+        if !marked[i] && name_eq(span_str(q.lits.view_of(), q.window_defs[i].name), want) {
+            marked[i] = true
+            stack.push(i)
+        }
+    }
+}
+
+/// Mark expressions inside `WINDOW` definitions `no_alias = true` when referenced
+/// (directly or transitively via `base_name`) before `ORDER BY`. SQLite clones `WINDOW`
+/// definitions to each call site, so `ORDER BY`-only references still see `SELECT` aliases
+/// while `SELECT`-list references (or both) forbid them.
+priv fn mark_win_def_no_alias(mut q: Query) {
+    let nd: u64 = q.window_defs.len()
+    if nd == 0 || q.windows.len() == 0 { return }
+    let marked: Vec<bool> = Vec.filled(nd, false)
+    let stack: Vec<u64> = []
+    for wi in 0..q.windows.len() {
+        if q.windows[wi].ref_name is .Some(rn) { push_matching_win_defs(q, rn, mut marked, mut stack) }
+        if q.windows[wi].spec.base_name is .Some(bn) { push_matching_win_defs(q, bn, mut marked, mut stack) }
+    }
+    while (try stack.pop()).ok() is .Some(idx) {
+        if q.window_defs[idx].spec.base_name is .Some(bn) {
+            push_matching_win_defs(q, bn, mut marked, mut stack)
+        }
+    }
+    for i in 0..nd {
+        if !marked[i] { continue }
+        let lo: u64 = q.window_defs[i].expr_start.to_u64()
+        let hi: u64 = q.window_defs[i].expr_end.to_u64()
+        for ei in lo..hi { q.exprs[ei].no_alias = true }
+    }
+}
+
+priv fn parse_window_clause(mut p: Parser, mut q: Query) fails { Error } {
+    p.expect("WINDOW")?
+    loop {
+        if q.window_defs.len() >= MAX_WINDOW_DEFS { fail Error.ResourceLimit }
+        let nt: Token = p.peek()
+        if !is_win_name_token(p.b, nt) { fail Error.Sql { at: nt.off } }
+        p.pos += 1
+        let name: StrSpan = intern(mut q, raw_text(p.b, nt))
+        p.expect("AS")?
+        p.expect_punct('(')?
+        let expr_start: u64 = q.exprs.len()
+        let spec: WinSpec = parse_window_spec(mut p, mut q, nt.off)?
+        p.expect_punct(')')?
+        let expr_end: u64 = q.exprs.len()
+        q.window_defs.push(WinDef {
+            name, spec, at: nt.off.to_u32(),
+            expr_start: expr_start.to_u32(), expr_end: expr_end.to_u32(),
+        })
+        if !p.punct(',') { break }
+        p.pos += 1
+    }
+    // `ORDER BY` has not been parsed yet, so `q.windows` holds only pre-`ORDER BY` call sites.
+    mark_win_def_no_alias(mut q)
+}
+
+priv fn push_win_expr(mut q: Query, move w: WinExpr) -> ExprId fails { Error } {
+    if q.windows.len() >= MAX_WINDOW_EXPRS { fail Error.ResourceLimit }
+    let idx: u32 = q.windows.len().to_u32()
+    let node: ExprId = push_node(mut q, ExprKind.Win(idx))
+    w.node = node
+    q.windows.push(move w)
+    node
+}
+
+priv fn parse_builtin_window(mut p: Parser, mut q: Query, wf: WinFunc, at: u64) -> ExprId fails { Error } {
+    let args: Vec<ExprId> = arguments(mut p, mut q)?
+    let n: u64 = args.len()
+    if !win_fn_arity(wf, n) { fail Error.Sql { at } }
+    if p.word("FILTER") { fail Error.Sql { at: p.peek().off } }
+    if !is_over_clause(p) { fail Error.Sql { at } }
+    let over_at: u64 = p.peek().off
+    let (ref_name, spec) = parse_over(mut p, mut q)?
+    let a0: Option<ExprId> = if n >= 1 { .Some(args[0]) } else { .None }
+    let a1: Option<ExprId> = if n >= 2 { .Some(args[1]) } else { .None }
+    let a2: Option<ExprId> = if n >= 3 { .Some(args[2]) } else { .None }
+    push_win_expr(mut q, WinExpr { func: wf, arg0: a0, arg1: a1, arg2: a2, ref_name, spec, at: over_at.to_u32(), node: expr_id(0) })?
+}
+
+priv fn find_win_def(q: Query, span: StrSpan) -> Option<u64> {
+    let want: str = span_str(q.lits.view_of(), span)
+    for i in 0..q.window_defs.len() {
+        let cur: str = span_str(q.lits.view_of(), q.window_defs[i].name)
+        if name_eq(cur, want) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_win_frame_spec(q: Query, spec: WinSpec) fails { Error } {
+    let at: u64 = spec.at.to_u64()
+    let .Some(fr) = spec.frame else { return }
+    let has_off: bool = (fr.start.kind is .Preceding | .Following) || (fr.end.kind is .Preceding | .Following)
+    if fr.unit is .Range && has_off && spec.ord_count != 1 { fail Error.Sql { at } }
+    if fr.start.expr is .Some(e) {
+        if q.facts[e.raw].window || q.facts[e.raw].aggregate { fail Error.Sql { at } }
+    }
+    if fr.end.expr is .Some(e) {
+        if q.facts[e.raw].window || q.facts[e.raw].aggregate { fail Error.Sql { at } }
+    }
+}
+
+priv fn inherit_win_spec(base: WinSpec, spec: WinSpec, at: u64) -> WinSpec fails { Error } {
+    if base.frame is .Some { fail Error.Sql { at } }
+    if spec.part_count > 0 { fail Error.Sql { at } }
+    if base.ord_count > 0 && spec.ord_count > 0 { fail Error.Sql { at } }
+    let out: WinSpec = spec.clone()
+    out.part_first = base.part_first
+    out.part_count = base.part_count
+    if out.ord_count == 0 {
+        out.ord_first = base.ord_first
+        out.ord_count = base.ord_count
+    }
+    out.base_name = .None
+    out
+}
+
+priv fn resolve_win_def(mut q: Query, idx: u64, mut state: Vec<u8>) fails { Error } {
+    if state[idx] == 2u8 { return }
+    if state[idx] == 1u8 { fail Error.Sql { at: q.window_defs[idx].at.to_u64() } }
+    state[idx] = 1u8
+    let spec: WinSpec = q.window_defs[idx].spec.clone()
+    let at: u64 = q.window_defs[idx].at.to_u64()
+    if spec.base_name is .Some(bn) {
+        let .Some(bi) = find_win_def(q, bn) else { fail Error.Sql { at } }
+        resolve_win_def(mut q, bi, mut state)?
+        let base: WinSpec = q.window_defs[bi].spec
+        spec = inherit_win_spec(base, spec, at)?
+    }
+    for k in 0..spec.part_count.to_u64() {
+        let e: ExprId = q.win_parts[spec.part_first.to_u64() + k]
+        if q.facts[e.raw].window { fail Error.Sql { at } }
+    }
+    for k in 0..spec.ord_count.to_u64() {
+        let e: ExprId = q.win_orders[spec.ord_first.to_u64() + k].expr
+        if q.facts[e.raw].window { fail Error.Sql { at } }
+    }
+    check_win_frame_spec(q, spec)?
+    q.window_defs[idx].spec = move spec
+    state[idx] = 2u8
+}
+
+priv fn absorb_win_child(q: Query, e: ExprId, at: u64, mut has_agg: bool, mut need: u64) fails { Error } {
+    if e.raw.to_u64() >= q.facts.len() { fail Error.Corrupt }
+    let f: ExprFacts = q.facts[e.raw]
+    if f.window { fail Error.Sql { at } }
+    if f.aggregate { has_agg = true }
+    if f.need > need { need = f.need }
+}
+
+priv fn merge_fact_child(mut dst: ExprFacts, child: ExprFacts) {
+    if child.aggregate { dst.aggregate = true }
+    if child.window { dst.window = true }
+    if child.need > dst.need { dst.need = child.need }
+}
+
+/// Resolve `WINDOW` definitions and `OVER` specs after initial bottom-up `ExprFacts`,
+/// reject duplicate names, cycles, invalid inheritance/frames, nested windows, and
+/// propagate aggregate/window/need flags back up through wrapping expressions.
+priv fn bind_windows(mut q: Query) fails { Error } {
+    if !has_win_syntax(q) { return }
+    let nd: u64 = q.window_defs.len()
+    for i in 0..nd {
+        let ni: str = span_str(q.lits.view_of(), q.window_defs[i].name)
+        for j in (i + 1)..nd {
+            let nj: str = span_str(q.lits.view_of(), q.window_defs[j].name)
+            if name_eq(ni, nj) { fail Error.Sql { at: q.window_defs[j].at.to_u64() } }
+        }
+    }
+    let state: Vec<u8> = Vec.filled(nd, 0u8)
+    for i in 0..nd { resolve_win_def(mut q, i, mut state)? }
+
+    for wi in 0..q.windows.len() {
+        let w: WinExpr = q.windows[wi].clone()
+        let at: u64 = w.at.to_u64()
+        if w.ref_name is .Some(rn) {
+            let .Some(bi) = find_win_def(q, rn) else { fail Error.Sql { at } }
+            w.spec = q.window_defs[bi].spec.clone()
+            w.ref_name = .None
+        } else if w.spec.base_name is .Some(bn) {
+            let .Some(bi) = find_win_def(q, bn) else { fail Error.Sql { at } }
+            w.spec = inherit_win_spec(q.window_defs[bi].spec, w.spec, at)?
+        }
+        check_win_frame_spec(q, w.spec)?
+        let w_agg: bool = false
+        let w_need: u64 = 0
+        if w.func is .Agg {
+            if w.agg.arg is .Some(e) { absorb_win_child(q, e, at, mut w_agg, mut w_need)? }
+            if w.agg.separator is .Some(e) { absorb_win_child(q, e, at, mut w_agg, mut w_need)? }
+            if w.agg.filter is .Some(e) { absorb_win_child(q, e, at, mut w_agg, mut w_need)? }
+        } else {
+            if w.arg0 is .Some(e) { absorb_win_child(q, e, at, mut w_agg, mut w_need)? }
+            if w.arg1 is .Some(e) { absorb_win_child(q, e, at, mut w_agg, mut w_need)? }
+            if w.arg2 is .Some(e) { absorb_win_child(q, e, at, mut w_agg, mut w_need)? }
+        }
+        for k in 0..w.spec.part_count.to_u64() {
+            absorb_win_child(q, q.win_parts[w.spec.part_first.to_u64() + k], at, mut w_agg, mut w_need)?
+        }
+        for k in 0..w.spec.ord_count.to_u64() {
+            absorb_win_child(q, q.win_orders[w.spec.ord_first.to_u64() + k].expr, at, mut w_agg, mut w_need)?
+        }
+        if w.spec.frame is .Some(fr) {
+            if fr.start.expr is .Some(e) { absorb_win_child(q, e, at, mut w_agg, mut w_need)? }
+            if fr.end.expr is .Some(e) { absorb_win_child(q, e, at, mut w_agg, mut w_need)? }
+        }
+        let nf: ExprFacts = q.facts[w.node.raw]
+        nf.window = true
+        if w_agg { nf.aggregate = true }
+        if w_need > nf.need { nf.need = w_need }
+        q.facts[w.node.raw] = nf
+        if w_need > q.need { q.need = w_need }
+        q.windows[wi] = w
+    }
+
+    // Re-propagate aggregate/window/need upward now that forward `WINDOW` references are resolved.
+    for i in 0..q.exprs.len() {
+        let f: ExprFacts = q.facts[i]
+        match q.exprs[i].kind {
+            .Neg(e) | .Not(e) | .Positive(e) | .Alias(e) => merge_fact_child(mut f, q.facts[e.raw]),
+            .IsNull(x) => merge_fact_child(mut f, q.facts[x.operand.raw]),
+            .Bin(x) => {
+                merge_fact_child(mut f, q.facts[x.lhs.raw])
+                merge_fact_child(mut f, q.facts[x.rhs.raw])
+            },
+            .And(a, b) | .Or(a, b) => {
+                merge_fact_child(mut f, q.facts[a.raw])
+                merge_fact_child(mut f, q.facts[b.raw])
+            },
+            .Between(x) => {
+                merge_fact_child(mut f, q.facts[x.operand.raw])
+                merge_fact_child(mut f, q.facts[x.lo.raw])
+                merge_fact_child(mut f, q.facts[x.hi.raw])
+            },
+            .Like(x) => {
+                merge_fact_child(mut f, q.facts[x.operand.raw])
+                merge_fact_child(mut f, q.facts[x.pattern.raw])
+                if x.escape is .Some(es) { merge_fact_child(mut f, q.facts[es.raw]) }
+            },
+            .InList(x) => {
+                merge_fact_child(mut f, q.facts[x.operand.raw])
+                for k in 0..x.count.to_u64() {
+                    merge_fact_child(mut f, q.facts[q.args[x.first.to_u64() + k].raw])
+                }
+            },
+            .SetTest(x) => {
+                merge_fact_child(mut f, q.facts[x.probe.raw])
+                if x.id.to_u64() < q.sets.len() {
+                    let set: Membership = q.sets[x.id]
+                    let n: u64 = row_test_args(set, x.kind)
+                    for k in 0..n {
+                        merge_fact_child(mut f, q.facts[q.args[set.probe_first.to_u64() + k].raw])
+                    }
+                }
+            },
+            .Call(x) => {
+                for k in 0..x.count.to_u64() {
+                    merge_fact_child(mut f, q.facts[q.args[x.first.to_u64() + k].raw])
+                }
+            },
+            .Agg(ai) => {
+                let spec: AggArg = q.agg_args[ai]
+                if spec.arg is .Some(e) && q.facts[e.raw].window { fail Error.Sql { at: 0 } }
+                if spec.separator is .Some(e) && q.facts[e.raw].window { fail Error.Sql { at: 0 } }
+                if spec.filter is .Some(e) && q.facts[e.raw].window { fail Error.Sql { at: 0 } }
+            },
+            _ => (),
+        }
+        q.facts[i] = f
+    }
+}
+
+/// Record column/sample demand for every expression inside invoked window functions.
+priv fn record_win_needs(mut q: Query) {
+    let sample: bool = q.has_agg
+    for i in 0..q.windows.len() {
+        let w: WinExpr = q.windows[i]
+        if w.func is .Agg {
+            if w.agg.arg is .Some(e) { record_need(mut q, e, sample) }
+            if w.agg.separator is .Some(e) { record_need(mut q, e, sample) }
+            if w.agg.filter is .Some(e) { record_need(mut q, e, sample) }
+        } else {
+            if w.arg0 is .Some(e) { record_need(mut q, e, sample) }
+            if w.arg1 is .Some(e) { record_need(mut q, e, sample) }
+            if w.arg2 is .Some(e) { record_need(mut q, e, sample) }
+        }
+        for k in 0..w.spec.part_count.to_u64() {
+            record_need(mut q, q.win_parts[w.spec.part_first.to_u64() + k], sample)
+        }
+        for k in 0..w.spec.ord_count.to_u64() {
+            record_need(mut q, q.win_orders[w.spec.ord_first.to_u64() + k].expr, sample)
+        }
+        if w.spec.frame is .Some(fr) {
+            if fr.start.expr is .Some(e) { record_need(mut q, e, sample) }
+            if fr.end.expr is .Some(e) { record_need(mut q, e, sample) }
+        }
+    }
+}

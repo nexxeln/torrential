@@ -1,0 +1,1053 @@
+/// `bsqlite` mutation lockstep index certification, `apply_change`, and `mu_point`.
+namespace bsqlite;
+
+/// Validate a non-partial 1-column ascending BINARY/INT secondary index against
+/// its rowid primary table in lockstep without materializing unindexed columns
+/// or sorting, returning `true` only when every primary row is wholly local with
+/// canonical serial encoding, strictly ascending in index order (matching SQLite
+/// storage-class order `INT < TEXT`), and byte-identical to the matching index
+/// entry (with identical row counts). Returns `false` on any overflow, NULL,
+/// REAL/BLOB, non-canonical integer, short/wide header, duplicate/out-of-order
+/// key, or mismatch so `mu_certify` runs the full sort-based verification.
+@overflow(wrap)
+priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: TreeSpec, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    if !p.fast_paths || p.phase is .Poisoned || t.generated.len() != 0 { return false }
+    if !(primary.kind is .Rowids) || !(ix.kind is .Secondary) || ix.partial is .Some { return false }
+    if ix.slots.len() != 2 || ix.order.len() != 2 || primary.slots.len() == 0 { return false }
+    let .Column(col) = ix.slots[0] else { return false }
+    if !(ix.slots[1] is .Rowid) { return false }
+    if col.raw.to_u64() >= t.cols.len() || t.rowid_alias == .Some(col.raw) || t.cols[col.raw].generated { return false }
+    if t.cols[col.raw].affinity is .Real { return false }
+    let o0 = ix.order[0]
+    let o1 = ix.order[1]
+    if o0.field != 0 || !(o0.direction is .Asc) || !(o0.coll is .Binary) { return false }
+    if o1.field != 1 || !(o1.direction is .Asc) { return false }
+    let .Some(f_u32) = fd_field(primary, col.raw) else { return false }
+    let f = f_u32.to_u64()
+    let n_pri = primary.slots.len()
+    if f >= n_pri { return false }
+    let col_hits = 0u64
+    for s in primary.slots.view_of() {
+        match s {
+            .Column(c) => {
+                if c.raw.to_u64() >= t.cols.len() { return false }
+                if c.raw == col.raw {
+                    col_hits += 1
+                    if col_hits > 1 { return false }
+                }
+            }
+            .Rowid => return false,
+            .NullAlias => (),
+        }
+    }
+    let g = p.pool.geometry
+    if !valid_geometry(g) || g.usable > MAX_PAGE_SIZE || n_pri > 256 { return false }
+    let u = g.usable
+    let max_pri = if u >= 35 { u - 35 } else { return false }
+    let max_ix = tr_index_max_local(g)
+    if max_ix == 0 { return false }
+    let mark = seek_mark(p)
+    let prev_txt = std.bytes.Bytes.new()
+    errdefer { seek_undo(mut p, mark) }
+    let src = open_cursor(p, primary, .Current, .Asc)
+    let index = open_cursor(p, ix, .Current, .Asc)
+    let pat = first(mut p, primary, mut src)?
+    let iat = first(mut p, ix, mut index)?
+    let has_prev = false
+    let prev_is_text = false
+    let prev_i = 0i64
+    let ok = true
+    while pat is .Some(ppos) {
+        let .Some(ipos) = iat else { ok = false; break }
+        if ppos.page.raw == ipos.page.raw || ppos.height != 0 { ok = false; break }
+        let pt = fetch(mut p, ppos.page, .Current, .Seek)?
+        let it = fetch(mut p, ipos.page, .Current, .Seek)?
+        if !tr_ticket_live(p, pt, ppos.page) || pt.slot.raw == it.slot.raw { ok = false; break }
+        let ps = ppos.slot.raw
+        let islot = ipos.slot.raw
+        let pcount = 0u32
+        let ix_limit = 0u32
+        let page_ok = true
+        {
+            let ppage = slot_bytes(p.pool, pt.slot)
+            let ipage = slot_bytes(p.pool, it.slot)
+            if u > ppage.len() || u > ipage.len() {
+                page_ok = false
+            } else {
+                let pnode = tr_table_head(ppage, ppos.page, g, primary)?
+                let inode = tr_index_head(ipage, ipos.page, g, ix)?
+                if !(pnode.kind is .TableLeaf) {
+                    page_ok = false
+                } else {
+                    let is_branch = inode.kind is .IndexBranch
+                    if (ipos.height == 0 && is_branch) || (ipos.height != 0 && !is_branch) {
+                        page_ok = false
+                    } else {
+                        pcount = pnode.count
+                        ix_limit = if is_branch { islot + 1 } else { inode.count }
+                        if pcount == 0 || ps >= pcount || islot >= inode.count || islot >= ix_limit {
+                            page_ok = false
+                        }
+                        let pbytes = ppage[0..u]
+                        let ibytes = ipage[0..u]
+                        let (pfirst, pcontent) = (pnode.first.to_u64(), pnode.content.to_u64())
+                        let (ifirst, icontent) = (inode.first.to_u64(), inode.content.to_u64())
+                        let (prev_in_page, prev_poff, prev_plen) = (false, 0u64, 0u64)
+                        let (c_valid, c_ptot, c_hdr8, c_hmask, c_ty, c_off, c_w) = (false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                        while page_ok && ps < pcount && islot < ix_limit {
+                            let poff = std.bytes.load_u16_be(pbytes, pfirst + (ps.to_u64() << 1)).to_u64()
+                            if poff < pcontent || poff + 3 > u { page_ok = false; break }
+                            let (ptot, p1) = if pbytes[poff] < 0x80 {
+                                (pbytes[poff].to_u64(), poff + 1)
+                            } else {
+                                page_varint(pbytes, poff)
+                            }
+                            if p1 == 0 || p1 >= u || ptot < 2 || ptot > max_pri { page_ok = false; break }
+                            let rb0 = pbytes[p1].to_u64()
+                            let (rid_raw, pbody) = if rb0 < 0x80u64 {
+                                (rb0, p1 + 1u64)
+                            } else if p1 + 1u64 < u && pbytes[p1 + 1u64] < 0x80u8 {
+                                (((rb0 & 0x7fu64) << 7u64) | pbytes[p1 + 1u64].to_u64(), p1 + 2u64)
+                            } else if p1 + 2u64 < u && pbytes[p1 + 2u64] < 0x80u8 {
+                                (((rb0 & 0x7fu64) << 14u64) | ((pbytes[p1 + 1u64].to_u64() & 0x7fu64) << 7u64) | pbytes[p1 + 2u64].to_u64(), p1 + 3u64)
+                            } else {
+                                page_varint(pbytes, p1)
+                            }
+                            if pbody == 0 || pbody > u || ptot > u - pbody { page_ok = false; break }
+                            let rid = rid_raw.to_i64()
+                            let (col_ty, col_off, col_w) = (0u64, 0u64, 0u64)
+                            let phlen = n_pri + 1
+                            if c_valid && ptot == c_ptot && phlen <= 8 && pbody + 8 <= u &&
+                               (std.bytes.load_u64_le(pbytes, pbody) & c_hmask) == c_hdr8 {
+                                col_ty = c_ty; col_off = c_off; col_w = c_w
+                            } else {
+                                let phb = pbytes[pbody]
+                                if phb < 2 || phb >= 0x80 || phb.to_u64() != phlen || phlen > ptot { page_ok = false; break }
+                                let (acc, k, hdr_ok) = (phlen, 0u64, true)
+                                while k < n_pri {
+                                    let sb = pbytes[pbody + 1 + k]
+                                    if sb >= 0x80 || sb == 10 || sb == 11 { hdr_ok = false; break }
+                                    let wk = fast_serial_len(sb)
+                                    if wk > ptot - acc { hdr_ok = false; break }
+                                    if k == f { col_ty = sb.to_u64(); col_off = acc; col_w = wk }
+                                    acc += wk; k += 1
+                                }
+                                if !hdr_ok || acc != ptot { page_ok = false; break }
+                                if phlen <= 8 && pbody + 8 <= u {
+                                    c_hmask = if phlen == 8 { std.u64.MAX } else { (1u64 << (phlen << 3)) - 1u64 }
+                                    c_hdr8 = std.bytes.load_u64_le(pbytes, pbody) & c_hmask
+                                    c_ptot = ptot; c_ty = col_ty; c_off = col_off; c_w = col_w; c_valid = true
+                                }
+                            }
+                            let is_int = col_ty >= 1 && col_ty <= 9 && col_ty != 7
+                            let is_txt = col_ty >= 13 && (col_ty & 1) == 1
+                            if !is_int && !is_txt { page_ok = false; break }
+                            let ioff = std.bytes.load_u16_be(ibytes, ifirst + (islot.to_u64() << 1)).to_u64()
+                            if ioff < icontent || ioff + 3 > u { page_ok = false; break }
+                            let istart = if is_branch {
+                                if ioff + 5 > u { page_ok = false; break }
+                                ioff + 4
+                            } else { ioff }
+                            let (itot, ibody) = if ibytes[istart] < 0x80 {
+                                (ibytes[istart].to_u64(), istart + 1)
+                            } else {
+                                page_varint(ibytes, istart)
+                            }
+                            if ibody == 0 || ibody > u || itot < 3 || itot > max_ix || itot > u - ibody { page_ok = false; break }
+                            let rid_ty = serial_int(rid)
+                            let rid_w = (0x0088_6432_10u64 >> (rid_ty << 2)) & 0xf
+                            if itot != 3 + col_w + rid_w || ibytes[ibody] != 3u8 ||
+                               ibytes[ibody + 1] != col_ty.to_u8() || ibytes[ibody + 2] != rid_ty.to_u8() {
+                                page_ok = false
+                                break
+                            }
+                            let irid = page_int_inline(ibytes, ibody + 3 + col_w, rid_ty.to_u8(), rid_w)
+                            if irid != rid { page_ok = false; break }
+                            if is_int {
+                                let cur_i = page_int_inline(pbytes, pbody + col_off, col_ty.to_u8(), col_w)
+                                if serial_int(cur_i) != col_ty { page_ok = false; break }
+                                let icur = page_int_inline(ibytes, ibody + 3, col_ty.to_u8(), col_w)
+                                if icur != cur_i { page_ok = false; break }
+                                if has_prev && (prev_is_text || cur_i <= prev_i) { page_ok = false; break }
+                                has_prev = true
+                                prev_is_text = false
+                                prev_i = cur_i
+                                prev_in_page = false
+                            } else {
+                                let (coff, ioff3) = (pbody + col_off, ibody + 3)
+                                if col_w >= 8 && col_w <= 16 {
+                                    let tail = col_w - 8
+                                    let (a0, at) = (std.bytes.load_u64_be(pbytes, coff), std.bytes.load_u64_be(pbytes, coff + tail))
+                                    if a0 != std.bytes.load_u64_be(ibytes, ioff3) || at != std.bytes.load_u64_be(ibytes, ioff3 + tail) { page_ok = false; break }
+                                    if has_prev && prev_is_text {
+                                        if prev_in_page && prev_plen == col_w {
+                                            let b0 = std.bytes.load_u64_be(pbytes, prev_poff)
+                                            if a0 < b0 || (a0 == b0 && at <= std.bytes.load_u64_be(pbytes, prev_poff + tail)) { page_ok = false; break }
+                                        } else {
+                                            let psl = if prev_in_page { pbytes[prev_poff..prev_poff + prev_plen] } else { prev_txt.view_of() }
+                                            if !(std.slice.cmp<u8>(pbytes[coff..coff + col_w], psl) is .Greater) { page_ok = false; break }
+                                        }
+                                    }
+                                } else if col_w >= 4 && col_w < 8 {
+                                    let tail = col_w - 4
+                                    let a64 = (std.bytes.load_u32_be(pbytes, coff).to_u64() << 32) | std.bytes.load_u32_be(pbytes, coff + tail).to_u64()
+                                    let i64v = (std.bytes.load_u32_be(ibytes, ioff3).to_u64() << 32) | std.bytes.load_u32_be(ibytes, ioff3 + tail).to_u64()
+                                    if a64 != i64v { page_ok = false; break }
+                                    if has_prev && prev_is_text {
+                                        if prev_in_page && prev_plen == col_w {
+                                            let b64 = (std.bytes.load_u32_be(pbytes, prev_poff).to_u64() << 32) | std.bytes.load_u32_be(pbytes, prev_poff + tail).to_u64()
+                                            if a64 <= b64 { page_ok = false; break }
+                                        } else {
+                                            let psl = if prev_in_page { pbytes[prev_poff..prev_poff + prev_plen] } else { prev_txt.view_of() }
+                                            if !(std.slice.cmp<u8>(pbytes[coff..coff + col_w], psl) is .Greater) { page_ok = false; break }
+                                        }
+                                    }
+                                } else {
+                                    let cur_txt = pbytes[coff..coff + col_w]
+                                    if !(std.slice.cmp<u8>(cur_txt, ibytes[ioff3..ioff3 + col_w]) is .Equal) { page_ok = false; break }
+                                    if has_prev && prev_is_text {
+                                        let psl = if prev_in_page { pbytes[prev_poff..prev_poff + prev_plen] } else { prev_txt.view_of() }
+                                        if !(std.slice.cmp<u8>(cur_txt, psl) is .Greater) { page_ok = false; break }
+                                    }
+                                }
+                                has_prev = true; prev_is_text = true; prev_in_page = true; prev_poff = coff; prev_plen = col_w
+                            }
+                            ps += 1
+                            islot += 1
+                        }
+                        if page_ok && prev_in_page && prev_is_text {
+                            prev_txt.clear()
+                            prev_txt.push_bytes(pbytes[prev_poff..prev_poff + prev_plen])
+                        }
+                    }
+                }
+            }
+        }
+        if !page_ok { ok = false; break }
+        if src.path.len() == 0 || index.path.len() == 0 { ok = false; break }
+        if ps == pcount {
+            let last_p = ps - 1
+            src.path[src.path.len() - 1].child = last_p
+            src.here = .Some(Place { page: ppos.page, slot: CellId { raw: last_p }, side: .At, height: 0, revision: p.mutation })
+            pat = advance(mut p, primary, mut src, mut tmp.decode)?
+        } else {
+            let next_p = Place { page: ppos.page, slot: CellId { raw: ps }, side: .At, height: 0, revision: p.mutation }
+            src.path[src.path.len() - 1].child = ps
+            src.here = .Some(next_p)
+            pat = .Some(next_p)
+        }
+        if islot == ix_limit {
+            let last_i = islot - 1
+            index.path[index.path.len() - 1].child = last_i
+            index.here = .Some(Place { page: ipos.page, slot: CellId { raw: last_i }, side: .At, height: ipos.height, revision: p.mutation })
+            iat = advance(mut p, ix, mut index, mut tmp.decode)?
+        } else {
+            let next_i = Place { page: ipos.page, slot: CellId { raw: islot }, side: .At, height: 0, revision: p.mutation }
+            index.path[index.path.len() - 1].child = islot
+            index.here = .Some(next_i)
+            iat = .Some(next_i)
+        }
+    }
+    if ok && (iat is .None) { return true }
+    seek_undo(mut p, mark)
+    false
+}
+
+// Amortize unproved UNIQUE misses in a batch. One bounded external sort
+// projects the primary; the second cursor includes promoted records. No
+// certificate is issued for equal counts alone or for a matching checksum.
+priv fn mu_certify(mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let t = cat.schema.tables[table.raw]
+    if mu_certify_lockstep_fast(mut p, t, primary, ix, mut tmp)? { return }
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let rows = sort_new(.VerifyKeys)
+    let start = p.work.spool_top
+    let src = open_cursor(p, primary, .Current, .Asc)
+    let seq = 0u64
+    let pbuf = std.bytes.Bytes.new()
+    let at = first(mut p, primary, mut src)?
+    while at is .Some(pos) {
+        let row = mu_at(mut p, primary, t, defaults.view_of(), src, pos, mut tmp.decode)?
+        if partial_match(ix, t, row, mut pbuf)? {
+            encode_record_into(row, ix.slots.view_of(), mut tmp.out)?
+            sort_add(mut p.work, mut rows, cat, ix.id, .Add, seq, tmp.out.bytes.view_of())?
+            seq += 1
+        }
+        at = advance(mut p, primary, mut src, mut tmp.decode)?
+    }
+    sort_seal(mut p.work, mut rows, cat)?
+    let index = open_cursor(p, ix, .Current, .Asc)
+    at = first(mut p, ix, mut index)?
+    while sort_next(mut p.work, mut rows, mut tmp.out.bytes)? is .Some(item) {
+        let .Some(pos) = at else { fail Error.Corrupt }
+        if item.tree != ix.id || seq == 0 { fail Error.Corrupt }
+        let data = payload_at(mut p, ix, index, pos)?
+        load_payload(mut p, .Current, data, mut tmp.decode.bytes)?
+        if !mu_bytes(tmp.out.bytes.view_of(), tmp.decode.bytes.view_of()) &&
+            !mu_certify_entry_eq(t, ix, tmp.out.bytes.view_of(), tmp.decode.bytes.view_of(), mut tmp.decode.left, mut tmp.decode.right)? {
+            fail Error.Corrupt
+        }
+        seq -= 1
+        at = advance(mut p, ix, mut index, mut tmp.decode)?
+    }
+    if at is .Some || seq != 0 { fail Error.Corrupt }
+    // Release just the completed sort, preserving the frozen input spool.
+    rewind_spool(mut p.work, start)
+}
+
+priv fn mu_batch(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if cat.epoch != p.schema_epoch { fail Error.Corrupt }
+    if facts.trusted { return }
+    let trees = mu_indexes(cat.tables[table.raw], indexes)
+    if trees.len == 0 { return }
+    for tree in trees {
+        let ix = cat.trees[tree.raw]
+        if ix.unique is .None { continue }
+        mu_certify_index(mut p, cat, table, ix, mut facts, mut tmp)?
+    }
+}
+
+// A structured, ordered index is not a membership certificate. If neither
+// the exact epoch nor a zero integer bound proves a miss, inspect the table.
+priv fn mu_verify_miss(mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec, terms: u32, facts: Evidence, row: WriteRow, prefix: [u8], mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    let .Secondary(_) = ix.kind else { fail Error.Corrupt }
+    if facts.trusted { return }
+    if mu_coverage_exact(cat, p, facts, ix) { return }
+    if ix.slots[0] is .Column(col) && row.vals[col.raw] is .Int(n) && class_bound(facts, table, col, n) == .Some(0) { return }
+    verify_prefix_miss(mut p, cat, table, ix, terms, prefix, mut d)?
+}
+
+priv fn verify_prefix_miss(mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec, terms: u32,
+                      prefix: [u8], mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let t = cat.schema.tables[table.raw]
+    let c = open_cursor(p, primary, .Current, .Asc)
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let bytes = std.bytes.Bytes.new()
+    let pbuf = std.bytes.Bytes.new()
+    let at = first(mut p, primary, mut c)?
+    while at is .Some(pos) {
+        let stored = mu_at(mut p, primary, t, defaults.view_of(), c, pos, mut d)?
+        if partial_match(ix, t, stored, mut pbuf)? {
+            put_record(stored.vals.view_of(), stored.id, ix.slots.view_of()[0..terms.to_u64()], mut bytes)?
+            if compare_record(ix, bytes.view_of(), prefix, terms, mut d)? is .Equal { fail Error.Corrupt }
+        }
+        at = advance(mut p, primary, mut c, mut d)?
+    }
+}
+
+priv fn mu_indexes(rules: Rules, indexes: IndexSet) -> [TreeId] from { rules, indexes } {
+    match indexes {
+        .All => rules.secondaries.view_of()
+        .Selected(trees) => trees
+    }
+}
+
+priv fn mu_unique_hit(mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec, facts: Evidence,
+                 row: WriteRow, mut d: Decode, mut buf: std.bytes.Bytes) -> Option<WriteRow> needs { std.sys.Fs } fails { Error } {
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let t = cat.schema.tables[table.raw]
+    let .Terms(n) = ix.unique else { return .None }
+    if n == 0 || n.to_u64() > ix.slots.len() { fail Error.Corrupt }
+    let pbuf = std.bytes.Bytes.new()
+    if !partial_match(ix, t, row, mut pbuf)? { return .None }
+    let prefix = ix.slots.view_of()[0..n.to_u64()]
+    let nullable = for field in prefix {
+        let .Column(col) = field else { fail Error.Corrupt }
+        if row.vals[col.raw] is .Null { break true }
+    } else { false }
+    if nullable { return .None }
+    put_record(row.vals.view_of(), row.id, prefix, mut buf)?
+    if !mu_find(mut p, ix, .Record(buf.view_of(), n), mut d)? {
+        mu_verify_miss(mut p, cat, table, ix, n, facts, row, buf.view_of(), mut d)?
+        return .None
+    }
+    buf.clear()
+    buf.push_bytes(d.bytes.view_of())
+    let victim = mu_resolve(mut p, primary, t, ix, buf.view_of(), mut d)?
+    .Some(move victim)
+}
+
+/// SQLite defers `STRICT` `TypeCheck` past the rowid `NotExists` probe on rowid
+/// tables with no `CHECK` constraints or generated columns (matching `BEFORE`
+/// triggers already run `strict_row` in `trigger/run.blood`). `OR REPLACE` stays
+/// eager because a duplicate rowid becomes a victim rather than skipping or failing.
+priv fn mu_defer_strict(t: Table, rules: Rules, primary: TreeSpec, mode: Conflict) -> bool {
+    mode != .Replace && rules.strict.len() != 0 && primary.kind is .Rowids &&
+        rules.checks.len() == 0 && t.generated.len() == 0
+}
+
+/// Row-width and `NOT NULL` checks shared by `mu_accepts` and `mu_precheck_row`.
+/// Callers that defer `strict_row` should go through `mu_precheck_row` so
+/// `rules.strict.len()` stays guarded structurally.
+priv fn mu_check_not_null(t: Table, rules: Rules, row: WriteRow) -> i32 fails { Error } {
+    if row.vals.len() != t.cols.len() { fail Error.Corrupt }
+    for i in 0..row.vals.len() {
+        if rules.required[i] && row.vals[i] is .Null { return EXT_CONSTRAINT_NOTNULL }
+    }
+    0
+}
+
+/// Pre-checks a row before conflict probing. When `defer_strict` is true, enforces
+/// `rules.strict.len() == row.vals.len()` structurally; callers must run `strict_row`
+/// right after the primary rowid probe passes, before probing secondary unique indexes.
+priv fn mu_precheck_row(mut p: Pager, t: Table, rules: Rules, row: WriteRow, defer_strict: bool) -> i32 fails { Error } {
+    if defer_strict {
+        if rules.strict.len() != row.vals.len() { fail Error.Corrupt }
+        mu_check_not_null(t, rules, row)?
+    } else {
+        mu_accepts(mut p, t, rules, row, live_sql(p))?
+    }
+}
+
+priv fn mu_check_row(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet, facts: Evidence, row: WriteRow, old: Option<Key>, mode: Conflict, mut victims: Vec<SavedKey>, mut buf: std.bytes.Bytes) -> Decision needs { std.sys.Fs } fails { Error } {
+    let t = cat.schema.tables[table.raw]
+    let rules = cat.tables[table.raw]
+    let primary = cat.trees[rules.primary.raw]
+    let defer_strict = mu_defer_strict(t, rules, primary, mode)
+    let rej = mu_precheck_row(mut p, t, rules, row, defer_strict)?
+    if rej != 0 {
+        if mode == .Ignore { p.err_ext = rej; return .Skip }
+        fail_constraint(mut p, rej)?
+    }
+    let d = decode_new()
+    mu_locator(primary, row, mut buf)?
+    let key = mu_key(primary, buf.view_of())?
+    if !(old is .Some(own) && mu_same(primary, key, own, mut d)?) && mu_find(mut p, primary, key, mut d)? {
+        let pk_ext = key_conflict_ext(cat, table, primary)
+        if mu_conflict(mut p, pk_ext, primary, key, old, mode, mut victims, mut d)? is .Skip { return .Skip }
+    }
+    if defer_strict { strict_row(mut p, rules, row)? }
+    for tree in mu_indexes(rules, indexes) {
+        let ix = cat.trees[tree.raw]
+        let .Some(victim) = mu_unique_hit(mut p, cat, table, ix, facts, row, mut d, mut buf)? else { continue }
+        mu_locator(primary, victim, mut buf)?
+        let ix_ext = key_conflict_ext(cat, table, ix)
+        if mu_conflict(mut p, ix_ext, primary, mu_key(primary, buf.view_of())?, old, mode, mut victims, mut d)? is .Skip { return .Skip }
+    }
+    .Apply
+}
+
+priv fn check_change(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet, facts: Evidence, change: RowChange, mode: Conflict, mut work: StatementWork) -> Decision needs { std.sys.Fs } fails { Error } {
+    work.conflicts.clear()
+    if cat.epoch != p.schema_epoch { fail Error.Corrupt }
+    match change {
+        .Delete(_) => .Apply
+        .Insert(row) => mu_check_row(mut p, cat, table, .All, facts, row, .None, mode, mut work.conflicts, mut work.val_buf.bytes)?
+        .Update(before, row) => {
+            if mode == .Replace { fail Error.Unsupported }
+            let primary = cat.trees[cat.tables[table.raw].primary.raw]
+            mu_locator(primary, before, mut work.key_buf.bytes)?
+            let old = mu_key(primary, work.key_buf.bytes.view_of())?
+            mu_check_row(mut p, cat, table, indexes, facts, row, .Some(old), mode, mut work.conflicts, mut work.val_buf.bytes)?
+        }
+    }
+}
+
+// Fork the two bounded histograms once. An uncountable stored value or an
+// inexact delta kills only that column, never a sibling's evidence.
+priv fn mu_adjust(mut counts: Vec<u16>, value: OwnedVal, adding: bool) -> bool {
+    if value is .Null { return true }
+    let .Int(n) = value else { return false }
+    let slot = n.to_u64() & (CLASS_BUCKETS - 1)
+    if counts.len() != CLASS_BUCKETS { return false }
+    if adding {
+        if counts[slot] == 65535 { return false }
+        counts[slot] += 1
+    } else {
+        if counts[slot] == 0 { return false }
+        counts[slot] -= 1
+    }
+    true
+}
+
+priv fn mu_delta(mut c: Classes, row: WriteRow, adding: bool) {
+    let held = move c.state
+    c.state = .Unavailable
+    match move held {
+        .Ready(counts) => {
+            if mu_adjust(mut counts, row.vals[c.column.raw], adding) { c.state = .Ready(move counts) }
+        }
+        _ => ()
+    }
+}
+
+priv fn mu_account(mut facts: Evidence, table: TableId, row: WriteRow, adding: bool) {
+    // A write after schema invalidation or ROLLBACK TO cannot resurrect
+    // the base at commit. Carry an explicitly empty working set instead.
+    if facts.current is .Unavailable { facts.current = .Active([]); return }
+    if facts.current is .Active(cs) && cs.len() == 0 { return }
+    if facts.current is .Same {
+        if facts.committed.len() == 0 { return }
+        // hand: clone until commit adopts the working fork or abort restores the base.
+        facts.current = .Active(facts.committed.clone())
+    }
+    if facts.current is .Delta(d) {
+        let materialized = materialize_class_deltas(facts.committed.view_of(), d)
+        facts.current = .Active(move materialized)
+    }
+    let held = move facts.current
+    facts.current = .Unavailable
+    match move held {
+        .Active(classes) => {
+            for class in mut classes {
+                if class.table != table { continue }
+                if class.column.raw.to_u64() >= row.vals.len() { class.state = .Unavailable }
+                else { mu_delta(mut class, row, adding) }
+            }
+            facts.current = .Active(move classes)
+        }
+        _ => ()
+    }
+}
+
+// Both encoders finish before the first borrowed slice reaches change_cell.
+// Only an equal *primary* key may be replaced in place; a changed secondary
+// is removed and reinserted even when its collation considers it equal.
+@derive(Copy)
+priv struct TreeActive { priv old: bool, priv next: bool }
+
+priv fn mu_check_insert_hinted(mut p: Pager, cat: Catalog, table: TableId, facts: Evidence, row: WriteRow,
+                          mode: Conflict, mut work: StatementWork, mut tmp: TreeWork,
+                          mut hint: Option<ChangeHint>, mut primary_ready: bool) -> Decision needs { std.sys.Fs } fails { Error } {
+    work.conflicts.clear()
+    hint = .None
+    primary_ready = false
+    if cat.epoch != p.schema_epoch { fail Error.Corrupt }
+    let t = cat.schema.tables[table.raw]
+    let rules = cat.tables[table.raw]
+    let primary = cat.trees[rules.primary.raw]
+    let defer_strict = mu_defer_strict(t, rules, primary, mode)
+    let rej = mu_precheck_row(mut p, t, rules, row, defer_strict)?
+    if rej != 0 {
+        if mode == .Ignore { p.err_ext = rej; return .Skip }
+        fail_constraint(mut p, rej)?
+    }
+    if primary.kind is .Rowids {
+        let (found, ln, lt) = tr_rowid_hit(mut p, primary, row.id, mut tmp.path)?
+        if found is .Some {
+            let pk_ext = key_conflict_ext(cat, table, primary)
+            if mu_conflict(mut p, pk_ext, primary, .Rowid(row.id), .None, mode, mut work.conflicts, mut tmp.decode)? is .Skip { return .Skip }
+        } else {
+            hint = tr_rowid_miss_hint(p, primary, row.id, ln, lt, tmp.path.view_of())
+        }
+    } else {
+        let terms = primary.order.len().to_u32()
+        tr_key_fits(primary, .Record(b"", terms))?
+        encode_record_into(row, primary.slots.view_of(), mut work.val_buf)?
+        let (hit, ln, lt) = tr_find_record(mut p, primary, work.val_buf.bytes.view_of(), terms, mut tmp)?
+        if hit {
+            let pk_ext = key_conflict_ext(cat, table, primary)
+            if mode == .Ignore { p.err_ext = pk_ext; return .Skip }
+            if mode != .Replace { fail_constraint(mut p, pk_ext)? }
+            mu_locator(primary, row, mut work.key_buf.bytes)?
+            if mu_conflict(mut p, pk_ext, primary, mu_key(primary, work.key_buf.bytes.view_of())?, .None, mode, mut work.conflicts, mut tmp.decode)? is .Skip { return .Skip }
+        } else {
+            hint = tr_record_hint_of(p, primary, false, ln, lt, tmp.path.view_of())
+            primary_ready = hint is .Some
+        }
+    }
+    if defer_strict { strict_row(mut p, rules, row)? }
+    for tree in rules.secondaries {
+        let ix = cat.trees[tree.raw]
+        let .Some(victim) = mu_unique_hit(mut p, cat, table, ix, facts, row, mut tmp.decode, mut work.key_buf.bytes)? else { continue }
+        mu_locator(primary, victim, mut work.key_buf.bytes)?
+        let ix_ext = key_conflict_ext(cat, table, ix)
+        if mu_conflict(mut p, ix_ext, primary, mu_key(primary, work.key_buf.bytes.view_of())?, .None, mode, mut work.conflicts, mut tmp.decode)? is .Skip { return .Skip }
+    }
+    if work.conflicts.len() != 0 {
+        hint = .None
+        primary_ready = false
+    }
+    .Apply
+}
+
+priv fn mu_add_tree(mut p: Pager, spec: TreeSpec, row: WriteRow,
+               mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    encode_record_into(row, spec.slots.view_of(), mut work.val_buf)?
+    let after = work.val_buf.bytes.view_of()
+    let terms = spec.order.len().to_u32()
+    let key: Key = if spec.kind is .Rowids { .Rowid(row.id) } else { .Record(after, terms) }
+    change_cell(mut p, spec, .Add(key, after), mut tmp)?
+}
+
+priv fn mu_add_tree_at(mut p: Pager, spec: TreeSpec, row: WriteRow, h: ChangeHint,
+                  val_ready: bool, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if !val_ready { encode_record_into(row, spec.slots.view_of(), mut work.val_buf)? }
+    let after = work.val_buf.bytes.view_of()
+    let terms = spec.order.len().to_u32()
+    let key: Key = if spec.kind is .Rowids { .Rowid(row.id) } else { .Record(after, terms) }
+    change_cell_at(mut p, spec, .Add(key, after), h, mut tmp)?
+}
+
+priv fn mu_write_insert_hinted(mut p: Pager, cat: Catalog, table: TableId, mut facts: Evidence,
+                          row: WriteRow, h: ChangeHint, primary_ready: bool,
+                          mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let rules = cat.tables[table.raw]
+    let t = cat.schema.tables[table.raw]
+    let pspec = cat.trees[rules.primary.raw]
+    let pbuf = std.bytes.Bytes.new()
+    let primary_first = h.tree == pspec.id
+    if primary_first {
+        mu_add_tree_at(mut p, pspec, row, h, primary_ready, mut work, mut tmp)?
+    }
+    for tree in rules.secondaries {
+        let spec = cat.trees[tree.raw]
+        if !partial_match(spec, t, row, mut pbuf)? { continue }
+        if !primary_first && h.tree == spec.id {
+            mu_add_tree_at(mut p, spec, row, h, false, mut work, mut tmp)?
+        } else {
+            mu_add_tree(mut p, spec, row, mut work, mut tmp)?
+        }
+    }
+    if !primary_first {
+        mu_add_tree(mut p, pspec, row, mut work, mut tmp)?
+    }
+    mu_account(mut facts, table, row, true)
+}
+
+priv fn mu_write_update_primary_hinted(mut p: Pager, cat: Catalog, table: TableId, mut facts: Evidence,
+                                  old: WriteRow, next: WriteRow, h: ChangeHint,
+                                  mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let pspec = cat.trees[cat.tables[table.raw].primary.raw]
+    let terms = pspec.order.len().to_u32()
+    if !(pspec.kind is .Rowids) {
+        encode_record_into(old, pspec.slots.view_of(), mut work.key_buf)?
+    }
+    encode_record_into(next, pspec.slots.view_of(), mut work.val_buf)?
+    let before = work.key_buf.bytes.view_of()
+    let after = work.val_buf.bytes.view_of()
+    let same = if pspec.kind is .Rowids { old.id == next.id }
+        else { compare_record(pspec, before, after, terms, mut tmp.decode)? is .Equal }
+    if same {
+        let key: Key = if pspec.kind is .Rowids { .Rowid(old.id) } else { .Record(before, terms) }
+        change_cell_at(mut p, pspec, .Replace(key, after), h, mut tmp)?
+    } else {
+        let old_key: Key = if pspec.kind is .Rowids { .Rowid(old.id) } else { .Record(before, terms) }
+        let new_key: Key = if pspec.kind is .Rowids { .Rowid(next.id) } else { .Record(after, terms) }
+        change_cell(mut p, pspec, .Remove(old_key), mut tmp)?
+        change_cell(mut p, pspec, .Add(new_key, after), mut tmp)?
+    }
+    mu_account(mut facts, table, old, false)
+    mu_account(mut facts, table, next, true)
+}
+
+priv fn mu_edit(mut p: Pager, t: Table, spec: TreeSpec, old: Option<view WriteRow>, next: Option<view WriteRow>,
+           active: TreeActive, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let secondary = spec.kind is .Secondary
+    let old_active = old is .Some && (!secondary || active.old)
+    let next_active = next is .Some && (!secondary || active.next)
+    if !(spec.kind is .Rowids) && old_active {
+        if old is .Some(a) { encode_record_into(a, spec.slots.view_of(), mut work.key_buf)? }
+    }
+    if next_active {
+        if next is .Some(b) { encode_record_into(b, spec.slots.view_of(), mut work.val_buf)? }
+    }
+    let before = work.key_buf.bytes.view_of()
+    let after = work.val_buf.bytes.view_of()
+    let terms = spec.order.len().to_u32()
+    if old_active && next_active {
+        if secondary {
+            if mu_bytes(before, after) { return }
+        } else {
+            if old is .Some(a) && next is .Some(b) {
+                let same = if spec.kind is .Rowids { a.id == b.id }
+                    else { compare_record(spec, before, after, terms, mut tmp.decode)? is .Equal }
+                if same {
+                    let key: Key = if spec.kind is .Rowids { .Rowid(a.id) } else { .Record(before, terms) }
+                    change_cell(mut p, spec, .Replace(key, after), mut tmp)?
+                    return
+                }
+            }
+        }
+    }
+    if old_active {
+        if old is .Some(a) {
+            // One descent proves the old entry (exact or certified compact REAL) and removes it.
+            if secondary { remove_certified(mut p, t, spec, before, mut tmp)? }
+            else {
+                let key: Key = if spec.kind is .Rowids { .Rowid(a.id) } else { .Record(before, terms) }
+                change_cell(mut p, spec, .Remove(key), mut tmp)?
+            }
+        }
+    }
+    if next_active {
+        if next is .Some(b) {
+            let key: Key = if spec.kind is .Rowids { .Rowid(b.id) } else { .Record(after, terms) }
+            change_cell(mut p, spec, .Add(key, after), mut tmp)?
+        }
+    }
+}
+
+priv fn mu_write(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet, mut facts: Evidence, old: Option<view WriteRow>, next: Option<view WriteRow>, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let rules = cat.tables[table.raw]
+    let t = cat.schema.tables[table.raw]
+    let pbuf = std.bytes.Bytes.new()
+    for tree in mu_indexes(rules, indexes) {
+        let spec = cat.trees[tree.raw]
+        let old_in = if old is .Some(a) { partial_match(spec, t, a, mut pbuf)? } else { false }
+        let next_in = if next is .Some(b) { partial_match(spec, t, b, mut pbuf)? } else { false }
+        mu_edit(mut p, t, spec, old, next, TreeActive { old: old_in, next: next_in }, mut work, mut tmp)?
+    }
+    let pspec = cat.trees[rules.primary.raw]
+    mu_edit(mut p, t, pspec, old, next, TreeActive { old: true, next: true }, mut work, mut tmp)?
+    if old is .Some(a) { mu_account(mut facts, table, a, false) }
+    if next is .Some(b) { mu_account(mut facts, table, b, true) }
+}
+
+priv fn apply_change(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet, mut facts: Evidence, move change: RowChange, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    apply_checked(mut p, cat, table, indexes, mut facts, change, mut work, mut tmp)?
+}
+
+priv fn apply_checked(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet, mut facts: Evidence, change: RowChange, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if cat.epoch != p.schema_epoch { fail Error.Corrupt }
+    let revision = p.mutation
+    let inserted = change is .Insert
+    let new_id: i64 = if change is .Insert(r) { r.id } else { 0i64 }
+    match change {
+        .Insert(row) => {
+            let primary = cat.trees[cat.tables[table.raw].primary.raw]
+            let victims = move work.conflicts
+            work.conflicts = []
+            for v in victims {
+                let saved: Key = match v { .Rowid(n) => .Rowid(n), .Record(b, n) => .Record(b.view_of(), n) }
+                let gone = mu_load(mut p, primary, cat.schema.tables[table.raw], saved, mut tmp.decode)?
+                mu_write(mut p, cat, table, .All, mut facts, .Some(gone), .None, mut work, mut tmp)?
+            }
+            victims.clear()
+            work.conflicts = move victims
+            mu_write(mut p, cat, table, .All, mut facts, .None, .Some(row), mut work, mut tmp)?
+        }
+        .Update(a, b) => mu_write(mut p, cat, table, indexes, mut facts, .Some(a), .Some(b), mut work, mut tmp)?
+        .Delete(a) => mu_write(mut p, cat, table, .All, mut facts, .Some(a), .None, mut work, mut tmp)?
+    }
+    mu_advance(mut facts, cat.epoch, revision, p.mutation)
+    work.affected += 1
+    let not_without: bool = !cat.schema.tables[table.raw].without_rowid
+    if inserted && work.record_last && not_without {
+        work.last_rowid = new_id
+        work.has_insert = true
+    }
+}
+
+priv fn apply_checked_hinted(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet, mut facts: Evidence,
+                        change: RowChange, hint: Option<ChangeHint>, primary_ready: bool,
+                        mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if hint is .Some(h) {
+        if cat.epoch != p.schema_epoch { fail Error.Corrupt }
+        let rules = cat.tables[table.raw]
+        match change {
+            .Insert(row) if work.conflicts.len() == 0 => {
+                let revision = p.mutation
+                mu_write_insert_hinted(mut p, cat, table, mut facts, row, h, primary_ready, mut work, mut tmp)?
+                mu_advance(mut facts, cat.epoch, revision, p.mutation)
+                work.affected += 1
+                if work.record_last && !cat.schema.tables[table.raw].without_rowid {
+                    work.last_rowid = row.id
+                    work.has_insert = true
+                }
+                return
+            }
+            .Update(a, b) if h.tree == rules.primary && mu_indexes(rules, indexes).len == 0 => {
+                let revision = p.mutation
+                mu_write_update_primary_hinted(mut p, cat, table, mut facts, a, b, h, mut work, mut tmp)?
+                mu_advance(mut facts, cat.epoch, revision, p.mutation)
+                work.affected += 1
+                return
+            }
+            _ => ()
+        }
+    }
+    apply_checked(mut p, cat, table, indexes, mut facts, change, mut work, mut tmp)?
+}
+
+priv fn rekey_coverage(mut facts: Evidence, from_epoch: Epoch, from_revision: Epoch, to_epoch: Epoch, to_revision: Epoch) {
+    for item in mut facts.coverage {
+        if item == .Exact(from_epoch, from_revision) {
+            item = .Exact(to_epoch, to_revision)
+        }
+    }
+}
+
+priv fn mu_advance(mut facts: Evidence, epoch: Epoch, revision: Epoch, current: Epoch) {
+    // A full logical edit (including all victims) has accounted for every
+    // delta. A stale certificate must never acquire a fresh revision.
+    if revision == current { return }
+    rekey_coverage(mut facts, epoch, revision, epoch, current)
+}
+
+priv fn mu_advance_seq(mut facts: Evidence, cat: Catalog, revision: Epoch, current: Epoch) {
+    if revision == current { return }
+    if seq_table(cat) is .Some(si) && si < cat.tables.len() && cat.tables[si].secondaries.len() == 0 {
+        mu_advance(mut facts, cat.epoch, revision, current)
+    }
+}
+
+priv fn coerce(move v: OwnedVal, aff: Affinity) -> OwnedVal {
+    if aff is .Blob | .None { return v }
+    if aff is .Text && (v is .Int | .Real) {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+        if v is .Int(i) { buf.push_i64(i) }
+        if v is .Real(r) { fmt_real(r, mut buf) }
+        return OwnedVal.Text(buf.into_vec())
+    }
+    if numeric_affinity(aff) {
+        let n: Val = match v {
+            .Text(bytes) => parse_numeric(bytes.view_of(), true) ?? Val.Null,
+            .Int(i) => Val.Int(i),
+            .Real(r) => Val.Real(r),
+            _ => Val.Null,
+        }
+        let from: AffinitySource = if v is .Text { .Text } else { .Real }
+        match affine_number(n, aff, from) {
+            .Int(i) => return OwnedVal.Int(i),
+            .Real(r) => return OwnedVal.Real(r),
+            _ => (),
+        }
+    }
+    v
+}
+
+/// INTEGER, REAL or NUMERIC affinity on a number: REAL holds an integer as a
+/// real, the others hold an integral real as an integer. `from` says whether
+/// the real was parsed from text.
+priv fn affine_number(n: Val, aff: Affinity, from: AffinitySource) -> Val {
+    match n {
+        .Int(i) => if aff is .Real { Val.Real(i.to_f64()) } else { n },
+        .Real(r) => {
+            if aff is .Real { return n }
+            match affinity_integer(r, from) { .Some(i) => Val.Int(i), .None => n }
+        }
+        _ => n,
+    }
+}
+
+/// A rowid assignment needs an exact integer, not a NUMERIC storage
+/// class. An incoming REAL -0.0 is integer zero for this purpose. A
+/// TEXT operand still goes through numeric affinity first, as for LIMIT.
+priv fn coerce_rowid(move value: OwnedVal) -> OwnedVal {
+    if value is .Real(r) && real_as_exact_int(r) is .Some(id) { return .Int(id) }
+    coerce(move value, .Integer)
+}
+
+priv fn value_expr(sql: str, state: SqlState) -> OwnedVal fails { Error } {
+    let q: Query = parse_single_expr(sql, .None, .Direct)?
+    let tab: TableRef = TableRef { cols: [], root: 0, rowid_alias: .None }
+    bind_query(mut q, tab)?
+    let empty: RowView = RowView { table: tab, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], sql: state }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let v: Val = eval_expr(q, empty, q.cols[0].expr, mut tmp)?
+    owned_of(v, Buf { row: b"", lits: q.lits.view_of(), agg: tmp.view_of() })
+}
+
+priv fn insert_num_literal(b: [u8], tok: Token, neg: bool) -> OwnedVal fails { Error } {
+    if neg && neg_int_min(b, tok) is .Some(v) { return OwnedVal.Int(v) }
+    if tok.len <= 18 {
+        let n: i64 = 0
+        let plain: bool = for c in b[tok.off..tok_after(tok)] {
+            if !is_digit(c) { break false }
+            n = n * 10 + (c - '0').to_i64()
+        } else { true }
+        if plain { return OwnedVal.Int(if neg { 0 - n } else { n }) }
+    }
+    let .Some(num) = literal_number(b, tok) else { fail Error.Sql { at: tok.off } }
+    match num {
+        .Int(n) => OwnedVal.Int(if neg { if n == std.i64.MIN { fail Error.Sql { at: tok.off } } else { 0 - n } } else { n }),
+        .Real(f) => OwnedVal.Real(if neg { -f } else { f }),
+        _ => fail Error.Sql { at: tok.off },
+    }
+}
+
+priv fn insert_value(b: [u8], start: Token, mut next: Token, target: Target, mut row: WriteRow, state: SqlState) -> OwnedVal fails { Error } {
+    if tok_punct(b, next, ',') || tok_punct(b, next, ')') {
+        if start.kind == TK_NUM { return insert_num_literal(b, start, false)? }
+        if start.kind == TK_STR {
+            let bytes: [u8] = b[(start.off + 1)..(tok_after(start) - 1)]
+            // Recycle the prior tuple's text owner, leaving NULL in its slot
+            // until affinity is applied.
+            let value: Vec<u8> = []
+            if target is .Column(col) && row.vals[col.raw] is .Text {
+                let old = std.mem.replace<OwnedVal>(mut row.vals[col.raw.to_u64()], .Null)
+                match move old {
+                    .Text(buf) => { value = move buf; value.clear() }
+                    _ => fail Error.Corrupt
+                }
+            }
+            if std.bytes.find_byte(bytes, 0, bytes.len, '\'') == bytes.len {
+                value.push_bytes(bytes)
+                return OwnedVal.Text(move value)
+            }
+            let i: u64 = 0
+            while i < bytes.len {
+                let c: u8 = bytes[i]
+                value.push(c)
+                if c == '\'' { i += 1 }
+                i += 1
+            }
+            return OwnedVal.Text(move value)
+        }
+        if start.kind == TK_BLOB {
+            let lits: Vec<u8> = Vec.with_capacity(start.len / 2)
+            let _ = decode_blob(mut lits, span_text(b, start), start.off)?
+            return OwnedVal.Blob(move lits)
+        }
+        if tok_is(b, start, "NULL") { return OwnedVal.Null }
+        if tok_is(b, start, "TRUE") { return OwnedVal.Int(1) }
+        if tok_is(b, start, "FALSE") { return OwnedVal.Int(0) }
+    } else if (tok_punct(b, start, '-') || tok_punct(b, start, '+')) && next.kind == TK_NUM && !is_hex_token(b, next) {
+        let num_tok: Token = next
+        let after: Token = lex_at(b, tok_after(num_tok))
+        if tok_punct(b, after, ',') || tok_punct(b, after, ')') {
+            next = after
+            return insert_num_literal(b, num_tok, tok_punct(b, start, '-'))?
+        }
+    }
+    value_end(b, start, mut next)?
+    let sql: str = std.text.from_utf8_slice(b[start.off..next.off]) ?? ""
+    value_expr(sql, state)?
+}
+
+priv fn value_end(b: [u8], start: Token, mut next: Token) fails { Error } {
+    if start.kind == TK_END || tok_punct(b, start, ',') || tok_punct(b, start, ')') { fail Error.Sql { at: start.off } }
+    let depth: u64 = if tok_punct(b, start, '(') { 1 } else { 0 }
+    while next.kind != TK_END {
+        if depth == 0 && (tok_punct(b, next, ',') || tok_punct(b, next, ')')) { break }
+        if tok_punct(b, next, '(') { depth += 1 }
+        if tok_punct(b, next, ')') { depth -= 1 }
+        next = lex_at(b, tok_after(next))
+    }
+}
+
+// All right-hand sides read the same original tuple. The replacement owns
+// independent values until both records and every index delta are encoded.
+priv fn assignment_affinity(t: Table, target: Target) -> Affinity {
+    match target { .Column(col) => t.cols[col.raw].affinity, .Rowid => .Integer }
+}
+
+priv fn mu_assign(mut next: WriteRow, target: Target, move value: OwnedVal, affinity: Affinity,
+             alias: Option<u32>, stepped: bool, mut data: u64) fails { Error } {
+    match target {
+        .Column(col) => {
+            let stored = coerce(move value, affinity)
+            if stepped {
+                data += binding_bytes(stored)
+                if data > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+            }
+            next.vals[col.raw] = move stored
+        }
+        .Rowid => {
+            let .Int(id) = coerce_rowid(move value) else { fail Error.Mismatch }
+            next.id = id
+            if alias is .Some(ci) { next.vals[ci] = .Int(id) }
+        }
+    }
+}
+
+priv fn mu_update(t: Table, m: Mutation, old: WriteRow, stepped: bool, mut tmp: std.bytes.Bytes, sql: SqlState) -> WriteRow fails { Error } {
+    mu_update_q(t, m.query, m.targets.view_of(), old, stepped, mut tmp, sql)?
+}
+
+priv fn mu_update_q(t: Table, q: Query, targets: [Target], old: WriteRow, stepped: bool, mut tmp: std.bytes.Bytes, sql: SqlState) -> WriteRow fails { Error } {
+    assign_terms(t, q, targets, old, stepped, mut tmp, sql)?
+}
+
+priv fn assign_terms(t: Table, q: Query, fields: [Target], old: WriteRow, stepped: bool, mut tmp: std.bytes.Bytes, sql: SqlState) -> WriteRow fails { Error } {
+    let tuple = mu_tuple(t, old)?
+    let row = mu_view(writable_ref(t), tuple, old.id, [], sql)
+    // hand: clone until the editor can project unchanged fields from old.
+    let next = WriteRow { id: old.id, vals: old.vals.clone() }
+    let data = 0u64
+    for i in 0..fields.len {
+        tmp.clear()
+        let v = eval_expr(q, row, q.cols[i].expr, mut tmp)?
+        // Measure before copying: a repeated large binding fails here, not
+        // after a second clone. Numeric text may shrink, so mu_assign decides it.
+        let affinity = assignment_affinity(t, fields[i])
+        if stepped && fields[i] is .Column && !(is_text(v) && numeric_affinity(affinity)) &&
+            data + val_bytes(v, row.buf(q, tmp)).len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+        let value = owned_of(v, row.buf(q, tmp))
+        mu_assign(mut next, fields[i], move value, affinity, t.rowid_alias, stepped, mut data)?
+    }
+    compute_generated_row(t, mut next, mut tmp, sql)?
+    next
+}
+
+priv fn note_live_last(mut p: Pager, t: Table, id: i64) {
+    if t.without_rowid { return }
+    if p.live_sql is .Some(live) {
+        let st = live
+        st.last_insert_rowid = id
+        p.live_sql = .Some(st)
+    }
+}
+
+priv fn mu_return(mut w: Workspace, t: Table, q: Query, row: WriteRow, mut tmp: std.bytes.Bytes, mut out: Output, sql: SqlState) needs { std.sys.Fs } fails { Error } {
+    let tuple = mu_tuple(t, row)?
+    let r = mu_view(writable_ref(t), tuple, row.id, [], sql)
+    if out.destination is .Typed {
+        out.cells.clear()
+        tmp.clear()
+        let _ = freeze_projection(q, r, mut tmp, MAX_BUFFERED_RECORD, mut out.cells)?
+        buffer_record(out.cells.view_of(), mut out.buf)?
+        spool_row(mut w, mut out.returning, out.buf.view_of())?
+        return
+    }
+    for i in 0..q.cols.len() {
+        tmp.clear()
+        let val = eval_expr(q, r, q.cols[i].expr, mut tmp)?
+        if i > 0 { put_byte(mut out, '\t')? }
+        push_owned(owned_of(val, r.buf(q, tmp)), mut out)?
+    }
+    put_byte(mut out, '\n')?
+}
+
+priv fn mu_submit(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet, mode: Conflict, returning: Option<Query>, move change: RowChange, mut facts: Evidence, mut work: StatementWork, mut tmp: TreeWork, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if !(change is .Delete) && cat.tables[table.raw].secondaries.len() != 0 {
+        if change is .Insert {
+            mu_batch(mut p, cat, table, .All, mut facts, mut tmp)?
+        } else {
+            mu_batch(mut p, cat, table, indexes, mut facts, mut tmp)?
+        }
+    }
+    let hint: Option<ChangeHint> = .None
+    let primary_ready = false
+    if p.fast_paths && change is .Insert(row) {
+        if mu_check_insert_hinted(mut p, cat, table, facts, row, mode, mut work, mut tmp, mut hint, mut primary_ready)? is .Skip { p.err_ext = 0; return }
+    } else if check_change(mut p, cat, table, indexes, facts, change, mode, mut work)? is .Skip {
+        p.err_ext = 0
+        return
+    }
+    // Output is staged by the statement until it has fully succeeded, so a
+    // row's projection can be rendered from the change itself: a failed
+    // apply_change discards the stage with the mark.
+    let inserted: bool = change is .Insert
+    let inserted_id: i64 = if change is .Insert(r) { r.id } else { 0 }
+    if returning is .Some(q) {
+        primary_ready = false
+        if header && work.affected == 0 { put_header(q, mut out)? }
+        let t = cat.schema.tables[table.raw]
+        match change {
+            .Insert(r) => {
+                note_live_last(mut p, t, r.id)
+                mu_return(mut p.work, t, q, r, mut work.val_buf.bytes, mut out, live_sql(p))?
+            }
+            .Update(_, r) => mu_return(mut p.work, t, q, r, mut work.val_buf.bytes, mut out, live_sql(p))?
+            .Delete(r) => mu_return(mut p.work, t, q, r, mut work.val_buf.bytes, mut out, live_sql(p))?
+        }
+    }
+    apply_checked_hinted(mut p, cat, table, indexes, mut facts, change, hint, primary_ready, mut work, mut tmp)?
+    if inserted { note_live_last(mut p, cat.schema.tables[table.raw], inserted_id) }
+}
+
+/// An integer equality on the rowid has at most one target. Its detached
+/// pre-image is the entire target set, even when SET changes the rowid.
+priv fn mu_point(m: Mutation, t: Table, values: [OwnedVal]) -> Option<i64> {
+    if t.without_rowid { return .None }
+    let .Some(expr) = m.query.filter else { return .None }
+    let .CmpCol(cmp) = m.query.exprs[expr.raw].kind else { return .None }
+    if cmp.op != CMP_EQ || !(cmp.aff is .Integer) || !is_rowid_col(writable_ref(t), cmp.col) { return .None }
+    if values.len == 1 && values[0] is .Int(id) { return .Some(id) }
+    if values.len == 0 && cmp.lit is .Int(id) { return .Some(id) }
+    .None
+}

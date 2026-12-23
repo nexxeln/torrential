@@ -1,0 +1,595 @@
+namespace bsqlite
+
+@derive(Copy)
+priv struct CallBudget { priv frames: u32 = 0, priv work: u64 = 0, priv bytes: u64 = 0 }
+priv struct ScopedRows { priv spool: Spool, priv count: u64 = 0, priv width: u32 }
+@derive(Copy, Eq)
+priv enum RowVerb { Insert, Update, Delete }
+@derive(Copy, Eq)
+priv enum FireAt { Before, After, Instead }
+priv struct EventFrame {
+    priv target: ObjectRef, priv verb: RowVerb, priv assigned: Vec<Target>,
+    priv old: Option<WriteRow>, priv new: Option<WriteRow>, priv caller: Option<ObjectRef>,
+    priv mentioned: Vec<str> = [], priv automatic: bool = false, priv silent: bool = false,
+    priv internal: bool = false,
+}
+priv enum RaiseAction { Ignore, Fail(str), Abort(str), Rollback(str) }
+priv enum TriggerFlow { Continue, Raise(RaiseAction) }
+@derive(Copy, Eq)
+priv enum EventStage { Before, Check, Apply, Actions, After, Done }
+priv struct EventResume {
+    priv event: EventFrame, priv stage: EventStage, priv command: u32, priv floor: u64, priv jobs: ScopedRows,
+    priv retained: u64, priv mode: Option<ConflictPolicy>,
+    priv cursor: Option<TriggerCursor> = .None, priv single_done: bool = false, priv firing: Option<ObjectRef> = .None,
+    priv peer: u64 = 0, priv called: bool = false, priv checked_keys: u32 = 0, priv protected: bool = false,
+    priv trigger_outer_sql: Option<SqlState> = .None,
+    priv action_rule: Option<RuleKey> = .None, priv action_rows: u64 = 0,
+}
+priv struct TriggerStack {
+    priv active: Vec<ObjectRef> = [], priv frames: Vec<EventResume> = [],
+    priv command_rows: Vec<i64> = [], priv budget: CallBudget = CallBudget {},
+}
+
+priv fn needs_events(cat: Catalog, state: RuleState, table: TableId) -> bool {
+    let .Some(objects) = cat.objects else { return false }
+    if objects.triggers.len() > 0 {
+        for rule in objects.triggers {
+            if name_eq(rule.owner, cat.schema.tables[table.raw].name) { return true }
+        }
+    }
+    if !state.foreign_keys { return false }
+    for rule in objects.references {
+        if rule.owner == table || (rule.resolved is .Some(key) && key.table == table) { return true }
+    }
+    false
+}
+
+priv fn row_event(target: ObjectRef, move change: RowChange, move assigned: Vec<Target>, caller: Option<ObjectRef>) -> EventFrame {
+    match move change {
+        .Insert(r) => EventFrame { target, verb: .Insert, old: .None, new: .Some(move r), assigned, caller },
+        .Delete(r) => EventFrame { target, verb: .Delete, old: .Some(move r), new: .None, assigned, caller },
+        .Update(a, b) => EventFrame { target, verb: .Update, old: .Some(move a), new: .Some(move b), assigned, caller },
+    }
+}
+
+priv fn event_change(mut event: EventFrame) -> RowChange fails { Error } {
+    let old = move event.old
+    event.old = .None
+    let next = move event.new
+    event.new = .None
+    if event.verb == .Insert {
+        let .Some(b) = move next else { fail Error.Corrupt }
+        return .Insert(move b)
+    }
+    let .Some(a) = move old else { fail Error.Corrupt }
+    if event.verb == .Delete { return .Delete(move a) }
+    let .Some(b) = move next else { fail Error.Corrupt }
+    .Update(move a, move b)
+}
+
+priv fn restore_event(mut event: EventFrame, move change: RowChange) {
+    match move change {
+        .Insert(r) => event.new = .Some(move r),
+        .Delete(r) => event.old = .Some(move r),
+        .Update(a, b) => { event.old = .Some(move a); event.new = .Some(move b) }
+    }
+}
+
+priv fn event_bytes(row: WriteRow) -> u64 {
+    let n = row.vals.len() * 64
+    for val in row.vals { n += binding_bytes(val) }
+    n
+}
+
+priv fn frame_size(event: EventFrame) -> u64 {
+    let retained = 1536u64 + event.assigned.len() * 16
+    for name in event.mentioned { retained += 32 + name.len }
+    if event.old is .Some(a) { retained += event_bytes(a) }
+    if event.new is .Some(b) { retained += event_bytes(b) }
+    retained
+}
+
+priv fn push_event(mut stack: TriggerStack, move event: EventFrame, mode: Option<ConflictPolicy>, floor: u64) fails { Error } {
+    // A self-referencing cascade also invokes the final empty child scan.
+    if stack.budget.frames > 1000 { fail Error.Sql { at: 0 } }
+    let retained = frame_size(event)
+    charge(mut stack.budget.bytes, retained)?
+    stack.budget.frames += 1
+    let jobs = ScopedRows { spool: spool_new(), width: 4 }
+    stack.frames.push(EventResume { event, stage: .Before, command: 0, floor, jobs, retained, mode })
+}
+
+priv fn collect_event(mut p: Pager, cat: Catalog, state: RuleState, facts: Evidence,
+                 mut frame: EventResume, mut budget: CallBudget) needs { std.sys.Fs } fails { Error } {
+    if !state.foreign_keys || frame.event.verb == .Insert { return }
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    for rule in objects.references {
+        if rule.resolved is .Some(key) && table_object(cat, key.table)? == frame.event.target &&
+            !(reference_action_for(frame.event.verb, rule) is .NoAction | .Restrict) && budget.frames > 1000 {
+            fail Error.Sql { at: 0 }
+        }
+        let before = frame.jobs.count
+        collect_actions(mut p, cat, frame.event, rule, facts, mut frame.jobs)?
+        if frame.jobs.count != before && !state.defer_all && reference_action_for(frame.event.verb, rule) == .Restrict {
+            fail_constraint(mut p, EXT_CONSTRAINT_FOREIGNKEY)?
+        }
+    }
+    let memory = spool_retained(frame.jobs.spool)
+    charge(mut budget.bytes, memory)?
+    frame.retained += memory
+}
+
+/// A BEFORE program may have changed the target. Never edit secondary
+/// keys using an image which no longer owns them. Keep the simultaneously
+/// evaluated SET values, but refresh all other columns from the live row.
+priv fn refresh_event(mut p: Pager, cat: Catalog, table: TableId, mut frame: EventResume,
+                 mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
+    if frame.event.verb == .Insert { return true }
+    let .Some(old) = frame.event.old else { fail Error.Corrupt }
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let key = child_locator(primary, old)?
+    let .Some(live) = current_child(mut p, cat, table, key, mut d)? else { return false }
+    // Once replacement starts, the proposed row (including defaults) is
+    // frozen. Refresh the physical before-image, not the proposal.
+    if frame.checked_keys != 0 {
+        frame.event.old = .Some(move live)
+        return true
+    }
+    let t = cat.schema.tables[table.raw]
+    let pending = move frame.event.new
+    frame.event.new = .None
+    if pending is .Some(next) {
+        for i in 0..t.cols.len() {
+            if !assigned_field(t, frame.event.assigned.view_of(), ColumnId { raw: i.to_u32() }) {
+                next.vals[i] = live.vals[i].clone()
+            }
+        }
+        frame.event.new = .Some(move next)
+    }
+    frame.event.old = .Some(move live)
+    true
+}
+
+priv fn prepare_effect(mut p: Pager, cat: Catalog, table: TableId, mut frame: EventResume,
+                  mut d: Decode, mut budget: CallBudget) needs { std.sys.Fs } fails { Error } {
+    if frame.called && !refresh_event(mut p, cat, table, mut frame, mut d)? {
+        frame.stage = .Done
+        return
+    }
+    frame.stage = .Check
+    let pending = move frame.event.new
+    frame.event.new = .None
+    let .Some(next) = move pending else { return }
+    let t = cat.schema.tables[table.raw]
+    let rules = cat.tables[table.raw]
+    let seq_cache: SeqCache = .Unknown
+    if frame.event.automatic {
+        if t.autoincrement is .Some(_) {
+            next.id = autoinc_next_cached(mut p, cat, t.name, cat.trees[rules.primary.raw], mut seq_cache)?
+        } else {
+            next.id = mu_next_id(mut p, cat.trees[rules.primary.raw], t.name, mut d)?
+        }
+        if t.rowid_alias is .Some(ci) { next.vals[ci] = .Int(next.id) }
+    }
+    if frame.event.verb == .Insert && t.autoincrement is .Some(_) && frame.mode != .Some(.Fail) {
+        seq_advance_cached(mut p, cat, t.name, next.id, mut seq_cache)?
+    }
+    if frame.mode == .Some(.Replace) {
+        let defaults = trigger_table_defaults(t, p.sql.now_ns)?
+        for i in 0..next.vals.len() {
+            if rules.required[i] && next.vals[i] is .Null { next.vals[i] = defaults[i].clone() }
+        }
+    }
+    if t.generated_order.len() != 0 {
+        let gtmp = std.bytes.Bytes.new()
+        compute_generated_row(t, mut next, mut gtmp, live_sql(p))?
+    }
+    if p.stepped || frame.event.caller is .Some { write_budget(cat, rules, next, .All)? }
+    frame.event.new = .Some(move next)
+    recount_event(mut frame, mut budget)?
+}
+
+priv fn recount_event(mut frame: EventResume, mut budget: CallBudget) fails { Error } {
+    let size = frame_size(frame.event)
+    budget.bytes -= frame.retained
+    charge(mut budget.bytes, size)?
+    frame.retained = size
+}
+
+/// IGNORE skips the row, FAIL retains the completed prefix, ROLLBACK
+/// unwinds the transaction. DO NOTHING and false DO UPDATE predicates
+/// do not represent constraint failures and never call this function.
+priv fn reject_effect(mut p: Pager, mode: Option<ConflictPolicy>) -> TriggerFlow fails { Error } {
+    if mode == .Some(.Ignore) { p.err_ext = 0; return .Continue }
+    if mode == .Some(.Fail) { return .Raise(.Fail("")) }
+    if mode == .Some(.Rollback) { return .Raise(.Rollback("")) }
+    if p.err_ext == 0 { p.err_ext = EXT_CONSTRAINT_UNIQUE }
+    fail Error.Constraint
+}
+
+/// The position guard belongs to a recursive victim DELETE program. Foreign
+/// key actions alone do not reserve the UPDATE cursor. Match the program
+/// before evaluating WHEN, just as the trigger scheduler does.
+priv fn replacement_guard(cat: Catalog, target: ObjectRef) -> bool {
+    let .Some(objects) = cat.objects else { return false }
+    for rule in objects.triggers {
+        if fires_for(rule, target, .Delete, []) { return true }
+    }
+    false
+}
+
+/// REPLACE on UPDATE is only safe with a scheduler that consumes and
+/// revalidates each victim. The public check/apply pair keeps refusing it.
+priv fn check_effect(mut p: Pager, cat: Catalog, table: TableId, facts: Evidence, recursive: bool,
+                mut frame: EventResume, mut work: StatementWork) -> Decision needs { std.sys.Fs } fails { Error } {
+    // Ask only for a row decision. An error (including STRICT conversion,
+    // bad rowid, I/O or a broken index) is never a policy-controlled skip.
+    let mode = if statement_policy(frame.mode) { Conflict.Ignore } else { row_policy(frame.mode) }
+    if frame.event.verb != .Delete && mode == .Replace {
+        if p.schema_epoch != cat.epoch { fail Error.Corrupt }
+        let .Some(row) = frame.event.new else { fail Error.Corrupt }
+        work.conflicts.clear()
+        let rules = cat.tables[table.raw]
+        let rej = mu_accepts(mut p, cat.schema.tables[table.raw], rules, row, live_sql(p))?
+        if rej != 0 { fail_constraint(mut p, rej)? }
+        let primary = cat.trees[rules.primary.raw]
+        let old: Option<Key> = if frame.event.old is .Some(before) {
+            mu_locator(primary, before, mut work.key_buf.bytes)?
+            .Some(mu_key(primary, work.key_buf.bytes.view_of())?)
+        } else { .None }
+        let hits: Vec<UniqueHit> = []
+        let d = decode_new()
+        // The same primary/secondary sequence as UPSERT, including the
+        // physical PK's position in a WITHOUT ROWID table. Consume just
+        // the first victim: a nested write can invalidate all later hits.
+        let order = unique_order(cat, table)
+        probe_uniques(mut p, cat, table, order.view_of(), row, old, facts, mut d, mut hits)?
+        if hits.len() > 0 {
+            hits.reverse()
+            let hit = try { hits.pop()? } catch { _ => fail Error.Corrupt }
+            // A DELETE program can introduce a new conflict on a key
+            // already processed. This is a failed recheck, not permission
+            // to start another chain of replacements on the same key.
+            let pos = 0u64
+            while pos < order.len() && order[pos] != hit.tree { pos += 1 }
+            if pos == order.len() { fail Error.Corrupt }
+            if pos < frame.checked_keys.to_u64() { fail_constraint(mut p, key_conflict_ext(cat, table, cat.trees[hit.tree.raw]))? }
+            frame.checked_keys = (pos + 1).to_u32()
+            frame.protected = frame.event.verb == .Update && !(cat.trees[hit.tree.raw].kind is .Rowids)
+                && recursive && replacement_guard(cat, frame.event.target)
+            work.conflicts.push(move hit.victim)
+        }
+        return .Apply
+    }
+    let change = event_change(mut frame.event)?
+    let decision = check_change(mut p, cat, table, .All, facts, change, mode, mut work)?
+    restore_event(mut frame.event, move change)
+    decision
+}
+
+priv fn stage_effect(mut p: Pager, cat: Catalog, table: TableId, mut work: StatementWork,
+                mut frame: EventResume, returning: Option<Query>, header: bool,
+                mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if returning is .Some && frame.event.verb == .Insert {
+        if frame.event.new is .Some(row) { note_live_last(mut p, cat.schema.tables[table.raw], row.id) }
+    }
+    event_result(mut p, cat.schema.tables[table.raw], mut work, mut frame, returning, header, mut out)?
+}
+
+priv fn event_result(mut p: Pager, t: Table, mut work: StatementWork, mut frame: EventResume,
+                returning: Option<Query>, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if returning is .Some(q) {
+        if header && work.affected == 0 && work.view_rows == 0 { put_header(q, mut out)? }
+        if frame.event.new is .Some(row) {
+            mu_return(mut p.work, t, q, row, mut work.val_buf.bytes, mut out, live_sql(p))?
+        } else {
+            let .Some(row) = frame.event.old else { fail Error.Corrupt }
+            mu_return(mut p.work, t, q, row, mut work.val_buf.bytes, mut out, live_sql(p))?
+        }
+        // Nested scratch is allocated strictly above this output prefix.
+        frame.floor = p.work.spool_top
+    }
+}
+
+/// Record obligations before entering a cascade when explicit programs
+/// can interrupt it. IGNORE may skip one child, FAIL may stop the whole
+/// queue. The ordinary child effect pays or transfers each obligation.
+priv fn guard_actions(mut p: Pager, cat: Catalog, facts: Evidence, mut state: RuleState,
+                 mut frame: EventResume, mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    if frame.jobs.count == 0 { return }
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    if objects.triggers.len() == 0 { return }
+    let count = frame.jobs.count
+    while next_action(mut p, cat, mut frame.jobs)? is .Some(job) {
+        let rule = rule_by_key(objects, job.rule)?
+        let .Some(child) = current_child(mut p, cat, rule.owner, job.child, mut d)? else { continue }
+        if foreign_missing(mut p, cat, rule, child, facts, mut d, true)? {
+            let overridden = state.defer_all && rule.timing == .Immediate
+            let immediate = !state.defer_all && rule.timing == .Immediate
+            let missing = Violation { rule: job.rule, child: move job.child, overridden }
+            open_debt(mut state.log, move missing, immediate)?
+        }
+    }
+    frame.jobs.spool.pos = 0
+    frame.jobs.count = count
+}
+
+priv fn depart_event(mut stack: TriggerStack, frame: EventResume) {
+    stack.budget.frames -= 1
+    stack.budget.bytes -= frame.retained
+}
+
+priv fn record_nested_changes(mut p: Pager, mut work: StatementWork, n: u64) {
+    if n == 0 { return }
+    work.nested_total += n
+    if p.live_sql is .Some(live) {
+        let st = live
+        st.total_changes += n.to_i64()
+        p.live_sql = .Some(st)
+    }
+}
+
+priv fn flush_action_changes(mut p: Pager, mut work: StatementWork, mut frame: EventResume) {
+    record_nested_changes(mut p, mut work, frame.action_rows)
+    frame.action_rows = 0
+    frame.action_rule = .None
+}
+
+priv fn finish_event(mut w: Workspace, mut stack: TriggerStack, frame: EventResume) fails { Error } {
+    if frame.stage != .Done || frame.floor > w.spool_top { fail Error.Corrupt }
+    rewind_spool(mut w, frame.floor)
+    depart_event(mut stack, frame)
+}
+
+/// Run one depth-first row program. Frame-local marks concern scratch
+/// only; there is exactly one pager and one SQL statement boundary. Every
+/// nested write uses the same check, edit and proof-advancement functions.
+priv fn drive_event(mut p: Pager, cat: Catalog, mut facts: Evidence, mut state: RuleState, mut work: StatementWork,
+               mut tmp: TreeWork, move event: EventFrame, mode: Option<ConflictPolicy>, upsert: Option<UpsertPlan>,
+               bindings: [OwnedVal], returning: Option<Query>, header: bool, mut out: Output,
+               mut stack: TriggerStack) -> TriggerFlow needs { std.sys.Fs } fails { Error } {
+    push_event(mut stack, move event, mode, p.work.spool_top)?
+    while stack.frames.len() != 0 {
+        let frame = try { stack.frames.pop()? } catch { _ => fail Error.Corrupt }
+        let dest = event_target(cat, frame.event.target)?
+        let nested = stack.frames.len() != 0
+        stack.budget.work += 1
+        if stack.budget.work > 100_000_000 { fail Error.ResourceLimit }
+        if dest is .Virtual(vid) {
+            if (frame.event.verb != .Insert && frame.event.verb != .Delete) ||
+                (frame.mode is .Some(m) && m != .Abort) {
+                fail Error.Unsupported
+            }
+            let fi = fts_slot(cat, vid)?
+            let is_ins = frame.event.verb == .Insert
+            let changed = false
+            let rid: i64 = 0i64
+            if is_ins {
+                let .Some(row) = std.mem.replace(mut frame.event.new, .None) else { fail Error.Corrupt }
+                rid = fts_apply_insert(mut p, cat, cat.schema.fts[fi], row, frame.event.automatic, mut facts, mut tmp)?
+                changed = true
+            } else {
+                let .Some(row) = std.mem.replace(mut frame.event.old, .None) else { fail Error.Corrupt }
+                changed = fts_apply_delete(mut p, cat, cat.schema.fts[fi], row.id, mut facts, mut tmp)?
+            }
+            if changed {
+                if !nested {
+                    work.affected += 1
+                    if is_ins && work.record_last {
+                        work.last_rowid = rid
+                        work.has_insert = true
+                    }
+                } else {
+                    if !frame.event.internal {
+                        if frame.event.caller is .Some(caller) {
+                            for i in 0..stack.active.len() {
+                                let slot = stack.active.len() - 1 - i
+                                if stack.active[slot] == caller {
+                                    stack.command_rows[slot] += 1
+                                    break
+                                }
+                            }
+                        } else if stack.frames.len() != 0 {
+                            let slot = stack.frames.len() - 1
+                            stack.frames[slot].action_rows = stack.frames[slot].action_rows + 1
+                        }
+                    }
+                    state.callbacks = true
+                }
+            }
+            if is_ins && p.live_sql is .Some(live) {
+                let lst = live
+                lst.last_insert_rowid = rid
+                p.live_sql = .Some(lst)
+            }
+            frame.stage = .Done
+            finish_event(mut p.work, mut stack, frame)?
+            continue
+        }
+        if frame.stage == .Before || frame.stage == .After {
+            let at: FireAt = if dest is .View { .Instead } else if frame.stage == .Before { .Before } else { .After }
+            let result = run_triggers(mut p, cat, state, facts, mut frame, at, mut stack, mut work)?
+            match move result {
+                .Submit(child, policy) => {
+                    stack.frames.push(move frame)
+                    push_event(mut stack, move child, policy, p.work.spool_top)?
+                    continue
+                }
+                .Raise(action) => {
+                    if !(action is .Ignore) { return .Raise(move action) }
+                    frame.stage = .Done
+                }
+                .Complete => {
+                    frame.peer = 0
+                    if at == .After { frame.stage = .Done }
+                    if at == .Instead {
+                        if !nested && returning is .Some {
+                            let t = target_meta(cat, state.cache.views.view_of(), dest)?
+                            event_result(mut p, t, mut work, mut frame, returning, header, mut out)?
+                            work.view_rows += 1
+                        }
+                        frame.stage = .Done
+                    }
+                }
+            }
+        }
+        // A rootless view can submit nested events, never a physical edit.
+        if frame.stage == .Done {
+            finish_event(mut p.work, mut stack, frame)?
+            continue
+        }
+        let .Table(table) = dest else { fail Error.Corrupt }
+        if frame.stage == .Before {
+            if nested && state.foreign_keys {
+                validate_event(cat, table, frame.event.verb, frame.event.assigned.view_of(), false)?
+            }
+            let prep_rev = p.mutation
+            prepare_effect(mut p, cat, table, mut frame, mut tmp.decode, mut stack.budget)?
+            mu_advance_seq(mut facts, cat, prep_rev, p.mutation)
+            if !nested && frame.event.verb == .Insert && upsert is .Some(plan) {
+                let .Some(row) = frame.event.new else { fail Error.Corrupt }
+                let choice = arbitrate_upsert(mut p, cat, table, plan, row, bindings, mut facts, mut tmp)?
+                match move choice {
+                    .Rejected(rej) => {
+                        p.err_ext = rej
+                        let flow = reject_effect(mut p, frame.mode)?
+                        if flow is .Raise { return flow }
+                        frame.stage = .Done
+                    }
+                    .Ignore => frame.stage = .Done,
+                    .Insert => (),
+                    .Update(old, next, i) => {
+                        let arm = plan.arms[i]
+                        let .Assign(fields, _, _) = arm.effect else { fail Error.Corrupt }
+                        let update = row_event(frame.event.target, .Update(move old, move next), fields.clone(), .None)
+                        update.mentioned = arm.mentioned.clone()
+                        depart_event(mut stack, frame)
+                        push_event(mut stack, move update, .Some(.Abort), p.work.spool_top)?
+                        continue
+                    }
+                }
+            }
+        }
+        if frame.stage == .Check {
+            if frame.checked_keys != 0 {
+                if !refresh_event(mut p, cat, table, mut frame, mut tmp.decode)? { frame.stage = .Done }
+                recount_event(mut frame, mut stack.budget)?
+            }
+            if frame.stage == .Check && frame.event.verb != .Delete && cat.tables[table.raw].secondaries.len() != 0 {
+                mu_batch(mut p, cat, table, .All, mut facts, mut tmp)?
+            }
+            if frame.stage == .Check && check_effect(mut p, cat, table, facts, state.recursive, mut frame, mut work)? is .Skip {
+                let flow = reject_effect(mut p, frame.mode)?
+                if flow is .Raise { return flow }
+                frame.stage = .Done
+            }
+        }
+        if frame.stage == .Check {
+            if work.conflicts.len() != 0 {
+                // One REPLACE victim at a time. A callback may remove or
+                // redirect any other one; arbitrate again on resumption.
+                let victim = current_child(mut p, cat, table, work.conflicts[0], mut tmp.decode)?
+                let .Some(gone) = move victim else { fail Error.Corrupt }
+                let deletion = row_event(frame.event.target, .Delete(move gone), [], .None)
+                deletion.silent = !state.recursive
+                deletion.internal = true
+                work.conflicts.clear()
+                stack.frames.push(move frame)
+                push_event(mut stack, move deletion, .Some(.Replace), p.work.spool_top)?
+                continue
+            }
+            if !nested { stage_effect(mut p, cat, table, mut work, mut frame, returning, header, mut out)? }
+            collect_event(mut p, cat, state, facts, mut frame, mut stack.budget)?
+            frame.stage = .Apply
+        }
+        if frame.stage == .Apply {
+            // A recursive DELETE program can remove the direct victim,
+            // but no deeper event can move its guarded UPDATE cursor.
+            if nested {
+                for i in 0..stack.frames.len()-1 {
+                    let parent = stack.frames[i]
+                    if parent.protected && parent.stage == .Check && parent.event.target == frame.event.target {
+                        fail_constraint(mut p, EXT_CONSTRAINT_TRIGGER)?
+                    }
+                }
+            }
+            let change = event_change(mut frame.event)?
+            let change_inserted: bool = change is .Insert
+            let change_id: i64 = if change is .Insert(row) { row.id } else { 0i64 }
+            let saved_record = work.record_last
+            work.record_last = !nested
+            apply_checked(mut p, cat, table, .All, mut facts, change, mut work, mut tmp)?
+            work.record_last = saved_record
+            restore_event(mut frame.event, move change)
+            if frame.mode == .Some(.Fail) && frame.event.verb == .Insert {
+                let tt = cat.schema.tables[table.raw]
+                if tt.autoincrement is .Some(_) {
+                    let .Some(row) = frame.event.new else { fail Error.Corrupt }
+                    let seq_rev = p.mutation
+                    seq_advance(mut p, cat, tt.name, row.id)?
+                    mu_advance_seq(mut facts, cat, seq_rev, p.mutation)
+                }
+            }
+            if nested && !frame.event.internal {
+                if frame.event.caller is .Some(caller) {
+                    for i in 0..stack.active.len() {
+                        let slot = stack.active.len() - 1 - i
+                        if stack.active[slot] == caller {
+                            stack.command_rows[slot] += 1
+                            break
+                        }
+                    }
+                } else if stack.frames.len() != 0 {
+                    let slot = stack.frames.len() - 1
+                    stack.frames[slot].action_rows = stack.frames[slot].action_rows + 1
+                }
+            }
+            if change_inserted { note_live_last(mut p, cat.schema.tables[table.raw], change_id) }
+            if nested { work.affected -= 1; state.callbacks = true }
+            if state.foreign_keys {
+                child_effect(mut p, cat, table, frame.event, facts, mut state, mut tmp.decode)?
+                guard_actions(mut p, cat, facts, mut state, mut frame, mut tmp.decode)?
+            }
+            frame.stage = .Actions
+        }
+        if frame.stage == .Actions {
+            if next_action(mut p, cat, mut frame.jobs)? is .Some(job) {
+                if frame.action_rule is .Some(prev) && prev != job.rule {
+                    flush_action_changes(mut p, mut work, mut frame)
+                }
+                let action = action_event(mut p, cat, frame.event, job, facts, mut state, mut tmp.decode)?
+                if action is .Some { frame.action_rule = .Some(job.rule) }
+                stack.frames.push(move frame)
+                if action is .Some(child) { push_event(mut stack, move child, .Some(.Abort), p.work.spool_top)? }
+                continue
+            }
+            flush_action_changes(mut p, mut work, mut frame)
+            frame.stage = .After
+            stack.frames.push(move frame)
+            continue
+        }
+        finish_event(mut p.work, mut stack, frame)?
+    }
+    .Continue
+}
+
+priv fn run_event(mut p: Pager, cat: Catalog, mut facts: Evidence, mut state: RuleState, mut work: StatementWork,
+             mut tmp: TreeWork, move event: EventFrame, mode: Option<ConflictPolicy>, upsert: Option<UpsertPlan>,
+             bindings: [OwnedVal], returning: Option<Query>, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let stack = TriggerStack {}
+    let result = drive_event(mut p, cat, mut facts, mut state, mut work, mut tmp, move event, mode, upsert, bindings,
+                             returning, header, mut out, mut stack)?
+    if result is .Raise {
+        state.flow = move result
+        if p.err_ext == 0 { p.err_ext = EXT_CONSTRAINT_TRIGGER }
+        fail Error.Constraint
+    }
+}
+
+priv fn submit_event(mut s: Session, move event: EventFrame, mut stack: TriggerStack) -> TriggerFlow needs { std.sys.Fs } fails { Error } {
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    let out = Output.memory()
+    event.silent = true
+    drive_event(mut s.pager, cat, mut s.facts, mut s.rules, mut s.work, mut s.tree, move event, .None, .None, [],
+                .None, false, mut out, mut stack)?
+}

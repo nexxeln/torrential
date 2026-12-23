@@ -1,0 +1,622 @@
+namespace bsqlite
+
+/// A nested SELECT hands typed rows to its parent, never TSV. NULL, empty text,
+/// embedded NULs, integer precision and BLOBs all survive this boundary.
+priv struct Relation {
+    pull: Option<ScanSpec> = .None,
+    storage: Vec<ColSpec> = [],
+    outer: Option<u64> = .None,
+    cols: Vec<ColSpec>,
+    set_coll: Vec<Option<Collation>>,
+    in_coll: Vec<Collation>,
+    in_explicit: Vec<bool> = [],
+    in_agg_ep: Vec<bool> = [],
+    in_aff: Vec<Affinity> = [],
+    col_kind: Vec<ColAffKind> = [],
+    values_shape: ValuesShape = .None,
+    values_merged_rows: Vec<bool> = [],
+    values_later_coll: bool = false,
+    is_multi_values: bool = false,
+    is_compound: bool = false,
+    rows: Vec<OutRow>,
+    row_errs: Vec<RowErr> = [],
+    poison_errs: Vec<KeyErr> = [],
+    ordered: OrderRows = OrderRows {},
+    order_keys: Vec<CompoundOrderKey> = [],
+    order_wrapped_values: bool = false,
+    fts_missing: Vec<i64> = [],
+    retained: u64 = 0,
+    skipped: u64 = 0,
+}
+
+@inline
+priv fn relation() -> Relation { Relation { cols: [], set_coll: [], in_coll: [], rows: [] } }
+
+@derive(Copy)
+enum Destination { Tsv, Typed, Discard }
+
+@derive(Copy)
+priv struct Run {
+    priv destination: Destination,
+    priv header: bool = false,
+    priv depth: u64 = 0,
+    priv pull: bool = false,
+    priv exists_only: bool = false,
+    /// Caller-vouched secondary-index consistency (only from trusted writer sessions).
+    priv trusted_indexes: bool = false,
+}
+
+priv fn column_label(c: ProjCol) -> str {
+    if c.alias is .Some(name) { name.clone() } else { c.label.clone() }
+}
+
+priv fn result_column(move name: str, aff: Affinity, coll: Collation, slot: u64) -> ColSpec {
+    ColSpec {
+        name, decl: "", affinity: aff, coll, slot: slot.to_i64(), dflt: .None,
+        pk: false, integer_pk: false, generated_virtual: false,
+    }
+}
+
+priv fn schema_columns() -> Vec<ColSpec> {
+    let cols: Vec<ColSpec> = []
+    for name in ["type", "name", "tbl_name", "rootpage", "sql"] {
+        let numeric = cols.len() == 3
+        let col = result_column(name.clone(), if numeric { .Integer } else { .Text }, .Binary, cols.len())
+        col.decl = if numeric { "INT" } else { "TEXT" }
+        cols.push(move col)
+    }
+    cols
+}
+
+// The CLI emits a header with the first row, never for an empty result.
+priv fn put_header(q: Query, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    for i in 0..q.cols.len() {
+        if i > 0 { put_byte(mut out, '\t')? }
+        put_bytes(mut out, column_label(q.cols[i]))?
+    }
+    put_byte(mut out, '\n')?
+}
+
+priv fn describe(q: Query, t: TableRef, mut rel: Relation) {
+    for i in 0..q.cols.len() {
+        let c = q.cols[i]
+        let node = q.exprs[c.expr.raw]
+        let f = q.facts[c.expr.raw]
+        let def: Option<Collation> = if f.explicit is .Some { f.explicit } else { f.declared }
+        let col_coll = def ?? .Binary
+        let spec = result_column(column_label(c), f.aff, col_coll, i)
+        spec.has_coll = def is .Some
+        if node.collate is .None {
+            match node.kind {
+                .Col(ci) if ci.to_u64() < t.cols.len => { spec.decl = t.cols[ci].decl.clone() }
+                .Rowid => {
+                    spec.decl = if t.rowid_alias is .Some(ci) && ci.to_u64() < t.cols.len {
+                        t.cols[ci].decl.clone()
+                    } else { "INTEGER" }
+                }
+                _ => (),
+            }
+        }
+        rel.cols.push(move spec)
+        rel.col_kind.push(col_aff_kind_of(q, c.expr, 0))
+    }
+}
+
+/// Combine multi-row `VALUES` column affinities and record `rel.values_shape`.
+/// Outside views and prior to any `WITH` clause in the statement, SQLite collapses
+/// adjacent plain rows (`k >= 2`) into one `SCAN k-ROW VALUES CLAUSE` arm whose
+/// column kind is untyped (`None`, `Blob`) rather than the literals' runtime category.
+/// Returns the final arm's row index.
+priv fn describe_values(q: Query, merge_runs: bool, mut rel: Relation) -> u64 {
+    let m: u64 = q.value_rows.len()
+    rel.values_merged_rows = Vec.filled(m, false)
+    let i: u64 = 0
+    let last_meta: u64 = 0
+    let last_merged: bool = false
+    let arms: u64 = 0
+    while i < m {
+        let j: u64 = if merge_runs && i < q.values_no_merge_from { values_next_run(q, i) } else { i + 1 }
+        let merged: bool = j > i + 1
+        if merged {
+            for r in i..j { rel.values_merged_rows[r] = true }
+        }
+        for k in 0..rel.cols.len() {
+            let (ra, rk): (Affinity, ColAffKind) = if merged {
+                (.None, .Blob)
+            } else if k < q.value_rows[i].len() {
+                let e: ExprId = q.value_rows[i][k]
+                (q.facts[e.raw].aff, col_aff_kind_of(q, e, 0))
+            } else {
+                continue
+            }
+            if arms == 0 {
+                rel.cols[k].affinity = ra
+                rel.col_kind[k] = rk
+            } else {
+                let (aff, kind) = merge_col_affinity(rel.cols[k].affinity, rel.col_kind[k], ra, rk)
+                rel.cols[k].affinity = aff
+                rel.col_kind[k] = kind
+            }
+        }
+        last_meta = i
+        last_merged = merged
+        i = j
+        arms += 1
+    }
+    rel.values_shape = if arms == 1 {
+        if last_merged { .SingleRun } else { .MultiArm }
+    } else if last_merged {
+        .MultiArmTailRun
+    } else {
+        .MultiArm
+    }
+    last_meta
+}
+
+priv fn finish(q: Query, t: TableRef, plan: Plan, mode: Run, move acc: Acc, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    if q.stream { return Outcome { plan, rows: acc.visible, peak_rows: 0 } }
+    if q.has_agg { finish_groups(q, t, mut acc.buckets, mut acc.results)? }
+    if has_win(q) { finish_windows(q, t, mut acc.tmp, mut acc.results)? }
+    let peak: u64 = acc.buckets.groups.len() + acc.results.peak
+    if q.order.len() > 0 {
+        sort_results(q, mut acc.results.rows)
+    }
+    let retained = acc.results.retained
+    let skipped = acc.results.skipped
+    let row_errs = move acc.results.row_errs
+    let poison_errs = move acc.results.poison_errs
+    let shown = deliver(q, mode, move acc.results.rows, retained, skipped, q.order.len() > 0, mut rel, mut out)?
+    if mode.destination is .Typed && q.defer_key_err {
+        rel.row_errs = move row_errs
+        rel.poison_errs = move poison_errs
+    }
+    Outcome { plan, rows: shown, peak_rows: peak }
+}
+
+/// Hand the window OFFSET and LIMIT select from finished `rows` to the
+/// caller, moving typed rows rather than copying them. `keyed` rows carry
+/// sort keys, which a typed row sheds; `retained` is the sum of row charges,
+/// and `skipped` counts leading rows elided by `skip_proj`.
+priv fn deliver(q: Query, mode: Run, move rows: Vec<OutRow>, retained: u64, skipped: u64, keyed: bool, mut rel: Relation, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
+    let n: u64 = rows.len()
+    let consumed: u64 = if skipped < q.offset { skipped } else { q.offset }
+    let rem_offset: u64 = q.offset - consumed
+    let pass_skip: u64 = skipped - consumed
+    let start: u64 = if rem_offset < n { rem_offset } else { n }
+    let end: u64 = n
+    if q.limit is .Some(want) {
+        if want <= pass_skip {
+            pass_skip = want
+            end = start
+        } else if want - pass_skip < n - start {
+            end = start + (want - pass_skip)
+        }
+    }
+    if mode.destination is .Typed { rel.skipped += pass_skip }
+    if mode.destination is .Typed && start == 0 && end == n && !q.distinct && !keyed {
+        // With no DISTINCT keys, retained is precisely the sum of row charges.
+        charge(mut rel.retained, retained)?
+        rel.rows.append_move(move rows)
+    } else if mode.destination is .Typed {
+        rows.truncate(end)
+        while rows.len() > start {
+            let .Some(row) = (try rows.pop()).ok() else { fail Error.Corrupt }
+            charge(mut rel.retained, row.bytes)?
+            row.keys.clear()
+            rel.rows.push(move row)
+        }
+        rel.rows.reverse()
+    } else {
+        if mode.header && end > start { put_header(q, mut out)? }
+        for i in start..end { render_row_vals(rows[i], mut out)? }
+    }
+    let shown: u64 = end - start
+    if mode.destination is .Typed { return pass_skip + shown }
+    shown
+}
+
+/// Deliver the OFFSET/LIMIT window of flat sorted `rows` in `slots` order.
+/// Pulled typed reads adopt `rows` directly; other typed callers materialize
+/// only the kept window; TSV callers render cells straight from `rows.arena`.
+priv fn deliver_flat(q: Query, mode: Run, move rows: OrderRows, mut rel: Relation, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
+    let n = rows.slots.len()
+    let start = if q.offset < n { q.offset } else { n }
+    let end = n
+    if q.limit is .Some(want) && want < n - start { end = start + want }
+    let w = rows.width
+    if mode.destination is .Typed {
+        if mode.pull && mode.depth == 0 {
+            if start == 0 && end == n {
+                charge(mut rel.retained, rows.retained)?
+            } else {
+                for i in start..end {
+                    let base = rows.slots[i].idx.to_u64() * w
+                    let bytes = 112u64
+                    for j in 0..w { charge(mut bytes, 32 + order_cell_extra_bytes(rows.vals[base + j]))? }
+                    charge(mut rel.retained, bytes)?
+                }
+            }
+            rows.pos = start
+            rows.end = end
+            rel.ordered = move rows
+        } else {
+            let arena = rows.arena.view_of()
+            rel.rows.reserve(end - start)
+            for i in start..end {
+                let base = rows.slots[i].idx.to_u64() * w
+                let vals: Vec<OwnedVal> = Vec.with_capacity(w)
+                let bytes = 112u64
+                for j in 0..w {
+                    let v = order_cell_to_owned(rows.vals[base + j], arena)
+                    charge(mut bytes, 32 + binding_bytes(v))?
+                    vals.push(move v)
+                }
+                charge(mut rel.retained, bytes)?
+                rel.rows.push(OutRow { vals: move vals, keys: [], ord: 0, bytes })
+            }
+        }
+    } else {
+        let arena = rows.arena.view_of()
+        if mode.header && end > start { put_header(q, mut out)? }
+        for i in start..end {
+            let base = rows.slots[i].idx.to_u64() * w
+            for j in 0..w {
+                if j > 0 { put_byte(mut out, '\t')? }
+                push_order_cell(rows.vals[base + j], arena, mut out)?
+            }
+            put_byte(mut out, '\n')?
+        }
+    }
+    end - start
+}
+
+priv fn emit_count_star(q: Query, mode: Run, n: u64, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    if mode.destination is .Typed {
+        let row = bare_row()
+        row.vals.push(OwnedVal.Int(n.to_i64()))
+        charge(mut row.bytes, 32)?
+        charge(mut rel.retained, row.bytes)?
+        rel.rows.push(move row)
+        return Outcome { rows: 1, plan: Plan.CountStar, peak_rows: 1 }
+    }
+    if mode.header { put_header(q, mut out)? }
+    let at = out.buf.len()
+    out.buf.push_u64(n)
+    out.settle_number(at)?
+    put_byte(mut out, '\n')?
+    Outcome { rows: 1, plan: Plan.CountStar, peak_rows: 0 }
+}
+
+priv fn pick_count_index(s: Schema, q: Query, t: TableRef) -> u32 {
+    let ix_root: u32 = 0
+    let best_rank: u64 = 0
+    for ix in s.indexes {
+        if !name_eq(ix.table, q.sources[0].name) || ix.predicate.len > 0 || ix.root < 2 { continue }
+        if ix.layout.arity == 0 || ix.layout.keys.len() != ix.layout.arity { continue }
+        let rank: u64 = if ix.layout.keys.len() == 1 && ix.layout.keys[0].column.to_u64() < t.cols.len {
+            if column_affinity(t, ix.layout.keys[0].column) is .Integer { 3 } else { 2 }
+        } else {
+            1
+        }
+        if rank > best_rank {
+            best_rank = rank
+            ix_root = ix.root
+        }
+    }
+    ix_root
+}
+
+priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    fts_reject_unlowered_pre(q, s, env)?
+    for set in mut q.sets { set.hash_key = env.hash_key }
+    bind_query(mut q, t)?
+    if rel.order_keys.len() > 0 { match_compound_order(q, s, t, rel.order_wrapped_values, mut rel.order_keys)? }
+    if mode.exists_only { suppress_exists_projection(mut q) }
+    reject_indexed_between(t, q)?
+    if q.defer_key_err && q.filter is .Some(fe) && expr_may_fail_mode(q, fe, t.cols, 0, false) {
+        q.defer_filter = .Some(fe)
+        q.filter = .None
+    }
+    let index: Option<IndexPlan> = choose_index(s, q, t)?
+    let last_vr: u64 = q.value_rows.len()
+    let tail_row: u64 = 0
+    if mode.destination is .Typed {
+        describe(q, t, mut rel)
+        if last_vr > 1 { tail_row = describe_values(q, !env.no_values_merge, mut rel) }
+    }
+    // Only a nested result needs the extra comparison vectors for sets and IN.
+    if mode.destination is .Typed && mode.depth > 0 {
+        let single_run: bool = last_vr > 1 && rel.values_shape is .SingleRun
+        if last_vr > 1 {
+            rel.is_compound = !single_run
+            rel.is_multi_values = true
+        }
+        for i in 0..rel.cols.len() {
+            let c = rel.cols[i]
+            rel.set_coll.push(if c.has_coll { .Some(c.coll) } else { .None })
+            if single_run {
+                rel.in_aff.push(.None)
+                rel.in_coll.push(.Binary)
+                rel.in_explicit.push(false)
+                rel.in_agg_ep.push(false)
+            } else if last_vr > 1 && i < q.value_rows[tail_row].len() {
+                let vf = q.facts[q.value_rows[tail_row][i].raw]
+                rel.in_aff.push(vf.aff)
+                rel.in_coll.push(vf.explicit ?? (vf.declared ?? .Binary))
+                rel.in_explicit.push(vf.ep_collate)
+                rel.in_agg_ep.push(false)
+            } else {
+                let is_exp: bool = i < q.cols.len() && q.facts[q.cols[i].expr.raw].ep_collate
+                let agg_ep: bool = i < q.cols.len() && q.facts[q.cols[i].expr.raw].aggregate &&
+                    expr_has_ep_coll_incl_agg(q, q.cols[i].expr, 0)
+                rel.in_aff.push(c.affinity)
+                rel.in_coll.push(c.coll)
+                rel.in_explicit.push(is_exp)
+                rel.in_agg_ep.push(agg_ep)
+            }
+        }
+        if last_vr > 1 {
+            for r in 0..last_vr {
+                for i in 0..rel.cols.len() {
+                    if i < q.value_rows[r].len() {
+                        let vf = q.facts[q.value_rows[r][i].raw]
+                        if (vf.explicit is .Some(ec) && !(ec is .Binary)) ||
+                            (vf.declared is .Some(dc) && !(dc is .Binary)) ||
+                            (r > 0 && (vf.explicit is .Some || vf.ep_collate)) {
+                            rel.values_later_coll = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let can_pull = mode.pull && mode.depth == 0 && q.stream && ids.len == 0 &&
+        !(q.row_order is .Some && index is .Some && q.sources[0].hint is .Force)
+    // A prepared read binds its cursor source once. Nested results still
+    // need the execution scope, so they describe only.
+    if env.pass is .Describe && (!can_pull || q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0) {
+        return ss_none()
+    }
+    q.stepped = env.pass is .Execute
+    if q.limit == .Some(0) { return Outcome { rows: 0, plan: Plan.LimitZero, peak_rows: 0 } }
+    if env.describe_only { return ss_none() }
+    if can_pull {
+        let table: Option<u64> = if t.root > 1 { s.table_index(q.sources[0].name) } else { .None }
+        rel.pull = .Some(ScanSpec { root: t.root, table, index })
+        q.stream = false
+        q.need_cmp = q.need
+        q.resident = resident_slots(q, t)
+        return Outcome { rows: 0, plan: if t.root == 0 { .NoTable } else { .TableScan }, peak_rows: 0 }
+    }
+    if mode.destination is .Typed {
+        q.stream = false
+        q.need_cmp = q.need
+    }
+    if p.fast_paths && mode.trusted_indexes && mode.depth == 0 && t.root >= 2 && !t.without_rowid {
+        if index is .Some(ix) && is_count_star_eq(q, ix) {
+            let n: u64 = count_index_eq(mut p, ix, q.lits.view_of())?
+            return emit_count_star(q, mode, n, mut rel, mut out)?
+        }
+    }
+    if p.fast_paths && t.root != 0 && !t.without_rowid && index is .None && is_count_star(q) {
+        let ix_root: u32 = if mode.trusted_indexes && mode.depth == 0 && t.root >= 2 &&
+            q.defer_filter is .None && !q.defer_key_err && !(q.sources[0].hint is .Table) {
+            pick_count_index(s, q, t)
+        } else {
+            0
+        }
+        let n: u64 = if ix_root >= 2 { count_index_cells(mut p, ix_root)? } else { count_cells(mut p, t.root)? }
+        return emit_count_star(q, mode, n, mut rel, mut out)?
+    }
+    if q.order.len() == 0 && !q.distinct && !has_win(q) && q.offset > 0 && q.skip_proj == 0 {
+        q.skip_proj = q.offset
+    }
+    if q.value_rows.len() > 1 && !(mode.destination is .Typed) {
+        q.skip_proj = 0
+    }
+    q.resident = resident_slots(q, t)
+    run_plan(mut p, mut q, t, s, mut env, ids, index, mode, mut rel, mut out)?
+}
+
+priv fn try_fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, hash_key: std.crypto.SipKey, mut rel: Relation, mut out: Output) -> Option<Outcome> needs { std.sys.Fs } fails { Error } {
+    if has_win_syntax(q) { return .None }
+    match fast_agg_with_key(mut p, q, t, mode, hash_key, mut rel, mut out)? {
+        .Done(done) => .Some(done),
+        .Ineligible => group_scan_with_key(mut p, q, t, mode, hash_key, mut rel, mut out)?,
+        .BailToGeneric => .None,
+    }
+}
+
+priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    // A plain numeric ORDER BY with a bounded LIMIT compares unboxed keys and
+    // materializes only the winners; any shape it cannot prove falls through.
+    if p.fast_paths && !q.defer_key_err && index is .None && t.root != 0 && !t.without_rowid {
+        if fast_topk(mut p, q, t, mode, mut rel, mut out)? is .Some(done) { return done }
+        // Aggregation may accelerate a table walk (or a table-walk fallback after
+        // an unforced index probe exhausts `probe_budget`), never override an index.
+        // A late bail from the register scan goes straight to the general executor.
+        if q.has_agg {
+            if try_fast_agg(mut p, q, t, mode, env.hash_key, mut rel, mut out)? is .Some(done) { return done }
+        }
+    }
+    let acc: Acc = accumulator_with_key(q, mode.header, env.hash_key)
+    let plan: Plan = if t.without_rowid && index is .Some(ix) {
+        scan_secondary(mut p, q, t, s, ix, mut acc, mut out)?
+    } else if t.without_rowid {
+        scan_primary(mut p, q, t, mut acc, mut out)?
+        Plan.PrimaryIndex
+    } else if t.root != 0 {
+        if p.fast_paths && !q.defer_key_err && q.has_agg && index is .Some {
+            match scan_physical_probe(mut p, q, t, index, mut acc, mut out)? {
+                .Done(done) => done,
+                .Fallback(range) => {
+                    if range.lo == std.i64.MIN && range.hi == std.i64.MAX && q.group_by.len() == 0 && !q.needs_sample && q.row_order is .None {
+                        if try_fast_agg(mut p, q, t, mode, env.hash_key, mut rel, mut out)? is .Some(done) { return done }
+                    }
+                    scan_physical_table(mut p, q, t, range, mut acc, mut out)?
+                }
+            }
+        } else {
+            scan_physical(mut p, q, t, index, mut acc, mut out)?
+        }
+    } else if ids.len > 0 {
+        fts_guard_missing(mut q, env.tables.view_of(), ids)?
+        scan_relations(mut p, q, t, s, mut env, ids, mut acc, mut out)?
+    } else {
+        let row: RowView = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql: live_sql(p) }
+        if q.value_rows.len() > 0 {
+            let base_skip: u64 = q.skip_proj
+            for i in 0..q.value_rows.len() {
+                if acc.stopped { break }
+                q.skip_proj = if i < rel.values_merged_rows.len() && rel.values_merged_rows[i] { 0 } else { base_skip }
+                if !mode.exists_only || q.value_rows.len() != 1 {
+                    for k in 0..q.cols.len() { q.cols[k].expr = q.value_rows[i][k] }
+                }
+                emit(mut p, q, row, no_tail(), mut acc, mut out)?
+            }
+            q.skip_proj = base_skip
+        } else {
+            emit(mut p, q, row, no_tail(), mut acc, mut out)?
+        }
+        Plan.NoTable
+    }
+    finish(q, t, plan, mode, move acc, mut rel, mut out)?
+}
+
+priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    if mode.depth > 16 || env.statements >= 128 { fail Error.ResourceLimit }
+    let base_outer: u64 = 0
+    if mode.depth == 1 {
+        let ob: u64 = match env.outer {
+            .Some(o) => if o.require_qualifier { outer_scope_bytes(o) } else { 0u64 },
+            .None => 0u64,
+        }
+        if ob > MAX_RETAINED / 4 { fail Error.ResourceLimit }
+        let need: u64 = ob * 4
+        if need > 0 { charge(mut env.retained, need)? }
+        base_outer = need
+    }
+    defer { env.retained -= base_outer }
+    env.statements += 1
+    if mode.depth == 0 && !(env.pass is .Describe) { stamp_sql_clock(mut p) }
+    q.sql = live_sql(p)
+    let start: u64 = env.tables.len()
+    let first_cte = env.bindings.len()
+    let saved_vis = env.visible
+    let saved_desc: bool = env.describe_only
+    let saved_nvm: bool = env.no_values_merge
+    let saved_used: bool = env.used_outer
+    if q.bad_limit is .Some(at) && !env.describe_only && !(env.pass is .Describe) { fail Error.Sql { at } }
+    if q.limit == .Some(0) { env.describe_only = true }
+    if q.ctes.len() > 0 { env.no_values_merge = true }
+    env.used_outer = false
+    let saved_fts = std.mem.replace(mut env.fts_plans, [])
+    // A nested read can fill a CTE owned by an outer scope. Restore CTE bindings
+    // and release only tables and charges pushed in this frame, including on error.
+    defer {
+        env.describe_only = saved_desc
+        env.no_values_merge = saved_nvm
+        if saved_used { env.used_outer = true }
+        env.visible = saved_vis
+        env.bindings.truncate(first_cte)
+        for i in start..env.tables.len() { env.retained -= env.tables[i].retained }
+        env.tables.truncate(start)
+        if env.fts_plans.len() > 0 { env.retained -= env.fts_plans[0].query_retained }
+        env.fts_plans = move saved_fts
+    }
+    declare_ctes(mut q, mut env)?
+    prepare_nested_mode(mut p, mut q, s, mut env, mode.depth + 1, mode.exists_only)?
+    let cols: Vec<ColSpec> = []
+    let ids: Vec<u64> = []
+    let t: TableRef = if q.sources.len() == 0 {
+        TableRef { cols: [], rowid_alias: .None, root: 0 }
+    } else if q.arms.len() == 0 && q.sources.len() == 1 && q.sources[0].sql.len == 0 &&
+        (q.sources[0].in_main || lookup_cte(env, q.sources[0].name) is .None) &&
+        (name_eq(q.sources[0].name, "sqlite_schema") || name_eq(q.sources[0].name, "sqlite_master") || s.table_index(q.sources[0].name) is .Some) {
+        q.sources[0].is_main_table = true
+        let name: str = q.sources[0].name
+        if name_eq(name, "sqlite_schema") || name_eq(name, "sqlite_master") {
+            cols = schema_columns()
+            TableRef { cols: cols.view_of(), rowid_alias: .None, root: 1 }
+        } else {
+            let .Some(i) = s.table_index(name) else { fail Error.NotFound }
+            let table: Table = s.tables[i]
+            if table.cols.len() == 0 { fail Error.Unsupported }
+            if table.root < 2 || table.root.to_u64() > page_count(p) { fail Error.Corrupt }
+            TableRef { cols: table.cols.view_of(), without_rowid: table.without_rowid, rowid_alias: table.rowid_alias, root: table.root, generated: .Some(table.generated.view_of()) }
+        }
+    } else {
+        if s.fts.len() != 0 { env.fts_plans = fts_prepare_query(mut p, mut q, s, mut env, mode.depth + 1)? }
+        prepare_sources(mut p, mut q, s, mut env, mode.depth + 1, mode.exists_only, mut cols, mut ids)?
+        TableRef { cols: cols.view_of(), rowid_alias: .None, root: 0 }
+    }
+    let result: Outcome = run_bound(mut p, mut q, t, s, mut env, ids.view_of(), mode, mut rel, mut out)?
+    if env.tracking { resolve_sites(q, s, t, mut env.resolved)? }
+    if q.arms.len() > 0 && mode.destination is .Typed && ids.len() == 1 {
+        let arm_rel: Relation = env.tables[ids[0]]
+        let wrapped: bool = compound_wraps_order(q)
+        rel.set_coll.clear()
+        rel.in_coll.clear()
+        rel.in_explicit.clear()
+        rel.in_agg_ep.clear()
+        rel.in_aff.clear()
+        rel.col_kind = arm_rel.col_kind.clone()
+        rel.is_compound = !wrapped
+        for k in 0..rel.cols.len() {
+            rel.cols[k].coll = arm_rel.cols[k].coll
+            rel.cols[k].has_coll = arm_rel.cols[k].has_coll
+            rel.cols[k].affinity = arm_rel.cols[k].affinity
+            rel.set_coll.push(arm_rel.set_coll[k])
+            if wrapped {
+                rel.in_coll.push(arm_rel.cols[k].coll)
+                rel.in_explicit.push(false)
+                rel.in_agg_ep.push(false)
+                rel.in_aff.push(arm_rel.cols[k].affinity)
+            } else {
+                rel.in_coll.push(arm_rel.in_coll[k])
+                rel.in_explicit.push(if k < arm_rel.in_explicit.len() { arm_rel.in_explicit[k] } else { false })
+                rel.in_agg_ep.push(if k < arm_rel.in_agg_ep.len() { arm_rel.in_agg_ep[k] } else { false })
+                rel.in_aff.push(if k < arm_rel.in_aff.len() { arm_rel.in_aff[k] } else { arm_rel.cols[k].affinity })
+            }
+        }
+    }
+    if rel.pull is .Some(src) && src.root == 1 { rel.storage = move cols }
+    leave_ctes(mut env, first_cte, mode.depth + 1)?
+    // Pulling a prepared result creates a cursor, not a client-visible row.
+    // step_checked validates the lease after pulling, before returning ROW or DONE.
+    if mode.depth == 0 && !(mode.pull && p.stepped && p.lease.access is .Reader) { watch_lease(p)? }
+    let stamped = result
+    stamped.changes = q.sql.changes
+    stamped.total_changes = q.sql.total_changes
+    stamped.last_insert_rowid = q.sql.last_insert_rowid
+    let used: bool = q.uses_outer || env.used_outer
+    q.uses_outer = used
+    env.used_outer = saved_used || used
+    stamped.used_outer = used
+    stamped
+}
+
+priv fn run(mut p: Pager, mut q: Query, s: Schema, mode: Run, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let env: Scope = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: s.hash_key }
+    let rel: Relation = relation()
+    run_query(mut p, mut q, s, mut env, mode, mut rel, mut out)?
+}
+
+/// Bind and execute one parsed statement. Only append complete TSV to the caller's buffer.
+priv fn execute(mut p: Pager, mut q: Query, s: Schema, mut out: std.bytes.Bytes) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let batch = Output.memory()
+    let result = run(mut p, mut q, s, Run { destination: .Tsv }, mut batch)?
+    if out.len() == 0 { out = move batch.buf } else { out.push_bytes(batch.buf.view_of()) }
+    result
+}
+
+/// Publish only after the complete query succeeds. The caller owns the descriptor and tail.
+priv fn execute_stream(mut p: Pager, mut q: Query, s: Schema, mut out: std.bytes.Bytes, sink: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+    if sink < 0 { fail Error.Usage }
+    let result = execute(mut p, mut q, s, mut out)?
+    if out.len() >= FLUSH_AT {
+        write_sink(sink, out.view_of())?
+        out.clear()
+    }
+    result
+}

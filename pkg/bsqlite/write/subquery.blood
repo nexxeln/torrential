@@ -1,0 +1,651 @@
+namespace bsqlite
+
+// UPDATE/DELETE subqueries: WHERE eligibility is snapshotted before any row
+// mutates. Uncorrelated children are evaluated once on first use; correlated
+// children bind outer columns with their declared affinity and collation.
+
+priv struct SubCacheEntry {
+    priv cached: bool,
+    priv correlated: bool,
+    priv exists: bool,
+    priv has_scalar: bool,
+    priv affine: Affinity,
+    priv coll: Collation,
+    priv coll_explicit: bool = false,
+    priv scalar: OwnedVal,
+    priv values: Vec<OwnedVal>,
+    priv width: u32 = 0,
+    priv cols_aff: Vec<Affinity> = [],
+    priv cols_coll: Vec<Collation> = [],
+    priv cols_explicit: Vec<bool> = [],
+    priv compound_rhs: bool = false,
+    priv deferred_err: Option<Error> = .None,
+    priv template: Option<Query> = .None,
+    priv resolved_write: Option<Query> = .None,
+    priv meta_ready: bool = false,
+    priv is_empty_in: bool = false,
+    priv can_defer: bool = false,
+}
+
+priv fn empty_sub_entry() -> SubCacheEntry {
+    SubCacheEntry {
+        cached: false, correlated: false, exists: false, has_scalar: false,
+        affine: Affinity.None, coll: Collation.Binary, scalar: OwnedVal.Null, values: [],
+    }
+}
+
+priv fn parse_deferred_parts(sql: str, base: Option<u64>, uses: [SlotUse]) -> Query fails { Error } {
+    if base is .Some(b) {
+        let parsed = parse_read(sql, [], .Some(SlotSource { uses, base: .Some(b) }))?
+        return parsed
+    }
+    parse_select(sql)?
+}
+
+priv fn parse_deferred_child(sub: Subquery) -> Query fails { Error } {
+    parse_deferred_parts(sub.sql, sub.base, sub.uses.view_of())?
+}
+
+priv fn copy_owned_values(values: [OwnedVal]) -> Vec<OwnedVal> {
+    let out: Vec<OwnedVal> = []
+    for v in values { out.push(v.clone()) }
+    out
+}
+
+/// After binding has resolved GROUP BY ordinals, HAVING and result aliases,
+/// make EXISTS projections constant so they are never evaluated at execution.
+priv fn suppress_exists_projection(mut q: Query) {
+    if (q.distinct && q.offset > 0) || has_win(q) { return }
+    q.order.clear()
+    let n: u64 = q.cols.len()
+    for i in 0..n {
+        let lit: ExprId = push_node(mut q, ExprKind.Lit(Val.Int(1)))
+        q.facts.push(ExprFacts {})
+        q.cols[i].expr = lit
+        q.cols[i].is_star = false
+    }
+    q.projected = q.exprs.len()
+}
+
+priv fn propagate_deferred_values(mut q: Query, values: [OwnedVal]) {
+    for subquery in mut q.subqueries {
+        subquery.values = copy_owned_values(values)
+    }
+    for source in mut q.sources {
+        if source.sql.len > 0 {
+            source.values = copy_owned_values(values)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ChildRun { priv describe_only: bool = false, priv no_values_merge: bool = false }
+
+priv fn prepare_child_template(sql: str, base: Option<u64>, uses: [SlotUse], values: [OwnedVal],
+                               kind: SubqueryKind) -> Query fails { Error } {
+    let parsed = parse_deferred_parts(sql, base, uses)?
+    if base is .Some {
+        resolve_operands(mut parsed, values)?
+    }
+    if values.len > 0 {
+        propagate_deferred_values(mut parsed, values)
+    }
+    if kind is .Exists || kind is .ScalarValue { clamp_single_row(mut parsed) }
+    parsed
+}
+
+priv fn exec_child_query(mut p: Pager, cat: Catalog, move parsed: Query, outer: Option<OuterScope>,
+                         kind: SubqueryKind, opts: ChildRun, hash_key: std.crypto.SipKey, mut rel: Relation) needs { std.sys.Fs } fails { Error } {
+    parsed.outer = outer.clone()
+    let env = Scope {
+        tables: [], retained: 0, statements: 0, params: [],
+        describe_only: opts.describe_only, no_values_merge: opts.no_values_merge,
+        outer: outer.clone(), hash_key,
+    }
+    let sink = Output.memory()
+    let exists_only: bool = kind is .Exists
+    let _ = run_query(mut p, mut parsed, cat.schema, mut env, Run { destination: .Typed, depth: 1, exists_only }, mut rel, mut sink)?
+}
+
+priv fn ensure_child_template(sub: Subquery, fetch_kind: SubqueryKind, mut tmpl: Option<Query>) fails { Error } {
+    if tmpl is .None {
+        tmpl = .Some(prepare_child_template(sub.sql, sub.base, sub.uses.view_of(), sub.values.view_of(), fetch_kind)?)
+    }
+}
+
+priv fn run_cached_child(mut p: Pager, cat: Catalog, sub: Subquery, outer: Option<OuterScope>,
+                         fetch_kind: SubqueryKind, opts: ChildRun, hash_key: std.crypto.SipKey, mut tmpl: Option<Query>,
+                         mut rel: Relation) needs { std.sys.Fs } fails { Error } {
+    ensure_child_template(sub, fetch_kind, mut tmpl)?
+    let .Some(tq) = tmpl else { fail Error.Corrupt }
+    exec_child_query(mut p, cat, tq.clone(), outer, fetch_kind, opts, hash_key, mut rel)?
+}
+
+priv fn deferred_plain_entry_cached(mut p: Pager, cat: Catalog, sub: Subquery, outer: Option<OuterScope>,
+                                    fetch_kind: SubqueryKind, can_defer: bool, hash_key: std.crypto.SipKey,
+                                    mut tmpl: Option<Query>) -> SubCacheEntry needs { std.sys.Fs } fails { Error } {
+    let rel = relation()
+    let res = try {
+        run_cached_child(mut p, cat, sub, outer, fetch_kind, ChildRun { no_values_merge: sub.after_with }, hash_key, mut tmpl, mut rel)?
+    }
+    match res {
+        .Ok(_) => entry_from_relation(sub.kind, mut rel)?,
+        .Err(err) => {
+            if can_defer && is_deferrable_sub_err(err) {
+                if rel.cols.len() == 0 {
+                    let drel = relation()
+                    run_cached_child(mut p, cat, sub, outer, fetch_kind, ChildRun { describe_only: true, no_values_merge: sub.after_with }, hash_key, mut tmpl, mut drel)?
+                    rel = move drel
+                }
+                if rel.cols.len() > 0 {
+                    if !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+                    let e = empty_sub_entry()
+                    e.cached = true
+                    e.affine = rel_in_aff(rel, 0)
+                    e.deferred_err = .Some(err)
+                    return e
+                }
+            }
+            fail err
+        }
+    }
+}
+
+priv fn entry_from_relation(kind: SubqueryKind, mut rel: Relation) -> SubCacheEntry fails { Error } {
+    let e = empty_sub_entry()
+    e.cached = true
+    if rel.cols.len() > 0 {
+        if kind is .Membership && rel_in_has_agg_ep(rel, 0) { fail Error.Unsupported }
+        e.coll = if kind is .Membership { rel_in_coll(rel, 0) } else { rel.cols[0].coll }
+        e.coll_explicit = if kind is .Membership { rel_in_explicit(rel, 0) } else { false }
+    }
+    match kind {
+        .Exists => e.exists = rel.rows.len() > 0,
+        .ScalarValue => {
+            if rel.cols.len() != 1 { fail Error.Unsupported }
+            e.affine = rel_in_aff(rel, 0)
+            if rel.rows.len() > 0 {
+                e.has_scalar = true
+                e.scalar = std.mem.replace(mut rel.rows[0].vals[0], OwnedVal.Null)
+            }
+        }
+        .Membership(_, _) => {
+            if rel.cols.len() != 1 { fail Error.Unsupported }
+            e.affine = rel_in_aff(rel, 0)
+            let nrows: u64 = rel.rows.len()
+            e.values = Vec.with_capacity<OwnedVal>(nrows)
+            for r in 0..nrows {
+                e.values.push(std.mem.replace(mut rel.rows[r].vals[0], OwnedVal.Null))
+            }
+        }
+    }
+    e
+}
+
+priv fn init_sub_cache(correlated: [bool]) -> Vec<SubCacheEntry> {
+    let out: Vec<SubCacheEntry> = []
+    for flag in correlated {
+        let entry = empty_sub_entry()
+        entry.correlated = flag
+        out.push(move entry)
+    }
+    out
+}
+
+priv fn set_membership(mut q: Query, target: ExprId, operand: ExprId, negated: bool, aff: Affinity, coll: Collation, move keys: Vec<Val>) {
+    let id: u32 = q.sets.len().to_u32()
+    q.sets.push(Membership {
+        keys, payload: [],
+        index: std.SecureMap.with_key<Vec<u8>, u64>(default_hash_key()),
+        has_null: false, aff, coll, inner_first: false,
+    })
+    q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe: operand, id, kind: TestKind.In(negated) })
+}
+
+priv fn row_entry_from_relation(sub: Subquery, mut rel: Relation) -> SubCacheEntry fails { Error } {
+    let k: u64 = if sub.row_pair != 0 { rel.cols.len() } else { sub.row_count.to_u64() }
+    if sub.row_pair == 0 && rel.cols.len() != k { fail Error.Sql { at: sub.row_at.to_u64() } }
+    let e = empty_sub_entry()
+    e.cached = true
+    e.width = k.to_u32()
+    e.compound_rhs = rel.is_compound
+    let is_row_in: bool = sub.row_pair != 1 && sub.row_op == 0
+    for j in 0..k {
+        if is_row_in && rel_in_has_agg_ep(rel, j) { fail Error.Unsupported }
+        e.cols_aff.push(rel_in_aff(rel, j))
+        e.cols_coll.push(rel_in_coll(rel, j))
+        e.cols_explicit.push(rel_in_explicit(rel, j))
+    }
+    let nrows: u64 = rel.rows.len()
+    if is_row_in {
+        e.values = Vec.with_capacity<OwnedVal>(nrows * k)
+        for r in 0..nrows {
+            for j in 0..k { e.values.push(std.mem.replace(mut rel.rows[r].vals[j], OwnedVal.Null)) }
+        }
+    } else if nrows > 0 {
+        e.values = Vec.with_capacity<OwnedVal>(k)
+        for j in 0..k { e.values.push(std.mem.replace(mut rel.rows[0].vals[j], OwnedVal.Null)) }
+    }
+    e
+}
+
+priv fn apply_row_entry(mut q: Query, sub: Subquery, target: ExprId, entry: SubCacheEntry) fails { Error } {
+    let keys: Vec<Val> = []
+    for item in entry.values { keys.push(subquery_value(item, mut q.lits)?) }
+    let probe: ExprId = match sub.kind { .Membership(op, _) => op, _ => sub.probe }
+    if sub.row_pair == 1 {
+        let id: u32 = q.sets.len().to_u32()
+        q.sets.push(Membership {
+            keys, payload: [],
+            index: std.SecureMap.with_key<Vec<u8>, u64>(default_hash_key()),
+            has_null: false, aff: .None, coll: .Binary, inner_first: false,
+            width: entry.width, probe_first: 0,
+            cols_aff: entry.cols_aff.clone(), cols_coll: [],
+            compound_rhs: entry.compound_rhs,
+        })
+        q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id, kind: TestKind.RowHold })
+        return
+    }
+    if sub.row_pair == 2 {
+        let .SetTest(lhs_st) = q.exprs[sub.row_first.to_u64()].kind else { fail Error.Corrupt }
+        if !(lhs_st.kind is .RowHold) { fail Error.Corrupt }
+        let k: u64 = q.sets[lhs_st.id].width.to_u64()
+        if entry.width.to_u64() != k { fail Error.Sql { at: sub.row_at.to_u64() } }
+        let lhs_set: Membership = q.sets[lhs_st.id]
+        let aff_mode: RowAffMode = if lhs_set.compound_rhs || entry.compound_rhs { .Combined } else { .Side }
+        let lits: [u8] = q.lits.view_of()
+        let res: Val = if sub.row_op != 0 {
+            eval_row_pair_cmp(sub.row_op, k, lhs_set.keys.view_of(), lhs_set.cols_aff.view_of(), keys.view_of(), entry.cols_aff.view_of(), lits, .Side)
+        } else {
+            eval_row_pair_in(sub.row_swapped, k, lhs_set.keys.view_of(), lhs_set.cols_aff.view_of(), keys.view_of(), entry.cols_aff.view_of(), entry.cols_coll.view_of(), lits, aff_mode)
+        }
+        q.exprs[target.raw].kind = ExprKind.Lit(res)
+        return
+    }
+    let id: u32 = q.sets.len().to_u32()
+    let out_kind: TestKind = if sub.row_op == 0 {
+        let neg: bool = match sub.kind { .Membership(_, n) => n, _ => false }
+        TestKind.RowSubIn(neg)
+    } else if sub.row_op == ROW_OP_BETWEEN {
+        TestKind.RowSubBetween(sub.row_swapped)
+    } else if sub.row_op == ROW_OP_CASE {
+        TestKind.RowSubCase(sub.row_arms)
+    } else {
+        TestKind.RowSubCmp(sub.row_op, sub.row_swapped)
+    }
+    q.sets.push(Membership {
+        keys, payload: [],
+        index: std.SecureMap.with_key<Vec<u8>, u64>(default_hash_key()),
+        has_null: false, aff: .None, coll: .Binary, inner_first: false,
+        width: sub.row_count, probe_first: sub.row_first,
+        cols_aff: entry.cols_aff.clone(), cols_coll: entry.cols_coll.clone(),
+        cols_explicit: entry.cols_explicit.clone(), compound_rhs: entry.compound_rhs,
+    })
+    q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id, kind: out_kind })
+}
+
+priv fn apply_entry(mut q: Query, target: ExprId, probe: ExprId, kind: SubqueryKind, entry: SubCacheEntry) fails { Error } {
+    if entry.deferred_err is .Some(err) {
+        bind_deferred_err(mut q, target, probe, kind, entry.affine, err)
+        return
+    }
+    match kind {
+        .Exists => q.exprs[target.raw].kind = ExprKind.Lit(truth_int(entry.exists)),
+        .ScalarValue => {
+            let v: Val = if entry.has_scalar { subquery_value(entry.scalar, mut q.lits)? } else { Val.Null }
+            q.exprs[target.raw].kind = ExprKind.Lit(v)
+            q.exprs[target.raw].affinity = entry.affine
+            q.exprs[target.raw].hint |= EXPR_HINT_SCALAR_SUB
+        }
+        .Membership(operand, negated) => {
+            let keys: Vec<Val> = []
+            for item in entry.values {
+                keys.push(subquery_value(item, mut q.lits)?)
+            }
+            set_membership(mut q, target, operand, negated, entry.affine, entry.coll, move keys)
+            q.sets[q.sets.len() - 1].coll_explicit = entry.coll_explicit
+        }
+    }
+}
+
+priv fn expr_reaches(q: Query, e: ExprId, target: ExprId, depth: u32) -> bool {
+    expr_matches_mode(q, e, depth, .Reaches(target))
+}
+
+priv fn filter_mask(q: Query) -> Vec<bool> {
+    let mask: Vec<bool> = []
+    for sub in q.subqueries {
+        let hit: bool = match q.filter {
+            .Some(e) => expr_reaches(q, e, sub.target, 0),
+            .None => false,
+        }
+        mask.push(hit)
+    }
+    let progress = true
+    while progress {
+        progress = false
+        for i in 0..q.subqueries.len() {
+            if !mask[i] { continue }
+            if q.subqueries[i].row_pair == 2 {
+                let lt: u32 = q.subqueries[i].row_first
+                for j in 0..q.subqueries.len() {
+                    if !mask[j] && q.subqueries[j].target.raw == lt {
+                        mask[j] = true
+                        progress = true
+                    }
+                }
+            }
+            let .Membership(operand, _) = q.subqueries[i].kind else { continue }
+            let rn: u64 = sub_arg_count(q.subqueries[i])
+            let rbase: u64 = q.subqueries[i].row_first.to_u64()
+            for j in 0..q.subqueries.len() {
+                if mask[j] { continue }
+                let hit: bool = expr_reaches(q, operand, q.subqueries[j].target, 0)
+                if !hit {
+                    for k in 0..rn {
+                        if expr_reaches(q, q.args[rbase + k], q.subqueries[j].target, 0) { hit = true; break }
+                    }
+                }
+                if hit {
+                    mask[j] = true
+                    progress = true
+                }
+            }
+        }
+    }
+    mask
+}
+
+priv fn make_outer(t: Table, row: WriteRow) -> OuterScope {
+    OuterScope {
+        name: t.name.clone(), cols: t.cols.clone(), vals: row.vals.clone(),
+        rowid: row.id, without_rowid: t.without_rowid,
+    }
+}
+
+priv fn validation_outer(t: Table) -> OuterScope {
+    OuterScope {
+        name: t.name.clone(), cols: t.cols.clone(), vals: Vec.filled(t.cols.len(), OwnedVal.Null),
+        rowid: 0, without_rowid: t.without_rowid,
+    }
+}
+
+priv fn pair_partner_is_cmp(q: Query, lhs_target: ExprId) -> bool {
+    for s in q.subqueries {
+        if s.row_pair == 2 && s.row_first == lhs_target.raw { return s.row_op != 0 }
+    }
+    false
+}
+
+/// Return the unexpanded `sqlite3ExprVectorSize` of `child`'s rightmost arm and
+/// whether a standalone multi-row `VALUES` without an earlier or enclosing `WITH` must collapse to 1 when
+/// its final run merges into `SCAN k-ROW VALUES CLAUSE`. Compound multi-row
+/// `VALUES` tails always report 1 (even with `WITH`); standalone `WITH ... VALUES`
+/// reports its column count; `SELECT` lists report their unexpanded `cols.len()`.
+priv fn child_dml_raw_width(child: Query, uses: [SlotUse]) -> (u64, bool) fails { Error } {
+    if child.arms.len() > 0 {
+        let arm = child.arms[child.arms.len() - 1]
+        let last: Query = parse_deferred_parts(arm.sql, arm.base, uses)?
+        if last.value_rows.len() > 1 { return (1, false) }
+        return (last.cols.len(), false)
+    }
+    if child.value_rows.len() > 1 && child.ctes.len() == 0 {
+        return (child.cols.len(), true)
+    }
+    (child.cols.len(), false)
+}
+
+/// Validate every table and column name in a deferred change before any row
+/// runs, including empty tables and outer target references inside children.
+/// The returned flags mark children that bind an outer column.
+priv fn validate_deferred_query(mut p: Pager, cat: Catalog, t: Table, q: Query) -> Vec<bool> needs { std.sys.Fs } fails { Error } {
+    let check = q.clone()
+    bind_write_resolved(mut check, t)?
+    let flags: Vec<bool> = []
+    let widths: Vec<u64> = []
+    let raw_widths: Vec<u64> = []
+    let has_empty_in_sub: bool = false
+    for sub in q.subqueries {
+        if sub.row_count < 2 && sub.row_pair == 0 && sub_only_in_empty_row_in(q, sub.target) {
+            has_empty_in_sub = true
+        }
+        let child: Query = parse_deferred_child(sub)?
+        let is_row_cmp: bool = (sub.row_count >= 2 && sub.row_op != 0 && sub.row_op != ROW_OP_CASE) ||
+            (sub.row_pair == 2 && sub.row_op != 0) ||
+            (sub.row_pair == 1 && pair_partner_is_cmp(q, sub.target))
+        let (raw_cols, check_val_tail): (u64, bool) = if is_row_cmp { child_dml_raw_width(child, sub.uses.view_of())? } else { (0, false) }
+        child.outer = .Some(validation_outer(t))
+        let uses: [SlotUse] = sub.uses.view_of()
+        let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Describe(uses), no_values_merge: sub.after_with, outer: .Some(validation_outer(t)), hash_key: cat.schema.hash_key }
+        let rel = relation()
+        let sink = Output.memory()
+        let out = run_query(mut p, mut child, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)?
+        let raw_w: u64 = if check_val_tail && (rel.values_shape is .SingleRun | .MultiArmTailRun) { 1 } else { raw_cols }
+        if sub.row_pair == 2 {
+            let found: bool = for j in 0..widths.len() {
+                if q.subqueries[j].target.raw == sub.row_first {
+                    if (is_row_cmp && raw_w != raw_widths[j]) || rel.cols.len() != widths[j] {
+                        fail Error.Sql { at: sub.row_at.to_u64() }
+                    }
+                    break true
+                }
+            } else { false }
+            if !found { fail Error.Corrupt }
+        } else if sub.row_pair == 0 {
+            if sub.row_count >= 2 {
+                if (is_row_cmp && raw_w != sub.row_count.to_u64()) || rel.cols.len() != sub.row_count.to_u64() {
+                    fail Error.Sql { at: sub.row_at.to_u64() }
+                }
+            } else if !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+        }
+        widths.push(rel.cols.len())
+        raw_widths.push(raw_w)
+        flags.push(out.used_outer || env.used_outer)
+    }
+    if has_empty_in_sub { fail Error.Unsupported }
+    reject_indexed_between(writable_ref(t), check)?
+    flags
+}
+
+priv fn subset_has_correlated(sub_len: u64, cache: [SubCacheEntry], want_filter: bool, in_filter: [bool]) -> bool {
+    for i in 0..sub_len {
+        let selected = if want_filter { in_filter[i] } else { !in_filter[i] }
+        if selected && cache[i].correlated { return true }
+    }
+    false
+}
+
+priv fn store_cached_entry(mut dst: SubCacheEntry, move src: SubCacheEntry) {
+    let saved_write: Option<Query> = std.mem.replace(mut dst.resolved_write, .None)
+    let saved_corr: bool = dst.correlated
+    let saved_meta: bool = dst.meta_ready
+    let saved_empty: bool = dst.is_empty_in
+    let saved_defer: bool = dst.can_defer
+    dst = move src
+    dst.resolved_write = move saved_write
+    dst.correlated = saved_corr
+    dst.meta_ready = saved_meta
+    dst.is_empty_in = saved_empty
+    dst.can_defer = saved_defer
+}
+
+priv fn resolve_dml_subset_with_key(mut p: Pager, cat: Catalog, t: Table, base_q: Query, row: WriteRow,
+                               mut cache: Vec<SubCacheEntry>, want_filter: bool, in_filter: [bool],
+                               hash_key: std.crypto.SipKey) -> Query needs { std.sys.Fs } fails { Error } {
+    let has_corr: bool = subset_has_correlated(base_q.subqueries.len(), cache.view_of(), want_filter, in_filter)
+    if !want_filter && !has_corr && cache.len() > 0 {
+        if cache[0].resolved_write is .Some(rq) { return rq.clone() }
+    }
+    let q = base_q.clone()
+    for i in 0..q.subqueries.len() {
+        let selected = if want_filter { in_filter[i] } else { !in_filter[i] }
+        if !selected { continue }
+        let target: ExprId = q.subqueries[i].target
+        let kind: SubqueryKind = q.subqueries[i].kind
+        let sub = q.subqueries[i]
+        let is_row: bool = sub.row_count >= 2 || sub.row_pair != 0
+        if !is_row && !cache[i].meta_ready {
+            cache[i].is_empty_in = sub_only_in_empty_row_in(base_q, target)
+            if !cache[i].is_empty_in {
+                cache[i].can_defer = sub_in_row_test(base_q, target)
+            }
+            cache[i].meta_ready = true
+        }
+        if !is_row && cache[i].is_empty_in {
+            q.exprs[target.raw].kind = ExprKind.Lit(Val.Null)
+            q.exprs[target.raw].hint |= EXPR_HINT_EMPTY_IN_SUB
+            continue
+        }
+        let can_defer: bool = !is_row && cache[i].can_defer
+        // Clamp single-row deferred children (pair LHS, comparisons, BETWEEN, CASE) to
+        // LIMIT 1 (preserving LIMIT 0 and OFFSET); leave actual IN RHS relations uncapped.
+        let fetch_kind: SubqueryKind = if is_row && (sub.row_pair == 1 || sub.row_op != 0) { .ScalarValue } else { kind }
+        if cache[i].correlated {
+            if is_row {
+                let rel = relation()
+                run_cached_child(mut p, cat, sub, .Some(make_outer(t, row)), fetch_kind,
+                    ChildRun { no_values_merge: sub.after_with }, hash_key, mut cache[i].template, mut rel)?
+                let entry = row_entry_from_relation(sub, mut rel)?
+                apply_row_entry(mut q, sub, target, entry)?
+            } else {
+                let entry = deferred_plain_entry_cached(mut p, cat, sub, .Some(make_outer(t, row)),
+                    fetch_kind, can_defer, hash_key, mut cache[i].template)?
+                apply_entry(mut q, target, sub.probe, kind, entry)?
+            }
+        } else {
+            if !cache[i].cached {
+                let entry = if is_row {
+                    let rel = relation()
+                    let parsed = prepare_child_template(sub.sql, sub.base, sub.uses.view_of(), sub.values.view_of(), fetch_kind)?
+                    exec_child_query(mut p, cat, move parsed, .None, fetch_kind,
+                        ChildRun { no_values_merge: sub.after_with }, hash_key, mut rel)?
+                    row_entry_from_relation(sub, mut rel)?
+                } else {
+                    let tmpl: Option<Query> = .None
+                    deferred_plain_entry_cached(mut p, cat, sub, .None, fetch_kind, can_defer, hash_key, mut tmpl)?
+                }
+                store_cached_entry(mut cache[i], move entry)
+            }
+            if is_row { apply_row_entry(mut q, sub, target, cache[i])? }
+            else { apply_entry(mut q, target, sub.probe, kind, cache[i])? }
+        }
+    }
+    for set in mut q.sets { set.hash_key = hash_key }
+    bind_write_resolved(mut q, t)?
+    reject_indexed_between(writable_ref(t), q)?
+    if !want_filter && !has_corr && cache.len() > 0 {
+        cache[0].resolved_write = .Some(q.clone())
+    }
+    q
+}
+
+priv fn attach_deferred_mutation(mut p: Pager, cat: Catalog, views: [ViewSource], matched: Mutation) -> Mutation needs { std.sys.Fs } fails { Error } {
+    let m = matched.clone()
+    let t = target_meta(cat, views, m.target)?
+    let flags = validate_deferred_query(mut p, cat, t, m.query)?
+    m.correlated = move flags
+    m.validated = true
+    move m
+}
+
+priv fn attach_deferred_flags(mut p: Pager, cat: Catalog, views: [ViewSource], mut prog: Program) needs { std.sys.Fs } fails { Error } {
+    match prog.body {
+        .Update(matched) => {
+            if matched.deferred {
+                let m = attach_deferred_mutation(mut p, cat, views, matched)?
+                prog.body = .Update(move m)
+            }
+        }
+        .Delete(matched) => {
+            if matched.deferred {
+                let m = attach_deferred_mutation(mut p, cat, views, matched)?
+                prog.body = .Delete(move m)
+            }
+        }
+        .Select(_) | .Insert(_) => ()
+    }
+}
+
+priv fn match_deferred_filter(mut p: Pager, cat: Catalog, t: Table, base_q: Query, row: WriteRow,
+                              has_corr_filter: bool, mut resolved_filter: Option<Query>,
+                              mut cache: Vec<SubCacheEntry>, in_filter: [bool],
+                              hash_key: std.crypto.SipKey,
+                              mut result: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    if !has_corr_filter {
+        if resolved_filter is .None {
+            resolved_filter = .Some(resolve_dml_subset_with_key(mut p, cat, t, base_q, row, mut cache, true, in_filter, hash_key)?)
+        }
+        match resolved_filter {
+            .Some(f) => mu_matches(f, t, row, mut result, live_sql(p))?,
+            .None => fail Error.Corrupt,
+        }
+    } else {
+        let f = resolve_dml_subset_with_key(mut p, cat, t, base_q, row, mut cache, true, in_filter, hash_key)?
+        mu_matches(f, t, row, mut result, live_sql(p))?
+    }
+}
+
+/// Freeze WHERE eligibility before any mutation: scan the primary table
+/// (or a trusted secondary-index equality prefix when safe), resolve only
+/// filter subqueries against the pre-mutation state, and spool the qualifying
+/// locators for the mutation pass.
+priv fn collect_deferred_targets(mut p: Pager, cat: Catalog, table: TableId, base_q: Query,
+                            facts: Evidence, mut cache: Vec<SubCacheEntry>, in_filter: [bool],
+                            mut e: ExecScratch, mut work: StatementWork) needs { std.sys.Fs } fails { Error } {
+    let hash_key: std.crypto.SipKey = e.hash_key
+    let t = cat.schema.tables[table.raw]
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let has_corr_filter: bool = base_q.filter is .Some &&
+        subset_has_correlated(base_q.subqueries.len(), cache.view_of(), true, in_filter)
+    let resolved_filter: Option<Query> = .None
+    if facts.trusted && base_q.filter is .Some(fexpr) {
+        if mu_find_trusted_index(cat, table, base_q, fexpr) is .Some(found) {
+            let (tree, val) = move found
+            let ix = cat.trees[tree.raw]
+            if !mu_trusted_has_mixed_affinity(mut p, ix, val, mut e.decode)? {
+                let vals: Vec<OwnedVal> = [move val]
+                let prefix = std.bytes.Bytes.new()
+                put_record(vals.view_of(), 0, [], mut prefix)?
+                let c = open_cursor(p, ix, .Current, .Asc)
+                let at = seek(mut p, ix, mut c, .Record(prefix.view_of(), 1), .Lower, mut e.decode)?
+                let count = 0u64
+                let ordered = mu_index_rowid_ordered(primary, ix)
+                let ebuf = std.bytes.Bytes.new()
+                while at is .Some(pos) {
+                    let data = payload_at(mut p, ix, c, pos)?
+                    load_payload(mut p, .Current, data, mut ebuf)?
+                    let ord = compare_record(ix, ebuf.view_of(), prefix.view_of(), 1, mut e.decode)?
+                    if ord is .Greater { break }
+                    if ord is .Less { fail Error.Corrupt }
+                    let row = mu_resolve(mut p, primary, t, ix, ebuf.view_of(), mut e.decode)?
+                    if match_deferred_filter(mut p, cat, t, base_q, row, has_corr_filter, mut resolved_filter, mut cache, in_filter, hash_key, mut e.result)? {
+                        mu_locator(primary, row, mut work.key_buf.bytes)?
+                        if ordered {
+                            spool_row(mut p.work, mut work.targets, work.key_buf.bytes.view_of())?
+                        } else {
+                            sort_add(mut p.work, mut work.changes, cat, primary.id, .Add, count, work.key_buf.bytes.view_of())?
+                        }
+                        count += 1
+                    }
+                    at = advance(mut p, ix, mut c, mut e.decode)?
+                }
+                if !ordered && count > 0 { mu_drain_sorted(mut p, cat, mut e, mut work, count)? }
+                return
+            }
+        }
+    }
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let c = open_cursor(p, primary, .Current, .Asc)
+    let at = first(mut p, primary, mut c)?
+    while at is .Some(pos) {
+        let row = mu_at(mut p, primary, t, defaults.view_of(), c, pos, mut e.decode)?
+        let keep: bool = if base_q.filter is .Some {
+            match_deferred_filter(mut p, cat, t, base_q, row, has_corr_filter, mut resolved_filter, mut cache, in_filter, hash_key, mut e.result)?
+        } else { true }
+        if keep {
+            mu_locator(primary, row, mut e.row)?
+            spool_row(mut p.work, mut work.targets, e.row.view_of())?
+        }
+        at = advance(mut p, primary, mut c, mut e.decode)?
+    }
+}

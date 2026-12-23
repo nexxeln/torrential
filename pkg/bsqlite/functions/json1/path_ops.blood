@@ -1,0 +1,765 @@
+/// `bsqlite` JSON1 path lookup, fast-match helpers, and infinity spelling.
+namespace bsqlite
+
+priv fn j_find(doc: JDoc, id: u64, steps: [JStep], idx: u64) -> Option<u64> fails { Error } {
+    j_find_at(doc, id, steps, idx, 0)?
+}
+
+priv fn j_find_at(doc: JDoc, id: u64, steps: [JStep], idx: u64, depth: u64) -> Option<u64> fails { Error } {
+    if depth >= 256 { fail Error.ResourceLimit }
+    if idx >= steps.len() { return .Some(id) }
+    if id >= doc.nodes.len() { return .None }
+    let step: JStep = steps[idx]
+    match doc.nodes[id].kind {
+        .Object(members) => match step {
+            .Key(k, _) => {
+                for m in members {
+                    if m.key_dec.view_of().eq(k.view_of()) { return j_find_at(doc, m.val, steps, idx + 1, depth + 1)? }
+                }
+                .None
+            }
+            _ => .None,
+        },
+        .Array(items) => match step {
+            .Index(i) => if i < items.len() { j_find_at(doc, items[i], steps, idx + 1, depth + 1)? } else { .None },
+            .FromEnd(n) => if n <= items.len() && n > 0 { j_find_at(doc, items[items.len() - n], steps, idx + 1, depth + 1)? } else { .None },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn j_is_int_number(b: [u8]) -> bool {
+    for c in b {
+        if c == '.' || c == 'e' || c == 'E' { return false }
+    }
+    true
+}
+
+priv fn j_node_type(doc: JDoc, id: u64) -> str {
+    match doc.nodes[id].kind {
+        .Null => "null",
+        .True => "true",
+        .False => "false",
+        .RawString(_) => "text",
+        .RawNumber(b) => if j_is_int_number(b.view_of()) { "integer" } else { "real" },
+        .Array(_) => "array",
+        .Object(_) => "object",
+    }
+}
+
+priv fn j_parse_number_val(b: [u8]) -> Val {
+    let s: str = std.text.from_utf8_slice(b) ?? "0"
+    if j_is_int_number(b) {
+        if parse_i64_opt(s) is .Some(i) { return Val.Int(i) }
+    }
+    match parse_f64_opt(s) {
+        .Some(v) => Val.Real(v),
+        .None => Val.Null,
+    }
+}
+
+priv fn j_node_number(b: [u8], mut tmp: std.bytes.Bytes) -> Val {
+    j_parse_number_val(b)
+}
+
+priv const J_FAST_MAX_STEPS: u64 = 16
+priv const J_FAST_MAX_PATHS: u64 = 8
+priv const J_FAST_MAX_DOC: u64 = 1_048_576
+priv const J_STEP_KEY: u8 = 0
+priv const J_STEP_INDEX: u8 = 1
+
+priv const J_TOK_NONE: u8 = 0
+priv const J_TOK_NULL: u8 = 1
+priv const J_TOK_TRUE: u8 = 2
+priv const J_TOK_FALSE: u8 = 3
+priv const J_TOK_INT: u8 = 4
+priv const J_TOK_REAL: u8 = 5
+priv const J_TOK_STR: u8 = 6
+priv const J_TOK_CONTAINER: u8 = 7
+
+@derive(Copy)
+priv struct JFastStep {
+    kind: u8 = 0,
+    off: u32 = 0,
+    len: u32 = 0,
+    index: u64 = 0,
+}
+
+@derive(Copy, Eq)
+priv enum JScanMode { Validate, FindOnly }
+
+@derive(Copy, Eq)
+priv enum JEmitKind { Plain, Json }
+
+@derive(Copy)
+priv struct JFastMatch {
+    kind: u8 = 0,
+    has_esc: bool = false,
+    compact: bool = true,
+    start: u32 = 0,
+    end: u32 = 0,
+}
+
+@inline
+priv fn j_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+/// Skip RFC 8259 whitespace, recording `compact = false` whenever any byte is skipped.
+@inline
+priv fn j_fast_skip_ws(b: [u8], mut at: u64, mut compact: bool) {
+    if at < b.len && j_is_ws(b[at]) {
+        compact = false
+        at += 1
+        while at < b.len && j_is_ws(b[at]) { at += 1 }
+    }
+}
+
+/// Scan a double-quoted string (RFC 8259 syntax; accepts raw bytes like SQLite) starting at `b[start] == '"'`.
+/// Returns the byte offset immediately after the closing `"`, or `std.u64.MAX`
+/// to fall back to `j_parse` (JSON5 control chars/escapes or malformed input).
+@overflow(wrap)
+priv fn j_fast_skip_str(b: [u8], start: u64, mut has_esc: bool) -> u64 {
+    let n: u64 = b.len
+    let i: u64 = start + 1
+    while i < n {
+        i = j_find_str_stop(b, i, n, 34u8)
+        if i >= n { return std.u64.MAX }
+        let c: u8 = b[i]
+        if c == '"' { return i + 1 }
+        if c == '\\' {
+            has_esc = true
+            i += 1
+            if i >= n { return std.u64.MAX }
+            let e: u8 = b[i]
+            if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                i += 1
+            } else if e == 'u' {
+                if i + 4 >= n { return std.u64.MAX }
+                if hex_digit(b[i + 1]) < 0 || hex_digit(b[i + 2]) < 0 || hex_digit(b[i + 3]) < 0 || hex_digit(b[i + 4]) < 0 {
+                    return std.u64.MAX
+                }
+                i += 5
+            } else {
+                return std.u64.MAX
+            }
+        } else if c < 0x20u8 {
+            return std.u64.MAX
+        } else {
+            i += 1
+        }
+    }
+    std.u64.MAX
+}
+
+/// Scan a strict RFC 8259 number at `b[at]`. Returns `J_TOK_INT`, `J_TOK_REAL`, or `0` to bail.
+@inline
+priv fn j_fast_scan_num(b: [u8], mut at: u64) -> u8 {
+    let n: u64 = b.len
+    if at < n && b[at] == '-' { at += 1 }
+    if at >= n || !is_digit(b[at]) { return 0 }
+    if b[at] == '0' {
+        at += 1
+        if at < n && is_digit(b[at]) { return 0 }
+    } else {
+        at += 1
+        while at < n && is_digit(b[at]) { at += 1 }
+    }
+    let kind: u8 = J_TOK_INT
+    if at < n && b[at] == '.' {
+        kind = J_TOK_REAL
+        at += 1
+        let fs: u64 = at
+        while at < n && is_digit(b[at]) { at += 1 }
+        if at == fs { return 0 }
+    }
+    if at < n && (b[at] == 'e' || b[at] == 'E') {
+        kind = J_TOK_REAL
+        at += 1
+        if at < n && (b[at] == '+' || b[at] == '-') { at += 1 }
+        let es: u64 = at
+        while at < n && is_digit(b[at]) { at += 1 }
+        if at == es { return 0 }
+    }
+    kind
+}
+
+/// Skip and strictly validate one RFC 8259 value at `b[at]` (already past leading whitespace).
+priv fn j_fast_skip_val(b: [u8], mut at: u64, depth: u64, mut compact: bool) -> bool {
+    if depth >= 256 || at >= b.len { return false }
+    let c: u8 = b[at]
+    if c == '"' {
+        let esc: bool = false
+        let end: u64 = j_fast_skip_str(b, at, mut esc)
+        if end == std.u64.MAX { return false }
+        at = end
+        return true
+    }
+    if c == '{' {
+        at += 1
+        j_fast_skip_ws(b, mut at, mut compact)
+        if at < b.len && b[at] == '}' { at += 1; return true }
+        loop {
+            j_fast_skip_ws(b, mut at, mut compact)
+            if at >= b.len || b[at] != '"' { return false }
+            let esc: bool = false
+            let kend: u64 = j_fast_skip_str(b, at, mut esc)
+            if kend == std.u64.MAX { return false }
+            at = kend
+            j_fast_skip_ws(b, mut at, mut compact)
+            if at >= b.len || b[at] != ':' { return false }
+            at += 1
+            j_fast_skip_ws(b, mut at, mut compact)
+            if !j_fast_skip_val(b, mut at, depth + 1, mut compact) { return false }
+            j_fast_skip_ws(b, mut at, mut compact)
+            if at >= b.len { return false }
+            let sep: u8 = b[at]
+            if sep == ',' { at += 1; continue }
+            if sep == '}' { at += 1; return true }
+            return false
+        }
+    }
+    if c == '[' {
+        at += 1
+        j_fast_skip_ws(b, mut at, mut compact)
+        if at < b.len && b[at] == ']' { at += 1; return true }
+        loop {
+            j_fast_skip_ws(b, mut at, mut compact)
+            if !j_fast_skip_val(b, mut at, depth + 1, mut compact) { return false }
+            j_fast_skip_ws(b, mut at, mut compact)
+            if at >= b.len { return false }
+            let sep: u8 = b[at]
+            if sep == ',' { at += 1; continue }
+            if sep == ']' { at += 1; return true }
+            return false
+        }
+    }
+    if c == '-' || is_digit(c) {
+        return j_fast_scan_num(b, mut at) != 0
+    }
+    if c == 't' {
+        if at + 4 <= b.len && b[at + 1] == 'r' && b[at + 2] == 'u' && b[at + 3] == 'e' { at += 4; return true }
+        return false
+    }
+    if c == 'f' {
+        if at + 5 <= b.len && b[at + 1] == 'a' && b[at + 2] == 'l' && b[at + 3] == 's' && b[at + 4] == 'e' { at += 5; return true }
+        return false
+    }
+    if c == 'n' {
+        if at + 4 <= b.len && b[at + 1] == 'u' && b[at + 2] == 'l' && b[at + 3] == 'l' { at += 4; return true }
+        return false
+    }
+    false
+}
+
+/// Descend along the active path while strictly validating every skipped sibling
+/// in `Validate` mode, or returning once the path resolves in `FindOnly` mode.
+priv fn j_fast_walk(b: [u8], path: [u8], steps: [JFastStep; 16], nsteps: u64, step_idx: u64,
+               depth: u64, mode: JScanMode, mut at: u64, mut matched: JFastMatch) -> bool {
+    let validate: bool = mode is .Validate
+    let ws: bool = true
+    if depth >= 256 || at >= b.len { return false }
+    if step_idx == nsteps {
+        let start: u64 = at
+        let c: u8 = b[at]
+        if c == '"' {
+            let esc: bool = false
+            let end: u64 = j_fast_skip_str(b, at, mut esc)
+            if end == std.u64.MAX { return false }
+            at = end
+            matched = JFastMatch { kind: J_TOK_STR, has_esc: esc, compact: true, start: start.to_u32(), end: at.to_u32() }
+        } else if c == '-' || is_digit(c) {
+            let nk: u8 = j_fast_scan_num(b, mut at)
+            if nk == 0 { return false }
+            matched = JFastMatch { kind: nk, has_esc: false, compact: true, start: start.to_u32(), end: at.to_u32() }
+        } else if c == 't' {
+            if at + 4 > b.len || b[at + 1] != 'r' || b[at + 2] != 'u' || b[at + 3] != 'e' { return false }
+            at += 4
+            matched = JFastMatch { kind: J_TOK_TRUE, has_esc: false, compact: true, start: start.to_u32(), end: at.to_u32() }
+        } else if c == 'f' {
+            if at + 5 > b.len || b[at + 1] != 'a' || b[at + 2] != 'l' || b[at + 3] != 's' || b[at + 4] != 'e' { return false }
+            at += 5
+            matched = JFastMatch { kind: J_TOK_FALSE, has_esc: false, compact: true, start: start.to_u32(), end: at.to_u32() }
+        } else if c == 'n' {
+            if at + 4 > b.len || b[at + 1] != 'u' || b[at + 2] != 'l' || b[at + 3] != 'l' { return false }
+            at += 4
+            matched = JFastMatch { kind: J_TOK_NULL, has_esc: false, compact: true, start: start.to_u32(), end: at.to_u32() }
+        } else if c == '{' || c == '[' {
+            let sub_compact: bool = true
+            if !j_fast_skip_val(b, mut at, depth, mut sub_compact) { return false }
+            matched = JFastMatch { kind: J_TOK_CONTAINER, has_esc: false, compact: sub_compact, start: start.to_u32(), end: at.to_u32() }
+        } else {
+            return false
+        }
+        return true
+    }
+    let step: JFastStep = steps[step_idx]
+    let c: u8 = b[at]
+    if c == '{' && step.kind == J_STEP_KEY {
+        at += 1
+        j_fast_skip_ws(b, mut at, mut ws)
+        if at < b.len && b[at] == '}' {
+            at += 1
+            return true
+        }
+        let target: [u8] = path[step.off.to_u64()..(step.off.to_u64() + step.len.to_u64())]
+        let hit: bool = false
+        loop {
+            j_fast_skip_ws(b, mut at, mut ws)
+            if at >= b.len || b[at] != '"' { return false }
+            let kstart: u64 = at + 1
+            let kesc: bool = false
+            let kend: u64 = j_fast_skip_str(b, at, mut kesc)
+            if kend == std.u64.MAX { return false }
+            let is_match: bool = false
+            if !hit {
+                if kesc { return false }
+                let klen: u64 = kend - 1 - kstart
+                if klen == target.len && b[kstart..(kend - 1)].eq(target) {
+                    is_match = true
+                    hit = true
+                }
+            }
+            at = kend
+            j_fast_skip_ws(b, mut at, mut ws)
+            if at >= b.len || b[at] != ':' { return false }
+            at += 1
+            j_fast_skip_ws(b, mut at, mut ws)
+            if is_match {
+                if !j_fast_walk(b, path, steps, nsteps, step_idx + 1, depth + 1, mode, mut at, mut matched) { return false }
+                if !validate { return true }
+            } else {
+                if !j_fast_skip_val(b, mut at, depth + 1, mut ws) { return false }
+            }
+            j_fast_skip_ws(b, mut at, mut ws)
+            if at >= b.len { return false }
+            let sep: u8 = b[at]
+            if sep == ',' { at += 1; continue }
+            if sep == '}' {
+                at += 1
+                return true
+            }
+            return false
+        }
+    }
+    if c == '[' && step.kind == J_STEP_INDEX {
+        at += 1
+        j_fast_skip_ws(b, mut at, mut ws)
+        if at < b.len && b[at] == ']' {
+            at += 1
+            return true
+        }
+        let idx: u64 = 0
+        loop {
+            j_fast_skip_ws(b, mut at, mut ws)
+            if idx == step.index {
+                if !j_fast_walk(b, path, steps, nsteps, step_idx + 1, depth + 1, mode, mut at, mut matched) { return false }
+                if !validate { return true }
+            } else {
+                if !j_fast_skip_val(b, mut at, depth + 1, mut ws) { return false }
+            }
+            idx += 1
+            j_fast_skip_ws(b, mut at, mut ws)
+            if at >= b.len { return false }
+            let sep: u8 = b[at]
+            if sep == ',' { at += 1; continue }
+            if sep == ']' {
+                at += 1
+                return true
+            }
+            return false
+        }
+    }
+    if !validate { return true }
+    j_fast_skip_val(b, mut at, depth, mut ws)
+}
+
+priv fn j_fast_scan(b: [u8], path: [u8], steps: [JFastStep; 16], nsteps: u64, mode: JScanMode, mut matched: JFastMatch) -> bool {
+    let at: u64 = 0
+    let ws: bool = true
+    j_fast_skip_ws(b, mut at, mut ws)
+    if !j_fast_walk(b, path, steps, nsteps, 0, 0, mode, mut at, mut matched) { return false }
+    if mode is .FindOnly { return true }
+    j_fast_skip_ws(b, mut at, mut ws)
+    at == b.len
+}
+
+/// Parse a simple JSON path into `out` without allocating. Returns the step
+/// count (`0..=16`), or `-1` to fall back to `j_parse_path`.
+priv fn j_parse_fast_path(s: [u8], mut out: [JFastStep; 16]) -> i64 {
+    if s.len == 0 || s[0] != '$' { return -1 }
+    let count: u64 = 0
+    let i: u64 = 1
+    while i < s.len {
+        if count >= J_FAST_MAX_STEPS { return -1 }
+        let c: u8 = s[i]
+        if c == '.' {
+            i += 1
+            if i >= s.len { return -1 }
+            if s[i] == '"' {
+                let start: u64 = i + 1
+                let j: u64 = start
+                while j < s.len && s[j] != '"' {
+                    let ch: u8 = s[j]
+                    if ch == '\\' || ch < 0x20u8 { return -1 }
+                    j += 1
+                }
+                if j >= s.len { return -1 }
+                out[count] = JFastStep { kind: J_STEP_KEY, off: start.to_u32(), len: (j - start).to_u32(), index: 0 }
+                count += 1
+                i = j + 1
+            } else {
+                let start: u64 = i
+                while i < s.len && s[i] != '.' && s[i] != '[' { i += 1 }
+                if i == start { return -1 }
+                out[count] = JFastStep { kind: J_STEP_KEY, off: start.to_u32(), len: (i - start).to_u32(), index: 0 }
+                count += 1
+            }
+        } else if c == '[' {
+            i += 1
+            if i >= s.len || !is_digit(s[i]) { return -1 }
+            let n: u64 = 0
+            while i < s.len && is_digit(s[i]) {
+                let d: u64 = (s[i] - '0').to_u64()
+                if n > (MAX_BUFFERED_RECORD - d) / 10 { return -1 }
+                n = n * 10 + d
+                i += 1
+            }
+            if i >= s.len || s[i] != ']' { return -1 }
+            out[count] = JFastStep { kind: J_STEP_INDEX, off: 0, len: 0, index: n }
+            count += 1
+            i += 1
+        } else {
+            return -1
+        }
+    }
+    count.to_i64()
+}
+
+/// Copy an already-validated strict RFC 8259 slice into `out`, stripping
+/// structural whitespace outside strings while preserving escapes and numbers.
+priv fn j_fast_compact_push(b: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if b.len > MAX_BUFFERED_RECORD || out.len() > MAX_BUFFERED_RECORD - b.len {
+        fail Error.ResourceLimit
+    }
+    out.reserve(b.len)
+    let i: u64 = 0
+    while i < b.len {
+        let c: u8 = b[i]
+        if j_is_ws(c) {
+            i += 1
+        } else if c == '"' {
+            let s: u64 = i
+            i += 1
+            while i < b.len {
+                let ch: u8 = b[i]
+                if ch == '"' { i += 1; break }
+                if ch == '\\' { i += 2 } else { i += 1 }
+            }
+            out.push_bytes(b[s..i])
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+}
+
+priv fn j_fast_emit_raw(x: Val, start: u64, end: u64, compact: bool, emit: JEmitKind, row: RowView, q: Query, mut tmp: std.bytes.Bytes) -> Option<Val> fails { Error } {
+    let as_json: bool = emit is .Json
+    let len: u64 = end - start
+    if compact {
+        if as_json {
+            match x {
+                .Text { off, .. } => return .Some(computed_json(row.payload[(off.to_u64() + start)..(off.to_u64() + end)], mut tmp)?),
+                .LitText { off, .. } => return .Some(computed_json(q.lits.view_of()[(off.to_u64() + start)..(off.to_u64() + end)], mut tmp)?),
+                .AggText { off, .. } | .JsonText { off, .. } => return .Some(Val.JsonText { off: off + start.to_u32(), len: len.to_u32() }),
+                _ => return .Some(Val.Null),
+            }
+        }
+        match x {
+            .Text { off, .. } => return .Some(Val.Text { off: off + start.to_u32(), len: len.to_u32() }),
+            .LitText { off, .. } => return .Some(Val.LitText { off: off + start.to_u32(), len: len.to_u32() }),
+            .AggText { off, .. } | .JsonText { off, .. } => return .Some(Val.AggText { off: off + start.to_u32(), len: len.to_u32() }),
+            _ => return .Some(Val.Null),
+        }
+    }
+    match x {
+        .Text { off, .. } => {
+            if len > MAX_BUFFERED_RECORD || tmp.len() > MAX_BUFFERED_RECORD - len { return .None }
+            let mark: u64 = tmp.len()
+            j_fast_compact_push(row.payload[(off.to_u64() + start)..(off.to_u64() + end)], mut tmp)?
+            let out_len: u32 = (tmp.len() - mark).to_u32()
+            .Some(if as_json { Val.JsonText { off: mark.to_u32(), len: out_len } } else { Val.AggText { off: mark.to_u32(), len: out_len } })
+        }
+        .LitText { off, .. } => {
+            if len > MAX_BUFFERED_RECORD || tmp.len() > MAX_BUFFERED_RECORD - len { return .None }
+            let mark: u64 = tmp.len()
+            j_fast_compact_push(q.lits.view_of()[(off.to_u64() + start)..(off.to_u64() + end)], mut tmp)?
+            let out_len: u32 = (tmp.len() - mark).to_u32()
+            .Some(if as_json { Val.JsonText { off: mark.to_u32(), len: out_len } } else { Val.AggText { off: mark.to_u32(), len: out_len } })
+        }
+        .AggText { off, .. } | .JsonText { off, .. } => {
+            if len > MAX_BUFFERED_RECORD { return .None }
+            let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+            j_fast_compact_push(tmp.view_range(off.to_u64() + start, off.to_u64() + end), mut scratch)?
+            .Some(if as_json { computed_json(scratch.view_of(), mut tmp)? } else { computed(scratch.view_of(), true, mut tmp)? })
+        }
+        _ => .Some(Val.Null),
+    }
+}
+
+priv fn j_fast_parse_int(b: [u8]) -> Val {
+    let neg: bool = b[0] == '-'
+    let i: u64 = if neg { 1 } else { 0 }
+    if b.len - i <= 18 {
+        let n: i64 = 0
+        while i < b.len {
+            n = n * 10 + (b[i] - '0').to_i64()
+            i += 1
+        }
+        return Val.Int(if neg { -n } else { n })
+    }
+    j_parse_number_val(b)
+}
+
+/// Mode: 0 = `->` (raw JSON), 1 = `json_extract` (SQL scalar, JsonText container), 2 = `->>` (plain SQL).
+priv fn j_fast_decode(x: Val, m: JFastMatch, row: RowView, q: Query, mode: u8, mut tmp: std.bytes.Bytes) -> Option<Val> fails { Error } {
+    if m.kind == J_TOK_NONE { return .Some(Val.Null) }
+    let start: u64 = m.start.to_u64()
+    let end: u64 = m.end.to_u64()
+    if mode == 0 {
+        return j_fast_emit_raw(x, start, end, m.compact, .Json, row, q, mut tmp)?
+    }
+    if m.kind == J_TOK_NULL { return .Some(Val.Null) }
+    if m.kind == J_TOK_TRUE { return .Some(Val.Int(1)) }
+    if m.kind == J_TOK_FALSE { return .Some(Val.Int(0)) }
+    if m.kind == J_TOK_INT {
+        let src: [u8] = val_bytes(x, row.buf(q, tmp))
+        return .Some(j_fast_parse_int(src[start..end]))
+    }
+    if m.kind == J_TOK_REAL {
+        let src: [u8] = val_bytes(x, row.buf(q, tmp))
+        return .Some(j_parse_number_val(src[start..end]))
+    }
+    if m.kind == J_TOK_STR {
+        if !m.has_esc {
+            return j_fast_emit_raw(x, start + 1, end - 1, true, .Plain, row, q, mut tmp)?
+        }
+        let dec: Vec<u8> = j_decode_string(val_bytes(x, row.buf(q, tmp))[start..end], false)
+        return .Some(computed(dec.view_of(), true, mut tmp)?)
+    }
+    j_fast_emit_raw(x, start, end, m.compact, if mode == 1 { .Json } else { .Plain }, row, q, mut tmp)?
+}
+
+/// True only when reading `e` against `row` cannot invoke a virtual generated
+/// column, append to `tmp`, or fail on column metadata.
+priv fn j_arg_is_pure(q: Query, row: RowView, e: ExprId) -> bool {
+    match q.exprs[e.raw].kind {
+        .Lit(_) | .Rowid => true,
+        .Col(ci) => {
+            if row.missing || ci == ROWID_COL || is_rowid_col(row.table, ci) { return true }
+            if ci.to_u64() >= row.table.cols.len { return false }
+            if row.values.len > 0 { return ci.to_u64() < row.values.len }
+            let col: ColSpec = row.table.cols[ci]
+            if col.generated_virtual || col.slot < 0 { return false }
+            let slot: u64 = col.slot.to_u64()
+            if slot >= row.types.len { return !(col.dflt is .Unsupported) }
+            slot < row.offsets.len
+        }
+        _ => false,
+    }
+}
+
+priv fn j_try_fast_extract(q: Query, row: RowView, x: Val, args: [ExprId], mut tmp: std.bytes.Bytes) -> Option<Val> fails { Error } {
+    if !is_text(x) || args.len < 2 { return .None }
+    let doc_len: u64 = val_bytes(x, row.buf(q, tmp)).len
+    if doc_len == 0 || doc_len > J_FAST_MAX_DOC { return .None }
+    let tmp_mark: u64 = tmp.len()
+    let npaths: u64 = args.len - 1
+    if npaths == 1 {
+        if !j_arg_is_pure(q, row, args[1]) { return .None }
+        let pv: Val = try { arg_at(q, row, args, 1, mut tmp)? } catch {
+            Error.Corrupt | Error.Unsupported => { tmp.truncate(tmp_mark); return .None }
+            e => fail e
+        }
+        if pv is .Null || !is_text(pv) { tmp.truncate(tmp_mark); return .None }
+        let steps: [JFastStep; 16] = [JFastStep {}; 16]
+        let matched: JFastMatch = JFastMatch {}
+        let ok: bool = false
+        let buf: Buf = row.buf(q, tmp)
+        let ps: [u8] = until_nul(val_bytes(pv, buf))
+        let nsteps: i64 = j_parse_fast_path(ps, mut steps)
+        if nsteps >= 0 {
+            ok = j_fast_scan(val_bytes(x, buf), ps, steps, nsteps.to_u64(), .Validate, mut matched)
+        }
+        if !ok { tmp.truncate(tmp_mark); return .None }
+        match j_fast_decode(x, matched, row, q, 1, mut tmp)? {
+            .Some(v) => return .Some(v),
+            .None => { tmp.truncate(tmp_mark); return .None }
+        }
+    }
+    if npaths > J_FAST_MAX_PATHS { return .None }
+    let base: u64 = match x {
+        .Text { off, .. } => off.to_u64(),
+        .LitText { off, .. } => off.to_u64(),
+        _ => return .None,
+    }
+    let pvals: [Val; 8] = [Val.Null; 8]
+    for k in 0..npaths {
+        if !j_arg_is_pure(q, row, args[k + 1]) { tmp.truncate(tmp_mark); return .None }
+        let pv: Val = try { arg_at(q, row, args, k + 1, mut tmp)? } catch {
+            Error.Corrupt | Error.Unsupported => { tmp.truncate(tmp_mark); return .None }
+            e => fail e
+        }
+        if pv is .Null || !is_text(pv) { tmp.truncate(tmp_mark); return .None }
+        pvals[k] = pv
+    }
+    let matches: [JFastMatch; 8] = [JFastMatch {}; 8]
+    let steps: [JFastStep; 16] = [JFastStep {}; 16]
+    let buf: Buf = row.buf(q, tmp)
+    let src: [u8] = val_bytes(x, buf)
+    for k in 0..npaths {
+        let ps: [u8] = until_nul(val_bytes(pvals[k], buf))
+        let nsteps: i64 = j_parse_fast_path(ps, mut steps)
+        if nsteps < 0 { tmp.truncate(tmp_mark); return .None }
+        let m: JFastMatch = JFastMatch {}
+        if !j_fast_scan(src, ps, steps, nsteps.to_u64(), if k == 0 { .Validate } else { .FindOnly }, mut m) {
+            tmp.truncate(tmp_mark)
+            return .None
+        }
+        matches[k] = m
+    }
+    let from_row: bool = x is .Text { .. }
+    let mark: u64 = tmp.len()
+    let total: u64 = 2
+    for k in 0..npaths {
+        if k > 0 { total += 1 }
+        let add: u64 = if matches[k].kind == J_TOK_NONE { 4 } else { (matches[k].end - matches[k].start).to_u64() }
+        if add > MAX_BUFFERED_RECORD || total > MAX_BUFFERED_RECORD - add { tmp.truncate(tmp_mark); return .None }
+        total += add
+    }
+    if mark > MAX_BUFFERED_RECORD - total { tmp.truncate(tmp_mark); return .None }
+    tmp.reserve(total)
+    tmp.push_byte('[')
+    for k in 0..npaths {
+        if k > 0 { tmp.push_byte(',') }
+        let m: JFastMatch = matches[k]
+        if m.kind == J_TOK_NONE {
+            tmp.push_str("null")
+        } else {
+            let lo: u64 = base + m.start.to_u64()
+            let hi: u64 = base + m.end.to_u64()
+            let slice: [u8] = if from_row { row.payload[lo..hi] } else { q.lits.view_of()[lo..hi] }
+            if m.compact { tmp.push_bytes(slice) } else { j_fast_compact_push(slice, mut tmp)? }
+        }
+    }
+    tmp.push_byte(']')
+    .Some(Val.JsonText { off: mark.to_u32(), len: (tmp.len() - mark).to_u32() })
+}
+
+priv fn j_try_fast_arrow(q: Query, row: RowView, op: u8, a: Val, b: Val, mut tmp: std.bytes.Bytes) -> Option<Val> fails { Error } {
+    if !is_text(a) { return .None }
+    let buf: Buf = row.buf(q, tmp)
+    let src: [u8] = val_bytes(a, buf)
+    if src.len == 0 || src.len > J_FAST_MAX_DOC { return .None }
+    let steps: [JFastStep; 16] = [JFastStep {}; 16]
+    let nsteps: u64 = 0
+    let path_slice: [u8] = b""
+    if b is .Int(i) {
+        if i < 0 { return .None }
+        steps[0] = JFastStep { kind: J_STEP_INDEX, off: 0, len: 0, index: i.to_u64() }
+        nsteps = 1
+    } else if is_text(b) {
+        let kb: [u8] = val_bytes(b, buf)
+        if kb.len == 0 { return .None }
+        if kb[0] == '$' {
+            path_slice = until_nul(kb)
+            let ns: i64 = j_parse_fast_path(path_slice, mut steps)
+            if ns < 0 { return .None }
+            nsteps = ns.to_u64()
+        } else if kb[0] == '[' {
+            return .None
+        } else {
+            for k in 0..kb.len {
+                let c: u8 = kb[k]
+                if c == '\\' || c == '"' || c == 0u8 { return .None }
+            }
+            path_slice = kb
+            steps[0] = JFastStep { kind: J_STEP_KEY, off: 0, len: kb.len.to_u32(), index: 0 }
+            nsteps = 1
+        }
+    } else {
+        return .None
+    }
+    let matched: JFastMatch = JFastMatch {}
+    if !j_fast_scan(src, path_slice, steps, nsteps, .Validate, mut matched) { return .None }
+    let mode: u8 = if op == OP_ARROW2 { 2 } else { 0 }
+    j_fast_decode(a, matched, row, q, mode, mut tmp)?
+}
+
+priv fn j_node_val(doc: JDoc, id: u64, as_json: bool, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    match doc.nodes[id].kind {
+        .Null => Val.Null,
+        .True => Val.Int(1),
+        .False => Val.Int(0),
+        .RawNumber(b) => j_node_number(b.view_of(), mut tmp),
+        .RawString(raw) => {
+            let dec: Vec<u8> = j_decode_string(raw.view_of(), false)
+            computed(dec.view_of(), true, mut tmp)?
+        }
+        .Array(_) | .Object(_) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            j_write(doc, id, mut out)?
+            if as_json { computed_json(out.view_of(), mut tmp)? } else { computed(out.view_of(), true, mut tmp)? }
+        }
+    }
+}
+
+priv fn j_node_sql(doc: JDoc, id: u64, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    j_node_val(doc, id, true, mut tmp)?
+}
+
+priv fn j_node_plain(doc: JDoc, id: u64, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    j_node_val(doc, id, false, mut tmp)?
+}
+
+priv fn j_node_measure(doc: JDoc, id: u64, depth: u64) -> u64 fails { Error } {
+    if depth >= 256 { fail Error.ResourceLimit }
+    if id >= doc.nodes.len() { fail Error.Corrupt }
+    match doc.nodes[id].kind {
+        .Null => 4, .True => 4, .False => 5,
+        .RawNumber(b) => b.len(),
+        .RawString(b) => b.len(),
+        .Array(items) => {
+            let n: u64 = 2
+            for item in items {
+                let c = j_node_measure(doc, item, depth + 1)?
+                if c > MAX_BUFFERED_RECORD || n > MAX_BUFFERED_RECORD - c { fail Error.ResourceLimit }
+                n += c + 1
+            }
+            n
+        }
+        .Object(members) => {
+            let n: u64 = 2
+            for m in members {
+                let k = m.key_raw.len()
+                let c = j_node_measure(doc, m.val, depth + 1)?
+                let add = k + c + 2
+                if add > MAX_BUFFERED_RECORD || n > MAX_BUFFERED_RECORD - add { fail Error.ResourceLimit }
+                n += add
+            }
+            n
+        }
+    }
+}
+
+priv fn j_encode_bounded(s: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if out.len() > MAX_BUFFERED_RECORD - 2 { fail Error.ResourceLimit }
+    let need = j_encoded_len(s)?
+    if need > MAX_BUFFERED_RECORD - out.len() { fail Error.ResourceLimit }
+    std.json.push_str_bytes(mut out, s)
+}
+
+@derive(Copy, Eq)
+priv enum JInfSpell { Long, Short }

@@ -1,0 +1,1014 @@
+/// `bsqlite` catalog root lookup, key-prefix fast helpers, and `read_catalog`.
+namespace bsqlite;
+
+priv fn catalog_root(p: Pager, n: u32) -> PageId fails { Error } {
+    if n < 2 { fail Error.Corrupt }
+    page_id(p.pool.geometry, n.to_u64(), page_count(p))?
+}
+
+/// Build in schema order, keying internal lookup maps with `hash_key`. An
+/// IndexId addresses Schema.indexes, not the ordinal of that tree during a
+/// table-grouped proof.
+priv fn writer_catalog_with_key(p: Pager, rows: [Vec<OwnedVal>], hash_key: std.crypto.SipKey) -> Catalog fails { Error } {
+    let defs: Vec<WriteDef> = []
+    let fts: Vec<FtsTable> = []
+    let indexes = bind_catalog_with_key(rows, header(p).schema_format, mut defs, mut fts, hash_key)?
+    let trees: Vec<TreeSpec> = [schema_tree()]
+    let rules: Vec<Rules> = []
+    let group_idx: bool = defs.len() >= ADMIT_INDEX_MIN && indexes.len() >= ADMIT_INDEX_MIN
+    let (idx_head, idx_next): (Vec<u64>, Vec<u64>) = if group_idx { admit_group_indexes_by_table_with_key(defs.view_of(), indexes.view_of(), hash_key) } else { ([], []) }
+    for ti in 0..defs.len() {
+        let t = defs[ti].table
+        let primary = TreeId { raw: trees.len().to_u32() }
+        trees.push(primary_spec(t, defs[ti].primary, TableId { raw: ti.to_u32() }, primary, catalog_root(p, t.root)?)?)
+        let secondaries: Vec<TreeId> = []
+        if group_idx {
+            let ii: u64 = idx_head[ti]
+            while ii != ADMIT_NONE {
+                writer_attach_index(p, defs[ti], mut indexes, ii, mut trees, mut secondaries)?
+                ii = idx_next[ii]
+            }
+        } else {
+            for ii in 0..indexes.len() {
+                if !name_eq(indexes[ii].table, t.name) { continue }
+                writer_attach_index(p, defs[ti], mut indexes, ii, mut trees, mut secondaries)?
+            }
+        }
+        rules.push(Rules { primary, secondaries, required: [], checks: [] })
+    }
+    let tables: Vec<Table> = []
+    let retained = 0u64
+    for def in move defs {
+        let WriteDef { table, required, strict, checks, primary, primary_index, has_references, .. } = move def
+        if table.without_rowid { table.cluster = .Some(ClusterKey { terms: primary, number: primary_index }) }
+        let i = tables.len()
+        rules[i].primary_index = primary_index
+        rules[i].has_references = has_references
+        rules[i].required = move required
+        rules[i].strict = move strict
+        rules[i].checks = ss_check_exprs(table, checks.view_of(), mut retained)?
+        tables.push(move table)
+    }
+    let schema = Schema { tables, indexes, views: [], fts, hash_key }
+    for ft in schema.fts { fts_validate_shadows(schema, ft)? }
+    for row in rows {
+        if !name_eq(text_field(row, 0)?, "view") { continue }
+        let name = text_field(row, 1)?
+        if row.len() != 5 || !(row[3] is .Int(0)) || !name_eq(name, text_field(row, 2)?) ||
+            schema.table_index(name) is .Some || schema.view_index(name) is .Some || schema.fts_index(name) is .Some { fail Error.Corrupt }
+        for ix in schema.indexes { if name_eq(ix.name, name) { fail Error.Corrupt } }
+        let sql = text_field(row, 4)?
+        let view = try { bind_view(sql)? } catch { e => fail catalog_error(e) }
+        if !name_eq(name, view.name) { fail Error.Corrupt }
+        schema.views.push(move view)
+    }
+    Catalog { epoch: p.schema_epoch, schema, trees, tables: rules }
+}
+
+/// Build in schema order. Delegates to `writer_catalog_with_key` with the all-zero `SipKey`.
+priv fn writer_catalog(p: Pager, rows: [Vec<OwnedVal>]) -> Catalog fails { Error } {
+    writer_catalog_with_key(p, rows, default_hash_key())?
+}
+
+/// Same as `physical_catalog`, threading `hash_key` into `writer_catalog_with_key`
+/// (`physical_catalog` in `catalog.blood` delegates here with `default_hash_key()`).
+priv fn physical_catalog_with_key(p: Pager, rows: [Vec<OwnedVal>], ids: [i64], hash_key: std.crypto.SipKey) -> Catalog fails { Error } {
+    if rows.len != ids.len { fail Error.Corrupt }
+    let cat = writer_catalog_with_key(p, rows, hash_key)?
+    let objects = SqlObjects { order: [] }
+    let counts: [u64; 5] = [0, 0, 0, 0, 0]
+    for i in 0..ids.len {
+        if (i > 0 && ids[i - 1] >= ids[i]) || rows[i].len() != 5 { fail Error.Corrupt }
+        let kind = text_field(rows[i], 0)?
+        let is_virt = name_eq(kind, "table") && (rows[i][3] is .Int(0)) &&
+            (rows[i][4] is .Text) && starts_create_virtual(text_field(rows[i], 4)?)
+        let slot = catalog_slot(mut counts, kind, is_virt)?
+        objects.order.push(CatalogEntry { id: ObjectRef { rowid: ids[i] }, slot })
+    }
+    validate_objects(cat, counts)?
+    objects.references = catalog_references(cat)?
+    cat.objects = .Some(move objects)
+    if counts[3] > 0 {
+        let triggers = catalog_triggers(cat, rows)?
+        if triggers.len() != counts[3] { fail Error.Corrupt }
+        let held = move cat.objects
+        cat.objects = .None
+        let .Some(next) = move held else { fail Error.Corrupt }
+        next.triggers = move triggers
+        cat.objects = .Some(move next)
+    }
+    fts_validate_write_catalog(cat)?
+    cat
+}
+
+priv fn prove_free(mut p: Pager, mut a: Admission) needs { std.sys.Fs } fails { Error } {
+    let h = p.snap.head.header
+    let remaining = h.freelist_pages.to_u64()
+    if remaining >= page_count(p) { fail Error.Corrupt }
+    let trunk = h.freelist_trunk
+    let leaves: Vec<PageId> = []
+    while trunk != 0 {
+        if remaining == 0 { fail Error.Corrupt }
+        let id = PageId { raw: trunk }
+        prove_edge(mut p, mut a, id, .Trunk)?
+        let hit = proof_page(mut p, id)?
+        let page = proof_view(p, hit)?[0..p.pool.geometry.usable]
+        trunk = be32(page, 0)?
+        let count = be32(page, 4)?.to_u64()
+        if count >= remaining || count > page.len / 4 - 2 { fail Error.Corrupt }
+        remaining -= count + 1
+        leaves.clear()
+        for i in 0..count { leaves.push(PageId { raw: be32(page, 8 + 4 * i)? }) }
+        for leaf in leaves { prove_edge(mut p, mut a, leaf, .Free)? }
+    }
+    if remaining != 0 { fail Error.Corrupt }
+}
+
+/// Header-and-lease-only writer admission for caller-vouched local databases.
+/// Rejects non-snapshot/wrong-lease/live-edit states with `Error.Corrupt` and
+/// `largest_root != 0`, `incremental != 0`, or `write_version != read_version`
+/// with `Error.Unsupported`, then verifies the lease and seals `p.proof`
+/// without walking every B-tree and freelist page. Callers still load and
+/// validate the catalog via `ss_writer_catalog`. Never call on untrusted files;
+/// run `PRAGMA integrity_check` to verify on-disk integrity.
+priv fn admit_writer_trusted(mut p: Pager, mut facts: Evidence) needs { std.sys.Fs } fails { Error } {
+    if !(p.proof is .Needed) || !(p.phase is .Snapshot) || !writer_access(p.lease.access) ||
+        p.edits.live is .Some || p.edits.heads.count != 0 { fail Error.Corrupt }
+    p.observed.admissions += 1
+    facts = empty_evidence()
+    let head = p.snap.head
+    if head.rest.largest_root != 0 || head.rest.incremental != 0 ||
+        head.header.write_version != head.header.read_version { fail Error.Unsupported }
+    check_lease(p)?
+    facts.trusted = true
+    p.io.proof_run = .None
+    p.proof = .Closed(p.lease.id, p.snap.id)
+    p.observed.closed += 1
+}
+
+/// Same as `admit_writer`, seeding internal schema maps with `hash_key`.
+priv fn admit_writer_with_key(mut p: Pager, mut facts: Evidence, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
+    if !(p.proof is .Needed) || !(p.phase is .Snapshot) || !writer_access(p.lease.access) ||
+        p.edits.live is .Some || p.edits.heads.count != 0 { fail Error.Corrupt }
+    p.observed.admissions += 1
+    facts = empty_evidence()
+    let head = p.snap.head
+    if head.rest.largest_root != 0 || head.rest.incremental != 0 ||
+        head.header.write_version != head.header.read_version { fail Error.Unsupported }
+    p.io.proof_run = .None
+    p.proof = .Checking
+    let a = Admission { claims: Claims { count: 0 } }
+    try { admit_snapshot_with_key(mut p, mut a, mut facts, hash_key)? } catch {
+        e => {
+            p.io.proof_run = .None
+            p.proof = .Needed
+            // An I/O fault while unwinding private scratch makes this pager
+            // close-only. Preserve the error that actually stopped the walk.
+            try { finish_claims(mut p.work, mut a.claims)? } catch { _ => { p.phase = .Poisoned; fail e } }
+            fail e
+        }
+    }
+}
+
+priv fn admit_writer(mut p: Pager, mut facts: Evidence) -> Catalog needs { std.sys.Fs } fails { Error } {
+    admit_writer_with_key(mut p, mut facts, default_hash_key())?
+}
+
+priv fn admit_snapshot_with_key(mut p: Pager, mut a: Admission, mut facts: Evidence, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
+    let cat = {
+        let sink = admit_sink()
+        if !(p.snap.head.extent is .Virtual) { proof_walk(mut p, mut a, schema_tree(), mut sink)? }
+        p.observed.catalogs += 1
+        physical_catalog_with_key(p, sink.catalog, sink.rowids, hash_key)?
+    }
+    let classes: Vec<Classes> = []
+    for i in 0..cat.tables.len() {
+        let t = cat.schema.tables[i]
+        let rules = cat.tables[i]
+        let primary = cat.trees[rules.primary.raw]
+        let rows = primary_sink(primary, t, rules)?
+        proof_walk(mut p, mut a, primary, mut rows)?
+        finish_classes(TableId { raw: i.to_u32() }, move rows, mut classes)
+        for tree in rules.secondaries {
+            let spec = cat.trees[tree.raw]
+            let index = secondary_sink(spec, t, rules)
+            proof_walk(mut p, mut a, spec, mut index)?
+        }
+    }
+    prove_free(mut p, mut a)?
+    close_admission(mut p, mut a)?
+    facts.committed = move classes
+    facts.coverage = Vec.filled(cat.schema.indexes.len(), Coverage.Unknown)
+    cat
+}
+
+
+/// Compare two stored values under one term. Text and blob bytes come from
+/// their own payloads; the scalar classes never read either buffer.
+@inline
+priv fn admit_value_cmp(a: Val, left: [u8], b: Val, right: [u8], coll: Collation) -> Ordering {
+    if a is .Int(x) && b is .Int(y) { return x.cmp(y) }
+    let lbuf: Buf = Buf { row: left, lits: b"", agg: b"" }
+    let rbuf: Buf = Buf { row: right, lits: b"", agg: b"" }
+    if is_text(a) && is_text(b) {
+        return compare_text(val_bytes(a, lbuf), val_bytes(b, rbuf), coll)
+    }
+    if class_rank(a) == 3 && class_rank(b) == 3 {
+        return bytes_cmp(val_bytes(a, lbuf), val_bytes(b, rbuf))
+    }
+    sort_cmp(a, b, lbuf)
+}
+
+priv const KP_MAX_TERMS: u64 = 8
+priv const KP_MAX_FIELDS: u64 = 8
+priv const KP_LESS: i8 = -1
+priv const KP_EQ: i8 = 0
+priv const KP_GREATER: i8 = 1
+priv const KP_FALLBACK: i8 = 2
+
+/// Pre-decoded probe key for zero-copy record comparisons across a B-tree descent.
+/// Built without throwing so empty pages and malformed keys preserve `compare_split`'s
+/// exact validation order when `valid` is false.
+priv struct KeyProbe {
+    priv valid: bool,
+    priv terms: u8,
+    priv min_cols: u8,
+    priv desc_mask: u8,
+    priv seq: bool,
+    priv r_types: [u64; 8],
+    priv r_offs: [u32; 8],
+    priv r_ints: [i64; 8],
+    priv fields: [u8; 8],
+    priv colls: [u8; 8],
+}
+
+@inline
+priv fn kp_ord_i8(o: Ordering) -> i8 {
+    match o {
+        Ordering.Less => KP_LESS,
+        Ordering.Equal => KP_EQ,
+        Ordering.Greater => KP_GREATER,
+    }
+}
+
+@inline
+priv fn kp_i8_ord(o: i8) -> Ordering {
+    if o < 0 { Ordering.Less } else if o > 0 { Ordering.Greater } else { Ordering.Equal }
+}
+
+@inline
+priv fn kp_coll_tag(c: Collation) -> u8 {
+    match c { .Binary => 0u8, .NoCase => 1u8, .RTrim => 2u8, .Unknown => 0u8 }
+}
+
+/// On-disk byte width for serial `s`, or `std.u64.MAX` for reserved serials 10 and 11.
+@inline
+priv fn kp_serial_width(s: u64) -> u64 {
+    if s >= 12 { (s - 12) >> 1 }
+    else if s <= 4 { s }
+    else if s == 8 || s == 9 { 0 }
+    else if s == 6 || s == 7 { 8 }
+    else if s == 5 { 6 }
+    else { std.u64.MAX }
+}
+
+@inline
+priv fn kp_cmp_bytes(a: [u8], b: [u8]) -> i8 {
+    let n = if a.len < b.len { a.len } else { b.len }
+    if n >= 8 && n <= 16 {
+        let xa = std.bytes.load_u64_be(a, 0)
+        let xb = std.bytes.load_u64_be(b, 0)
+        if xa != xb { return if xa < xb { KP_LESS } else { KP_GREATER } }
+        let ta = std.bytes.load_u64_be(a, n - 8)
+        let tb = std.bytes.load_u64_be(b, n - 8)
+        if ta != tb { return if ta < tb { KP_LESS } else { KP_GREATER } }
+        return if a.len < b.len { KP_LESS } else if a.len > b.len { KP_GREATER } else { KP_EQ }
+    }
+    if n >= 32 { return kp_ord_i8(std.bytes.cmp(a, b)) }
+    let i = 0u64
+    while n - i >= 8 {
+        let xa = std.bytes.load_u64_be(a, i)
+        let xb = std.bytes.load_u64_be(b, i)
+        if xa != xb { return if xa < xb { KP_LESS } else { KP_GREATER } }
+        i += 8
+    }
+    if n - i >= 4 {
+        let xa = std.bytes.load_u32_be(a, i)
+        let xb = std.bytes.load_u32_be(b, i)
+        if xa != xb { return if xa < xb { KP_LESS } else { KP_GREATER } }
+        i += 4
+    }
+    while i < n {
+        let xa = a[i]
+        let xb = b[i]
+        if xa != xb { return if xa < xb { KP_LESS } else { KP_GREATER } }
+        i += 1
+    }
+    if a.len < b.len { KP_LESS } else if a.len > b.len { KP_GREATER } else { KP_EQ }
+}
+
+@inline
+priv fn kp_is_int(s: u64) -> bool { s != 0 && s <= 9 && s != 7 }
+
+@inline
+priv fn kp_is_text(s: u64) -> bool { s >= 13 && (s & 1) == 1 }
+
+/// Validate remaining 1-byte serials `start..hlen` inside `bytes[body..body + total]`.
+/// Returns `false` if any serial is multi-byte, reserved (10/11), or sizes mismatch `total`.
+@inline
+priv fn kp_tail_short(bytes: [u8], body: u64, hlen: u64, start: u64, used: u64, total: u64) -> bool {
+    let k = start
+    let acc = used
+    while k < hlen {
+        let sk = bytes[body + k]
+        if sk >= 0x80 || sk == 10 || sk == 11 { return false }
+        let wk = kp_serial_width(sk.to_u64())
+        if wk > total - acc { return false }
+        acc += wk
+        k += 1
+    }
+    acc == total
+}
+
+/// Validate remaining 1-byte serials when `hlen <= 4` using the branchless nibble table,
+/// falling back to `kp_tail_short` for wider records.
+@inline(always) @overflow(wrap)
+priv fn kp_tail_fast(bytes: [u8], body: u64, hlen: u64, used: u64, total: u64) -> bool {
+    if hlen < 2u64 || body > bytes.len() || hlen > bytes.len() - body || used > total || hlen > total {
+        return false
+    }
+    let rem = total - used
+    if hlen == 2u64 { return rem == 0u64 }
+    if hlen == 3u64 {
+        let s1 = bytes[body + 2u64]
+        if s1 >= 0x80 || s1 == 10 || s1 == 11 { return false }
+        let w1 = fast_serial_len(s1)
+        return w1 == rem
+    }
+    if hlen == 4u64 {
+        let s1 = bytes[body + 2u64]
+        let s2 = bytes[body + 3u64]
+        if (s1 | s2) >= 0x80 || s1 == 10 || s1 == 11 || s2 == 10 || s2 == 11 { return false }
+        let w1 = fast_serial_len(s1)
+        let w2 = fast_serial_len(s2)
+        return w1 <= rem && w2 == rem - w1
+    }
+    kp_tail_short(bytes, body, hlen, 2u64, used, total)
+}
+
+@derive(Copy)
+priv struct KpPage {
+    priv id_raw: u32,
+    priv lock_pg: u32,
+    priv first: u64,
+    priv content: u64,
+    priv count: u32,
+    priv max_local: u64,
+    priv branch: bool,
+    priv flags: u8,
+}
+
+@derive(Copy)
+priv struct KpTextKey {
+    priv rlen: u64,
+    priv is_4_7: bool,
+    priv is_8_16: bool,
+    priv r4_off: u64,
+    priv r4_64: u64,
+    priv r8_0: u64,
+    priv r8_off: u64,
+    priv r8_t: u64,
+    priv r_st: u64,
+}
+
+@derive(Copy)
+priv enum KpKey {
+    Text1([u8]),
+    Int1(i64),
+    TextInt2([u8], i64),
+    IntInt2(i64, i64),
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn kp_int_width(s: u64) -> u64 {
+    (0x0088_6432_10u64 >> (s << 2u64)) & 0xfu64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn kp_text_key(rk: [u8]) -> KpTextKey {
+    let rlen = rk.len()
+    let is_4_7 = rlen >= 4u64 && rlen < 8u64
+    let is_8_16 = rlen >= 8u64 && rlen <= 16u64
+    let r4_off = if is_4_7 { rlen - 4u64 } else { 0u64 }
+    let r4_64 = if is_4_7 {
+        (std.bytes.load_u32_be(rk, 0u64).to_u64() << 32u64) | std.bytes.load_u32_be(rk, r4_off).to_u64()
+    } else { 0u64 }
+    let r8_off = if is_8_16 { rlen - 8u64 } else { 0u64 }
+    KpTextKey {
+        rlen, is_4_7, is_8_16, r4_off, r4_64,
+        r8_0: if is_8_16 { std.bytes.load_u64_be(rk, 0u64) } else { 0u64 },
+        r8_off,
+        r8_t: if is_8_16 { std.bytes.load_u64_be(rk, r8_off) } else { 0u64 },
+        r_st: if rlen <= 57u64 { (rlen << 1u64) + 13u64 } else { 0u64 },
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn kp_leaf_text_voff(bytes: [u8], off: u64, content: u64, rlen: u64, r_st_sh: u32) -> u64 {
+    let u = bytes.len()
+    if off < content || off + 4u64 > u { return 0u64 }
+    let w = std.bytes.load_u32_le(bytes, off)
+    if (w & 0x00ff_8080u32) != r_st_sh { return 0u64 }
+    let total = (w & 0xffu32).to_u64()
+    let hlen = ((w >> 8u32) & 0xffu32).to_u64()
+    let s1 = (w >> 24u32).to_u8()
+    let end_k = hlen + rlen
+    if total > u - (off + 1u64) || hlen < 3u64 || hlen > 4u64 || end_k > total ||
+       s1 >= 0x80u8 || s1 == 10u8 || s1 == 11u8 { return 0u64 }
+    let rem = total - end_k
+    let w1 = fast_serial_len(s1)
+    let tail_ok = if hlen == 3u64 {
+        w1 == rem
+    } else {
+        let s2 = bytes[off + 4u64]
+        s2 < 0x80u8 && s2 != 10u8 && s2 != 11u8 && w1 + fast_serial_len(s2) == rem
+    }
+    if tail_ok { off + 1u64 + hlen } else { 0u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn kp_text_cmp(bytes: [u8], voff: u64, s0: u64, w0: u64, rk: [u8], tk: KpTextKey) -> (bool, bool) {
+    if tk.is_4_7 && s0 == tk.r_st {
+        let a64 = (std.bytes.load_u32_be(bytes, voff).to_u64() << 32u64) |
+            std.bytes.load_u32_be(bytes, voff + tk.r4_off).to_u64()
+        return (a64 == tk.r4_64, a64 < tk.r4_64)
+    }
+    if tk.is_8_16 && s0 == tk.r_st {
+        let xa = std.bytes.load_u64_be(bytes, voff)
+        if xa != tk.r8_0 { return (false, xa < tk.r8_0) }
+        let ta = std.bytes.load_u64_be(bytes, voff + tk.r8_off)
+        return (ta == tk.r8_t, ta < tk.r8_t)
+    }
+    let raw = kp_cmp_bytes(bytes[voff..(voff + w0)], rk)
+    (raw == KP_EQ, raw < 0i8)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn kp_tail_ok2(bytes: [u8], body: u64, hlen: u64, wsum: u64, total: u64) -> bool {
+    if hlen == 3u64 { wsum == total - hlen }
+    else { kp_tail_short(bytes, body, hlen, 3u64, hlen + wsum, total) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn kp_slot_search(bytes: [u8], pg: KpPage, key: KpKey,
+                       mut lo: u32, mut hi: u32, mut eq_slot: u32) -> bool {
+    let u = bytes.len()
+    if u > MAX_PAGE_SIZE || pg.count > 32768u32 || pg.content > u || pg.first > pg.content ||
+       (pg.count.to_u64() << 1u64) > pg.content - pg.first || hi > pg.count || lo > hi {
+        return false
+    }
+    let strict = (pg.flags & 1u8) != 0u8
+    let desc0 = (pg.flags & 2u8) != 0u8
+    let desc1 = (pg.flags & 4u8) != 0u8
+    let (has_text, rk, min_hlen): (bool, [u8], u64) = match key {
+        .Text1(r) => (true, r, 2u64),
+        .Int1(_) => (false, [], 2u64),
+        .TextInt2(r, _) => (true, r, 3u64),
+        .IntInt2(_, _) => (false, [], 3u64),
+    }
+    let tk = if has_text { kp_text_key(rk) } else { kp_text_key([]) }
+    let (l, h, eq) = (lo, hi, eq_slot)
+    if !pg.branch && pg.flags == 0u8 && pg.max_local >= 127u64 {
+        match key {
+            .Text1(_) => if tk.is_4_7 || tk.is_8_16 {
+                let sh = if tk.is_4_7 { (8u64 - tk.rlen) << 3u64 } else { 0u64 }
+                let r_mask = std.u64.MAX << sh
+                let r_key = (tk.r4_64 & 0xffff_ffff_0000_0000u64) | ((tk.r4_64 & 0xffff_ffffu64) << sh)
+                let r_st_sh = tk.r_st.to_u32() << 16u32
+                while l < h {
+                    let mid = l + ((h - l) >> 1u32)
+                    let off = std.bytes.load_u16_be(bytes, pg.first + (mid.to_u64() << 1u64)).to_u64()
+                    let voff = kp_leaf_text_voff(bytes, off, pg.content, tk.rlen, r_st_sh)
+                    if voff == 0u64 { break }
+                    let (is_eq, go_right) = if tk.is_4_7 {
+                        let a = if voff + 8u64 <= u {
+                            std.bytes.load_u64_be(bytes, voff) & r_mask
+                        } else {
+                            (std.bytes.load_u32_be(bytes, voff).to_u64() << 32u64) |
+                                (std.bytes.load_u32_be(bytes, voff + tk.r4_off).to_u64() << sh)
+                        }
+                        (a == r_key, a < r_key)
+                    } else {
+                        let xa = std.bytes.load_u64_be(bytes, voff)
+                        if xa != tk.r8_0 { (false, xa < tk.r8_0) } else {
+                            let ta = std.bytes.load_u64_be(bytes, voff + tk.r8_off)
+                            (ta == tk.r8_t, ta < tk.r8_t)
+                        }
+                    }
+                    eq = if is_eq { mid } else { eq }
+                    l = if go_right { mid + 1u32 } else { l }
+                    h = if go_right { h } else { mid }
+                }
+            }
+            .Int1(ri) => while l < h {
+                let mid = l + ((h - l) >> 1u32)
+                let off = std.bytes.load_u16_be(bytes, pg.first + (mid.to_u64() << 1u64)).to_u64()
+                if off < pg.content || off + 4u64 > u { break }
+                let w = std.bytes.load_u32_le(bytes, off)
+                if (w & 0x8080_ff80u32) != 0x0000_0300u32 { break }
+                let total = (w & 0xffu32).to_u64()
+                let s0 = (w >> 16u32) & 0xffu32
+                let s1 = (w >> 24u32).to_u8()
+                if s0 > 9u32 || ((0x37eu32 >> s0) & 1u32) == 0u32 || s1 == 10u8 || s1 == 11u8 { break }
+                let w0 = kp_int_width(s0.to_u64())
+                if 3u64 + w0 + fast_serial_len(s1) != total || total > u - (off + 1u64) { break }
+                let li = page_int_inline(bytes, off + 4u64, s0.to_u8(), w0)
+                let is_eq = li == ri
+                let go_right = li < ri
+                eq = if is_eq { mid } else { eq }
+                l = if go_right { mid + 1u32 } else { l }
+                h = if go_right { h } else { mid }
+            }
+            _ => ()
+        }
+    }
+    while l < h {
+        let mid = l + ((h - l) >> 1u32)
+        let off = std.bytes.load_u16_be(bytes, pg.first + (mid.to_u64() << 1u64)).to_u64()
+        if off < pg.content || off >= u || u - off < 4u64 { break }
+        let start = if pg.branch {
+            let ch = std.bytes.load_u32_be(bytes, off)
+            if ch <= 1u32 || ch == pg.id_raw || ch == pg.lock_pg || ch.to_u64() > MAX_DB_PAGES { break }
+            off + 4u64
+        } else { off }
+        let (total, body) = if start < u && bytes[start] < 0x80u8 {
+            (bytes[start].to_u64(), start + 1u64)
+        } else {
+            page_varint(bytes, start)
+        }
+        if body == 0u64 || body > u || total < min_hlen || total > pg.max_local || total > u - body { break }
+        let hlen = bytes[body].to_u64()
+        if hlen < min_hlen || hlen >= 0x80u64 || hlen > total { break }
+        let s0 = bytes[body + 1u64].to_u64()
+        let voff = body + hlen
+        let rem = total - hlen
+        let is_eq = false
+        let go_right = false
+        match key {
+            .Text1(_) => {
+                let w0 = if (tk.is_4_7 || tk.is_8_16) && s0 == tk.r_st { tk.rlen } else {
+                    if s0 >= 0x80u64 || !kp_is_text(s0) { break }
+                    (s0 - 13u64) >> 1u64
+                }
+                if w0 > rem || !kp_tail_fast(bytes, body, hlen, hlen + w0, total) { break }
+                let (ce, cl) = kp_text_cmp(bytes, voff, s0, w0, rk, tk)
+                is_eq = ce
+                go_right = if ce { strict } else { cl != desc0 }
+            }
+            .Int1(ri) => {
+                if !kp_is_int(s0) { break }
+                let w0 = kp_int_width(s0)
+                if w0 > rem || !kp_tail_fast(bytes, body, hlen, hlen + w0, total) { break }
+                let li = page_int_inline(bytes, voff, s0.to_u8(), w0)
+                is_eq = li == ri
+                go_right = if is_eq { strict } else { (li < ri) != desc0 }
+            }
+            .TextInt2(_, ri1) => {
+                let s1 = bytes[body + 2u64].to_u64()
+                if !kp_is_int(s1) { break }
+                let w1 = kp_int_width(s1)
+                let w0 = if (tk.is_4_7 || tk.is_8_16) && s0 == tk.r_st { tk.rlen } else {
+                    if s0 >= 0x80u64 || !kp_is_text(s0) { break }
+                    (s0 - 13u64) >> 1u64
+                }
+                if w0 > rem || w1 > rem - w0 || !kp_tail_ok2(bytes, body, hlen, w0 + w1, total) { break }
+                let (c0_eq, c0_lt) = kp_text_cmp(bytes, voff, s0, w0, rk, tk)
+                if !c0_eq {
+                    go_right = c0_lt != desc0
+                } else {
+                    let li = page_int_inline(bytes, voff + w0, s1.to_u8(), w1)
+                    is_eq = li == ri1
+                    go_right = if is_eq { strict } else { (li < ri1) != desc1 }
+                }
+            }
+            .IntInt2(ri0, ri1) => {
+                let s1 = bytes[body + 2u64].to_u64()
+                if !kp_is_int(s0) || !kp_is_int(s1) { break }
+                let w0 = kp_int_width(s0)
+                let w1 = kp_int_width(s1)
+                if w0 + w1 > rem || !kp_tail_ok2(bytes, body, hlen, w0 + w1, total) { break }
+                let li0 = page_int_inline(bytes, voff, s0.to_u8(), w0)
+                if li0 != ri0 {
+                    go_right = (li0 < ri0) != desc0
+                } else {
+                    let li1 = page_int_inline(bytes, voff + w0, s1.to_u8(), w1)
+                    is_eq = li1 == ri1
+                    go_right = if is_eq { strict } else { (li1 < ri1) != desc1 }
+                }
+            }
+        }
+        eq = if !go_right && is_eq { mid } else { eq }
+        l = if go_right { mid + 1u32 } else { l }
+        h = if go_right { h } else { mid }
+    }
+    lo = l; hi = h; eq_slot = eq
+    l == h
+}
+
+/// Fast local-cell binary search for single-term BINARY TEXT (1-byte header & serials).
+/// Returns `true` if the full range `[lo, hi)` resolved; `false` leaves `(lo, hi, eq_slot)`
+/// at the unresolved midpoint for the general zero-copy loop to handle.
+@overflow(wrap)
+priv fn kp_slot_text1(bytes: [u8], id_raw: u32, lock_pg: u32, first: u64, content: u64,
+                 count: u32, kind: SlotKind, max_local: u64,
+                 rk: [u8], flags: u8,
+                 mut lo: u32, mut hi: u32, mut eq_slot: u32) -> bool {
+    let pg = KpPage { id_raw, lock_pg, first, content, count, max_local, branch: kind is .Branch, flags }
+    kp_slot_search(bytes, pg, .Text1(rk), mut lo, mut hi, mut eq_slot)
+}
+
+/// Fast local-cell binary search for single-term INT (1-byte header & serials).
+@overflow(wrap)
+priv fn kp_slot_int1(bytes: [u8], id_raw: u32, lock_pg: u32, first: u64, content: u64,
+                count: u32, kind: SlotKind, max_local: u64,
+                ri: i64, flags: u8,
+                mut lo: u32, mut hi: u32, mut eq_slot: u32) -> bool {
+    let pg = KpPage { id_raw, lock_pg, first, content, count, max_local, branch: kind is .Branch, flags }
+    kp_slot_search(bytes, pg, .Int1(ri), mut lo, mut hi, mut eq_slot)
+}
+
+/// Fast local-cell binary search for 2-term `(TEXT BINARY, INT)` (1-byte header & serials).
+@overflow(wrap)
+priv fn kp_slot_text_int2(bytes: [u8], id_raw: u32, lock_pg: u32, first: u64, content: u64,
+                     count: u32, kind: SlotKind, max_local: u64,
+                     rk0: [u8], ri1: i64, flags: u8,
+                     mut lo: u32, mut hi: u32, mut eq_slot: u32) -> bool {
+    let pg = KpPage { id_raw, lock_pg, first, content, count, max_local, branch: kind is .Branch, flags }
+    kp_slot_search(bytes, pg, .TextInt2(rk0, ri1), mut lo, mut hi, mut eq_slot)
+}
+
+/// Fast local-cell binary search for 2-term `(INT, INT)` (1-byte header & serials).
+@overflow(wrap)
+priv fn kp_slot_int_int2(bytes: [u8], id_raw: u32, lock_pg: u32, first: u64, content: u64,
+                    count: u32, kind: SlotKind, max_local: u64,
+                    ri0: i64, ri1: i64, flags: u8,
+                    mut lo: u32, mut hi: u32, mut eq_slot: u32) -> bool {
+    let pg = KpPage { id_raw, lock_pg, first, content, count, max_local, branch: kind is .Branch, flags }
+    kp_slot_search(bytes, pg, .IntInt2(ri0, ri1), mut lo, mut hi, mut eq_slot)
+}
+@inline
+priv fn kp_cmp_text(a: [u8], b: [u8], coll: u8) -> i8 {
+    if coll == 0 { return kp_cmp_bytes(a, b) }
+    if coll == 2 { return kp_cmp_bytes(a[0..rtrim_len(a)], b[0..rtrim_len(b)]) }
+    kp_ord_i8(compare_text_slice(a, b, .NoCase))
+}
+
+priv fn kp_cmp_slow(left: [u8], lt: u64, lo: u64, right: [u8], rt: u64, ro: u64, coll: u8) -> i8 {
+    let .Ok(lv) = try val_from_serial(left, lt, lo) else { return KP_FALLBACK }
+    let .Ok(rv) = try val_from_serial(right, rt, ro) else { return KP_FALLBACK }
+    let c: Collation = if coll == 1 { .NoCase } else if coll == 2 { .RTrim } else { .Binary }
+    kp_ord_i8(admit_value_cmp(lv, left, rv, right, c))
+}
+
+@inline
+priv fn kp_cmp_term(left: [u8], lt: u64, lo: u64, right: [u8], rt: u64, ro: u64, ri: i64, coll: u8) -> i8 {
+    if lt >= 13 && rt >= 13 && ((lt & 1) == 1) && ((rt & 1) == 1) {
+        let lw = (lt - 13) >> 1
+        let rw = (rt - 13) >> 1
+        return kp_cmp_text(left[lo..lo + lw], right[ro..ro + rw], coll)
+    }
+    if lt != 0 && lt <= 9 && lt != 7 && rt != 0 && rt <= 9 && rt != 7 {
+        let li = page_int(left, lo, lt.to_u8())
+        return if li < ri { KP_LESS } else if li > ri { KP_GREATER } else { KP_EQ }
+    }
+    if lt == 0 && rt == 0 { return KP_EQ }
+    if lt >= 12 && rt >= 12 && ((lt & 1) == 0) && ((rt & 1) == 0) {
+        let lw = (lt - 12) >> 1
+        let rw = (rt - 12) >> 1
+        return kp_cmp_bytes(left[lo..lo + lw], right[ro..ro + rw])
+    }
+    kp_cmp_slow(left, lt, lo, right, rt, ro, coll)
+}
+
+/// Validate a complete record header and exact body length, storing the first 8 columns.
+/// Returns `std.u64.MAX` on malformed headers or reserved serials 10/11.
+@inline
+priv fn kp_scan_header(rec: [u8], mut types: [u64; 8], mut offs: [u32; 8]) -> u64 {
+    let n = rec.len
+    if n == 0 || n > 0xffff_ffff { return std.u64.MAX }
+    let b0 = rec[0]
+    let (hlen, first) = if b0 < 0x80 { (b0.to_u64(), 1u64) } else { page_varint(rec, 0) }
+    if first == 0 || hlen < first || hlen > n || hlen > 98_307 { return std.u64.MAX }
+    let hdr = rec[0..hlen]
+    let at = first
+    let body = hlen
+    let col = 0u64
+    while at < hlen {
+        let b = hdr[at]
+        let (s, next) = if b < 0x80 { (b.to_u64(), at + 1) } else { page_varint(hdr, at) }
+        if next == 0 { return std.u64.MAX }
+        let w = kp_serial_width(s)
+        if w > n - body { return std.u64.MAX }
+        if col < KP_MAX_FIELDS {
+            types[col] = s
+            offs[col] = body.to_u32()
+        }
+        body += w
+        at = next
+        col += 1
+    }
+    if body != n { return std.u64.MAX }
+    col
+}
+
+@inline
+priv fn kp_validate_tail(hdr: [u8], start: u64, init_body: u64, total: u64) -> bool {
+    let hlen = hdr.len
+    let at = start
+    let body = init_body
+    while at < hlen {
+        let b = hdr[at]
+        let (s, next) = if b < 0x80 { (b.to_u64(), at + 1) } else { page_varint(hdr, at) }
+        if next == 0 { return false }
+        let w = kp_serial_width(s)
+        if w > total - body { return false }
+        body += w
+        at = next
+    }
+    body == total
+}
+
+priv fn key_probe_new(spec: TreeSpec, right: [u8], terms: u32) -> KeyProbe {
+    let out = KeyProbe {
+        valid: false,
+        terms: 0,
+        min_cols: 0,
+        desc_mask: 0,
+        seq: true,
+        r_types: [0u64; 8],
+        r_offs: [0u32; 8],
+        r_ints: [0i64; 8],
+        fields: [0u8; 8],
+        colls: [0u8; 8],
+    }
+    let lim = terms.to_u64()
+    if lim == 0 || lim > KP_MAX_TERMS || lim > spec.order.len() { return out }
+    let r_all_types = [0u64; 8]
+    let r_all_offs = [0u32; 8]
+    let cols = kp_scan_header(right, mut r_all_types, mut r_all_offs)
+    if cols == std.u64.MAX { return out }
+    let nslots = spec.slots.len()
+    let max_f = 0u64
+    let seq = true
+    let desc = 0u8
+    for t in 0..lim {
+        let term = spec.order[t]
+        let slot = term.field.to_u64()
+        if slot >= KP_MAX_FIELDS || slot >= nslots || slot >= cols { return out }
+        if slot != t { seq = false }
+        if slot > max_f { max_f = slot }
+        let st = r_all_types[slot]
+        let so = r_all_offs[slot]
+        out.r_types[t] = st
+        out.r_offs[t] = so
+        if st != 0 && st <= 9 && st != 7 {
+            out.r_ints[t] = page_int(right, so.to_u64(), st.to_u8())
+        }
+        out.fields[t] = slot.to_u8()
+        out.colls[t] = kp_coll_tag(term.coll)
+        if term.direction is .Desc { desc |= (1u8 << t.to_u8()) }
+    }
+    out.valid = true
+    out.terms = lim.to_u8()
+    out.min_cols = (max_f + 1).to_u8()
+    out.desc_mask = desc
+    out.seq = seq
+    out
+}
+
+@inline
+priv fn kp_cmp_local_1(probe: KeyProbe, left: [u8], right: [u8]) -> i8 {
+    let n = left.len
+    if n < 2 || n > 0xffff_ffff { return KP_FALLBACK }
+    let b0 = left[0]
+    let (hlen, first) = if b0 < 0x80 { (b0.to_u64(), 1u64) } else { page_varint(left, 0) }
+    if first == 0 || hlen <= first || hlen > n || hlen > 98_307 { return KP_FALLBACK }
+    let hdr = left[0..hlen]
+    let b1 = hdr[first]
+    let (s0, at) = if b1 < 0x80 { (b1.to_u64(), first + 1) } else { page_varint(hdr, first) }
+    if at == 0 { return KP_FALLBACK }
+    let w0 = kp_serial_width(s0)
+    if w0 > n - hlen { return KP_FALLBACK }
+    if !kp_validate_tail(hdr, at, hlen + w0, n) { return KP_FALLBACK }
+    let o = kp_cmp_term(left, s0, hlen, right, probe.r_types[0], probe.r_offs[0].to_u64(), probe.r_ints[0], probe.colls[0])
+    if (probe.desc_mask & 1) != 0 && o != KP_FALLBACK { -o } else { o }
+}
+
+@inline
+priv fn kp_cmp_local_2(probe: KeyProbe, left: [u8], right: [u8]) -> i8 {
+    let n = left.len
+    if n < 3 || n > 0xffff_ffff { return KP_FALLBACK }
+    let b0 = left[0]
+    let (hlen, first) = if b0 < 0x80 { (b0.to_u64(), 1u64) } else { page_varint(left, 0) }
+    if first == 0 || hlen <= first || hlen > n || hlen > 98_307 { return KP_FALLBACK }
+    let hdr = left[0..hlen]
+    let b1 = hdr[first]
+    let (s0, at1) = if b1 < 0x80 { (b1.to_u64(), first + 1) } else { page_varint(hdr, first) }
+    if at1 == 0 || at1 >= hlen { return KP_FALLBACK }
+    let w0 = kp_serial_width(s0)
+    if w0 > n - hlen { return KP_FALLBACK }
+    let o1 = hlen + w0
+    let b2 = hdr[at1]
+    let (s1, at2) = if b2 < 0x80 { (b2.to_u64(), at1 + 1) } else { page_varint(hdr, at1) }
+    if at2 == 0 { return KP_FALLBACK }
+    let w1 = kp_serial_width(s1)
+    if w1 > n - o1 { return KP_FALLBACK }
+    if !kp_validate_tail(hdr, at2, o1 + w1, n) { return KP_FALLBACK }
+    let c0 = kp_cmp_term(left, s0, hlen, right, probe.r_types[0], probe.r_offs[0].to_u64(), probe.r_ints[0], probe.colls[0])
+    if c0 != KP_EQ {
+        return if (probe.desc_mask & 1) != 0 && c0 != KP_FALLBACK { -c0 } else { c0 }
+    }
+    let c1 = kp_cmp_term(left, s1, o1, right, probe.r_types[1], probe.r_offs[1].to_u64(), probe.r_ints[1], probe.colls[1])
+    if (probe.desc_mask & 2) != 0 && c1 != KP_FALLBACK { -c1 } else { c1 }
+}
+
+priv fn kp_cmp_local_gen(probe: KeyProbe, left: [u8], right: [u8]) -> i8 {
+    let l_types = [0u64; 8]
+    let l_offs = [0u32; 8]
+    let cols = kp_scan_header(left, mut l_types, mut l_offs)
+    if cols == std.u64.MAX || cols < probe.min_cols.to_u64() { return KP_FALLBACK }
+    let lim = probe.terms.to_u64()
+    for t in 0..lim {
+        let f = probe.fields[t].to_u64()
+        let o = kp_cmp_term(left, l_types[f], l_offs[f].to_u64(), right,
+            probe.r_types[t], probe.r_offs[t].to_u64(), probe.r_ints[t], probe.colls[t])
+        if o != KP_EQ {
+            return if ((probe.desc_mask >> t.to_u8()) & 1) != 0 && o != KP_FALLBACK { -o } else { o }
+        }
+    }
+    KP_EQ
+}
+
+/// Zero-copy comparison of complete record `left` against a pre-decoded `probe`
+/// over `right`. Returns `KP_LESS`/`KP_EQ`/`KP_GREATER`, or `KP_FALLBACK`
+/// when `left` is malformed, uses reserved serials 10/11, or misses a column.
+@inline
+priv fn compare_probe_local(probe: KeyProbe, left: [u8], right: [u8]) -> i8 {
+    if !probe.valid { return KP_FALLBACK }
+    if probe.seq {
+        if probe.terms == 1 { return kp_cmp_local_1(probe, left, right) }
+        if probe.terms == 2 { return kp_cmp_local_2(probe, left, right) }
+    }
+    kp_cmp_local_gen(probe, left, right)
+}
+
+priv fn compare_record(spec: TreeSpec, left: [u8], right: [u8], terms: u32, mut tmp: Decode) -> Ordering fails { Error } {
+    compare_split(spec, left, right, terms, mut tmp.left, mut tmp.right)?
+}
+
+/// Scalar fast path for 1-term or 2-term sequential `compare_split` with 1-byte headers,
+/// avoiding `KeyProbe` stack-array initialization on one-shot comparisons.
+@inline
+priv fn kp_compare_fast(spec: TreeSpec, left: [u8], right: [u8], terms: u32) -> i8 {
+    let ln = left.len
+    let rn = right.len
+    if ln < 2 || rn < 2 || ln > 0xffff_ffff || rn > 0xffff_ffff || terms.to_u64() > spec.order.len() {
+        return KP_FALLBACK
+    }
+    let lh = left[0].to_u64()
+    let rh = right[0].to_u64()
+    if lh >= 0x80 || rh >= 0x80 || lh > ln || rh > rn { return KP_FALLBACK }
+    let t0 = spec.order[0]
+    if t0.field != 0 || spec.slots.len() == 0 { return KP_FALLBACK }
+    if terms == 1 {
+        if lh < 2 || rh < 2 { return KP_FALLBACK }
+        let ls0 = left[1].to_u64()
+        let rs0 = right[1].to_u64()
+        if ls0 >= 0x80 || rs0 >= 0x80 { return KP_FALLBACK }
+        let lw0 = kp_serial_width(ls0)
+        let rw0 = kp_serial_width(rs0)
+        if lw0 > ln - lh || rw0 > rn - rh { return KP_FALLBACK }
+        if !kp_tail_short(left, 0, lh, 2, lh + lw0, ln) || !kp_tail_short(right, 0, rh, 2, rh + rw0, rn) {
+            return KP_FALLBACK
+        }
+        let ri0 = if kp_is_int(rs0) { page_int(right, rh, rs0.to_u8()) } else { 0i64 }
+        let o = kp_cmp_term(left, ls0, lh, right, rs0, rh, ri0, kp_coll_tag(t0.coll))
+        return if (t0.direction is .Desc) && o != KP_FALLBACK { -o } else { o }
+    }
+    if terms == 2 {
+        let t1 = spec.order[1]
+        if t1.field != 1 || spec.slots.len() < 2 || lh < 3 || rh < 3 { return KP_FALLBACK }
+        let ls0 = left[1].to_u64(); let ls1 = left[2].to_u64()
+        let rs0 = right[1].to_u64(); let rs1 = right[2].to_u64()
+        if ls0 >= 0x80 || ls1 >= 0x80 || rs0 >= 0x80 || rs1 >= 0x80 { return KP_FALLBACK }
+        let lw0 = kp_serial_width(ls0); let rw0 = kp_serial_width(rs0)
+        if lw0 > ln - lh || rw0 > rn - rh { return KP_FALLBACK }
+        let lw1 = kp_serial_width(ls1); let rw1 = kp_serial_width(rs1)
+        let lo1 = lh + lw0; let ro1 = rh + rw0
+        if lw1 > ln - lo1 || rw1 > rn - ro1 { return KP_FALLBACK }
+        if !kp_tail_short(left, 0, lh, 3, lo1 + lw1, ln) || !kp_tail_short(right, 0, rh, 3, ro1 + rw1, rn) {
+            return KP_FALLBACK
+        }
+        let ri0 = if kp_is_int(rs0) { page_int(right, rh, rs0.to_u8()) } else { 0i64 }
+        let c0 = kp_cmp_term(left, ls0, lh, right, rs0, rh, ri0, kp_coll_tag(t0.coll))
+        if c0 != KP_EQ { return if (t0.direction is .Desc) && c0 != KP_FALLBACK { -c0 } else { c0 } }
+        let ri1 = if kp_is_int(rs1) { page_int(right, ro1, rs1.to_u8()) } else { 0i64 }
+        let c1 = kp_cmp_term(left, ls1, lo1, right, rs1, ro1, ri1, kp_coll_tag(t1.coll))
+        return if (t1.direction is .Desc) && c1 != KP_FALLBACK { -c1 } else { c1 }
+    }
+    KP_FALLBACK
+}
+
+/// compare_record over split header scratch, so a caller can compare
+/// against bytes it holds in another field of the same work area.
+priv fn compare_split(spec: TreeSpec, left: [u8], right: [u8], terms: u32, mut lrec: Rec, mut rrec: Rec) -> Ordering fails { Error } {
+    if terms == 1 || terms == 2 {
+        let fast = kp_compare_fast(spec, left, right, terms)
+        if fast != KP_FALLBACK { return kp_i8_ord(fast) }
+    }
+    let probe = key_probe_new(spec, right, terms)
+    if probe.valid {
+        let r = compare_probe_local(probe, left, right)
+        if r != KP_FALLBACK { return kp_i8_ord(r) }
+    }
+    compare_split_slow(spec, left, right, terms, mut lrec, mut rrec)?
+}
+
+priv fn compare_split_slow(spec: TreeSpec, left: [u8], right: [u8], terms: u32, mut lrec: Rec, mut rrec: Rec) -> Ordering fails { Error } {
+    checked_record(left, left.len, mut lrec)?
+    checked_record(right, right.len, mut rrec)?
+    if terms.to_u64() > spec.order.len() { fail Error.Corrupt }
+    let limit = terms.to_u64()
+    let t: u64 = 0
+    while t < limit {
+        let term = spec.order[t]
+        let slot = term.field.to_u64()
+        if slot >= spec.slots.len() || slot >= lrec.types.len() || slot >= rrec.types.len() { fail Error.Corrupt }
+        let lv = rec_val(left, lrec, slot)?
+        let rv = rec_val(right, rrec, slot)?
+        let ord = admit_value_cmp(lv, left, rv, right, term.coll)
+        let directed: Ordering = if term.direction is .Desc { flip_ord(ord) } else { ord }
+        if !(directed is .Equal) { return directed }
+        t += 1
+    }
+    Ordering.Equal
+}
+
+/// Read-only layouts retain every distinct clustered term; reconstructing
+/// them from projected slots loses repeated columns and their collations.
+priv fn reader_primary(t: Table, tid: TableId, id: TreeId, root: PageId) -> TreeSpec fails { Error } {
+    if t.cluster is .Some(key) { return primary_spec(t, key.terms.view_of(), tid, id, root)? }
+    primary_spec(t, [], tid, id, root)?
+}
+
+priv fn reader_unique(t: Table, ix: DbIndex, count: u64, ti: u64, mut defs: Vec<CachedDef>, hash_key: std.crypto.SipKey) -> UniquePrefix {
+    if ix.layout.keys.len() == 0 { return .None }
+    if ix.sql.len == 0 {
+        ensure_table_def(t.sql, count, ti, mut defs, hash_key)
+        if defs[ti] is .Ready(d) {
+            for auto in d.autos {
+                if name_eq(auto.name, ix.name) { return .Terms(auto.layout.keys.len().to_u32()) }
+            }
+        }
+    } else if ix.unique {
+        if !t.without_rowid { return .Terms(ix.layout.keys.len().to_u32()) }
+        if (try write_index(ix.sql, t)).ok() is .Some(bound) { return .Terms(bound.layout.keys.len().to_u32()) }
+    }
+    .None
+}
+
+priv fn read_catalog(mut p: Pager, at: VisibilityAt) -> Catalog needs { std.sys.Fs } fails { Error } {
+    read_catalog_with_key(mut p, at, default_hash_key())?
+}
+
+priv fn read_catalog_with_key(mut p: Pager, at: VisibilityAt, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
+    if at is .Committed && p.edits.live is .Some { fail Error.Transaction }
+    let defs: Vec<CachedDef> = []
+    let s = load_schema_with(mut p, mut defs, hash_key)?
+    let trees: Vec<TreeSpec> = [schema_tree()]
+    let rules: Vec<Rules> = []
+    for ti in 0..s.tables.len() {
+        let t = s.tables[ti]
+        let primary = TreeId { raw: trees.len().to_u32() }
+        trees.push(reader_primary(t, TableId { raw: ti.to_u32() }, primary, catalog_root(p, t.root)?)?)
+        let secondaries: Vec<TreeId> = []
+        for ii in 0..s.indexes.len() {
+            let ix = s.indexes[ii]
+            if !name_eq(ix.table, t.name) { continue }
+            let id = TreeId { raw: trees.len().to_u32() }
+            let unique = reader_unique(t, ix, s.tables.len(), ti, mut defs, hash_key)
+            let pred: Option<Query> = if ix.predicate.len > 0 { .Some(bind_partial_expr(t, ix.predicate)?) } else { .None }
+            trees.push(secondary_spec(t, ix.layout.keys, unique, IndexId { raw: ii.to_u32() }, id, catalog_root(p, ix.root)?, pred))
+            if unique is .Terms { s.indexes[ii].unique = true }
+            secondaries.push(id)
+        }
+        rules.push(Rules { primary, secondaries, required: [], checks: [] })
+    }
+    Catalog { epoch: p.schema_epoch, schema: s, trees, tables: rules }
+}

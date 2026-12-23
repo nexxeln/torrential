@@ -1,0 +1,151 @@
+namespace bsqlite
+
+// SQLite 3.54's %!.17g is neither 15-digit printf nor shortest-roundtrip.
+// First round a binary binade to an 18/19-digit decimal, *then* round to 17
+// digits. An extra decimal guard digit changes the last place even for 1/3.
+//
+// Cache only every 24th power. For j = -13..14 the two limbs are the top
+// 128 bits of 10^(24*j), normalized, rounded down. Multiplying by 5^r and
+// renormalizing recovers the high word for every intervening exponent.
+// Domain: [-290,341], including all the binary64 subnormals.
+priv const SCALE_HI: [u64; 28] = [
+    0xbc807527ed3e12bcu64, 0x9becce62836ac577u64, 0x80fa687f881c7f8eu64, 0xd5605fcdcf32e1d6u64,
+    0xb080392cc4349decu64, 0x91ff83775423cc06u64, 0xf18899b1bc3f8ca1u64, 0xc7caba6e7c5382c8u64,
+    0xa54394fe1eedb8feu64, 0x88b402f7fd75539bu64, 0xe2280b6c20dd5232u64, 0xbb127c53b17ec159u64,
+    0x9abe14cd44753b52u64, 0x8000000000000000u64, 0xd3c21bcecceda100u64, 0xaf298d050e4395d6u64,
+    0x90e40fbeea1d3a4au64, 0xefb3ab16c59b14a2u64, 0xc646d63501a1511du64, 0xa402b9c5a8d3a6e7u64,
+    0x87aa9aff79042286u64, 0xe070f78d3927556au64, 0xb9a74a0637ce2ee1u64, 0x9991a6f3d6bf1765u64,
+    0xfe0efb53d30dd4d7u64, 0xd226fc195c6a2f8cu64, 0xadd57a27d29339f6u64, 0x8fcac257558ee4e6u64,
+]
+priv const SCALE_LO: [u64; 28] = [
+    0xc605083704f5ecf2u64, 0x4ee367f9430aec32u64, 0x7ce66634bc9d0b99u64, 0xfb1e4a9a90880a64u64,
+    0xbd8d794d96aacfb3u64, 0x7b6306a34627ddcfu64, 0xdc44e6c3cb279ac1u64, 0xfe64a52ee96b8fc0u64,
+    0xc2974eb4ee658828u64, 0x11dbcb0218ebb414u64, 0x25c6da63c38de1b0u64, 0x5560c018580d5d52u64,
+    0xc4926a9672793542u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x9670b12b7f410000u64,
+    0xbc8955e946fe31cdu64, 0xc5cfe94ef3ea101eu64, 0xb281e1fd541501b8u64, 0x5f16206c9c6209a6u64,
+    0x90fb44d2f05d0842u64, 0x85bbe253f47b1417u64, 0x6d953e2bd7173692u64, 0xacca6da1e0a8ef29u64,
+    0xed238cd383aa0110u64, 0x73832eec6fff3111u64, 0x79c5db9af1f9b563u64, 0x213a4f0aa5e8a7b1u64,
+]
+priv const FIVE: [u64; 24] = [
+    1, 5, 25, 125, 625, 3125,
+    15625, 78125, 390625, 1953125, 9765625, 48828125,
+    244140625, 1220703125, 6103515625, 30517578125, 152587890625, 762939453125,
+    3814697265625, 19073486328125, 95367431640625, 476837158203125, 2384185791015625, 11920928955078125,
+]
+
+@inline
+@overflow(wrap)
+priv fn log2_ten(p: i64) -> i64 { (p * 1741647i64) >> 19i64 }
+
+/// Intentional modular arithmetic: carry the low limb into the high one.
+@overflow(wrap)
+priv fn high_ten(p: i64) -> u64 {
+    let index: u64 = ((p + 312) / 24).to_u64()
+    let base: i64 = index.to_i64() * 24 - 312
+    if p == base { return SCALE_HI[index] }
+    let r: i64 = p - base
+    let factor: u64 = FIVE[r.to_u64()]
+    let shift: u64 = (log2_ten(p) - log2_ten(base) - r).to_u64()
+    let hi: u64 = SCALE_HI[index]
+    let lower: u64 = hi * factor
+    let mid: u64 = lower + SCALE_LO[index].mul_hi(factor)
+    let top: u64 = hi.mul_hi(factor) + (if mid < lower { 1u64 } else { 0u64 })
+    (top << (64u64 - shift)) | (mid >> shift)
+}
+
+priv fn ten(n: u64) -> u64 { FIVE[n] << n }
+
+/// A run may be removed only if the resulting decimal reads back identically.
+/// Up to 10^22 both operands are exact, so one native operation suffices.
+priv fn reads_as(m: u64, e: i64, x: f64) -> bool {
+    if e >= 0 && e <= 22 { return m.to_f64() * FIVE[e.to_u64()].to_f64() * (1u64 << e.to_u64()).to_f64() == x }
+    if e < 0 && e >= -22 {
+        let k: u64 = (0 - e).to_u64()
+        let scale: f64 = FIVE[k].to_f64() * (1u64 << k).to_f64()
+        return m.to_f64() / scale == x
+    }
+    parse_f64_opt("${m}e$e") == .Some(x)
+}
+
+priv fn decimal_parts(x: f64) -> (u64, i64) {
+    let bits: u64 = x.to_bits()
+    let biased: u64 = bits >> 52
+    let fraction: u64 = bits & 0x000f_ffff_ffff_ffff
+    let sig: u64 = if biased == 0 { fraction } else { fraction | 0x0010_0000_0000_0000 }
+    let zeros: u64 = sig.leading_zeros()
+    let power: i64 = (if biased == 0 { 1i64 } else { biased.to_i64() }) - 1012 - zeros.to_i64()
+    let scale: i64 = 17 - ((power * 315653i64) >> 20i64)
+    let shift: u64 = (61 - power - log2_ten(scale)).to_u64()
+    let guard: u64 = (sig << zeros).mul_hi(high_ten(scale)) >> shift
+    let digits: u64 = (guard >> 1) + (guard & 1)
+    let width: u64 = std.text.decimal_len(digits)
+    let point: i64 = width.to_i64() - scale
+    let head: u64 = digits / ten(width - 16)
+    // 3.54 only tries a shorter form after two nines or three zeroes.
+    if head % 100 == 99 {
+        let rounded: u64 = head / 100 + 1
+        if reads_as(rounded, point - 14, x) { return (rounded, point - 14) }
+    } else if scale <= 0 || head % 1000 == 0 {
+        let prefix: u64 = head / 1000
+        if reads_as(prefix, point - 13, x) { return (prefix, point - 13) }
+    }
+    let unit: u64 = ten(width - 17)
+    ((digits + unit / 2) / unit, point - 17)
+}
+
+priv fn fraction_digits(part: u64, width: u64, mut out: std.bytes.Bytes) {
+    out.push_byte('.')
+    if part == 0 { out.push_byte('0'); return }
+    let count: u64 = std.text.decimal_len(part)
+    for _ in count..width { out.push_byte('0') }
+    out.push_u64(part)
+}
+
+/// Format a REAL in-place, including the decimal point on integral REALs.
+priv fn fmt_real(x: f64, mut out: std.bytes.Bytes) {
+    if std.f64.is_nan(x) { return }
+    if x < 0.0 { out.push_byte('-') }
+    let mag: f64 = std.f64.abs(x)
+    if mag == std.f64.INFINITY { out.push_str("Inf"); return }
+    if mag < 1.0e15 && std.f64.trunc(mag) == mag {
+        out.push_u64(mag.to_u64())
+        out.push_str(".0")
+        return
+    }
+    let (mantissa, exp) = decimal_parts(mag)
+    let m: u64 = mantissa
+    let e: i64 = exp
+    while m > 0 && m % 10 == 0 { m /= 10; e += 1 }
+    let n: u64 = std.text.decimal_len(m)
+    let power: i64 = e + n.to_i64() - 1
+    if power < -4 || power >= 17 {
+        let div: u64 = ten(n - 1)
+        out.push_u64(m / div)
+        fraction_digits(m % div, n - 1, mut out)
+        let abs: u64 = if power < 0 { (0 - power).to_u64() } else { power.to_u64() }
+        out.push_str(if power < 0 { "e-" } else { "e+" })
+        if abs < 10 { out.push_byte('0') }
+        out.push_u64(abs)
+    } else if e >= 0 {
+        out.push_u64(m * ten(e.to_u64()))
+        out.push_str(".0")
+    } else if power < 0 {
+        out.push_byte('0')
+        fraction_digits(m, (0 - e).to_u64(), mut out)
+    } else {
+        let width: u64 = (0 - e).to_u64()
+        let divisor: u64 = ten(width)
+        out.push_u64(m / divisor)
+        fraction_digits(m % divisor, width, mut out)
+    }
+}
+
+/// Format a REAL as a finite SQL/JSON literal, spelling infinities as
+/// `9.0e+999` / `-9.0e+999` to match SQLite's `quote()` and `jsonAppendValue`.
+priv fn fmt_real_literal(x: f64, mut out: std.bytes.Bytes) {
+    if std.f64.is_infinite(x) {
+        out.push_str(if x < 0.0 { "-9.0e+999" } else { "9.0e+999" })
+        return
+    }
+    fmt_real(x, mut out)
+}

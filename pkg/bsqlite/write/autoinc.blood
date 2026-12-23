@@ -1,0 +1,418 @@
+namespace bsqlite
+
+// INTEGER PRIMARY KEY AUTOINCREMENT: sqlite_sequence bookkeeping.
+
+priv const SEQ_CACHE_MAX: u64 = 64
+priv const SEQ_NAME_MAX: u64 = 256
+priv const SEQ_TOTAL_NAME_MAX: u64 = 4096
+
+@derive(Copy)
+priv struct SeqRow {
+    priv rowid: i64,
+    priv seq: i64,
+}
+
+priv struct SeqEntry {
+    priv name: str,
+    priv rowid: i64,
+    priv seq: i64,
+    priv serial: u8,
+    priv seq_off: u32,
+}
+
+/// Transaction-scoped cache of a single-leaf sqlite_sequence page, stored in
+/// Versions so every page write on `root`, rollback, rollback-to, seal, extent
+/// shrink, and commit invalidates it automatically.
+/// - `root == 0`: cold; reload on next access.
+/// - `root == spec.root.raw && complete`: full snapshot of every row on `root`.
+/// - `root == spec.root.raw && !complete`: uncacheable layout (multi-page,
+///   overflow, duplicate names, > SEQ_CACHE_MAX rows, or non-canonical record).
+priv struct SeqTxCache {
+    priv root: u32 = 0,
+    priv complete: bool = false,
+    priv schema: Epoch = Epoch { raw: 0 },
+    priv snap: Epoch = Epoch { raw: 0 },
+    priv lease: Epoch = Epoch { raw: 0 },
+    priv ticket: Option<Ticket> = .None,
+    priv entries: Vec<SeqEntry> = [],
+}
+
+@inline
+priv fn seq_cache_clear(mut cache: SeqTxCache) {
+    cache.root = 0
+    cache.complete = false
+    cache.ticket = .None
+    if cache.entries.len() != 0 { cache.entries.clear() }
+}
+
+@inline
+priv fn seq_cache_touch(mut cache: SeqTxCache, page: PageId) {
+    if cache.root != page.raw { return }
+    if cache.root != 0 {
+        cache.root = 0
+        cache.complete = false
+        cache.ticket = .None
+    }
+}
+
+@inline
+priv fn seq_cache_matches(p: Pager, cat: Catalog, root: PageId) -> bool {
+    p.fast_paths && (p.phase is .Editing) && p.edits.live is .Some &&
+        root.raw >= 2 && p.edits.seq.root == root.raw &&
+        p.edits.seq.schema.raw == cat.epoch.raw &&
+        p.edits.seq.snap.raw == p.snap.id.raw &&
+        p.edits.seq.lease.raw == p.lease.id.raw &&
+        cat.epoch.raw == p.schema_epoch.raw
+}
+
+@inline
+priv fn seq_cache_can_use(p: Pager, cat: Catalog, root: PageId) -> bool {
+    p.fast_paths && (p.phase is .Editing) && p.edits.live is .Some &&
+        root.raw >= 2 && cat.epoch.raw == p.schema_epoch.raw
+}
+
+@inline
+priv fn seq_cache_find(cache: SeqTxCache, name: str) -> Option<u64> {
+    for i in 0..cache.entries.len() {
+        if name_eq(cache.entries[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn seq_table(cat: Catalog) -> Option<u64> {
+    cat.schema.table_index("sqlite_sequence")
+}
+
+priv fn seq_scan(mut p: Pager, cat: Catalog, name: str) -> Option<SeqRow> needs { std.sys.Fs } fails { Error } {
+    let .Some(si) = seq_table(cat) else { return .None }
+    if si >= cat.tables.len() { fail Error.Corrupt }
+    let spec = cat.trees[cat.tables[si].primary.raw]
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let d = decode_new()
+    let at = first(mut p, spec, mut c)?
+    let found: Option<SeqRow> = .None
+    while at is .Some(pos) {
+        let rowid = place_rowid(mut p, spec, c, pos)?
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, .Current, data, mut d.bytes)?
+        rec_fill(d.bytes.view_of(), 2, mut d.left)?
+        let namev = rec_val(d.bytes.view_of(), d.left, 0)?
+        let buf: Buf = Buf { row: d.bytes.view_of(), lits: b"", agg: b"" }
+        if is_text(namev) {
+            let bytes = val_bytes(namev, buf)
+            let stored: str = std.text.from_utf8_slice(bytes) ?? ""
+            if name_eq(stored, name) {
+                let seqv = rec_val(d.bytes.view_of(), d.left, 1)?
+                let seq = integer_value(seqv, buf)
+                found = .Some(SeqRow { rowid, seq })
+                break
+            }
+        }
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    found
+}
+
+priv fn seq_load_leaf(mut p: Pager, cat: Catalog, spec: TreeSpec) -> bool needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, spec.root, .Current, .Seek)?
+    let g = p.pool.geometry
+    let entries: Vec<SeqEntry> = []
+    let ok = true
+    let low = page_header_off(spec.root.raw)
+    let name_bytes = 0u64
+    let d = decode_new()
+    {
+        let page = page_view(p, t)?
+        let n = tr_head(page, spec.root, g, spec)?
+        if !(n.kind is .TableLeaf) || n.count.to_u64() > SEQ_CACHE_MAX {
+            ok = false
+        } else {
+            for slot in 0..n.count {
+                let (cell, maybe_data) = tr_cell_at(page, spec.root, g, n, slot)?
+                let .Some(rowid) = cell.rowid else { fail Error.Corrupt }
+                let .Some(data) = maybe_data else { ok = false; break }
+                if data.first is .Some { ok = false; break }
+                let start = data.off.to_u64()
+                let end = start + data.local.to_u64()
+                if end > g.usable || end > page.len { fail Error.Corrupt }
+                let payload = page[start..end]
+                rec_fill(payload, 3, mut d.left)?
+                if d.left.types.len() != 2 { ok = false; break }
+                let namev = rec_val(payload, d.left, 0)?
+                if !is_text(namev) { ok = false; break }
+                let buf = Buf { row: payload, lits: b"", agg: b"" }
+                let bytes = val_bytes(namev, buf)
+                let decoded = try std.text.from_utf8_slice(bytes)
+                let .Ok(stored) = decoded else { ok = false; break }
+                if stored.len > SEQ_NAME_MAX || name_bytes + stored.len > SEQ_TOTAL_NAME_MAX { ok = false; break }
+                let dup = for prev in entries {
+                    if name_eq(prev.name, stored) { break true }
+                } else { false }
+                if dup { ok = false; break }
+                let seqv = rec_val(payload, d.left, 1)?
+                let seq = integer_value(seqv, buf)
+                let seq_serial = d.left.types[1]
+                let seq_off = 0u32
+                if seq_serial >= 1 && seq_serial <= 6 && seq_serial == serial_int(seq) {
+                    let w = tr_int_width(seq_serial)
+                    let body_off = start + d.left.offs[1]
+                    if body_off >= low && body_off + w <= end {
+                        seq_off = body_off.to_u32()
+                    }
+                }
+                name_bytes += stored.len
+                entries.push(SeqEntry { name: stored.clone(), rowid, seq, serial: seq_serial.to_u8(), seq_off })
+            }
+        }
+    }
+    p.edits.seq.root = spec.root.raw
+    p.edits.seq.schema = cat.epoch
+    p.edits.seq.snap = p.snap.id
+    p.edits.seq.lease = p.lease.id
+    if ok {
+        p.edits.seq.entries = move entries
+        p.edits.seq.complete = true
+        p.edits.seq.ticket = .Some(t)
+        true
+    } else {
+        if p.edits.seq.entries.len() != 0 { p.edits.seq.entries.clear() }
+        p.edits.seq.complete = false
+        p.edits.seq.ticket = .None
+        false
+    }
+}
+
+priv fn seq_patch_value(mut p: Pager, leaf: PageId, cached_ticket: Option<Ticket>, at: u32, bytes: [u8]) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
+    tr_maybe_materialize(mut p)?
+    let permit = permit_page(p, leaf, .Existing)?
+    let w = match cached_ticket {
+        .Some(t) => writable_known(mut p, move permit, t)?
+        .None => writable(mut p, move permit)?
+    }
+    let (ws, wt, wi) = (w.frame.slot, w.frame.tag, w.frame.incarnation)
+    patch_page(mut p, move w, .Replace(at, bytes))?
+    tr_ticket_after_patch(p, ws, wt, wi)
+}
+
+priv fn seq_max_rowid(mut p: Pager, primary: TreeSpec) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let id = primary.root
+    let g = p.pool.geometry
+    let depth = 0u64
+    loop {
+        if depth >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+        let t = fetch(mut p, id, .Current, .Seek)?
+        let page = page_view(p, t)?
+        let n = tr_table_head(page, id, g, primary)?
+        if tr_leaf(n.kind) {
+            if n.count == 0 {
+                if depth != 0 { fail Error.Corrupt }
+                return .None
+            }
+            let (cell, _) = tr_cell_at(page, id, g, n, n.count - 1)?
+            let .Some(r) = cell.rowid else { fail Error.Corrupt }
+            return .Some(r)
+        }
+        let .Some(right) = n.right else { fail Error.Corrupt }
+        id = right
+        depth += 1
+    }
+}
+
+priv fn seq_advance(mut p: Pager, cat: Catalog, name: str, id: i64) needs { std.sys.Fs } fails { Error } {
+    let cache: SeqCache = .Unknown
+    seq_advance_cached(mut p, cat, name, id, mut cache)?
+}
+
+priv fn seq_scan_all(mut p: Pager, spec: TreeSpec, name: str) -> Vec<SeqRow> needs { std.sys.Fs } fails { Error } {
+    let found: Vec<SeqRow> = []
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let d = decode_new()
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(pos) {
+        let rowid = place_rowid(mut p, spec, c, pos)?
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, .Current, data, mut d.bytes)?
+        rec_fill(d.bytes.view_of(), 2, mut d.left)?
+        let namev = rec_val(d.bytes.view_of(), d.left, 0)?
+        let buf: Buf = Buf { row: d.bytes.view_of(), lits: b"", agg: b"" }
+        if is_text(namev) {
+            let bytes = val_bytes(namev, buf)
+            let stored: str = std.text.from_utf8_slice(bytes) ?? ""
+            if name_eq(stored, name) {
+                let seqv = rec_val(d.bytes.view_of(), d.left, 1)?
+                let seq = integer_value(seqv, buf)
+                found.push(SeqRow { rowid, seq })
+            }
+        }
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    found
+}
+
+priv fn seq_rename(mut p: Pager, cat: Catalog, from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    seq_cache_clear(mut p.edits.seq)
+    let .Some(si) = seq_table(cat) else { return }
+    if si >= cat.tables.len() { fail Error.Corrupt }
+    let spec = cat.trees[cat.tables[si].primary.raw]
+    let rows = seq_scan_all(mut p, spec, from)?
+    if rows.len() == 0 { return }
+    let tw = tree_work()
+    let bytes = std.bytes.Bytes.new()
+    for row in rows {
+        let vals: Vec<OwnedVal> = [ss_text(to), .Int(row.seq)]
+        bytes.clear()
+        put_record(vals.view_of(), row.rowid, [], mut bytes)?
+        change_cell(mut p, spec, .Replace(.Rowid(row.rowid), bytes.view_of()), mut tw)?
+    }
+}
+
+priv fn seq_delete(mut p: Pager, cat: Catalog, name: str) needs { std.sys.Fs } fails { Error } {
+    seq_cache_clear(mut p.edits.seq)
+    let .Some(si) = seq_table(cat) else { return }
+    if si >= cat.tables.len() { fail Error.Corrupt }
+    let spec = cat.trees[cat.tables[si].primary.raw]
+    let rows = seq_scan_all(mut p, spec, name)?
+    if rows.len() == 0 { return }
+    let tw = tree_work()
+    for row in rows {
+        change_cell(mut p, spec, .Remove(.Rowid(row.rowid)), mut tw)?
+    }
+}
+
+/// One statement's view of its sqlite_sequence row. A multi-row INSERT with
+/// no triggers or upsert is the only writer of that row while it runs, so the
+/// row is scanned once and then read and advanced from here.
+@derive(Copy)
+priv enum SeqCache {
+    Unknown,
+    Missing,
+    Row(SeqRow),
+}
+
+priv fn seq_cached(mut p: Pager, cat: Catalog, name: str, mut cache: SeqCache) -> Option<SeqRow> needs { std.sys.Fs } fails { Error } {
+    match cache {
+        .Row(row) => return .Some(row),
+        .Missing => return .None,
+        .Unknown => (),
+    }
+    let .Some(si) = seq_table(cat) else {
+        cache = .Missing
+        return .None
+    }
+    if si >= cat.tables.len() { fail Error.Corrupt }
+    let spec = cat.trees[cat.tables[si].primary.raw]
+    if seq_cache_can_use(p, cat, spec.root) {
+        let ready = if seq_cache_matches(p, cat, spec.root) {
+            p.edits.seq.complete
+        } else {
+            seq_load_leaf(mut p, cat, spec)?
+        }
+        if ready {
+            if seq_cache_find(p.edits.seq, name) is .Some(i) {
+                let entry = p.edits.seq.entries[i]
+                let row = SeqRow { rowid: entry.rowid, seq: entry.seq }
+                cache = .Row(row)
+                return .Some(row)
+            }
+            cache = .Missing
+            return .None
+        }
+    }
+    let found = seq_scan(mut p, cat, name)?
+    cache = match found { .Some(row) => .Row(row), .None => .Missing }
+    found
+}
+
+/// `autoinc_next_id` that reads the sequence through `cache`. Like SQLite,
+/// an empty table starts at 1 even below a negative sequence.
+priv fn autoinc_next_cached(mut p: Pager, cat: Catalog, name: str, primary: TreeSpec, mut cache: SeqCache) -> i64 needs { std.sys.Fs } fails { Error } {
+    let seq = match seq_cached(mut p, cat, name, mut cache)? {
+        .Some(row) => row.seq,
+        .None => 0,
+    }
+    let maxid = if p.fast_paths {
+        match seq_max_rowid(mut p, primary)? {
+            .Some(last) => if last > seq { last } else { seq },
+            .None => if seq > 0 { seq } else { 0 },
+        }
+    } else {
+        let c = open_cursor(p, primary, .Current, .Desc)
+        let top = first(mut p, primary, mut c)?
+        if top is .Some(pos) {
+            let last = place_rowid(mut p, primary, c, pos)?
+            if last > seq { last } else { seq }
+        } else if seq > 0 { seq } else { 0 }
+    }
+    if maxid == std.i64.MAX { fail Error.Full }
+    maxid + 1
+}
+
+/// Raise the sequence to cover `id`: the one sqlite_sequence writer. It
+/// skips the scan and the write when `cache` already covers `id`.
+priv fn seq_advance_cached(mut p: Pager, cat: Catalog, name: str, id: i64, mut cache: SeqCache) needs { std.sys.Fs } fails { Error } {
+    let old = seq_cached(mut p, cat, name, mut cache)?
+    let want: i64 = if old is .Some(row) {
+        if row.seq >= id { return }
+        id
+    } else if id > 0 {
+        id
+    } else {
+        0
+    }
+    let .Some(si) = seq_table(cat) else { fail Error.Corrupt }
+    if si >= cat.tables.len() { fail Error.Corrupt }
+    let spec = cat.trees[cat.tables[si].primary.raw]
+    if old is .Some(old_row) && seq_cache_can_use(p, cat, spec.root) {
+        let ready = if seq_cache_matches(p, cat, spec.root) {
+            p.edits.seq.complete
+        } else {
+            seq_load_leaf(mut p, cat, spec)?
+        }
+        if ready && seq_cache_find(p.edits.seq, name) is .Some(i) {
+            let entry = p.edits.seq.entries[i]
+            let want_serial = serial_int(want)
+            if entry.rowid == old_row.rowid && entry.name == name &&
+                entry.seq_off != 0 && entry.serial.to_u64() == want_serial {
+                let rowid = entry.rowid
+                let off = entry.seq_off
+                let w = tr_int_width(want_serial)
+                let ticket = p.edits.seq.ticket
+                let buf: [u8; 8] = [0u8; 8]
+                let bits = want.to_u64()
+                for k in 0..w {
+                    buf[k] = ((bits >> ((w - 1 - k) * 8)) & 0xff).to_u8()
+                }
+                let next_t = seq_patch_value(mut p, spec.root, ticket, off, buf[0..w])?
+                p.edits.seq.entries[i].seq = want
+                p.edits.seq.ticket = next_t
+                p.edits.seq.complete = true
+                p.edits.seq.root = spec.root.raw
+                cache = .Row(SeqRow { rowid, seq: want })
+                return
+            }
+        }
+    }
+    let vals: Vec<OwnedVal> = [ss_text(name), .Int(want)]
+    let bytes = std.bytes.Bytes.new()
+    let tw = tree_work()
+    let rowid = match old {
+        .Some(row) => {
+            put_record(vals.view_of(), row.rowid, [], mut bytes)?
+            change_cell(mut p, spec, .Replace(.Rowid(row.rowid), bytes.view_of()), mut tw)?
+            row.rowid
+        }
+        .None => {
+            let d = decode_new()
+            let rowid = mu_next_id(mut p, spec, "sqlite_sequence", mut d)?
+            put_record(vals.view_of(), rowid, [], mut bytes)?
+            change_cell(mut p, spec, .Add(.Rowid(rowid), bytes.view_of()), mut tw)?
+            rowid
+        }
+    }
+    cache = .Row(SeqRow { rowid, seq: want })
+}
+
+priv fn autoinc_next_id(mut p: Pager, cat: Catalog, name: str, primary: TreeSpec) -> i64 needs { std.sys.Fs } fails { Error } {
+    let cache: SeqCache = .Unknown
+    autoinc_next_cached(mut p, cat, name, primary, mut cache)?
+}

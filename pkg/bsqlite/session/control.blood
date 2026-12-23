@@ -1,0 +1,887 @@
+/// `bsqlite` session operand helpers, rollback-write prep, and transaction control parsing.
+namespace bsqlite;
+
+/// The last [-]NUMBER of the current text, the operand hole's value.
+priv fn ss_operand_value(sql: str) -> i64 fails { Error } {
+    let toks = tokenize(sql)?
+    ss_last_integer(sql, toks.view_of())?
+}
+
+priv fn ss_last_integer(b: [u8], toks: [Token]) -> i64 fails { Error } {
+    let n = toks.len
+    if n < 2 || toks[n - 1].kind != TK_NUM { fail Error.Usage }
+    let negative = tok_punct(b, toks[n - 2], '-')
+    // -9223372036854775808 is an integer although its magnitude is not.
+    if negative && neg_int_min(b, toks[n - 1]) is .Some(min) { return min }
+    let .Some(v) = literal_number(b, toks[n - 1]) else { fail Error.Usage }
+    let .Int(x) = v else { fail Error.Usage }
+    if !negative { return x }
+    if x == std.i64.MIN { fail Error.Usage }
+    0 - x
+}
+
+/// Fill one execution's slot vector. The program itself never holds a
+/// value of this call: parameters for a SELECT, the operand for DML.
+priv fn bind_slots(prog: Program, sql: str, params: [OwnedVal], mut e: ExecScratch) fails { Error } {
+    if params.len != prog.parameter_count.to_u64() { fail Error.Usage }
+    e.values.clear()
+    if prog.body is .Select {
+        for v in params { e.values.push(v.clone()) }
+        for h in prog.holes {
+            if !(h.kind is .Parameter) || h.param.raw.to_u64() >= params.len { fail Error.Corrupt }
+            if !(params[h.param.raw] is .Int) { fail Error.Usage }
+        }
+        return
+    }
+    for h in prog.holes {
+        match h.kind {
+            .Int => e.values.push(.Int(ss_operand_value(sql)?))
+            _ => fail Error.Corrupt
+        }
+    }
+}
+
+/// A private copy of q with every hole replaced by this execution's value.
+priv fn bound_query(q: Query, holes: [Hole], values: [OwnedVal]) -> Query fails { Error } {
+    let out = q.clone()
+    for h in holes {
+        let i = h.param.raw.to_u64()
+        if i >= values.len || h.expr.raw.to_u64() >= out.exprs.len() { fail Error.Corrupt }
+        let .Int(x) = values[i] else { fail Error.Usage }
+        match out.exprs[h.expr.raw].kind {
+            .CmpCol(c) => {
+                let next = c
+                next.lit = .Int(x)
+                out.exprs[h.expr.raw].kind = .CmpCol(next)
+            }
+            .Lit(_) => out.exprs[h.expr.raw].kind = .Lit(.Int(x))
+            _ => fail Error.Corrupt
+        }
+    }
+    out
+}
+
+/// Run a SELECT program: bind a private copy of its syntax, never the
+/// cached arena, through the one read interpreter.
+priv fn read_program(mut p: Pager, cat: Catalog, prog: Program, mut e: ExecScratch, run: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let .Select(src) = prog.body else { fail Error.Usage }
+    if prog.epoch != cat.epoch { fail Error.Corrupt }
+    let q = bound_query(src, prog.holes.view_of(), e.values.view_of())?
+    let env = Scope { tables: [], retained: 0, statements: 0, params: e.values.view_of(), hash_key: e.hash_key }
+    run_query(mut p, mut q, cat.schema, mut env, run, mut rel, mut out)?
+}
+
+// ---- sessions -----------------------------------------------------------------
+
+/// Precondition: `cat.schema` was loaded or constructed with the same `hash_key`.
+priv fn session_of_with_key(move p: Pager, move cat: Catalog, move facts: Evidence, hash_key: std.crypto.SipKey) -> Session {
+    let cfg = settings(journal_mode(header(p)))
+    let exec = exec_scratch()
+    exec.hash_key = hash_key
+    p.hash_key = hash_key
+    let rules = rule_state_with_key(hash_key)
+    Session {
+        rules, hash_key,
+        pager: p, catalog: .Some(cat), settings: cfg, programs: programs_new(),
+        facts, tree: tree_work(), exec, work: statement_work(),
+        insert: insert_scratch(),
+    }
+}
+
+priv fn session_of(move p: Pager, move cat: Catalog, move facts: Evidence) -> Session {
+    session_of_with_key(move p, move cat, move facts, default_hash_key())
+}
+
+/// A read session seeded with `hash_key`: the wider read schema, no claim walk and no scratch.
+priv fn read_session_with_key(move p: Pager, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
+    let cat = try { read_catalog_with_key(mut p, .Current, hash_key)? } catch { e => { Pager.close(move p); fail e } }
+    // Between statements a WAL reader holds only its shared DMS/main lock;
+    // a rollback reader releases its shared main lock when idle.
+    enable_rollback_dynamic(mut p)
+    release_tx_locks(mut p)
+    session_of_with_key(move p, move cat, empty_evidence(), hash_key)
+}
+
+/// A read session: the wider read schema, no claim walk and no scratch.
+priv fn read_session(move p: Pager) -> Session needs { std.sys.Fs } fails { Error } {
+    read_session_with_key(move p, default_hash_key())?
+}
+
+@inline
+priv fn empty_evidence_for(trusted: bool) -> Evidence {
+    let facts = empty_evidence()
+    facts.trusted = trusted
+    facts
+}
+
+priv fn write_session_in(path: str, scratch: str, trusted: bool, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
+    let is_wal: bool = main_is_wal(path)
+    if shared_wal_supported() && is_wal {
+        return writer_session_in(acquire(path, .SharedWriter, scratch)?, trusted, hash_key)?
+    }
+    writer_session_in(acquire_in(path, .Exclusive, scratch, !is_wal && rollback_dynamic_supported())?, trusted, hash_key)?
+}
+
+/// Same as `write_session`, seeding the session with `hash_key`.
+priv fn write_session_with_key(path: str, scratch: str, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
+    write_session_in(path, scratch, false, hash_key)?
+}
+
+/// A writer proves the snapshot before its first statement. An existing WAL
+/// database shares the main lock only on targets with a shared WAL index;
+/// on those targets a rollback database opens under a shared main lock and
+/// acquires/upgrades locks per statement or transaction (unless EXCLUSIVE).
+/// Other writers hold the exclusive main lock until close.
+priv fn write_session(path: str, scratch: str) -> Session needs { std.sys.Fs } fails { Error } {
+    write_session_with_key(path, scratch, default_hash_key())?
+}
+
+/// Same as `write_session_trusted`, seeding the session with `hash_key`.
+priv fn write_session_trusted_with_key(path: str, scratch: str, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
+    if until_nul(scratch).len() != scratch.len() { fail Error.Usage }
+    write_session_in(path, scratch, true, hash_key)?
+}
+
+/// Acquire a writer session without a full-database B-tree/freelist admission walk.
+/// Still validates paths, scratch, lease, header/format versions, and the writer catalog.
+/// Package-internal helper (with `admit_writer_trusted`), left bare for sibling files and tests.
+priv fn write_session_trusted(path: str, scratch: str) -> Session needs { std.sys.Fs } fails { Error } {
+    write_session_trusted_with_key(path, scratch, default_hash_key())?
+}
+
+/// Prove (or trusted-admit) an acquired writer's snapshot and load its writer catalog.
+priv fn writer_session_in(move p: Pager, trusted: bool, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
+    let facts = empty_evidence()
+    let cat = try {
+        if page_count(p) != 0 && !is_virtual(p) {
+            if trusted { admit_writer_trusted(mut p, mut facts)? }
+            else { let _ = admit_writer_with_key(mut p, mut facts, hash_key)? }
+        }
+        ss_writer_catalog_with_key(mut p, hash_key)?
+    } catch { e => { Pager.close(move p); fail e } }
+    enable_rollback_dynamic(mut p)
+    release_tx_locks(mut p)
+    let s = session_of_with_key(move p, move cat, move facts, hash_key)
+    if trusted {
+        s.trusted = true
+        s.facts.trusted = true
+    }
+    s
+}
+
+/// Prove an acquired writer's snapshot, load its writer catalog, and seed it with `hash_key`.
+priv fn writer_session_with_key(move p: Pager, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
+    writer_session_in(move p, false, hash_key)?
+}
+
+/// Prove an acquired writer's snapshot and load its writer catalog.
+priv fn writer_session(move p: Pager) -> Session needs { std.sys.Fs } fails { Error } {
+    writer_session_with_key(move p, default_hash_key())?
+}
+
+/// The writer projection of the current schema pages, rules included, seeded with `hash_key`.
+priv fn ss_writer_catalog_with_key(mut p: Pager, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
+    let rows: Vec<Vec<OwnedVal>> = []
+    let ids: Vec<i64> = []
+    if page_count(p) != 0 { collect_physical(mut p, 1, true, mut ids, mut rows)? }
+    p.observed.catalogs += 1
+    physical_catalog_with_key(p, rows.view_of(), ids.view_of(), hash_key)?
+}
+
+@inline
+priv fn catalog_current(s: Session) -> bool {
+    match s.catalog { .Some(c) => c.epoch == s.pager.schema_epoch, .None => false }
+}
+
+/// The catalog matches the live schema epoch, reloading it if a change,
+/// publication or rollback has moved the epoch since it was read.
+priv fn fresh_catalog(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    if catalog_current(s) { return }
+    let cat = if writer_access(s.pager.lease.access) { ss_writer_catalog_with_key(mut s.pager, s.hash_key)? } else { read_catalog_with_key(mut s.pager, .Current, s.hash_key)? }
+    s.catalog = .Some(cat)
+}
+
+priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) needs { std.sys.Fs } fails { Error } {
+    let is_writer = writer_access(access)
+    let need_admit = s.pager.proof is .Needed &&
+        (access is .SharedWriter || (is_writer && !is_virtual(s.pager) && page_count(s.pager) != 0))
+    if !changed && !need_admit { return }
+    if is_writer && (access is .SharedWriter || s.pager.proof is .Needed) {
+        s.facts = empty_evidence_for(s.trusted)
+    }
+    let _ = tick(mut s.layout)?
+    let _ = tick(mut s.semantics)?
+    s.rules.cache = trigger_cache_with_key(s.hash_key)
+    cache_clear(mut s.programs)
+    if is_writer {
+        if access is .SharedWriter || s.pager.proof is .Needed {
+            let facts = empty_evidence()
+            if page_count(s.pager) != 0 && !is_virtual(s.pager) {
+                if s.trusted { admit_writer_trusted(mut s.pager, mut facts)? }
+                else { let _ = admit_writer_with_key(mut s.pager, mut facts, s.hash_key)? }
+            }
+            facts.trusted = s.trusted
+            s.facts = move facts
+        }
+        s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
+    } else {
+        s.facts = empty_evidence()
+        s.catalog = .Some(read_catalog_with_key(mut s.pager, .Current, s.hash_key)?)
+    }
+}
+
+/// Reload an idle reader or shared writer after another connection publishes.
+/// Acquires a statement read mark; the statement boundary releases it.
+priv fn ensure_fresh_session(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    ensure_fresh_session_in(mut s, none.view_linear())?
+}
+
+/// `ensure_fresh_session`, sampling the index through `maps` when it is a live
+/// view of it. A read under the live pin looks up no names (see check_lease);
+/// a held write lock already proved them when it was taken.
+@inline
+priv fn session_has_active(s: Session) -> bool {
+    s.active_readers != 0 || s.active_writer != 0
+}
+
+@inline
+priv fn has_matching_read_pin(p: Pager) -> bool {
+    p.read_lock_held && p.lease.guard is .Live(pin) &&
+        p.wal_token is .Some(tok) && pin.published == tok
+}
+
+/// Ensure a live WAL read-mark is held on the session's current snapshot before
+/// releasing `tx_write_lock` (or returning under `session_has_active`). Fails
+/// closed by poisoning the pager and dropping all locks if pinning fails or
+/// lands on a different published token.
+priv fn pin_before_release_write(mut s: Session) -> bool needs { std.sys.Fs } {
+    let access = s.pager.lease.access
+    if !(access is .Reader || access is .SharedWriter) { return true }
+    if !(s.pager.lease.guard is .Live) { return true }
+    if has_matching_read_pin(s.pager) { return true }
+    let ok = match s.pager.wal_token {
+        .Some(tok) => match (try repin_live_until(mut s.pager, guard_deadline(s.pager))) {
+            .Ok => s.pager.lease.guard is .Live(pin) && pin.published == tok,
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+    if !ok {
+        s.pager.phase = .Poisoned
+        release_tx_locks(mut s.pager)
+    }
+    ok
+}
+
+/// Release transaction locks while keeping the WAL read-mark pinned whenever
+/// at least one concurrent statement remains active on an unpoisoned session.
+priv fn release_session_locks(mut s: Session) needs { std.sys.Fs } {
+    if s.pager.phase is .Poisoned || !session_has_active(s) {
+        release_tx_locks(mut s.pager)
+        return
+    }
+    s.pager.tx_snap = .None
+    if s.active_readers != 0 && !pin_before_release_write(mut s) { return }
+    release_wal_write_lock(mut s.pager)
+    if s.active_readers != 0 && s.active_writer == 0 && !in_transaction(s.pager) &&
+        is_rollback_dynamic(s.pager) && s.pager.main_lock is .Exclusive && !s.pager.lock_exclusive_mode {
+        downgrade_rollback_to_shared(mut s.pager)
+    }
+}
+
+/// Run `abort(mut s.pager)` without dropping a pinned WAL read-mark that active
+/// sibling readers still rely on. When `read_lock_held` is currently false
+/// (for example under `BEGIN IMMEDIATE` or an autocommit `RETURNING` writer),
+/// pin before `abort` releases `tx_write_lock` so no unpinned window opens.
+priv fn abort_pager_keep_read(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    if s.active_readers != 0 && !(s.pager.phase is .Poisoned) {
+        if !pin_before_release_write(mut s) { fail Error.Io }
+    }
+    let keep_main = s.active_readers != 0 && is_rollback_dynamic(s.pager) &&
+        !(s.pager.main_lock is .None) && !(s.pager.phase is .Poisoned)
+    let saved_main = s.pager.main_lock
+    let saved_read = s.pager.read_lock_held
+    let keep_read = !keep_main && s.active_readers != 0 && s.pager.read_lock_held && !(s.pager.phase is .Poisoned)
+    if keep_main {
+        s.pager.main_lock = .None
+        s.pager.read_lock_held = false
+    } else if keep_read {
+        s.pager.read_lock_held = false
+    }
+    defer {
+        if keep_main {
+            s.pager.main_lock = saved_main
+            s.pager.read_lock_held = saved_read
+            if s.pager.phase is .Poisoned {
+                release_tx_locks(mut s.pager)
+            } else if saved_main is .Exclusive && s.active_writer == 0 &&
+                !s.pager.lock_exclusive_mode && !in_transaction(s.pager) {
+                downgrade_rollback_to_shared(mut s.pager)
+            }
+        } else if keep_read {
+            s.pager.read_lock_held = true
+            if s.pager.phase is .Poisoned { release_read_lock(mut s.pager) }
+        }
+    }
+    abort(mut s.pager)?
+}
+
+priv fn is_read_only_pragma(op: PragmaOp) -> bool {
+    op is .JournalMode | .Synchronous | .WalAutocheckpoint | .PageSize |
+        .PageCount | .FreelistCount | .SchemaVersion | .UserVersion |
+        .ApplicationId | .Encoding | .ForeignKeys | .DeferForeignKeys |
+        .RecursiveTriggers | .ForeignKeyCheck | .ForeignKeyCheckTable |
+        .ForeignKeyList | .CacheSize | .TableInfo | .TableXInfo |
+        .IndexList | .IndexInfo | .IndexXInfo | .DatabaseList |
+        .BusyTimeout | .IntegrityCheck | .LockingMode | .Fullfsync |
+        .TempStore | .MmapSize | .Threads | .TrustedSchema | .BsqliteFastPaths
+}
+
+@derive(Copy)
+priv enum ActiveAccess { Idle, Readers { in_tx: bool }, Writer }
+
+@inline
+priv fn active_access(s: Session) -> ActiveAccess {
+    if s.active_writer != 0 { return .Writer }
+    if s.active_readers != 0 { return .Readers { in_tx: in_transaction(s.pager) } }
+    .Idle
+}
+
+priv fn control_allowed_while_active(op: Control, access: ActiveAccess) -> bool {
+    match access {
+        .Idle => true,
+        .Writer => false,
+        .Readers { in_tx } => match op {
+            .Commit => in_tx,
+            .Pragma(req) => is_read_only_pragma(req),
+            _ => false,
+        },
+    }
+}
+
+priv fn ensure_rollback_write(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    ensure_rollback_write_in(mut s, none.view_linear())?
+}
+
+priv fn ensure_rollback_write_in(mut s: Session, maps: [ShmMap]) needs { std.sys.Fs } fails { Error } {
+    if !is_rollback_dynamic(s.pager) || s.pager.files.main is .None { return }
+    let changed = refresh_rollback_pager(mut s.pager, true)?
+    errdefer {
+        if !in_transaction(s.pager) { release_session_locks(mut s) }
+    }
+    refresh_session_state(mut s, s.pager.lease.access, changed)?
+    if s.pager.lease.access is .SharedWriter {
+        acquire_wal_write_lock(mut s.pager)?
+        let wal_changed = refresh_writer_locked_in(mut s.pager, maps)?
+        refresh_session_state(mut s, .SharedWriter, wal_changed)?
+    }
+}
+
+priv fn sync_main_lock_after_create(mut p: Pager, had_main: bool) {
+    if !had_main && p.files.main is .Some && p.lease.guard is .Private {
+        p.main_lock = .Exclusive
+    }
+}
+
+priv fn ensure_fresh_session_in(mut s: Session, maps: [ShmMap]) needs { std.sys.Fs } fails { Error } {
+    if in_transaction(s.pager) { return }
+    if is_rollback_dynamic(s.pager) && s.pager.files.main is .Some {
+        if !(s.pager.main_lock is .None) { return }
+        if s.active_readers != 0 {
+            s.pager.phase = .Poisoned
+            fail Error.Io
+        }
+        let changed = refresh_rollback_pager(mut s.pager, false)?
+        errdefer release_session_locks(mut s)
+        refresh_session_state(mut s, s.pager.lease.access, changed)?
+        return
+    }
+    let access = s.pager.lease.access
+    if !(access is .Reader || access is .SharedWriter) { return }
+    if !(s.pager.lease.guard is .Live) { return }
+    if session_has_active(s) {
+        if access is .SharedWriter && s.pager.tx_write_lock {
+            let .Some(cur) = sample_published_mapped(mut s.pager, maps)? else { fail Error.Busy }
+            let .Some(tok) = s.pager.wal_token else {
+                s.pager.err_ext = EXT_BUSY_SNAPSHOT
+                fail Error.Busy
+            }
+            if tok != cur {
+                s.pager.err_ext = EXT_BUSY_SNAPSHOT
+                fail Error.Busy
+            }
+            if s.pager.proof is .Needed { fail Error.Busy }
+            return
+        }
+        if has_matching_read_pin(s.pager) { return }
+        if s.active_readers != 0 {
+            if !pin_before_release_write(mut s) { fail Error.Io }
+            return
+        }
+        // Only a parked non-transactional writer (such as PRAGMA wal_checkpoint)
+        // is active and it already released read_lock_held after materializing
+        // its row; fall through to refresh and pin a fresh WAL read-mark.
+    }
+    if access is .SharedWriter && s.pager.tx_write_lock {
+        let changed = refresh_writer_locked_in(mut s.pager, maps)?
+        refresh_session_state(mut s, access, changed)?
+        return
+    }
+    let changed = refresh_pager_in(mut s.pager, maps)?
+    refresh_session_state(mut s, access, changed)?
+}
+
+priv fn begin_session(mut s: Session, kind: Transaction) fails { Error } {
+    begin(mut s.pager, kind)?
+    if s.rules.foreign_keys { debt_mark(mut s.rules.log, LevelId { raw: 0 }) }
+}
+
+priv fn mark_session(mut s: Session, move name: LevelName) -> LevelId fails { Error } {
+    let level = push_mark(mut s.pager, move name)?
+    if s.rules.foreign_keys { debt_mark(mut s.rules.log, level) }
+    level
+}
+
+priv fn advance_layout(mut s: Session) fails { Error } {
+    let _ = tick(mut s.layout)?
+    s.rules.cache = trigger_cache_with_key(s.hash_key)
+}
+
+/// Advance both `semantics` and `expire` atomically; layout-only refreshes in
+/// `refresh_session_state` tick `semantics` without ticking `expire`.
+priv fn tick_semantics(mut s: Session) fails { Error } {
+    if s.semantics.raw == std.u64.MAX || s.expire.raw == std.u64.MAX { fail Error.ResourceLimit }
+    let _ = tick(mut s.semantics)?
+    let _ = tick(mut s.expire)?
+}
+
+priv fn finish_rules_with_key(mut state: RuleState, hash_key: std.crypto.SipKey) {
+    state.defer_all = false
+    if state.foreign_keys { state.log = constraint_log_with_key(hash_key) }
+}
+
+priv fn check_session(mut s: Session, when: CheckTime) needs { std.sys.Fs } fails { Error } {
+    if !s.rules.foreign_keys || s.rules.log.live.len() == 0 || (when == .Statement && s.rules.defer_all) { return }
+    fresh_catalog(mut s)?
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    check_debt(mut s.pager, cat, s.rules.log, when)?
+}
+
+@derive(Copy)
+priv struct RestampMark { priv epoch: Epoch, priv cookie: u32, priv current: bool }
+
+@inline
+priv fn schema_cookie_of(p: Pager) -> u32 {
+    if p.edits.live is .Some(lv) { return lv.header.schema_cookie }
+    p.snap.head.header.schema_cookie
+}
+
+@inline
+priv fn mark_restamp(s: Session) -> RestampMark {
+    let epoch = s.pager.schema_epoch
+    let current = match s.catalog {
+        .Some(c) => c.epoch.raw == epoch.raw,
+        .None => false,
+    }
+    RestampMark { epoch, cookie: schema_cookie_of(s.pager), current }
+}
+
+priv fn finish_restamp(mut s: Session, mark: RestampMark) {
+    if mark.current && s.pager.schema_epoch.raw != mark.epoch.raw && schema_cookie_of(s.pager) == mark.cookie {
+        ss_restamp(mut s, mark.epoch, s.pager.schema_epoch)
+    }
+}
+
+/// Discard an open transaction and its working evidence.
+priv fn abort_session(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    s.facts.current = .Same
+    if in_transaction(s.pager) {
+        s.insert.mark = .None
+        let mark = mark_restamp(s)
+        advance_layout(mut s)?
+        abort_pager_keep_read(mut s)?
+        finish_rules_with_key(mut s.rules, s.hash_key)
+        finish_restamp(mut s, mark)
+    } else {
+        release_session_locks(mut s)
+    }
+}
+
+/// A write transaction's names may have moved since its lock proved them,
+/// and a writer that holds no write lock (an exclusive lease) proves them
+/// here too, even mid-script: refusing before the seal leaves the
+/// transaction open for ROLLBACK instead of poisoning in publish.
+priv fn verify_commit_names(s: Session) needs { std.sys.Fs } fails { Error } {
+    if s.pager.tx_write_lock { verify_writer_names(s.pager)? }
+    else if writer_access(s.pager.lease.access) { check_lease(s.pager)? }
+}
+
+/// Seal once and publish only if the seal holds a change. Only proved
+/// working counts are adopted.
+priv fn commit_session(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    commit_session_after(mut s, .Unproved)?
+}
+
+/// Same as `commit_session` for callers that have just run `verify_commit_names`.
+priv fn commit_proved_session(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    commit_session_after(mut s, .Proved)?
+}
+
+priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.Fs } fails { Error } {
+    let had_main = s.pager.files.main is .Some
+    defer {
+        sync_main_lock_after_create(mut s.pager, had_main)
+        release_session_locks(mut s)
+    }
+    if !writer_access(s.pager.lease.access) {
+        abort_pager_keep_read(mut s)?
+        finish_rules_with_key(mut s.rules, s.hash_key)
+        return
+    }
+    let mark = mark_restamp(s)
+    let before_mutation = s.pager.mutation
+    let before_lease = s.pager.lease.id
+    let before_snap = s.pager.snap.id
+    let before_main = s.pager.snap.main_epoch
+    let before_main_base = s.pager.snap.base is .Main
+    let before_head = s.pager.snap.head
+    let before_wal = s.pager.wal_token
+    let before_successors = s.pager.observed.successors
+    // This includes an automatic checkpoint failing after the successor
+    // was installed but before the SQL evidence was adopted.
+    errdefer {
+        s.pager.phase = .Poisoned
+        release_tx_locks(mut s.pager)
+    }
+    let committed_ok = false
+    match seal(mut s.pager)? {
+        .Some(batch) => {
+            let same_from = batch.from == before_head
+            let expected_to = batch.to
+            let cfg = s.settings
+            // Defer auto-checkpoint while a sibling reader is active so its WAL read-mark stays pinned.
+            if s.active_readers != 0 { cfg.threshold = 0 }
+            try { publish_after(mut s.pager, move batch, cfg, proof)? } catch { e => {
+                if !in_transaction(s.pager) {
+                    // publish() installed the committed snapshot before a
+                    // post-commit checkpoint failed. Drop the pre-commit facts
+                    // so their stale counts cannot resurrect, and reload the
+                    // catalog from the published pages.
+                    s.facts.coverage.clear()
+                    s.facts.committed = []
+                    s.facts.current = .Same
+                    s.catalog = .None
+                }
+                fail e
+            } }
+            let closed = match s.pager.proof {
+                .Closed(lease, snap) => lease == before_lease && snap == s.pager.snap.id,
+                _ => false,
+            }
+            let keep_private_main = s.pager.lease.scope is .PrivateVolume && before_main_base &&
+                extent_pages(expected_to) >= extent_pages(before_head)
+            let base_ok = match s.pager.snap.base {
+                .Main => (s.pager.snap.main_epoch != before_main || keep_private_main) && s.pager.wal_token == before_wal,
+                .Wal => !(s.pager.lease.access is .SharedWriter) || (s.pager.wal_token is .Some && s.pager.wal_token != before_wal),
+                _ => false,
+            }
+            committed_ok = same_from && closed && base_ok &&
+                s.pager.phase is .Snapshot &&
+                s.pager.lease.id == before_lease &&
+                s.pager.snap.id != before_snap &&
+                s.pager.snap.head == expected_to &&
+                s.pager.observed.successors == before_successors + 1
+        }
+        .None => {
+            committed_ok = s.pager.phase is .Snapshot &&
+                s.pager.lease.id == before_lease &&
+                s.pager.snap.id == before_snap &&
+                s.pager.snap.main_epoch == before_main &&
+                s.pager.snap.head == before_head &&
+                s.pager.wal_token == before_wal &&
+                s.pager.observed.successors == before_successors
+        }
+    }
+    finish_rules_with_key(mut s.rules, s.hash_key)
+    // Committed counts follow the published state: adopt proved working
+    // counts, drop everything when the working evidence was unproved
+    // (ROLLBACK TO, DDL, an unaccounted change). Same keeps them.
+    let held = move s.facts.current
+    s.facts.current = .Same
+    match move held {
+        .Active(classes) => s.facts.committed = move classes,
+        .Unavailable => s.facts.committed = [],
+        .Same => (),
+        .Delta(d) => apply_class_deltas(mut s.facts.committed, d),
+    }
+    // Publication ticks the epoch even when no schema changed. The live
+    // catalog is the committed one then: keep it and its programs.
+    let same_cookie = mark.current && schema_cookie_of(s.pager) == mark.cookie
+    if same_cookie && s.pager.schema_epoch.raw != mark.epoch.raw {
+        ss_restamp(mut s, mark.epoch, s.pager.schema_epoch)
+    }
+    if committed_ok && same_cookie {
+        if s.pager.schema_epoch.raw != mark.epoch.raw || s.pager.mutation.raw != before_mutation.raw {
+            rekey_coverage(mut s.facts, mark.epoch, before_mutation, s.pager.schema_epoch, s.pager.mutation)
+        }
+        // seal/publish_after only emit sealed pages and never rewrite the B-tree
+        // layout without ticking mutation; keep the mark valid for the next commit's snapshot.
+        if s.pager.snap.id.raw != before_snap.raw && s.pager.edits.levels.len() == 0 && s.insert.mark is .Some(m) {
+            if m.epoch.raw == mark.epoch.raw && m.snapshot.raw == before_snap.raw &&
+                m.levels == 1 && m.edge.initial == m.edge.count &&
+                m.edge.revision.raw == before_mutation.raw {
+                let next_edge = RightEdge {
+                    page: m.edge.page,
+                    initial: m.edge.count,
+                    count: m.edge.count,
+                    last: m.edge.last,
+                    revision: s.pager.mutation,
+                    ticket: .None,
+                }
+                s.insert.mark = .Some(EdgeMark {
+                    table: m.table,
+                    epoch: s.pager.schema_epoch,
+                    snapshot: s.pager.snap.id,
+                    levels: 1,
+                    edge: next_edge,
+                })
+            }
+        }
+        // Keep LeafCache and root-separator caches alive across keep_main commits:
+        // edited pages are invalidated or retagged with fresh incarnation/content
+        // (and page 1 header-only patches bump both), so modified entries auto-miss
+        // while untouched frames stay live under the unchanged main_epoch.
+        if s.pager.lease.scope is .PrivateVolume && s.pager.fast_paths &&
+            before_main_base && s.pager.snap.base is .Main &&
+            s.pager.snap.main_epoch.raw == before_main.raw &&
+            s.pager.edits.levels.len() == 0 &&
+            s.tree.lc_gen != 0 && s.tree.lc_snap.raw == before_snap.raw &&
+            s.tree.lc_lease.raw == before_lease.raw &&
+            s.tree.lc_schema.raw == mark.epoch.raw &&
+            s.tree.lc_mutation.raw == before_mutation.raw &&
+            s.tree.lc_levels == 1 && s.tree.lc_entries.len() == LC_SLOTS {
+            s.tree.lc_snap = s.pager.snap.id
+            s.tree.lc_mutation = s.pager.mutation
+            s.tree.lc_schema = s.pager.schema_epoch
+        }
+    }
+}
+
+priv fn ss_restamp(mut s: Session, from: Epoch, to: Epoch) {
+    let held = move s.catalog
+    s.catalog = .None
+    match move held {
+        .Some(c) => {
+            c.epoch = to
+            s.catalog = .Some(move c)
+        }
+        .None => (),
+    }
+    for entry in mut s.programs.entries {
+        if entry is .None { continue }
+        let slot = std.mem.replace(mut entry, .None)
+        if slot is .Some(prog) {
+            if prog.epoch.raw == from.raw {
+                prog.epoch = to
+                entry = .Some(move prog)
+            } else {
+                s.programs.retained -= std.num.min(s.programs.retained, ss_program_bytes(prog))
+            }
+        }
+    }
+}
+
+priv fn close_session(move s: Session) needs { std.sys.Fs } {
+    let Session { pager, .. } = move s
+    if in_transaction(pager) && !(pager.phase is .Poisoned) { let _ = try abort(mut pager) }
+    Pager.close(move pager)
+}
+
+// ---- controls -----------------------------------------------------------------
+
+priv fn transaction_suffix(mut p: Parser) fails { Error } {
+    if p.consume("TRANSACTION") && !p.word("TO") && is_ident_token(p.peek()) { let _ = p.ident()? }
+}
+
+@inline
+priv fn ctl_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+@inline
+priv fn ctl_ident_cont(c: u8) -> bool {
+    ctl_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+/// Scan the next bare ASCII identifier separated by SQL whitespace. Returns
+/// `.Some((b.len, b.len))` at trailing EOF, or `.None` for anything that needs
+/// the full lexer (quotes, comments, punctuation, non-ASCII, or syntax errors).
+@inline
+priv fn ctl_scan_word(b: [u8], at: u64) -> Option<(u64, u64)> {
+    let i = at
+    while i < b.len && is_space(b[i]) { i += 1 }
+    if i >= b.len { return .Some((b.len, b.len)) }
+    if !ctl_ident_start(b[i]) { return .None }
+    let end = i + 1
+    while end < b.len && ctl_ident_cont(b[end]) { end += 1 }
+    if end < b.len && !is_space(b[end]) { return .None }
+    .Some((i, end))
+}
+
+@inline
+priv fn ctl_at_end(b: [u8], at: u64) -> bool {
+    let i = at
+    while i < b.len && is_space(b[i]) { i += 1 }
+    i == b.len
+}
+
+@inline
+priv fn ctl_word_eq(b: [u8], start: u64, end: u64, upper_word: str) -> bool {
+    let n = end - start
+    if n != upper_word.len { return false }
+    for i in 0..n {
+        if std.text.ascii_upper(b[start + i]) != upper_word.byte(i) { return false }
+    }
+    true
+}
+
+@inline
+priv fn ctl_word_str(b: [u8], start: u64, end: u64) -> str {
+    std.text.from_utf8_slice(b[start..end]) ?? ""
+}
+
+priv fn parse_control_fast(b: [u8]) -> Option<Control> {
+    if b.len > 256 { return .None }
+    let .Some((s0, e0)) = ctl_scan_word(b, 0) else { return .None }
+    if s0 == e0 { return .None }
+    match std.text.ascii_upper(b[s0]) {
+        'S' => {
+            if !ctl_word_eq(b, s0, e0, "SAVEPOINT") { return .None }
+            let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
+            if s1 == e1 || !ctl_at_end(b, e1) { return .None }
+            .Some(.Save(ctl_word_str(b, s1, e1)))
+        }
+        'R' => {
+            if ctl_word_eq(b, s0, e0, "RELEASE") {
+                let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
+                if s1 == e1 { return .None }
+                if ctl_word_eq(b, s1, e1, "SAVEPOINT") {
+                    let .Some((s2, e2)) = ctl_scan_word(b, e1) else { return .None }
+                    if s2 == e2 || !ctl_at_end(b, e2) { return .None }
+                    return .Some(.Release(ctl_word_str(b, s2, e2)))
+                }
+                if !ctl_at_end(b, e1) { return .None }
+                return .Some(.Release(ctl_word_str(b, s1, e1)))
+            }
+            if !ctl_word_eq(b, s0, e0, "ROLLBACK") { return .None }
+            let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
+            if s1 == e1 { return .Some(.Rollback) }
+            let (ts, te) = if ctl_word_eq(b, s1, e1, "TRANSACTION") {
+                let .Some((s2, e2)) = ctl_scan_word(b, e1) else { return .None }
+                if s2 == e2 { return .Some(.Rollback) }
+                (s2, e2)
+            } else { (s1, e1) }
+            if !ctl_word_eq(b, ts, te, "TO") { return .None }
+            let .Some((ns, ne)) = ctl_scan_word(b, te) else { return .None }
+            if ns == ne { return .None }
+            if ctl_word_eq(b, ns, ne, "SAVEPOINT") {
+                let .Some((s3, e3)) = ctl_scan_word(b, ne) else { return .None }
+                if s3 == e3 || !ctl_at_end(b, e3) { return .None }
+                return .Some(.RollbackTo(ctl_word_str(b, s3, e3)))
+            }
+            if !ctl_at_end(b, ne) { return .None }
+            .Some(.RollbackTo(ctl_word_str(b, ns, ne)))
+        }
+        'B' => {
+            if !ctl_word_eq(b, s0, e0, "BEGIN") { return .None }
+            let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
+            if s1 == e1 { return .Some(.Begin(.Deferred)) }
+            let mode: Option<BeginMode> = if ctl_word_eq(b, s1, e1, "DEFERRED") { .Some(.Deferred) }
+                else if ctl_word_eq(b, s1, e1, "IMMEDIATE") { .Some(.Immediate) }
+                else if ctl_word_eq(b, s1, e1, "EXCLUSIVE") { .Some(.Exclusive) }
+                else { .None }
+            match mode {
+                .Some(m) => {
+                    let .Some((s2, e2)) = ctl_scan_word(b, e1) else { return .None }
+                    if s2 == e2 || (ctl_word_eq(b, s2, e2, "TRANSACTION") && ctl_at_end(b, e2)) { return .Some(.Begin(m)) }
+                    .None
+                }
+                .None => {
+                    if ctl_word_eq(b, s1, e1, "TRANSACTION") && ctl_at_end(b, e1) { return .Some(.Begin(.Deferred)) }
+                    .None
+                }
+            }
+        }
+        'C' | 'E' => {
+            if !ctl_word_eq(b, s0, e0, "COMMIT") && !ctl_word_eq(b, s0, e0, "END") { return .None }
+            let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
+            if s1 == e1 || (ctl_word_eq(b, s1, e1, "TRANSACTION") && ctl_at_end(b, e1)) { return .Some(.Commit) }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn parse_control(sql: [u8]) -> Control fails { Error } {
+    if parse_control_fast(sql) is .Some(op) { return op }
+    let p = Parser { b: sql, toks: tokenize(sql)?, params: [], pos: 0 }
+    let first: Token = p.peek()
+    if p.consume("BEGIN") {
+        let mode: BeginMode = if p.word("DEFERRED") { p.pos += 1; .Deferred }
+            else if p.word("IMMEDIATE") { p.pos += 1; .Immediate }
+            else if p.word("EXCLUSIVE") { p.pos += 1; .Exclusive }
+            else { .Deferred }
+        transaction_suffix(mut p)?
+        end_statement(p)?
+        return .Begin(mode)
+    }
+    if p.consume("COMMIT") || p.consume("END") {
+        transaction_suffix(mut p)?
+        end_statement(p)?
+        return .Commit
+    }
+    if p.consume("SAVEPOINT") {
+        let name: str = p.ident()?
+        end_statement(p)?
+        return .Save(name)
+    }
+    if p.consume("RELEASE") {
+        let _ = p.consume("SAVEPOINT")
+        let name: str = p.ident()?
+        end_statement(p)?
+        return .Release(name)
+    }
+    if p.consume("ROLLBACK") {
+        transaction_suffix(mut p)?
+        if !p.consume("TO") {
+            end_statement(p)?
+            return .Rollback
+        }
+        let _ = p.consume("SAVEPOINT")
+        let name: str = p.ident()?
+        end_statement(p)?
+        return .RollbackTo(name)
+    }
+    if p.consume("REINDEX") {
+        let name: Option<str> = .None
+        if p.peek().kind != TK_END {
+            name = .Some(main_name(mut p)?)
+        }
+        end_statement(p)?
+        return .Reindex(name)
+    }
+    if p.word("PRAGMA") { return .Pragma(parse_pragma(sql)?) }
+    if p.consume("VACUUM") {
+        let has_main = p.consume("MAIN")
+        if p.word("INTO") || (!has_main && is_ident_token(p.peek())) { fail Error.Unsupported }
+        end_statement(p)?
+        return .Vacuum
+    }
+    if p.word("ALTER") || p.word("ATTACH") || p.word("DETACH") || p.word("EXPLAIN") ||
+        p.word("ANALYZE") { fail Error.Unsupported }
+    fail Error.Sql { at: first.off }
+}

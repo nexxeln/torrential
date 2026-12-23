@@ -1,0 +1,482 @@
+namespace bsqlite
+
+@derive(Copy)
+priv enum SetOp { Start, UnionAll, Union, Intersect, Except }
+
+struct Arm { op: SetOp, sql: str, base: Option<u64> = .None, after_with: bool = false }
+
+/// Split only at depth zero. Each arm is parsed in its own scope; the final
+/// ORDER BY and LIMIT apply to the combined typed rows, never to the last arm.
+priv fn compound_tail(mut p: Parser, mut q: Query) -> bool fails { Error } {
+    let saved: u64 = p.pos
+    let saved_with: bool = p.seen_with
+    let op: SetOp = .Start
+    loop {
+        let start: u64 = p.peek().off
+        let arm_after_with: bool = p.seen_with
+        let values: bool = p.word("VALUES")
+        let depth: u64 = 0
+        let scan: WithScan = WithScan { after_open: false, can_open: false }
+        while p.pos < p.toks.len() {
+            if depth == 0 && (p.word("UNION") || p.word("INTERSECT") || p.word("EXCEPT") ||
+                p.word("ORDER") || p.word("LIMIT") || p.punct(';')) { break }
+            with_scan_step(mut scan, mut p)
+            if p.punct('(') { depth += 1 }
+            if p.punct(')') && depth > 0 { depth -= 1 }
+            p.pos += 1
+        }
+        let next: SetOp = if p.word("UNION") {
+            if p.word_at(1, "ALL") { .UnionAll } else { .Union }
+        } else if p.word("EXCEPT") { .Except }
+        else if p.word("INTERSECT") { .Intersect }
+        else { .Start }
+        if op is .Start && next is .Start { p.pos = saved; p.seen_with = saved_with; return false }
+        if q.arms.len() >= 64 { fail Error.ResourceLimit }
+        let sql: str = p.fragment(start)
+        if sql.len == 0 { fail Error.Sql { at: start } }
+        q.arms.push(Arm { op, sql, base: fragment_base(p, start), after_with: arm_after_with })
+        if next is .Start {
+            if values && (p.word("ORDER") || p.word("LIMIT")) { fail Error.Sql { at: p.peek().off } }
+            break
+        }
+        p.pos += if next is .UnionAll { 2 } else { 1 }
+        if !p.word("SELECT") && !p.word("VALUES") { fail Error.Sql { at: p.peek().off } }
+        op = next
+    }
+    let star: ExprId = push_node(mut q, ExprKind.Star)
+    q.cols.push(ProjCol { expr: star, alias: .None, is_star: true })
+    q.projected = q.exprs.len()
+    q.sources.push(Source { name: "", alias: .None, sql: "", join: .First, on: .None, using_cols: [] })
+    true
+}
+
+priv fn set_compare(set_coll: [Option<Collation>], a: OutRow, b: OutRow) -> Ordering {
+    for i in 0..set_coll.len {
+        let ord: Ordering = compare_owned(a.vals[i], b.vals[i], set_coll[i] ?? .Binary)
+        if !(ord is .Equal) { return ord }
+    }
+    .Equal
+}
+
+/// SQLite's set operations compare NULLs equal, without applying affinity.
+/// Within each arm the first representative wins. A matching subsequent
+/// UNION arm replaces it (e.g. 1 UNION 1.0). Keep this stable across sorts.
+priv fn unique_rows(set_coll: [Option<Collation>], mut rows: Vec<OutRow>, boundary: u64) {
+    for i in 0..rows.len() { rows[i].ord = i }
+    rows.sort_by(|a: OutRow, b: OutRow| -> Ordering {
+        let cmp: Ordering = set_compare(set_coll, a, b)
+        if !(cmp is .Equal) { return cmp }
+        if (a.ord < boundary) != (b.ord < boundary) { return b.ord.cmp(a.ord) }
+        a.ord.cmp(b.ord)
+    })
+    let kept: u64 = 0
+    for i in 0..rows.len() {
+        if kept != 0 && set_compare(set_coll, rows[kept - 1], rows[i]) is .Equal { continue }
+        if i != kept { rows.swap(i, kept) }
+        kept += 1
+    }
+    rows.truncate(kept)
+}
+
+priv fn combine_rows(mut left: Relation, move right: Relation, op: SetOp, merge_sorted: bool) fails { Error } {
+    if right.cols.len() != left.cols.len() { fail Error.Unsupported }
+    for k in 0..left.cols.len() {
+        if left.set_coll[k] is .None && k < right.set_coll.len() && right.set_coll[k] is .Some(c) {
+            if c is .Unknown { fail Error.Unsupported }
+            left.set_coll[k] = .Some(c)
+        }
+        if k < left.col_kind.len() && k < right.col_kind.len() {
+            let (aff, kind) = merge_col_affinity(left.cols[k].affinity, left.col_kind[k], right.cols[k].affinity, right.col_kind[k])
+            left.cols[k].affinity = aff
+            left.col_kind[k] = kind
+        }
+        // SQLite wraps a multi-row VALUES compound tail as a derived subquery:
+        // a single plain VALUES run yields NONE affinity and BINARY collation;
+        // an unmerged multi-row VALUES yields its first row's collation (not explicit)
+        // and its merged column affinity.
+        match right.values_shape {
+            .SingleRun => {
+                if k < left.in_coll.len() { left.in_coll[k] = .Binary }
+                if k < left.in_explicit.len() { left.in_explicit[k] = false }
+                if k < left.in_aff.len() { left.in_aff[k] = .None }
+            }
+            .MultiArm | .MultiArmTailRun => {
+                if k < left.in_coll.len() { left.in_coll[k] = right.cols[k].coll }
+                if k < left.in_explicit.len() { left.in_explicit[k] = false }
+                if k < left.in_aff.len() { left.in_aff[k] = right.cols[k].affinity }
+            }
+            .None => {
+                if k < right.in_coll.len() { left.in_coll[k] = right.in_coll[k] }
+                if k < right.in_explicit.len() && k < left.in_explicit.len() { left.in_explicit[k] = right.in_explicit[k] }
+                if k < right.in_aff.len() && k < left.in_aff.len() { left.in_aff[k] = right.in_aff[k] }
+            }
+        }
+        if k < left.in_agg_ep.len() && k < right.in_agg_ep.len() {
+            left.in_agg_ep[k] = left.in_agg_ep[k] || right.in_agg_ep[k]
+        }
+    }
+    charge(mut left.retained, right.retained)?
+    let set_coll: [Option<Collation>] = left.set_coll.view_of()
+    if op is .UnionAll | .Union {
+        let boundary: u64 = left.rows.len()
+        left.rows.append_move(move right.rows)
+        if op is .UnionAll {
+            left.skipped += right.skipped
+            if merge_sorted {
+                for i in 0..left.rows.len() { left.rows[i].ord = i }
+                left.rows.sort_by(|a: OutRow, b: OutRow| -> Ordering {
+                    let cmp: Ordering = set_compare(set_coll, a, b)
+                    if !(cmp is .Equal) { return cmp }
+                    a.ord.cmp(b.ord)
+                })
+            }
+            return
+        }
+        unique_rows(set_coll, mut left.rows, boundary)
+    } else {
+        unique_rows(set_coll, mut left.rows, 0)
+        unique_rows(set_coll, mut right.rows, 0)
+        let kept: u64 = 0
+        let j: u64 = 0
+        for i in 0..left.rows.len() {
+            while j < right.rows.len() && set_compare(set_coll, right.rows[j], left.rows[i]) is .Less { j += 1 }
+            let present: bool = j < right.rows.len() && set_compare(set_coll, right.rows[j], left.rows[i]) is .Equal
+            if present != (op is .Intersect) { continue }
+            if i != kept { left.rows.swap(i, kept) }
+            kept += 1
+        }
+        left.rows.truncate(kept)
+    }
+    left.retained = 0
+    for row in left.rows { left.retained += row.bytes }
+}
+
+priv struct CompoundOrderKey {
+    order_idx: u64,
+    name: str,
+    qualifier: Option<str>,
+    in_main: bool,
+    saw_truth: bool = false,
+    resolved: Option<u32>,
+    qual_span: Option<StrSpan> = .None,
+    field_span: Option<StrSpan> = .None,
+    qual_use: Option<BoundUse> = .None,
+    field_use: Option<BoundUse> = .None,
+}
+
+priv fn col_rowid_source(t: TableRef, e: ExprKind) -> Option<u32> {
+    match e {
+        .Rowid => .Some(0u32),
+        .Col(ci) => {
+            if is_rowid_col(t, ci) {
+                return .Some(if ci.to_u64() < t.cols.len { t.cols[ci].source } else { 0u32 })
+            }
+            if t.root == 0 && ci.to_u64() < t.cols.len {
+                let c: ColSpec = t.cols[ci]
+                if c.visibility is .Rowid || c.integer_pk { return .Some(c.source) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn same_bound_col(t: TableRef, a: ExprKind, b: ExprKind) -> bool {
+    if col_rowid_source(t, a) is .Some(sa) && col_rowid_source(t, b) is .Some(sb) {
+        return sa == sb
+    }
+    match a {
+        .Col(ci) => match b { .Col(cj) => ci == cj, _ => false },
+        _ => false,
+    }
+}
+
+/// Match unresolved compound ORDER BY name terms against one bound arm.
+/// Within each arm, bare names match an explicit AS alias (excluding synthetic
+/// single-row `VALUES` names, which SQLite lowers without aliases) before
+/// resolving against the arm's FROM scope; ambiguous or missing names remain
+/// unresolved so subsequent arms (left-to-right) may still match them.
+priv fn match_compound_order(q: Query, schema: Schema, t: TableRef, wrapped_values: bool, mut keys: Vec<CompoundOrderKey>) fails { Error } {
+    for key in mut keys {
+        if key.resolved is .Some { continue }
+        let name: str = key.name
+        let in_main: bool = key.in_main
+        if key.qualifier is .None && !in_main && is_truth_name(name) {
+            let want: bool = name_eq(name, "true")
+            for k in 0..q.cols.len() {
+                if q.exprs[q.cols[k].expr.raw].kind is .Truth(tv) && tv == want {
+                    key.saw_truth = true
+                    break
+                }
+            }
+        }
+        if key.qualifier is .None && !in_main && q.value_rows.len() != 1 {
+            let hit: Option<u32> = .None
+            for k in 0..q.cols.len() {
+                if q.cols[k].alias is .Some(alias) && name_eq(alias, name) {
+                    hit = .Some(k.to_u32())
+                    break
+                }
+            }
+            if hit is .Some {
+                if key.saw_truth { fail Error.Unsupported }
+                key.resolved = hit
+                continue
+            }
+        }
+        let trig_qual: bool = is_trigger_qual_str(q, key.qualifier, in_main)
+        let ambiguous: bool = false
+        let resolved: Option<ExprKind> = try {
+            resolve_column_mode(q, t, name, key.qualifier, in_main, !trig_qual)?
+        } catch {
+            Error.Ambiguous => {
+                ambiguous = true
+                .None
+            }
+            e => fail e,
+        }
+        if ambiguous { continue }
+        let matched: Option<u32> = .None
+        if resolved is .Some(target) {
+            for k in 0..q.cols.len() {
+                if same_bound_col(t, target, q.exprs[q.cols[k].expr.raw].kind) {
+                    matched = .Some(k.to_u32())
+                    break
+                }
+            }
+        } else if trig_qual && !wrapped_values {
+            if q.outer is .Some(o) && outer_col_slot(o, name) is .Some(want_slot) {
+                for k in 0..q.cols.len() {
+                    let pn: ExprNode = q.exprs[q.cols[k].expr.raw]
+                    if pn.from_outer && pn.outer_col == want_slot {
+                        matched = .Some(k.to_u32())
+                        break
+                    }
+                }
+                if matched is .None && q.value_rows.len() > 1 {
+                    for ri in 1..q.value_rows.len() {
+                        let vr = q.value_rows[ri].view_of()
+                        let n: u64 = if vr.len() < q.cols.len() { vr.len() } else { q.cols.len() }
+                        for k in 0..n {
+                            let pn: ExprNode = q.exprs[vr[k].raw]
+                            if pn.from_outer && pn.outer_col == want_slot {
+                                matched = .Some(k.to_u32())
+                                break
+                            }
+                        }
+                        if matched is .Some { break }
+                    }
+                }
+            }
+        }
+        let .Some(col_idx) = matched else { continue }
+        if key.saw_truth { fail Error.Unsupported }
+        key.resolved = .Some(col_idx)
+        if resolved is .Some(target) && (key.qual_span is .Some || key.field_span is .Some) {
+            let (ok, src, col): (bool, u32, Option<u32>) = match target {
+                .Col(slot) => (true, t.cols[slot].source, if t.cols[slot].visibility is .Rowid { .None } else { .Some(slot) }),
+                .Rowid => (true, 0u32, .None),
+                _ => (false, 0u32, .None),
+            }
+            if ok {
+                if key.qual_span is .Some(qs) {
+                    key.qual_use = bound_site_use(q, schema, t, src, .None, true, qs)?
+                }
+                if key.field_span is .Some(fs) && col is .Some {
+                    key.field_use = bound_site_use(q, schema, t, src, col, false, fs)?
+                }
+            }
+        }
+    }
+}
+
+priv fn compound_order_keys(q: Query) -> Vec<CompoundOrderKey> {
+    let keys: Vec<CompoundOrderKey> = []
+    for i in 0..q.order.len() {
+        let o: OrderKey = q.order[i]
+        if o.is_ord { continue }
+        let node: ExprNode = q.exprs[o.expr.raw]
+        let .Name(span) = node.kind else { continue }
+        let name: str = span_str(q.lits.view_of(), span).clone()
+        let qualifier: Option<str> = match node.qualifier {
+            .Some(qs) => .Some(span_str(q.lits.view_of(), qs).clone()),
+            .None => .None,
+        }
+        let qual_span: Option<StrSpan> = .None
+        let field_span: Option<StrSpan> = .None
+        if q.sites.len() > 0 {
+            for site in q.sites {
+                match site.role {
+                    .Qualifier(id) => if id == o.expr { qual_span = .Some(site.span) },
+                    .Field(id) => if id == o.expr { field_span = .Some(site.span) },
+                    _ => (),
+                }
+            }
+        }
+        keys.push(CompoundOrderKey {
+            order_idx: i, name, qualifier, in_main: node.in_main,
+            resolved: .None,
+            qual_span, field_span,
+        })
+    }
+    keys
+}
+
+priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Scope, depth: u64, exists_only: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    let result: Relation = relation()
+    let keys: Vec<CompoundOrderKey> = if q.order.len() > 0 { compound_order_keys(q) } else { [] }
+    let pending: u64 = keys.len()
+    let saved_desc: bool = env.describe_only
+    let saved_nvm: bool = env.no_values_merge
+    defer {
+        env.describe_only = saved_desc
+        env.no_values_merge = saved_nvm
+    }
+    let unordered: bool = q.order.len() == 0 || (exists_only && q.offset == 0 && q.limit == .Some(1) && !compound_wraps_order(q))
+    let cap: Option<u64> = if q.limit == .Some(0) {
+        env.describe_only = true
+        .Some(0)
+    } else if unordered && q.limit is .Some(n) {
+        .Some(if n > std.u64.MAX - q.offset { std.u64.MAX } else { q.offset + n })
+    } else { .None }
+    let n_arms: u64 = q.arms.len()
+    // SQLite rewrites trailing UNIONs into UNION ALL under an unordered LIMIT 1
+    // without OFFSET when LIMIT is omitted or an integer literal 1 (bare only
+    // after single-row subquery clamping), stopping at UNION ALL, so it fires
+    // only for `UNION ALL* UNION*` when `allow_one`.
+    let all_ua: bool = true
+    let can_one: bool = true
+    let saw_union: bool = false
+    for j in 1..n_arms {
+        match q.arms[j].op {
+            .UnionAll => if saw_union { can_one = false }
+            .Union => { all_ua = false; saw_union = true }
+            _ => { all_ua = false; can_one = false; break }
+        }
+    }
+    if cap == .Some(1) && !all_ua && can_one && q.union_one == .Unsupported {
+        fail Error.Unsupported
+    }
+    let allow_one: bool = q.union_one is .Bare | .Signed
+    let short_one: bool = cap == .Some(1) && can_one && allow_one
+    let defer_combine: bool = !all_ua && !short_one
+    let arm_rels: Vec<Relation> = []
+    let merged_sort: bool = false
+    let any_multi_values: bool = false
+    let any_arm_coll: bool = false
+    for ok in q.order {
+        if q.exprs[ok.expr.raw].collate is .Some(c) && !(c is .Binary) { any_arm_coll = true }
+    }
+    for ai in 0..n_arms {
+        let arm = q.arms[ai]
+        if arm.after_with { env.no_values_merge = true }
+        let child: Query = child_query(mut env, arm.sql, arm.base)?
+        let outer_charge: u64 = 0
+        defer { env.retained -= outer_charge }
+        let copied: Option<(OuterScope, u64)> = if q.outer is .Some {
+            charge_clone_outer(mut env.retained, q.outer, depth)?
+        } else {
+            charge_clone_outer(mut env.retained, env.outer, depth)?
+        }
+        if copied is .Some((oc, ob)) {
+            child.outer = .Some(move oc)
+            outer_charge = ob
+        }
+        let arm_exists: bool = exists_only && (all_ua || short_one) && (q.offset == 0 || !child.distinct)
+        let arm_desc: bool = env.describe_only
+        let seen_total: u64 = result.rows.len() + result.skipped
+        if !arm_desc && all_ua && q.order.len() == 0 && !q.distinct && seen_total < q.offset &&
+            child.order.len() == 0 && !child.distinct && child.offset == 0 &&
+            child.agg_args.len() == 0 && !has_win(child) && child.group_by.len() == 0 &&
+            (ai == 0 || child.value_rows.len() <= 1) {
+            child.skip_proj = q.offset - seen_total
+        }
+        if !arm_desc && cap is .Some(need) && (all_ua || (need == 1 && can_one && allow_one)) {
+            if ai > 0 && seen_total >= need {
+                env.describe_only = true
+            } else if child.offset == 0 {
+                let rem: u64 = if ai == 0 { need } else if need > seen_total { need - seen_total } else { 0 }
+                match child.limit {
+                    .None => child.limit = .Some(rem),
+                    .Some(cl) => if cl > rem { child.limit = .Some(rem) },
+                }
+            }
+        }
+        let rows = relation()
+        if pending > 0 {
+            rows.order_keys = std.mem.replace(mut keys, [])
+            rows.order_wrapped_values = ai > 0 && child.value_rows.len() > 1
+        }
+        let sink = Output.memory()
+        let arm_out = run_query(mut p, mut child, schema, mut env, Run { destination: .Typed, depth, exists_only: arm_exists }, mut rows, mut sink)?
+        child.outer = .None
+        env.retained -= outer_charge
+        outer_charge = 0
+        if arm_out.used_outer { q.uses_outer = true }
+        if pending > 0 {
+            keys = std.mem.replace(mut rows.order_keys, [])
+            pending = 0
+            for key in keys { if key.resolved is .None { pending += 1 } }
+        }
+        if defer_combine || q.order.len() > 0 {
+            for has_ep in rows.in_agg_ep {
+                if has_ep { fail Error.Unsupported }
+            }
+        }
+        if rows.is_multi_values { any_multi_values = true }
+        if rows.values_later_coll { any_arm_coll = true }
+        else if !any_arm_coll {
+            for sc in rows.set_coll {
+                if sc is .Some(c) && !(c is .Binary) { any_arm_coll = true; break }
+            }
+        }
+        if (defer_combine || q.order.len() > 0) && any_multi_values && any_arm_coll {
+            fail Error.Unsupported
+        }
+        if defer_combine {
+            if arm_rels.len() > 0 && rows.cols.len() != arm_rels[0].cols.len() { fail Error.Unsupported }
+            arm_rels.push(move rows)
+        } else if arm.op is .Start { result = move rows }
+        else {
+            combine_rows(mut result, move rows, arm.op, merged_sort)?
+            if (arm.op is .Union | .Intersect | .Except) && !short_one { merged_sort = true }
+        }
+    }
+    if defer_combine && arm_rels.len() > 0 {
+        result = std.mem.replace(mut arm_rels[0], relation())
+        // Resolve each column's first non-default set collation across all arms
+        // before running any UNION/INTERSECT/EXCEPT so trailing arms govern the prefix.
+        for k in 0..result.set_coll.len() {
+            if result.set_coll[k] is .Some { continue }
+            for ai in 1..arm_rels.len() {
+                if k < arm_rels[ai].set_coll.len() && arm_rels[ai].set_coll[k] is .Some(c) {
+                    if c is .Unknown { fail Error.Unsupported }
+                    result.set_coll[k] = .Some(c)
+                    break
+                }
+            }
+        }
+        for ai in 1..arm_rels.len() {
+            let op: SetOp = q.arms[ai].op
+            let rhs: Relation = std.mem.replace(mut arm_rels[ai], relation())
+            combine_rows(mut result, move rhs, op, merged_sort)?
+            if op is .Union | .Intersect | .Except { merged_sort = true }
+        }
+    }
+    for key in keys {
+        let .Some(col_idx) = key.resolved else { fail Error.NotFound }
+        if env.tracking {
+            if key.qual_use is .Some(u) { env.resolved.push(u) }
+            if key.field_use is .Some(u) { env.resolved.push(u) }
+        }
+        let e: ExprId = q.order[key.order_idx].expr
+        q.exprs[e.raw].kind = ExprKind.Col(col_idx)
+        q.exprs[e.raw].qualifier = .None
+        q.exprs[e.raw].in_main = false
+    }
+    if result.skipped > 0 {
+        q.offset = if q.offset > result.skipped { q.offset - result.skipped } else { 0 }
+        result.skipped = 0
+    }
+    store_table(mut env, move result)?
+}

@@ -1,0 +1,1028 @@
+/// `bsqlite` join int-lookup, predicate evaluation, and row materialization.
+namespace bsqlite
+
+
+priv fn build_lookup_rows_with_key(k: JoinKey, rel: Relation, keep: [u64], use_keep: bool, hash_key: std.crypto.SipKey, mut retained: u64) -> Lookup fails { Error } {
+    let index: Lookup = Lookup { key: k, positions: std.SecureMap.with_key<Vec<u8>, u64>(hash_key), runs: [], has_real: false }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: u64 = if use_keep { keep.len } else { rel.rows.len() }
+    for pos in 0..count {
+        let at: u64 = if use_keep { keep[pos] } else { pos }
+        let v: OwnedVal = rel.rows[at].vals[k.right]
+        if v is .Null { continue }
+        if v is .Real { index.has_real = true }
+        let data: [u8] = match v { .Text(s) => s.view_of(), .Blob(b) => b.view_of(), _ => b"" }
+        join_bytes(k, owned_ref(v, 0, .Row), Buf { row: data, lits: b"", agg: b"" }, mut bytes)
+        charge(mut retained, 16)?
+        if (try index.positions.index_of_slice(bytes.view_of())).ok() is .Some(slot) {
+            let id: u64 = index.positions.values_view()[slot]
+            index.runs[id].push(at)
+        } else {
+            charge(mut retained, bytes.len() + 96)?
+            index.positions.insert(own_bytes(bytes.view_of()), index.runs.len())
+            index.runs.push([at])
+        }
+    }
+    index
+}
+
+
+priv fn build_lookup_with_key(k: JoinKey, rel: Relation, hash_key: std.crypto.SipKey, mut retained: u64) -> Lookup fails { Error } {
+    build_lookup_rows_with_key(k, rel, [], false, hash_key, mut retained)?
+}
+
+@derive(Copy)
+priv enum ProbeOn {
+    None,
+    KeepAll,
+    Strip(ExprId),
+}
+
+priv fn probe_residual(q: Query, on: ProbeOn, skip: ExprId, stripped: bool) -> Residual {
+    match on {
+        .None => .None
+        .KeepAll => .All
+        .Strip(root) => if stripped { strip_on(q, root, skip) } else { .All }
+    }
+}
+
+priv fn build_probe_with_key(q: Query, k: JoinKey, rel: Relation, keep: [u64], use_keep: bool, on: ProbeOn, hash_key: std.crypto.SipKey, mut retained: u64) -> (JoinStep, bool) fails { Error } {
+    if build_int_lookup_rows_with_key(k, rel, keep, use_keep, hash_key, mut retained) is .Some(ilookup) {
+        let stripped: bool = k.can_strip
+        let res: Residual = probe_residual(q, on, k.matched, stripped)
+        return (JoinStep.ProbeInt(move ilookup, move res), stripped)
+    }
+    let lookup: Lookup = build_lookup_rows_with_key(k, rel, keep, use_keep, hash_key, mut retained)?
+    let stripped: bool = k.can_strip && !k.numeric && !lookup.has_real
+    let res: Residual = probe_residual(q, on, k.matched, stripped)
+    (JoinStep.Probe(move lookup, move res), stripped)
+}
+
+priv struct Tuple {
+    priv values: Vec<Val>,
+    priv bytes: std.bytes.Bytes,
+    priv key: std.bytes.Bytes,
+    priv steps: u64 = 0,
+    priv sql: SqlState = SqlState {},
+    priv fast: bool = false,
+    priv skip_filter: bool = false,
+    priv memo_gen: u64 = 0,
+    priv usable: u64 = 0,
+    priv max_pg: u64 = 0,
+    priv reachable: u64 = 0,
+    priv direct_cols: Vec<u32> = [],
+}
+
+priv fn tuple_view(tuple: Tuple, t: TableRef, empty: [u64]) -> RowView {
+    RowView {
+        table: t, payload: tuple.bytes.view_of(), types: empty, offsets: empty, rowid: 0,
+        values: tuple.values.view_of(), aggs: tuple.values.view_of()[0..0], sql: tuple.sql,
+    }
+}
+
+@inline(always)
+priv fn cmp_i64_op(op: u8, a: i64, b: i64) -> bool {
+    if op == CMP_EQ { a == b }
+    else if op == CMP_NE { a != b }
+    else if op == CMP_LT { a < b }
+    else if op == CMP_LE { a <= b }
+    else if op == CMP_GT { a > b }
+    else { a >= b }
+}
+
+@inline
+priv fn eval_pred_fast(q: Query, t: TableRef, e: ExprId, tuple: Tuple, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    if tuple.fast && t.rowid_alias is .None {
+        let bound: u64 = std.num.min(tuple.values.len(), t.cols.len)
+        match q.exprs[e.raw].kind {
+            .Bin(bn) if bn.op >= CMP_EQ && bn.op <= CMP_GE => {
+                let lk: ExprKind = q.exprs[bn.lhs.raw].kind
+                let rk: ExprKind = q.exprs[bn.rhs.raw].kind
+                if lk is .Col(a) && a != ROWID_COL && a.to_u64() < bound && tuple.values[a] is .Int(va) {
+                    if rk is .Col(b) && b != ROWID_COL && b.to_u64() < bound && tuple.values[b] is .Int(vb) {
+                        return cmp_i64_op(bn.op, va, vb)
+                    }
+                    if rk is .Lit(.Int(vb)) {
+                        return cmp_i64_op(bn.op, va, vb)
+                    }
+                } else if rk is .Col(b) && b != ROWID_COL && b.to_u64() < bound && tuple.values[b] is .Int(vb) {
+                    if lk is .Lit(.Int(va)) {
+                        return cmp_i64_op(bn.op, va, vb)
+                    }
+                }
+            }
+            .CmpCol(x) if x.op >= CMP_EQ && x.op <= CMP_GE => {
+                if x.lit is .Int(vb) && x.col != ROWID_COL && x.col.to_u64() < bound && tuple.values[x.col] is .Int(va) {
+                    return cmp_i64_op(x.op, va, vb)
+                }
+            }
+            .Between(bt) if !bt.negated => {
+                if q.exprs[bt.operand.raw].kind is .Col(a) && a != ROWID_COL && a.to_u64() < bound && tuple.values[a] is .Int(va) {
+                    if q.exprs[bt.lo.raw].kind is .Lit(.Int(lv)) && q.exprs[bt.hi.raw].kind is .Lit(.Int(hv)) {
+                        return va >= lv && va <= hv
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    tmp.clear()
+    predicate(q, tuple_view(tuple, t, []), e, mut tmp)? is .True
+}
+
+@inline
+priv fn eval_filters(q: Query, t: TableRef, filters: [ExprId], tuple: Tuple, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    for e in filters {
+        if !eval_pred_fast(q, t, e, tuple, mut tmp)? { return false }
+    }
+    true
+}
+
+@inline
+priv fn eval_residual(q: Query, t: TableRef, source: u64, res: Residual, tuple: Tuple, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    match res {
+        .None => true
+        .One(e) => eval_pred_fast(q, t, e, tuple, mut tmp)?
+        .All => {
+            if q.sources[source].on is .Some(e) {
+                return eval_pred_fast(q, t, e, tuple, mut tmp)?
+            }
+            true
+        }
+    }
+}
+
+priv fn load_fields_into_tuple(src: TableRef, sscan: SourceScan, payload: [u8], rowid: i64, rec: Rec, start: u64, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes) fails { Error } {
+    let row: RowView = RowView {
+        table: src, payload, rowid,
+        types: rec.types.view_of(), offsets: rec.offs.view_of(), aggs: [], values: [], sql: sscan.scan.sql,
+    }
+    let rowid_off: u64 = if sscan.has_rowid { 1 } else { 0 }
+    if sscan.has_rowid && sscan.need_rowid {
+        tuple.values[start] = Val.Int(rowid)
+    }
+    for col in sscan.demanded {
+        cell_tmp.clear()
+        let v: Val = read_col(sscan.scan, row, col, mut cell_tmp)?
+        let dst: u64 = start + rowid_off + col.to_u64()
+        if class_rank(v) < 2 {
+            tuple.values[dst] = v
+            continue
+        }
+        let buf: Buf = Buf { row: payload, lits: sscan.scan.lits.view_of(), agg: cell_tmp.view_of() }
+        let data: [u8] = val_bytes(v, buf)
+        let at: u64 = tuple.bytes.len()
+        if at + data.len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+        tuple.bytes.push_bytes(data)
+        tuple.values[dst] = byte_value(is_text(v), at.to_u32(), data.len.to_u32(), .Row)
+    }
+}
+
+@inline
+priv fn clear_packed_tuple(packed_locals: [u32], start: u64, bytes: u64, mut tuple: Tuple) {
+    for loc in packed_locals { tuple.values[start + loc.to_u64()] = Val.Null }
+    tuple.bytes.truncate(bytes)
+}
+
+/// Decodes demanded fields of a local 1-byte-header SQLite record directly into
+/// `tuple` without filling `Rec` offset vectors. Returns `false` (leaving
+/// `tuple.bytes` truncated back) for short records, reals, multi-byte serial
+/// types, or headers requiring full `record_prefix` validation.
+@inline @overflow(wrap)
+priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64, mut tuple: Tuple) -> bool fails { Error } {
+    let need: u64 = sscan.fast_need.to_u64()
+    if need == 0 {
+        if sscan.has_rowid && sscan.need_rowid { tuple.values[start] = Val.Int(rowid) }
+        for i in 0..sscan.fast_count.to_u64() {
+            tuple.values[start + sscan.fast_dst[i].to_u64()] = Val.Int(rowid)
+        }
+        return true
+    }
+    if payload.len == 0 { return false }
+    let hb: u8 = payload[0]
+    if hb == 0u8 || hb >= 0x80u8 { return false }
+    let hlen: u64 = hb.to_u64()
+    if payload.len > 65535 || hlen > payload.len || hlen <= need { return false }
+    let stypes: [u8; 8] = [0u8; 8]
+    let offs: [u16; 8] = [0u16; 8]
+    let body: u64 = hlen
+    for k in 0..need {
+        let st: u8 = payload[1 + k]
+        if st >= 0x80u8 || st == 10u8 || st == 11u8 { return false }
+        let w: u64 = fast_serial_len(st)
+        if w > payload.len - body { return false }
+        stypes[k] = st
+        offs[k] = body.to_u16()
+        body += w
+    }
+    if 1 + need == hlen && body != payload.len { return false }
+    let mark: u64 = tuple.bytes.len()
+    if sscan.has_rowid && sscan.need_rowid { tuple.values[start] = Val.Int(rowid) }
+    for i in 0..sscan.fast_count.to_u64() {
+        let dst: u64 = start + sscan.fast_dst[i].to_u64()
+        let slot: u8 = sscan.fast_slot[i]
+        if slot == 0xffu8 {
+            tuple.values[dst] = Val.Int(rowid)
+            continue
+        }
+        let st: u8 = stypes[slot.to_u64()]
+        let off: u64 = offs[slot.to_u64()].to_u64()
+        if st == 0u8 {
+            tuple.values[dst] = Val.Null
+        } else if st <= 9u8 {
+            if st == 7u8 {
+                tuple.bytes.truncate(mark)
+                return false
+            }
+            let iv: i64 = read_int_fast(payload, off, st)
+            tuple.values[dst] = if sscan.fast_real[i] { Val.Real(iv.to_f64()) } else { Val.Int(iv) }
+        } else {
+            let w: u64 = ((st - 12u8) >> 1u8).to_u64()
+            let at: u64 = tuple.bytes.len()
+            if w > MAX_BUFFERED_RECORD || at > MAX_BUFFERED_RECORD - w { fail Error.ResourceLimit }
+            tuple.bytes.push_bytes(payload[off..(off + w)])
+            tuple.values[dst] = byte_value((st & 1u8) == 1u8, at.to_u32(), w.to_u32(), .Row)
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn slot_still_valid(pool: BufferPool, slot: u32, pgno: u32, inc: u64, content: u64) -> bool {
+    let s: u64 = slot.to_u64()
+    if s >= pool.frames.len() { return false }
+    if pool.frames[s] is .Some(f) {
+        return f.incarnation.raw == inc && f.content.raw == content && f.tag.page.raw == pgno && !(f.tag.version is .Private)
+    }
+    false
+}
+
+@inline(always)
+priv fn memo_slot_fast(mut p: Pager, cur: u32, gen: u64) -> u32 fails { Error } {
+    if p.memo.gen == gen {
+        let n: u64 = p.memo.pages.len()
+        if n != 0 {
+            let m = p.memo.pages[cur.to_u64() & (n - 1)]
+            if m.gen == gen && m.page == cur {
+                let slot: u64 = m.slot.to_u64()
+                if slot < p.pool.frames.len() {
+                    if p.pool.frames[slot] is .Some(f) {
+                        if f.incarnation.raw == m.incarnation.raw && f.tag.page.raw == cur && !(f.tag.version is .Private) {
+                            count_request(mut p)?
+                            if frame_needs_touch(f.heat, .Seek) {
+                                touch_frame_slow(mut p.pool, FrameId { raw: m.slot }, .Seek)
+                            }
+                            return m.slot
+                        }
+                    }
+                }
+            }
+        }
+    }
+    EMPTY_SLOT
+}
+
+@cold
+priv fn fetch_table_layout_cold(mut p: Pager, cur: u32, gen: u64) -> u32 needs { std.sys.Fs } fails { Error } {
+    let tk: Ticket = seek_fetch_ticket(mut p, cur, gen)?
+    let _ = seek_layout(mut p.pool, tk)?
+    tk.slot.raw
+}
+
+@inline(always)
+priv fn init_tuple_snap(mut p: Pager, mut tuple: Tuple) {
+    if p.fast_paths {
+        let gen: u64 = seek_memo_gen_fast(mut p)
+        if gen != 0 && p.phase is .Snapshot {
+            tuple.memo_gen = gen
+            tuple.usable = usable(p)
+            tuple.max_pg = page_count(p)
+            tuple.reachable = reachable_pages(p)
+            return
+        }
+    }
+    tuple.memo_gen = 0
+}
+
+@inline @overflow(wrap)
+priv fn table_leaf_cell_fast(page: [u8], h: PageLayout, i: u64) -> Option<TableCell> {
+    let u: u64 = page.len
+    if u < 256 || h.content > u || h.first > h.content || i >= h.count || i >= ((h.content - h.first) >> 1) {
+        return .None
+    }
+    let off: u64 = std.bytes.load_u16_be(page, h.first + (i << 1)).to_u64()
+    if off < h.content || off + 3 > u { return .None }
+    let b0: u8 = page[off]
+    if b0 == 0u8 || b0 >= 0x80u8 { return .None }
+    let total: u64 = b0.to_u64()
+    let r0: u8 = page[off + 1]
+    let rowid: i64 = 0
+    let body: u64 = 0
+    if r0 < 0x80u8 {
+        rowid = r0.to_i64()
+        body = off + 2
+    } else {
+        let r1: u8 = page[off + 2]
+        if r1 < 0x80u8 {
+            rowid = (((r0 & 0x7fu8).to_u64() << 7) | r1.to_u64()).to_i64()
+            body = off + 3
+        } else if off + 4 <= u && page[off + 3] < 0x80u8 {
+            rowid = (((r0 & 0x7fu8).to_u64() << 14) | ((r1 & 0x7fu8).to_u64() << 7) | page[off + 3].to_u64()).to_i64()
+            body = off + 4
+        } else {
+            return .None
+        }
+    }
+    if total > u - body { return .None }
+    .Some(TableCell { rowid, payload_off: body, total, local: total })
+}
+
+/// Resolves the table leaf frame for `target`, populating `ps.leaf_*` and
+/// returning its pool slot index (or `EMPTY_SLOT` to fall back).
+priv fn seek_rowid_leaf_fast(mut p: Pager, root: u32, target: i64, gen: u64, max_pg: u64, u: u64, mut ps: ProbeState) -> u32 needs { std.sys.Fs } fails { Error } {
+    if ps.leaf_gen == gen && ps.leaf_root == root && ps.leaf_layout.header.count > 0 &&
+        target >= ps.leaf_layout.low && target <= ps.leaf_layout.high &&
+        target >= ps.leaf_bounds.lo && target <= ps.leaf_bounds.hi &&
+        p.memo.gen == gen &&
+        slot_still_valid(p.pool, ps.leaf_slot, ps.leaf_pgno, ps.leaf_inc, ps.leaf_content) {
+        count_request(mut p)?
+        return ps.leaf_slot
+    }
+    let bounds: RowRange = RowRange {}
+    let strict: bool = true
+    let root_budget: u64 = 1
+    let sub_budget: u64 = 1
+    let pend: u64 = 0
+    let cur: u32 = root
+    let start_depth: u64 = 0
+    if ps.root_gen == gen && ps.root_pgno == root && p.memo.gen == gen &&
+        slot_still_valid(p.pool, ps.root_slot, root, ps.root_inc, ps.root_content) {
+        count_request(mut p)?
+        if ps.root_layout.header.kind == PAGE_LEAF_TABLE {
+            if ps.root_layout.header.count == 0 {
+                ps.leaf_gen = 0
+                ps.leaf_layout = ps.root_layout
+                ps.leaf_bounds = RowRange {}
+                ps.leaf_strict_bounds = true
+                ps.leaf_root_budget = 1
+                ps.leaf_sub_budget = 1
+                ps.leaf_depth = 0
+                return ps.root_slot
+            }
+            ps.leaf_gen = gen
+            ps.leaf_root = root
+            ps.leaf_pgno = root
+            ps.leaf_slot = ps.root_slot
+            ps.leaf_inc = ps.root_inc
+            ps.leaf_content = ps.root_content
+            ps.leaf_layout = ps.root_layout
+            ps.leaf_bounds = RowRange {}
+            ps.leaf_strict_bounds = true
+            ps.leaf_root_budget = 1
+            ps.leaf_sub_budget = 1
+            ps.leaf_depth = 0
+            return ps.root_slot
+        }
+        let rh: PageLayout = ps.root_layout.header
+        root_budget = rh.count + 2
+        if rh.count == 0 || ps.root_layout.high >= std.i64.MAX {
+            strict = false
+        } else {
+            pend = rh.count
+        }
+        let next: u32 = {
+            let page: [u8] = p.pool.slabs[ps.root_slot.to_u64()].view_range(0, u)
+            table_child(page, ps.root_layout, target, mut bounds)?
+        }
+        if next < 2 { return EMPTY_SLOT }
+        if next == root { strict = false }
+        cur = next
+        start_depth = 1
+    }
+    for depth in start_depth..MAX_BTREE_DEPTH {
+        if cur < 2 || cur.to_u64() > max_pg { return EMPTY_SLOT }
+        let slot: u32 = memo_slot_fast(mut p, cur, gen)?
+        if slot == EMPTY_SLOT {
+            slot = fetch_table_layout_cold(mut p, cur, gen)?
+        }
+        let s: SeekLayout = SeekLayout { header: PageLayout { kind: 0, first: 0, count: 0, content: 0 }, low: 0, high: 0 }
+        let inc: u64 = 0
+        let content: u64 = 0
+        let have_layout: bool = false
+        if p.pool.frames[slot.to_u64()] is .Some(f) {
+            if f.layout is .Table(epoch, layout) && epoch.raw == f.content.raw {
+                s = layout
+                inc = f.incarnation.raw
+                content = f.content.raw
+                have_layout = true
+            }
+        }
+        if !have_layout {
+            slot = fetch_table_layout_cold(mut p, cur, gen)?
+            if p.pool.frames[slot.to_u64()] is .Some(f) {
+                if f.layout is .Table(epoch, layout) && epoch.raw == f.content.raw {
+                    s = layout
+                    inc = f.incarnation.raw
+                    content = f.content.raw
+                    have_layout = true
+                }
+            }
+            if !have_layout { return EMPTY_SLOT }
+        }
+        let h: PageLayout = s.header
+        if depth == 0 && p.memo.gen == gen {
+            ps.root_gen = gen
+            ps.root_pgno = root
+            ps.root_slot = slot
+            ps.root_inc = inc
+            ps.root_content = content
+            ps.root_layout = s
+        }
+        if h.kind == PAGE_LEAF_TABLE {
+            if h.count == 0 {
+                if depth != 0 { return EMPTY_SLOT }
+                ps.leaf_gen = 0
+                ps.leaf_layout = s
+                ps.leaf_bounds = RowRange {}
+                ps.leaf_strict_bounds = true
+                ps.leaf_root_budget = 1
+                ps.leaf_sub_budget = 1
+                ps.leaf_depth = 0
+                return slot
+            }
+            let leaf_need: u64 = depth + 1
+            if leaf_need > sub_budget { sub_budget = leaf_need }
+            ps.leaf_gen = if p.memo.gen == gen { gen } else { 0 }
+            ps.leaf_root = root
+            ps.leaf_pgno = cur
+            ps.leaf_slot = slot
+            ps.leaf_inc = inc
+            ps.leaf_content = content
+            ps.leaf_layout = s
+            ps.leaf_bounds = bounds
+            ps.leaf_strict_bounds = strict
+            ps.leaf_root_budget = root_budget
+            ps.leaf_sub_budget = sub_budget
+            ps.leaf_depth = depth
+            return slot
+        }
+        if h.kind != PAGE_INTERIOR_TABLE { return EMPTY_SLOT }
+        if depth == 0 {
+            root_budget = h.count + 2
+        } else {
+            let need: u64 = depth + 2 + h.count + pend
+            if need > sub_budget { sub_budget = need }
+        }
+        if h.count == 0 || s.low < bounds.lo || s.high >= bounds.hi {
+            strict = false
+        } else {
+            pend += h.count
+        }
+        let next: u32 = {
+            let page: [u8] = p.pool.slabs[slot.to_u64()].view_range(0, u)
+            table_child(page, s, target, mut bounds)?
+        }
+        if next < 2 { return EMPTY_SLOT }
+        if next == cur { strict = false }
+        cur = next
+    }
+    EMPTY_SLOT
+}
+
+@inline
+priv fn decode_rowid_from_leaf(page: [u8], s: SeekLayout, target: i64, sscan: SourceScan, start: u64, mut tuple: Tuple) -> i8 fails { Error } {
+    let h: PageLayout = s.header
+    if h.count == 0 || target < s.low || target > s.high { return 0i8 }
+    if s.high.to_u64().wrapping_sub(s.low.to_u64()) == h.count - 1 {
+        let i: u64 = target.to_u64().wrapping_sub(s.low.to_u64())
+        if table_leaf_cell_fast(page, h, i) is .Some(c) && c.rowid == target {
+            let payload: [u8] = page[c.payload_off..(c.payload_off + c.local)]
+            return if load_local_fast(payload, target, sscan, start, mut tuple)? { 1i8 } else { -1i8 }
+        }
+        return -1i8
+    }
+    let .Some(c) = leaf_hit(page, s, target)? else { return 0i8 }
+    if c.local != c.total { return -1i8 }
+    let payload: [u8] = page[c.payload_off..(c.payload_off + c.local)]
+    if load_local_fast(payload, target, sscan, start, mut tuple)? { 1i8 } else { -1i8 }
+}
+
+@inline
+priv fn load_rowid_fast(mut p: Pager, table: Table, sscan: SourceScan, rowid: i64, start: u64, must_exist: bool, mut ps: ProbeState, mut tuple: Tuple) -> bool needs { std.sys.Fs } fails { Error } {
+    let gen: u64 = tuple.memo_gen
+    if gen != 0 && p.memo.gen == gen && sscan.fast_load && !table.without_rowid {
+        let slot: u32 = seek_rowid_leaf_fast(mut p, table.root, rowid, gen, tuple.max_pg, tuple.usable, mut ps)?
+        if slot != EMPTY_SLOT {
+            let r: i8 = {
+                let page: [u8] = p.pool.slabs[slot.to_u64()].view_range(0, tuple.usable)
+                decode_rowid_from_leaf(page, ps.leaf_layout, rowid, sscan, start, mut tuple)?
+            }
+            if r == 1i8 { return true }
+            if r == 0i8 {
+                if must_exist { fail Error.Corrupt }
+                return false
+            }
+        }
+    }
+    ps.cpage.pgno = 0
+    load_rowid_into_tuple(mut p, table, sscan, rowid, start, must_exist, mut ps.buf, mut tuple, mut ps.cell_tmp)?
+}
+
+priv fn load_rowid_into_tuple(mut p: Pager, table: Table, sscan: SourceScan, rowid: i64, start: u64, must_exist: bool, mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    let try_fast: bool = p.fast_paths && sscan.fast_load
+    let overflow: Option<TableCell> = {
+        match seek_local_rowid(mut p, table.root, rowid)? {
+            .Missing => {
+                if must_exist { fail Error.Corrupt }
+                return false
+            }
+            .Local(payload) => {
+                if try_fast && load_local_fast(payload, rowid, sscan, start, mut tuple)? { return true }
+                if sscan.scan.need > 0 { rec_fill(payload, sscan.scan.need, mut b.rec)? }
+                load_fields_into_tuple(table_ref_of(table), sscan, payload, rowid, b.rec, start, mut tuple, mut cell_tmp)?
+                return true
+            }
+            .Overflow(hit) => {
+                b.page.clear()
+                b.page.push_bytes(page_view(p, hit.ticket)?)
+                .Some(hit.cell)
+            }
+        }
+    }
+    let .Some(cell) = overflow else { return false }
+    let page: [u8] = b.page.view_range(0, usable(p))
+    let tail: RowTail = load_row(mut p, page, cell, sscan.scan, mut b.rec, mut b.bytes)?
+    let payload: [u8] = row_payload(page, cell, tail, b.bytes)
+    load_fields_into_tuple(table_ref_of(table), sscan, payload, cell.rowid, b.rec, start, mut tuple, mut cell_tmp)?
+    true
+}
+
+priv fn load_cell_into_tuple(mut p: Pager, table: Table, sscan: SourceScan, cell: TableCell, start: u64, mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let page: [u8] = b.page.view_range(0, usable(p))
+    let tail: RowTail = load_row(mut p, page, cell, sscan.scan, mut b.rec, mut b.bytes)?
+    let payload: [u8] = row_payload(page, cell, tail, b.bytes)
+    load_fields_into_tuple(table_ref_of(table), sscan, payload, cell.rowid, b.rec, start, mut tuple, mut cell_tmp)?
+}
+
+priv struct MatOut {
+    priv rows: Vec<OutRow> = [],
+    priv retained: u64 = 0,
+    priv added: u64 = 0,
+    priv filtered: bool = true,
+}
+
+priv fn new_admit_row(sscan: SourceScan) -> OutRow fails { Error } {
+    let vals: Vec<OwnedVal> = if sscan.pack {
+        if sscan.packed_locals.len() > 0 { Vec.with_capacity(sscan.packed_locals.len()) } else { [] }
+    } else {
+        Vec.filled(sscan.width, OwnedVal.Null)
+    }
+    let out: OutRow = OutRow { vals: move vals, keys: [], ord: 0, bytes: STORED_ROW_BYTES }
+    if !sscan.pack { charge(mut out.bytes, STORED_SLOT_BYTES * sscan.width)? }
+    out
+}
+
+priv fn push_admit_row(move out: OutRow, mut m: MatOut) fails { Error } {
+    charge(mut m.retained, out.bytes)?
+    m.added += out.bytes
+    m.rows.push(move out)
+}
+
+priv fn admit_payload(q: Query, t: TableRef, src: TableRef, sscan: SourceScan, payload: [u8], rowid: i64, rec: Rec, start: u64, filters: [ExprId], mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes, mut m: MatOut) fails { Error } {
+    let slot_cost: u64 = if sscan.pack { STORED_SLOT_BYTES } else { 0 }
+    if filters.len > 0 {
+        tuple.bytes.clear()
+        match (try load_fields_into_tuple(src, sscan, payload, rowid, rec, start, mut tuple, mut cell_tmp)) {
+            .Ok(_) => {
+                let ok: bool = eval_filters(q, t, filters, tuple, mut tmp)?
+                if !ok {
+                    clear_packed_tuple(sscan.packed_locals.view_of(), start, 0, mut tuple)
+                    return
+                }
+                let buf: Buf = Buf { row: tuple.bytes.view_of(), lits: b"", agg: b"" }
+                let out: OutRow = new_admit_row(sscan)?
+                for loc in sscan.packed_locals {
+                    let v: Val = tuple.values[start + loc.to_u64()]
+                    charge(mut out.bytes, slot_cost + val_bytes(v, buf).len)?
+                    if sscan.pack { out.vals.push(owned_of(v, buf)) } else { out.vals[loc] = owned_of(v, buf) }
+                }
+                clear_packed_tuple(sscan.packed_locals.view_of(), start, 0, mut tuple)
+                push_admit_row(move out, mut m)?
+                return
+            }
+            .Err(.ResourceLimit) => {
+                // Match un-pushed filtering when a single row's demanded fields
+                // exceed MAX_BUFFERED_RECORD: defer the filter to join time.
+                clear_packed_tuple(sscan.packed_locals.view_of(), start, 0, mut tuple)
+                m.filtered = false
+            }
+            .Err(e) => fail e,
+        }
+    }
+    let row: RowView = RowView {
+        table: src, payload, rowid,
+        types: rec.types.view_of(), offsets: rec.offs.view_of(), aggs: [], values: [], sql: sscan.scan.sql,
+    }
+    let buf: Buf = Buf { row: payload, lits: sscan.scan.lits.view_of(), agg: b"" }
+    let out: OutRow = new_admit_row(sscan)?
+    let rowid_off: u64 = if sscan.has_rowid { 1 } else { 0 }
+    if sscan.has_rowid && sscan.need_rowid {
+        charge(mut out.bytes, slot_cost)?
+        if sscan.pack { out.vals.push(OwnedVal.Int(rowid)) } else { out.vals[0] = OwnedVal.Int(rowid) }
+    }
+    for col in sscan.demanded {
+        cell_tmp.clear()
+        let v: Val = read_col(sscan.scan, row, col, mut cell_tmp)?
+        let vbuf: Buf = if src.cols[col].generated_virtual {
+            Buf { row: payload, lits: sscan.scan.lits.view_of(), agg: cell_tmp.view_of() }
+        } else { buf }
+        charge(mut out.bytes, slot_cost + val_bytes(v, vbuf).len)?
+        if sscan.pack { out.vals.push(owned_of(v, vbuf)) } else { out.vals[rowid_off + col.to_u64()] = owned_of(v, vbuf) }
+    }
+    push_admit_row(move out, mut m)?
+}
+
+priv fn admit_copied_cell(mut p: Pager, q: Query, t: TableRef, table: Table, sscan: SourceScan, cell: TableCell, start: u64, filters: [ExprId], mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes, mut m: MatOut) needs { std.sys.Fs } fails { Error } {
+    let page: [u8] = b.page.view_range(0, usable(p))
+    let tail: RowTail = load_row(mut p, page, cell, sscan.scan, mut b.rec, mut b.bytes)?
+    let payload: [u8] = row_payload(page, cell, tail, b.bytes)
+    admit_payload(q, t, table_ref_of(table), sscan, payload, cell.rowid, b.rec, start, filters, mut tuple, mut cell_tmp, mut tmp, mut m)?
+}
+
+priv fn admit_rowid(mut p: Pager, q: Query, t: TableRef, table: Table, sscan: SourceScan, rowid: i64, must_exist: bool, start: u64, filters: [ExprId], mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes, mut m: MatOut) needs { std.sys.Fs } fails { Error } {
+    let overflow: Option<TableCell> = {
+        match seek_local_rowid(mut p, table.root, rowid)? {
+            .Missing => {
+                if must_exist { fail Error.Corrupt }
+                return
+            }
+            .Local(payload) => {
+                if sscan.scan.need > 0 { rec_fill(payload, sscan.scan.need, mut b.rec)? }
+                admit_payload(q, t, table_ref_of(table), sscan, payload, rowid, b.rec, start, filters, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                return
+            }
+            .Overflow(hit) => {
+                b.page.clear()
+                b.page.push_bytes(page_view(p, hit.ticket)?)
+                .Some(hit.cell)
+            }
+        }
+    }
+    if overflow is .Some(cell) {
+        admit_copied_cell(mut p, q, t, table, sscan, cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+    }
+}
+
+/// Copies the current frame of a clustered `IndexCursor` into `b.page` when
+/// entry `j` matches `plan`, returning `(ord, cell)`. Reuses the cached copy
+/// in `b.page` while `cpage` still matches the frame's live pool ticket,
+/// pager snapshot/mutation epochs, and usable page size.
+priv fn load_clustered_entry(mut p: Pager, mut ic: IndexCursor, j: u64, plan: Option<IndexPlan>, lits: [u8], mut b: ScanBuffers, mut cpage: ClusteredPageCache) -> (Ordering, Option<TableCell>) needs { std.sys.Fs } fails { Error } {
+    let top: u64 = ic.frames.len() - 1
+    let h: PageLayout = ic.frames[top].layout
+    let u: u64 = usable(p)
+    if plan is .Some(ix) {
+        let mut_target: Vec<OwnedVal> = []
+        let (ord, _) = ic.entry(mut p, j, ix, lits, [], mut mut_target)?
+        if !(ord is .Equal) { return (ord, .None) }
+    }
+    if ic.frames[top].bytes.len() == 0 {
+        let hint: ReadHint = if plan is .Some { .Seek } else { .Scan }
+        let tk: Ticket = ensure_ticket(mut p, mut ic.frames[top], hint)?
+        let hit: bool = cpage.pgno != 0 && cpage.pgno == tk.tag.page.raw &&
+            cpage.usable == u && b.page.len() == u &&
+            cpage.slot == tk.slot.raw && cpage.inc == tk.incarnation.raw &&
+            cpage.content == tk.content.raw && version_eq(cpage.version, tk.tag.version) &&
+            cpage.mutation == p.mutation.raw && cpage.schema_epoch == p.schema_epoch.raw &&
+            cpage.snap_id == p.snap.id.raw && cpage.lease_id == p.lease.id.raw
+        if hit {
+            if p.phase is .Opening || p.phase is .Poisoned { fail Error.Corrupt }
+        } else {
+            cpage.pgno = 0
+            b.page.clear()
+            b.page.push_bytes(page_view(p, tk)?[0..u])
+            cpage = ClusteredPageCache {
+                pgno: tk.tag.page.raw, slot: tk.slot.raw, usable: u,
+                inc: tk.incarnation.raw, content: tk.content.raw,
+                mutation: p.mutation.raw, schema_epoch: p.schema_epoch.raw,
+                snap_id: p.snap.id.raw, lease_id: p.lease.id.raw,
+                version: tk.tag.version,
+            }
+        }
+    } else {
+        cpage.pgno = 0
+        b.page.clear()
+        b.page.push_bytes(ic.frames[top].bytes.view_range(0, u))
+    }
+    let cell: IndexCell = index_cell(b.page.view_range(0, u), h, j)?
+    (.Equal, .Some(TableCell { rowid: 0, payload_off: cell.payload_off, total: cell.total, local: cell.local }))
+}
+
+priv fn load_clustered_local(mut p: Pager, mut ic: IndexCursor, j: u64, plan: Option<IndexPlan>, lits: [u8], table: Table, sscan: SourceScan, start: u64, mut b: ScanBuffers, mut cpage: ClusteredPageCache, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes) -> Ordering needs { std.sys.Fs } fails { Error } {
+    let (ord, found) = load_clustered_entry(mut p, mut ic, j, plan, lits, mut b, mut cpage)?
+    if ord is .Equal && found is .Some(cell) {
+        load_cell_into_tuple(mut p, table, sscan, cell, start, mut b, mut tuple, mut cell_tmp)?
+    }
+    ord
+}
+
+@derive(Copy)
+priv enum IndexHit {
+    Rowid(i64),
+    Clustered(u64),
+    PrimaryCell(TableCell),
+}
+
+priv fn next_index_hit(mut p: Pager, mut ic: IndexCursor, plan: IndexPlan, lits: [u8], table: Table, primary: Vec<IndexKey>, slots: [u64], mut target: Vec<OwnedVal>, mut b: ScanBuffers) -> Option<IndexHit> needs { std.sys.Fs } fails { Error } {
+    let .Some(j) = ic.next(mut p, lits)? else { return .None }
+    match plan.tail {
+        .Rowid => {
+            let (ord, rowid) = ic.entry(mut p, j, plan, lits, [], mut target)?
+            if ord is .Greater { return .None }
+            if ord is .Less { fail Error.Corrupt }
+            let .Some(id) = rowid else { fail Error.Corrupt }
+            .Some(.Rowid(id))
+        }
+        .Clustered(_) => .Some(.Clustered(j)),
+        .Primary(_) => {
+            let (ord, _) = ic.entry(mut p, j, plan, lits, slots, mut target)?
+            if ord is .Greater { return .None }
+            if ord is .Less { fail Error.Corrupt }
+            let cell: TableCell = primary_hit(mut p, table_ref_of(table), primary, target, mut b)?
+            .Some(.PrimaryCell(cell))
+        }
+    }
+}
+
+priv fn step_index_to_tuple(mut p: Pager, mut ic: IndexCursor, plan: IndexPlan, lits: [u8], table: Table, sscan: SourceScan, start: u64, primary: Vec<IndexKey>, slots: [u64], mut target: Vec<OwnedVal>, mut b: ScanBuffers, mut cpage: ClusteredPageCache, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    if plan.tail is .Primary { cpage.pgno = 0 }
+    let .Some(hit) = next_index_hit(mut p, mut ic, plan, lits, table, primary, slots, mut target, mut b)? else { return false }
+    match hit {
+        .Rowid(id) => {
+            cpage.pgno = 0
+            let _ = load_rowid_into_tuple(mut p, table, sscan, id, start, true, mut b, mut tuple, mut cell_tmp)?
+        }
+        .Clustered(j) => {
+            let ord: Ordering = load_clustered_local(mut p, mut ic, j, .Some(plan), lits, table, sscan, start, mut b, mut cpage, mut tuple, mut cell_tmp)?
+            if ord is .Greater { return false }
+            if ord is .Less { fail Error.Corrupt }
+        }
+        .PrimaryCell(cell) => {
+            cpage.pgno = 0
+            load_cell_into_tuple(mut p, table, sscan, cell, start, mut b, mut tuple, mut cell_tmp)?
+        }
+    }
+    true
+}
+
+priv fn materialize_join_source(mut p: Pager, q: Query, t: TableRef, schema: Schema, table_idx: u64, start: u64, sscan: SourceScan, access: SourceAccess, filters: [ExprId], mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> (Relation, u64, bool) needs { std.sys.Fs } fails { Error } {
+    let table: Table = schema.tables[table_idx]
+    let rel: Relation = table_description(table, !table.without_rowid)
+    if access is .Empty { return (move rel, 0, true) }
+    let b: ScanBuffers = scan_buffers(p)
+    let cell_tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let m: MatOut = MatOut { rows: [], retained, added: 0, filtered: true }
+    match access {
+        .Empty | .Materialized(_) => (),
+        .RowidPoint(target) => {
+            admit_rowid(mut p, q, t, table, sscan, target, false, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+        }
+        .RowidRange(range) => {
+            scan_rowid_materialize(mut p, q, t, table, sscan, range, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+        }
+        .FullTable => {
+            if table.without_rowid {
+                let cpage: ClusteredPageCache = ClusteredPageCache {}
+                let ic: IndexCursor = IndexCursor.open_borrowed(p, table.root, .None)
+                while ic.next(mut p, b"")? is .Some(j) {
+                    let (_, found) = load_clustered_entry(mut p, mut ic, j, .None, b"", mut b, mut cpage)?
+                    if found is .Some(cell) {
+                        admit_copied_cell(mut p, q, t, table, sscan, cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                    }
+                }
+            } else {
+                scan_rowid_materialize(mut p, q, t, table, sscan, RowRange {}, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+            }
+        }
+        .IndexScan(plan, unique_eq, _) => {
+            let lits: [u8] = q.lits.view_of()
+            let (primary, slots) = index_primary_locator(schema, table, plan.tail)?
+            let target: Vec<OwnedVal> = []
+            let cpage: ClusteredPageCache = ClusteredPageCache {}
+            let ic: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .Some(plan))
+            while next_index_hit(mut p, mut ic, plan, lits, table, primary, slots.view_of(), mut target, mut b)? is .Some(hit) {
+                match hit {
+                    .Rowid(id) => {
+                        cpage.pgno = 0
+                        admit_rowid(mut p, q, t, table, sscan, id, true, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                    }
+                    .Clustered(j) => {
+                        let (ord, found) = load_clustered_entry(mut p, mut ic, j, .Some(plan), lits, mut b, mut cpage)?
+                        if ord is .Greater { break }
+                        if ord is .Less { fail Error.Corrupt }
+                        if found is .Some(cell) {
+                            admit_copied_cell(mut p, q, t, table, sscan, cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                        }
+                    }
+                    .PrimaryCell(cell) => {
+                        cpage.pgno = 0
+                        admit_copied_cell(mut p, q, t, table, sscan, cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                    }
+                }
+                if unique_eq { break }
+            }
+        }
+    }
+    let MatOut { rows: out_rows, retained: new_ret, added, filtered } = move m
+    retained = new_ret
+    rel.rows = move out_rows
+    rel.retained = added
+    (move rel, added, filtered)
+}
+
+priv fn scan_rowid_materialize(mut p: Pager, q: Query, t: TableRef, table: Table, sscan: SourceScan, range: RowRange, start: u64, filters: [ExprId], mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes, mut m: MatOut) needs { std.sys.Fs } fails { Error } {
+    let c: TableCursor = TableCursor.open(p, table.root, false)
+    c.range = range
+    let src: TableRef = table_ref_of(table)
+    let u: u64 = usable(p)
+    while next_leaf(mut c, mut p)? is .Some(leaf) {
+        let count: u64 = leaf.layout.count
+        let spill_at: u64 = count
+        let spill_cell: Option<TableCell> = {
+            let page: [u8] = leaf.view(p)?
+            let found: Option<TableCell> = .None
+            for i in 0..count {
+                match c.local_cell(page, leaf.layout, i)? {
+                    .Skip => (),
+                    .Row(rowid, payload) => {
+                        if sscan.scan.need > 0 { rec_fill(payload, sscan.scan.need, mut b.rec)? }
+                        admit_payload(q, t, src, sscan, payload, rowid, b.rec, start, filters, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                    }
+                    .Spilled => {
+                        let cell: TableCell = table_leaf_cell(page, leaf.layout.cell(page, i)?, page.len)?
+                        b.page.clear()
+                        b.page.push_bytes(page)
+                        spill_at = i
+                        found = .Some(cell)
+                        break
+                    }
+                }
+            }
+            found
+        }
+        if spill_cell is .Some(first_cell) {
+            admit_copied_cell(mut p, q, t, table, sscan, first_cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+            for i in (spill_at + 1)..count {
+                let page: [u8] = b.page.view_range(0, u)
+                let cell: TableCell = c.cell(page, leaf.layout, i)?
+                if cell.rowid < range.lo { continue }
+                if cell.rowid > range.hi { return }
+                admit_copied_cell(mut p, q, t, table, sscan, cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+            }
+        }
+    }
+}
+
+priv fn filter_source(q: Query, t: TableRef, rel: Relation, start: u64, width: u64, filters: [ExprId], mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> Kept fails { Error } {
+    let keep: Vec<u64> = []
+    let saved: u64 = retained
+    for at in 0..rel.rows.len() {
+        tuple.bytes.clear()
+        let vals: [OwnedVal] = rel.rows[at].vals.view_of()
+        let lent: bool = for j in 0..width {
+            if (try lend_owned(vals[j], .Row, mut tuple.bytes)).ok() is .Some(v) {
+                tuple.values[start + j] = v
+            } else {
+                for r in 0..j { tuple.values[start + r] = Val.Null }
+                break false
+            }
+        } else { true }
+        if !lent {
+            retained = saved
+            tuple.bytes.clear()
+            return Kept {}
+        }
+        let ok: bool = eval_filters(q, t, filters, tuple, mut tmp)?
+        for j in 0..width { tuple.values[start + j] = Val.Null }
+        if ok {
+            if (try charge(mut retained, 8)) is .Err(_) {
+                retained = saved
+                tuple.bytes.clear()
+                return Kept {}
+            }
+            keep.push(at)
+        }
+    }
+    tuple.bytes.clear()
+    if keep.len() == rel.rows.len() {
+        retained = saved
+        return Kept { active: false, applied: true, rows: [] }
+    }
+    Kept { active: true, applied: true, rows: move keep }
+}
+
+@inline
+priv fn join_step(mut tuple: Tuple) fails { Error } {
+    tuple.steps += 1
+    if tuple.steps > 25_000_000 { fail Error.ResourceLimit }
+}
+
+@inline
+priv fn lend_join_val(v: OwnedVal, mut data: std.bytes.Bytes) -> Val fails { Error } {
+    match v {
+        .Null => Val.Null,
+        .Int(x) => Val.Int(x),
+        _ => lend_owned(v, .Row, mut data)?,
+    }
+}
+
+@inline
+priv fn probe_int_val(v: Val, numeric: bool, tuple: Tuple) -> Option<i64> {
+    if v is .Int(n) { return .Some(n) }
+    int_probe_key(v, numeric, Buf { row: tuple.bytes.view_of(), lits: b"", agg: b"" })
+}
+
+@inline
+priv fn emit_join_row(mut p: Pager, q: Query, t: TableRef, tuple: Tuple, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if tuple.fast && tuple.direct_cols.len() > 0 && (q.filter is .None || tuple.skip_filter) &&
+        !q.has_agg && !has_win(q) && !q.stream && q.order.len() == 0 && !q.distinct && acc.results.cap == 0 {
+        acc.seen += 1
+        if acc.seen <= q.skip_proj {
+            acc.results.skipped += 1
+        } else {
+            let ncols: u64 = tuple.direct_cols.len()
+            let vals: Vec<OwnedVal> = Vec.with_capacity(ncols)
+            let data: u64 = 0
+            let row_bytes: u64 = 80
+            for ci in tuple.direct_cols {
+                let v: Val = tuple.values[ci]
+                match v {
+                    .Int(x) => {
+                        charge(mut row_bytes, 32)?
+                        vals.push(OwnedVal.Int(x))
+                    }
+                    .Null => {
+                        charge(mut row_bytes, 32)?
+                        vals.push(OwnedVal.Null)
+                    }
+                    .Real(f) => {
+                        charge(mut row_bytes, 32)?
+                        vals.push(OwnedVal.Real(f))
+                    }
+                    _ => {
+                        let buf: Buf = Buf { row: tuple.bytes.view_of(), lits: q.lits.view_of(), agg: b"" }
+                        let n: u64 = val_bytes(v, buf).len
+                        account_proj_mult(q.stepped, n, 1, mut data, mut row_bytes)?
+                        vals.push(owned_of(v, buf))
+                    }
+                }
+            }
+            charge(mut acc.results.retained, row_bytes)?
+            acc.results.rows.push(OutRow { vals: move vals, keys: [], ord: acc.seen, bytes: row_bytes })
+            let rn: u64 = acc.results.rows.len()
+            if rn > acc.results.peak { acc.results.peak = rn }
+        }
+        if q.limit is .Some(n) {
+            let cap: u64 = if n > std.u64.MAX - q.offset { std.u64.MAX } else { q.offset + n }
+            if acc.results.rows.len() + acc.results.skipped >= cap { acc.stopped = true }
+        }
+        return
+    }
+    emit(mut p, q, tuple_view(tuple, t, []), no_tail(), mut acc, mut out)?
+}
+
+priv fn join_try_loaded(mut p: Pager, q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, res: Residual, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
+    let sp: StepPlan = steps[k]
+    let accept: bool = eval_residual(q, t, sp.source, res, tuple, mut acc.tmp)? &&
+        eval_filters(q, t, sp.on_filters.view_of(), tuple, mut acc.tmp)?
+    if accept && eval_filters(q, t, sp.post_filters.view_of(), tuple, mut acc.tmp)? {
+        if k + 1 == steps.len {
+            emit_join_row(mut p, q, t, tuple, mut acc, mut out)?
+        } else {
+            join_next(mut p, q, t, schema, env, ids, scans, steps, k + 1, mut tuple, mut probes, mut acc, mut out)?
+        }
+    }
+    accept
+}
+
+@inline
+priv fn join_try_row(mut p: Pager, q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, rel: Relation, at: u64, bytes: u64, res: Residual, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
+    join_step(mut tuple)?
+    let sp: StepPlan = steps[k]
+    let vals: [OwnedVal] = rel.rows[at].vals.view_of()
+    if sp.packed {
+        for j in 0..sp.packed_locals.len() {
+            tuple.values[sp.start + sp.packed_locals[j].to_u64()] = lend_join_val(vals[j], mut tuple.bytes)?
+        }
+        let accept: bool = join_try_loaded(mut p, q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)?
+        clear_packed_tuple(sp.packed_locals.view_of(), sp.start, bytes, mut tuple)
+        return accept
+    }
+    for j in 0..sp.width {
+        tuple.values[sp.start + j] = lend_join_val(vals[j], mut tuple.bytes)?
+    }
+    let accept: bool = join_try_loaded(mut p, q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)?
+    for j in 0..sp.width { tuple.values[sp.start + j] = Val.Null }
+    tuple.bytes.truncate(bytes)
+    accept
+}

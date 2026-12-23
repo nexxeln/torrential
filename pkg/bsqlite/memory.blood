@@ -1,0 +1,183 @@
+namespace bsqlite
+
+/// The committed bytes of a private database: a `:memory:` connection or an
+/// opened image, laid out as its main file would be. Nothing else can name,
+/// lock, read or recover it, so a commit copies pages straight in: no
+/// journal, checksum, sync or read-back.
+pub struct MemoryBase { priv bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub fn MemoryBase.len(m: MemoryBase) -> u64 { m.bytes.len() }
+
+/// Replace `dst` with the `len` bytes at `at`, as a file read would.
+fn MemoryBase.read(m: MemoryBase, at: u64, len: u64, mut dst: std.bytes.Bytes) fails { Error } {
+    if at > m.bytes.len() || len > m.bytes.len() - at { fail Error.Truncated }
+    dst.clear()
+    dst.push_bytes(m.bytes.view_range(at, at + len))
+}
+
+/// A private pager over `image`, or a writer's empty virtual database. The
+/// image passes a stored main file's checks: its header's whole pages.
+priv fn acquire_memory(image: [u8], access: Access) -> Pager fails { Error } {
+    let p = opening_pager(":memory:", access, "")?
+    p.work = workspace_new(if access is .Reader { ScratchPolicy.ReadOnly } else { ScratchPolicy.Memory })
+    p.lease.scope = .PrivateVolume
+    p.lease.guard = .Private
+    if image.len != 0 {
+        let head = decode_head(image, image.len)?
+        if extent_pages(head) * head.header.page_size != image.len { fail Error.Truncated }
+        p.pool = pool_for(geometry(head.header.page_size, head.header.reserved)?, p.cache_size, access)?
+        p.snap.head = head
+        p.snap.base = .Main
+        p.snap.main_bytes = image.len
+        p.memory.bytes.push_bytes(image)
+    }
+    set_phase(mut p, .Snapshot)?
+    p
+}
+
+/// A private database seeded with per-connection `SipKey` `key` for keyed query
+/// hash tables: `image`, or a new empty one for a writer. It has no name,
+/// journal, log or scratch file, so no call on it reaches std.sys.Fs.
+pub fn Database.open_memory_with_key(image: [u8], access: Access, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+    if access is .SharedWriter || (image.len == 0 && access is .Reader) { fail Error.Usage }
+    let p = acquire_memory(image, access)?
+    if access is .Reader { return Database { session: read_session_with_key(move p, key)?, reads: [] } }
+    let session = writer_session_with_key(move p, key)?
+    session.boundary = .Statement
+    Database { session, reads: [] }
+}
+
+/// A private database: `image`, or a new empty one for a writer. It has no
+/// name, journal, log or scratch file, so no call on it reaches std.sys.Fs.
+/// Its hash tables use an all-zero key. When querying untrusted data, call
+/// `Database.open_memory_with_key` with a key from `std.sys.Random`.
+pub fn Database.open_memory(image: [u8], access: Access) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_memory_with_key(image, access, default_hash_key())?
+}
+
+/// Open a fresh, private, writable in-memory database seeded with
+/// per-connection `SipKey` `key` for keyed query hash tables.
+@inline
+pub fn Database.open_memory_rw_with_key(key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_memory_with_key([], .Exclusive, key)?
+}
+
+/// Open a fresh, private, writable in-memory database. Its hash tables use an
+/// all-zero key. When querying untrusted data, call
+/// `Database.open_memory_rw_with_key` with a key from `std.sys.Random`.
+@inline
+pub fn Database.open_memory_rw() -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_memory_rw_with_key(default_hash_key())?
+}
+
+/// Patch only the 12 header bytes that change on a counter/extent-only commit:
+/// change_counter (24..28 BE), page_count (28..32 BE), and version-valid-for
+/// (92..96 BE), matching `encode_head` when `h.rest.count is .Valid`.
+@inline
+priv fn patch_header_12(mut dst: std.bytes.Bytes, h: Head) {
+    let cc = h.header.change_counter
+    dst.put_u32_be(24, cc)
+    dst.put_u32_be(28, h.header.page_count.to_u32())
+    dst.put_u32_be(92, cc)
+}
+
+/// Write a single `memory_dirty` `.Main(main_epoch)` frame back to `p.memory`.
+priv fn flush_memory_frame(mut p: Pager, slot: FrameId) fails { Error } {
+    let idx = slot.raw.to_u64()
+    if idx >= p.pool.frames.len() { fail Error.Corrupt }
+    let .Some(f0) = p.pool.frames[idx] else { return }
+    if !f0.memory_dirty { return }
+    if !(p.lease.scope is .PrivateVolume) || !(p.snap.base is .Main) { fail Error.Corrupt }
+    let .Main(e) = f0.tag.version else { fail Error.Corrupt }
+    let g = p.pool.geometry
+    let pages = extent_pages(p.snap.head)
+    let total = pages * g.size
+    if e.raw != p.snap.main_epoch.raw || f0.tag.page.raw == 0 || f0.tag.page.raw.to_u64() > pages {
+        fail Error.Corrupt
+    }
+    if p.memory.bytes.len() < total { p.memory.bytes.resize(total, 0) }
+    let at = page_offset(g, f0.tag.page)?
+    if at > total || g.size > total - at { fail Error.Corrupt }
+    let page = slot_bytes(p.pool, slot)
+    if page.len != g.size { fail Error.Corrupt }
+    p.memory.bytes.copy_from_slice(at, page, 0, g.size)
+    let f = f0
+    f.memory_dirty = false
+    p.pool.frames[idx] = .Some(f)
+    if p.pool.memory_dirty_count == 0 { fail Error.Corrupt }
+    p.pool.memory_dirty_count -= 1
+}
+
+@cold
+priv fn flush_memory_slow(mut p: Pager) fails { Error } {
+    if !(p.lease.scope is .PrivateVolume) || !(p.snap.base is .Main) { fail Error.Corrupt }
+    let g = p.pool.geometry
+    let pages = extent_pages(p.snap.head)
+    let total = pages * g.size
+    if p.memory.bytes.len() < total { p.memory.bytes.resize(total, 0) }
+    let epoch = p.snap.main_epoch
+    for i in 0..p.pool.frames.len() {
+        let .Some(f0) = p.pool.frames[i] else { continue }
+        if !f0.memory_dirty { continue }
+        let .Main(e) = f0.tag.version else { fail Error.Corrupt }
+        if e.raw != epoch.raw || f0.tag.page.raw == 0 || f0.tag.page.raw.to_u64() > pages {
+            fail Error.Corrupt
+        }
+        let at = page_offset(g, f0.tag.page)?
+        if at > total || g.size > total - at { fail Error.Corrupt }
+        let page = slot_bytes(p.pool, FrameId { raw: i.to_u32() })
+        if page.len != g.size { fail Error.Corrupt }
+        p.memory.bytes.copy_from_slice(at, page, 0, g.size)
+        let f = f0
+        f.memory_dirty = false
+        p.pool.frames[i] = .Some(f)
+        if p.pool.memory_dirty_count == 0 { fail Error.Corrupt }
+        p.pool.memory_dirty_count -= 1
+    }
+    if p.pool.memory_dirty_count != 0 { fail Error.Corrupt }
+}
+
+/// Write every `memory_dirty` `.Main(main_epoch)` frame back to `p.memory`.
+/// O(1) when `p.pool.memory_dirty_count == 0`.
+@inline
+priv fn flush_memory(mut p: Pager) fails { Error } {
+    if p.pool.memory_dirty_count == 0 { return }
+    flush_memory_slow(mut p)?
+}
+
+/// Publish a sealed batch: size the image to the new extent, then copy each
+/// changed page directly from its resident private frame (or fault if spilled).
+priv fn install_memory(mut p: Pager, batch: Sealed) needs { std.sys.Fs } fails { Error } {
+    check_batch(p, batch)?
+    let g = p.pool.geometry
+    let total = extent_pages(batch.to) * g.size
+    p.memory.bytes.resize(total, 0)
+    let d = p.edits.heads
+    let it = scan_dir(d)
+    let seen = 0u64
+    loop {
+        let .Some((id, entry)) = next_entry_raw(mut p.work, d, mut it)? else { break }
+        let .Head(v) = entry else { fail Error.Corrupt }
+        if v.raw == 0 { fail Error.Corrupt }
+        let at = page_offset(g, id)?
+        if at > total || g.size > total - at { fail Error.Corrupt }
+        if resident(p.pool, private_tag(id, v)) is .Some(t) {
+            let page = slot_bytes(p.pool, t.slot)
+            if page.len != g.size { fail Error.Corrupt }
+            p.memory.bytes.copy_from_slice(at, page, 0, g.size)
+        } else {
+            let t = fetch(mut p, id, .Current, .Seek)?
+            let page = frame_view(p.pool, t)?
+            if page.len != g.size { fail Error.Corrupt }
+            p.memory.bytes.copy_from_slice(at, page, 0, g.size)
+        }
+        seen += 1
+    }
+    if seen != batch.changed { fail Error.Corrupt }
+    if batch.header_only_page1 {
+        if p.memory.bytes.len() < DB_HEADER_LEN || batch.to.header.page_count > MAX_DB_PAGES {
+            fail Error.Corrupt
+        }
+        patch_header_12(mut p.memory.bytes, batch.to)
+    }
+}

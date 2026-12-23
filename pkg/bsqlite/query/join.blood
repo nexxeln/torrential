@@ -1,0 +1,1048 @@
+namespace bsqlite
+
+priv const EMPTY_SLOT: u32 = std.u32.MAX
+priv const MIN_INDEX_PROBE_ROWS: u64 = 64
+priv const MAX_EST_ROWS: u64 = 1_000_000_000
+priv const INDEX_BATCH_CAP: u64 = 8
+
+@derive(Copy, Eq)
+priv enum TailWhere { Defer, Inline }
+
+@derive(Copy, Eq)
+priv enum IdxScanMode { RangeAsc, RangeDesc, UniqueEqAsc, UniqueEqDesc }
+
+/// Only equality between two direct columns with compatible affinities can
+/// become a hash key. The ON expression still decides acceptance unless the
+/// matched equality is proven equivalent to the hash probe. Runs preserve the
+/// input order of duplicate keys.
+@derive(Copy)
+priv struct JoinKey {
+    priv left: u32,
+    priv right: u32,
+    priv coll: Collation,
+    priv numeric: bool,
+    priv matched: ExprId,
+    priv can_strip: bool,
+}
+
+priv struct Lookup {
+    priv key: JoinKey,
+    priv positions: std.SecureMap<Vec<u8>, u64>,
+    priv runs: Vec<Vec<u64>>,
+    priv has_real: bool,
+}
+
+/// Flat-chained hash index for strictly INTEGER build keys. Rows are inserted
+/// in reverse order so walking a bucket chain preserves ascending build-row
+/// order without a separate tail array. When `rows` is empty, slot `i` maps
+/// directly to `rel.rows[i]`; otherwise `rows[i]` stores the source row index.
+priv struct IntLookup {
+    priv key: JoinKey,
+    priv head: Vec<u32>,
+    priv next: Vec<u32>,
+    priv keys: Vec<i64>,
+    priv rows: Vec<u32>,
+    priv mask: u64,
+    priv hash_key: std.crypto.SipKey,
+}
+
+@derive(Copy)
+priv enum Residual {
+    All,
+    None,
+    One(ExprId),
+}
+
+@derive(Copy, Eq)
+priv enum ProbeKind {
+    Rowid,
+    Clustered,
+    UniqueSecondary,
+    Secondary,
+}
+
+/// Per-step metadata for a direct secondary-index or clustered-PK join probe.
+priv struct IndexProbe {
+    priv key: JoinKey,
+    priv table_idx: u64,
+    priv root: u32,
+    priv arity: u64,
+    priv tail: IndexTail,
+    priv index_key: IndexKey,
+    priv probe_aff: Affinity,
+    priv unique_single: bool,
+    priv slots: Vec<u64>,
+    priv primary: Vec<IndexKey>,
+}
+
+/// Identity of the borrowed clustered page currently copied into `ScanBuffers.page`.
+priv struct ClusteredPageCache {
+    priv pgno: u32 = 0,
+    priv slot: u32 = 0,
+    priv usable: u64 = 0,
+    priv inc: u64 = 0,
+    priv content: u64 = 0,
+    priv mutation: u64 = 0,
+    priv schema_epoch: u64 = 0,
+    priv snap_id: u64 = 0,
+    priv lease_id: u64 = 0,
+    priv version: VersionKey = .Virtual(Epoch { raw: 0 }),
+}
+
+/// Reusable scratch buffers kept per join step for rowid and index probes.
+priv struct ProbeState {
+    priv ic: IndexCursor,
+    priv buf: ScanBuffers,
+    priv cpage: ClusteredPageCache = ClusteredPageCache {},
+    priv key_buf: std.bytes.Bytes,
+    priv cell_tmp: std.bytes.Bytes,
+    priv target: Vec<OwnedVal>,
+    priv leaf_gen: u64 = 0,
+    priv leaf_root: u32 = 0,
+    priv leaf_pgno: u32 = 0,
+    priv leaf_slot: u32 = 0,
+    priv leaf_inc: u64 = 0,
+    priv leaf_content: u64 = 0,
+    priv leaf_layout: SeekLayout = SeekLayout { header: PageLayout { kind: 0, first: 0, count: 0, content: 0 }, low: 0, high: 0 },
+    priv leaf_bounds: RowRange = RowRange {},
+    priv leaf_strict_bounds: bool = false,
+    priv leaf_root_budget: u64 = 0,
+    priv leaf_sub_budget: u64 = 0,
+    priv leaf_depth: u64 = 0,
+    priv root_gen: u64 = 0,
+    priv root_pgno: u32 = 0,
+    priv root_slot: u32 = 0,
+    priv root_inc: u64 = 0,
+    priv root_content: u64 = 0,
+    priv root_layout: SeekLayout = SeekLayout { header: PageLayout { kind: 0, first: 0, count: 0, content: 0 }, low: 0, high: 0 },
+}
+
+/// Demanded-column projection for one physical base-table source.
+priv struct SourceScan {
+    priv is_base: bool = false,
+    priv pack: bool = false,
+    priv width: u64 = 0,
+    priv scan: Query,
+    priv demanded: Vec<u32>,
+    priv packed_locals: Vec<u32>,
+    priv has_rowid: bool,
+    priv need_rowid: bool,
+    priv fast_load: bool = false,
+    priv fast_need: u8 = 0,
+    priv fast_count: u8 = 0,
+    priv fast_slot: [u8; 4] = [0u8; 4],
+    priv fast_dst: [u16; 4] = [0u16; 4],
+    priv fast_real: [bool; 4] = [false; 4],
+}
+
+priv fn empty_source_scan() -> SourceScan {
+    SourceScan { is_base: false, pack: false, width: 0, scan: empty_query(), demanded: [], packed_locals: [], has_rowid: false, need_rowid: false }
+}
+
+priv fn step_packing(sscan: SourceScan) -> (bool, Vec<u32>) {
+    if sscan.is_base && sscan.pack {
+        (true, sscan.packed_locals.clone())
+    } else {
+        (false, [])
+    }
+}
+
+/// Entry path for a base table or already-materialized join source.
+@derive(Copy)
+priv enum SourceAccess {
+    Materialized(u64),
+    Empty,
+    RowidPoint(i64),
+    RowidRange(RowRange),
+    IndexScan(IndexPlan, bool, bool),
+    FullTable,
+}
+
+priv struct SourceEstimate {
+    priv access: SourceAccess,
+    priv table_rows: u64,
+    priv est_rows: u64,
+    priv selective: bool,
+}
+
+priv enum JoinStep {
+    Walk(Residual),
+    WalkRows(Vec<u64>, Residual),
+    Probe(Lookup, Residual),
+    ProbeInt(IntLookup, Residual),
+    ProbeRowid(JoinKey, u64, Residual),
+    ProbeIndex(IndexProbe, Residual),
+}
+
+priv struct StepPlan {
+    priv source: u64,
+    priv start: u64,
+    priv width: u64,
+    priv packed: bool,
+    priv packed_locals: Vec<u32>,
+    priv step: JoinStep,
+    /// Conjuncts checked before a row counts as matched (used for reordered
+    /// inner joins where ON/WHERE conjuncts are attached once fully bound).
+    priv on_filters: Vec<ExprId>,
+    /// Conjuncts from WHERE checked after a step produces a row (matched or
+    /// LEFT JOIN NULL-padded), so outer-join padding is never altered.
+    priv post_filters: Vec<ExprId>,
+}
+
+priv struct Conjunct {
+    priv expr: ExprId,
+    priv from_where: bool,
+    priv srcs: Vec<u64>,
+    priv max_src: u64,
+    priv assigned: bool,
+}
+
+priv struct Kept {
+    priv active: bool = false,
+    priv applied: bool = false,
+    priv rows: Vec<u64> = [],
+}
+
+priv struct InnerPlan {
+    priv steps: Vec<StepPlan>,
+    priv plan: Plan,
+    priv empty: bool,
+}
+
+@derive(Copy)
+priv struct CandScore {
+    priv tier: u64,
+    priv probe_rank: u64,
+    priv equi: u64,
+    priv rows: u64,
+    priv preds: u64,
+    priv source: u64,
+}
+
+priv fn empty_probe_state() -> ProbeState {
+    ProbeState {
+        ic: IndexCursor {
+            frames: [], spare: std.bytes.Bytes.new(), next_page: .None, remaining: 0,
+            scratch: std.bytes.Bytes.new(), rec: Rec { types: [], offs: [], body: 0 }, borrowed: true, phase: 0,
+        },
+        buf: ScanBuffers.empty(),
+        key_buf: std.bytes.Bytes.new(),
+        cell_tmp: std.bytes.Bytes.new(),
+        target: [],
+    }
+}
+
+@inline
+priv fn is_src_rowid_local(table: Table, local: u64) -> bool {
+    if table.without_rowid { return false }
+    if local == 0 { return true }
+    table.rowid_alias is .Some(a) && local == a.to_u64() + 1
+}
+
+@inline
+priv fn local_to_table_col(table: Table, local: u64) -> Option<u32> {
+    if table.without_rowid {
+        if local < table.cols.len() { return .Some(local.to_u32()) }
+        return .None
+    }
+    if local == 0 || local > table.cols.len() { return .None }
+    .Some((local - 1).to_u32())
+}
+
+@inline
+priv fn table_ref_of(table: Table) -> TableRef from { table } {
+    TableRef {
+        cols: table.cols.view_of(), without_rowid: table.without_rowid,
+        rowid_alias: table.rowid_alias, root: table.root, generated: .Some(table.generated.view_of()),
+    }
+}
+
+priv fn build_source_scan(q: Query, table: Table, start: u64, width: u64) -> SourceScan fails { Error } {
+    let has_rowid: bool = !table.without_rowid
+    let rowid_off: u64 = if has_rowid { 1 } else { 0 }
+    let ncols: u64 = table.cols.len()
+    let demand: Vec<bool> = Vec.filled(ncols, false)
+    let need_rowid: bool = false
+    for node in q.exprs {
+        let gcol: Option<u32> = match node.kind {
+            .Col(ci) => .Some(ci),
+            .CmpCol(x) => .Some(x.col),
+            _ => .None,
+        }
+        if gcol is .Some(ci) {
+            let cu: u64 = ci.to_u64()
+            if cu >= start && cu < start + width {
+                let local: u64 = cu - start
+                if has_rowid && local == 0 {
+                    need_rowid = true
+                } else if local_to_table_col(table, local) is .Some(tc) {
+                    demand[tc] = true
+                }
+            }
+        }
+    }
+    let src: TableRef = table_ref_of(table)
+    let scan: Query = empty_query()
+    scan.sql = q.sql
+    let has_dflt: bool = for j in 0..ncols {
+        if !(table.cols[j].dflt is .None) {
+            break true
+        }
+    } else { false }
+    if has_dflt { bind_defaults(mut scan, src)? }
+    let demanded: Vec<u32> = []
+    let packed_locals: Vec<u32> = []
+    if has_rowid && need_rowid { packed_locals.push(0u32) }
+    let has_virt: bool = false
+    for j in 0..ncols {
+        if !demand[j] { continue }
+        let col: u32 = j.to_u32()
+        demanded.push(col)
+        packed_locals.push((j + rowid_off).to_u32())
+        if table.cols[j].generated_virtual { has_virt = true }
+        let end: u64 = tree_slot(src, col)
+        if end > scan.need { scan.need = end }
+        if end > 0 {
+            if scan.resident.len() == 0 { scan.resident = Vec.filled(ncols, false) }
+            if scan.resident.len() < end { scan.resident.reserve(end - scan.resident.len()) }
+            while scan.resident.len() < end { scan.resident.push(false) }
+            scan.resident[end - 1] = true
+        }
+    }
+    if has_virt {
+        for ci in 0..ncols {
+            let slot: i64 = table.cols[ci].slot
+            if slot >= 0 && slot.to_u64() + 1 > scan.need { scan.need = slot.to_u64() + 1 }
+        }
+        if scan.resident.len() < scan.need { scan.resident.reserve(scan.need - scan.resident.len()) }
+        while scan.resident.len() < scan.need { scan.resident.push(true) }
+        for item in mut scan.resident { item = true }
+    }
+    scan.need_cmp = scan.need
+    let fast_load: bool = !has_virt && demanded.len() <= 4 && scan.need <= 8
+    let fast_slot: [u8; 4] = [0u8; 4]
+    let fast_dst: [u16; 4] = [0u16; 4]
+    let fast_real: [bool; 4] = [false; 4]
+    if fast_load {
+        for i in 0..demanded.len() {
+            let col: u32 = demanded[i]
+            let dst: u64 = rowid_off + col.to_u64()
+            if dst > 65535 { fast_load = false; break }
+            fast_dst[i] = dst.to_u16()
+            if is_rowid_col(src, col) {
+                fast_slot[i] = 0xffu8
+                fast_real[i] = false
+            } else {
+                let slot: i64 = table.cols[col].slot
+                if slot < 0 || slot >= 8 || slot.to_u64() >= scan.need { fast_load = false; break }
+                fast_slot[i] = slot.to_u8()
+                fast_real[i] = table.cols[col].affinity is .Real
+            }
+        }
+    }
+    let fast_need: u8 = if fast_load { scan.need.to_u8() } else { 0u8 }
+    let fast_count: u8 = if fast_load { demanded.len().to_u8() } else { 0u8 }
+    // Pack only when skipping at least two slots (or every slot); dense and
+    // rowid-only-excluded widths avoid per-row packed_locals indirection.
+    let pack: bool = width > 0 && (packed_locals.len() == 0 || packed_locals.len() + 2 <= width)
+    SourceScan {
+        is_base: true, pack, width, scan, demanded, packed_locals, has_rowid, need_rowid,
+        fast_load, fast_need, fast_count, fast_slot, fast_dst, fast_real,
+    }
+}
+
+/// Estimates the row count of a table b-tree from at most two cached pool reads.
+/// Leaf roots return their exact cell count.
+priv fn estimate_table_rows(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let u: u64 = usable(p)
+    let (is_leaf, count, child): (bool, u64, u32) = {
+        let t: Ticket = fetch(mut p, PageId { raw: root }, .Current, .Seek)?
+        let page: [u8] = page_view(p, t)?[0..u]
+        let hdr: u64 = page_header_off(root)
+        let h: PageLayout = page_layout(page, hdr)?
+        if h.kind == PAGE_LEAF_TABLE || h.kind == PAGE_LEAF_INDEX {
+            (true, h.count, 0u32)
+        } else if h.kind == PAGE_INTERIOR_TABLE || h.kind == PAGE_INTERIOR_INDEX {
+            let first: u32 = if h.count == 0 {
+                page_right_child(page, hdr)?
+            } else {
+                be32(page, h.cell(page, 0)?)?
+            }
+            (false, h.count, first)
+        } else {
+            fail Error.Corrupt
+        }
+    }
+    if is_leaf { return count }
+    let children: u64 = count + 1
+    if child < 2 || child.to_u64() > page_count(p) { return std.num.min(MAX_EST_ROWS, children * 64) }
+    let ct: Ticket = fetch(mut p, PageId { raw: child }, .Current, .Seek)?
+    let cpage: [u8] = page_view(p, ct)?[0..u]
+    let ch: PageLayout = page_layout(cpage, 0)?
+    let est: u64 = if ch.kind == PAGE_LEAF_TABLE || ch.kind == PAGE_LEAF_INDEX {
+        children.saturating_mul(std.num.max(1u64, ch.count))
+    } else {
+        children.saturating_mul(ch.count + 1).saturating_mul(64)
+    }
+    std.num.min(MAX_EST_ROWS, std.num.max(1u64, est))
+}
+
+priv fn equi_key_from(q: Query, t: TableRef, op: ExprBin, a: u32, b: u32, left: u32, right: u32, start: u64, e: ExprId) -> Option<JoinKey> {
+    if right.to_u64() < start { return .None }
+    let aa: Affinity = t.cols[left].affinity
+    let ab: Affinity = t.cols[right].affinity
+    let numeric: bool = numeric_affinity(aa) && numeric_affinity(ab)
+    if aa != ab && !numeric { return .None }
+    let coll: Collation = comparison_coll(q, op.lhs, op.rhs)
+    let can_strip: bool = (coll is .Binary) &&
+        q.facts[op.lhs.raw].aff == t.cols[a].affinity &&
+        q.facts[op.rhs.raw].aff == t.cols[b].affinity
+    .Some(JoinKey { left, right: right - start.to_u32(), coll, numeric, matched: e, can_strip })
+}
+
+priv fn probe_kind_rank(kind: Option<ProbeKind>) -> u64 {
+    match kind {
+        .Some(.Rowid) => 4,
+        .Some(.Clustered) => 3,
+        .Some(.UniqueSecondary) => 2,
+        .Some(.Secondary) => 1,
+        .None => 0,
+    }
+}
+
+@derive(Copy)
+priv enum ProbeTarget {
+    Rowid,
+    Clustered,
+    Index(u64, bool),
+}
+
+priv fn usable_table_index(ix: DbIndex, table: Table) -> bool {
+    name_eq(ix.table, table.name) && ix.predicate.len == 0 &&
+        ix.layout.arity > 0 && ix.root >= 2 && ix.layout.keys.len() > 0
+}
+
+priv fn primary_locator(schema: Schema, table: Table, ix_idx: u64) -> Option<(Vec<IndexKey>, Vec<u64>)> fails { Error } {
+    let .Some(cluster) = table.cluster else { return .None }
+    if !cluster.ordered { return .None }
+    let primary: Vec<IndexKey> = cluster.terms.clone()
+    let slots: Vec<u64> = locator_slots(schema.indexes[ix_idx].layout.keys, primary)?
+    .Some((primary, slots))
+}
+
+priv fn index_primary_locator(schema: Schema, table: Table, tail: IndexTail) -> (Vec<IndexKey>, Vec<u64>) fails { Error } {
+    if tail is .Primary(ix_idx) {
+        if primary_locator(schema, table, ix_idx)? is .Some(pair) { return pair }
+        fail Error.Unsupported
+    }
+    ([], [])
+}
+
+/// Checks whether a validated join key `k` can directly probe `table` via rowid,
+/// clustered PK, or a full non-partial, non-expression secondary index.
+priv fn find_join_probe(schema: Schema, table: Table, hint: IndexHint, k: JoinKey) -> Option<ProbeTarget> {
+    if is_src_rowid_local(table, k.right.to_u64()) {
+        return if k.coll is .Binary { .Some(.Rowid) } else { .None }
+    }
+    if hint is .Table || hint is .Force { return .None }
+    let .Some(tc) = local_to_table_col(table, k.right.to_u64()) else { return .None }
+    let col: ColSpec = table.cols[tc]
+    if col.generated_virtual || col.slot < 0 { return .None }
+    if table.without_rowid {
+        let .Some(cluster) = table.cluster else { return .None }
+        if !cluster.ordered { return .None }
+        if cluster.terms.len() > 0 {
+            let lead: IndexKey = cluster.terms[0]
+            if lead.column == tc && !(lead.coll is .Unknown) && lead.coll == k.coll {
+                return .Some(.Clustered)
+            }
+        }
+    }
+    let best: Option<ProbeTarget> = .None
+    for i in 0..schema.indexes.len() {
+        let ix: DbIndex = schema.indexes[i]
+        if !usable_table_index(ix, table) { continue }
+        let lead: IndexKey = ix.layout.keys[0]
+        if lead.column != tc || lead.coll is .Unknown || lead.coll != k.coll { continue }
+        if ix.unique && !table.without_rowid && ix.layout.keys.len() == 1 {
+            return .Some(.Index(i, true))
+        }
+        if best is .None { best = .Some(.Index(i, false)) }
+    }
+    best
+}
+
+priv fn probe_target_kind(target: ProbeTarget) -> ProbeKind {
+    match target {
+        .Rowid => .Rowid,
+        .Clustered => .Clustered,
+        .Index(_, uniq) => if uniq { .UniqueSecondary } else { .Secondary },
+    }
+}
+
+priv fn classify_join_probe(schema: Schema, table: Table, hint: IndexHint, k: JoinKey) -> Option<ProbeKind> {
+    match find_join_probe(schema, table, hint, k) {
+        .Some(tgt) => .Some(probe_target_kind(tgt)),
+        .None => .None,
+    }
+}
+
+priv fn build_index_probe(schema: Schema, table_idx: u64, table: Table, k: JoinKey, target: ProbeTarget) -> Option<IndexProbe> fails { Error } {
+    let .Some(tc) = local_to_table_col(table, k.right.to_u64()) else { return .None }
+    let ab: Affinity = table.cols[tc].affinity
+    // For TEXT-to-TEXT equality both sides already carry TEXT affinity, so
+    // `compare` does not coerce numeric values to text; passing BLOB matches
+    // `compare(v, Text, ev, Text)` without triggering `single_key_order`'s
+    // one-sided numeric-to-text conversion against `.None`.
+    let probe_aff: Affinity = if k.numeric { ab } else if ab is .Text { .Blob } else { ab }
+    match target {
+        .Rowid => .None,
+        .Clustered => {
+            let .Some(cluster) = table.cluster else { return .None }
+            .Some(IndexProbe {
+                key: k, table_idx, root: table.root, arity: cluster.terms.len(),
+                tail: .Clustered(table_idx), index_key: cluster.terms[0], probe_aff,
+                unique_single: cluster.terms.len() == 1, slots: [], primary: [],
+            })
+        }
+        .Index(idx, unique_single) => {
+            let ix: DbIndex = schema.indexes[idx]
+            let lead: IndexKey = ix.layout.keys[0]
+            let (tail, slots, primary): (IndexTail, Vec<u64>, Vec<IndexKey>) = if table.without_rowid {
+                let .Some((prim, loc)) = primary_locator(schema, table, idx)? else { return .None }
+                (.Primary(idx), loc, prim)
+            } else {
+                (.Rowid, [], [])
+            }
+            .Some(IndexProbe {
+                key: k, table_idx, root: ix.root, arity: ix.layout.arity,
+                tail, index_key: lead, probe_aff, unique_single, slots, primary,
+            })
+        }
+    }
+}
+
+priv fn should_use_index_probe(kind: ProbeKind, outer_est: u64, inner_est: u64) -> bool {
+    if inner_est < MIN_INDEX_PROBE_ROWS { return false }
+    match kind {
+        .Rowid => outer_est <= inner_est.saturating_mul(2) || outer_est <= 256,
+        .Clustered => outer_est.saturating_mul(2) <= inner_est || outer_est <= 128,
+        .UniqueSecondary => outer_est.saturating_mul(4) <= inner_est || outer_est <= 128,
+        .Secondary => outer_est.saturating_mul(8) <= inner_est || outer_est <= 128,
+    }
+}
+
+priv fn join_key(q: Query, t: TableRef, source: u64, start: u64, e: ExprId) -> Option<JoinKey> {
+    let kind: ExprKind = q.exprs[e.raw].kind
+    if kind is .And(a, b) {
+        if join_key(q, t, source, start, a) is .Some(k) { return .Some(k) }
+        return join_key(q, t, source, start, b)
+    }
+    let .Bin(op) = kind else { return .None }
+    if op.op != CMP_EQ { return .None }
+    let .Col(a) = q.exprs[op.lhs.raw].kind else { return .None }
+    let .Col(b) = q.exprs[op.rhs.raw].kind else { return .None }
+    let left: u32 = if a < b { a } else { b }
+    let right: u32 = if a < b { b } else { a }
+    if left.to_u64() >= start || t.cols[right].source.to_u64() != source { return .None }
+    equi_key_from(q, t, op, a, b, left, right, start, e)
+}
+
+priv fn key_rank(schema: Schema, tidx: Option<u64>, hint: IndexHint, k: JoinKey) -> u64 {
+    let bonus: u64 = if k.can_strip && k.numeric { 1 } else { 0 }
+    if tidx is .Some(ti) {
+        probe_kind_rank(classify_join_probe(schema, schema.tables[ti], hint, k)) * 2 + bonus
+    } else {
+        bonus
+    }
+}
+
+priv fn best_on_key(q: Query, t: TableRef, schema: Schema, tidx: Option<u64>, hint: IndexHint, n: u64, source: u64, start: u64, e: ExprId, all_safe: bool) -> Option<JoinKey> {
+    let raw: Vec<ExprId> = []
+    flatten_and(q, e, mut raw)
+    if !all_safe {
+        // Keep left-to-right ON evaluation when any conjunct may fail or vary:
+        // only pick the first equality before any unsafe conjunct.
+        let srcs: Vec<u64> = []
+        for ce in raw {
+            srcs.clear()
+            if !collect_sources(q, t, n, ce, mut srcs) { break }
+            if join_key(q, t, source, start, ce) is .Some(k) { return .Some(k) }
+        }
+        return .None
+    }
+    let best: Option<JoinKey> = .None
+    let best_rank: u64 = 0
+    for ce in raw {
+        let .Some(k) = join_key(q, t, source, start, ce) else { continue }
+        let rank: u64 = key_rank(schema, tidx, hint, k)
+        if best is .None || rank > best_rank {
+            best = .Some(k)
+            best_rank = rank
+        }
+    }
+    best
+}
+
+priv fn equi_key(q: Query, t: TableRef, source: u64, start: u64, placed: [bool], e: ExprId) -> Option<JoinKey> {
+    let .Bin(op) = q.exprs[e.raw].kind else { return .None }
+    if op.op != CMP_EQ { return .None }
+    let .Col(a) = q.exprs[op.lhs.raw].kind else { return .None }
+    let .Col(b) = q.exprs[op.rhs.raw].kind else { return .None }
+    if a.to_u64() >= t.cols.len || b.to_u64() >= t.cols.len { return .None }
+    let sa: u64 = t.cols[a].source.to_u64()
+    let sb: u64 = t.cols[b].source.to_u64()
+    let (left, right): (u32, u32) = if sa == source && sb < placed.len && placed[sb] {
+        (b, a)
+    } else if sb == source && sa < placed.len && placed[sa] {
+        (a, b)
+    } else {
+        return .None
+    }
+    equi_key_from(q, t, op, a, b, left, right, start, e)
+}
+
+priv fn pack_join_key(k: JoinKey, packed: bool, packed_locals: [u32]) -> JoinKey fails { Error } {
+    if !packed { return k }
+    for j in 0..packed_locals.len {
+        if packed_locals[j] == k.right {
+            return JoinKey {
+                left: k.left, right: j.to_u32(), coll: k.coll,
+                numeric: k.numeric, matched: k.matched, can_strip: k.can_strip,
+            }
+        }
+    }
+    fail Error.Corrupt
+}
+
+/// A probe hit proves only the matched equality TRUE. Strip it from the root or
+/// from the root `AND`, keeping the other operand whole. Deeper shapes keep the
+/// whole ON expression so three-valued evaluation still reaches every operand.
+priv fn strip_on(q: Query, root: ExprId, skip: ExprId) -> Residual {
+    if root.raw == skip.raw { return .None }
+    if q.exprs[root.raw].kind is .And(a, b) {
+        if a.raw == skip.raw { return .One(b) }
+        if b.raw == skip.raw { return .One(a) }
+    }
+    .All
+}
+
+priv fn flatten_and(q: Query, e: ExprId, mut out: Vec<ExprId>) {
+    if q.exprs[e.raw].kind is .And(a, b) {
+        flatten_and(q, a, mut out)
+        flatten_and(q, b, mut out)
+        return
+    }
+    out.push(e)
+}
+
+priv fn add_col_source(t: TableRef, n: u64, ci: u32, mut srcs: Vec<u64>) -> bool {
+    if ci == ROWID_COL || ci.to_u64() >= t.cols.len { return false }
+    if t.cols[ci].generated_virtual { return false }
+    let s: u64 = t.cols[ci].source.to_u64()
+    if s >= n { return false }
+    for x in srcs {
+        if x == s { return true }
+    }
+    srcs.push(s)
+    true
+}
+
+/// Records distinct source indices referenced by `e`, failing closed when `e`
+/// may raise a runtime error, is non-deterministic, or cannot be pinned to
+/// explicit tuple slots. Preserves generic 3VL error semantics (`Unknown AND err`)
+/// and avoids spurious errors when pre-filtering materialized relations.
+priv fn collect_sources(q: Query, t: TableRef, n: u64, e: ExprId, mut srcs: Vec<u64>) -> bool {
+    match q.exprs[e.raw].kind {
+        .Lit(_) | .Truth(_) => true,
+        .Col(ci) => add_col_source(t, n, ci, mut srcs),
+        .CmpCol(x) => add_col_source(t, n, x.col, mut srcs),
+        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => collect_sources(q, t, n, x, mut srcs),
+        .IsNull(x) => collect_sources(q, t, n, x.operand, mut srcs),
+        .And(a, b) | .Or(a, b) => collect_sources(q, t, n, a, mut srcs) && collect_sources(q, t, n, b, mut srcs),
+        .Bin(x) => {
+            if x.op == OP_ARROW || x.op == OP_ARROW2 || x.op == OP_CONCAT { return false }
+            collect_sources(q, t, n, x.lhs, mut srcs) && collect_sources(q, t, n, x.rhs, mut srcs)
+        }
+        .Between(x) => {
+            collect_sources(q, t, n, x.operand, mut srcs) &&
+                collect_sources(q, t, n, x.lo, mut srcs) &&
+                collect_sources(q, t, n, x.hi, mut srcs)
+        }
+        .InList(x) => {
+            if !collect_sources(q, t, n, x.operand, mut srcs) { return false }
+            for i in 0..x.count.to_u64() {
+                if !collect_sources(q, t, n, q.args[x.first.to_u64() + i], mut srcs) { return false }
+            }
+            true
+        }
+        .SetTest(x) => {
+            if row_test_is_pair(x.kind) { return false }
+            if !collect_sources(q, t, n, x.probe, mut srcs) { return false }
+            if x.id.to_u64() < q.sets.len() {
+                if row_test_args(q.sets[x.id], x.kind) > 0 || q.sets[x.id].errs.len() > 0 { return false }
+            }
+            true
+        }
+        // All scalar calls (abs overflow, JSON/date/escape parse, buffer limits,
+        // random) and LIKE fail closed so pushdown/reordering cannot suppress or
+        // introduce runtime errors compared to the generic executor.
+        .Like(_) | .Call(_) | .Rowid | .Star | .Agg(_) | .Win(_) | .Name(_) | .Extension(_) => false,
+    }
+}
+
+priv fn push_conjunct(q: Query, t: TableRef, n: u64, e: ExprId, from_where: bool, mut out: Vec<Conjunct>) -> bool {
+    let srcs: Vec<u64> = []
+    if !collect_sources(q, t, n, e, mut srcs) { return false }
+    let max_src: u64 = 0
+    for s in srcs {
+        if s > max_src { max_src = s }
+    }
+    out.push(Conjunct { expr: e, from_where, srcs: move srcs, max_src, assigned: false })
+    true
+}
+
+priv fn conjunct_ready(srcs: [u64], placed: [bool], add: u64) -> bool {
+    for s in srcs {
+        if s != add && !placed[s] { return false }
+    }
+    true
+}
+
+priv fn better_candidate(a: CandScore, b: CandScore) -> bool {
+    if a.tier != b.tier { return a.tier < b.tier }
+    if a.probe_rank != b.probe_rank { return a.probe_rank > b.probe_rank }
+    if a.equi != b.equi { return a.equi > b.equi }
+    if a.rows != b.rows { return a.rows < b.rows }
+    if a.preds != b.preds { return a.preds > b.preds }
+    a.source < b.source
+}
+
+priv fn join_bytes(k: JoinKey, v: Val, buf: Buf, mut bytes: std.bytes.Bytes) {
+    bytes.clear()
+    if k.numeric && is_text(v) {
+        if parse_numeric(val_bytes(v, buf), true) is .Some(n) {
+            push_key(n, buf, mut bytes)
+            return
+        }
+    }
+    append_key(v, buf, k.coll, mut bytes)
+}
+
+@inline
+priv fn as_col_lit_cmp(q: Query, t: TableRef, e: ExprId) -> Option<CmpCol> {
+    match q.exprs[e.raw].kind {
+        .CmpCol(x) => .Some(x),
+        .Bin(bn) if t.cols.len > 0 => match fold_comparison(q, t, bn) {
+            .Some(.CmpCol(x)) => .Some(x),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn has_null_outer_conjunct(q: Query, t: TableRef, exprs: [ExprId]) -> bool {
+    for e in exprs {
+        if as_col_lit_cmp(q, t, e) is .Some(x) && rowid_op(x.op) && x.lit is .Null {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_src_rowid_range(q: Query, t: TableRef, table: Table, start: u64, width: u64, exprs: [ExprId]) -> RowRange {
+    let range: RowRange = RowRange {}
+    if table.without_rowid || exprs.len == 0 { return range }
+    for e in exprs {
+        if as_col_lit_cmp(q, t, e) is .Some(x) {
+            let cu: u64 = x.col.to_u64()
+            if cu >= start && cu < start + width && is_src_rowid_local(table, cu - start) && rowid_op(x.op) {
+                if x.aff is .Integer && lit_bound(x.lit, q.lits.view_of()) is .Some(bound) {
+                    restrict_rowid(mut range, x.op, bound)
+                } else if x.lit is .Int(n) {
+                    restrict_rows(mut range, x.op, n)
+                }
+            }
+        } else if q.exprs[e.raw].kind is .Between(b) {
+            if !b.negated && q.exprs[b.operand.raw].kind is .Col(ci) {
+                let cu: u64 = ci.to_u64()
+                if cu >= start && cu < start + width && is_src_rowid_local(table, cu - start) &&
+                    q.facts[b.operand.raw].aff is .Integer {
+                    if edge_bound(q, b.lo, []) is .Some(lo) { restrict_rowid(mut range, CMP_GE, lo) }
+                    if edge_bound(q, b.hi, []) is .Some(hi) { restrict_rowid(mut range, CMP_LE, hi) }
+                }
+            }
+        }
+    }
+    range
+}
+
+priv struct SrcColBound {
+    priv lo: Option<Edge> = .None,
+    priv hi: Option<Edge> = .None,
+    priv equal: bool = false,
+}
+
+priv fn cmp_src_bound(lit: Val, prev: Val, aff: Affinity, coll: Collation, lits: [u8]) -> Option<Ordering> {
+    let buf: Buf = Buf { row: b"", lits, agg: b"" }
+    if aff is .Text && is_num(lit) && is_num(prev) {
+        let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+        let bb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+        push_val(lit, buf, mut ab)
+        push_val(prev, buf, mut bb)
+        return .Some(compare_text(ab.view_of(), bb.view_of(), coll))
+    }
+    compare(lit, aff, prev, .None, coll, buf)
+}
+
+priv fn tighter_edge(edge: Edge, cur: Option<Edge>, want: Ordering, aff: Affinity, coll: Collation, lits: [u8]) -> bool {
+    let .Some(prev) = cur else { return true }
+    match cmp_src_bound(edge.value, prev.value, aff, coll, lits) {
+        .Some(ord) => (ord == want) || (ord is .Equal && !edge.inclusive && prev.inclusive),
+        .None => false,
+    }
+}
+
+priv fn update_src_bound(op: u8, lit: Val, aff: Affinity, coll: Collation, lits: [u8], mut b: SrcColBound) {
+    if b.equal { return }
+    let edge: Edge = Edge { value: lit, inclusive: op != CMP_LT && op != CMP_GT }
+    if op == CMP_EQ {
+        b.lo = .Some(edge)
+        b.hi = .Some(edge)
+        b.equal = true
+    } else if op == CMP_GT || op == CMP_GE {
+        if tighter_edge(edge, b.lo, .Greater, aff, coll, lits) { b.lo = .Some(edge) }
+    } else if op == CMP_LT || op == CMP_LE {
+        if tighter_edge(edge, b.hi, .Less, aff, coll, lits) { b.hi = .Some(edge) }
+    }
+}
+
+priv fn narrow_src_keys(q: Query, t: TableRef, table: Table, start: u64, keys: [IndexKey], exprs: [ExprId]) -> Option<(IndexAccess, u64, bool, Option<u64>)> {
+    if keys.len == 0 || exprs.len == 0 { return .None }
+    let rowid_off: u64 = if table.without_rowid { 0 } else { 1 }
+    let lits: [u8] = q.lits.view_of()
+    let spec: CompositeSpec = CompositeSpec {}
+    let int_span: Option<u64> = .None
+    let limit: u64 = std.num.min(keys.len, 4u64)
+    for k in 0..limit {
+        let key: IndexKey = keys[k]
+        if key.coll is .Unknown || key.column.to_u64() >= table.cols.len() { break }
+        let col: ColSpec = table.cols[key.column]
+        if col.generated_virtual || col.slot < 0 { break }
+        let aff: Affinity = if table.rowid_alias == .Some(key.column) { .Integer } else { col.affinity }
+        let gcol: u32 = (start + rowid_off + key.column.to_u64()).to_u32()
+        let b: SrcColBound = SrcColBound {}
+        for e in exprs {
+            if b.equal { break }
+            if as_col_lit_cmp(q, t, e) is .Some(x) {
+                if x.col == gcol && x.coll == key.coll && x.aff == aff && rowid_op(x.op) && !(x.lit is .Null) {
+                    update_src_bound(x.op, x.lit, aff, key.coll, lits, mut b)
+                }
+            } else if q.exprs[e.raw].kind is .Between(bt) {
+                if !bt.negated && q.exprs[bt.operand.raw].kind is .Col(ci) && ci == gcol &&
+                    q.facts[bt.operand.raw].aff == aff {
+                    for (op, bound_e) in [(CMP_GE, bt.lo), (CMP_LE, bt.hi)] {
+                        if comparison_coll(q, bt.operand, bound_e) == key.coll && q.facts[bound_e.raw].aff is .None {
+                            if q.exprs[bound_e.raw].kind is .Lit(v) && !(v is .Null) {
+                                update_src_bound(op, v, aff, key.coll, lits, mut b)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if b.equal {
+            let .Some(edge) = b.lo else { break }
+            spec.eq_keys[k] = key
+            spec.eq_affs[k] = aff
+            spec.eq_vals[k] = .Lit(edge.value)
+            spec.eq_count += 1
+            continue
+        }
+        if b.lo is .Some || b.hi is .Some {
+            spec.has_range = true
+            spec.range_key = key
+            spec.range_aff = aff
+            if b.lo is .Some(le) { spec.range_lo = .Some(KeyEdge { value: .Lit(le.value), inclusive: le.inclusive }) }
+            if b.hi is .Some(he) { spec.range_hi = .Some(KeyEdge { value: .Lit(he.value), inclusive: he.inclusive }) }
+            if k == 0 && b.lo is .Some(le) && b.hi is .Some(he) {
+                if le.value is .Int(lo_i) && he.value is .Int(hi_i) && hi_i >= lo_i {
+                    int_span = .Some(hi_i.to_u64().wrapping_sub(lo_i.to_u64()))
+                }
+            }
+        }
+        break
+    }
+    if spec.eq_count == 0 && !spec.has_range { return .None }
+    let closed: bool = spec.has_range && spec.range_lo is .Some && spec.range_hi is .Some
+    .Some((pack_access(spec), spec.eq_count.to_u64(), closed, int_span))
+}
+
+@derive(Copy)
+priv enum IndexRole {
+    Clustered,
+    Unique,
+    Plain,
+}
+
+@derive(Copy)
+priv enum BoundShape {
+    UniqueEq,
+    Eq,
+    ClosedRange,
+    OpenRange,
+}
+
+priv struct BestIndexAccess {
+    priv score: u64 = 0,
+    priv plan: Option<IndexPlan> = .None,
+    priv unique_eq: bool = false,
+    priv has_eq: bool = false,
+    priv est: u64 = 0,
+    priv sel: bool = false,
+}
+
+priv fn consider_index_access(q: Query, t: TableRef, table: Table, start: u64, keys: [IndexKey], exprs: [ExprId], tail: IndexTail, root: u32, arity: u64, role: IndexRole, table_rows: u64, mut best: BestIndexAccess) {
+    let .Some((access, eq, closed, int_span)) = narrow_src_keys(q, t, table, start, keys, exprs) else { return }
+    let is_clustered: bool = role is .Clustered
+    let is_unique: bool = !(role is .Plain)
+    let sc: u64 = access_score(access, is_clustered, is_unique, keys.len)
+    if sc <= best.score { return }
+    let ueq: bool = is_unique && (is_clustered || !table.without_rowid) && eq == keys.len
+    let shape: BoundShape = if ueq { .UniqueEq } else if eq > 0 { .Eq } else if closed { .ClosedRange } else { .OpenRange }
+    let (est, sel): (u64, bool) = index_access_est(table_rows, shape, role, int_span)
+    best.score = sc
+    best.plan = .Some(IndexPlan { tail, root, arity, access })
+    best.unique_eq = ueq
+    best.has_eq = eq > 0
+    best.est = est
+    best.sel = sel
+}
+
+priv fn consider_secondary_index(q: Query, t: TableRef, schema: Schema, table: Table, start: u64, exprs: [ExprId], idx: u64, table_rows: u64, mut best: BestIndexAccess) {
+    let ix: DbIndex = schema.indexes[idx]
+    if !usable_table_index(ix, table) { return }
+    let tail: IndexTail = if table.without_rowid { .Primary(idx) } else { .Rowid }
+    let role: IndexRole = if ix.unique { .Unique } else { .Plain }
+    consider_index_access(q, t, table, start, ix.layout.keys.view_of(), exprs, tail, ix.root, ix.layout.arity, role, table_rows, mut best)
+}
+
+priv fn plan_src_access_with_rows(q: Query, t: TableRef, schema: Schema, table_idx: u64, table: Table, hint: IndexHint, start: u64, exprs: [ExprId], range: RowRange, table_rows: u64, index_ids: [u64], use_index_ids: bool) -> SourceEstimate {
+    let bounded_lo: bool = range.lo != std.i64.MIN
+    let bounded_hi: bool = range.hi != std.i64.MAX
+    if bounded_lo || bounded_hi {
+        let est: u64 = if bounded_lo && bounded_hi {
+            let span: u64 = range.hi.to_u64().wrapping_sub(range.lo.to_u64())
+            if span == std.u64.MAX { table_rows } else { std.num.min(table_rows, span + 1) }
+        } else {
+            std.num.max(1u64, table_rows / 4)
+        }
+        let selective: bool = (bounded_lo && bounded_hi) && (est <= 64 || est.saturating_mul(4) <= table_rows)
+        return SourceEstimate { access: .RowidRange(range), table_rows, est_rows: est, selective }
+    }
+    if !(hint is .Table) && !(hint is .Force) && exprs.len > 0 {
+        let best: BestIndexAccess = BestIndexAccess { est: table_rows }
+        if table.without_rowid {
+            if table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
+                consider_index_access(q, t, table, start, cluster.terms.view_of(), exprs, .Clustered(table_idx), table.root, cluster.terms.len(), .Clustered, table_rows, mut best)
+            }
+        }
+        if use_index_ids {
+            for i in index_ids {
+                if i < schema.indexes.len() {
+                    consider_secondary_index(q, t, schema, table, start, exprs, i, table_rows, mut best)
+                }
+            }
+        } else {
+            for i in 0..schema.indexes.len() {
+                consider_secondary_index(q, t, schema, table, start, exprs, i, table_rows, mut best)
+            }
+        }
+        if best.plan is .Some(plan) && (best.sel || best.has_eq || table_rows >= MIN_INDEX_PROBE_ROWS) {
+            return SourceEstimate {
+                access: .IndexScan(plan, best.unique_eq, best.has_eq),
+                table_rows, est_rows: best.est, selective: best.sel,
+            }
+        }
+    }
+    let est: u64 = if exprs.len > 0 { std.num.max(1u64, table_rows / 2) } else { table_rows }
+    SourceEstimate { access: .FullTable, table_rows, est_rows: est, selective: false }
+}
+
+priv fn plan_src_access(mut p: Pager, q: Query, t: TableRef, schema: Schema, table_idx: u64, hint: IndexHint, start: u64, width: u64, exprs: [ExprId]) -> SourceEstimate needs { std.sys.Fs } fails { Error } {
+    let table: Table = schema.tables[table_idx]
+    if has_null_outer_conjunct(q, t, exprs) {
+        return SourceEstimate { access: .Empty, table_rows: 0, est_rows: 0, selective: true }
+    }
+    let range: RowRange = extract_src_rowid_range(q, t, table, start, width, exprs)
+    if range.lo > range.hi {
+        return SourceEstimate { access: .Empty, table_rows: 0, est_rows: 0, selective: true }
+    }
+    if range.lo == range.hi {
+        return SourceEstimate { access: .RowidPoint(range.lo), table_rows: 1, est_rows: 1, selective: true }
+    }
+    let table_rows: u64 = estimate_table_rows(mut p, table.root)?
+    if table_rows == 0 {
+        return SourceEstimate { access: .Empty, table_rows: 0, est_rows: 0, selective: true }
+    }
+    plan_src_access_with_rows(q, t, schema, table_idx, table, hint, start, exprs, range, table_rows, [], false)
+}
+
+priv fn index_access_est(table_rows: u64, shape: BoundShape, role: IndexRole, int_span: Option<u64>) -> (u64, bool) {
+    match shape {
+        .UniqueEq => (1, true),
+        .Eq => (std.num.max(1u64, std.num.min(table_rows, std.num.max(8u64, table_rows / 64))), true),
+        .ClosedRange => {
+            let est: u64 = if int_span is .Some(span) {
+                let base: u64 = if span == std.u64.MAX { table_rows } else { span.saturating_add(1) }
+                let scaled: u64 = if role is .Plain { base.saturating_mul(4) } else { base }
+                std.num.min(table_rows, std.num.max(1u64, scaled))
+            } else {
+                std.num.max(1u64, std.num.min(table_rows, std.num.max(16u64, table_rows / 16)))
+            }
+            (est, est <= 256 || est.saturating_mul(4) <= table_rows)
+        }
+        .OpenRange => (std.num.max(1u64, table_rows / 4), false),
+    }
+}
+
+priv fn build_int_lookup_rows_with_key(k: JoinKey, rel: Relation, keep: [u64], use_keep: bool, hash_key: std.crypto.SipKey, mut retained: u64) -> Option<IntLookup> {
+    let count: u64 = if use_keep { keep.len } else { rel.rows.len() }
+    if !(k.coll is .Binary) || rel.rows.len() >= std.u32.MAX_U64 { return .None }
+    let non_null: u64 = 0
+    for pos in 0..count {
+        let at: u64 = if use_keep { keep[pos] } else { pos }
+        match rel.rows[at].vals[k.right] {
+            .Null => ()
+            .Int(_) => non_null += 1
+            _ => return .None
+        }
+    }
+    if non_null == 0 {
+        return .Some(IntLookup { key: k, head: [], next: [], keys: [], rows: [], mask: 0, hash_key })
+    }
+    let buckets: u64 = 16
+    let target: u64 = non_null * 2
+    while buckets < target && buckets < (1u64 << 30) { buckets *= 2 }
+    // A specialized table that would break the budget yields to the generic lookup.
+    let per_row: u64 = if use_keep { 16 } else { 12 }
+    if (try charge(mut retained, buckets * 4 + count * per_row)) is .Err(_) { return .None }
+    let head: Vec<u32> = Vec.filled(buckets, EMPTY_SLOT)
+    let next: Vec<u32> = Vec.filled(count, EMPTY_SLOT)
+    let keys: Vec<i64> = Vec.filled(count, 0i64)
+    let rows: Vec<u32> = if use_keep { Vec.filled(count, 0u32) } else { [] }
+    let mask: u64 = buckets - 1
+    let pos: u64 = count
+    while pos > 0 {
+        pos -= 1
+        let at: u64 = if use_keep { keep[pos] } else { pos }
+        if rel.rows[at].vals[k.right] is .Int(x) {
+            let b: u64 = hash_key.hash13_le(x.to_u64(), 8u64) & mask
+            keys[pos] = x
+            if use_keep { rows[pos] = at.to_u32() }
+            next[pos] = head[b]
+            head[b] = pos.to_u32()
+        }
+    }
+    .Some(IntLookup { key: k, head, next, keys, rows, mask, hash_key })
+}

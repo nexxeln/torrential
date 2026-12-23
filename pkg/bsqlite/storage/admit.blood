@@ -1,0 +1,1373 @@
+namespace bsqlite;
+
+@derive(Copy, Eq)
+priv enum TreeKind { Schema, Rowids(TableId), Clustered(TableId), Secondary(IndexId) }
+@derive(Copy, Eq)
+priv enum Field { Column(ColumnId), NullAlias, Rowid }
+@derive(Copy, Eq)
+priv enum Direction { Asc, Desc }
+@derive(Copy)
+priv struct SortTerm { priv field: u32, priv coll: Collation, priv direction: Direction }
+@derive(Copy, Eq)
+priv enum UniquePrefix { None, Terms(u32) }
+priv struct TreeSpec {
+    priv id: TreeId, priv root: PageId, priv kind: TreeKind,
+    priv slots: Vec<Field>, priv order: Vec<SortTerm>, priv unique: UniquePrefix,
+    priv partial: Option<Query> = .None,
+}
+priv struct Rules {
+    priv primary: TreeId, priv secondaries: Vec<TreeId>,
+    priv required: Vec<bool>, priv checks: Vec<Query>,
+    priv strict: Vec<StrictClass> = [],
+    priv primary_index: Option<u64> = .None,
+    priv has_references: bool = false,
+}
+priv struct Catalog {
+    priv epoch: Epoch, priv schema: Schema,
+    priv trees: Vec<TreeSpec>, priv tables: Vec<Rules>,
+    priv objects: Option<SqlObjects> = .None,
+}
+@derive(Copy, Eq)
+priv enum Coverage { Unknown, Exact(Epoch, Epoch) }
+priv enum ClassCounts { Collecting(Vec<u16>), Ready(Vec<u16>), Unavailable }
+priv struct Classes {
+    priv table: TableId, priv column: ColumnId, priv state: ClassCounts,
+}
+priv const CLASS_DELTA_CAP: u64 = 4
+/// Packed inline histogram increments `(class_idx << 16) | slot` recorded against
+/// `Evidence.committed` before materializing a cloned `Vec<Classes>`.
+/// Invariant: every entry points at a `ClassCounts.Ready` class of length `CLASS_BUCKETS`
+/// whose index fits in `u16` and whose cumulative bucket count (committed + prior delta
+/// entries) stays strictly below `65536`, so `.Delta` never alters any class's
+/// `.Ready`/`.Unavailable` status.
+@derive(Copy)
+priv struct ClassDelta {
+    priv entries: [u32; 4] = [0u32; 4],
+    priv len: u8 = 0,
+}
+priv enum ClassWork { Same, Delta(ClassDelta), Active(Vec<Classes>), Unavailable }
+priv struct Evidence {
+    priv coverage: Vec<Coverage>, priv committed: Vec<Classes>, priv current: ClassWork,
+    priv trusted: bool = false,
+}
+@derive(Copy)
+priv enum OwnerEdge { Root(TreeId), Child(TreeId, PageId), Overflow(PageId), Trunk, Free }
+@derive(Copy)
+priv struct Admission {
+    pub claims: Claims,
+}
+
+/// Prefix equality for SQLite's reserved names (ASCII case folding only).
+@inline
+priv fn admit_prefix(name: str, head: str) -> bool {
+    name.len >= head.len && std.bytes.eq_ignore_ascii_case(name, 0, head.len, head)
+}
+
+@derive(Copy)
+priv struct NodeRecord {
+    priv left: Option<PageId>, priv rowid: Option<i64>, priv payload: Option<Payload>,
+}
+
+/// A branch saves child coordinates and the *local* bytes of its promoted
+/// records. Overflow chains are visited in order, never buffered per child.
+priv struct ProofBranch {
+    priv page: PageId,
+    priv cells: Vec<NodeRecord>, priv local: std.bytes.Bytes, priv base: u64,
+    priv right: PageId, priv next: u64,
+}
+
+priv const SHORT_CACHE_SHIFT: u64 = 60
+priv const SHORT_CACHE_MUL: u64 = 0x9e37_79b9_7f4a_7c15u64
+priv const SHORT_CACHE_PLANS: u64 = 2
+
+@inline(always) @overflow(wrap)
+priv fn short_shape_slot(shape: u64) -> u64 {
+    (shape * SHORT_CACHE_MUL) >> SHORT_CACHE_SHIFT
+}
+
+priv struct RecordProof {
+    priv rec: Rec, priv header: std.bytes.Bytes, priv total: u64,
+    priv last_row: Option<i64>, priv short: u64,
+    /// Direct-mapped cache of proven short-row shapes (`short_shape != 0`)
+    /// and their packed `body_offset`s for up to `SHORT_CACHE_PLANS` (2) integer
+    /// histogram plans (plan 0 in bits 0..7, plan 1 in bits 8..15).
+    priv short_keys: [u64; 16], priv short_offs: [u16; 16],
+    priv last_key: Vec<Val>,
+    /// Every term of the last key is an integer, held in `ints`; last_key
+    /// is refreshed from it before the general path compares.
+    priv int_key: bool, priv ints: [i64; 8],
+    priv last_bytes: std.bytes.Bytes,
+    priv overflow: std.bytes.Bytes,
+}
+
+priv fn record_proof() -> RecordProof {
+    RecordProof {
+        rec: Rec { types: [], offs: [], body: 0 }, last_row: .None, short: 0,
+        short_keys: [0u64; 16], short_offs: [0u16; 16],
+        total: 0, header: std.bytes.Bytes.new(), last_key: [], int_key: false, ints: [0i64; 8], last_bytes: std.bytes.Bytes.new(), overflow: std.bytes.Bytes.new(),
+    }
+}
+
+/// Length and *every* header byte have to match. Only then are the
+/// previous record's serial widths and absolute offsets a proof for this
+/// record too. Values, ordering and overflow ownership are never reused.
+@inline
+priv fn proof_header(mut r: RecordProof, prefix: [u8], total: u64) fails { Error } {
+    let old = r.header.len()
+    if total == r.total && prefix.len >= old && r.header.view_of().eq(prefix[0..old]) { return }
+    checked_record(prefix, total, mut r.rec)?
+    r.header.clear()
+    r.header.push_bytes(prefix[0..r.rec.body])
+    r.total = total
+}
+
+/// One incoming edge, irrespective of how often its page is read.
+priv fn prove_edge(mut p: Pager, mut a: Admission, page: PageId, why: OwnerEdge) needs { std.sys.Fs } fails { Error } {
+    let _ = page_id(p.pool.geometry, page.raw.to_u64(), page_count(p))?
+    if page.raw == 1 && !(why is .Root) { fail Error.Corrupt }
+    claim(mut p.work, mut a.claims, page)?
+}
+
+/// The table stream is strictly increasing. At a branch, the last value of
+/// the left subtree may be *below* its fence after deletions. The next row
+/// must be strictly above it. This also works at the two i64 endpoints.
+@inline
+priv fn proof_rowid(mut r: RecordProof, rowid: i64) fails { Error } {
+    if r.last_row is .Some(last) && rowid <= last { fail Error.Corrupt }
+    r.last_row = .Some(rowid)
+}
+
+/// Compare each physical key with its predecessor just once. Keep decoded
+/// scalars; only strings and blobs need bytes to survive the window.
+priv fn proof_order(spec: TreeSpec, bytes: [u8], mut r: RecordProof) fails { Error } {
+    let n = spec.order.len()
+    if n == 0 || r.rec.types.len() < n { fail Error.Corrupt }
+    if r.int_key {
+        for i in 0..r.last_key.len() { r.last_key[i] = .Int(r.ints[i]) }
+    }
+    let first = r.last_key.len() == 0
+    let equal = !first
+    let has_null = false
+    let ints = true
+    let retain = 0u64
+    for i in 0..n {
+        let term = spec.order[i]
+        let slot = term.field.to_u64()
+        if slot >= spec.slots.len() || slot >= r.rec.types.len() { fail Error.Corrupt }
+        let v = val_from_serial(bytes, r.rec.types[slot], r.rec.offs[slot])?
+        if v is .Null {
+            if spec.kind is .Clustered { fail Error.Corrupt }
+            has_null = true
+        }
+        if spec.slots[slot] is .Rowid && !(v is .Int) { fail Error.Corrupt }
+        if equal {
+            let ord = admit_value_cmp(r.last_key[i], r.last_bytes.view_of(), v, bytes, term.coll)
+            if !(ord is .Equal) {
+                if (ord is .Less) != (term.direction is .Asc) { fail Error.Corrupt }
+                equal = false
+            } else if !has_null && spec.unique == .Terms((i + 1).to_u32()) {
+                fail Error.Corrupt
+            }
+        }
+        if v is .Text { off, len } { retain = std.num.max(retain, off.to_u64() + len.to_u64()) }
+        if v is .Blob { off, len } { retain = std.num.max(retain, off.to_u64() + len.to_u64()) }
+        if v is .Int(x) && i < 8 { r.ints[i] = x } else { ints = false }
+        if first { r.last_key.push(v) } else { r.last_key[i] = v }
+    }
+    if equal { fail Error.Corrupt }
+    r.int_key = ints
+    if retain != 0 {
+        r.last_bytes.clear()
+        r.last_bytes.push_bytes(bytes[0..retain])
+    }
+}
+
+/// SQLite reads a NaN REAL as NULL, so a required serial 7 must carry a
+/// number. A value past an overflowed prefix was sampled by logical offset.
+/// STRICT types come from the serial alone; NULL is only a NOT NULL matter.
+priv fn proof_values(sink: AdmitSink, bytes: [u8], rec: Rec) fails { Error } {
+    let fields = rec.types.len()
+    for i in 0..sink.required.len() {
+        let slot = sink.required[i]
+        if slot >= fields {
+            if sink.defaults[slot] is .Null { fail Error.Corrupt }
+            continue
+        }
+        let ty = rec.types[slot]
+        if ty == 0 { fail Error.Corrupt }
+        if ty == 7 {
+            let off = rec.offs[slot]
+            let v = if off <= bytes.len && 8 <= bytes.len - off { val_from_serial(bytes, 7, off)? } else {
+                if sink.reals[i].received != 8 { fail Error.Corrupt }
+                val_from_serial(sink.reals[i].bytes, 7, 0)?
+            }
+            if v is .Null { fail Error.Corrupt }
+        }
+    }
+    if sink.strict.len() != 0 {
+        for slot in 0..fields {
+            if !strict_admits(sink.strict[slot], rec.types[slot]) { fail Error.Corrupt }
+        }
+    }
+}
+
+/// Byte width of an integer serial (1-6, 8, 9).
+@inline(always) @overflow(wrap)
+priv fn int_width(t: u8) -> u64 {
+    if t <= 4 { t.to_u64() } else if t == 5 { 6 } else if t == 6 { 8 } else { 0 }
+}
+
+/// The integer of serial `t` at `at`, read in one load when the page
+/// allows. A width past the page reads 0; the caller's length check fails.
+@inline(always) @overflow(wrap)
+priv fn page_int(page: [u8], at: u64, t: u8) -> i64 {
+    let w = int_width(t)
+    if w == 0 { return if t == 9 { 1 } else { 0 } }
+    if page.len() >= 8 && at <= page.len() - 8 {
+        return std.bytes.load_u64_le(page, at).swap_bytes().to_i64() >> ((8 - w) * 8).to_i64()
+    }
+    if at >= page.len() || w > page.len() - at { return 0 }
+    let v = page[at].to_u64()
+    let negative = v >= 0x80
+    for j in 1..w { v = (v << 8) | page[at + j].to_u64() }
+    if negative && w < 8 { v |= std.u64.MAX << (w * 8) }
+    v.to_i64()
+}
+
+/// A secondary key of at most eight integer terms, which are its fields in
+/// order, after an all-integer key. Returns false, having changed nothing,
+/// for any other record; then decides order exactly as proof_order does.
+@inline
+priv fn small_key(page: [u8], base: u64, len: u64, n: u64, desc: u64, unique: u64, mut r: RecordProof) -> bool fails { Error } {
+    if !r.int_key || len <= n || page[base].to_u64() != n + 1 { return false }
+    let cur = [0i64; 8]
+    let at = base + n + 1
+    for i in 0..n {
+        let t = page[base + 1 + i]
+        if t == 0 || t == 7 || t > 9 { return false }
+        cur[i] = page_int(page, at, t)
+        at += int_width(t)
+    }
+    if at != base + len { return false }
+    for i in 0..n {
+        let x = cur[i]
+        let y = r.ints[i]
+        if x != y {
+            if (y < x) == ((desc >> i) & 1 == 1) { fail Error.Corrupt }
+            r.ints = cur
+            return true
+        }
+        if unique == i + 1 { fail Error.Corrupt }
+    }
+    fail Error.Corrupt
+}
+
+/// A rowid row of at most sixteen fields with a one-byte header that stores
+/// every column, needs no NaN or STRICT check, and keeps rowid order. Any
+/// other row returns false having changed nothing; proof_record checks it.
+@inline
+priv fn small_row(id: i64, page: [u8], base: u64, len: u64, required: u64, alias: u64, mut r: RecordProof,
+    mut sink: AdmitSink) -> bool {
+    let n = sink.defaults.len()
+    if len <= n || page[base].to_u64() != n + 1 { return false }
+    if r.last_row is .Some(last) && id <= last { return false }
+    let shape = short_shape(page, base, len)
+    // One RecordProof per tree. Identical serials and length prove the
+    // same alias/required masks and offsets. Always read each new value.
+    // Keep r.short synchronized with sink.plans[i].body_offset.
+    let cached = false
+    let nplans = sink.plans.len()
+    if shape != 0 {
+        if shape == r.short {
+            cached = true
+        } else if nplans <= SHORT_CACHE_PLANS {
+            let idx = short_shape_slot(shape)
+            if r.short_keys[idx] == shape {
+                let packed = r.short_offs[idx].to_u64()
+                if nplans >= 1 { sink.plans[0].body_offset = packed & 0xffu64 }
+                if nplans == 2 { sink.plans[1].body_offset = packed >> 8 }
+                r.short = shape
+                cached = true
+            }
+        }
+    }
+    if !cached {
+        let offs = [0u64; 16]
+        let at = base + n + 1
+        let nulls = 0u64
+        let reals = 0u64
+        for i in 0..n {
+            let t = page[base + 1 + i]
+            offs[i] = at
+            if t == 0 { nulls |= 1u64 << i }
+            else if t == 7 { reals |= 1u64 << i }
+            else if t == 10 || t == 11 || t >= 0x80 { return false }
+            at += if t >= 12 { (t.to_u64() - 12) / 2 } else if t == 7 { 8 } else { int_width(t) }
+        }
+        if at != base + len || nulls & alias != alias || (nulls | reals) & required != 0 { return false }
+        for plan in mut sink.plans {
+            plan.body_offset = offs[plan.slot] - base
+        }
+        r.short = shape
+        if shape != 0 && nplans <= SHORT_CACHE_PLANS {
+            let o0 = if nplans >= 1 { sink.plans[0].body_offset } else { 0u64 }
+            let o1 = if nplans == 2 { sink.plans[1].body_offset } else { 0u64 }
+            if o0 < 256 && o1 < 256 {
+                let idx = short_shape_slot(shape)
+                r.short_keys[idx] = shape
+                r.short_offs[idx] = (o0 | (o1 << 8)).to_u16()
+            }
+        }
+    }
+    r.last_row = .Some(id)
+    for plan in mut sink.plans {
+        if !plan.active { continue }
+        let slot = plan.slot
+        let t = page[base + 1 + slot]
+        if t == 0 { continue }
+        if !serial_is_int(t.to_u64()) {
+            plan.active = false
+            continue
+        }
+        let _ = bump_class(mut plan, page_int(page, base + plan.body_offset, t))
+    }
+    true
+}
+
+/// proof_record for the local records that dominate real files, as
+/// compiled by the sink. False means proof_record must check this one.
+@inline
+priv fn proof_small(rowid: Option<i64>, page: [u8], base: u64, len: u64, mut r: RecordProof,
+    mut sink: AdmitSink) -> bool fails { Error } {
+    match sink.small {
+        .None => false
+        .Key(n, desc, unique) => small_key(page, base, len, n, desc, unique, mut r)?
+        .Row(required, alias) => {
+            let .Some(id) = rowid else { return false }
+            small_row(id, page, base, len, required, alias, mut r, mut sink)
+        }
+    }
+}
+
+priv fn proof_record(spec: TreeSpec, rowid: Option<i64>, bytes: [u8], total: u64, mut r: RecordProof,
+    mut sink: AdmitSink) fails { Error } {
+    proof_header(mut r, bytes, total)?
+    let fields = r.rec.types.len()
+    if rowid is .Some(id) { proof_rowid(mut r, id)? }
+    if spec.kind is .Schema {
+        if fields != 5 { fail Error.Corrupt }
+        // Match collect_rows: charge row ownership as well as stored bytes.
+        let charge = total + 128
+        if charge > MAX_BUFFERED_RECORD - sink.catalog_bytes { fail Error.Unsupported }
+        sink.catalog_bytes += charge
+        let row: Vec<OwnedVal> = []
+        let buf = Buf { row: bytes, lits: b"", agg: b"" }
+        for i in 0..fields { row.push(owned_of(rec_val(bytes, r.rec, i)?, buf)) }
+        let .Some(id) = rowid else { fail Error.Corrupt }
+        sink.rowids.push(id)
+        sink.catalog.push(move row)
+        return
+    }
+    if fields > spec.slots.len() { fail Error.Corrupt }
+    if rowid is .None { proof_order(spec, bytes, mut r)? }
+    if spec.kind is .Secondary {
+        if fields != spec.slots.len() { fail Error.Corrupt }
+        proof_values(sink, bytes, r.rec)?
+        return
+    }
+    if sink.alias is .Some(slot) && (slot >= fields || r.rec.types[slot] != 0) { fail Error.Corrupt }
+    proof_values(sink, bytes, r.rec)?
+    for i in fields..sink.defaults.len() {
+        if sink.defaults[i] is .Unknown { fail Error.Unsupported }
+    }
+    admit_observe(mut sink, bytes, r.rec, bytes.len < total)?
+}
+
+/// Calculate how far we need to retain an overflow record. A long unprojected
+/// TEXT/BLOB must be claimed all the way through its terminal zero link, but
+/// it need not fit in a caller's materialization buffer.
+priv fn proof_prefix(spec: TreeSpec, prefix: [u8], total: u64, mut r: RecordProof) -> u64 fails { Error } {
+    proof_header(mut r, prefix, total)?
+    let rec = r.rec
+    if spec.kind is .Schema || spec.kind is .Secondary { return total }
+    let end = rec.body
+    for t in spec.order {
+        let i = t.field.to_u64()
+        if i >= rec.types.len() { fail Error.Corrupt }
+        end = std.num.max(end, rec.offs[i] + serial_len(rec.types[i])?)
+    }
+    end
+}
+
+/// At most eight bytes of one fixed-width value, captured by logical offset.
+@derive(Copy)
+priv struct Sample { priv bytes: [u8; 8], priv received: u64 }
+
+priv fn empty_sample() -> Sample { Sample { bytes: [0u8; 8], received: 0 } }
+
+/// `part` holds record bytes from logical offset `at`.
+priv fn sample_part(s: Sample, start: u64, width: u64, part: [u8], at: u64) -> Sample {
+    let stop = start + width
+    if start >= at + part.len || stop <= at { return s }
+    let out = s
+    let left = std.num.max(at, start)
+    let right = std.num.min(at + part.len, stop)
+    for j in left..right { out.bytes[j - start] = part[j - at] }
+    out.received += right - left
+    out
+}
+
+/// A candidate integer or a required REAL can follow a gigabyte BLOB, or
+/// straddle two overflow pages. Capture at most its eight bytes; the bytes
+/// in between never enter a materialization buffer.
+priv fn sample_values(mut sink: AdmitSink, rec: Rec, part: [u8], at: u64) fails { Error } {
+    for plan in mut sink.plans {
+        let slot = plan.slot
+        if !plan.active || slot >= rec.types.len() || !serial_is_int(rec.types[slot]) { continue }
+        plan.value = sample_part(plan.value, rec.offs[slot], serial_len(rec.types[slot])?, part, at)
+    }
+    for i in 0..sink.required.len() {
+        let slot = sink.required[i]
+        if slot >= rec.types.len() || rec.types[slot] != 7 { continue }
+        sink.reals[i] = sample_part(sink.reals[i], rec.offs[slot], 8, part, at)
+    }
+}
+
+@derive(Copy)
+priv enum ProofHit { Proof(ProofPage), Live(Ticket) }
+
+@inline
+priv fn proof_fetch(mut p: Pager, id: PageId, live: bool) -> ProofHit needs { std.sys.Fs } fails { Error } {
+    if live { .Live(fetch(mut p, id, .Current, .Seek)?) }
+    else { .Proof(proof_page(mut p, id)?) }
+}
+
+@inline
+priv fn proof_bytes(p: Pager, hit: ProofHit) -> [u8] from { p } fails { Error } {
+    match hit {
+        .Proof(h) => proof_view(p, h)?
+        .Live(t) => page_view(p, t)?
+    }
+}
+
+/// The local prefix contains the header-size varint even at minimum U.
+/// A link after the last byte, or a zero before it, is always a bad edge.
+priv fn proof_chain(mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: AdmitSink,
+    data: Payload, local: [u8], mut out: std.bytes.Bytes, mut r: RecordProof, live: bool) needs { std.sys.Fs } fails { Error } {
+    let .Some(first) = data.first else { fail Error.Corrupt }
+    if data.total - local.len > (page_count(p) - 1) * (p.pool.geometry.usable - 4) { fail Error.Corrupt }
+    let header_len = record_header_len(local)?
+    if header_len > data.total || header_len > 98_307 { fail Error.Corrupt }
+    out.clear()
+    out.push_bytes(local)
+    for plan in mut sink.plans { plan.value = empty_sample() }
+    for real in mut sink.reals { real = empty_sample() }
+    let need = header_len
+    if local.len >= header_len {
+        need = proof_prefix(spec, local, data.total, mut r)?
+        sample_values(mut sink, r.rec, local, 0)?
+    }
+    let chunk = p.pool.geometry.usable - 4
+    let at = local.len
+    let cur = first
+    let from = data.page
+    while at < data.total {
+        prove_edge(mut p, mut a, cur, .Overflow(from))?
+        let hit = proof_fetch(mut p, cur, live)?
+        let page = proof_bytes(p, hit)?
+        let next = be32(page, 0)?
+        let take = std.num.min(chunk, data.total - at)
+        if (next == 0) != (take == data.total - at) { fail Error.Corrupt }
+        if at < need {
+            if need > MAX_BUFFERED_RECORD {
+                if !live { fail Error.Unsupported }
+                if p.stepped { fail Error.ResourceLimit }
+            }
+            let stop = std.num.min(at + take, need)
+            out.push_bytes(page[4..(4 + stop - at)])
+            if at < header_len && header_len <= stop {
+                need = proof_prefix(spec, out.view_of(), data.total, mut r)?
+                if need > MAX_BUFFERED_RECORD {
+                    if !live { fail Error.Unsupported }
+                    if p.stepped { fail Error.ResourceLimit }
+                }
+                if need > stop {
+                    let end = std.num.min(at + take, need)
+                    out.push_bytes(page[(4 + stop - at)..(4 + end - at)])
+                }
+            }
+        }
+        if at + take > header_len && (sink.plans.len() != 0 || sink.reals.len() != 0) {
+            sample_values(mut sink, r.rec, page[4..(4 + take)], at)?
+        }
+        at += take
+        from = cur
+        if next != 0 { cur = PageId { raw: next } }
+    }
+}
+
+priv fn proof_detached(mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: AdmitSink, mut r: RecordProof,
+    c: NodeRecord, local: [u8], live: bool) needs { std.sys.Fs } fails { Error } {
+    let .Some(data) = c.payload else { fail Error.Corrupt }
+    if data.first is .None {
+        proof_record(spec, c.rowid, local, data.total, mut r, mut sink)?
+        return
+    }
+    let full = move r.overflow
+    r.overflow = std.bytes.Bytes.new()
+    proof_chain(mut p, mut a, spec, mut sink, data, local, mut full, mut r, live)?
+    proof_record(spec, c.rowid, full.view_of(), data.total, mut r, mut sink)?
+    r.overflow = move full
+}
+
+@derive(Copy)
+priv struct PackedRun { priv idx: u64, priv end: u64, priv rem: u64, priv last: i64 }
+
+/// Advance a packed run over strictly contiguous cells whose shapes are in
+/// the direct-mapped short-row cache. Validate both tracked integer plans
+/// completely before committing either count so a stop leaves both untouched.
+/// Caller invariants: `r` was populated by `small_row` for the same column
+/// count and plan slots, and `u >= MIN_USABLE_SIZE` (so `size <= 127 <= max_local`).
+@overflow(wrap)
+priv fn packed_rows_multi(page: [u8], content: u64, u: u64, first: u64, total_count: u64,
+    start_next: u64, end0: u64, rem0: u64, last0: i64,
+    active0: bool, slot0: u64, mut c0: [u16],
+    active1: bool, slot1: u64, mut c1: [u16],
+    r: RecordProof) -> PackedRun {
+    let idx = start_next
+    let end = end0
+    let rem = rem0
+    let last = last0
+    if u < 8 || u > page.len() || end0 > u || first > u || total_count > ((u - first) >> 1) ||
+        start_next >= total_count ||
+        (active0 && (slot0 >= 5 || c0.len() != CLASS_BUCKETS)) ||
+        (active1 && (slot1 >= 5 || c1.len() != CLASS_BUCKETS)) {
+        return PackedRun { idx: start_next, end: end0, rem: rem0, last: last0 }
+    }
+    let ptr = first + (start_next << 1)
+    let sh0 = (1 + slot0) << 3
+    let sh1 = (1 + slot1) << 3
+    let min_n = 1u64
+    if active0 && slot0 + 2 > min_n { min_n = slot0 + 2 }
+    if active1 && slot1 + 2 > min_n { min_n = slot1 + 2 }
+    while idx < total_count {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < content || off >= end { break }
+        let stride = end - off
+        if stride < 10 || stride > rem { break }
+        let tb = page[off]
+        if tb < 8 || tb > 127 { break }
+        let size = tb.to_u64()
+        if size + 2 > stride || size + 4 < stride { break }
+        let prefix = stride - size
+        let b0 = page[off + 1]
+        let raw_id = if prefix == 2 {
+            if b0 >= 0x80 { break }
+            b0.to_u64()
+        } else if prefix == 3 {
+            let b1 = page[off + 2]
+            if b0 < 0x80 || b1 >= 0x80 { break }
+            ((b0 & 0x7f).to_u64() << 7) | b1.to_u64()
+        } else {
+            let b1 = page[off + 2]
+            let b2 = page[off + 3]
+            if b0 < 0x80 || b1 < 0x80 || b2 >= 0x80 { break }
+            ((b0 & 0x7f).to_u64() << 14) | ((b1 & 0x7f).to_u64() << 7) | b2.to_u64()
+        }
+        let id = raw_id.to_i64()
+        if id <= last { break }
+        let body = off + prefix
+        if body > u - 8 { break }
+        let word = std.bytes.load_u64_le(page, body)
+        let n = word & 255u64
+        if n < min_n || n > 6 { break }
+        let shape = (word & (std.u64.MAX >> (64 - (n << 3)))) | ((size - 1) << 48)
+        let hs = short_shape_slot(shape)
+        if r.short_keys[hs] != shape { break }
+        let packed = r.short_offs[hs].to_u64()
+        let o0 = packed & 0xffu64
+        let o1 = packed >> 8
+        let bump0 = false
+        let at0 = 0u64
+        let next0 = 0u16
+        let bump1 = false
+        let at1 = 0u64
+        let next1 = 0u16
+        // short_shape(page, body, size) reads the same first eight bytes;
+        // reuse word for the serial bytes t0 and t1.
+        if active0 {
+            let t0 = ((word >> sh0) & 0xffu64).to_u8()
+            if t0 != 0 {
+                if t0 == 7 || t0 > 9 { break }
+                if t0 < 8 && body + o0 > u - 8 { break }
+                let v0 = page_int(page, body + o0, t0)
+                at0 = v0.to_u64() & (CLASS_BUCKETS - 1)
+                let old0 = c0[at0]
+                if old0 == std.u16.MAX { break }
+                bump0 = true
+                next0 = old0 + 1u16
+            }
+        }
+        if active1 {
+            let t1 = ((word >> sh1) & 0xffu64).to_u8()
+            if t1 != 0 {
+                if t1 == 7 || t1 > 9 { break }
+                if t1 < 8 && body + o1 > u - 8 { break }
+                let v1 = page_int(page, body + o1, t1)
+                at1 = v1.to_u64() & (CLASS_BUCKETS - 1)
+                let old1 = c1[at1]
+                if old1 == std.u16.MAX { break }
+                bump1 = true
+                next1 = old1 + 1u16
+            }
+        }
+        if bump0 { c0[at0] = next0 }
+        if bump1 { c1[at1] = next1 }
+        end = off
+        rem -= stride
+        last = id
+        idx += 1
+        ptr += 2
+    }
+    PackedRun { idx, end, rem, last }
+}
+
+/// Continue a checked, tightly packed table leaf across cached short-row
+/// shapes on strictly contiguous packed cells, with up to SHORT_CACHE_PLANS (2)
+/// tracked integer plans. Stop untouched before any uncached, non-contiguous,
+/// non-integer, near-end-of-page, or saturating cell so layout_local/layout_next
+/// and small_row own it.
+priv fn packed_rows(page: [u8], leaf: LocalLeaf, mut pass: LayoutPass, mut r: RecordProof,
+    mut sink: AdmitSink) {
+    let end = pass.top
+    let nplans = sink.plans.len()
+    if end == 0 || r.short == 0 || nplans > SHORT_CACHE_PLANS { return }
+    let u = page.len()
+    let content = pass.node.content.to_u64()
+    let first = pass.node.first.to_u64()
+    let total_count = pass.node.count.to_u64()
+    let start = pass.next
+    let rem = pass.remaining
+    let last0 = leaf.rowid
+    let run = PackedRun { idx: start, end, rem, last: last0 }
+    if nplans == 0 {
+        let empty0: [u16; 0] = []
+        let empty1: [u16; 0] = []
+        run = packed_rows_multi(page, content, u, first, total_count, start, end, rem, last0,
+            false, 0, mut empty0, false, 0, mut empty1, r)
+    } else if nplans == 1 {
+        let empty: [u16; 0] = []
+        let active0 = sink.plans[0].active
+        let slot0 = sink.plans[0].slot
+        run = packed_rows_multi(page, content, u, first, total_count, start, end, rem, last0,
+            active0, slot0, mut sink.plans[0].counts.view_of_mut(), false, 0, mut empty, r)
+    } else {
+        let active0 = sink.plans[0].active
+        let slot0 = sink.plans[0].slot
+        let active1 = sink.plans[1].active
+        let slot1 = sink.plans[1].slot
+        let keep0 = std.mem.replace(mut sink.plans[0].counts, [])
+        let keep1 = std.mem.replace(mut sink.plans[1].counts, [])
+        run = packed_rows_multi(page, content, u, first, total_count, start, end, rem, last0,
+            active0, slot0, mut keep0.view_of_mut(), active1, slot1, mut keep1.view_of_mut(), r)
+        let _ = std.mem.replace(mut sink.plans[0].counts, move keep0)
+        let _ = std.mem.replace(mut sink.plans[1].counts, move keep1)
+    }
+    // Leave r.short and plans[i].body_offset matching each other for small_row.
+    if run.idx != pass.next {
+        r.last_row = .Some(run.last)
+        pass.top = run.end
+        pass.next = run.idx
+        pass.remaining = run.rem
+    }
+}
+
+/// Walk table and index trees on the same bounded in-order path. A leaf
+/// normally completes entirely in the proof window. Only an overflow fetch
+/// needs a detached suffix of the leaf's cell area.
+priv fn proof_walk(mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: AdmitSink) needs { std.sys.Fs } fails { Error } {
+    proof_walk_in(mut p, mut a, spec, mut sink, false)?
+}
+
+priv fn proof_walk_live(mut p: Pager, mut a: Admission, spec: TreeSpec) -> bool needs { std.sys.Fs } fails { Error } {
+    let sink = admit_sink()
+    for i in 0..spec.slots.len() {
+        if spec.slots[i] is .NullAlias { sink.alias = .Some(i) }
+    }
+    try {
+        proof_walk_in(mut p, mut a, spec, mut sink, true)?
+        true
+    } catch {
+        Error.Corrupt => false
+        e => fail e
+    }
+}
+
+priv fn proof_walk_in(mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: AdmitSink, live: bool) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let path: Vec<ProofBranch> = []
+    let layout = LayoutScratch { occupied: [], starts: [], ends: [] }
+    let cells: Vec<NodeRecord> = []
+    let spare = std.bytes.Bytes.new()
+    let r = record_proof()
+    let leaf = LocalLeaf { rowid: 0, body: 0, total: 0 }
+    let leaf_depth: Option<u64> = .None
+    let id = spec.root
+    let edge = OwnerEdge.Root(spec.id)
+    loop {
+        if path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+        prove_edge(mut p, mut a, id, edge)?
+        let hit = proof_fetch(mut p, id, live)?
+        let page = proof_bytes(p, hit)?[0..g.usable]
+        let pass = begin_layout(page, id, g, spec, mut layout)?
+        let h = pass.node
+        let base = h.content.to_u64()
+        cells.clear()
+        if h.right is .None {
+            if leaf_depth is .None { leaf_depth = .Some(path.len()) }
+            else if leaf_depth != .Some(path.len()) { fail Error.Corrupt }
+        }
+        loop {
+            // Records go straight from the window until the first overflow
+            // cell; after it, cells must wait for the page borrow to end.
+            if cells.len() == 0 && layout_local(page, mut layout, mut pass, mut leaf)? {
+                let rowid: Option<i64> = if h.kind is .TableLeaf { .Some(leaf.rowid) } else { .None }
+                if !proof_small(rowid, page, leaf.body, leaf.total, mut r, mut sink)? {
+                    let body = page[leaf.body..(leaf.body + leaf.total)]
+                    proof_record(spec, rowid, body, leaf.total, mut r, mut sink)?
+                } else if h.kind is .TableLeaf && sink.small is .Row {
+                    packed_rows(page, leaf, mut pass, mut r, mut sink)
+                }
+                continue
+            }
+            let .Some((c, payload)) = layout_next(page, id, g, mut layout, mut pass)? else { break }
+            if c.left is .None && cells.len() == 0 {
+                let .Some(data) = payload else { fail Error.Corrupt }
+                if data.first is .None {
+                    let at = data.off.to_u64()
+                    proof_record(spec, c.rowid, page[at..(at + data.total)], data.total, mut r, mut sink)?
+                    continue
+                }
+            }
+            // Once we hit overflow we must visit the remaining cells in
+            // order, after the page borrow ends. Save only that suffix.
+            cells.push(NodeRecord { left: c.left, rowid: c.rowid, payload })
+        }
+        if h.right is .Some(right) {
+            let local = std.bytes.Bytes.new()
+            if h.kind is .IndexBranch { local.push_bytes(page[base..g.usable]) }
+            let child = if cells.len() == 0 { right } else {
+                let .Some(left) = cells[0].left else { fail Error.Corrupt }
+                left
+            }
+            path.push(ProofBranch { page: id, cells: move cells, local, base, right, next: 0 })
+            cells = []
+            edge = .Child(spec.id, id)
+            id = child
+            continue
+        }
+        if cells.len() > 0 {
+            spare.clear()
+            spare.push_bytes(page[base..g.usable])
+            for c in cells {
+                let .Some(data) = c.payload else { fail Error.Corrupt }
+                let at = data.off.to_u64() - base
+                proof_detached(mut p, mut a, spec, mut sink, mut r, c, spare.view_range(at, at + data.local.to_u64()), live)?
+            }
+        }
+        // Ascend past exhausted rightmost children. Consume exactly the
+        // divider whose left subtree just finished, then visit its right.
+        loop {
+            if path.len() == 0 { return }
+            let top = path.len() - 1
+            let j = path[top].next
+            if j == path[top].cells.len() {
+                path.truncate(top)
+                continue
+            }
+            let c = path[top].cells[j]
+            if c.rowid is .Some(fence) {
+                let .Some(last) = r.last_row else { fail Error.Corrupt }
+                if last > fence { fail Error.Corrupt }
+                r.last_row = .Some(fence)
+            } else {
+                let .Some(data) = c.payload else { fail Error.Corrupt }
+                let at = data.off.to_u64() - path[top].base
+                let local = path[top].local.view_range(at, at + data.local.to_u64())
+                proof_detached(mut p, mut a, spec, mut sink, mut r, c, local, live)?
+            }
+            path[top].next = j + 1
+            id = if j + 1 == path[top].cells.len() { path[top].right } else {
+                let .Some(left) = path[top].cells[j + 1].left else { fail Error.Corrupt }
+                left
+            }
+            edge = .Child(spec.id, path[top].page)
+            break
+        }
+    }
+}
+
+priv const CLASS_BUCKETS: u64 = 16_384
+priv const CLASS_LIMIT: u64 = 2
+
+@derive(Copy)
+priv enum MissingValue { Null, Integer(i64), Bytes(u64), Unknown }
+
+priv struct AdmitPlan {
+    priv column: ColumnId, priv slot: u64, priv missing: MissingValue,
+    priv body_offset: u64 = 0,
+    priv active: bool, priv counts: Vec<u16>, priv value: Sample,
+}
+
+priv struct AdmitSink {
+    priv catalog: Vec<Vec<OwnedVal>>, priv catalog_bytes: u64, priv rowids: Vec<i64> = [],
+    priv alias: Option<u64>, priv defaults: Vec<MissingValue>, priv plans: Vec<AdmitPlan>,
+    /// Slots that may never read as NULL, each with its streamed REAL sample.
+    priv required: Vec<u64>, priv reals: Vec<Sample>,
+    /// One class per physical slot of a STRICT table, otherwise empty.
+    priv strict: Vec<StrictClass>,
+    priv small: SmallShape,
+}
+
+/// What proof_small may decide for this tree, as slot bit masks.
+@derive(Copy)
+priv enum SmallShape {
+    None,
+    /// Rowid rows: the slots that may not read NULL, and the alias slot.
+    Row(u64, u64),
+    /// Secondary entries: term count, descending terms, UNIQUE prefix or 0.
+    Key(u64, u64, u64),
+}
+
+priv fn admit_sink() -> AdmitSink {
+    AdmitSink {
+        catalog: [], catalog_bytes: 0, alias: .None, defaults: [], plans: [],
+        required: [], reals: [], strict: [], small: .None,
+    }
+}
+
+priv fn require_slot(mut sink: AdmitSink, slot: u64) {
+    sink.required.push(slot)
+    sink.reals.push(empty_sample())
+}
+
+/// The class of an ALTER default under STRICT. Affinity conversion of a
+/// mismatched default is refused rather than approximated.
+priv fn strict_default(c: StrictClass, d: MissingValue, dflt: Dflt) -> MissingValue {
+    let ty: u64 = match dflt {
+        .None | .Null => 0
+        .Int(_) => 1
+        .Real(_) => 7
+        .Text(_) => 13
+        .Blob(_) => 12
+        .CurrentDate | .CurrentTime | .CurrentTimestamp => 13
+        .Unsupported => return .Unknown
+    }
+    if strict_admits(c, ty) { d } else { .Unknown }
+}
+
+priv fn missing_value(d: Dflt) -> MissingValue {
+    match d {
+        .None | .Null => .Null
+        .Int(i) => .Integer(i)
+        .Real(_) => .Bytes(8)
+        .Text(s) => .Bytes(s.len)
+        .Blob(s) => .Bytes(s.len / 2)
+        .CurrentDate => .Bytes(10)
+        .CurrentTime => .Bytes(8)
+        .CurrentTimestamp => .Bytes(19)
+        .Unsupported => .Unknown
+    }
+}
+
+/// Compile all decisions that depend on the table once, not per row.
+/// An INTEGER PRIMARY KEY alias is a NULL storage slot, never an empty
+/// integer histogram. Its real key is available by ordinary rowid seek.
+priv fn primary_sink(spec: TreeSpec, t: Table, rules: Rules) -> AdmitSink fails { Error } {
+    let sink = admit_sink()
+    let strict = rules.strict.len() != 0
+    for i in 0..spec.slots.len() {
+        match spec.slots[i] {
+            .Column(col) => {
+                let c = t.cols[col.raw]
+                let missing = missing_value(c.dflt)
+                if strict {
+                    let class = rules.strict[col.raw]
+                    sink.strict.push(class)
+                    sink.defaults.push(strict_default(class, missing, c.dflt))
+                } else { sink.defaults.push(missing) }
+                if rules.required[col.raw] { require_slot(mut sink, i) }
+                if sink.plans.len() < CLASS_LIMIT && c.affinity is .Integer && c.slot == i.to_i64() {
+                    sink.plans.push(AdmitPlan {
+                        column: col, slot: i, missing, active: true, counts: Vec.filled(CLASS_BUCKETS, 0u16),
+                        value: empty_sample(),
+                    })
+                }
+            }
+            .NullAlias => {
+                sink.defaults.push(.Null)
+                sink.alias = .Some(i)
+                if strict { sink.strict.push(.Any) }
+            }
+            .Rowid => fail Error.Corrupt
+        }
+    }
+    if spec.kind is .Rowids && !strict && spec.slots.len() <= 16 {
+        let required = 0u64
+        for slot in sink.required { required |= 1u64 << slot }
+        let alias = if sink.alias is .Some(slot) { 1u64 << slot } else { 0u64 }
+        sink.small = .Row(required, alias)
+    }
+    sink
+}
+
+/// A WITHOUT ROWID locator is a primary key term and never NULL. Under
+/// STRICT, an index term has its column's class; the rowid is proven an
+/// integer by the ordering pass.
+priv fn secondary_sink(spec: TreeSpec, t: Table, rules: Rules) -> AdmitSink {
+    let sink = admit_sink()
+    let strict = rules.strict.len() != 0
+    for i in 0..spec.slots.len() {
+        if spec.slots[i] is .Column(col) {
+            if t.without_rowid && t.cols[col.raw].pk { require_slot(mut sink, i) }
+            if strict { sink.strict.push(rules.strict[col.raw]) }
+        } else if strict { sink.strict.push(.Any) }
+    }
+    let n = spec.order.len()
+    if !strict && sink.required.len() == 0 && n != 0 && n <= 8 && n == spec.slots.len() {
+        let desc = 0u64
+        let ordered = true
+        for i in 0..n {
+            if spec.order[i].field.to_u64() != i { ordered = false }
+            if spec.order[i].direction is .Desc { desc |= 1u64 << i }
+        }
+        let unique = if spec.unique is .Terms(k) { k.to_u64() } else { 0u64 }
+        if ordered { sink.small = .Key(n, desc, unique) }
+    }
+    sink
+}
+
+@inline
+priv fn bump_class(mut plan: AdmitPlan, value: i64) -> bool {
+    let at = value.to_u64() & (CLASS_BUCKETS - 1)
+    let old = plan.counts[at]
+    if old == std.u16.MAX {
+        plan.active = false
+        return false
+    }
+    plan.counts[at] = old + 1
+    true
+}
+
+/// Eligibility is about serial types, before affinity, numeric comparison
+/// or conversion of a NaN to NULL. A disqualified column stays that way.
+@inline
+priv fn admit_observe(mut s: AdmitSink, payload: [u8], rec: Rec, streamed: bool) fails { Error } {
+    for plan in mut s.plans {
+        if !plan.active { continue }
+        let slot = plan.slot
+        let x: i64 = 0
+        if slot < rec.types.len() {
+            let ty = rec.types[slot]
+            if ty == 0 { continue }
+            if !serial_is_int(ty) {
+                plan.active = false
+                continue
+            }
+            let value = if streamed {
+                if plan.value.received != serial_len(ty)? { fail Error.Corrupt }
+                val_from_serial(plan.value.bytes, ty, 0)?
+            } else { val_from_serial(payload, ty, rec.offs[slot])? }
+            let .Int(v) = value else { fail Error.Corrupt }
+            x = v
+        } else {
+            let missing = plan.missing
+            if missing is .Null { continue }
+            let .Integer(v) = missing else {
+                plan.active = false
+                continue
+            }
+            x = v
+        }
+        let _ = bump_class(mut plan, x)
+    }
+}
+
+priv fn finish_classes(table: TableId, move sink: AdmitSink, mut out: Vec<Classes>) {
+    let plans = move sink.plans
+    for item in move plans {
+        let state = if item.active { ClassCounts.Ready(move item.counts) } else { ClassCounts.Unavailable }
+        out.push(Classes { table, column: item.column, state })
+    }
+}
+
+priv fn ready_bound(classes: [Classes], table: TableId, column: ColumnId, x: i64) -> Option<u64> {
+    for c in classes {
+        if c.table != table || c.column != column { continue }
+        if c.state is .Ready(counts) && counts.len() == CLASS_BUCKETS {
+            return .Some(counts[x.to_u64() & (CLASS_BUCKETS - 1)].to_u64())
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn class_delta_count(d: ClassDelta, key: u32) -> u64 {
+    let n = 0u64
+    for k in 0..d.len.to_u64() {
+        if d.entries[k] == key { n += 1u64 }
+    }
+    n
+}
+
+/// Increment `slot` while `state` is `.Ready` and below `u16.MAX`, retiring `state`
+/// to `.Unavailable` on saturation or unexpected shape.
+@inline
+priv fn class_counts_bump(mut state: ClassCounts, slot: u64) {
+    let held = std.mem.replace(mut state, .Unavailable)
+    match move held {
+        .Ready(counts) => {
+            if counts.len() == CLASS_BUCKETS && slot < CLASS_BUCKETS && counts[slot] < 65535u16 {
+                counts[slot] += 1u16
+                state = .Ready(move counts)
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn apply_class_delta_one(mut state: ClassCounts, ci: u64, d: ClassDelta) {
+    if ci >= 65536u64 || d.len == 0u8 { return }
+    let ci32 = ci.to_u32()
+    for k in 0..d.len.to_u64() {
+        let entry = d.entries[k]
+        if (entry >> 16u32) != ci32 { continue }
+        class_counts_bump(mut state, (entry & 0xFFFFu32).to_u64())
+    }
+}
+
+priv fn apply_class_deltas(mut committed: Vec<Classes>, d: ClassDelta) {
+    for k in 0..d.len.to_u64() {
+        let entry = d.entries[k]
+        let ci = (entry >> 16u32).to_u64()
+        if ci >= committed.len() { continue }
+        class_counts_bump(mut committed[ci].state, (entry & 0xFFFFu32).to_u64())
+    }
+}
+
+priv fn class_bound(facts: Evidence, table: TableId, column: ColumnId, x: i64) -> Option<u64> {
+    match facts.current {
+        .Same => ready_bound(facts.committed, table, column, x)
+        .Delta(d) => {
+            let slot = x.to_u64() & (CLASS_BUCKETS - 1)
+            let ci = 0u64
+            for c in facts.committed.view_of() {
+                let idx = ci
+                ci += 1u64
+                if c.table != table || c.column != column { continue }
+                if c.state is .Ready(counts) && counts.len() == CLASS_BUCKETS {
+                    let extra = if idx < 65536u64 { class_delta_count(d, (idx.to_u32() << 16u32) | slot.to_u32()) } else { 0u64 }
+                    return .Some(counts[slot].to_u64() + extra)
+                }
+                return .None
+            }
+            .None
+        }
+        .Active(classes) => ready_bound(classes, table, column, x)
+        .Unavailable => .None
+    }
+}
+
+priv fn copy_class_state(state: ClassCounts) -> ClassCounts {
+    match state {
+        .Collecting(counts) => ClassCounts.Collecting(counts.clone()),
+        .Ready(counts) => ClassCounts.Ready(counts.clone()),
+        .Unavailable => ClassCounts.Unavailable,
+    }
+}
+
+/// hand: clone until a delta overflow or non-integer write materializes
+/// the working fork; commit adopts it and abort restores the base.
+priv fn materialize_class_deltas(base: [Classes], d: ClassDelta) -> Vec<Classes> {
+    let out: Vec<Classes> = []
+    for c in base {
+        out.push(Classes { table: c.table, column: c.column, state: copy_class_state(c.state) })
+    }
+    apply_class_deltas(mut out, d)
+    out
+}
+
+priv fn same_dflt(a: Dflt, b: Dflt) -> bool {
+    if a is .None { return b is .None }
+    if a is .Null { return b is .Null }
+    if a is .CurrentDate { return b is .CurrentDate }
+    if a is .CurrentTime { return b is .CurrentTime }
+    if a is .CurrentTimestamp { return b is .CurrentTimestamp }
+    if a is .Unsupported { return b is .Unsupported }
+    if a is .Int(x) { return b is .Int(y) && x == y }
+    if a is .Real(x) { return b is .Real(y) && x == y }
+    if a is .Text(x) { return b is .Text(y) && x == y }
+    if a is .Blob(x) { return b is .Blob(y) && x == y }
+    false
+}
+
+priv fn same_strict(a: StrictClass, b: StrictClass) -> bool {
+    if a is .Int { return b is .Int }
+    if a is .Real { return b is .Real }
+    if a is .Text { return b is .Text }
+    if a is .Blob { return b is .Blob }
+    b is .Any
+}
+
+priv fn same_col(a: ColSpec, b: ColSpec) -> bool {
+    if !name_eq(a.name, b.name) || a.slot != b.slot || !(a.affinity == b.affinity) ||
+        !same_dflt(a.dflt, b.dflt) || a.generated != b.generated ||
+        a.generated_virtual != b.generated_virtual || a.generated_expr != b.generated_expr ||
+        a.pk != b.pk || a.integer_pk != b.integer_pk || a.not_null != b.not_null { return false }
+    true
+}
+
+priv fn same_table(before: Catalog, old: TableId, after: Catalog, next: TableId) -> bool {
+    let a = before.schema.tables[old.raw]
+    let b = after.schema.tables[next.raw]
+    if !name_eq(a.name, b.name) || a.root != b.root || a.without_rowid != b.without_rowid ||
+        !(a.rowid_alias == b.rowid_alias) || a.cols.len() != b.cols.len() ||
+        a.generated.len() != b.generated.len() { return false }
+    let ar = before.tables[old.raw]
+    let br = after.tables[next.raw]
+    if ar.strict.len() != br.strict.len() { return false }
+    for i in 0..a.cols.len() {
+        if !same_col(a.cols[i], b.cols[i]) { return false }
+        if ar.strict.len() != 0 && !same_strict(ar.strict[i], br.strict[i]) { return false }
+    }
+    true
+}
+
+/// Reader catalogs leave `Rules.required` and `Rules.strict` empty; class
+/// collection needs a writer catalog whose rule vectors cover every column.
+priv fn check_writer_rules(cat: Catalog, ti: u64) fails { Error } {
+    if cat.tables.len() != cat.schema.tables.len() || ti >= cat.schema.tables.len() {
+        fail Error.Usage
+    }
+    let cols = cat.schema.tables[ti].cols.len()
+    let rules = cat.tables[ti]
+    if rules.primary.raw.to_u64() >= cat.trees.len() ||
+        rules.required.len() != cols ||
+        (rules.strict.len() != 0 && rules.strict.len() != cols) {
+        fail Error.Usage
+    }
+    for slot in cat.trees[rules.primary.raw].slots {
+        if slot is .Column(col) && col.raw.to_u64() >= cols { fail Error.Usage }
+    }
+}
+
+priv fn check_writer_catalog(cat: Catalog) fails { Error } {
+    if cat.tables.len() != cat.schema.tables.len() { fail Error.Usage }
+    for ti in 0..cat.schema.tables.len() { check_writer_rules(cat, ti)? }
+}
+
+/// Rebuild a table's class histograms from the live rows. New tables are
+/// empty; a populated tree is scanned from Current.
+priv fn record_classes(mut p: Pager, cat: Catalog, table: TableId, mut out: Vec<Classes>) needs { std.sys.Fs } fails { Error } {
+    check_writer_rules(cat, table.raw.to_u64())?
+    let t = cat.schema.tables[table.raw]
+    let rules = cat.tables[table.raw]
+    let spec = cat.trees[rules.primary.raw]
+    let sink = primary_sink(spec, t, rules)?
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let r = record_proof()
+    let buf = std.bytes.Bytes.new()
+    let d = decode_new()
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(pos) {
+        let id: Option<i64> = if spec.kind is .Rowids { .Some(place_rowid(mut p, spec, c, pos)?) } else { .None }
+        let data = payload_at(mut p, spec, c, pos)?
+        let total = data.total
+        load_payload(mut p, .Current, data, mut buf)?
+        proof_record(spec, id, buf.view_of(), total, mut r, mut sink)?
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    finish_classes(table, move sink, mut out)
+}
+
+/// Carry class histograms through a pure metadata edit (CREATE TABLE/INDEX),
+/// keying lookup maps with `hash_key`. Unchanged tables keep their tracked
+/// columns; a new table or changed tree is counted from Current. Unavailable
+/// evidence stays Unavailable.
+priv fn preserve_classes_with_key(mut p: Pager, before: Catalog, after: Catalog, facts: Evidence, hash_key: std.crypto.SipKey) -> ClassWork needs { std.sys.Fs } fails { Error } {
+    check_writer_catalog(before)?
+    check_writer_catalog(after)?
+    let delta: ClassDelta = if facts.current is .Delta(d) { d } else { ClassDelta {} }
+    let base: [Classes] = match facts.current {
+        .Same => facts.committed.view_of(),
+        .Delta(_) => facts.committed.view_of(),
+        .Active(classes) => classes.view_of(),
+        .Unavailable => return .Unavailable,
+    }
+    let before_idx = admit_build_table_index(before.schema.tables.view_of(), hash_key)
+    let base_idx = admit_build_class_index(base, hash_key)
+    let matched: Vec<u64> = []
+    let out: Vec<Classes> = []
+    for ti in 0..after.schema.tables.len() {
+        let table = TableId { raw: ti.to_u32() }
+        let t = after.schema.tables[ti]
+        let found: Option<TableId> = match admit_find_table(before.schema, before_idx, t.name) {
+            .Some(oi) => .Some(TableId { raw: oi.to_u32() }),
+            .None => .None,
+        }
+        if found is .Some(old) && same_table(before, old, after, table) {
+            let rules = after.tables[table.raw]
+            let req = primary_sink(after.trees[rules.primary.raw], t, rules)?
+            matched.clear()
+            for plan in req.plans {
+                let .Some(ci) = admit_find_class(base, base_idx, old, plan.column) else { matched.clear(); break }
+                matched.push(ci)
+            }
+            if matched.len() == req.plans.len() {
+                for ci in matched {
+                    let state = copy_class_state(base[ci].state)
+                    apply_class_delta_one(mut state, ci, delta)
+                    out.push(Classes { table, column: base[ci].column, state })
+                }
+                continue
+            }
+        }
+        record_classes(mut p, after, table, mut out)?
+    }
+    .Active(move out)
+}
+
+/// Carry class histograms through a pure metadata edit (CREATE TABLE/INDEX).
+/// Delegates to `preserve_classes_with_key` with the all-zero `SipKey`.
+priv fn preserve_classes(mut p: Pager, before: Catalog, after: Catalog, facts: Evidence) -> ClassWork needs { std.sys.Fs } fails { Error } {
+    preserve_classes_with_key(mut p, before, after, facts, default_hash_key())?
+}
+
+priv fn schema_tree() -> TreeSpec {
+    TreeSpec {
+        id: TreeId { raw: 0 }, root: PageId { raw: 1 }, kind: .Schema,
+        slots: [], order: [], unique: .None, partial: .None,
+    }
+}
+
+priv fn sort_term(key: IndexKey, i: u64) -> SortTerm {
+    SortTerm { field: i.to_u32(), coll: key.coll, direction: if key.desc { .Desc } else { .Asc } }
+}
+
+priv fn primary_spec(t: Table, primary: [IndexKey], tid: TableId, id: TreeId, root: PageId) -> TreeSpec fails { Error } {
+    let slots: Vec<Field> = []
+    let order: Vec<SortTerm> = []
+    if t.without_rowid {
+        if primary.len == 0 { fail Error.Corrupt }
+        for k in primary {
+            order.push(sort_term(k, slots.len()))
+            slots.push(.Column(ColumnId { raw: k.column }))
+        }
+    }
+    for i in 0..t.cols.len() {
+        let c = t.cols[i]
+        if c.slot < 0 || (t.without_rowid && c.pk) { continue }
+        if c.slot.to_u64() != slots.len() { fail Error.Corrupt }
+        if t.rowid_alias == .Some(i.to_u32()) { slots.push(.NullAlias) }
+        else { slots.push(.Column(ColumnId { raw: i.to_u32() })) }
+    }
+    if slots.len() == 0 { fail Error.Corrupt }
+    let kind = if t.without_rowid { TreeKind.Clustered(tid) } else { TreeKind.Rowids(tid) }
+    TreeSpec { id, root, kind, slots, order, unique: .None, partial: .None }
+}
+
+/// `keys` is the physical layout, including any missing clustered PK terms.
+/// Only the declared prefix decides UNIQUE. The signed rowid locator of a
+/// rowid secondary is always ascending.
+priv fn secondary_spec(t: Table, keys: [IndexKey], unique: UniquePrefix, iid: IndexId, id: TreeId, root: PageId, partial: Option<Query>) -> TreeSpec {
+    let slots: Vec<Field> = []
+    let order: Vec<SortTerm> = []
+    for k in keys {
+        order.push(sort_term(k, slots.len()))
+        slots.push(.Column(ColumnId { raw: k.column }))
+    }
+    if !t.without_rowid && keys.len != 0 {
+        order.push(SortTerm { field: slots.len().to_u32(), coll: .Binary, direction: .Asc })
+        slots.push(.Rowid)
+    }
+    TreeSpec { id, root, kind: .Secondary(iid), slots, order, unique, partial: partial.clone() }
+}
+
+priv fn admit_owner(defs: [WriteDef], name: str) -> Option<u64> {
+    for i in 0..defs.len { if name_eq(defs[i].table.name, name) { return .Some(i) } }
+    .None
+}
+
+priv fn catalog_error(e: Error) -> Error {
+    if e is .Sql { return .Corrupt }
+    e
+}
+
+/// Decode tables first, keying internal name maps with `hash_key`. An implicit
+/// index must consume exactly one DDL reservation with the right owner.
+/// Repetition is detected before removal.
+priv fn bind_catalog_with_key(rows: [Vec<OwnedVal>], format: u32, mut defs: Vec<WriteDef>, mut fts: Vec<FtsTable>, hash_key: std.crypto.SipKey) -> Vec<DbIndex> fails { Error } {
+    if rows.len != 0 && format != 4 { fail Error.Unsupported }
+    let use_idx: bool = rows.len >= ADMIT_INDEX_MIN
+    let def_idx: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(hash_key)
+    let fts_set: std.SecureMap<str, ()> = std.SecureMap.with_key<str, ()>(hash_key)
+    let idx_set: std.SecureMap<str, ()> = std.SecureMap.with_key<str, ()>(hash_key)
+    if use_idx {
+        for i in 0..defs.len() { let k = admit_fold_name(defs[i].table.name); if !def_idx.contains_str(k) { def_idx.insert(k, i) } }
+        for ft in fts { fts_set.insert(admit_fold_name(ft.name), ()) }
+    }
+    for row in rows {
+        let kind = text_field(row, 0)?
+        // Rootless programs are validated by physical_catalog after all
+        // their potential owners have acquired physical identities.
+        if name_eq(kind, "index") || name_eq(kind, "view") || name_eq(kind, "trigger") { continue }
+        if !name_eq(kind, "table") { fail Error.Unsupported }
+        let name = text_field(row, 1)?
+        let sql = text_field(row, 4)?
+        if name.len == 0 || !name_eq(name, text_field(row, 2)?) || sql.len == 0 { fail Error.Corrupt }
+        if admit_prefix(name, "sqlite_") && !name_eq(name, "sqlite_sequence") { fail Error.Unsupported }
+        if starts_create_virtual(sql) {
+            let ft = try { fts_parse_ddl(sql)? } catch { e => fail catalog_error(e) }
+            if !name_eq(name, ft.name) || !(row[3] is .Int(0)) || admit_lookup_owner(defs.view_of(), def_idx, use_idx, name) is .Some { fail Error.Corrupt }
+            if admit_has_fts_name(fts.view_of(), fts_set, use_idx, name) { fail Error.Corrupt }
+            if use_idx { fts_set.insert(admit_fold_name(ft.name), ()) }
+            ft.sql = move sql
+            fts.push(move ft)
+            continue
+        }
+        let def = try { write_table_with_key(sql, hash_key)? } catch { e => fail catalog_error(e) }
+        if !name_eq(name, def.table.name) || admit_lookup_owner(defs.view_of(), def_idx, use_idx, name) is .Some { fail Error.Corrupt }
+        if admit_has_fts_name(fts.view_of(), fts_set, use_idx, name) { fail Error.Corrupt }
+        def.table.sql = move sql
+        def.table.root = int_field(row, 3)
+        if def.table.root < 2 { fail Error.Corrupt }
+        if use_idx { def_idx.insert(admit_fold_name(def.table.name), defs.len()) }
+        defs.push(move def)
+    }
+    let auto_idx: std.SecureMap<str, AutoLoc> = if use_idx { admit_build_auto_index(defs.view_of(), hash_key) } else { std.SecureMap.with_key<str, AutoLoc>(hash_key) }
+    let indexes: Vec<DbIndex> = []
+    for row in rows {
+        if !name_eq(text_field(row, 0)?, "index") { continue }
+        let name = text_field(row, 1)?
+        let tbl = text_field(row, 2)?
+        let .Some(ti) = admit_lookup_owner(defs.view_of(), def_idx, use_idx, tbl) else { fail Error.Corrupt }
+        let root = int_field(row, 3)
+        if root < 2 || name.len == 0 || admit_lookup_owner(defs.view_of(), def_idx, use_idx, name) is .Some { fail Error.Corrupt }
+        if admit_has_fts_name(fts.view_of(), fts_set, use_idx, name) { fail Error.Corrupt }
+        if admit_has_index_name(indexes.view_of(), idx_set, use_idx, name) { fail Error.Corrupt }
+        let ix = if row[4] is .Null {
+            admit_take_auto(mut defs, mut auto_idx, use_idx, ti, name)?
+        } else {
+            let sql = text_field(row, 4)?
+            let explicit = try { write_index(sql, defs[ti].table)? } catch { e => fail catalog_error(e) }
+            if !name_eq(explicit.name, name) { fail Error.Corrupt }
+            explicit.sql = move sql
+            explicit
+        }
+        if use_idx { idx_set.insert(admit_fold_name(ix.name), ()) }
+        ix.root = root
+        indexes.push(move ix)
+    }
+    for def in defs { if def.autos.len() != 0 { fail Error.Unsupported } }
+    indexes
+}

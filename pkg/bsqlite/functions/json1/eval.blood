@@ -1,0 +1,820 @@
+/// `bsqlite` JSON1 value construction, mutation helpers, and `eval_json_*` entry points.
+namespace bsqlite
+
+priv fn j_value_node(mut doc: JDoc, v: Val, buf: Buf, inf_spell: JInfSpell) -> u64 fails { Error } {
+    if v is .JsonText {
+        let src: Vec<u8> = j_arg_owned(v, buf)
+        let sub: JDoc = j_parse(src.view_of())?
+        return j_clone_node(mut doc, sub, sub.root)?
+    }
+    if v is .Null { return j_doc_new(mut doc, JKind.Null)? }
+    if v is .Int(i) {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_i64(i)
+        let raw: Vec<u8> = out.into_vec()
+        return j_doc_new(mut doc, JKind.RawNumber(raw))?
+    }
+    if v is .Real(f) {
+        if std.f64.is_nan(f) { return j_doc_new(mut doc, JKind.Null)? }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        if std.f64.is_infinite(f) && inf_spell is .Short {
+            out.push_str(if f < 0.0 { "-9e999" } else { "9e999" })
+        } else {
+            fmt_real_literal(f, mut out)
+        }
+        let raw: Vec<u8> = out.into_vec()
+        return j_doc_new(mut doc, JKind.RawNumber(raw))?
+    }
+    if class_rank(v) == 3 { fail Error.Sql { at: 0 } }
+    let raw_bytes: [u8] = val_bytes(v, buf)
+    let enc_len = j_encoded_len(raw_bytes)?
+    j_charge(mut doc, j_cap_add(J_NODE_BYTES, enc_len))?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    j_encode_bounded(raw_bytes, mut out)?
+    let raw: Vec<u8> = out.into_vec()
+    let id: u64 = doc.nodes.len()
+    doc.nodes.push(JNode { kind: JKind.RawString(raw) })
+    id
+}
+
+priv const J_NODE_BYTES: u64 = 32
+priv const J_MEMBER_BYTES: u64 = 56
+priv const J_ITEM_BYTES: u64 = 8
+
+priv fn j_cap_add(a: u64, b: u64) -> u64 {
+    if b > MAX_BUFFERED_RECORD || a > MAX_BUFFERED_RECORD - b { MAX_BUFFERED_RECORD + 1 } else { a + b }
+}
+
+priv fn j_encoded_len(s: [u8]) -> u64 fails { Error } {
+    if s.len > MAX_BUFFERED_RECORD - 2 { fail Error.ResourceLimit }
+    let n = std.json.bytes_encoded_len(s)
+    if n > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    n
+}
+
+priv fn j_charge(mut doc: JDoc, bytes: u64) fails { Error } {
+    if bytes > MAX_BUFFERED_RECORD || doc.budget_bytes > MAX_BUFFERED_RECORD - bytes {
+        fail Error.ResourceLimit
+    }
+    doc.budget_bytes += bytes
+}
+
+priv fn j_charge_member(mut doc: JDoc, key_raw_len: u64, key_dec_len: u64) fails { Error } {
+    let n = j_cap_add(J_MEMBER_BYTES, j_cap_add(key_raw_len, key_dec_len))
+    j_charge(mut doc, n)?
+}
+
+priv fn j_kind_budget(move kind: JKind) -> (u64, JKind) {
+    match kind {
+        .Null => (J_NODE_BYTES, JKind.Null),
+        .True => (J_NODE_BYTES, JKind.True),
+        .False => (J_NODE_BYTES, JKind.False),
+        .RawNumber(b) => (j_cap_add(J_NODE_BYTES, b.len()), JKind.RawNumber(b)),
+        .RawString(b) => (j_cap_add(J_NODE_BYTES, b.len()), JKind.RawString(b)),
+        .Array(items) => {
+            let bytes: u64 = if items.len() > MAX_BUFFERED_RECORD / J_ITEM_BYTES { MAX_BUFFERED_RECORD + 1 }
+                else { j_cap_add(J_NODE_BYTES, items.len() * J_ITEM_BYTES) }
+            (bytes, JKind.Array(items))
+        }
+        .Object(members) => {
+            let n: u64 = J_NODE_BYTES
+            for i in 0..members.len() {
+                n = j_cap_add(n, J_MEMBER_BYTES)
+                n = j_cap_add(n, members[i].key_raw.len())
+                n = j_cap_add(n, members[i].key_dec.len())
+            }
+            (n, JKind.Object(members))
+        }
+    }
+}
+
+priv fn j_doc_new(mut doc: JDoc, move kind: JKind) -> u64 fails { Error } {
+    let (bytes, kind0) = j_kind_budget(move kind)
+    j_charge(mut doc, bytes)?
+    let id: u64 = doc.nodes.len()
+    doc.nodes.push(JNode { kind: kind0 })
+    id
+}
+
+priv fn j_container_for(next: JStep, mut doc: JDoc) -> u64 fails { Error } {
+    match next {
+        .Key(_, _) => j_doc_new(mut doc, JKind.Object([]))?,
+        _ => j_doc_new(mut doc, JKind.Array([]))?,
+    }
+}
+
+// Modes: 0 set, 1 insert, 2 replace, 3 remove. Returns 0 unchanged or 1 changed.
+priv fn j_modify(mut doc: JDoc, node: u64, steps: [JStep], idx: u64, mode: u8, new_id: u64) -> u8 fails { Error } {
+    j_modify_at(mut doc, node, steps, idx, mode, new_id, 0)?
+}
+
+priv fn j_append_member(mut doc: JDoc, mut members: Vec<JMember>, k: [u8], raw: Option<[u8]>, val: u64) fails { Error } {
+    let kr: Vec<u8> = []
+    match raw {
+        .Some(rb) => {
+            if rb.len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+            j_charge_member(mut doc, rb.len, k.len)?
+            kr.push_bytes(rb)
+        }
+        .None => {
+            let krb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let klen = j_encoded_len(k)?
+            j_charge_member(mut doc, klen, k.len)?
+            j_encode_bounded(k, mut krb)?
+            kr.push_bytes(krb.view_of())
+        }
+    }
+    let kd: Vec<u8> = []
+    kd.push_bytes(k)
+    members.push(JMember { key_raw: kr, key_dec: kd, val })
+}
+
+priv fn j_modify_object(mut doc: JDoc, mut members: Vec<JMember>, step: JStep, steps: [JStep],
+                        idx: u64, last: bool, mode: u8, new_id: u64, depth: u64) -> u8 fails { Error } {
+    let .Key(k, raw) = step else { return 0 }
+    let raw_view: Option<[u8]> = match raw { .Some(rv) => .Some(rv.view_of()), .None => .None }
+    let hit: Option<u64> = .None
+    for i in 0..members.len() {
+        if members[i].key_dec.view_of().eq(k.view_of()) { hit = .Some(i); break }
+    }
+    if hit is .Some(hi) {
+        if last {
+            if mode == 0 || mode == 2 {
+                members[hi].val = new_id
+                return 1
+            }
+            if mode == 3 {
+                let _ = members.remove(hi) ?? JMember { key_raw: [], key_dec: [], val: 0 }
+                return 1
+            }
+            return 0
+        }
+        return j_modify_at(mut doc, members[hi].val, steps, idx + 1, mode, new_id, depth + 1)?
+    }
+    if last {
+        if mode == 0 || mode == 1 {
+            j_append_member(mut doc, mut members, k.view_of(), raw_view, new_id)?
+            return 1
+        }
+        return 0
+    }
+    if mode == 0 || mode == 1 {
+        let cid: u64 = j_container_for(steps[idx + 1], mut doc)?
+        let changed: u8 = j_modify_at(mut doc, cid, steps, idx + 1, mode, new_id, depth + 1)?
+        if changed == 0 { return 0 }
+        j_append_member(mut doc, mut members, k.view_of(), raw_view, cid)?
+        return 1
+    }
+    0
+}
+
+priv fn j_modify_array(mut doc: JDoc, mut items: Vec<u64>, step: JStep, steps: [JStep],
+                       idx: u64, last: bool, mode: u8, new_id: u64, depth: u64) -> u8 fails { Error } {
+    let resolved: Option<u64> = match step {
+        .Index(i) => .Some(i),
+        .End => .Some(items.len()),
+        .FromEnd(n) => if n <= items.len() { .Some(items.len() - n) } else { .None },
+        _ => .None,
+    }
+    let .Some(ai) = resolved else { return 0 }
+    let n: u64 = items.len()
+    if last {
+        if mode == 3 {
+            if ai < n {
+                let _ = items.remove(ai) ?? 0
+                return 1
+            }
+            return 0
+        }
+        if mode == 1 {
+            if ai == n {
+                j_charge(mut doc, J_ITEM_BYTES)?
+                items.push(new_id)
+                return 1
+            }
+            return 0
+        }
+        if mode == 2 {
+            if ai < n {
+                items[ai] = new_id
+                return 1
+            }
+            return 0
+        }
+        // set
+        if ai < n {
+            items[ai] = new_id
+            return 1
+        }
+        if ai == n {
+            j_charge(mut doc, J_ITEM_BYTES)?
+            items.push(new_id)
+            return 1
+        }
+        return 0
+    }
+    if ai < n {
+        return j_modify_at(mut doc, items[ai], steps, idx + 1, mode, new_id, depth + 1)?
+    }
+    if ai == n && (mode == 0 || mode == 1) {
+        let cid: u64 = j_container_for(steps[idx + 1], mut doc)?
+        let changed: u8 = j_modify_at(mut doc, cid, steps, idx + 1, mode, new_id, depth + 1)?
+        if changed == 0 { return 0 }
+        j_charge(mut doc, J_ITEM_BYTES)?
+        items.push(cid)
+        return 1
+    }
+    0
+}
+
+priv fn j_modify_at(mut doc: JDoc, node: u64, steps: [JStep], idx: u64, mode: u8, new_id: u64, depth: u64) -> u8 fails { Error } {
+    if depth >= 256 { fail Error.ResourceLimit }
+    if idx >= steps.len() { return 0 }
+    let step: JStep = steps[idx]
+    let last: bool = idx + 1 == steps.len()
+    let kind: JKind = std.mem.replace(mut doc.nodes[node].kind, JKind.Null)
+    match kind {
+        .Object(members) => {
+            let res = try { j_modify_object(mut doc, mut members, step, steps, idx, last, mode, new_id, depth)? }
+            doc.nodes[node].kind = JKind.Object(move members)
+            match res { .Ok(v) => v, .Err(e) => fail e }
+        }
+        .Array(items) => {
+            let res = try { j_modify_array(mut doc, mut items, step, steps, idx, last, mode, new_id, depth)? }
+            doc.nodes[node].kind = JKind.Array(move items)
+            match res { .Ok(v) => v, .Err(e) => fail e }
+        }
+        other => {
+            doc.nodes[node].kind = move other
+            0
+        }
+    }
+}
+
+priv fn j_arg_owned(v: Val, buf: Buf) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if v is .Null { return out }
+    if is_num(v) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_val(v, buf, mut b)
+        out.push_bytes(b.view_of())
+    } else {
+        out.push_bytes(val_bytes(v, buf))
+    }
+    out
+}
+
+priv fn j_parse_arg(v: Val, buf: Buf) -> JDoc fails { Error } {
+    let src: Vec<u8> = j_arg_owned(v, buf)
+    j_parse(src.view_of())?
+}
+
+priv fn j_path_arg(v: Val, buf: Buf) -> Vec<JStep> fails { Error } {
+    let src: Vec<u8> = j_arg_owned(v, buf)
+    j_parse_path(src.view_of())?
+}
+
+priv fn eval_rest_args(q: Query, row: RowView, args: [ExprId], from: u64, mut tmp: std.bytes.Bytes) fails { Error } {
+    let i: u64 = from
+    while i < args.len {
+        let _ = arg_at(q, row, args, i, mut tmp)?
+        i += 1
+    }
+}
+
+priv fn eval_json(q: Query, row: RowView, f: JsonFn, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    if f is .Json {
+        let x: Val = arg_at(q, row, args, 0, mut tmp)?
+        if x is .Null { return Val.Null }
+        if class_rank(x) == 3 { fail Error.Sql { at: 0 } }
+        let buf: Buf = row.buf(q, tmp)
+        let doc: JDoc = j_parse_arg(x, buf)?
+        let out: std.bytes.Bytes = j_serialize(doc)?
+        return computed_json(out.view_of(), mut tmp)?
+    }
+    if f is .JsonValid {
+        let x: Val = arg_at(q, row, args, 0, mut tmp)?
+        let mut_flags: i64 = 1
+        if args.len > 1 {
+            let fv: Val = arg_at(q, row, args, 1, mut tmp)?
+            if fv is .Null { fail Error.Sql { at: 0 } }
+            let fbuf: Buf = row.buf(q, tmp)
+            mut_flags = integer_value(fv, fbuf)
+        }
+        if mut_flags < 1 || mut_flags > 15 { fail Error.Sql { at: 0 } }
+        if x is .Null { return Val.Null }
+        let buf: Buf = row.buf(q, tmp)
+        let src: Vec<u8> = j_arg_owned(x, buf)
+        if (mut_flags & 1) != 0 {
+            let strict_ok: bool = try { let _ = j_parse_strict(src.view_of())?; true } catch {
+                Error.Sql { .. } => false,
+                Error.ResourceLimit => false,
+                e => fail e,
+            }
+            if strict_ok { return Val.Int(1) }
+        }
+        if (mut_flags & 2) != 0 {
+            let json5_ok: bool = try { let _ = j_parse(src.view_of())?; true } catch {
+                Error.Sql { .. } => false,
+                Error.ResourceLimit => false,
+                e => fail e,
+            }
+            if json5_ok { return Val.Int(1) }
+        }
+        return Val.Int(0)
+    }
+    if f is .JsonErrorPosition {
+        let x: Val = arg_at(q, row, args, 0, mut tmp)?
+        if x is .Null { return Val.Null }
+        let buf: Buf = row.buf(q, tmp)
+        let src: Vec<u8> = j_arg_owned(x, buf)
+        let result = try j_parse(src.view_of())
+        match result {
+            .Ok(_) => return Val.Int(0),
+            .Err(.Sql { at }) => return Val.Int(at.to_i64() + 1),
+            .Err(_) => return Val.Int(1),
+        }
+    }
+    if f is .JsonQuote {
+        let x: Val = arg_at(q, row, args, 0, mut tmp)?
+        let buf: Buf = row.buf(q, tmp)
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        if x is .Null {
+            out.push_str("null")
+            return computed_json(out.view_of(), mut tmp)?
+        }
+        if class_rank(x) == 3 { fail Error.Sql { at: 0 } }
+        if x is .JsonText {
+            let raw: Vec<u8> = j_arg_owned(x, buf)
+            if raw.len() > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+            return computed_json(raw.view_of(), mut tmp)?
+        }
+        if x is .Int(i) { out.push_i64(i); return computed_json(out.view_of(), mut tmp)? }
+        if x is .Real(r) {
+            if std.f64.is_nan(r) { out.push_str("null") } else { fmt_real_literal(r, mut out) }
+            return computed_json(out.view_of(), mut tmp)?
+        }
+        j_encode_bounded(val_bytes(x, buf), mut out)?
+        return computed_json(out.view_of(), mut tmp)?
+    }
+    if f is .JsonArray {
+        let mut_doc: JDoc = JDoc { nodes: [], root: 0 }
+        let root: u64 = j_doc_new(mut mut_doc, JKind.Array([]))?
+        let items: Vec<u64> = []
+        let used: u64 = 2
+        let i: u64 = 0
+        while i < args.len {
+            let v: Val = arg_at(q, row, args, i, mut tmp)?
+            let buf: Buf = row.buf(q, tmp)
+            let id: u64 = j_value_node(mut mut_doc, v, buf, .Long)?
+            let sz = j_node_measure(mut_doc, id, 0)?
+            let add = sz + if i > 0 { 1 } else { 0 }
+            if add > MAX_BUFFERED_RECORD || used > MAX_BUFFERED_RECORD - add { fail Error.ResourceLimit }
+            used += add
+            j_charge(mut mut_doc, J_ITEM_BYTES)?
+            items.push(id)
+            i += 1
+        }
+        mut_doc.nodes[root].kind = JKind.Array(move items)
+        let out: std.bytes.Bytes = j_serialize(mut_doc)?
+        return computed_json(out.view_of(), mut tmp)?
+    }
+    if f is .JsonObject {
+        let mut_doc: JDoc = JDoc { nodes: [], root: 0 }
+        let root: u64 = j_doc_new(mut mut_doc, JKind.Object([]))?
+        let members: Vec<JMember> = []
+        let used: u64 = 2
+        let i: u64 = 0
+        while i < args.len {
+            let kv: Val = arg_at(q, row, args, i, mut tmp)?
+            if kv is .Null { fail Error.Sql { at: 0 } }
+            let kbuf: Buf = row.buf(q, tmp)
+            if !is_text(kv) { fail Error.Sql { at: 0 } }
+            let kval: [u8] = val_bytes(kv, kbuf)
+            if kval.len > MAX_BUFFERED_RECORD - used { fail Error.ResourceLimit }
+            let kbytes: Vec<u8> = j_arg_owned(kv, kbuf)
+            let i2: u64 = i + 1
+            let vv: Val = arg_at(q, row, args, i2, mut tmp)?
+            let vbuf: Buf = row.buf(q, tmp)
+            let vid: u64 = j_value_node(mut mut_doc, vv, vbuf, .Long)?
+            let kr: Vec<u8> = []
+            let klen = j_encoded_len(kbytes.view_of())?
+            j_charge_member(mut mut_doc, klen, kbytes.len())?
+            let krb: std.bytes.Bytes = std.bytes.Bytes.new()
+            j_encode_bounded(kbytes.view_of(), mut krb)?
+            let vsz = j_node_measure(mut_doc, vid, 0)?
+            let add = klen + vsz + 2 + if i > 0 { 1 } else { 0 }
+            if add > MAX_BUFFERED_RECORD || used > MAX_BUFFERED_RECORD - add { fail Error.ResourceLimit }
+            used += add
+            kr.push_bytes(krb.view_of())
+            members.push(JMember { key_raw: kr, key_dec: kbytes, val: vid })
+            i += 2
+        }
+        mut_doc.nodes[root].kind = JKind.Object(move members)
+        let out: std.bytes.Bytes = j_serialize(mut_doc)?
+        return computed_json(out.view_of(), mut tmp)?
+    }
+    if f is .JsonType {
+        let x: Val = arg_at(q, row, args, 0, mut tmp)?
+        if x is .Null {
+            eval_rest_args(q, row, args, 1, mut tmp)?
+            return Val.Null
+        }
+        let buf: Buf = row.buf(q, tmp)
+        let doc: JDoc = j_parse_arg(x, buf)?
+        let node: Option<u64> = if args.len > 1 {
+            let pv: Val = arg_at(q, row, args, 1, mut tmp)?
+            if pv is .Null { return Val.Null }
+            let pbuf: Buf = row.buf(q, tmp)
+            let steps: Vec<JStep> = j_path_arg(pv, pbuf)?
+            j_find(doc, doc.root, steps.view_of(), 0)?
+        } else { .Some(doc.root) }
+        let .Some(id) = node else { return Val.Null }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str(j_node_type(doc, id))
+        return computed(out.view_of(), true, mut tmp)?
+    }
+    if f is .JsonArrayLength {
+        let x: Val = arg_at(q, row, args, 0, mut tmp)?
+        if x is .Null {
+            eval_rest_args(q, row, args, 1, mut tmp)?
+            return Val.Null
+        }
+        let buf: Buf = row.buf(q, tmp)
+        let doc: JDoc = j_parse_arg(x, buf)?
+        let node: Option<u64> = if args.len > 1 {
+            let pv: Val = arg_at(q, row, args, 1, mut tmp)?
+            if pv is .Null { return Val.Null }
+            let pbuf: Buf = row.buf(q, tmp)
+            let steps: Vec<JStep> = j_path_arg(pv, pbuf)?
+            j_find(doc, doc.root, steps.view_of(), 0)?
+        } else { .Some(doc.root) }
+        let .Some(id) = node else { return Val.Null }
+        match doc.nodes[id].kind {
+            .Array(items) => return Val.Int(items.len().to_i64()),
+            _ => return Val.Int(0),
+        }
+    }
+    if f is .JsonExtract {
+        let x: Val = arg_at(q, row, args, 0, mut tmp)?
+        if x is .Null {
+            eval_rest_args(q, row, args, 1, mut tmp)?
+            return Val.Null
+        }
+        if j_try_fast_extract(q, row, x, args, mut tmp)? is .Some(res) { return res }
+        let buf: Buf = row.buf(q, tmp)
+        let doc: JDoc = j_parse_arg(x, buf)?
+        let npaths: u64 = args.len - 1
+        if npaths == 1 {
+            let pv: Val = arg_at(q, row, args, 1, mut tmp)?
+            if pv is .Null { return Val.Null }
+            let pbuf: Buf = row.buf(q, tmp)
+            let steps: Vec<JStep> = j_path_arg(pv, pbuf)?
+            let .Some(id) = j_find(doc, doc.root, steps.view_of(), 0)? else { return Val.Null }
+            return j_node_sql(doc, id, mut tmp)?
+        }
+        let paths: Vec<Vec<JStep>> = []
+        let i: u64 = 1
+        while i < args.len {
+            let pv: Val = arg_at(q, row, args, i, mut tmp)?
+            if pv is .Null {
+                eval_rest_args(q, row, args, i + 1, mut tmp)?
+                return Val.Null
+            }
+            let pbuf: Buf = row.buf(q, tmp)
+            paths.push(j_path_arg(pv, pbuf)?)
+            i += 1
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        j_out_byte(mut out, '[')?
+        for k in 0..paths.len() {
+            if k > 0 { j_out_byte(mut out, ',')? }
+            if j_find(doc, doc.root, paths[k].view_of(), 0)? is .Some(id) {
+                j_write(doc, id, mut out)?
+            } else { j_out_str(mut out, "null")? }
+        }
+        j_out_byte(mut out, ']')?
+        return computed_json(out.view_of(), mut tmp)?
+    }
+    if f is .JsonSet || f is .JsonInsert || f is .JsonReplace {
+        let x: Val = arg_at(q, row, args, 0, mut tmp)?
+        if x is .Null {
+            eval_rest_args(q, row, args, 1, mut tmp)?
+            return Val.Null
+        }
+        let buf: Buf = row.buf(q, tmp)
+        let mut_doc: JDoc = j_parse_arg(x, buf)?
+        let mode: u8 = if f is .JsonSet { 0 } else if f is .JsonInsert { 1 } else { 2 }
+        let i: u64 = 1
+        while i + 1 < args.len {
+            let pv: Val = arg_at(q, row, args, i, mut tmp)?
+            if pv is .Null {
+                let _ = arg_at(q, row, args, i + 1, mut tmp)?
+                i += 2
+                continue
+            }
+            let pbuf: Buf = row.buf(q, tmp)
+            let steps: Vec<JStep> = j_path_arg(pv, pbuf)?
+            let vv: Val = arg_at(q, row, args, i + 1, mut tmp)?
+            let vbuf: Buf = row.buf(q, tmp)
+            let vid: u64 = j_value_node(mut mut_doc, vv, vbuf, .Short)?
+            if steps.len() == 0 {
+                if mode == 0 || mode == 2 { mut_doc.root = vid }
+            } else {
+                let _ = j_modify(mut mut_doc, mut_doc.root, steps.view_of(), 0, mode, vid)?
+            }
+            let _ = j_node_measure(mut_doc, mut_doc.root, 0)?
+            i += 2
+        }
+        let out: std.bytes.Bytes = j_serialize(mut_doc)?
+        return computed_json(out.view_of(), mut tmp)?
+    }
+    if f is .JsonPatch {
+        let x: Val = arg_at(q, row, args, 0, mut tmp)?
+        let pv: Val = arg_at(q, row, args, 1, mut tmp)?
+        if x is .Null || pv is .Null { return Val.Null }
+        let buf: Buf = row.buf(q, tmp)
+        let mut_doc: JDoc = j_parse_arg(x, buf)?
+        let pbuf: Buf = row.buf(q, tmp)
+        let pdoc: JDoc = j_parse_arg(pv, pbuf)?
+        let root: u64 = j_patch_root(mut mut_doc, pdoc)?
+        mut_doc.root = root
+        let out: std.bytes.Bytes = j_serialize(mut_doc)?
+        return computed_json(out.view_of(), mut tmp)?
+    }
+    if f is .JsonRemove {
+        let x: Val = arg_at(q, row, args, 0, mut tmp)?
+        if x is .Null {
+            eval_rest_args(q, row, args, 1, mut tmp)?
+            return Val.Null
+        }
+        let buf: Buf = row.buf(q, tmp)
+        let mut_doc: JDoc = j_parse_arg(x, buf)?
+        let i: u64 = 1
+        while i < args.len {
+            let pv: Val = arg_at(q, row, args, i, mut tmp)?
+            if pv is .Null { i += 1; continue }
+            let pbuf: Buf = row.buf(q, tmp)
+            let steps: Vec<JStep> = j_path_arg(pv, pbuf)?
+            if steps.len() == 0 {
+                eval_rest_args(q, row, args, i + 1, mut tmp)?
+                return Val.Null
+            }
+            let _ = j_modify(mut mut_doc, mut_doc.root, steps.view_of(), 0, 3, 0)?
+            i += 1
+        }
+        let out: std.bytes.Bytes = j_serialize(mut_doc)?
+        return computed_json(out.view_of(), mut tmp)?
+    }
+    Val.Null
+}
+
+/// Decode JSON/JSON5 escape sequences inside a quoted arrow shorthand label.
+/// Returns `.None` on unrecognized or truncated escapes so the label simply
+/// fails to match (matching SQLite's `jsonLabelCompareEscaped`).
+priv fn j_decode_arrow_label(b: [u8]) -> Option<Vec<u8>> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len {
+        let c: u8 = b[i]
+        if c != '\\' {
+            if c == 0 { return .Some(out.into_vec()) }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= b.len { return .None }
+        let e: u8 = b[i]
+        i += 1
+        if e == '"' { out.push_byte('"') }
+        else if e == '\\' { out.push_byte('\\') }
+        else if e == '/' { out.push_byte('/') }
+        else if e == '\'' { out.push_byte('\'') }
+        else if e == 'b' { out.push_byte(8) }
+        else if e == 'f' { out.push_byte(12) }
+        else if e == 'n' { out.push_byte(10) }
+        else if e == 'r' { out.push_byte(13) }
+        else if e == 't' { out.push_byte(9) }
+        else if e == 'v' { out.push_byte(11) }
+        else if e == '0' {
+            if i < b.len && is_digit(b[i]) { return .None }
+            return .Some(out.into_vec())
+        } else if e == '\n' {
+            ()
+        } else if e == '\r' {
+            if i < b.len && b[i] == '\n' { i += 1 }
+        } else if e == 0xe2u8 && i + 2 <= b.len && b[i] == 0x80u8 && (b[i + 1] == 0xa8u8 || b[i + 1] == 0xa9u8) {
+            i += 2
+        } else if e == 'x' {
+            if i + 2 > b.len { return .None }
+            let d0: i64 = hex_digit(b[i])
+            let d1: i64 = hex_digit(b[i + 1])
+            if d0 < 0 || d1 < 0 { return .None }
+            let cp: u32 = ((d0 << 4) | d1).to_u32()
+            if cp == 0 { return .Some(out.into_vec()) }
+            j_utf8_push(mut out, cp, true)
+            i += 2
+        } else if e == 'u' {
+            if i + 4 > b.len { return .None }
+            let cp: u32 = 0
+            for k in 0..4u64 {
+                let d: i64 = hex_digit(b[i + k])
+                if d < 0 { return .None }
+                cp = (cp << 4) | d.to_u32()
+            }
+            if cp == 0 { return .Some(out.into_vec()) }
+            i += 4
+            if cp >= 0xd800 && cp <= 0xdbff && i + 6 <= b.len && b[i] == '\\' && b[i + 1] == 'u' {
+                let lo: u32 = 0
+                let lo_ok: bool = for k in 0..4u64 {
+                    let d: i64 = hex_digit(b[i + 2 + k])
+                    if d < 0 { break false }
+                    lo = (lo << 4) | d.to_u32()
+                } else { true }
+                if lo_ok && lo >= 0xdc00 && lo <= 0xdfff {
+                    let full: u32 = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
+                    j_utf8_push(mut out, full, true)
+                    i += 6
+                } else {
+                    j_utf8_push(mut out, cp, true)
+                }
+            } else {
+                j_utf8_push(mut out, cp, true)
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(out.into_vec())
+}
+
+priv fn j_parse_arrow_uint(s: [u8], mut i: u64) -> u64 fails { Error } {
+    let start: u64 = i
+    let n: u64 = 0
+    let over: bool = false
+    while i < s.len && is_digit(s[i]) {
+        if !over {
+            let d: u64 = (s[i] - '0').to_u64()
+            if n > (MAX_BUFFERED_RECORD - d) / 10 {
+                over = true
+                n = MAX_BUFFERED_RECORD + 1
+            } else {
+                n = n * 10 + d
+            }
+        }
+        i += 1
+    }
+    if i == start || i >= s.len || s[i] != ']' { fail Error.Sql { at: 0 } }
+    i += 1
+    n
+}
+
+/// Lazy SQLite-style path lookup for normalized non-`$` arrow operands
+/// (`[...]`, or `."<key>"`). Validates quoted-label termination up front,
+/// then parses remaining steps only as each matching container is descended.
+priv fn j_arrow_lookup(doc: JDoc, id: u64, s: [u8], at: u64, depth: u64) -> Option<u64> fails { Error } {
+    if depth >= 256 { fail Error.ResourceLimit }
+    if at >= s.len { return .Some(id) }
+    if id >= doc.nodes.len() { return .None }
+    let c: u8 = s[at]
+    if c == '.' {
+        let i: u64 = at + 1
+        if i >= s.len { fail Error.Sql { at: 0 } }
+        if s[i] == '"' {
+            let start: u64 = i + 1
+            let j: u64 = start
+            while j < s.len && s[j] != '"' {
+                if s[j] == '\\' {
+                    j += 1
+                    if j >= s.len { fail Error.Sql { at: 0 } }
+                }
+                j += 1
+            }
+            if j >= s.len { fail Error.Sql { at: 0 } }
+            let next_at: u64 = j + 1
+            let found: Option<u64> = match doc.nodes[id].kind {
+                .Object(members) => {
+                    let .Some(dec) = j_decode_arrow_label(s[start..j]) else { return .None }
+                    let want: [u8] = until_nul(dec.view_of())
+                    let hit: Option<u64> = .None
+                    for m in members {
+                        if until_nul(m.key_dec.view_of()).eq(want) { hit = .Some(m.val); break }
+                    }
+                    hit
+                }
+                _ => .None,
+            }
+            let .Some(val) = found else { return .None }
+            return j_arrow_lookup(doc, val, s, next_at, depth + 1)?
+        }
+        let start: u64 = i
+        while i < s.len && s[i] != '.' && s[i] != '[' { i += 1 }
+        if i == start { fail Error.Sql { at: 0 } }
+        let want: [u8] = s[start..i]
+        let found: Option<u64> = match doc.nodes[id].kind {
+            .Object(members) => {
+                let hit: Option<u64> = .None
+                for m in members {
+                    if until_nul(m.key_dec.view_of()).eq(want) { hit = .Some(m.val); break }
+                }
+                hit
+            }
+            _ => .None,
+        }
+        let .Some(val) = found else { return .None }
+        return j_arrow_lookup(doc, val, s, i, depth + 1)?
+    }
+    if c == '[' {
+        let i: u64 = at + 1
+        let found: Option<u64> = match doc.nodes[id].kind {
+            .Array(items) => {
+                if i >= s.len { fail Error.Sql { at: 0 } }
+                if s[i] == '#' {
+                    i += 1
+                    if i < s.len && s[i] == '-' {
+                        i += 1
+                        let n: u64 = j_parse_arrow_uint(s, mut i)?
+                        if n == 0 || n > items.len() { .None } else { .Some(items[items.len() - n]) }
+                    } else if i >= s.len || s[i] != ']' {
+                        fail Error.Sql { at: 0 }
+                    } else {
+                        .None
+                    }
+                } else {
+                    let n: u64 = j_parse_arrow_uint(s, mut i)?
+                    if n >= items.len() { .None } else { .Some(items[n]) }
+                }
+            }
+            _ => .None,
+        }
+        let .Some(val) = found else { return .None }
+        return j_arrow_lookup(doc, val, s, i, depth + 1)?
+    }
+    fail Error.Sql { at: 0 }
+}
+
+priv fn eval_json_arrow(q: Query, row: RowView, op: u8, a: Val, b: Val, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    if a is .Null || b is .Null { return Val.Null }
+    if j_try_fast_arrow(q, row, op, a, b, mut tmp)? is .Some(res) { return res }
+    let buf: Buf = row.buf(q, tmp)
+    let doc: JDoc = j_parse_arg(a, buf)?
+    let bbuf: Buf = row.buf(q, tmp)
+    let node: Option<u64> = if b is .Int(i) {
+        match doc.nodes[doc.root].kind {
+            .Array(items) => {
+                let idx: i64 = i
+                if idx < 0 {
+                    if idx != std.i64.MIN {
+                        let mag: i64 = 0 - idx
+                        if mag.to_u64() <= items.len() {
+                            let at: u64 = items.len() - mag.to_u64()
+                            .Some(items[at])
+                        } else { .None }
+                    } else { .None }
+                } else if idx.to_u64() < items.len() { .Some(items[idx.to_u64()]) } else { .None }
+            }
+            _ => .None,
+        }
+    } else if is_text(b) || class_rank(b) == 3 {
+        let key: Vec<u8> = j_arg_owned(b, bbuf)
+        let kb: [u8] = until_nul(key.view_of())
+        if kb.len == 0 { fail Error.Sql { at: 0 } }
+        if kb[0] == '$' {
+            let steps: Vec<JStep> = j_parse_path(kb)?
+            j_find(doc, doc.root, steps.view_of(), 0)?
+        } else if kb.len >= 3 && kb[0] == '[' && kb[kb.len - 1] == ']' {
+            j_arrow_lookup(doc, doc.root, kb, 0, 0)?
+        } else {
+            let wrapped: Vec<u8> = Vec.with_capacity(kb.len + 3)
+            wrapped.push('.')
+            wrapped.push('"')
+            wrapped.push_bytes(kb)
+            wrapped.push('"')
+            j_arrow_lookup(doc, doc.root, wrapped.view_of(), 0, 0)?
+        }
+    } else if b is .Real(_) {
+        let keyb: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_val(b, bbuf, mut keyb)
+        let kb: [u8] = keyb.view_of()
+        match doc.nodes[doc.root].kind {
+            .Object(members) => {
+                let found: Option<u64> = .None
+                for m in members { if m.key_dec.view_of().eq(kb) { found = .Some(m.val); break } }
+                found
+            }
+            _ => .None,
+        }
+    } else {
+        let idx: i64 = integer_value(b, bbuf)
+        match doc.nodes[doc.root].kind {
+            .Array(items) => if idx >= 0 && idx.to_u64() < items.len() { .Some(items[idx.to_u64()]) } else { .None },
+            _ => .None,
+        }
+    }
+    let .Some(id) = node else { return Val.Null }
+    if op == OP_ARROW2 { return j_node_plain(doc, id, mut tmp)? }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    j_write(doc, id, mut out)?
+    computed_json(out.view_of(), mut tmp)?
+}

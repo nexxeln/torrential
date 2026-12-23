@@ -1,0 +1,757 @@
+namespace bsqlite
+
+/// A pinned reader or an exclusive writer. Each connection has one pager,
+/// one live catalog and one transaction stack for all of its calls.
+pub linear struct Database {
+    priv session: Session,
+    /// The last direct read the prepared plan form can serve.
+    priv reads: Vec<DirectRead>,
+    // Statement serials start at one. Zero iff no statement is active; equals the
+    // sole active statement's serial when uncontended and stays nonzero (dropping
+    // to sentinel 1 if a sibling owning the recorded serial exits first) while
+    // other statements remain active.
+    priv active_serial: u64 = 0,
+    // Concurrent active non-writing statements (SELECT and read-only PRAGMA).
+    priv active_readers: u32 = 0,
+    // Serial of the currently active writing/control statement (0 if none).
+    priv active_writer: u64 = 0,
+    priv family: Option<StatementFamily> = .None,
+    // At most one live view of the index the pager's pin holds.
+    priv shm: Vec<ShmMap> = Vec.new_linear<ShmMap>(),
+    // The index file last offered a map, so a refusal is not retried each call.
+    priv shm_tried: Option<std.sys.FileId> = .None,
+}
+
+/// Open a read-only database supplying a per-connection `SipKey` `key` for
+/// keyed query hash tables.
+pub fn Database.open_with_key(path: str, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+    let pager = Pager.open(path)?
+    let db = Database { session: read_session_with_key(move pager, key)?, reads: [] }
+    sync_shm_map(mut db)
+    db
+}
+
+/// Open a read-only database. Delegates to `Database.open_with_key` with the
+/// all-zero `SipKey` until the `P3c` caller migration switches `open*` to
+/// `needs { std.sys.Fs, std.sys.Random }`.
+pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_with_key(path, default_hash_key())?
+}
+
+/// Create missing parent directories of `path` so database publication and
+/// parent-directory spill files can open without a separate `make_dir_all`.
+/// Follows a final symlink only to confirm it resolves to a directory, and
+/// returns the host-flavored parent directory (or empty when none) for scratch.
+priv fn ensure_parent_dir(path: str, flavor: std.path.PathFlavor) -> str needs { std.sys.Fs } fails { Error } {
+    let .Some(value) = std.path.parent_view_in(flavor, path) else { return "" }
+    let parent = value.to_owned()
+    if parent.len() == 0 || parent == "." || std.path.is_root_in(flavor, parent) { return parent }
+    match (try std.sys.Fs.stat(parent)) {
+        .Ok(st) => {
+            if st.kind is .Dir { return parent }
+            if st.kind is .Symlink {
+                let target = try {
+                    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))?
+                } catch { std.sys.IoError { .. } => fail Error.Io }
+                if target.kind is .Dir { return parent }
+                fail Error.Io
+            }
+            fail Error.Io
+        }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if !(kind is .NotFound) { fail Error.Io }
+        }
+    }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => fail Error.Io }
+    parent
+}
+
+priv fn open_writer_in(path: str, scratch: str, trusted: bool, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+    if until_nul(scratch).len() != scratch.len() { fail Error.Usage }
+    let session = if trusted { write_session_trusted_with_key(path, scratch, key)? } else { write_session_with_key(path, scratch, key)? }
+    session.boundary = .Statement
+    let db = Database { session, reads: [] }
+    sync_shm_map(mut db)
+    db
+}
+
+/// Same as `Database.open_writer`, supplying a per-connection `SipKey` `key`
+/// for keyed query hash tables.
+pub fn Database.open_writer_with_key(path: str, scratch: str, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+    open_writer_in(path, scratch, false, key)?
+}
+
+/// Acquire and prove once, before accepting SQL. Empty scratch selects
+/// the database parent. A missing database stays virtual until publication.
+/// Delegates to `Database.open_writer_with_key` with the all-zero `SipKey`
+/// until the `P3c` caller migration switches `open*` to
+/// `needs { std.sys.Fs, std.sys.Random }`.
+pub fn Database.open_writer(path: str, scratch: str) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_writer_with_key(path, scratch, default_hash_key())?
+}
+
+/// Same as `Database.open_writer_trusted`, supplying a per-connection `SipKey`
+/// `key` for keyed query hash tables. Strictly for caller-vouched local
+/// databases; never use on untrusted or attacker-controlled files.
+pub fn Database.open_writer_trusted_with_key(path: str, scratch: str, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+    open_writer_in(path, scratch, true, key)?
+}
+
+/// Acquire a writer for a caller-vouched local database without running the
+/// full-database B-tree and freelist admission walk. Empty scratch selects
+/// the database parent. A missing database stays virtual until publication.
+///
+/// Still validates paths and scratch (rejecting embedded NUL bytes), header,
+/// page size, read-only permissions, format versions (rejecting
+/// `largest_root != 0`, `incremental != 0`, and `write_version != read_version`),
+/// file lease, non-snapshot/wrong-lease/live-edit guards, and catalog/schema.
+/// Skips the full-database B-tree and freelist walk and treats secondary
+/// indexes as consistent with their tables (enabling index-only `COUNT(*)` and
+/// DML/FK secondary-index seeks). Strictly for caller-vouched local databases;
+/// never use on untrusted or attacker-controlled files.
+/// `PRAGMA integrity_check` checks live B-trees and secondary index contents,
+/// not full freelist or page ownership (`prove_free`); use standard
+/// `Database.open_writer` (full writer admission) when full freelist and
+/// page-ownership verification is required. Delegates to
+/// `Database.open_writer_trusted_with_key` with the all-zero `SipKey` until the
+/// `P3c` caller migration switches `open*` to `needs { std.sys.Fs, std.sys.Random }`.
+pub fn Database.open_writer_trusted(path: str, scratch: str) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_writer_trusted_with_key(path, scratch, default_hash_key())?
+}
+
+priv fn open_rw_in(path: str, trusted: bool, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+    let flavor = std.path.host_flavor()
+    if path.len() == 0 || until_nul(path).len() != path.len() ||
+        std.path.is_sep_in(flavor, path.byte(path.len() - 1)) ||
+        std.path.file_name_view_in(flavor, path) is .None {
+        fail Error.Io
+    }
+    let scratch = ensure_parent_dir(path, flavor)?
+    open_writer_in(path, scratch, trusted, key)?
+}
+
+/// Same as `Database.open_rw`, supplying a per-connection `SipKey` `key` for
+/// keyed query hash tables.
+pub fn Database.open_rw_with_key(path: str, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+    open_rw_in(path, false, key)?
+}
+
+/// Open (or create lazily on first commit) a writable database using its parent
+/// directory for any temporary spill files, creating missing parent directories
+/// automatically. Delegates to `Database.open_rw_with_key` with the all-zero
+/// `SipKey` until the `P3c` caller migration switches `open*` to
+/// `needs { std.sys.Fs, std.sys.Random }`.
+pub fn Database.open_rw(path: str) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_rw_with_key(path, default_hash_key())?
+}
+
+/// Same as `Database.open_rw_trusted`, supplying a per-connection `SipKey`
+/// `key` for keyed query hash tables. Strictly for caller-vouched local
+/// databases; never use on untrusted or attacker-controlled files.
+pub fn Database.open_rw_trusted_with_key(path: str, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+    open_rw_in(path, true, key)?
+}
+
+/// Open (or create lazily on first commit) a writable database for a
+/// caller-vouched local file. Matches `Database.open_rw` (validates `path`,
+/// creates missing parent directories, and spills to the parent directory)
+/// while opening via `Database.open_writer_trusted`, skipping the full-database
+/// B-tree and freelist admission walk and treating secondary indexes as
+/// consistent with their tables. Strictly for caller-vouched local databases;
+/// never use on untrusted or attacker-controlled files. Delegates to
+/// `Database.open_rw_trusted_with_key` with the all-zero `SipKey` until the
+/// `P3c` caller migration switches `open*` to `needs { std.sys.Fs, std.sys.Random }`.
+pub fn Database.open_rw_trusted(path: str) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_rw_trusted_with_key(path, default_hash_key())?
+}
+
+pub fn Database.close(move db: Database) needs { std.sys.Fs } {
+    let Database { session, family, shm, .. } = move db
+    retire_family(move family)
+    drop_shm_maps(move shm)
+    close_session(move session)
+}
+
+/// Keep the index map in step with the pager's pin: drop a view of any other
+/// file, and offer each newly pinned index file one map.
+priv fn sync_shm_map(mut db: Database) needs { std.sys.Fs } { sync_shm(mut db.session.pager, mut db.shm, mut db.shm_tried) }
+
+priv fn sync_shm(mut p: Pager, mut shm: Vec<ShmMap>, mut last: Option<std.sys.FileId>) needs { std.sys.Fs } {
+    let fits = shm_map_fits(shm.view_linear(), p)
+    if fits && shm_map_covers(shm.view_linear(), p) { return }
+    // A map of the same file that the log outgrew is offered again.
+    let tried = last
+    if fits { tried = .None }
+    drop_maps(mut p, mut shm, mut last)
+    // A detached index forgets its refusal: a reattached file may reuse its id.
+    let .Some(held) = p.files.shm else { return }
+    if !(p.lease.guard is .Live) || p.phase is .Poisoned { return }
+    last = tried
+    if last == .Some(held.id) { return }
+    last = .Some(held.id)
+    match move shm_map_open(mut p) {
+        .Some(m) => shm.push_linear(move m),
+        .None => (),
+    }
+}
+
+/// Close every index map and forget the last offered file.
+priv fn drop_db_maps(mut db: Database) { drop_maps(mut db.session.pager, mut db.shm, mut db.shm_tried) }
+
+priv fn drop_maps(mut p: Pager, mut shm: Vec<ShmMap>, mut last: Option<std.sys.FileId>) {
+    while !shm.is_empty_linear() {
+        match move (try shm.pop_linear()) {
+            .Ok(m) => ShmMap.close(move m),
+            .Err(_) => (),
+        }
+    }
+    p.io.shm_rw = .None
+    last = .None
+}
+
+/// Rows changed by the most recently completed INSERT, UPDATE or DELETE.
+pub fn Database.changes(db: Database) -> i64 { db.session.pager.sql.changes }
+
+/// Rows changed by all completed DML since this connection opened.
+pub fn Database.total_changes(db: Database) -> i64 { db.session.pager.sql.total_changes }
+
+/// Rowid most recently inserted by a top-level INSERT on this connection.
+pub fn Database.last_insert_rowid(db: Database) -> i64 { db.session.pager.sql.last_insert_rowid }
+
+/// Whether an explicit `BEGIN` transaction or outer `SAVEPOINT` is currently open.
+@inline
+pub fn Database.is_in_transaction(db: Database) -> bool { in_transaction(db.session.pager) }
+
+/// Whether the pager is poisoned after an unrecoverable fault (close-only; do not reuse).
+@inline
+pub fn Database.is_poisoned(db: Database) -> bool { db.session.pager.phase is .Poisoned }
+
+/// Returns the [[ConstraintKind]] of the most recent failed operation on `db`, or `None` if
+/// the last operation succeeded or failed with a non-constraint error.
+pub fn Database.last_constraint_kind(db: Database) -> Option<ConstraintKind> {
+    constraint_kind_of_ext(db.session.pager.err_ext)
+}
+
+/// Override the connection's wall clock (UTC nanoseconds). Unset uses the
+/// deterministic fallback exposed by `clock_wall_ns`.
+pub fn Database.set_clock_wall_ns(mut db: Database, wall_ns: i64) {
+    db.session.pager.clock_wall_ns = .Some(wall_ns)
+}
+
+/// Override the fixed offset in seconds used by `'localtime'` and `'utc'`.
+/// Unset behaves as UTC (zero offset).
+pub fn Database.set_zone_offset_s(mut db: Database, offset_s: i64) {
+    db.session.pager.zone_offset_s = .Some(offset_s)
+}
+
+/// Configure the busy timeout (truncated toward zero to milliseconds, clamped to 0..2^31-1).
+pub fn Database.set_busy_timeout(mut db: Database, timeout: std.time.Duration) {
+    db.session.pager.busy_timeout_ms = clamp_busy_timeout(timeout.ns / 1_000_000)
+}
+
+/// The API boundary. A named DELETE writer proves its names at every call.
+/// A descriptor-pinned read looks up none (check_read_lease): a shared
+/// writer's names are proved when it takes the write lock and again at
+/// COMMIT, and an EXCLUSIVE WAL lease's before each write or command. A
+/// private volume has no other owner (check_lease).
+@inline
+priv fn db_has_active(db: Database) -> bool {
+    db.active_readers != 0 || db.active_writer != 0 || db.active_serial != 0
+}
+
+@inline
+priv fn db_synthetic_busy(db: Database) -> bool {
+    db.active_serial != 0 && db.active_readers == 0 && db.active_writer == 0
+}
+
+@inline
+priv fn db_check_lease(db: Database) needs { std.sys.Fs } fails { Error } {
+    if writer_access(db.session.pager.lease.access) { check_read_lease(db.session.pager)? }
+    else { watch_lease(db.session.pager)? }
+}
+
+priv fn db_check_active_entry(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    if db_synthetic_busy(db) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
+    if db.active_readers != 0 || db.active_writer != 0 {
+        if db.session.pager.phase is .Poisoned { fail Error.Io }
+        if !catalog_current(db.session) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
+    }
+    db_check_lease(db)?
+}
+
+priv fn db_idle(db: Database) needs { std.sys.Fs } fails { Error } {
+    if db_has_active(db) { fail Error.Busy }
+    db_check_lease(db)?
+}
+
+/// A prepared statement's boundary. A write that has yet to take the write
+/// lock proves the names before it enters execution, so that refusal leaves
+/// no error behind for reset.
+priv fn step_idle(mut db: Database, plan: PreparedSql) needs { std.sys.Fs } fails { Error } {
+    let writes = plan.writes
+    // An EXCLUSIVE WAL write or command (COMMIT, ROLLBACK, VACUUM, PRAGMA)
+    // proves them at every step, as Database.exec does: it takes no lock.
+    if (writes || plan.body is .Command) && exclusive_wal(db.session.pager) { check_lease(db.session.pager)? }
+    if db_synthetic_busy(db) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
+    let access = active_access(db.session)
+    if !(access is .Idle) {
+        if db.session.pager.phase is .Poisoned { fail Error.Io }
+        if !plan_allowed_while_active(plan, access) {
+            db.session.pager.err_primary = ABI_BUSY
+            fail Error.Busy
+        }
+        if !catalog_current(db.session) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
+    }
+    db_check_lease(db)?
+    if writes && !db.session.pager.tx_write_lock && !(db.session.pager.lease.scope is .PrivateVolume) {
+        // An automatic write takes its uncontended write lock here, and that
+        // proof serves step_checked; a contended one proves the names now and
+        // again once its wait ends.
+        if db.session.pager.lease.access is .SharedWriter && !in_transaction(db.session.pager) &&
+            try_wal_write_lock(mut db.session.pager)? { return }
+        verify_writer_names(db.session.pager)?
+    }
+}
+
+/// Discard results, not errors. Stop at the first failure. Unlike a CLI
+/// script, the last transaction may span calls, even across a local ABORT.
+pub fn Database.exec(mut db: Database, sql: str) -> Outcome needs { std.sys.Fs } fails { Error } {
+    errdefer signal_poison(mut db)
+    clear_pager_err(mut db.session.pager)
+    db_check_active_entry(mut db)?
+    // A script may write: an EXCLUSIVE WAL lease proves its names first.
+    if exclusive_wal(db.session.pager) { check_lease(db.session.pager)? }
+    if until_nul(sql).len() != sql.len() { fail Error.Usage }
+    let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+    // A script may switch journal modes before a later statement fails.
+    defer sync_shm_map(mut db)
+    let done = run_statements(mut db.session, sql, false, mut out)?
+    check_lease(db.session.pager)?
+    let res = done
+    res.changes = db.session.pager.sql.changes
+    res.total_changes = db.session.pager.sql.total_changes
+    res.last_insert_rowid = db.session.pager.sql.last_insert_rowid
+    res
+}
+
+/// Execute a single statement with positional `?` and `?NNN` bindings (exact
+/// arity required), discarding any returned rows, and return `Database.changes()`.
+/// Values are bound as typed `OwnedVal`s through the prepared-statement path
+/// and never interpolated into SQL. Rejects embedded NUL bytes, empty or
+/// multi-statement SQL, and arity mismatches with `Error.Usage`, and rejects
+/// more than 32,766 parameters with `Error.ResourceLimit`.
+pub fn Database.exec_params(mut db: Database, sql: str, params: [OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    clear_pager_err(mut db.session.pager)
+    if params.len > 32_766 { fail Error.ResourceLimit }
+    let st = db.prepare(sql)?
+    let ran = try {
+        if params.len != st.parameter_count().to_u64() { fail Error.Usage }
+        for i in 0..params.len {
+            st.bind((i + 1).to_u32(), params[i])?
+        }
+        while step_owned(mut st, mut db)? is .Row { () }
+        db.changes()
+    }
+    let finished = try finish_on_owner(mut st, mut db)
+    release_statement(move st)
+    match ran {
+        .Err(e) => fail e,
+        .Ok(n) => {
+            if finished is .Err(e) { fail e }
+            n
+        }
+    }
+}
+
+priv fn statement_columns(st: Statement) -> Vec<ColSpec> fails { Error } {
+    live_statement(st)?
+    if st.plan.body is .Single {
+        let col = result_column(st.plan.single_name.clone(), .None, .Binary, 0)
+        col.decl = st.plan.single_decl.clone()
+        return [move col]
+    }
+    let cols: Vec<ColSpec> = Vec.with_capacity(st.plan.columns.len())
+    for c in st.plan.columns { cols.push(c.clone()) }
+    cols
+}
+
+@inline
+priv fn charge_limit(mut bytes: u64, n: u64, limit: u64) fails { Error } {
+    if n > limit || bytes > limit - n { fail Error.ResourceLimit }
+    bytes += n
+}
+
+priv fn returning_stmt_with_cap(
+    mut db: Database,
+    move st: Statement,
+    params: [OwnedVal],
+    max_retained: u64,
+) -> RowSet needs { std.sys.Fs } fails { Error } {
+    defer release_statement(move st)
+    let ran = try {
+        if params.len != st.parameter_count().to_u64() { fail Error.Usage }
+        for i in 0..params.len {
+            st.bind((i + 1).to_u32(), params[i])?
+        }
+        let columns: Vec<ColSpec> = []
+        let described = false
+        let ncols: u32 = 0
+        let rows: Vec<OutRow> = []
+        let retained: u64 = 0
+        while step_owned(mut st, mut db)? is .Row {
+            if !described {
+                columns = statement_columns(st)?
+                ncols = st.column_count()
+                described = true
+            }
+            let cells: Vec<OwnedVal> = Vec.with_capacity(ncols.to_u64())
+            let row = bare_row()
+            row.ord = rows.len() + 1
+            for c in 0..ncols {
+                let cell = st.column(c)?.to_owned()
+                charge_limit(mut row.bytes, 32 + binding_bytes(cell), max_retained)?
+                cells.push(move cell)
+            }
+            charge_limit(mut retained, row.bytes, max_retained)?
+            row.vals = move cells
+            rows.push(move row)
+        }
+        if !described {
+            columns = statement_columns(st)?
+        }
+        (move columns, move rows)
+    }
+    let cancelled = try {
+        if ran is .Err { cancel_draining_on_owner(st, mut db)? }
+    }
+    let finished = try finish_on_owner(mut st, mut db)
+    if cancelled is .Err(undo) { fail undo }
+    match move ran {
+        .Err(e) => fail e,
+        .Ok((columns, rows)) => {
+            if finished is .Err(e) { fail e }
+            let n = rows.len()
+            let outcome = Outcome {
+                rows: n,
+                peak_rows: n,
+                plan: .NoTable,
+                changes: db.changes(),
+                total_changes: db.total_changes(),
+                last_insert_rowid: db.last_insert_rowid(),
+            }
+            RowSet { columns, rows, outcome }
+        }
+    }
+}
+
+priv fn returning_params_with_cap(
+    mut db: Database,
+    sql: str,
+    params: [OwnedVal],
+    max_retained: u64,
+) -> RowSet needs { std.sys.Fs } fails { Error } {
+    clear_pager_err(mut db.session.pager)
+    if params.len > 32_766 { fail Error.ResourceLimit }
+    let st = db.prepare(sql)?
+    returning_stmt_with_cap(mut db, move st, params, max_retained)?
+}
+
+/// Execute a single statement (including `INSERT`/`UPDATE`/`DELETE ... RETURNING`)
+/// with positional `?` and `?NNN` bindings (exact arity required), collecting
+/// all emitted rows and stepping all the way to `.Done` before returning.
+/// Receiving a `.Row` is not a commit acknowledgment, so this drains through
+/// `.Done`, calls `finish_on_owner`, and releases the statement on every exit.
+/// Fails with the primary error if binding, stepping, retention accounting, or
+/// completion fails, discarding any partial rows.
+pub fn Database.returning_params(mut db: Database, sql: str, params: [OwnedVal]) -> RowSet needs { std.sys.Fs } fails { Error } {
+    returning_params_with_cap(mut db, sql, params, MAX_RETAINED)?
+}
+
+/// Execute a single parameterless statement (including `INSERT`/`UPDATE`/`DELETE ... RETURNING`)
+/// and collect all emitted rows through `.Done`. Equivalent to `db.returning_params(sql, [])`.
+pub fn Database.returning(mut db: Database, sql: str) -> RowSet needs { std.sys.Fs } fails { Error } {
+    db.returning_params(sql, [])?
+}
+
+priv fn rollback_preserving_ext(mut db: Database) needs { std.sys.Fs } {
+    let saved_ext = db.session.pager.err_ext
+    match (try db.exec("ROLLBACK")) {
+        .Ok(_) | .Err(_) => (),
+    }
+    db.session.pager.err_ext = saved_ext
+}
+
+/// Run `body` inside an explicit `BEGIN` transaction on `db`.
+///
+/// Commits on normal return from `body` (including closure-local `return`) and
+/// yields its value. Rolls back via `defer` on any failure or early exit that
+/// bypasses `COMMIT`, ignoring any error from `ROLLBACK` so the primary error
+/// is preserved. If `COMMIT` fails while the transaction stays open, rolls back
+/// and propagates the `COMMIT` error.
+///
+/// Transactions do not nest: calling `transaction` while one is already open
+/// fails with `Error.Transaction` from `BEGIN` before arming rollback,
+/// leaving the outer transaction untouched. Use SQL `SAVEPOINT` for nested
+/// scopes. If `body` manually ends the transaction via `COMMIT` or `ROLLBACK`,
+/// a normal return fails `Error.Transaction` on the trailing `COMMIT`, while
+/// a failing `body` skips the redundant `ROLLBACK`.
+@inline
+pub fn Database.transaction<T>(
+    mut db: Database,
+    body: |mut Database| -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { Error, E } {
+    let _ = db.exec("BEGIN")?
+    let committed = false
+    defer {
+        if !committed && db.is_in_transaction() {
+            rollback_preserving_ext(mut db)
+        }
+    }
+    let value = body(mut db)?
+    let _ = db.exec("COMMIT")?
+    committed = true
+    value
+}
+
+/// Run `body` inside an explicit `BEGIN IMMEDIATE` transaction on `db`,
+/// acquiring the write lock upfront before `body` executes. Follows the same
+/// commit, rollback-on-exit, error-preservation, and non-nesting rules as
+/// `Database.transaction`.
+@inline
+pub fn Database.transaction_immediate<T>(
+    mut db: Database,
+    body: |mut Database| -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { Error, E } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed && db.is_in_transaction() {
+            rollback_preserving_ext(mut db)
+        }
+    }
+    let value = body(mut db)?
+    let _ = db.exec("COMMIT")?
+    committed = true
+    value
+}
+
+/// Owned typed results are independent of the database lifetime. Missing cells
+/// return None; a present SQL NULL is Some(OwnedVal.Null). Text preserves bytes.
+pub struct RowSet {
+    pub columns: Vec<ColSpec>,
+    pub rows: Vec<OutRow>,
+    pub outcome: Outcome,
+}
+
+@inline
+pub fn RowSet.len(r: RowSet) -> u64 { r.rows.len() }
+
+@inline
+pub fn RowSet.is_empty(r: RowSet) -> bool { r.rows.len() == 0 }
+
+/// Return a read view of row `row`, or `.None` when out of bounds.
+@inline
+pub fn RowSet.get(r: RowSet, row: u64) -> Option<view OutRow> { r.rows.get_view(row) }
+
+pub fn RowSet.cell(r: RowSet, row: u64, column: u64) -> Option<view OwnedVal> {
+    if row >= r.rows.len() { return .None }
+    r.rows[row].vals.get_view(column)
+}
+
+/// Number anonymous placeholders in source order before the statement is split
+/// into nested query arenas. No value is ever interpolated into SQL. Quoted
+/// strings, identifiers and comments all use the ordinary lexer.
+priv fn number_params(sql: str, count: u64, hash_key: std.crypto.SipKey) -> str fails { Error } {
+    if sql.len > 1_048_576 || count > 32_766 { fail Error.ResourceLimit }
+    let plan = number_slots_with_key(sql, hash_key)?
+    if plan.count.to_u64() != count { fail Error.Usage }
+    let result: str = ""
+    let start: u64 = 0
+    for site in plan.uses {
+        result.push(raw_text(sql, Token { kind: TK_IDENT, off: start, len: site.at - start }))
+        result.push("?${site.slot.raw + 1}")
+        start = site.end
+    }
+    result.push(raw_text(sql, Token { kind: TK_IDENT, off: start, len: sql.len - start }))
+    result
+}
+
+fn Parser.parameter(mut p: Parser, t: Token) -> u64 fails { Error } {
+    let n: Token = p.take()
+    if n.kind != TK_NUM || n.off != tok_after(t) { fail Error.Usage }
+    let i: u64 = std.num.parse_u64(span_text(p.b, n)) ?? 0
+    if i == 0 || i > p.params.len { fail Error.Usage }
+    i - 1
+}
+
+priv fn statement_with_key(sql: str, params: [OwnedVal], hash_key: std.crypto.SipKey) -> Query fails { Error } {
+    if params.len == 0 { parse_select(sql)? }
+    else { parse_bound(number_params(sql, params.len, hash_key)?, params)? }
+}
+
+/// Precondition: `s` was loaded or constructed with the same `hash_key`.
+priv fn dispatch_with_key(mut p: Pager, s: Schema, sql: str, params: [OwnedVal], mode: Run, hash_key: std.crypto.SipKey, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let q = statement_with_key(sql, params, hash_key)?
+    let env: Scope = Scope { tables: [], retained: 0, statements: 0, params, hash_key }
+    run_query(mut p, mut q, s, mut env, mode, mut rel, mut out)?
+}
+
+/// Prove that binding a new integer only changes the filter's literal.
+/// Test the parsed operands before binding folds the comparison. A repeated
+/// ?1, a parameter inside a subquery, or a computed `-?` must not qualify.
+priv fn point_filter(q: Query) -> bool {
+    let .Some(slot) = q.parameter else { return false }
+    let .Some(filter) = q.filter else { return false }
+    let .Bin(cmp) = q.exprs[filter.raw].kind else { return false }
+    cmp.op == CMP_EQ && (cmp.lhs.raw == slot.raw || cmp.rhs.raw == slot.raw) &&
+        q.sources.len() == 1 && q.sources[0].sql.len == 0 &&
+        q.ctes.len() == 0 && q.arms.len() == 0 && q.subqueries.len() == 0
+}
+
+/// A direct read compiled once into the prepared form. The caller's
+/// parameters are its bindings and every result row belongs to the caller.
+priv struct DirectRead {
+    priv sql: str,
+    priv stamp: SchemaStamp,
+    priv arity: u32,
+    priv uses_clock: bool,
+    priv columns: Vec<ColSpec>,
+    priv plan: Box<SelectPlan>,
+}
+
+/// Only a rowid equality is worth a cached plan here: every other direct
+/// read reports the access path its general execution chooses.
+priv fn compile_direct(mut s: Session, sql: str, arity: u64) -> Option<DirectRead> needs { std.sys.Fs } fails { Error } {
+    let params = number_slots_with_key(sql, s.hash_key)?
+    if params.count.to_u64() != arity { return .None }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    let slots = SlotSource { uses: params.uses.view_of(), base: .Some(0) }
+    let q = empty_query()
+    read_syntax_into(sql, tokenize(sql)?, [], .Some(slots), .Direct, mut q)?
+    let fragments: Vec<ReadFragment> = []
+    let CompiledRead { columns, plan } = compile_read(mut s.pager, cat.schema, mut q, slots.uses, mut fragments)?
+    let .Some(BoundPlan { head, storage }) = move plan else { return .None }
+    if !(head.access is .RowidEq) { return .None }
+    let uses_clock = query_uses_clock(q) || fragments_use_clock(fragments.view_of())
+    strip_plan_query(mut q)
+    let bound = Box.new(SelectPlan {
+        query: move q, narrow: head.narrow, source: head.source,
+        storage: move storage, access: head.access,
+    })
+    .Some(DirectRead { sql: sql.clone(), stamp: schema_stamp(s), arity: params.count, uses_clock, columns, plan: move bound })
+}
+
+/// The same plan and connection frame as a prepared step, pulled to completion.
+priv fn direct_read(mut p: Pager, schema: Schema, d: DirectRead, values: [OwnedVal], mut frames: Vec<ReadCursor>, mut rel: Relation) -> Outcome needs { std.sys.Fs } fails { Error } {
+    stamp_sql_clock_if(mut p, d.uses_clock)
+    let bound = d.plan.view()
+    for c in d.columns { rel.cols.push(c.clone()) }
+    session_frame(mut frames, bound.source, MAX_RETAINED)
+    let started = try start_frame(p, schema, bound, values, mut frames[0])
+    if started is .Err(e) { stop_frame(mut frames[0]); fail e }
+    let plan = if frames[0].resume is .Point(key) { Plan.RowidSeek(key) } else { Plan.RowidRange(frames[0].walk.range) }
+    let pulled = try {
+        let t = cursor_table(schema, bound.source, bound.storage.view_of())?
+        let cells: Vec<OwnedVal> = []
+        while pull_next(mut p, schema, bound.query, values, t, mut frames[0], mut cells)? is .Row {
+            let row = bare_row()
+            row.ord = 1
+            for v in cells { charge(mut row.bytes, 32 + binding_bytes(v))? }
+            charge(mut rel.retained, row.bytes)?
+            row.vals = move cells
+            rel.rows.push(move row)
+            cells = []
+        }
+    }
+    stop_frame(mut frames[0])
+    if pulled is .Err(e) { fail e }
+    watch_lease(p)?
+    let n = rel.rows.len()
+    Outcome { plan, rows: n, peak_rows: n, changes: p.sql.changes, total_changes: p.sql.total_changes, last_insert_rowid: p.sql.last_insert_rowid }
+}
+
+priv fn typed_query(mut db: Database, sql: str, params: [OwnedVal], mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    if db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None { sync_shm_map(mut db) }
+    fresh_catalog(mut db.session)?
+    let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+    if db.session.frame_owner == 0 && db.session.pager.fast_paths && db.reads.len() > 0 && db.reads[0].stamp == schema_stamp(db.session) && db.reads[0].sql == sql &&
+        db.reads[0].arity.to_u64() == params.len {
+        return direct_read(mut db.session.pager, cat.schema, db.reads[0], params, mut db.session.frame, mut rel)?
+    }
+    let q = statement_with_key(sql, params, db.session.hash_key)?
+    let remember = params.len > 0 && sql.len <= 4096 && q.sources.len() == 1 && q.sources[0].sql.len == 0 &&
+        q.ctes.len() == 0 && q.arms.len() == 0 && q.subqueries.len() == 0
+    let env = Scope { tables: [], retained: 0, statements: 0, params, hash_key: db.session.hash_key }
+    let result = run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed, trusted_indexes: db.session.trusted }, mut rel, mut out)?
+    if db.session.pager.fast_paths && remember && (result.plan is .RowidSeek || result.plan is .RowidRange) {
+        // The answer is already complete. A plan that cannot be built
+        // leaves the next call on this general path.
+        let made = try compile_direct(mut db.session, sql, params.len)
+        match move made {
+            .Ok(.Some(read)) => { db.reads.clear(); db.reads.push(move read) }
+            _ => (),
+        }
+    }
+    result
+}
+
+/// Bind ? and ?NNN as typed values. Arity mismatches are errors, including an
+/// extra argument. One argument reused in an inner SELECT has the same index.
+pub fn Database.query_params(mut db: Database, sql: str, params: [OwnedVal]) -> RowSet needs { std.sys.Fs } fails { Error } {
+    errdefer signal_poison(mut db)
+    clear_pager_err(mut db.session.pager)
+    db_check_active_entry(mut db)?
+    let active = db.active_readers != 0 || db.active_writer != 0
+    let saved_clock = save_sql_clock(db.session.pager)
+    defer {
+        if active { restore_sql_clock(mut db.session.pager, saved_clock) }
+        if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
+            release_session_locks(mut db.session)
+        }
+    }
+    let result: Relation = relation()
+    let sink = Output.memory()
+    let outcome: Outcome = typed_query(mut db, sql, params, mut result, mut sink)?
+    finish_read_rules(mut db.session, outcome)
+    if !(outcome.plan is .NoTable) { ss_page_access(mut db.session) }
+    let Relation { cols, rows, .. } = move result
+    RowSet { columns: cols, rows, outcome }
+}
+
+pub fn Database.query(mut db: Database, sql: str) -> RowSet needs { std.sys.Fs } fails { Error } {
+    db.query_params(sql, [])?
+}
+
+/// Publishes raw TSV only after the bound query and final snapshot check succeed.
+/// The descriptor belongs to the caller and remains open, even on failure.
+pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal], header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+    errdefer signal_poison(mut db)
+    clear_pager_err(mut db.session.pager)
+    db_check_active_entry(mut db)?
+    if fd < 0 { fail Error.Usage }
+    let active = db.active_readers != 0 || db.active_writer != 0
+    let saved_clock = save_sql_clock(db.session.pager)
+    defer {
+        if active { restore_sql_clock(mut db.session.pager, saved_clock) }
+        if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
+            release_session_locks(mut db.session)
+        }
+    }
+    ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    if db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None { sync_shm_map(mut db) }
+    fresh_catalog(mut db.session)?
+    let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+    let rows: Relation = relation()
+    let out = Output.memory()
+    let mode: Run = Run { destination: .Tsv, header, trusted_indexes: db.session.trusted }
+    let result: Outcome = dispatch_with_key(mut db.session.pager, cat.schema, sql, params, mode, db.session.hash_key, mut rows, mut out)?
+    finish_read_rules(mut db.session, result)
+    if !(result.plan is .NoTable) { ss_page_access(mut db.session) }
+    out.publish(fd)?
+    result
+}
+
+pub fn Database.write_tsv(mut db: Database, sql: str, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+    db.write_tsv_params(sql, [], header, fd)?
+}

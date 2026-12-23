@@ -1,0 +1,563 @@
+namespace bsqlite
+
+// ORM-facing PRAGMA schema introspection. Reports follow SQLite's column
+// order, filtering and index ordering, including implicit WITHOUT ROWID keys.
+
+priv fn coll_text(c: Collation) -> str {
+    match c {
+        .NoCase => "NOCASE",
+        .RTrim => "RTRIM",
+        _ => "BINARY",
+    }
+}
+
+priv fn index_where_sql(sql: str) -> bool {
+    if sql.len == 0 { return false }
+    let b: [u8] = sql
+    let open: u64 = match find_open_paren(b, 0) {
+        .Some(v) => v
+        .None => return false,
+    }
+    let close: u64 = find_close_paren(b, open)
+    if close >= b.len { return false }
+    let after: Token = lex_at(b, close + 1)
+    tok_is(b, after, "WHERE")
+}
+
+priv fn strip_outer_parens(s: str) -> str {
+    let t: str = s.trim()
+    let b: [u8] = t
+    if b.len < 2 || b[0] != '(' || b[b.len - 1] != ')' { return t }
+    if find_close_paren(b, 0) != b.len - 1 { return t }
+    let inner: str = t[1..(t.len - 1)]
+    inner.trim()
+}
+
+priv fn fallback_default(c: ColSpec) -> OwnedVal {
+    match c.dflt {
+        .None => .Null,
+        .Null => ss_text("NULL"),
+        .Text(s) => ss_text("'${std.text.replace(s, "'", "''")}'"),
+        .Blob(hex) => ss_text("x'$hex'"),
+        .CurrentDate => ss_text("CURRENT_DATE"),
+        .CurrentTime => ss_text("CURRENT_TIME"),
+        .CurrentTimestamp => ss_text("CURRENT_TIMESTAMP"),
+        .Int(n) => {
+            let b = std.bytes.Bytes.with_capacity(24)
+            b.push_i64(n)
+            ss_text(b.to_str() ?? "")
+        }
+        .Real(f) => {
+            let b = std.bytes.Bytes.with_capacity(32)
+            fmt_real(f, mut b)
+            ss_text(b.to_str() ?? "")
+        }
+        .Unsupported => .Null,
+    }
+}
+
+priv fn default_value(c: ColSpec) -> OwnedVal {
+    if c.dflt is .None { return .Null }
+    if c.dflt_text is .Some(text) { return ss_text(strip_outer_parens(text)) }
+    fallback_default(c)
+}
+
+
+priv fn table_def_for_with_key(t: Table, hash_key: std.crypto.SipKey) -> Option<WriteDef> {
+    try { .Some(write_table_with_key(t.sql, hash_key)?) } catch {
+        Error.Io => .None,
+        Error.Truncated => .None,
+        Error.Corrupt => .None,
+        Error.InvalidHeader => .None,
+        Error.Unsupported => .None,
+        Error.Sql { .. } => .None,
+        Error.NotFound => .None,
+        Error.Usage => .None,
+        Error.Ambiguous => .None,
+        Error.IntegerOverflow => .None,
+        Error.ResourceLimit => .None,
+        Error.Full => .None,
+        Error.BrokenPipe => .None,
+        Error.Busy => .None,
+        Error.Constraint => .None,
+        Error.Mismatch => .None,
+        Error.Transaction => .None,
+    }
+}
+
+priv fn table_pk_ord(t: Table, def: Option<WriteDef>, ci: u64) -> i64 {
+    if def is .Some(d) {
+        let w = d
+        if w.table.rowid_alias is .Some(a) { return if a.to_u64() == ci { 1 } else { 0 } }
+        for i in 0..w.primary.len() {
+            if w.primary[i].column.to_u64() == ci { return (i + 1).to_i64() }
+        }
+        return 0
+    }
+    if t.rowid_alias is .Some(a) { return if a.to_u64() == ci { 1 } else { 0 } }
+    if t.cluster is .Some(k) {
+        for i in 0..k.terms.len() {
+            if k.terms[i].column.to_u64() == ci { return (i + 1).to_i64() }
+        }
+    }
+    0
+}
+
+priv fn table_notnull(t: Table, def: Option<WriteDef>, ci: u64) -> bool {
+    if def is .Some(d) {
+        if ci < d.required.len() { return d.required[ci] }
+    }
+    let c = t.cols[ci]
+    if c.not_null { return true }
+    if c.pk && t.without_rowid { return true }
+    false
+}
+
+priv fn table_hidden(c: ColSpec) -> i64 {
+    if c.generated_virtual { return 2 }
+    if c.generated { return 3 }
+    0
+}
+
+priv fn view_type_overrides(cat: Catalog, view: CommonTable, count: u64) -> Vec<str> {
+    if count == 0 { return [] }
+    let q: Query = try { parse_select(view.sql)? } catch {
+        Error.Io => return [],
+        Error.Truncated => return [],
+        Error.Corrupt => return [],
+        Error.InvalidHeader => return [],
+        Error.Unsupported => return [],
+        Error.Sql { .. } => return [],
+        Error.NotFound => return [],
+        Error.Usage => return [],
+        Error.Ambiguous => return [],
+        Error.IntegerOverflow => return [],
+        Error.ResourceLimit => return [],
+        Error.Full => return [],
+        Error.BrokenPipe => return [],
+        Error.Busy => return [],
+        Error.Constraint => return [],
+        Error.Mismatch => return [],
+        Error.Transaction => return [],
+    }
+    if q.arms.len() != 0 || q.sources.len() != 1 { return [] }
+    let src = q.sources[0]
+    if src.sql.len != 0 { return [] }
+    let .Some(ti) = cat.schema.table_index(src.name) else { return [] }
+    let tcols = cat.schema.tables[ti].cols.view_of()
+    let out: Vec<str> = Vec.with_capacity(count)
+    for col in q.cols {
+        if out.len() >= count { break }
+        let node = q.exprs[col.expr.raw]
+        if col.is_star || node.kind is .Star {
+            if node.qualifier is .Some(qspan) && !qualifier_matches(src, span_str(q.lits.view_of(), qspan)) {
+                return out
+            }
+            for tc in tcols {
+                if tc.visibility is .Rowid { continue }
+                out.push(tc.decl.clone())
+                if out.len() >= count { break }
+            }
+        } else {
+            let decl: str = ""
+            if node.kind is .Name(span) {
+                let qok: bool = match node.qualifier {
+                    .Some(qspan) => qualifier_matches(src, span_str(q.lits.view_of(), qspan)),
+                    .None => true,
+                }
+                if qok {
+                    if cat.schema.tables[ti].col_index(span_str(q.lits.view_of(), span)) is .Some(ci) {
+                        decl = tcols[ci].decl.clone()
+                    }
+                }
+            }
+            out.push(move decl)
+        }
+    }
+    out
+}
+
+priv fn intro_view_info(mut p: Pager, cat: Catalog, view: CommonTable, xinfo: bool, mut r: Relation) needs { std.sys.Fs } fails { Error } {
+    let q = parse_select("SELECT * FROM ${quoted_name(view.name)}")?
+    let fragments: Vec<ReadFragment> = []
+    let cols = describe_read(mut p, cat.schema, q, [], mut fragments)?
+    let overrides: Vec<str> = view_type_overrides(cat, view, cols.len())
+    for i in 0..cols.len() {
+        let c = cols[i]
+        let decl: str = if i < overrides.len() { overrides[i] } else { "" }
+        let vals: Vec<OwnedVal> = [
+            .Int(i.to_i64()), ss_text(c.name), ss_text(decl), .Int(0), .Null, .Int(0),
+        ]
+        if xinfo { vals.push(.Int(0)) }
+        report_row(mut r, move vals)?
+    }
+}
+
+priv fn intro_table_info(mut p: Pager, cat: Catalog, name: str, xinfo: bool, mut r: Relation) needs { std.sys.Fs } fails { Error } {
+    if cat.schema.table_index(name) is .Some(ti) {
+        let t = cat.schema.tables[ti]
+        let def = table_def_for_with_key(t, cat.schema.hash_key)
+        let cid = 0u64
+        for i in 0..t.cols.len() {
+            let c = t.cols[i]
+            if c.generated && !xinfo { continue }
+            let notnull: i64 = if table_notnull(t, def, i) { 1 } else { 0 }
+            let vals: Vec<OwnedVal> = [
+                .Int(cid.to_i64()), ss_text(c.name), ss_text(c.decl), .Int(notnull),
+                default_value(c), .Int(table_pk_ord(t, def, i)),
+            ]
+            if xinfo { vals.push(.Int(table_hidden(c))) }
+            report_row(mut r, move vals)?
+            cid += 1
+        }
+        return
+    }
+    if name_eq(name, "sqlite_schema") || name_eq(name, "sqlite_master") {
+        let cols = schema_columns()
+        for i in 0..cols.len() {
+            let c = cols[i]
+            let vals: Vec<OwnedVal> = [
+                .Int(i.to_i64()), ss_text(c.name), ss_text(c.decl), .Int(0), .Null, .Int(0),
+            ]
+            if xinfo { vals.push(.Int(0)) }
+            report_row(mut r, move vals)?
+        }
+        return
+    }
+    if cat.schema.fts_index(name) is .Some(fi) {
+        let ft = cat.schema.fts[fi]
+        let cid = 0u64
+        for cname in ft.cols {
+            let vals: Vec<OwnedVal> = [.Int(cid.to_i64()), ss_text(cname), ss_text(""), .Int(0), .Null, .Int(0)]
+            if xinfo { vals.push(.Int(0)) }
+            report_row(mut r, move vals)?
+            cid += 1
+        }
+        if xinfo {
+            report_row(mut r, [.Int(cid.to_i64()), ss_text(ft.name), ss_text("BLOB"), .Int(0), .Null, .Int(0), .Int(1)])?
+            report_row(mut r, [.Int((cid + 1).to_i64()), ss_text("rank"), ss_text(""), .Int(0), .Null, .Int(0), .Int(1)])?
+        }
+        return
+    }
+    let .Some(vi) = cat.schema.view_index(name) else { return }
+    intro_view_info(mut p, cat, cat.schema.views[vi], xinfo, mut r)?
+}
+
+@derive(Copy)
+priv struct IndexTermInfo {
+    priv cid: i64,
+    priv desc: bool,
+    priv coll: Collation,
+}
+
+priv fn simple_index_term(t: Table, b: [u8], item: (u64, u64)) -> Option<IndexTermInfo> fails { Error } {
+    let kd = Ddl { b, at: item.0 }
+    let tok: Token = kd.peek()
+    if !index_column_token(b, tok) || tok_after(tok) > item.1 { return .None }
+    let .Some(ci) = t.col_index(span_text(b, tok)) else { return .None }
+    kd.take()
+    let coll: Collation = t.cols[ci].coll
+    if kd.is_word("COLLATE") {
+        kd.take()
+        let n: Token = kd.take_name()?
+        let c: Collation = collation(span_text(b, n))
+        if c is .Unknown { return .None }
+        coll = c
+    }
+    let desc: bool = false
+    if kd.is_word("DESC") { kd.take(); desc = true }
+    else if kd.is_word("ASC") { kd.take() }
+    let rest: Token = kd.peek()
+    if rest.kind != TK_END && rest.off < item.1 { return .None }
+    .Some(IndexTermInfo { cid: ci.to_i64(), desc, coll })
+}
+
+priv fn sql_index_terms(t: Table, sql: str) -> Vec<IndexTermInfo> fails { Error } {
+    let out: Vec<IndexTermInfo> = []
+    let b: [u8] = sql
+    let open: u64 = match find_open_paren(b, 0) {
+        .Some(v) => v
+        .None => return out,
+    }
+    let close: u64 = find_close_paren(b, open)
+    if close >= b.len { return out }
+    for item in split_items(b, open + 1, close) {
+        let parsed = simple_index_term(t, b, item)?
+        if parsed is .Some(term) { out.push(term); continue }
+        let desc = false
+        let at: u64 = item.0
+        while at < item.1 {
+            let tok = lex_at(b, at)
+            if tok_is(b, tok, "DESC") { desc = true }
+            at = tok_after(tok)
+        }
+        out.push(IndexTermInfo { cid: -2, desc, coll: .Binary })
+    }
+    out
+}
+
+priv fn layout_terms(t: Table, keys: [IndexKey]) -> Vec<IndexTermInfo> {
+    let out: Vec<IndexTermInfo> = []
+    for k in keys {
+        out.push(IndexTermInfo { cid: k.column.to_i64(), desc: k.desc, coll: k.coll })
+    }
+    out
+}
+
+priv fn auto_declared_count(cat: Catalog, t: Table, ix: DbIndex) -> u64 {
+    let def = table_def_for_with_key(t, cat.schema.hash_key)
+    if def is .Some(d) {
+        for auto in d.autos {
+            if name_eq(auto.name, ix.name) { return auto.layout.keys.len() }
+        }
+    }
+    ix.layout.keys.len()
+}
+
+/// Terms for PRAGMA index_xinfo / index_info in storage key order.
+/// Returns (terms, key flags, is without rowid, owning table slot).
+priv fn intro_index_terms(cat: Catalog, name: str) -> (Vec<IndexTermInfo>, Vec<bool>, bool, Option<u64>) fails { Error } {
+    let keys: Vec<IndexTermInfo> = []
+    let flags: Vec<bool> = []
+    for i in 0..cat.schema.tables.len() {
+        let t = cat.schema.tables[i]
+        for j in 0..cat.schema.indexes.len() {
+            let ix = cat.schema.indexes[j]
+            if !name_eq(ix.name, name) || !name_eq(ix.table, t.name) { continue }
+            let declared: Vec<IndexTermInfo> = if ix.sql.len > 0 {
+                sql_index_terms(t, ix.sql)?
+            } else {
+                let layout = layout_terms(t, ix.layout.keys)
+                let n = auto_declared_count(cat, t, ix)
+                if n < layout.len() {
+                    let cut: Vec<IndexTermInfo> = []
+                    for k in 0..n { cut.push(layout[k]) }
+                    cut
+                } else { layout }
+            }
+            if t.without_rowid {
+                let full: Vec<IndexTermInfo> = if ix.sql.len > 0 {
+                    if ix.layout.keys.len() > 0 { layout_terms(t, ix.layout.keys) } else { declared.clone() }
+                } else { layout_terms(t, ix.layout.keys) }
+                for k in full {
+                    keys.push(k)
+                    flags.push(keys.len() - 1 < declared.len())
+                }
+            } else {
+                for k in declared {
+                    keys.push(k)
+                    flags.push(true)
+                }
+            }
+            return (move keys, move flags, t.without_rowid, .Some(i))
+        }
+    }
+    // WITHOUT ROWID primary key is not a sqlite_schema index row.
+    for i in 0..cat.schema.tables.len() {
+        let t = cat.schema.tables[i]
+        if !t.without_rowid { continue }
+        let def = table_def_for_with_key(t, cat.schema.hash_key)
+        let .Some(w) = def else { continue }
+        let .Some(n) = w.primary_index else { continue }
+        if !name_eq(name, ddl_auto_name(t.name, n)) { continue }
+        for k in w.primary {
+            keys.push(IndexTermInfo { cid: k.column.to_i64(), desc: k.desc, coll: k.coll })
+            flags.push(true)
+        }
+        for ci in 0..t.cols.len() {
+            let c = t.cols[ci]
+            if c.generated_virtual { continue }
+            let already = for k in w.primary { if k.column.to_u64() == ci { break true } } else { false }
+            if already { continue }
+            keys.push(IndexTermInfo { cid: ci.to_i64(), desc: false, coll: c.coll })
+            flags.push(false)
+        }
+        return (move keys, move flags, true, .Some(i))
+    }
+    (move keys, move flags, false, .None)
+}
+
+priv fn aux_rowid_term() -> IndexTermInfo {
+    IndexTermInfo { cid: -1, desc: false, coll: .Binary }
+}
+
+priv fn intro_index_rows(cat: Catalog, name: str, xinfo: bool, mut r: Relation) fails { Error } {
+    let (terms, flags, without, owner) = intro_index_terms(cat, name)?
+    if terms.len() == 0 { return }
+    let all: Vec<IndexTermInfo> = move terms
+    let all_flags: Vec<bool> = move flags
+    if !without {
+        all.push(aux_rowid_term())
+        all_flags.push(false)
+    }
+    let seq = 0u64
+    for i in 0..all.len() {
+        if !xinfo && !all_flags[i] { continue }
+        let term = all[i]
+        let name_val: OwnedVal = if term.cid >= 0 && owner is .Some(oi) {
+            let t = cat.schema.tables[oi]
+            if term.cid.to_u64() < t.cols.len() { ss_text(t.cols[term.cid.to_u64()].name) } else { .Null }
+        } else { .Null }
+        if xinfo {
+            report_row(mut r, [.Int(seq.to_i64()), .Int(term.cid), move name_val,
+                .Int(if term.desc { 1 } else { 0 }), ss_text(coll_text(term.coll)),
+                .Int(if all_flags[i] { 1 } else { 0 })])?
+        } else {
+            report_row(mut r, [.Int(seq.to_i64()), .Int(term.cid), move name_val])?
+        }
+        seq += 1
+    }
+}
+
+priv fn auto_index_ordinal(table_name: str, index_name: str) -> Option<u64> {
+    let prefix = "sqlite_autoindex_${table_name}_"
+    if index_name.len <= prefix.len || !admit_prefix(index_name, prefix) { return .None }
+    let rest = index_name[prefix.len..index_name.len]
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < rest.len {
+        let c: u8 = rest.byte(i)
+        if !is_digit(c) { return .None }
+        let d: u64 = (c - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10u64 { return .None }
+        n = n * 10u64 + d
+        i += 1
+    }
+    .Some(n)
+}
+
+priv fn intro_index_list(cat: Catalog, name: str, mut r: Relation) fails { Error } {
+    let .Some(ti) = cat.schema.table_index(name) else { return }
+    let t = cat.schema.tables[ti]
+    let def = table_def_for_with_key(t, cat.schema.hash_key)
+    let primary_n: Option<u64> = if def is .Some(d) { d.primary_index } else { .None }
+    let seq = 0u64
+    let pk_emitted: bool = false
+    let count = cat.schema.indexes.len()
+    let at = count
+    while at > 0 {
+        at -= 1
+        let ix = cat.schema.indexes[at]
+        if !name_eq(ix.table, t.name) { continue }
+        if t.without_rowid && ix.sql.len == 0 && !pk_emitted {
+            if primary_n is .Some(pn) {
+                let ord = auto_index_ordinal(t.name, ix.name) ?? 0
+                if pn > ord {
+                    let synthetic_name = ddl_auto_name(t.name, pn)
+                    report_row(mut r, [.Int(seq.to_i64()), ss_text(synthetic_name), .Int(1), ss_text("pk"), .Int(0)])?
+                    seq += 1
+                    pk_emitted = true
+                }
+            }
+        }
+        let origin: str = if ix.sql.len > 0 {
+            "c"
+        } else if primary_n is .Some(n) && name_eq(ix.name, ddl_auto_name(t.name, n)) {
+            "pk"
+        } else { "u" }
+        push_index_list_row(mut r, seq, ix, origin)?
+        seq += 1
+    }
+    if t.without_rowid && !pk_emitted && primary_n is .Some(n) {
+        let synthetic_name = ddl_auto_name(t.name, n)
+        report_row(mut r, [.Int(seq.to_i64()), ss_text(synthetic_name), .Int(1), ss_text("pk"), .Int(0)])?
+    }
+}
+
+priv fn push_index_list_row(mut r: Relation, seq: u64, ix: DbIndex, origin: str) fails { Error } {
+    report_row(mut r, [.Int(seq.to_i64()), ss_text(ix.name), .Int(if ix.unique { 1 } else { 0 }),
+        ss_text(origin), .Int(if index_where_sql(ix.sql) { 1 } else { 0 })])?
+}
+
+priv fn main_file_path(p: Pager) -> str {
+    if p.files.path.len == 0 || name_eq(p.files.path, ":memory:") || is_virtual(p) { return "" }
+    p.files.path.clone()
+}
+
+priv fn introspection_report(mut s: Session, op: PragmaOp, labels: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    fresh_catalog(mut s)?
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    let r = relation()
+    match op {
+        .TableInfo(name) => if name is .Some(n) { intro_table_info(mut s.pager, cat, n, false, mut r)? },
+        .TableXInfo(name) => if name is .Some(n) { intro_table_info(mut s.pager, cat, n, true, mut r)? },
+        .IndexList(name) => if name is .Some(n) { intro_index_list(cat, n, mut r)? },
+        .IndexInfo(name) => if name is .Some(n) { intro_index_rows(cat, n, false, mut r)? },
+        .IndexXInfo(name) => if name is .Some(n) { intro_index_rows(cat, n, true, mut r)? },
+        .DatabaseList => {
+            report_row(mut r, [.Int(0), ss_text("main"), ss_text(main_file_path(s.pager))])?
+        }
+        .IntegrityCheck => {
+            let tw = tree_work()
+            let clean = true
+            let a = Admission { claims: Claims { count: 0 } }
+            let run = try {
+                if !(current_head(s.pager).extent is .Virtual) && page_count(s.pager) > 0 &&
+                    !proof_walk_live(mut s.pager, mut a, schema_tree())? {
+                    clean = false
+                    report_row(mut r, [ss_text("corruption in table sqlite_schema")])?
+                }
+                for ti in 0..cat.schema.tables.len() {
+                    let tid = TableId { raw: ti.to_u32() }
+                    let t = cat.schema.tables[ti]
+                    if t.without_rowid {
+                        let .Some(cluster) = t.cluster else { fail Error.Unsupported }
+                        if !cluster.ordered || cluster.terms.len() == 0 { fail Error.Unsupported }
+                        for k in cluster.terms { if k.coll is .Unknown { fail Error.Unsupported } }
+                    }
+                    let primary = cat.trees[cat.tables[ti].primary.raw]
+                    if !proof_walk_live(mut s.pager, mut a, primary)? {
+                        clean = false
+                        report_row(mut r, [ss_text("corruption in table ${t.name}")])?
+                        continue
+                    }
+                    for tree in cat.tables[ti].secondaries {
+                        let spec = cat.trees[tree.raw]
+                        let .Secondary(ix) = spec.kind else { fail Error.Corrupt }
+                        let ix_def = cat.schema.indexes[ix.raw]
+                        if ix_def.layout.keys.len() == 0 || ix_def.layout.keys.len() != ix_def.layout.arity {
+                            fail Error.Unsupported
+                        }
+                        for k in ix_def.layout.keys { if k.coll is .Unknown { fail Error.Unsupported } }
+                        let ix_name = ix_def.name
+                        if !proof_walk_live(mut s.pager, mut a, spec)? {
+                            clean = false
+                            report_row(mut r, [ss_text("corruption in index $ix_name")])?
+                            continue
+                        }
+                        let ok = try {
+                            mu_certify(mut s.pager, cat, tid, spec, mut tw)?
+                            true
+                        } catch {
+                            Error.Corrupt => false
+                            e => fail e
+                        }
+                        if !ok {
+                            clean = false
+                            report_row(mut r, [ss_text("wrong # of entries in index $ix_name")])?
+                        }
+                    }
+                }
+                if clean { report_row(mut r, [ss_text("ok")])? }
+            }
+            try { finish_claims(mut s.pager.work, mut a.claims)? } catch {
+                fe => {
+                    s.pager.phase = .Poisoned
+                    if run is .Err(e) { fail e }
+                    fail fe
+                }
+            }
+            if run is .Err(e) { fail e }
+        }
+        _ => (),
+    }
+    if out.destination is .Typed {
+        let cursor = read_cursor(s.pager, cat.schema, empty_query(), move r)?
+        s.reading.push(move cursor)
+    } else {
+        let rows = move r.rows
+        for row in move rows {
+            pragma_output(op, move row.vals, labels && row.ord == 0, mut out)?
+        }
+    }
+}

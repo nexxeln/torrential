@@ -1,0 +1,702 @@
+namespace bsqlite
+
+/// Trigger programs belong to the connection's current catalog. A row
+/// frame contains only an instruction pointer and its own frozen inputs.
+priv struct TriggerStep {
+    priv verb: TriggerVerb, priv target: Option<ChangeTarget>, priv mode: Option<ConflictPolicy>, priv targets: Vec<Target>,
+    priv mentioned: Vec<str>, priv arena: Query, priv reads: Vec<RegisterRead>, priv fragments: Vec<ReadFragment>,
+    priv action: Option<RaiseSpec>, priv width: u64,
+}
+priv struct TriggerUnit { priv line: ObjectRef, priv condition: Option<BoundTerms>, priv steps: Vec<TriggerStep> }
+priv struct TriggerCache {
+    priv units: Vec<TriggerUnit> = [],
+    priv views: Vec<ViewSource> = [],
+    priv retained: u64 = 0,
+    priv unit_idx: Option<std.SecureMap<u64, u64>> = .None,
+    priv hash_key: std.crypto.SipKey,
+}
+
+priv fn trigger_cache_with_key(hash_key: std.crypto.SipKey) -> TriggerCache {
+    TriggerCache { hash_key }
+}
+
+priv fn fires_for(rule: TriggerRule, target: ObjectRef, verb: RowVerb, mentioned: [str]) -> bool {
+    if rule.target != target || rule.verb != verb { return false }
+    if rule.update_of.len() == 0 { return true }
+    // UPDATE OF compares *spellings in SET*, not the changed bits, and not
+    // even the resolved slot (rowid and an INTEGER PRIMARY KEY can alias).
+    for field in rule.update_of {
+        for name in mentioned { if name_eq(name, field) { return true } }
+    }
+    false
+}
+
+/// Resolve the pseudo-tables without interpolating text or disturbing a
+/// local source called old or new. SQLite assigns these registers the
+/// declared collation, but not the storage affinity except for rowids.
+priv fn trigger_registers(mut q: Query, owner: Table, verb: RowVerb, local: Option<str>) -> Vec<RegisterRead> fails { Error } {
+    let reads: Vec<RegisterRead> = []
+    for i in 0..q.exprs.len() {
+        let node = q.exprs[i]
+        let .Name(span) = node.kind else { continue }
+        let .Some(prefix) = node.qualifier else { continue }
+        if node.in_main { continue }
+        let qualifier = span_str(q.lits.view_of(), prefix)
+        let side: RegisterSide = if name_eq(qualifier, "old") { .Old }
+            else if name_eq(qualifier, "new") { .New } else { continue }
+        let shadow = local is .Some(name) && name_eq(name, qualifier)
+        for src in q.sources { if qualifier_matches(src, qualifier) { shadow = true } }
+        if shadow { continue }
+        if (side == .Old && verb == .Insert) || (side == .New && verb == .Delete) { fail Error.NotFound }
+        let name = span_str(q.lits.view_of(), span)
+        let target = target_column(owner, name)?
+        let id = register_id(mut reads, side, target)
+        if target is .Rowid { node.affinity = .Integer }
+        else if target is .Column(c) { node.register_coll = .Some(owner.cols[c.raw].coll) }
+        node.kind = .Extension(q.operands.len().to_u32())
+        node.qualifier = .None
+        node.from_outer = true
+        q.operands.push(Operand { node: expr_id(i), slot: ParamId { raw: id.to_u32() } })
+        q.exprs[i] = node
+    }
+    reads
+}
+
+priv fn trigger_check_subqueries(subs: [Subquery], depth: u64) fails { Error } {
+    let statements: u64 = 0
+    for sub in subs {
+        check_read_tree(sub.sql, .None, .Stored, depth, mut statements)?
+    }
+}
+
+priv struct TriggerShadow {
+    priv qual: str,
+    priv cols: Vec<str>,
+}
+
+priv fn trigger_shadow_has(shadowed: [TriggerShadow], qual: str, col: str) -> bool {
+    // Only explicit columns shadow trigger NEW./OLD.; implicit local rowids do not.
+    for sh in shadowed {
+        if !name_eq(sh.qual, qual) { continue }
+        for c in sh.cols {
+            if name_eq(c, col) { return true }
+        }
+    }
+    false
+}
+
+priv struct ArmShadow {
+    priv shadows: Vec<TriggerShadow>,
+    priv star_new: bool,
+    priv star_old: bool,
+    /// Bare non-`main` non-star `(qual, col)` projections for `new`/`old` (unqualified `col`
+    /// recorded only on single-source arms under `shadows[0].qual`). Qualifier and column
+    /// uniqueness are checked lazily per named compound `ORDER BY` term in `trigger_arms_shadow`.
+    priv projected: Vec<(str, str)>,
+}
+
+priv fn arm_shadow_of(q: Query, move shadows: Vec<TriggerShadow>) -> ArmShadow {
+    let projected: Vec<(str, str)> = []
+    let star_new: bool = false
+    let star_old: bool = false
+    if shadows.len() != 0 && q.arms.len() == 0 && q.value_rows.len() == 0 {
+        let single_src: bool = q.sources.len() == 1
+        for pc in q.cols {
+            let node = q.exprs[pc.expr.raw]
+            if node.in_main || (node.qualifier is .None && !single_src) { continue }
+            let qn: str = match node.qualifier {
+                .Some(qs) => span_str(q.lits.view_of(), qs),
+                .None => shadows[0].qual,
+            }
+            let is_new: bool = name_eq(qn, "new")
+            if !is_new && !name_eq(qn, "old") { continue }
+            if pc.is_star {
+                if is_new { star_new = true } else { star_old = true }
+                continue
+            }
+            let .Name(nspan) = node.kind else { continue }
+            projected.push((qn.clone(), span_str(q.lits.view_of(), nspan).clone()))
+        }
+    }
+    ArmShadow { shadows: move shadows, star_new, star_old, projected: move projected }
+}
+
+priv fn trigger_arms_shadow(arm_shadows: [ArmShadow], qual: str, col: str) -> bool {
+    let is_new: bool = name_eq(qual, "new")
+    let seen_qual: bool = false
+    for arm in arm_shadows {
+        let q_count: u64 = 0
+        let col_count: u64 = 0
+        for sh in arm.shadows {
+            if !name_eq(sh.qual, qual) { continue }
+            q_count += 1
+            for c in sh.cols {
+                if name_eq(c, col) { col_count += 1 }
+            }
+        }
+        if q_count == 0 { continue }
+        seen_qual = true
+        if col_count == 0 { return false }
+        if q_count == 1 && col_count == 1 {
+            if (is_new && arm.star_new) || (!is_new && arm.star_old) { return true }
+            for (rq, rc) in arm.projected {
+                if name_eq(rq, qual) && name_eq(rc, col) { return true }
+            }
+        }
+    }
+    seen_qual
+}
+
+priv fn trigger_mark_col(owner: Table, cname: str, mut used: Vec<bool>) {
+    for i in 0..owner.cols.len() {
+        if name_eq(owner.cols[i].name, cname) { used[i] = true }
+    }
+}
+
+priv fn trigger_describe_shadow(mut p: Pager, s: Schema, mut env: Scope, owner: Table, verb: RowVerb, src: Source, depth: u64) -> Option<Vec<ColSpec>> needs { std.sys.Fs } fails { Error } {
+    if describe_source_cols(mut p, s, mut env, src, depth) is .Some((dc, _)) {
+        return .Some(move dc)
+    }
+    let saved_o = std.mem.replace(mut env.outer, .None)
+    defer { env.outer = move saved_o }
+    for try_side in [1u8, 2u8] {
+        if (try_side == 1u8 && verb == .Delete) || (try_side == 2u8 && verb == .Insert) { continue }
+        env.outer = trigger_outer_scope(owner, try_side, .None, [])?
+        if describe_source_cols(mut p, s, mut env, src, depth) is .Some((dc, _)) {
+            return .Some(move dc)
+        }
+    }
+    .None
+}
+
+priv fn trigger_sub_scan_query(
+    mut p: Pager,
+    s: Schema,
+    mut env: Scope,
+    owner: Table,
+    verb: RowVerb,
+    mut q: Query,
+    depth: u64,
+    mut statements: u64,
+    mut want_new: bool,
+    mut want_old: bool,
+    mut new_cols: Vec<bool>,
+    mut old_cols: Vec<bool>,
+    mut out_shadows: Option<ArmShadow>,
+) needs { std.sys.Fs } fails { Error } {
+    if depth > 16 || statements >= 128 { fail Error.ResourceLimit }
+    statements += 1
+    let cte_sqls: Vec<str> = Vec.with_capacity(q.ctes.len())
+    for cte in q.ctes {
+        if cte.sql.len > 0 { cte_sqls.push(cte.sql.clone()) }
+    }
+    let saved_binds = env.bindings.len()
+    let saved_tbls = env.tables.len()
+    let saved_vis = env.visible
+    let saved_stmts = env.statements
+    env.statements = statements
+    declare_ctes(mut q, mut env)?
+    defer {
+        env.bindings.truncate(saved_binds)
+        env.tables.truncate(saved_tbls)
+        env.visible = saved_vis
+        env.statements = saved_stmts
+    }
+    // SQLite resolves trigger NEW./OLD. right after the innermost SELECT's own FROM
+    // clause, never shadowed by enclosing SELECTs' AS new/AS old aliases or CTE names.
+    let local: Vec<TriggerShadow> = Vec.with_capacity(q.sources.len())
+    for si in 0..q.sources.len() {
+        let src = q.sources[si].clone()
+        let nm: str = match src.alias {
+            .Some(a) => a.clone(),
+            .None => src.name.clone(),
+        }
+        if nm.len == 0 || (!name_eq(nm, "new") && !name_eq(nm, "old")) { continue }
+        if src.sql.len == 0 && (src.in_main || lookup_cte(env, src.name) is .None) {
+            if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") {
+                let cols: Vec<str> = []
+                for c in schema_columns() {
+                    if !(c.visibility is .Rowid) { cols.push(c.name.clone()) }
+                }
+                local.push(TriggerShadow { qual: nm, cols: move cols })
+                continue
+            }
+            if s.table_index(src.name) is .Some(ti) {
+                let tbl = s.tables[ti]
+                let cols: Vec<str> = [c.name.clone() for c in tbl.cols]
+                local.push(TriggerShadow { qual: nm, cols: move cols })
+                continue
+            }
+        }
+        if trigger_describe_shadow(mut p, s, mut env, owner, verb, src, depth)? is .Some(dc) {
+            let cols: Vec<str> = Vec.with_capacity(dc.len())
+            for c in dc {
+                if !(c.visibility is .Rowid) { cols.push(c.name.clone()) }
+            }
+            local.push(TriggerShadow { qual: nm, cols: move cols })
+        } else {
+            // Fail closed in trigger_arms_shadow when a source aliasing NEW/OLD cannot be described.
+            local.push(TriggerShadow { qual: nm, cols: [] })
+        }
+    }
+    for csql in cte_sqls {
+        let cq = read_syntax(csql, [], .Some(SlotSource { uses: [], base: .None }), .StoredRead)?
+        let none_sh: Option<ArmShadow> = .None
+        trigger_sub_scan_query(mut p, s, mut env, owner, verb, mut cq, depth + 1, mut statements, mut want_new, mut want_old, mut new_cols, mut old_cols, mut none_sh)?
+    }
+    for src in q.sources {
+        if src.sql.len > 0 {
+            let sq = read_syntax(src.sql, [], .Some(SlotSource { uses: [], base: .None }), .StoredRead)?
+            let none_sh: Option<ArmShadow> = .None
+            trigger_sub_scan_query(mut p, s, mut env, owner, verb, mut sq, depth + 1, mut statements, mut want_new, mut want_old, mut new_cols, mut old_cols, mut none_sh)?
+        }
+    }
+    let has_name_order: bool = for ok in q.order { if !ok.is_ord { break true } } else { false }
+    let arm_shadows: Vec<ArmShadow> = if has_name_order { Vec.with_capacity(q.arms.len()) } else { [] }
+    for arm in q.arms {
+        if arm.sql.len > 0 {
+            let aq = read_syntax(arm.sql, [], .Some(SlotSource { uses: [], base: .None }), .StoredRead)?
+            let cap_sh: Option<ArmShadow> = if has_name_order {
+                .Some(ArmShadow { shadows: [], star_new: false, star_old: false, projected: [] })
+            } else {
+                .None
+            }
+            trigger_sub_scan_query(mut p, s, mut env, owner, verb, mut aq, depth + 1, mut statements, mut want_new, mut want_old, mut new_cols, mut old_cols, mut cap_sh)?
+            if cap_sh is .Some(ash) { arm_shadows.push(move ash) }
+        }
+    }
+    let lv = local.view_of()
+    let has_arms: bool = q.arms.len() > 0
+    for ei in 0..q.exprs.len() {
+        let node = q.exprs[ei]
+        if node.kind is .Name(nspan) && node.qualifier is .Some(qs) && !node.in_main {
+            let qname = span_str(q.lits.view_of(), qs)
+            if !name_eq(qname, "new") && !name_eq(qname, "old") { continue }
+            let cname = span_str(q.lits.view_of(), nspan)
+            if trigger_shadow_has(lv, qname, cname) { continue }
+            if has_arms {
+                let is_bare_ord: bool = for ok in q.order { if !ok.is_ord && ok.expr.raw.to_u64() == ei { break true } } else { false }
+                if is_bare_ord && trigger_arms_shadow(arm_shadows.view_of(), qname, cname) { continue }
+            }
+            if name_eq(qname, "new") {
+                want_new = true
+                trigger_mark_col(owner, cname, mut new_cols)
+            } else {
+                want_old = true
+                trigger_mark_col(owner, cname, mut old_cols)
+            }
+        }
+    }
+    for sub in q.subqueries {
+        let subq = read_syntax(sub.sql, [], .Some(SlotSource { uses: [], base: .None }), .StoredRead)?
+        let none_sh: Option<ArmShadow> = .None
+        trigger_sub_scan_query(mut p, s, mut env, owner, verb, mut subq, depth + 1, mut statements, mut want_new, mut want_old, mut new_cols, mut old_cols, mut none_sh)?
+    }
+    if out_shadows is .Some {
+        out_shadows = .Some(arm_shadow_of(q, move local))
+    }
+}
+
+/// Return `(side, used_cols)` where `side` is `0` for neither `NEW.` nor `OLD.`,
+/// `1` for `NEW.` only, `2` for `OLD.` only. Fails `Unsupported` if a single subquery uses both.
+priv fn trigger_sub_outer_side(mut p: Pager, s: Schema, owner: Table, sql: str, verb: RowVerb) -> (u8, Vec<bool>) needs { std.sys.Fs } fails { Error } {
+    let want_new = false
+    let want_old = false
+    let new_cols: Vec<bool> = Vec.filled(owner.cols.len(), false)
+    let old_cols: Vec<bool> = Vec.filled(owner.cols.len(), false)
+    let q = read_syntax(sql, [], .Some(SlotSource { uses: [], base: .None }), .StoredRead)?
+    let env = Scope {
+        tables: [], retained: 0, statements: 0, params: [],
+        pass: .Describe([]), no_values_merge: false,
+        outer: .None, hash_key: s.hash_key,
+        describe_only: true, no_cte_cache: true,
+    }
+    let statements: u64 = 0
+    let root_sh: Option<ArmShadow> = .None
+    trigger_sub_scan_query(mut p, s, mut env, owner, verb, mut q, 0, mut statements, mut want_new, mut want_old, mut new_cols, mut old_cols, mut root_sh)?
+    if verb == .Delete { want_new = false }
+    if verb == .Insert { want_old = false }
+    if want_new && want_old { fail Error.Unsupported }
+    if want_new { return (1u8, move new_cols) }
+    if want_old { return (2u8, move old_cols) }
+    (0u8, [])
+}
+
+priv fn trigger_outer_scope(owner: Table, side: u8, row: Option<WriteRow>, used_cols: [bool]) -> Option<OuterScope> fails { Error } {
+    if side == 0u8 { return .None }
+    let label = if side == 1u8 { "new" } else { "old" }
+    let cols: Vec<ColSpec> = Vec.with_capacity(owner.cols.len())
+    for i in 0..owner.cols.len() {
+        let c = owner.cols[i].clone()
+        c.affinity = if owner.rowid_alias == .Some(i.to_u32()) { Affinity.Integer } else { Affinity.None }
+        cols.push(move c)
+    }
+    let (vals, rowid): (Vec<OwnedVal>, i64) = match row {
+        .Some(r) => {
+            let out_vals: Vec<OwnedVal> = Vec.with_capacity(owner.cols.len())
+            let ret: u64 = 0
+            // Keep a single image <= MAX_RETAINED / 4 so event row + caller outer +
+            // parsed.outer + env.outer stay within MAX_RETAINED before run_query charges
+            // the 4x baseline and each subsequent nested OuterScope clone against env.retained.
+            let cap: u64 = MAX_RETAINED / 4
+            for i in 0..owner.cols.len() {
+                if i < used_cols.len && used_cols[i] && i < r.vals.len() {
+                    let nb = binding_bytes(r.vals[i])
+                    if nb > cap || ret > cap - nb { fail Error.ResourceLimit }
+                    let v = reference_value(owner, r, ColumnId { raw: i.to_u32() })
+                    ret += nb
+                    out_vals.push(move v)
+                } else {
+                    out_vals.push(OwnedVal.Null)
+                }
+            }
+            (move out_vals, r.id)
+        }
+        .None => (Vec.filled(owner.cols.len(), OwnedVal.Null), 0i64),
+    }
+    .Some(OuterScope {
+        name: label, cols: move cols, vals: move vals, rowid, without_rowid: owner.without_rowid,
+        rowid_alias: owner.rowid_alias, require_qualifier: true,
+    })
+}
+
+priv fn trigger_validate_subqueries(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, subs: [Subquery]) needs { std.sys.Fs } fails { Error } {
+    for sub in subs {
+        if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
+        let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb)?
+        let outer = trigger_outer_scope(owner, side, .None, [])?
+        let child = parse_deferred_child(sub)?
+        child.outer = outer.clone()
+        let env = Scope {
+            tables: [], retained: 0, statements: 0, params: [],
+            pass: .Describe(sub.uses.view_of()), no_values_merge: sub.after_with,
+            outer, hash_key: cat.schema.hash_key,
+        }
+        let rel = relation()
+        let sink = Output.memory()
+        let _ = run_query(mut p, mut child, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)?
+        if !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+    }
+}
+
+priv fn bind_trigger_guard(mut p: Pager, cat: Catalog, rule: TriggerRule, owner: Table) -> Option<BoundTerms> needs { std.sys.Fs } fails { Error } {
+    if rule.guard.len == 0 { return .None }
+    let p_when = Parser { b: rule.guard, toks: tokenize(rule.guard)?, params: [], pos: 0,
+        slots: .Some(SlotSource { uses: [], base: .None }) }
+    let q = empty_query()
+    let root = parse_expr(mut p_when, mut q, 0)?
+    end_statement(p_when)?
+    if q.agg_args.len() != 0 || has_win_syntax(q) { fail Error.Unsupported }
+    let reads = trigger_registers(mut q, owner, rule.verb, .None)?
+    q.filter = .Some(root)
+    if q.subqueries.len() != 0 {
+        trigger_validate_subqueries(mut p, cat, owner, rule.verb, q.subqueries.view_of())?
+        let chk = q.clone()
+        bind_query(mut chk, TableRef { cols: [], root: 0, rowid_alias: .None })?
+    } else {
+        bind_query(mut q, TableRef { cols: [], root: 0, rowid_alias: .None })?
+    }
+    .Some(BoundTerms { arena: q, roots: [root], reads, affinities: [], rowid_alias: owner.rowid_alias })
+}
+
+priv fn trigger_fields(table: Table, fields: [str], verb: TriggerVerb, visible_cols: u64) -> Vec<Target> fails { Error } {
+    let targets: Vec<Target> = []
+    if fields.len == 0 && verb == .Insert {
+        for i in 0..visible_cols {
+            let ci = i.to_u32()
+            if table.cols[i].generated { continue }
+            if table.rowid_alias == .Some(ci) { targets.push(.Rowid) }
+            else { targets.push(.Column(ColumnId { raw: ci })) }
+        }
+    } else {
+        for name in fields {
+            let target = target_column(table, name)?
+            if verb == .Insert || verb == .Update {
+                if target is .Column(ci) && table.cols[ci.raw].generated { fail Error.Sql { at: 0 } }
+            }
+            for seen in targets { if seen == target { fail Error.Unsupported } }
+            targets.push(target)
+        }
+    }
+    targets
+}
+
+priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut cache: TriggerCache,
+                        sql: str) -> TriggerStep needs { std.sys.Fs } fails { Error } {
+    let syntax = trigger_syntax(sql, .Direct)?
+    let verb = syntax.verb
+    if syntax.table.len != 0 { ensure_view(mut p, cat, syntax.table, mut cache)? }
+    let owner = target_meta(cat, cache.views.view_of(), event_target(cat, rule.target)?)?
+    let local: Option<str> = if verb == .Update || verb == .Delete { .Some(syntax.table.clone()) } else { .None }
+    let q = move syntax.arena
+    let reads = trigger_registers(mut q, owner, rule.verb, local)?
+    let targets: Vec<Target> = []
+    let target: Option<ChangeTarget> = .None
+    let fragments: Vec<ReadFragment> = []
+    let width = 0u64
+    if verb == .Insert || verb == .Update || verb == .Delete {
+        let dest = resolve_target(cat, syntax.table)?
+        if dest is .Virtual && verb != .Insert && verb != .Delete { fail Error.Unsupported }
+        let t = target_meta(cat, cache.views.view_of(), dest)?
+        let vis = if dest is .Virtual(vid) { cat.schema.fts[fts_slot(cat, vid)?].cols.len() } else { t.cols.len() }
+        targets = trigger_fields(t, syntax.fields.view_of(), verb, vis)?
+        target = .Some(dest)
+        if verb != .Insert {
+            if q.subqueries.len() != 0 {
+                trigger_validate_subqueries(mut p, cat, owner, rule.verb, q.subqueries.view_of())?
+                let chk = q.clone()
+                bind_write_resolved(mut chk, t)?
+            } else {
+                bind_write(mut q, t)?
+            }
+        }
+    }
+    if verb == .Select || verb == .Insert {
+        let cols = describe_read(mut p, cat.schema, q, [], mut fragments)?
+        width = cols.len()
+        if verb == .Insert && cols.len() != targets.len() { fail Error.Sql { at: 0 } }
+    }
+    if verb == .Raise { bind_query(mut q, TableRef { cols: [], root: 0, rowid_alias: .None })? }
+    TriggerStep { verb, target, mode: syntax.mode, targets, mentioned: move syntax.fields,
+        arena: q, reads, fragments, width, action: move syntax.action }
+}
+
+priv fn bind_trigger(mut p: Pager, cat: Catalog, rule: TriggerRule, mut cache: TriggerCache) needs { std.sys.Fs } fails { Error } {
+    let owner = target_meta(cat, cache.views.view_of(), event_target(cat, rule.target)?)?
+    let condition = bind_trigger_guard(mut p, cat, rule, owner)?
+    let steps: Vec<TriggerStep> = []
+    let bytes = 0u64
+    charge(mut bytes, 4096 + rule.definition.len * 4)?
+    if condition is .Some(c) { charge(mut bytes, ss_query_bytes(c.arena) + c.arena.exprs.len() * 256)? }
+    for sql in rule.body {
+        let step = compile_trigger_step(mut p, cat, rule, mut cache, sql)?
+        charge(mut bytes, 4096 + ss_query_bytes(step.arena) + step.arena.exprs.len() * 256)?
+        for frag in step.fragments {
+            charge(mut bytes, 2048 + frag.sql.len * 3 + ss_query_bytes(frag.query) + frag.query.exprs.len() * 192)?
+        }
+        if bytes > MAX_RETAINED - cache.retained { fail Error.ResourceLimit }
+        steps.push(move step)
+    }
+    charge(mut cache.retained, bytes)?
+    let uidx: u64 = cache.units.len()
+    let ukey: u64 = rule.line.rowid.to_u64()
+    let idx_map: std.SecureMap<u64, u64> = match std.mem.replace<Option<std.SecureMap<u64, u64>>>(mut cache.unit_idx, .None) {
+        .Some(m) => m,
+        .None => std.SecureMap.with_key<u64, u64>(cache.hash_key),
+    }
+    idx_map.insert(ukey, uidx)
+    cache.unit_idx = .Some(move idx_map)
+    cache.units.push(TriggerUnit { line: rule.line, condition, steps })
+}
+
+priv fn trigger_unit(cache: TriggerCache, id: ObjectRef) -> view TriggerUnit from { cache } fails { Error } {
+    if cache.unit_idx is .Some(m) {
+        if m.get_cloned(id.rowid.to_u64()) is .Some(i) { return cache.units[i] }
+        fail Error.Corrupt
+    }
+    for i in 0..cache.units.len() { if cache.units[i].line == id { return cache.units[i] } }
+    fail Error.Corrupt
+}
+
+priv fn trigger_has_unit(cache: TriggerCache, id: ObjectRef) -> bool {
+    if cache.unit_idx is .Some(m) { return m.contains(id.rowid.to_u64()) }
+    for u in cache.units { if u.line == id { return true } }
+    false
+}
+
+/// Traverse the finite program graph rather than recursing at prepare.
+/// Both sides of a WHEN are bound, including changes with an empty WHERE.
+/// One unit can be reached under different outer conflict policies.
+priv struct TriggerVisit { priv target: ChangeTarget, priv verb: RowVerb, priv mode: Option<ConflictPolicy>, priv mentioned: Vec<str>, priv assigned: Vec<Target>, priv silent: bool = false }
+priv struct TriggerVisits {
+    priv queue: Vec<TriggerVisit> = [], priv seen: Vec<(ObjectRef, Option<ConflictPolicy>)> = [],
+    priv actions: Vec<(RuleKey, RowVerb)> = [], priv bytes: u64 = 0,
+}
+
+priv fn visit_trigger(mut visits: TriggerVisits, target: ChangeTarget, verb: RowVerb, mode: Option<ConflictPolicy>,
+                 names: [str], assigned: [Target], silent: bool) fails { Error } {
+    charge(mut visits.bytes, 128 + names.len * 48 + assigned.len * 16)?
+    let fields: Vec<str> = []
+    let targets: Vec<Target> = []
+    for name in names { charge(mut visits.bytes, name.len)?; fields.push(name.clone()) }
+    for field in assigned { targets.push(field) }
+    visits.queue.push(TriggerVisit { target, verb, mode, mentioned: fields, assigned: targets, silent })
+}
+
+priv struct VisitSets {
+    priv popped: std.SecureMap<str, ()>,
+    priv seen: std.SecureMap<str, ()>,
+    priv actions: std.SecureMap<str, ()>,
+}
+
+priv fn push_i64_tag(mut out: str, v: i64, sep: str) {
+    if v < 0 { std.text.push(mut out, "-"); std.text.push_u64(mut out, 0u64.wrapping_sub(v.to_u64())) }
+    else { std.text.push_u64(mut out, v.to_u64()) }
+    std.text.push(mut out, sep)
+}
+
+priv fn trigger_mode_tag(mode: Option<ConflictPolicy>) -> str {
+    match mode { .None => "N", .Some(.Abort) => "A", .Some(.Fail) => "F", .Some(.Rollback) => "R", .Some(.Ignore) => "I", .Some(.Replace) => "P" }
+}
+
+priv fn trigger_verb_tag(verb: RowVerb) -> str {
+    match verb { .Insert => "i", .Update => "u", .Delete => "d" }
+}
+
+priv fn trigger_seen_key(id: ObjectRef, mode: Option<ConflictPolicy>) -> str {
+    let out: str = std.text.with_capacity(24)
+    push_i64_tag(mut out, id.rowid, trigger_mode_tag(mode))
+    out
+}
+
+priv fn trigger_action_key(id: RuleKey, verb: RowVerb) -> str {
+    let out: str = std.text.with_capacity(32)
+    push_i64_tag(mut out, id.owner.rowid, ":")
+    std.text.push_u64(mut out, id.ordinal.to_u64())
+    std.text.push(mut out, trigger_verb_tag(verb))
+    out
+}
+
+priv fn trigger_visit_key(v: TriggerVisit) -> str {
+    let out: str = std.text.with_capacity(32 + v.mentioned.len() * 8 + v.assigned.len() * 4)
+    match v.target {
+        .Table(t) => { std.text.push(mut out, "T"); std.text.push_u64(mut out, t.raw.to_u64()) }
+        .View(o) => { std.text.push(mut out, "V"); push_i64_tag(mut out, o.rowid, "") }
+        .Virtual(o) => { std.text.push(mut out, "W"); push_i64_tag(mut out, o.rowid, "") }
+    }
+    std.text.push(mut out, trigger_verb_tag(v.verb))
+    std.text.push(mut out, trigger_mode_tag(v.mode))
+    std.text.push(mut out, if v.silent { "1:" } else { "0:" })
+    std.text.push_u64(mut out, v.mentioned.len())
+    std.text.push(mut out, ";")
+    for name in v.mentioned { std.text.push_u64(mut out, name.len); std.text.push(mut out, ":"); std.text.push(mut out, name); std.text.push(mut out, ";") }
+    std.text.push_u64(mut out, v.assigned.len())
+    std.text.push(mut out, ";")
+    for field in v.assigned {
+        match field {
+            .Rowid => std.text.push(mut out, "r,")
+            .Column(c) => { std.text.push(mut out, "c"); std.text.push_u64(mut out, c.raw.to_u64()); std.text.push(mut out, ",") }
+        }
+    }
+    out
+}
+priv fn visit_actions(cat: Catalog, objects: SqlObjects, visit: TriggerVisit, mut visits: TriggerVisits, mut sets: VisitSets) fails { Error } {
+    if visit.verb == .Insert { return }
+    let .Table(table) = visit.target else { return }
+    let t = cat.schema.tables[table.raw]
+    for rule in objects.references {
+        let .Some(key) = rule.resolved else { continue }
+        if key.table != table { continue }
+        if visit.verb == .Update && !assigned_parent(t, visit.assigned.view_of(), rule) { continue }
+        let action = reference_action_for(visit.verb, rule)
+        if action is .Restrict | .NoAction { continue }
+        let id = rule_key(cat, rule)?
+        let akey: str = trigger_action_key(id, visit.verb)
+        if sets.actions.contains_str(akey) { continue }
+        sets.actions.insert(move akey, ())
+        visits.actions.push((id, visit.verb))
+        if action == .Cascade && visit.verb == .Delete {
+            visit_trigger(mut visits, .Table(rule.owner), .Delete, .Some(.Abort), [], [], false)?
+        } else {
+            let child = cat.schema.tables[rule.owner.raw]
+            let fields: Vec<str> = []
+            let targets: Vec<Target> = []
+            for ci in rule.columns {
+                let name = child.cols[ci.raw].name
+                fields.push(name.clone())
+                targets.push(target_column(child, name)?)
+            }
+            visit_trigger(mut visits, .Table(rule.owner), .Update, .Some(.Abort), fields.view_of(), targets.view_of(), false)?
+        }
+    }
+}
+
+priv fn trigger_mode(outer: Option<ConflictPolicy>, inner: Option<ConflictPolicy>) -> Option<ConflictPolicy> {
+    if outer is .Some { outer } else { inner }
+}
+
+priv fn expand_trigger(mut p: Pager, cat: Catalog, rule: TriggerRule, mode: Option<ConflictPolicy>,
+                       mut state: RuleState, mut visits: TriggerVisits, mut sets: VisitSets) needs { std.sys.Fs } fails { Error } {
+    let skey: str = trigger_seen_key(rule.line, mode)
+    if sets.seen.contains_str(skey) { return }
+    sets.seen.insert(move skey, ())
+    visits.seen.push((rule.line, mode))
+    if !trigger_has_unit(state.cache, rule.line) { bind_trigger(mut p, cat, rule, mut state.cache)? }
+    let unit = trigger_unit(state.cache, rule.line)?
+    for step in unit.steps {
+        let .Some(t) = step.target else { continue }
+        let verb: RowVerb = if step.verb == .Insert { .Insert } else if step.verb == .Delete { .Delete } else { .Update }
+        let policy = trigger_mode(mode, step.mode)
+        if state.foreign_keys && t is .Table(ti) { validate_event(cat, ti, verb, step.targets.view_of(), true)? }
+        visit_trigger(mut visits, t, verb, policy, step.mentioned.view_of(), step.targets.view_of(), false)?
+    }
+}
+
+priv fn visit_programs(mut p: Pager, cat: Catalog, mut state: RuleState,
+                  mut visits: TriggerVisits) needs { std.sys.Fs } fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    let sets = VisitSets {
+        popped: std.SecureMap.with_key<str, ()>(state.cache.hash_key),
+        seen: std.SecureMap.with_key<str, ()>(state.cache.hash_key),
+        actions: std.SecureMap.with_key<str, ()>(state.cache.hash_key),
+    }
+    for p0 in visits.seen { sets.seen.insert(trigger_seen_key(p0.0, p0.1), ()) }
+    for a0 in visits.actions { sets.actions.insert(trigger_action_key(a0.0, a0.1), ()) }
+    while visits.queue.len() > 0 {
+        let visit = try { visits.queue.pop()? } catch { _ => fail Error.Corrupt }
+        let vkey: str = trigger_visit_key(visit)
+        if sets.popped.contains_str(vkey) { continue }
+        sets.popped.insert(move vkey, ())
+        let target = change_object(cat, visit.target)?
+        let matched = false
+        if !visit.silent {
+            for rule in objects.triggers {
+                if fires_for(rule, target, visit.verb, visit.mentioned.view_of()) {
+                    matched = true
+                    expand_trigger(mut p, cat, rule, visit.mode, mut state, mut visits, mut sets)?
+                }
+            }
+        }
+        if visit.target is .View {
+            if !matched { fail Error.Sql { at: 0 } }
+            continue
+        }
+        if visit.target is .Virtual { continue }
+        if state.foreign_keys { visit_actions(cat, objects, visit, mut visits, mut sets)? }
+        if visit.mode == .Some(.Replace) && visit.target is .Table(t) &&
+            may_replace(cat, t, visit.verb, visit.assigned.view_of()) {
+            if state.foreign_keys { validate_event(cat, t, .Delete, [], false)? }
+            visit_trigger(mut visits, visit.target, .Delete, .Some(.Replace), [], [], !state.recursive)?
+        }
+    }
+}
+
+priv fn prepare_triggers(mut p: Pager, cat: Catalog, mut state: RuleState, prog: Program) needs { std.sys.Fs } fails { Error } {
+    let .Some(objects) = cat.objects else { return }
+    if objects.triggers.len() == 0 {
+        let view_write = match prog.body {
+            .Select => false,
+            .Insert(i) => i.target is .View,
+            .Update(m) | .Delete(m) => m.target is .View,
+        }
+        if view_write { fail Error.Sql { at: 0 } }
+        return
+    }
+    let visits = TriggerVisits {}
+    match prog.body {
+        .Select => return,
+        .Update(m) => visit_trigger(mut visits, m.target, .Update, m.policy, m.mentioned.view_of(), m.targets.view_of(), false)?,
+        .Delete(m) => visit_trigger(mut visits, m.target, .Delete, m.policy, [], [], false)?,
+        .Insert(i) => {
+            visit_trigger(mut visits, i.target, .Insert, i.policy, [], i.targets.view_of(), false)?
+            if i.upsert is .Some(plan) {
+                for arm in plan.arms {
+                    if arm.effect is .Assign(fields, _, _) {
+                        visit_trigger(mut visits, i.target, .Update, .Some(.Abort), arm.mentioned.view_of(), fields.view_of(), false)?
+                    }
+                }
+            }
+        }
+    }
+    visit_programs(mut p, cat, mut state, mut visits)?
+}

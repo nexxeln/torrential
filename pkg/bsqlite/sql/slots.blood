@@ -1,0 +1,503 @@
+namespace bsqlite
+
+/// Source coordinates live in the *original* SQL. Two identical subqueries
+/// can have different anonymous slots; their SQL bytes are not their identity.
+@derive(Copy)
+priv struct SlotUse { priv at: u64, priv end: u64, priv slot: ParamId }
+priv struct SlotPlan { priv count: u32, priv uses: Vec<SlotUse> }
+
+/// Whether `t` is a single-byte parameter prefix (`?`, `:`, `@`, `$`).
+@inline
+priv fn is_param_sigil(b: [u8], t: Token) -> bool {
+    if t.kind != TK_PUNCT || t.len != 1 { return false }
+    let c = b[t.off]
+    c == '?' || c == ':' || c == '@' || c == '$'
+}
+
+/// Parse the `?` or `?NNN` slot at `t`; returns `(1-based slot, offset after digits)`.
+@inline
+priv fn try_slot_number(b: [u8], t: Token, count: u32) -> Option<(u32, u64)> {
+    let at = tok_after(t)
+    let n = count + 1
+    if at < b.len && is_digit(b[at]) {
+        n = 0
+        while at < b.len && is_digit(b[at]) {
+            n = n * 10 + b[at].to_u32() - 48
+            if n > 32_766 { return .None }
+            at += 1
+        }
+    }
+    if n == 0 || n > 32_766 || (at < b.len && (is_ident(b[at]) || b[at] == '.')) {
+        return .None
+    }
+    .Some((n, at))
+}
+
+/// Parse `:AAA`, `@AAA`, or `$AAA` (with optional leading/repeated `::`
+/// namespace separators and, for `$`, a Tcl-style `(...)` suffix without
+/// whitespace/quotes; requires at least one identifier or digit segment).
+/// Returns the byte offset immediately after the parameter token, or `.None`.
+priv fn try_named_end(b: [u8], t: Token) -> Option<u64> {
+    let sigil = b[t.off]
+    let at = tok_after(t)
+    let has_name = false
+    while at < b.len {
+        if b[at] == ':' && at + 1 < b.len && b[at + 1] == ':' {
+            at += 2
+            continue
+        }
+        if is_ident_start(b[at]) {
+            at += 1
+            while at < b.len && is_ident(b[at]) { at += 1 }
+            has_name = true
+        } else if is_digit(b[at]) {
+            at += 1
+            while at < b.len && is_digit(b[at]) { at += 1 }
+            if at < b.len && (is_ident(b[at]) || b[at] == '.') { return .None }
+            has_name = true
+        } else {
+            break
+        }
+    }
+    if !has_name { return .None }
+    if sigil == '$' && at < b.len && b[at] == '(' {
+        let j = at + 1
+        let depth = 1u32
+        while j < b.len && depth > 0 {
+            let ch = b[j]
+            if is_space(ch) || ch == 0 || ch == '\'' || ch == '"' || ch == ';' { return .None }
+            if ch == '(' { depth += 1 }
+            else if ch == ')' { depth -= 1 }
+            j += 1
+        }
+        if depth != 0 { return .None }
+        at = j
+    }
+    .Some(at)
+}
+
+/// Stack-backed index for up to 16 distinct named parameters; promotes lazily
+/// to an open-addressed hash table beyond 16. Only named-parameter `use`
+/// indices are stored, so anonymous `?` and `?NNN` uses are never scanned.
+priv struct NamedIndex {
+    priv small: [u32; 16],
+    priv buckets: Vec<u32>,
+    priv distinct: u32,
+    priv hash_key: std.crypto.SipKey,
+}
+
+priv fn named_index_with_key(hash_key: std.crypto.SipKey) -> NamedIndex {
+    NamedIndex { small: [0u32; 16], buckets: [], distinct: 0, hash_key }
+}
+
+priv fn find_named_small(b: [u8], uses: [SlotUse], small: [u32], name: [u8]) -> Option<u32> {
+    for pos in small {
+        let u = uses[pos.to_u64()]
+        if u.end - u.at == name.len && b[u.at..u.end].eq(name) {
+            return .Some(u.slot.raw + 1)
+        }
+    }
+    .None
+}
+
+priv fn find_named_indexed(b: [u8], uses: [SlotUse], buckets: [u32], name: [u8], hash_key: std.crypto.SipKey) -> Option<u32> {
+    let mask = buckets.len - 1
+    let pos = hash_key.hash13(name) & mask
+    loop {
+        let entry = buckets[pos]
+        if entry == 0u32 { return .None }
+        let u = uses[(entry - 1u32).to_u64()]
+        if u.end - u.at == name.len && b[u.at..u.end].eq(name) {
+            return .Some(u.slot.raw + 1)
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
+priv fn named_bucket_insert(b: [u8], uses: [SlotUse], mut table: Vec<u32>, use_idx: u32, hash_key: std.crypto.SipKey) {
+    let u = uses[use_idx.to_u64()]
+    let mask = table.len() - 1
+    let pos = hash_key.hash13(b[u.at..u.end]) & mask
+    while table[pos] != 0u32 { pos = (pos + 1) & mask }
+    table[pos] = use_idx + 1u32
+}
+
+priv fn named_index_grow(b: [u8], uses: [SlotUse], mut idx: NamedIndex, new_use: u32) {
+    let old_len = idx.buckets.len()
+    let new_cap = if old_len == 0 { 64u64 } else { old_len * 2 }
+    let table: Vec<u32> = Vec.filled(new_cap, 0u32)
+    if old_len == 0 {
+        for i in 0..16u64 {
+            named_bucket_insert(b, uses, mut table, idx.small[i], idx.hash_key)
+        }
+    } else {
+        for i in 0..old_len {
+            let entry = idx.buckets[i]
+            if entry != 0u32 {
+                named_bucket_insert(b, uses, mut table, entry - 1u32, idx.hash_key)
+            }
+        }
+    }
+    named_bucket_insert(b, uses, mut table, new_use, idx.hash_key)
+    idx.buckets = move table
+}
+
+priv fn named_index_record(b: [u8], uses: [SlotUse], use_pos: u64, mut idx: NamedIndex) {
+    let uid = use_pos.to_u32()
+    if idx.buckets.len() == 0 {
+        if idx.distinct < 16 {
+            idx.small[idx.distinct.to_u64()] = uid
+            idx.distinct += 1
+            return
+        }
+        idx.distinct += 1
+        named_index_grow(b, uses, mut idx, uid)
+        return
+    }
+    idx.distinct += 1
+    if idx.distinct.to_u64() * 2 >= idx.buckets.len() {
+        named_index_grow(b, uses, mut idx, uid)
+        return
+    }
+    named_bucket_insert(b, uses, mut idx.buckets, uid, idx.hash_key)
+}
+
+/// Resolve a parameter token at `t` to `(1-based slot, end offset, is_new_named)`.
+priv fn resolve_param_token(b: [u8], t: Token, uses: [SlotUse], count: u32, idx: NamedIndex) -> (u32, u64, bool) fails { Error } {
+    if b[t.off] == '?' {
+        let .Some((n, at)) = try_slot_number(b, t, count) else { fail Error.Usage }
+        return (n, at, false)
+    }
+    let .Some(at) = try_named_end(b, t) else { fail Error.Usage }
+    let name = b[t.off..at]
+    let existing: Option<u32> = if idx.buckets.len() > 0 {
+        find_named_indexed(b, uses, idx.buckets.view_of(), name, idx.hash_key)
+    } else if idx.distinct > 0 {
+        find_named_small(b, uses, idx.small[0..idx.distinct.to_u64()], name)
+    } else {
+        .None
+    }
+    if existing is .Some(n) { return (n, at, false) }
+    let n = count + 1
+    if n == 0 || n > 32_766 { fail Error.Usage }
+    (n, at, true)
+}
+
+/// Number the parameter slot at `t`; returns the offset after it.
+priv fn scan_slot_number(b: [u8], t: Token, mut plan: SlotPlan, mut idx: NamedIndex) -> u64 fails { Error } {
+    let (n, at, is_new_named) = resolve_param_token(b, t, plan.uses.view_of(), plan.count, idx)?
+    if n > plan.count { plan.count = n }
+    let use_pos = plan.uses.len()
+    if use_pos >= MAX_RETAINED / 32 { fail Error.ResourceLimit }
+    plan.uses.push(SlotUse { at: t.off, end: at, slot: ParamId { raw: n - 1 } })
+    if is_new_named { named_index_record(b, plan.uses.view_of(), use_pos, mut idx) }
+    at
+}
+
+priv const INLINE_SLOTS: u64 = 4
+priv const EMPTY_SLOT_USE: SlotUse = SlotUse { at: 0, end: 0, slot: ParamId { raw: 0 } }
+
+/// Stack-backed slot table for up to 4 parameter sites; spills to a Vec beyond that.
+struct InlineSlots {
+    count: u32,
+    len: u64,
+    head: [SlotUse; 4],
+    spill: Vec<SlotUse>,
+}
+
+@inline
+priv fn InlineSlots.empty() -> InlineSlots {
+    InlineSlots { count: 0, len: 0, head: [EMPTY_SLOT_USE; 4], spill: [] }
+}
+
+@inline
+fn InlineSlots.view(s: InlineSlots) -> [SlotUse] from { s } {
+    if s.len > INLINE_SLOTS { s.spill.view_of() } else { s.head[0..s.len] }
+}
+
+priv fn scan_inline_slot(b: [u8], t: Token, mut plan: InlineSlots, mut idx: NamedIndex) -> u64 fails { Error } {
+    let (n, at, is_new_named) = resolve_param_token(b, t, plan.view(), plan.count, idx)?
+    if n > plan.count { plan.count = n }
+    let use_pos = plan.len
+    if use_pos >= MAX_RETAINED / 32 { fail Error.ResourceLimit }
+    let site = SlotUse { at: t.off, end: at, slot: ParamId { raw: n - 1 } }
+    if use_pos < INLINE_SLOTS {
+        plan.head[use_pos] = site
+    } else {
+        if use_pos == INLINE_SLOTS {
+            plan.spill.reserve(INLINE_SLOTS * 2)
+            for i in 0..INLINE_SLOTS { plan.spill.push(plan.head[i]) }
+        }
+        plan.spill.push(site)
+    }
+    plan.len += 1
+    if is_new_named { named_index_record(b, plan.view(), use_pos, mut idx) }
+    at
+}
+
+priv fn inline_number_slots_with_key(text: [u8], hash_key: std.crypto.SipKey) -> InlineSlots fails { Error } {
+    let plan = InlineSlots.empty()
+    let idx = named_index_with_key(hash_key)
+    let at = 0u64
+    while at < text.len {
+        let t = lex_at(text, at)
+        if t.kind == TK_BAD { fail Error.Sql { at: t.off } }
+        at = tok_after(t)
+        if is_param_sigil(text, t) { at = scan_inline_slot(text, t, mut plan, mut idx)? }
+    }
+    plan
+}
+
+/// Delegates with the all-zero `default_hash_key()` (`b1430`) for test callers; production callers use `inline_number_slots_with_key`.
+priv fn inline_number_slots(text: [u8]) -> InlineSlots fails { Error } {
+    inline_number_slots_with_key(text, default_hash_key())?
+}
+
+priv fn inline_slots_from_tokens_with_key(b: [u8], toks: [Token], hash_key: std.crypto.SipKey) -> InlineSlots fails { Error } {
+    let plan = InlineSlots.empty()
+    let idx = named_index_with_key(hash_key)
+    let skip_until = 0u64
+    for t in toks {
+        if t.off < skip_until { continue }
+        if is_param_sigil(b, t) { skip_until = scan_inline_slot(b, t, mut plan, mut idx)? }
+    }
+    plan
+}
+
+priv fn number_slots_with_key(text: [u8], hash_key: std.crypto.SipKey) -> SlotPlan fails { Error } {
+    let plan = SlotPlan { count: 0, uses: [] }
+    let idx = named_index_with_key(hash_key)
+    let at = 0u64
+    while at < text.len {
+        let t = lex_at(text, at)
+        if t.kind == TK_BAD { fail Error.Sql { at: t.off } }
+        at = tok_after(t)
+        if is_param_sigil(text, t) { at = scan_slot_number(text, t, mut plan, mut idx)? }
+    }
+    plan
+}
+
+/// Delegates with the all-zero `default_hash_key()` (`b1430`) for test callers; production callers use `number_slots_with_key`.
+priv fn number_slots(text: [u8]) -> SlotPlan fails { Error } {
+    number_slots_with_key(text, default_hash_key())?
+}
+
+/// [[number_slots]] over tokens a statement scan already lexed.
+priv fn slots_from_tokens_with_key(b: [u8], toks: [Token], hash_key: std.crypto.SipKey) -> SlotPlan fails { Error } {
+    let plan = SlotPlan { count: 0, uses: [] }
+    let idx = named_index_with_key(hash_key)
+    let skip_until = 0u64
+    for t in toks {
+        if t.off < skip_until { continue }
+        if is_param_sigil(b, t) { skip_until = scan_slot_number(b, t, mut plan, mut idx)? }
+    }
+    plan
+}
+
+/// Delegates with the all-zero `default_hash_key()` (`b1430`) for test callers; production callers use `slots_from_tokens_with_key`.
+priv fn slots_from_tokens(b: [u8], toks: [Token]) -> SlotPlan fails { Error } {
+    slots_from_tokens_with_key(b, toks, default_hash_key())?
+}
+
+/// A parser either reads legacy numbered arguments or emits typed operands
+/// into an immutable plan. An absent base is persisted SQL (no bind slots).
+@derive(Copy)
+struct SlotSource { uses: [SlotUse], base: Option<u64> }
+
+priv fn fragment_base(p: Parser, off: u64) -> Option<u64> {
+    if p.slots is .Some(src) && src.base is .Some(base) { return .Some(base + off) }
+    .None
+}
+
+priv fn slot_at(uses: [SlotUse], at: u64) -> SlotUse fails { Error } {
+    let lo = 0u64
+    let hi = uses.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if uses[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == uses.len || uses[lo].at != at { fail Error.Usage }
+    uses[lo]
+}
+
+@derive(Copy)
+struct Operand { node: ExprId, slot: ParamId }
+
+priv fn parse_operand(mut p: Parser, mut q: Query, t: Token) -> ExprId fails { Error } {
+    if p.slots is .Some(src) {
+        let .Some(base) = src.base else { fail Error.Usage }
+        let site = slot_at(src.uses, base + t.off)?
+        if site.end != base + tok_after(t) {
+            if tok_punct(p.b, t, '?') {
+                let n = p.take()
+                if n.kind != TK_NUM || n.off != tok_after(t) || base + tok_after(n) != site.end { fail Error.Usage }
+            } else {
+                let cur_end = base + tok_after(t)
+                while cur_end < site.end {
+                    let n = p.take()
+                    if n.kind == TK_END || base + n.off != cur_end { fail Error.Usage }
+                    cur_end = base + tok_after(n)
+                }
+                if cur_end != site.end { fail Error.Usage }
+            }
+        }
+        let node = push_node(mut q, .Extension(q.operands.len().to_u32()))
+        q.operands.push(Operand { node, slot: site.slot })
+        return node
+    }
+    let index = p.parameter(t)?
+    let value = subquery_value(p.params[index], mut q.lits)?
+    push_node(mut q, .Lit(value))
+}
+
+/// The arena belongs to this execution. Never cache one of these values,
+/// nor reuse a CmpCol containing a previous operand on the next reset.
+priv fn resolve_operands(mut q: Query, values: [OwnedVal]) fails { Error } {
+    // The same large value can occur many times in a predicate. Keep
+    // only one literal per slot, without a table for the common lone site.
+    let offsets: Vec<u64> = []
+    for i in 0..q.operands.len() {
+        let site = q.operands[i]
+        let n = site.slot.raw.to_u64()
+        if n >= values.len || site.node.raw.to_u64() >= q.exprs.len() { fail Error.Corrupt }
+        if !(q.exprs[site.node.raw].kind is .Extension(id) && id.to_u64() == i) { fail Error.Corrupt }
+        let v = if q.operands.len() > 1 && binding_bytes(values[n]) > 0 {
+            if offsets.len() == 0 { offsets = Vec.filled(values.len, std.u64.MAX) }
+            if offsets[n] == std.u64.MAX {
+                offsets[n] = q.lits.len()
+                subquery_value(values[n], mut q.lits)?
+            } else { owned_ref(values[n], offsets[n], .Literals) }
+        } else { subquery_value(values[n], mut q.lits)? }
+        q.exprs[site.node.raw].kind = .Lit(v)
+    }
+    if q.bounds.len() > 0 {
+        apply_limit_plan(mut q, q.bounds[0], values)?
+    }
+}
+
+/// LIMIT has a constant-expression scope of its own. Retain just the
+/// expression arena, not a recursive tree of Query values.
+priv struct LimitTerm {
+    priv exprs: Vec<ExprNode>, priv args: Vec<ExprId>, priv literals: Vec<u8>,
+    priv facts: Vec<ExprFacts>, priv sites: Vec<Operand>, priv root: ExprId, priv at: u64,
+}
+struct LimitPlan { first: LimitTerm, second: Option<LimitTerm>, swap: bool }
+
+priv fn limit_eval_val(term: LimitTerm, values: [OwnedVal]) -> LimitVal fails { Error } {
+    let lq = empty_query()
+    lq.exprs = term.exprs.clone()
+    lq.args = term.args.clone()
+    lq.lits = term.literals.clone()
+    lq.facts = term.facts.clone()
+    lq.operands = term.sites.clone()
+    resolve_operands(mut lq, values)?
+    let tmp = std.bytes.Bytes.new()
+    eval_limit_val(lq, TableRef { cols: [], root: 0, rowid_alias: .None }, term.root, term.at, mut tmp)?
+}
+
+priv fn limit_value(term: LimitTerm, values: [OwnedVal]) -> i64 fails { Error } {
+    match limit_eval_val(term, values)? {
+        .Int(i) => i,
+        .NonInt(at) | .NegZero(at) => fail Error.Sql { at },
+    }
+}
+
+priv fn set_limit(mut q: Query, first: i64, second: i64, swap: bool) {
+    let count = if swap { second } else { first }
+    let offset = if swap { first } else { second }
+    q.limit = if count < 0 { .None } else { .Some(count.to_u64()) }
+    q.offset = if offset > 0 { offset.to_u64() } else { 0 }
+}
+
+/// During prepare the normal source binder describes each nested relation
+/// without reading rows. The resulting flat program is borrowed on step.
+priv struct ReadFragment { priv base: Option<u64>, priv sql: str, priv query: Query }
+@derive(Copy)
+priv enum ReadPass { Direct, Describe([SlotUse]), Execute([ReadFragment]) }
+
+priv fn child_query(mut env: Scope, sql: str, base: Option<u64>) -> Query fails { Error } {
+    match env.pass {
+        .Direct => if env.view_stack.len() > 0 { parse_bound(sql, [])? } else { parse_bound(sql, env.params)? },
+        .Describe(uses) => {
+            // A referenced view is a different definition (base=None).
+            // Bind it normally but do not attribute its tokens to this view.
+            if env.tracking {
+                let mode: SyntaxUse = if base is .Some { .Track } else { .Direct }
+                return read_syntax(sql, [], .Some(SlotSource { uses, base }), mode)?
+            }
+            if env.fragments.len() >= 128 { fail Error.ResourceLimit }
+            let q = parse_read(sql, [], .Some(SlotSource { uses, base }))?
+            // hand: the name binder consumes its private copy while the
+            // caller-owned plan retains the unbound expression arena.
+            env.fragments.push(ReadFragment { base, sql: sql.clone(), query: q.clone() })
+            q
+        }
+        .Execute(fragments) => {
+            for fragment in fragments {
+                if fragment.base == base && fragment.sql == sql {
+                    let q = fragment.query.clone()
+                    resolve_operands(mut q, env.params)?
+                    return q
+                }
+            }
+            fail Error.Corrupt
+        }
+    }
+}
+
+priv fn describe_bound_read(mut p: Pager, schema: Schema, mut q: Query, slots: [SlotUse], pull: bool, mut fragments: Vec<ReadFragment>) -> Vec<ColSpec> needs { std.sys.Fs } fails { Error } {
+    let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Describe(slots), hash_key: schema.hash_key }
+    let rel = relation()
+    let sink = Output.memory()
+    let _ = run_query(mut p, mut q, schema, mut env, Run { destination: .Typed, pull }, mut rel, mut sink)?
+    fragments = take_fragments(mut env)
+    move rel.cols
+}
+
+priv fn describe_read_with(mut p: Pager, schema: Schema, src: Query, slots: [SlotUse], pull: bool, mut fragments: Vec<ReadFragment>) -> Vec<ColSpec> needs { std.sys.Fs } fails { Error } {
+    let q = src.clone()
+    describe_bound_read(mut p, schema, mut q, slots, pull, mut fragments)?
+}
+
+priv fn describe_read(mut p: Pager, schema: Schema, src: Query, slots: [SlotUse], mut fragments: Vec<ReadFragment>) -> Vec<ColSpec> needs { std.sys.Fs } fails { Error } {
+    describe_read_with(mut p, schema, src, slots, false, mut fragments)?
+}
+
+/// Whether a freshly parsed query may be served by a [[SelectPlan]].
+/// Non-pullable shapes keep their unbound tree via [[describe_read_with]].
+priv fn may_pull_plan(q: Query) -> bool {
+    if q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0 || q.bounds.len() > 0 { return false }
+    if q.agg_args.len() > 0 || has_win_syntax(q) || q.group_by.len() > 0 || q.distinct || q.having is .Some { return false }
+    if q.sources.len() > 1 || q.order.len() > 1 || q.limit == .Some(0) { return false }
+    if q.sources.len() == 1 && q.sources[0].sql.len > 0 { return false }
+    !(q.operands.len() > 0 && q.value_rows.len() > 0)
+}
+
+/// A prepared read is described once in place, returning only the small
+/// plan header so callers move or box the `Query` at most once.
+priv struct BoundPlan { priv head: PlanHead, priv storage: Vec<ColSpec> }
+priv struct CompiledRead { priv columns: Vec<ColSpec>, priv plan: Option<BoundPlan> }
+
+priv fn compile_read(mut p: Pager, schema: Schema, mut q: Query, slots: [SlotUse], mut fragments: Vec<ReadFragment>) -> CompiledRead needs { std.sys.Fs } fails { Error } {
+    let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Describe(slots), hash_key: schema.hash_key }
+    let rel = relation()
+    let sink = Output.memory()
+    let _ = run_query(mut p, mut q, schema, mut env, Run { destination: .Typed, pull: true }, mut rel, mut sink)?
+    fragments = take_fragments(mut env)
+    let pull = rel.pull
+    let cols = std.mem.replace(mut rel.cols, [])
+    let plan: Option<BoundPlan> = if fragments.len() == 0 {
+        let storage = std.mem.replace(mut rel.storage, [])
+        match select_plan(mut q, pull, storage.view_of(), schema)? {
+            .Some(head) => .Some(BoundPlan { head, storage: move storage }),
+            .None => .None,
+        }
+    } else { .None }
+    CompiledRead { columns: move cols, plan: move plan }
+}
+
+priv fn take_fragments(mut env: Scope) -> Vec<ReadFragment> {
+    let reads = move env.fragments
+    env.fragments = []
+    move reads
+}

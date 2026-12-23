@@ -1,0 +1,940 @@
+namespace bsqlite
+
+// Borrowed scans over local table records, shared by the fast read paths. A walk
+// lends each table leaf from the buffer pool or the read-ahead window instead of
+// copying it, a record's leading fields decode once into fixed registers, and
+// integer predicates and integer-set membership test those registers. A row these
+// primitives cannot read exactly (an overflowing record, a stored value that is
+// neither an integer nor NULL where one is required) is reported, never
+// approximated, so the caller can hand the statement to the general executor
+// before any output.
+
+/// Whether a borrowed scan finished or met a row only the general executor can serve.
+@derive(Copy, Eq)
+priv enum ScanOutcome { Done, Bail }
+
+/// One table leaf lent by `next_leaf`, valid until its next call.
+@derive(Copy)
+struct ScanLeaf { page: ScanPage, layout: PageLayout }
+
+/// The usable bytes of a lent leaf.
+fn ScanLeaf.view(l: ScanLeaf, p: Pager) -> [u8] from { p } fails { Error } {
+    scan_view(p, l.page)?[0..usable(p)]
+}
+
+/// One leaf cell: a local record, a rowid outside the walk's range, or a
+/// record that spills onto overflow pages.
+@derive(Copy)
+priv enum ScanCell { Row(i64, [u8]), Skip, Spilled }
+
+/// The next table leaf whose rowids may fall in the walk's range, borrowed
+/// rather than copied. Page 1's live header overlay covers only the 100-byte
+/// file header, which no b-tree parser reads.
+priv fn next_leaf(mut c: TableCursor, mut p: Pager) -> Option<ScanLeaf> needs { std.sys.Fs } fails { Error } {
+    if c.range.lo > c.range.hi { return .None }
+    let u = usable(p)
+    while (try c.pending.pop()).ok() is .Some(node) {
+        c.visit(node)?
+        let at = scan_page(mut p, PageId { raw: node.pgno })?
+        let page = scan_view(p, at)?[0..u]
+        let h = page_layout(page, page_header_off(node.pgno))?
+        if h.kind == PAGE_LEAF_TABLE { return .Some(ScanLeaf { page: at, layout: h }) }
+        c.expand(page, node, h)?
+    }
+    .None
+}
+
+/// Cell `i` of a lent leaf. Rowids must still ascend strictly across the walk.
+@inline
+fn TableCursor.local_cell(mut c: TableCursor, page: [u8], h: PageLayout, i: u64) -> ScanCell from { page } fails { Error } {
+    let cell = c.cell(page, h, i)?
+    if cell.rowid < c.range.lo || cell.rowid > c.range.hi { return .Skip }
+    if cell.local != cell.total { return .Spilled }
+    .Row(cell.rowid, page[cell.payload_off..(cell.payload_off + cell.total)])
+}
+
+/// The most leading record fields the fast paths decode into registers.
+priv const LOCAL_FIELDS: u64 = 32
+
+/// A column the fast paths read from a local record: the rowid or a leading field.
+@derive(Copy, Eq)
+enum LocalCol { Rowid, Field(u64) }
+
+/// The leading fields a read of `col` needs decoded.
+fn LocalCol.need(col: LocalCol) -> u64 {
+    match col { .Rowid => 0, .Field(i) => i + 1 }
+}
+
+/// A column the fast paths read verbatim, with its affinity: the rowid, or a
+/// stored leading field whose short records owe no DEFAULT.
+priv fn local_col(t: TableRef, ci: u32) -> Option<(LocalCol, Affinity)> {
+    if is_rowid_col(t, ci) { return if t.without_rowid { .None } else { .Some((.Rowid, .Integer)) } }
+    if ci.to_u64() >= t.cols.len { return .None }
+    let col = t.cols[ci]
+    if col.slot < 0 || col.slot.to_u64() >= LOCAL_FIELDS || !(col.dflt is .None | .Null) { return .None }
+    .Some((.Field(col.slot.to_u64()), col.affinity))
+}
+
+/// The same for a bare column or rowid expression, through alias wrappers.
+priv fn local_expr(q: Query, t: TableRef, e: ExprId) -> Option<(LocalCol, Affinity)> {
+    match q.exprs[gs_target(q, e).raw].kind {
+        .Rowid => local_col(t, ROWID_COL),
+        .Col(ci) => local_col(t, ci),
+        _ => .None,
+    }
+}
+
+/// A column value the fast paths act on unboxed: an integer, a NULL, or
+/// anything else, which only `val_from_serial` decodes exactly.
+@derive(Copy)
+priv enum LocalNum { Int(i64), Null, Other }
+
+/// The serial types and body offsets of a local record's leading fields,
+/// plus an 8-slot direct-mapped cache of proven short (`hdr_len <= 8`,
+/// `8 <= total < 128`) single-byte-serial headers. `hdr_keys[i]` stores the
+/// masked little-endian header bytes (`0` = empty, reusing `hdr_cache_key`
+/// and `hdr_cache_slot`); `hdr_offs[i]` packs field offsets `0..6` in bits
+/// `0..55` and exact payload length `total` in bits `56..63`.
+@derive(Copy)
+struct LocalFields {
+    count: u64,
+    types: [u64; 32],
+    offs: [u64; 32],
+    priv hdr_keys: [u64; 8] = [0u64; 8],
+    priv hdr_offs: [u64; 8] = [0u64; 8],
+}
+
+fn LocalFields.empty() -> LocalFields { LocalFields { count: 0, types: [0u64; 32], offs: [0u64; 32] } }
+
+/// Decode an integer field (`st` in `1..=6, 8, 9`) from `payload` using a
+/// tail-aligned 8-byte load (`fast_page_int_short`) when `payload.len() >= 8`,
+/// falling back to `page_int` for shorter payloads. Caller guarantees
+/// `off + int_width(st) <= payload.len()` (established by `LocalFields.read`).
+@inline(always) @overflow(wrap)
+priv fn local_page_int(payload: [u8], off: u64, st: u8) -> i64 {
+    let n = payload.len()
+    if n >= 8 { fast_page_int_short(payload, n, off, st) } else { page_int(payload, off, st) }
+}
+
+@cold @overflow(wrap)
+priv fn LocalFields.read_miss(mut f: LocalFields, payload: [u8], need: u64) fails { Error } {
+    let n = payload.len()
+    if n >= 1 && n <= MAX_PAGE_SIZE {
+        let h = payload[0].to_u64()
+        if h >= 1 && h < 0x80 && h <= n {
+            let (body, k, lim, ok) = (h, 0u64, std.num.min(h - 1, need), true)
+            let po = 0u64
+            while k < lim {
+                let sb = payload[1 + k]
+                if sb >= 0x80 || sb == 10 || sb == 11 { ok = false; break }
+                let w = fast_serial_len(sb)
+                if w > n - body { ok = false; break }
+                f.offs[k] = body; f.types[k] = sb.to_u64()
+                if k < 7 { po |= body << (k << 3) }
+                body += w; k += 1
+            }
+            if ok && (h - 1 > need || body == n) {
+                f.count = lim
+                if h <= 8 && n >= 8 && n < 128 {
+                    let (tbody, tk, tok) = (body, lim, true)
+                    while tk < h - 1 {
+                        let sb = payload[1 + tk]
+                        if sb >= 0x80 || sb == 10 || sb == 11 { tok = false; break }
+                        let w = fast_serial_len(sb)
+                        if w > n - tbody { tok = false; break }
+                        po |= tbody << (tk << 3)
+                        tbody += w; tk += 1
+                    }
+                    if tok && tbody == n {
+                        let key = hdr_cache_key(std.bytes.load_u64_le(payload, 0))
+                        let idx = hdr_cache_slot(key)
+                        f.hdr_keys[idx] = key
+                        f.hdr_offs[idx] = po | (n << 56)
+                    }
+                }
+                return
+            }
+        }
+    }
+    let c = SerialCursor.open(payload, n)?
+    let hdr = payload[0..c.len]
+    f.count = 0
+    while c.at < c.len && f.count < need {
+        f.offs[f.count] = c.body
+        let (serial, _) = c.field(hdr)?
+        f.types[f.count] = serial
+        f.count += 1
+    }
+    c.finish()?
+}
+
+/// Decode the first `need` (at most `LOCAL_FIELDS`) fields with the checks of
+/// `record_prefix`. A short record leaves `count` below `need`. Callers may vary
+/// `need` across calls on the same cache: only complete valid headers are
+/// cached, with all `h - 1` offsets stored.
+@inline @overflow(wrap)
+fn LocalFields.read(mut f: LocalFields, payload: [u8], need: u64) fails { Error } {
+    if need > LOCAL_FIELDS { fail Error.Corrupt }
+    let n = payload.len()
+    if n >= 8 && n < 128 {
+        let key = hdr_cache_key(std.bytes.load_u64_le(payload, 0))
+        if key != 0 {
+            let idx = hdr_cache_slot(key)
+            if f.hdr_keys[idx] == key {
+                let po = f.hdr_offs[idx]
+                if n == (po >> 56) {
+                    let lim = std.num.min((key & 0xffu64) - 1, need)
+                    let tk = key >> 8
+                    let to = po
+                    let k = 0u64
+                    while k < lim {
+                        f.types[k] = tk & 0xffu64
+                        f.offs[k] = to & 0xffu64
+                        tk >>= 8
+                        to >>= 8
+                        k += 1
+                    }
+                    f.count = lim
+                    return
+                }
+            }
+        }
+    }
+    f.read_miss(payload, need)?
+}
+
+/// `col` of the current row. A field past a short record reads NULL.
+@inline
+fn LocalFields.num(f: LocalFields, payload: [u8], rowid: i64, col: LocalCol) -> LocalNum {
+    let .Field(i) = col else { return .Int(rowid) }
+    if i >= f.count || f.types[i] == 0 { return .Null }
+    let serial = f.types[i]
+    if serial_is_int(serial) { .Int(local_page_int(payload, f.offs[i], serial.to_u8())) } else { .Other }
+}
+
+/// Whether `col` reads NULL, a stored NaN included.
+priv fn LocalFields.is_null(f: LocalFields, payload: [u8], rowid: i64, col: LocalCol) -> bool fails { Error } {
+    match f.num(payload, rowid, col) {
+        .Int(_) => false,
+        .Null => true,
+        .Other => f.val(payload, rowid, col, .None)? is .Null,
+    }
+}
+
+/// `col` exactly as `read_col` decodes it, NaN as NULL.
+fn LocalFields.val(f: LocalFields, payload: [u8], rowid: i64, col: LocalCol, affinity: Affinity) -> Val fails { Error } {
+    let .Field(i) = col else { return Val.Int(rowid) }
+    if i >= f.count { return Val.Null }
+    real_affinity(val_from_serial(payload, f.types[i], f.offs[i])?, affinity)
+}
+
+/// Own `col` of the current row into `vals`, charged as `project` charges a
+/// projected value. `data` sums the row's value bytes against `limit`.
+@inline
+fn LocalFields.own(f: LocalFields, payload: [u8], rowid: i64, col: LocalCol, affinity: Affinity, limit: u64,
+                   mut data: u64, mut bytes: u64, mut vals: Vec<OwnedVal>) fails { Error } {
+    match col {
+        .Rowid => {
+            if data > limit { fail Error.ResourceLimit }
+            charge(mut bytes, 32)?
+            vals.push(OwnedVal.Int(rowid))
+            return
+        }
+        .Field(i) => {
+            if i >= f.count || f.types[i] == 0 {
+                if data > limit { fail Error.ResourceLimit }
+                charge(mut bytes, 32)?
+                vals.push(OwnedVal.Null)
+                return
+            }
+            let serial = f.types[i]
+            if serial_is_int(serial) {
+                let iv = local_page_int(payload, f.offs[i], serial.to_u8())
+                if data > limit { fail Error.ResourceLimit }
+                charge(mut bytes, 32)?
+                vals.push(if affinity is .Real { OwnedVal.Real(iv.to_f64()) } else { OwnedVal.Int(iv) })
+                return
+            }
+        }
+    }
+    let v = f.val(payload, rowid, col, affinity)?
+    let buf = Buf { row: payload, lits: [], agg: [] }
+    let n = val_bytes(v, buf).len
+    if n > limit - data { fail Error.ResourceLimit }
+    data += n
+    charge(mut bytes, 32 + n)?
+    vals.push(owned_of(v, buf))
+}
+
+@derive(Copy, Eq)
+priv enum IntCmp { Eq, Ne, Lt, Le, Gt, Ge }
+
+priv fn int_cmp(op: u8) -> Option<IntCmp> {
+    if op == CMP_EQ { .Some(.Eq) } else if op == CMP_NE { .Some(.Ne) }
+    else if op == CMP_LT { .Some(.Lt) } else if op == CMP_LE { .Some(.Le) }
+    else if op == CMP_GT { .Some(.Gt) } else if op == CMP_GE { .Some(.Ge) } else { .None }
+}
+
+@inline
+priv fn IntCmp.holds(op: IntCmp, a: i64, b: i64) -> bool {
+    match op { .Eq => a == b, .Ne => a != b, .Lt => a < b, .Le => a <= b, .Gt => a > b, .Ge => a >= b }
+}
+
+/// A conjunct an integer register decides exactly.
+@derive(Copy)
+enum IntPred { Cmp { col: LocalCol, op: IntCmp, rhs: i64 }, IsNull(LocalCol), IsNotNull(LocalCol) }
+
+/// `col op integer` compared as numbers, or `col IS [NOT] NULL`; `.None` for
+/// any other conjunct. An integer literal compares numerically outside TEXT
+/// affinity, and a REAL column would read its integers back as REAL.
+priv fn int_pred(q: Query, t: TableRef, e: ExprId) -> Option<IntPred> {
+    match q.exprs[e.raw].kind {
+        .CmpCol(x) => {
+            let .Some(op) = int_cmp(x.op) else { return .None }
+            let .Int(rhs) = x.lit else { return .None }
+            let .Some((col, aff)) = local_col(t, x.col) else { return .None }
+            if x.aff is .Text || aff is .Text | .Real { return .None }
+            .Some(.Cmp { col, op, rhs })
+        }
+        .IsNull(x) => {
+            let .Some((col, _)) = local_expr(q, t, x.operand) else { return .None }
+            .Some(if x.negated { .IsNotNull(col) } else { .IsNull(col) })
+        }
+        _ => .None,
+    }
+}
+
+fn IntPred.col(pr: IntPred) -> LocalCol {
+    match pr { .Cmp { col, .. } => col, .IsNull(col) => col, .IsNotNull(col) => col }
+}
+
+/// The predicate on the current row, or `.None` when a comparison meets a
+/// stored value that is neither an integer nor NULL.
+@inline
+priv fn IntPred.test(pr: IntPred, f: LocalFields, payload: [u8], rowid: i64) -> Option<bool> fails { Error } {
+    match pr {
+        .Cmp { col, op, rhs } => match f.num(payload, rowid, col) {
+            .Int(v) => .Some(op.holds(v, rhs)),
+            .Null => .Some(false),
+            .Other => .None,
+        },
+        .IsNull(col) => .Some(f.is_null(payload, rowid, col)?),
+        .IsNotNull(col) => .Some(!f.is_null(payload, rowid, col)?),
+    }
+}
+
+/// Membership of a column in an integer set, decided as `eval_set` decides it.
+@derive(Copy)
+priv struct SetPred { priv col: LocalCol, priv affinity: Affinity, priv lookup: SetTest }
+
+/// A WHERE the fast paths decide on a local record: exact rowid bounds, which
+/// the walk's range enforces, integer predicates and integer-set memberships.
+struct LocalFilter { preds: Vec<IntPred> = [], sets: Vec<SetPred> = [], range: RowRange = RowRange {}, need: u64 = 0 }
+
+/// The filter `e` reduces to, or `.None` when a conjunct is none of those.
+priv fn local_filter(q: Query, t: TableRef, e: Option<ExprId>) -> Option<LocalFilter> {
+    let f = LocalFilter {}
+    let .Some(root) = e else { return .Some(f) }
+    if !f.add(q, t, root) { return .None }
+    narrow_rows(q, t, root, mut f.range)
+    .Some(f)
+}
+
+/// Exact uncoerced 64-bit integer literal (`n` or `+n`; the parser already folds
+/// uncollated `-n` for `n != i64.MIN` into `.Lit(.Int(_))`, leaving `-i64.MIN`
+/// unfolded so it falls back to the general executor).
+priv fn agg_int_lit(q: Query, e: ExprId) -> Option<i64> {
+    if !(q.facts[e.raw].aff is .None) { return .None }
+    match q.exprs[e.raw].kind {
+        .Lit(.Int(v)) => .Some(v),
+        .Positive(inner) => match q.exprs[inner.raw].kind {
+            .Lit(.Int(v)) if q.facts[inner.raw].aff is .None => .Some(v),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn LocalFilter.add(mut f: LocalFilter, q: Query, t: TableRef, e: ExprId) -> bool {
+    match q.exprs[e.raw].kind {
+        .And(a, b) => f.add(q, t, a) && f.add(q, t, b),
+        .SetTest(x) => {
+            if x.kind is .Scalar || x.id.to_u64() >= q.sets.len() || !q.sets[x.id].int_set.active { return false }
+            let .Some((col, affinity)) = local_expr(q, t, x.probe) else { return false }
+            f.need = std.num.max(f.need, col.need())
+            f.sets.push(SetPred { col, affinity, lookup: x })
+            true
+        }
+        _ => {
+            if exact_rowid_bound(q, t, e) { return true }
+            let .Some(pr) = int_pred(q, t, e) else { return false }
+            f.need = std.num.max(f.need, pr.col().need())
+            f.preds.push(pr)
+            true
+        }
+    }
+}
+
+/// Whether the current row passes every conjunct, or `.None` when a
+/// comparison meets a value only the general executor decides.
+@inline
+fn LocalFilter.test(lf: LocalFilter, q: Query, f: LocalFields, payload: [u8], rowid: i64) -> Option<bool> fails { Error } {
+    for pr in lf.preds {
+        match pr.test(f, payload, rowid)? {
+            .Some(true) => (),
+            .Some(false) => return .Some(false),
+            .None => return .None,
+        }
+    }
+    for s in lf.sets {
+        if !s.holds(q, f, payload, rowid)? { return .Some(false) }
+    }
+    .Some(true)
+}
+
+@inline
+priv fn SetPred.holds(s: SetPred, q: Query, f: LocalFields, payload: [u8], rowid: i64) -> bool fails { Error } {
+    let num = f.num(payload, rowid, s.col)
+    let v = if num is .Int(i) && !(s.affinity is .Real) { Val.Int(i) } else { f.val(payload, rowid, s.col, s.affinity)? }
+    let set = q.sets[s.lookup.id]
+    let buf = Buf { row: payload, lits: q.lits.view_of(), agg: b"" }
+    set_truth(set, s.lookup.kind, v, int_set_pos(set, v, buf)) is .Int(1)
+}
+
+/// The access path a walk of the filter's rowid range reports.
+fn LocalFilter.access(f: LocalFilter) -> Plan {
+    let r = f.range
+    if r.lo == r.hi { Plan.RowidSeek(r.lo) }
+    else if r.lo == std.i64.MIN && r.hi == std.i64.MAX { Plan.TableScan }
+    else { Plan.RowidRange(r) }
+}
+
+// ---- pre-parsed ASCII LIKE and local arithmetic for aggregate scans ------------
+
+priv const LIKE_MAX_PATTERN: u64 = 50_000
+priv const LIKE_FAST_NONE: u8 = 0
+priv const LIKE_FAST_ANY: u8 = 1
+priv const LIKE_FAST_EXACT: u8 = 2
+priv const LIKE_FAST_PREFIX: u8 = 3
+priv const LIKE_FAST_SUFFIX: u8 = 4
+priv const LIKE_FAST_CONTAINS: u8 = 5
+
+@inline
+priv fn like_byte_mask(b: u8) -> (u8, u8) {
+    let lo = std.text.ascii_lower(b)
+    (lo, if lo >= 97u8 && lo <= 122u8 { 0x20u8 } else { 0u8 })
+}
+
+/// Parse an unescaped ASCII-only, NUL-free LIKE pattern with no internal `%` or `_`.
+/// Returns `(mode, needle_off, needle_len)` within `pat`, or `.None` to keep the general path
+/// (including contains needles longer than `LIKE_FAST_CONTAINS_MAX_NEEDLE`, which may hit
+/// `pattern_step_limit` and must stay on the budgeted `eval_like` path).
+priv fn parse_like_ascii(pat: [u8]) -> Option<(u8, u16, u16)> {
+    if pat.len > LIKE_MAX_PATTERN { return .None }
+    let p0 = 0u64
+    while p0 < pat.len && pat[p0] == '%' { p0 += 1 }
+    if p0 == pat.len {
+        return .Some((if p0 > 0 { LIKE_FAST_ANY } else { LIKE_FAST_EXACT }, 0u16, 0u16))
+    }
+    let p1 = pat.len
+    while p1 > p0 && pat[p1 - 1] == '%' { p1 -= 1 }
+    let j = p0
+    while j < p1 {
+        let b = pat[j]
+        if b == 0u8 || b == '%' || b == '_' || b >= 0x80u8 { return .None }
+        j += 1
+    }
+    let nlen = p1 - p0
+    let mode = if p0 > 0 && p1 < pat.len { LIKE_FAST_CONTAINS }
+        else if p0 > 0 { LIKE_FAST_SUFFIX }
+        else if p1 < pat.len { LIKE_FAST_PREFIX }
+        else { LIKE_FAST_EXACT }
+    if mode == LIKE_FAST_CONTAINS && nlen > LIKE_FAST_CONTAINS_MAX_NEEDLE { return .None }
+    .Some((mode, p0.to_u16(), nlen.to_u16()))
+}
+
+/// Pre-parse a literal ASCII `LIKE` node at bind time without growing `ExprKind`.
+priv fn fold_like(q: Query, la: LikeArg) -> Option<LikeArg> {
+    if la.escape is .Some || la.fast_mode != LIKE_FAST_NONE { return .None }
+    let pat_node: ExprNode = q.exprs[la.pattern.raw]
+    let .Lit(.LitText { off, len }) = pat_node.kind else { return .None }
+    if (pat_node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, la.pattern) is .Some { return .None }
+    let poff = off.to_u64()
+    let plen = len.to_u64()
+    let lits = q.lits.view_of()
+    if plen > LIKE_MAX_PATTERN || poff > lits.len || plen > lits.len - poff { return .None }
+    let (mode, p0, nlen) = parse_like_ascii(lits[poff..(poff + plen)])?
+    let next = la
+    next.fast_mode = mode
+    next.fast_p0 = p0
+    next.fast_len = nlen
+    .Some(next)
+}
+
+/// Single-pass NUL-aware ASCII case-insensitive substring search.
+/// Caller guarantees `needle.len >= 1` and every byte of `needle` is in `0x01..=0x7f`.
+/// Tracking NUL bytes on the leading lane at `i` is exact because a NUL-free needle
+/// cannot span a NUL byte, so any valid match must begin strictly before the first NUL.
+@overflow(wrap)
+priv fn like_contains_ci_nul(text: [u8], needle: [u8], f: u8, f_mask: u8, l: u8, l_mask: u8) -> bool {
+    let n = needle.len
+    if text.len < n { return false }
+    if n == 1 {
+        let pos = if f_mask == 0u8 {
+            std.bytes.find_byte2(text, 0, text.len, f, 0u8)
+        } else {
+            std.bytes.find_byte3(text, 0, text.len, f, f - 32u8, 0u8)
+        }
+        return pos < text.len && text[pos] != 0u8
+    }
+    let last_off = n - 1
+    let limit = text.len - last_off
+    let mid = needle[1..last_off]
+    let i = 0u64
+    if limit >= 32 {
+        let v0 = std.simd.u8x32.splat(0u8)
+        let vf = std.simd.u8x32.splat(f)
+        let vfm = std.simd.u8x32.splat(f_mask)
+        let vl = std.simd.u8x32.splat(l)
+        let vlm = std.simd.u8x32.splat(l_mask)
+        let tail_off = limit - 32
+        loop {
+            let cur = std.simd.u8x32.load(text, i)
+            let eq0 = cur == v0
+            let hit = ((cur | vfm) == vf) & ((std.simd.u8x32.load(text, i + last_off) | vlm) == vl)
+            if (eq0 | hit).bitmask() != 0u32 {
+                let mz: u32 = eq0.bitmask()
+                let m: u32 = hit.bitmask()
+                if mz != 0u32 { m &= (mz & (0u32 - mz)) - 1u32 }
+                while m != 0u32 {
+                    let pos = i + m.trailing_zeros().to_u64()
+                    if mid.len == 0 || like_eq_ci(text, pos + 1, mid) { return true }
+                    m &= m - 1u32
+                }
+                if mz != 0u32 { return false }
+            }
+            if i == tail_off { return false }
+            i = if i + 32 <= tail_off { i + 32 } else { tail_off }
+        }
+    }
+    if limit >= 16 {
+        let v0 = std.simd.u8x16.splat(0u8)
+        let vf = std.simd.u8x16.splat(f)
+        let vfm = std.simd.u8x16.splat(f_mask)
+        let vl = std.simd.u8x16.splat(l)
+        let vlm = std.simd.u8x16.splat(l_mask)
+        let tail_off = limit - 16
+        loop {
+            let cur = std.simd.u8x16.load(text, i)
+            let eq0 = cur == v0
+            let hit = ((cur | vfm) == vf) & ((std.simd.u8x16.load(text, i + last_off) | vlm) == vl)
+            if (eq0 | hit).bitmask() != 0u32 {
+                let mz: u32 = eq0.bitmask()
+                let m: u32 = hit.bitmask()
+                if mz != 0u32 { m &= (mz & (0u32 - mz)) - 1u32 }
+                while m != 0u32 {
+                    let pos = i + m.trailing_zeros().to_u64()
+                    if mid.len == 0 || like_eq_ci(text, pos + 1, mid) { return true }
+                    m &= m - 1u32
+                }
+                if mz != 0u32 { return false }
+            }
+            if i == tail_off { return false }
+            i = tail_off
+        }
+    }
+    while i < limit {
+        let b = text[i]
+        if b == 0u8 { return false }
+        if (b | f_mask) == f && (text[i + last_off] | l_mask) == l {
+            if mid.len == 0 || like_eq_ci(text, i + 1, mid) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+@inline
+priv fn like_ascii_match_raw(raw: [u8], needle: [u8], mode: u8) -> bool {
+    if mode == LIKE_FAST_CONTAINS {
+        let (f, f_mask) = like_byte_mask(needle[0])
+        let (l, l_mask) = like_byte_mask(needle[needle.len - 1])
+        return like_contains_ci_nul(raw, needle, f, f_mask, l, l_mask)
+    }
+    if mode == LIKE_FAST_ANY { return true }
+    if mode == LIKE_FAST_PREFIX {
+        return raw.len >= needle.len && like_eq_ci(raw, 0, needle)
+    }
+    if mode == LIKE_FAST_EXACT {
+        if raw.len < needle.len { return false }
+        if needle.len > 0 && !like_eq_ci(raw, 0, needle) { return false }
+        return raw.len == needle.len || raw[needle.len] == 0u8
+    }
+    let end = std.bytes.find_byte(raw, 0, raw.len, 0u8)
+    end >= needle.len && like_eq_ci(raw, end - needle.len, needle)
+}
+
+/// A bound ASCII `LIKE` predicate evaluated directly on local record bytes.
+@derive(Copy)
+priv struct LikePred {
+    priv col: LocalCol,
+    priv affinity: Affinity,
+    priv needle_off: u32,
+    priv needle_len: u32,
+    priv mode: u8,
+    priv negated: bool,
+    priv f: u8,
+    priv f_mask: u8,
+    priv l: u8,
+    priv l_mask: u8,
+}
+
+priv fn like_pred(q: Query, t: TableRef, la: LikeArg) -> Option<LikePred> {
+    if la.escape is .Some { return .None }
+    let (col, affinity) = local_expr(q, t, la.operand)?
+    let .Lit(.LitText { off, len }) = q.exprs[la.pattern.raw].kind else { return .None }
+    let poff = off.to_u64()
+    let plen = len.to_u64()
+    let lits = q.lits.view_of()
+    if plen > LIKE_MAX_PATTERN || poff > lits.len || plen > lits.len - poff { return .None }
+    let (mode, p0, nlen) = if la.fast_mode != LIKE_FAST_NONE {
+        (la.fast_mode, la.fast_p0, la.fast_len)
+    } else {
+        parse_like_ascii(lits[poff..(poff + plen)])?
+    }
+    let start = poff + p0.to_u64()
+    let n = nlen.to_u64()
+    if p0.to_u64() > plen || n > plen - p0.to_u64() { return .None }
+    let (f, f_mask, l, l_mask) = if n > 0 {
+        let (fb, fm) = like_byte_mask(lits[start])
+        let (lb, lm) = like_byte_mask(lits[start + n - 1])
+        (fb, fm, lb, lm)
+    } else {
+        (0u8, 0u8, 0u8, 0u8)
+    }
+    .Some(LikePred {
+        col, affinity, needle_off: start.to_u32(), needle_len: n.to_u32(),
+        mode, negated: la.negated, f, f_mask, l, l_mask,
+    })
+}
+
+@inline
+priv fn LikePred.match_bytes(lp: LikePred, raw: [u8], needle: [u8]) -> bool {
+    if lp.mode == LIKE_FAST_CONTAINS {
+        return like_contains_ci_nul(raw, needle, lp.f, lp.f_mask, lp.l, lp.l_mask)
+    }
+    like_ascii_match_raw(raw, needle, lp.mode)
+}
+
+priv fn LikePred.test_num(lp: LikePred, lits: [u8], v: Val, mut scratch: std.bytes.Bytes) -> bool {
+    if lp.mode == LIKE_FAST_ANY { return !lp.negated }
+    scratch.clear()
+    let empty = lits[0..0]
+    let buf = Buf { row: empty, lits: empty, agg: empty }
+    push_val(v, buf, mut scratch)
+    let start = lp.needle_off.to_u64()
+    let needle = lits[start..(start + lp.needle_len.to_u64())]
+    lp.match_bytes(scratch.view_of(), needle) != lp.negated
+}
+
+@inline(always)
+priv fn LikePred.test(lp: LikePred, lits: [u8], f: LocalFields, payload: [u8], rowid: i64, mut scratch: std.bytes.Bytes) -> bool fails { Error } {
+    let .Field(i) = lp.col else { return lp.test_num(lits, Val.Int(rowid), mut scratch) }
+    if i >= f.count { return false }
+    let serial = f.types[i]
+    if serial == 0 { return false }
+    if serial >= 12 {
+        let off = f.offs[i]
+        let width = (serial - 12) >> 1
+        let start = lp.needle_off.to_u64()
+        let needle = lits[start..(start + lp.needle_len.to_u64())]
+        return lp.match_bytes(payload[off..(off + width)], needle) != lp.negated
+    }
+    if lp.mode == LIKE_FAST_ANY && serial != 7 { return !lp.negated }
+    let v = real_affinity(val_from_serial(payload, serial, f.offs[i])?, lp.affinity)
+    if v is .Null { return false }
+    lp.test_num(lits, v, mut scratch)
+}
+
+@derive(Copy, Eq)
+priv enum ArithOp { Add, Sub, Mul }
+
+priv fn arith_op(op: u8) -> Option<ArithOp> {
+    if op == OP_ADD { .Some(.Add) } else if op == OP_SUB { .Some(.Sub) } else if op == OP_MUL { .Some(.Mul) } else { .None }
+}
+
+@inline
+priv fn arith_op_code(op: ArithOp) -> u8 {
+    match op { .Add => OP_ADD, .Sub => OP_SUB, .Mul => OP_MUL }
+}
+
+@inline
+priv fn int_cmp_op(op: IntCmp) -> u8 {
+    match op { .Eq => CMP_EQ, .Ne => CMP_NE, .Lt => CMP_LT, .Le => CMP_LE, .Gt => CMP_GT, .Ge => CMP_GE }
+}
+
+@inline
+priv fn apply_arith_i64(op: ArithOp, a: i64, b: i64) -> Option<i64> {
+    match op { .Add => add_i(a, b), .Sub => sub_i(a, b), .Mul => mul_i(a, b) }
+}
+
+priv const LEAF_LIT: i8 = -2
+priv const LEAF_ROWID: i8 = -1
+
+/// Compact 16-byte arithmetic operand: `slot >= 0` is a record field, `-1` is rowid, `-2` is `lit`.
+@derive(Copy)
+priv struct ArithLeaf { priv lit: i64 = 0, priv slot: i8 = LEAF_LIT, priv real: bool = false }
+
+priv fn leaf_from_col(col: LocalCol, aff: Affinity) -> ArithLeaf {
+    match col {
+        .Rowid => ArithLeaf { slot: LEAF_ROWID },
+        .Field(i) => ArithLeaf { slot: i.to_i8(), real: aff is .Real },
+    }
+}
+
+priv fn arith_leaf(q: Query, t: TableRef, e: ExprId) -> Option<(ArithLeaf, u64)> {
+    let target = gs_target(q, e)
+    match q.exprs[target.raw].kind {
+        .Lit(.Int(v)) => .Some((ArithLeaf { lit: v, slot: LEAF_LIT }, 0u64)),
+        .Rowid => {
+            let (col, aff) = local_col(t, ROWID_COL)?
+            .Some((leaf_from_col(col, aff), col.need()))
+        }
+        .Col(ci) => {
+            let (col, aff) = local_col(t, ci)?
+            .Some((leaf_from_col(col, aff), col.need()))
+        }
+        _ => .None,
+    }
+}
+
+@inline
+priv fn ArithLeaf.eval_int(leaf: ArithLeaf, f: LocalFields, payload: [u8], rowid: i64) -> LocalNum {
+    if leaf.slot == LEAF_LIT { return .Int(leaf.lit) }
+    if leaf.slot == LEAF_ROWID { return .Int(rowid) }
+    let i = leaf.slot.to_u64()
+    if i >= f.count || f.types[i] == 0 { return .Null }
+    if leaf.real { return .Other }
+    let serial = f.types[i]
+    if serial_is_int(serial) { .Int(page_int(payload, f.offs[i], serial.to_u8())) } else { .Other }
+}
+
+@inline
+priv fn ArithLeaf.eval_val(leaf: ArithLeaf, f: LocalFields, payload: [u8], rowid: i64) -> Val fails { Error } {
+    if leaf.slot == LEAF_LIT { return Val.Int(leaf.lit) }
+    if leaf.slot == LEAF_ROWID { return Val.Int(rowid) }
+    let i = leaf.slot.to_u64()
+    if i >= f.count { return Val.Null }
+    real_affinity(val_from_serial(payload, f.types[i], f.offs[i])?, if leaf.real { .Real } else { .None })
+}
+
+/// One or two chained `+`/`-`/`*` operations over local columns and integer literals (56 bytes).
+@derive(Copy)
+struct LocalArith {
+    a: ArithLeaf,
+    b: ArithLeaf,
+    c: ArithLeaf = ArithLeaf {},
+    op1: ArithOp,
+    op2: Option<ArithOp> = .None,
+    c_left: bool = false,
+}
+
+priv fn local_arith_bin(q: Query, t: TableRef, e: ExprId) -> Option<(ArithLeaf, ArithOp, ArithLeaf, u64)> {
+    let .Bin(bn) = q.exprs[gs_target(q, e).raw].kind else { return .None }
+    let op = arith_op(bn.op)?
+    let (a, na) = arith_leaf(q, t, bn.lhs)?
+    let (b, nb) = arith_leaf(q, t, bn.rhs)?
+    .Some((a, op, b, std.num.max(na, nb)))
+}
+
+priv fn local_arith(q: Query, t: TableRef, e: ExprId) -> Option<(LocalArith, u64)> {
+    let target = gs_target(q, e)
+    let .Bin(bn) = q.exprs[target.raw].kind else { return .None }
+    let op = arith_op(bn.op)?
+    if arith_leaf(q, t, bn.lhs) is .Some((a, na)) {
+        if arith_leaf(q, t, bn.rhs) is .Some((b, nb)) {
+            return .Some((LocalArith { a, op1: op, b }, std.num.max(na, nb)))
+        }
+        if local_arith_bin(q, t, bn.rhs) is .Some((x, op1, y, nxy)) {
+            return .Some((LocalArith { a: x, op1, b: y, op2: .Some(op), c: a, c_left: true }, std.num.max(na, nxy)))
+        }
+        return .None
+    }
+    if arith_leaf(q, t, bn.rhs) is .Some((c, nc)) {
+        if local_arith_bin(q, t, bn.lhs) is .Some((x, op1, y, nxy)) {
+            return .Some((LocalArith { a: x, op1, b: y, op2: .Some(op), c, c_left: false }, std.num.max(nc, nxy)))
+        }
+    }
+    .None
+}
+
+@inline
+fn LocalArith.eval_int(la: LocalArith, f: LocalFields, payload: [u8], rowid: i64) -> LocalNum {
+    let va = match la.a.eval_int(f, payload, rowid) {
+        .Int(v) => v,
+        .Null => return .Null,
+        .Other => return .Other,
+    }
+    let vb = match la.b.eval_int(f, payload, rowid) {
+        .Int(v) => v,
+        .Null => return .Null,
+        .Other => return .Other,
+    }
+    let .Some(r1) = apply_arith_i64(la.op1, va, vb) else { return .Other }
+    let .Some(op2) = la.op2 else { return .Int(r1) }
+    let vc = match la.c.eval_int(f, payload, rowid) {
+        .Int(v) => v,
+        .Null => return .Null,
+        .Other => return .Other,
+    }
+    let res = if la.c_left { apply_arith_i64(op2, vc, r1) } else { apply_arith_i64(op2, r1, vc) }
+    match res { .Some(r2) => .Int(r2), .None => .Other }
+}
+
+@inline
+fn LocalArith.eval_val(la: LocalArith, f: LocalFields, payload: [u8], rowid: i64, buf: Buf) -> Val fails { Error } {
+    let va = la.a.eval_val(f, payload, rowid)?
+    let vb = la.b.eval_val(f, payload, rowid)?
+    let r1 = arith(arith_op_code(la.op1), va, vb, buf)
+    let .Some(op2) = la.op2 else { return r1 }
+    let vc = la.c.eval_val(f, payload, rowid)?
+    if la.c_left { arith(arith_op_code(op2), vc, r1, buf) } else { arith(arith_op_code(op2), r1, vc, buf) }
+}
+
+@derive(Copy)
+priv struct ArithPred { priv expr: u32, priv op: IntCmp, priv rhs: i64 }
+
+priv fn arith_pred(q: Query, t: TableRef, e: ExprId) -> Option<(LocalArith, IntCmp, i64, u64)> {
+    let .Bin(bn) = q.exprs[e.raw].kind else { return .None }
+    let _ = int_cmp(bn.op)?
+    let (eid, lit_id, raw_op) = if q.exprs[bn.rhs.raw].kind is .Lit(.Int(_)) {
+        (bn.lhs, bn.rhs, bn.op)
+    } else if q.exprs[bn.lhs.raw].kind is .Lit(.Int(_)) {
+        (bn.rhs, bn.lhs, flip_cmp(bn.op))
+    } else {
+        return .None
+    }
+    let .Lit(.Int(rhs)) = q.exprs[lit_id.raw].kind else { return .None }
+    if !(q.facts[lit_id.raw].aff is .None) || !(q.facts[eid.raw].aff is .None) { return .None }
+    let op = int_cmp(raw_op)?
+    let (expr, need) = local_arith(q, t, eid)?
+    .Some((expr, op, rhs, need))
+}
+
+@inline
+priv fn ArithPred.test(pr: ArithPred, la: LocalArith, q: Query, f: LocalFields, payload: [u8], rowid: i64) -> bool fails { Error } {
+    match la.eval_int(f, payload, rowid) {
+        .Int(v) => pr.op.holds(v, pr.rhs),
+        .Null => false,
+        .Other => {
+            let buf = Buf { row: payload, lits: q.lits.view_of(), agg: b"" }
+            let v = la.eval_val(f, payload, rowid, buf)?
+            cmp_result(int_cmp_op(pr.op), compare(v, .None, Val.Int(pr.rhs), .None, .Binary, buf)) is .Int(1)
+        }
+    }
+}
+
+/// Filter used exclusively by `fast_agg`, extending `LocalFilter` with pre-parsed
+/// ASCII `LIKE` predicates, non-negated integer-literal `BETWEEN` predicates, and
+/// simple arithmetic comparisons without changing the `LocalFilter` contract relied
+/// on by `fast_dml` and `fast_topk`.
+struct AggFilter {
+    base: LocalFilter = LocalFilter {},
+    likes: Vec<LikePred> = [],
+    arith: Vec<ArithPred> = [],
+    arith_exprs: Vec<LocalArith> = [],
+    need: u64 = 0,
+    active: bool = false,
+}
+
+/// Minimum leading-field decode width required by `q` for local fast-path scans,
+/// or `.None` when `q` contains window syntax (including unreferenced `WINDOW`
+/// clauses) or requires more than `LOCAL_FIELDS` columns.
+@inline
+priv fn fast_scan_need(q: Query) -> Option<u64> {
+    if has_win_syntax(q) { return .None }
+    let need = std.num.max(q.need, q.need_cmp)
+    if need > LOCAL_FIELDS { return .None }
+    .Some(need)
+}
+
+priv fn agg_filter(q: Query, t: TableRef, e: Option<ExprId>) -> Option<AggFilter> {
+    let .Some(q_need) = fast_scan_need(q) else { return .None }
+    let f = AggFilter { need: q_need }
+    let .Some(root) = e else { return .Some(f) }
+    let has_between = false
+    if !f.add(q, t, root, mut has_between) { return .None }
+    narrow_rows(q, t, root, mut f.base.range)
+    // Conservatively restrict non-rowid `BETWEEN` to unbounded, ungrouped,
+    // sample-free scans (matching the pinned `agg_filter` contract in
+    // `pkg/bsqlite/index_scan_perf_tests.blood`). Note `fast_agg` in
+    // `fast_scan/agg.blood` already routes singleton rowid ranges via
+    // `seek_cell` and replaces retained `sample_minmax` winners on updates;
+    // lifting this restriction requires parity coverage across grouped/bounded
+    // non-rowid `BETWEEN` shapes.
+    if has_between && (q.group_by.len() != 0 || q.needs_sample || f.base.range.lo != std.i64.MIN || f.base.range.hi != std.i64.MAX) {
+        return .None
+    }
+    f.active = f.base.preds.len() > 0 || f.base.sets.len() > 0 || f.likes.len() > 0 || f.arith.len() > 0
+    .Some(f)
+}
+
+priv fn AggFilter.add(mut f: AggFilter, q: Query, t: TableRef, e: ExprId, mut has_between: bool) -> bool {
+    match q.exprs[e.raw].kind {
+        .And(a, b) => f.add(q, t, a, mut has_between) && f.add(q, t, b, mut has_between),
+        .Between(x) if !x.negated => {
+            if exact_rowid_bound(q, t, e) { return true }
+            let .Some((col, aff)) = local_expr(q, t, x.operand) else { return false }
+            let op_aff = q.facts[x.operand.raw].aff
+            if aff is .Text | .Real || op_aff is .Text | .Real { return false }
+            let .Some(lo) = agg_int_lit(q, x.lo) else { return false }
+            let .Some(hi) = agg_int_lit(q, x.hi) else { return false }
+            f.base.need = std.num.max(f.base.need, col.need())
+            f.need = std.num.max(f.need, col.need())
+            f.base.preds.push(.Cmp { col, op: .Ge, rhs: lo })
+            f.base.preds.push(.Cmp { col, op: .Le, rhs: hi })
+            has_between = true
+            true
+        }
+        .Like(la) => {
+            let .Some(lp) = like_pred(q, t, la) else { return false }
+            f.need = std.num.max(f.need, lp.col.need())
+            f.likes.push(lp)
+            true
+        }
+        _ => {
+            if arith_pred(q, t, e) is .Some((la, op, rhs, aneed)) {
+                let idx = f.arith_exprs.len().to_u32()
+                f.arith_exprs.push(la)
+                f.arith.push(ArithPred { expr: idx, op, rhs })
+                f.need = std.num.max(f.need, aneed)
+                return true
+            }
+            if !f.base.add(q, t, e) { return false }
+            f.need = std.num.max(f.need, f.base.need)
+            true
+        }
+    }
+}
+
+@inline
+fn AggFilter.test(af: AggFilter, q: Query, f: LocalFields, payload: [u8], rowid: i64, mut scratch: std.bytes.Bytes) -> Option<bool> fails { Error } {
+    if !af.active { return .Some(true) }
+    if af.base.preds.len() > 0 || af.base.sets.len() > 0 {
+        match af.base.test(q, f, payload, rowid)? {
+            .Some(true) => (),
+            .Some(false) => return .Some(false),
+            .None => return .None,
+        }
+    }
+    for ap in af.arith {
+        if !ap.test(af.arith_exprs[ap.expr], q, f, payload, rowid)? { return .Some(false) }
+    }
+    if af.likes.len() > 0 {
+        let lits = q.lits.view_of()
+        for lp in af.likes {
+            if !lp.test(lits, f, payload, rowid, mut scratch)? { return .Some(false) }
+        }
+    }
+    .Some(true)
+}

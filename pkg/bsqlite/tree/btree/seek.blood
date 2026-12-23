@@ -1,0 +1,823 @@
+/// `bsqlite` B-tree seek verification, level traversal, and `seek_cell`.
+namespace bsqlite;
+
+@cold
+priv fn verify_seek_page_slow(page: [u8], id: PageId, g: Geometry, mut tmp: LayoutScratch) -> SeekLayout fails { Error } {
+    verify_seek_page_slow_local(page, id, g, mut tmp)?.0
+}
+
+@cold
+priv fn verify_seek_page_slow_local(page: [u8], id: PageId, g: Geometry, mut tmp: LayoutScratch) -> (SeekLayout, bool) fails { Error } {
+    // Root status only affects empty pages. Check that again on every descent.
+    let spec = TreeSpec {
+        id: TreeId { raw: 0 }, root: id, kind: .Schema, slots: [], order: [], unique: .None,
+    }
+    let pass = begin_layout(page, id, g, spec, mut tmp)?
+    let bytes = page[0..g.usable]
+    let low = 0i64
+    let high = 0i64
+    let local = LocalLeaf { rowid: 0, body: 0, total: 0 }
+    // A read checks every owned extent. Exact accounting of unused space
+    // is a writer admission invariant; a branch may have unclaimed slack.
+    let is_branch = pass.node.kind is .TableBranch
+    let all_local = !is_branch
+    let lock_pg = lock_page(g).to_u32()
+    let u = g.usable
+    while pass.next < pass.node.count.to_u64() {
+        let key = if is_branch {
+            let off = std.bytes.load_u16_be(bytes, pass.node.first.to_u64() + 2 * pass.next).to_u64()
+            if off < pass.node.content.to_u64() || off + 5 > u { fail Error.Corrupt }
+            let ch = std.bytes.load_u32_be(bytes, off)
+            if ch <= 1u32 || ch == id.raw || ch == lock_pg || ch.to_u64() > MAX_DB_PAGES { fail Error.Corrupt }
+            let (rk, end) = page_varint(bytes, off + 4)
+            if end == 0 || end > u || end - off > pass.remaining { fail Error.Corrupt }
+            layout_claim(mut tmp, mut pass, off, end, u)?
+            pass.next += 1
+            pass.remaining -= end - off
+            rk.to_i64()
+        } else if layout_local(bytes, mut tmp, mut pass, mut local)? {
+            local.rowid
+        } else {
+            all_local = false
+            let .Some((cell, _)) = layout_next(bytes, id, g, mut tmp, mut pass)? else { fail Error.Corrupt }
+            let .Some(k) = cell.rowid else { fail Error.Corrupt }
+            k
+        }
+        if pass.next == 1 { low = key }
+        else if key <= high { fail Error.Corrupt }
+        high = key
+    }
+    let n = pass.node
+    if n.kind is .TableLeaf && pass.remaining != 0 { fail Error.Corrupt }
+    let header = PageLayout {
+        kind: bytes[page_header_off(id.raw)], first: n.first.to_u64(),
+        count: n.count.to_u64(), content: n.content.to_u64(),
+    }
+    (SeekLayout { header, low, high }, all_local)
+}
+
+priv fn verify_seek_page(page: [u8], id: PageId, g: Geometry, mut tmp: LayoutScratch) -> SeekLayout fails { Error } {
+    verify_seek_page_local(page, id, g, mut tmp)?.0
+}
+
+priv fn verify_seek_page_local(page: [u8], id: PageId, g: Geometry, mut tmp: LayoutScratch) -> (SeekLayout, bool) fails { Error } {
+    if verify_seek_table_fast(page, id, g) is .Some(fast) {
+        // `verify_seek_leaf_fast` only accepts wholly local cells (`1 <= total <= u - 35`).
+        return (fast, fast.header.kind == PAGE_LEAF_TABLE)
+    }
+    verify_seek_page_slow_local(page, id, g, mut tmp)?
+}
+
+@inline(always)
+priv fn proven_cell_key(page: [u8], kind: u8, first: u64, content: u64, slot: u64) -> i64 fails { Error } {
+    let ptr = first.wrapping_add(slot << 1)
+    let plen = page.len
+    let off = if plen >= 2 && ptr <= plen - 2 {
+        std.bytes.load_u16_be(page, ptr).to_u64()
+    } else {
+        fail Error.Corrupt
+    }
+    if off < content || off >= plen { fail Error.Corrupt }
+    if kind == PAGE_LEAF_TABLE {
+        let (_, key_at) = page_varint(page, off)
+        if key_at == 0 { fail Error.Corrupt }
+        let (key, body) = page_varint(page, key_at)
+        if body == 0 { fail Error.Corrupt }
+        key.to_i64()
+    } else {
+        if plen - off < 4 { fail Error.Corrupt }
+        let (key, end) = page_varint(page, off.wrapping_add(4))
+        if end == 0 { fail Error.Corrupt }
+        key.to_i64()
+    }
+}
+
+/// Reconstruct `SeekLayout` from a page certified in the active proven bitmap:
+/// parses only the header and the first and last cell rowids.
+priv fn read_proven_seek_layout(page: [u8], id: PageId, g: Geometry) -> SeekLayout fails { Error } {
+    let _ = page_id(g, id.raw.to_u64(), MAX_DB_PAGES)?
+    let u = g.usable
+    if u > page.len { fail Error.Corrupt }
+    let bytes = page[0..u]
+    let hdr = page_header_off(id.raw)
+    if !span_ok(bytes, hdr, 8) { fail Error.Corrupt }
+    let kind = bytes[hdr]
+    if kind != PAGE_LEAF_TABLE && kind != PAGE_INTERIOR_TABLE { fail Error.Corrupt }
+    let hdr_len = if kind == PAGE_INTERIOR_TABLE { 12u64 } else { 8u64 }
+    if !span_ok(bytes, hdr, hdr_len) { fail Error.Corrupt }
+    let first = hdr + hdr_len
+    let count = std.bytes.load_u16_be(bytes, hdr + 3).to_u64()
+    let start = std.bytes.load_u16_be(bytes, hdr + 5).to_u64()
+    let content = if start == 0 {
+        if u != MAX_PAGE_SIZE { fail Error.Corrupt }
+        MAX_PAGE_SIZE
+    } else { start }
+    if content > u || first > content || count * 2 > content - first || count * 4 > u - content {
+        fail Error.Corrupt
+    }
+    if count == 0 {
+        if kind == PAGE_INTERIOR_TABLE && id.raw != 1 { fail Error.Corrupt }
+        return SeekLayout { header: PageLayout { kind, first, count, content }, low: 0, high: 0 }
+    }
+    let low = proven_cell_key(bytes, kind, first, content, 0)?
+    let high = if count == 1 { low } else { proven_cell_key(bytes, kind, first, content, count - 1)? }
+    if count > 1 && high <= low { fail Error.Corrupt }
+    SeekLayout { header: PageLayout { kind, first, count, content }, low, high }
+}
+
+priv fn verify_and_remember_seek(mut pool: BufferPool, t: Ticket) -> (SeekLayout, bool) fails { Error } {
+    let page = pool.slabs[t.slot.raw].view_range(0, pool.geometry.usable)
+    let (fresh, all_local) = verify_seek_page_local(page, t.tag.page, pool.geometry, mut pool.scratch)?
+    remember_layout(mut pool, t.tag, fresh)
+    (fresh, all_local)
+}
+
+// A committed tag names immutable bytes, so its first full proof also
+// serves every later reload of that tag. A private frame proves itself.
+@cold
+priv fn cache_seek_layout(mut pool: BufferPool, t: Ticket) -> SeekLayout fails { Error } {
+    require_current(pool, t)?
+    let .Some(frame) = pool.frames[t.slot.raw] else { fail Error.Corrupt }
+    let (layout, all_local) = if proven_page(pool, t.tag) {
+        let page = pool.slabs[t.slot.raw].view_range(0, pool.geometry.usable)
+        (read_proven_seek_layout(page, t.tag.page, pool.geometry)?, false)
+    } else {
+        match proven_layout(pool, t.tag) {
+            .Some(known) => (known, false)
+            .None => verify_and_remember_seek(mut pool, t)?
+        }
+    }
+    let f = frame
+    f.layout = .Table(t.content, layout)
+    f.layout_local = all_local
+    pool.frames[t.slot.raw] = .Some(f)
+    layout
+}
+
+/// Cached table seek layout for `t` when already verified for its current
+/// contents; returns `.None` without running `verify_seek_page`.
+@inline(always)
+priv fn cached_seek_layout(pool: BufferPool, t: Ticket) -> Option<SeekLayout> {
+    if t.slot.raw.to_u64() >= pool.frames.len() { return .None }
+    let .Some(f) = pool.frames[t.slot.raw] else { return .None }
+    if f.tag != t.tag || f.incarnation != t.incarnation { return .None }
+    if f.layout is .Table(epoch, layout) && epoch == t.content { return .Some(layout) }
+    .None
+}
+
+@inline(always)
+priv fn seek_layout(mut pool: BufferPool, t: Ticket) -> SeekLayout fails { Error } {
+    if cached_seek_layout(pool, t) is .Some(layout) { return layout }
+    cache_seek_layout(mut pool, t)?
+}
+
+/// Fast scalar check for a dense leaf (caller guarantees `count > 0` and
+/// `low <= target <= high`) with 1-byte payload length and 1..3-byte rowid
+/// varint. Returns `(body << 32) | len` (nonzero since `len != 0`), or `0` to
+/// delegate to `leaf_hit`.
+@inline(always) @overflow(wrap)
+priv fn leaf_dense_span(page: [u8], first: u64, count: u64, content: u64, low: i64, high: i64, target: i64) -> u64 {
+    let u = page.len()
+    if high.to_u64() - low.to_u64() == count - 1u64 && u >= 162u64 && u <= MAX_PAGE_SIZE &&
+       count <= MAX_PAGE_SIZE && first <= content && content <= u && (count << 1u64) <= content - first {
+        let i = target.to_u64() - low.to_u64()
+        let off = std.bytes.load_u16_be(page, first + (i << 1u64)).to_u64()
+        if off >= content && off <= u - 4u64 {
+            let wb = std.bytes.load_u32_be(page, off)
+            if wb - 0x0100_0000u32 < 0x7f00_0000u32 && (wb & 0x0080_8080u32) != 0x0080_8080u32 {
+                let b0 = (wb >> 24u32).to_u64()
+                let c1 = (wb >> 23u32) & 1u32
+                let c2 = c1 & ((wb >> 15u32) & 1u32)
+                let body = off + 2u64 + (c1 + c2).to_u64()
+                if b0 <= u - body { return (body << 32u64) | b0 }
+            }
+        }
+    }
+    0u64
+}
+
+@inline @overflow(wrap)
+priv fn leaf_hit(page: [u8], s: SeekLayout, target: i64) -> Option<TableCell> fails { Error } {
+    let h = s.header
+    if h.count == 0u64 || target < s.low || target > s.high { return .None }
+    if s.high.to_u64() - s.low.to_u64() == h.count - 1u64 {
+        return .Some(table_leaf_cell(page, h.cell(page, target.to_u64() - s.low.to_u64())?, page.len)?)
+    }
+    let first = h.first
+    let content = h.content
+    let hi = h.count
+    let plen = page.len
+    if content > plen || hi > MAX_PAGE_SIZE || first > content || (hi << 1u64) > content - first { fail Error.Corrupt }
+    let lim4 = if plen >= 4u64 { plen - 4u64 } else { 0u64 }
+    let lo = 0u64
+    while lo < hi {
+        let mid = (lo + hi) >> 1u64
+        let off = std.bytes.load_u16_be(page, first + (mid << 1u64)).to_u64()
+        if off < content || off >= plen { fail Error.Corrupt }
+        let (total, body, rowid) = (0u64, 0u64, 0i64)
+        if off <= lim4 && plen >= 4u64 {
+            let wb = std.bytes.load_u32_be(page, off)
+            if (wb & 0x8000_0000u32) == 0u32 && (wb & 0x0080_8080u32) != 0x0080_8080u32 {
+                total = (wb >> 24u32).to_u64()
+                if (wb & 0x0080_8080u32) == 0x0080_8000u32 { rowid = decode_be_varint3(wb & 0x00ff_ffffu32); body = off + 4u64 }
+                else if (wb & 0x0080_8000u32) == 0x0080_0000u32 { rowid = decode_be_varint2((wb >> 8u32) & 0xffffu32); body = off + 3u64 }
+                else { rowid = ((wb >> 16u32) & 0x7fu32).to_u64().to_i64(); body = off + 2u64 }
+            }
+        }
+        if body == 0u64 {
+            let (tv, at) = page_varint(page, off)
+            if at == 0u64 { fail Error.Truncated }
+            let (kv, bv) = page_varint(page, at)
+            if bv == 0u64 { fail Error.Truncated }
+            total = tv; rowid = kv.to_i64(); body = bv
+        }
+        if rowid == target {
+            if total != 0u64 && total < 128u64 && plen >= 162u64 && total <= plen - body {
+                return .Some(TableCell { rowid, payload_off: body, total, local: total })
+            }
+            let local = local_extent(page, body, total, plen, .Table)?
+            return .Some(TableCell { rowid, payload_off: body, total, local })
+        }
+        if rowid < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+// A read-only descent in a plain main snapshot has one origin for every
+// in-range page. All other snapshots, faults and bad coordinates go through
+// fetch, including WAL frontiers, recovery and private writer versions.
+@inline
+priv fn main_seek_limit(p: Pager) -> u64 {
+    if !(p.phase is .Snapshot) || p.edits.live is .Some || p.edits.heads.count != 0 { return 0 }
+    match p.snap.base {
+        .Main => ()
+        .Wal(w) => { if w.committed.frames != 0 { return 0 } }
+        _ => return 0
+    }
+    let g = p.pool.geometry
+    if !valid_geometry(g) { return 0 }
+    std.num.min(extent_pages(p.snap.head), p.snap.main_bytes >> g.size.trailing_zeros())
+}
+
+/// A landing frame and whether it was already resident. A fill has already
+/// warmed its frame, so only a hit is touched again, once, by its page kind.
+@inline
+priv fn seek_frame(mut p: Pager, pgno: u32, limit: u64) -> (Ticket, bool) needs { std.sys.Fs } fails { Error } {
+    let id = PageId { raw: pgno }
+    if pgno != 0 && pgno.to_u64() <= limit && pgno != 0xffff_ffff && !is_lock_page(p.pool.geometry, pgno.to_u64()) {
+        let tag = Tag { page: id, version: .Main(p.snap.main_epoch) }
+        count_request(mut p)?
+        if resident(p.pool, tag) is .Some(t) { return (t, true) }
+        // The limit already proves what resolve would: this page's only
+        // origin is the main file at the snapshot's epoch.
+        return (fill_resolved(mut p, tag, .Current, .Seek)?, false)
+    }
+    if p.phase is .Poisoned { fail Error.Io }
+    let tag = resolve_tag(mut p, id, .Current)?
+    count_request(mut p)?
+    if resident(p.pool, tag) is .Some(t) { return (t, true) }
+    (fill_resolved(mut p, tag, .Current, .Seek)?, false)
+}
+
+@inline
+priv fn count_request(mut p: Pager) fails { Error } {
+    if p.requests == std.u64.MAX { fail Error.ResourceLimit }
+    p.requests += 1
+}
+
+/// A resident main-file page inside the plain snapshot's limit, without a read.
+@inline
+priv fn main_resident(p: Pager, pgno: u32, limit: u64) -> Option<Ticket> {
+    if pgno == 0 || pgno.to_u64() > limit || pgno == 0xffff_ffff || is_lock_page(p.pool.geometry, pgno.to_u64()) { return .None }
+    resident(p.pool, Tag { page: PageId { raw: pgno }, version: .Main(p.snap.main_epoch) })
+}
+
+@inline(always) @overflow(wrap)
+priv fn interior_key_word(w: u32) -> i64 {
+    if (w & 0x8080_8000u32) == 0x8080_0000u32 { return decode_be_varint3(w >> 8u32) }
+    if (w & 0x8080_0000u32) == 0x8000_0000u32 { return decode_be_varint2(w >> 16u32) }
+    if (w & 0x8000_0000u32) == 0u32 { return (w >> 24u32).to_u64().to_i64() }
+    if (w & 0x0000_0080u32) == 0u32 {
+        return ((((w >> 24u32) & 0x7fu32) << 21u32) | (((w >> 16u32) & 0x7fu32) << 14u32) |
+                (((w >> 8u32) & 0x7fu32) << 7u32) | (w & 0x7fu32)).to_u64().to_i64()
+    }
+    -1i64
+}
+
+@inline(always) @overflow(wrap)
+priv fn interior_key_short(page: [u8], at: u64, u: u64) -> i64 {
+    if u < 8u64 || u > page.len() || at > u - 8u64 { return -1i64 }
+    interior_key_word(std.bytes.load_u32_be(page, at + 4u64))
+}
+
+// Use interpolation only as a hint. Both neighbouring separators must confirm
+// the child; unevenly spaced keys narrow into binary search. Returns `>= 2`
+// (updating `bounds`), `0` (fallback, `bounds` untouched), or `1` (`Corrupt`).
+@overflow(wrap)
+priv fn table_child_fast(page: [u8], hpack: u64, low: i64, high: i64, target: i64, mut bounds: RowRange) -> u32 {
+    let (first, count, content, u) = (hpack & 0xffffu64, (hpack >> 16u64) & 0xffffu64, hpack >> 32u64, page.len())
+    if first < 12u64 || u < 16u64 || content > u || first > content || (count << 1u64) > content - first { return 0u32 }
+    let (b_lo, b_hi) = (bounds.lo, bounds.hi)
+    if count == 0u64 || target > high {
+        let ch = std.bytes.load_u32_be(page, first - 4u64)
+        if ch < 2u32 { return 0u32 }
+        if count != 0u64 && high >= b_lo { bounds.lo = high.wrapping_add(1) }
+        return ch
+    }
+    if target <= low {
+        let off = std.bytes.load_u16_be(page, first).to_u64()
+        if off < content || off > u - 4u64 { return 1u32 }
+        let ch = std.bytes.load_u32_be(page, off)
+        if ch < 2u32 { return 0u32 }
+        if low < b_hi { bounds.hi = low }
+        return ch
+    }
+    let width = high.to_u64() - low.to_u64()
+    if low >= b_lo { b_lo = low.wrapping_add(1) }
+    let (lo, hi, u8) = (1u64, count, u - 8u64)
+    if count >= 2u64 && width - 1u64 <= 0xffff_fffeu64 {
+        let i = 1u64 + (target.to_u64() - low.to_u64() - 1u64) * (count - 1u64) / width
+        let pair = std.bytes.load_u32_be(page, first + ((i - 1u64) << 1u64))
+        let at = (pair & 0xffffu32).to_u64()
+        if at < content { return 1u32 }
+        if at > u8 { return 0u32 }
+        let qr = std.bytes.load_u64_be(page, at)
+        let right = interior_key_word(qr.to_u32())
+        if right < 0i64 { return 0u32 }
+        if right >= target {
+            if right < b_hi { b_hi = right }
+            let left_at = (pair >> 16u32).to_u64()
+            if left_at < content { return 1u32 }
+            if left_at > u8 { return 0u32 }
+            let ql = std.bytes.load_u64_be(page, left_at)
+            let left = interior_key_word(ql.to_u32())
+            if left < 0i64 { return 0u32 }
+            if left < target {
+                let ch = (qr >> 32u64).to_u32()
+                if ch < 2u32 { return 0u32 }
+                if left >= b_lo { b_lo = left.wrapping_add(1) }
+                bounds.lo = b_lo; bounds.hi = b_hi; return ch
+            }
+            if left < b_hi { b_hi = left }
+            hi = i - 1u64
+            if hi > 1u64 {
+                let prev_at = std.bytes.load_u16_be(page, first + ((hi - 1u64) << 1u64)).to_u64()
+                if prev_at < content { return 1u32 }
+                if prev_at > u8 { return 0u32 }
+                let prev = interior_key_word(std.bytes.load_u32_be(page, prev_at + 4u64))
+                if prev < 0i64 { return 0u32 }
+                if prev < target {
+                    let ch = (ql >> 32u64).to_u32()
+                    if ch < 2u32 { return 0u32 }
+                    if prev >= b_lo { b_lo = prev.wrapping_add(1) }
+                    bounds.lo = b_lo; bounds.hi = b_hi; return ch
+                }
+                if prev < b_hi { b_hi = prev }
+                hi -= 1u64
+            }
+        } else {
+            if right >= b_lo { b_lo = right.wrapping_add(1) }
+            lo = i + 1u64
+            if lo < hi {
+                let nxt_at = std.bytes.load_u16_be(page, first + (lo << 1u64)).to_u64()
+                if nxt_at < content { return 1u32 }
+                if nxt_at > u8 { return 0u32 }
+                let qn = std.bytes.load_u64_be(page, nxt_at)
+                let nxt = interior_key_word(qn.to_u32())
+                if nxt < 0i64 { return 0u32 }
+                if nxt >= target {
+                    let ch = (qn >> 32u64).to_u32()
+                    if ch < 2u32 { return 0u32 }
+                    if nxt < b_hi { b_hi = nxt }
+                    bounds.lo = b_lo; bounds.hi = b_hi; return ch
+                }
+                if nxt >= b_lo { b_lo = nxt.wrapping_add(1) }
+                lo += 1u64
+            }
+        }
+    }
+    while lo < hi {
+        let mid = (lo + hi) >> 1u64
+        let off = std.bytes.load_u16_be(page, first + (mid << 1u64)).to_u64()
+        if off < content { return 1u32 }
+        if off > u8 { return 0u32 }
+        let key = interior_key_word(std.bytes.load_u32_be(page, off + 4u64))
+        if key < 0i64 { return 0u32 }
+        if key < target { if key >= b_lo { b_lo = key.wrapping_add(1) }; lo = mid + 1u64 }
+        else { if key < b_hi { b_hi = key }; hi = mid }
+    }
+    let ch = if lo < count {
+        let off = std.bytes.load_u16_be(page, first + (lo << 1u64)).to_u64()
+        if off < content || off > u - 4u64 { return 1u32 }
+        std.bytes.load_u32_be(page, off)
+    } else { std.bytes.load_u32_be(page, first - 4u64) }
+    if ch < 2u32 { return 0u32 }
+    bounds.lo = b_lo; bounds.hi = b_hi; ch
+}
+
+@cold
+priv fn table_child_fallback(page: [u8], h: PageLayout, low: i64, high: i64, target: i64, mut bounds: RowRange) -> u32 fails { Error } {
+    if h.first < 12u64 { fail Error.Corrupt }
+    let hdr = h.first - 12u64
+    if h.count == 0u64 || target > high {
+        if h.count != 0u64 && high >= bounds.lo { bounds.lo = high.wrapping_add(1) }
+        return page_right_child(page, hdr)?
+    }
+    if target <= low {
+        if low < bounds.hi { bounds.hi = low }
+        return be32(page, h.cell(page, 0u64)?)?
+    }
+    if low >= bounds.lo { bounds.lo = low.wrapping_add(1) }
+    seek_child_range(page, h, hdr, target, 1u64, h.count, mut bounds)?
+}
+
+@cold
+priv fn table_child_slow(p: Pager, sidx: u64, u: u64, first: u64, count: u64, content: u64,
+                         low: i64, high: i64, target: i64, mut bounds: RowRange) -> u32 fails { Error } {
+    let next = table_child_fallback(p.pool.slabs[sidx].view_range(0, u), PageLayout { kind: PAGE_INTERIOR_TABLE, first, count, content }, low, high, target, mut bounds)?
+    if next < 2u32 { fail Error.Corrupt }
+    next
+}
+
+@inline @overflow(wrap)
+priv fn table_child(page: [u8], s: SeekLayout, target: i64, mut bounds: RowRange) -> u32 fails { Error } {
+    let h = s.header
+    if (h.first | h.count) <= 0xffffu64 && h.content <= 0x1_0000u64 {
+        let fast = table_child_fast(page, h.first | (h.count << 16u64) | (h.content << 32u64), s.low, s.high, target, mut bounds)
+        if fast >= 2u32 { return fast }
+        if fast == 1u32 { fail Error.Corrupt }
+    }
+    table_child_fallback(page, h, s.low, s.high, target, mut bounds)?
+}
+
+@derive(Copy)
+priv enum Descent { Leaf(Option<TableCell>), Child(u32) }
+
+/// One level of a rowid seek on a frame the caller just resolved.
+@inline
+priv fn seek_level(mut p: Pager, t: Ticket, hit: bool, depth: u64, target: i64, mut bounds: RowRange) -> Descent fails { Error } {
+    let s = seek_layout(mut p.pool, t)?
+    let h = s.header
+    if h.count == 0 && depth != 0 { fail Error.Corrupt }
+    // Nothing can evict the just-resolved slot before this borrow.
+    let page = p.pool.slabs[t.slot.raw].view_range(0, p.pool.geometry.usable)
+    if h.kind == PAGE_LEAF_TABLE {
+        let found = leaf_hit(page, s, target)?
+        if hit { touch_frame(mut p.pool, t.slot, .Seek) }
+        return .Leaf(found)
+    }
+    let child = table_child(page, s, target, mut bounds)?
+    if child < 2 { fail Error.Corrupt }
+    touch_frame(mut p.pool, t.slot, .Branch)
+    .Child(child)
+}
+
+/// The remembered leaf, when this key lies in its interval. A hit costs
+/// one request, like the landing level of a full descent.
+@inline
+priv fn memo_landing(mut p: Pager, gen: u64, root: u32, target: i64) -> Option<(Ticket, Option<TableCell>)> fails { Error } {
+    let .Some(t) = leaf_memo(p, gen, root, target) else { return .None }
+    count_request(mut p)?
+    let unused = RowRange {}
+    let .Leaf(found) = seek_level(mut p, t, true, 0, target, mut unused)? else { return .None }
+    .Some((t, found))
+}
+
+@derive(Copy)
+priv enum SeekMode { MemoOnly, Resident }
+
+/// Resolve a frame without I/O via the seek memo (and `main_resident` in
+/// `Resident` mode), charging one request on hit.
+@inline
+priv fn seek_cached_frame(mut p: Pager, pgno: u32, gen: u64, limit: u64, mode: SeekMode) -> Option<Ticket> fails { Error } {
+    let t = match memo_frame(p, pgno, gen) {
+        .Some(known) => known,
+        .None => {
+            if mode is .MemoOnly { return .None }
+            let .Some(found) = main_resident(p, pgno, limit) else { return .None }
+            memo_note(mut p, gen, found)
+            found
+        }
+    }
+    count_request(mut p)?
+    .Some(t)
+}
+
+@inline
+priv fn seek_step(mut p: Pager, gen: u64, root: u32, t: Ticket, hit: bool, depth: u64,
+             target: i64, mut bounds: RowRange) -> Descent fails { Error } {
+    let step = seek_level(mut p, t, hit, depth, target, mut bounds)?
+    if step is .Leaf { note_leaf(mut p, gen, root, t, bounds) }
+    step
+}
+
+priv fn seek_landing(mut p: Pager, root: u32, target: i64) -> (Ticket, Option<TableCell>, [u8]) from { p } needs { std.sys.Fs } fails { Error } {
+    let gen = memo_gen(mut p)
+    if memo_landing(mut p, gen, root, target)? is .Some((t, found)) { return (t, found, slot_bytes(p.pool, t.slot)) }
+    let limit = main_seek_limit(p)
+    let bounds = RowRange {}
+    let pgno = root
+    for depth in 0..MAX_BTREE_DEPTH {
+        let (t, hit) = match seek_cached_frame(mut p, pgno, gen, limit, .MemoOnly)? {
+            .Some(known) => (known, true),
+            .None => {
+                let got = seek_frame(mut p, pgno, limit)?
+                memo_note(mut p, gen, got.0)
+                got
+            }
+        }
+        match seek_step(mut p, gen, root, t, hit, depth, target, mut bounds)? {
+            .Leaf(found) => return (t, found, slot_bytes(p.pool, t.slot)),
+            .Child(next) => pgno = next,
+        }
+    }
+    fail Error.Corrupt
+}
+
+@cold
+priv fn seek_resident_slot_miss(mut p: Pager, pgno: u32, gen: u64, limit: u64) -> Option<(u32, SeekLayout, Epoch)> fails { Error } {
+    let .Some(t) = seek_cached_frame(mut p, pgno, gen, limit, .Resident)? else { return .None }
+    let sl = seek_layout(mut p.pool, t)?
+    let hint: ReadHint = if sl.header.kind == PAGE_LEAF_TABLE { .Seek } else { .Branch }
+    touch_frame(mut p.pool, t.slot, hint)
+    .Some((t.slot.raw, sl, t.incarnation))
+}
+
+/// Caller invariant: `gen != 0` and `!(p.phase is .Poisoned)`.
+@inline(always)
+priv fn seek_resident_slot(mut p: Pager, pgno: u32, gen: u64, limit: u64) -> Option<(u32, SeekLayout, Epoch)> fails { Error } {
+    let n = p.memo.pages.len()
+    if n != 0 {
+        let m = p.memo.pages[pgno.to_u64() & (n - 1)]
+        if m.gen == gen && m.page == pgno {
+            let slot = m.slot.to_u64()
+            if slot < p.pool.frames.len() {
+                if p.pool.frames[slot] is .Some(f) {
+                    if f.incarnation.raw == m.incarnation.raw && f.tag.page.raw == pgno && !(f.tag.version is .Private) {
+                        if f.layout is .Table(epoch, sl) && epoch.raw == f.content.raw {
+                            count_request(mut p)?
+                            let hint: ReadHint = if sl.header.kind == PAGE_LEAF_TABLE { .Seek } else { .Branch }
+                            if frame_needs_touch(f.heat, hint) {
+                                touch_frame_slow(mut p.pool, FrameId { raw: m.slot }, hint)
+                            }
+                            return .Some((m.slot, sl, m.incarnation))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    seek_resident_slot_miss(mut p, pgno, gen, limit)?
+}
+
+/// Caller invariant: `slot.to_u64() < p.pool.slabs.len()`.
+@inline(always)
+priv fn landed_row_slot(p: Pager, slot: u32, pgno: u32, inc: Epoch, found: Option<TableCell>) -> LocalRow from { p } fails { Error } {
+    let .Some(cell) = found else { return .Missing }
+    let page = p.pool.slabs[slot.to_u64()].view_range(0, p.pool.geometry.usable)
+    if cell.local != cell.total {
+        let .Some(t) = memo_ticket(p.pool, slot, pgno, inc) else { fail Error.Corrupt }
+        return .Overflow(BorrowedRow { ticket: t, cell })
+    }
+    if !span_ok(page, cell.payload_off, cell.total) { fail Error.Corrupt }
+    .Local(page[cell.payload_off..(cell.payload_off + cell.total)])
+}
+
+@cold
+priv fn leaf_land_slow(p: Pager, slot: u32, pgno: u32, inc: Epoch, sl: SeekLayout, target: i64) -> LocalRow from { p } fails { Error } {
+    let page = p.pool.slabs[slot.to_u64()].view_range(0, p.pool.geometry.usable)
+    let .Some(cell) = leaf_hit(page, sl, target)? else { return .Missing }
+    if cell.local != cell.total {
+        let .Some(t) = memo_ticket(p.pool, slot, pgno, inc) else { fail Error.Corrupt }
+        return .Overflow(BorrowedRow { ticket: t, cell })
+    }
+    if !span_ok(page, cell.payload_off, cell.total) { fail Error.Corrupt }
+    .Local(page[cell.payload_off..(cell.payload_off + cell.total)])
+}
+
+@inline(always)
+priv fn step_child_fast(p: Pager, sidx: u64, u: u64, first: u64, count: u64, content: u64,
+                        low: i64, high: i64, target: i64, mut bounds: RowRange) -> u32 fails { Error } {
+    let hpack = if (first | count) <= 0xffffu64 && content <= 0x1_0000u64 { first | (count << 16u64) | (content << 32u64) } else { 0u64 }
+    let next = table_child_fast(p.pool.slabs[sidx].view_range(0, u), hpack, low, high, target, mut bounds)
+    if next >= 2u32 { return next }
+    if next == 1u32 { fail Error.Corrupt }
+    table_child_slow(p, sidx, u, first, count, content, low, high, target, mut bounds)?
+}
+
+@cold
+priv fn seek_resident_from(mut p: Pager, root: u32, gen: u64, start_pgno: u32,
+                           start_depth: u64, target: i64, start_bounds: RowRange) -> Option<LocalRow> from { p } fails { Error } {
+    let (limit, u, bounds, pgno) = (main_seek_limit(p), p.pool.geometry.usable, start_bounds, start_pgno)
+    for depth in start_depth..MAX_BTREE_DEPTH {
+        let got = if depth == start_depth { seek_resident_slot_miss(mut p, pgno, gen, limit)? }
+            else { seek_resident_slot(mut p, pgno, gen, limit)? }
+        let .Some((slot, sl, inc)) = got else { return .None }
+        if sl.header.count == 0u64 && depth != 0u64 { fail Error.Corrupt }
+        let page = p.pool.slabs[slot.to_u64()].view_range(0, u)
+        if sl.header.kind == PAGE_LEAF_TABLE {
+            p.memo.leaf = LeafMemo { gen, root, page: pgno, slot, incarnation: inc, low: bounds.lo, high: bounds.hi }
+            return .Some(landed_row_slot(p, slot, pgno, inc, leaf_hit(page, sl, target)?)?)
+        }
+        let next = table_child(page, sl, target, mut bounds)?
+        if next < 2u32 { fail Error.Corrupt }
+        pgno = next
+    }
+    fail Error.Corrupt
+}
+
+@cold
+priv fn seek_local_from(mut p: Pager, root: u32, gen: u64, start_pgno: u32,
+                        start_depth: u64, target: i64, start_bounds: RowRange) -> LocalRow from { p } needs { std.sys.Fs } fails { Error } {
+    let (limit, u, bounds, pgno) = (main_seek_limit(p), p.pool.geometry.usable, start_bounds, start_pgno)
+    for depth in start_depth..MAX_BTREE_DEPTH {
+        let (t, hit) = if depth != start_depth && seek_cached_frame(mut p, pgno, gen, limit, .MemoOnly)? is .Some(known) {
+            (known, true)
+        } else { let got = seek_frame(mut p, pgno, limit)?; memo_note(mut p, gen, got.0); got }
+        match seek_step(mut p, gen, root, t, hit, depth, target, mut bounds)? {
+            .Leaf(found) => return landed_row(p, t, found)?,
+            .Child(next) => pgno = next,
+        }
+    }
+    fail Error.Corrupt
+}
+
+priv struct MemoSeek {
+    priv pgno: u32,
+    priv depth: u64,
+    priv bounds: RowRange,
+    priv slot: u32,
+    priv inc: Epoch,
+    priv sl: Option<SeekLayout>,
+    priv write_leaf: bool,
+}
+
+@inline(always)
+priv fn seek_memo_rowid(mut p: Pager, root: u32, gen: u64, target: i64, mut st: MemoSeek) -> Option<LocalRow> from { p } fails { Error } {
+    let u = p.pool.geometry.usable
+    if st.depth == 0u64 {
+        let lm = p.memo.leaf
+        if lm.gen == gen && lm.root == root && target >= lm.low && target <= lm.high && lm.slot.to_u64() < p.pool.frames.len() {
+            let lslot = lm.slot.to_u64()
+            if p.pool.frames[lslot] is .Some(f) && f.incarnation.raw == lm.incarnation.raw && f.tag.page.raw == lm.page &&
+                !(f.tag.version is .Private) && f.layout is .Table(epoch, sl) && epoch.raw == f.content.raw && sl.header.kind == PAGE_LEAF_TABLE {
+                let (first, count, content, low, high) = (sl.header.first, sl.header.count, sl.header.content, sl.low, sl.high)
+                let (lslot_u32, lpage, linc, heat) = (lm.slot, lm.page, lm.incarnation, f.heat)
+                count_request(mut p)?
+                if frame_needs_touch(heat, .Seek) { touch_frame_slow(mut p.pool, FrameId { raw: lslot_u32 }, .Seek) }
+                if count == 0u64 || target < low || target > high { return .Some(.Missing) }
+                let page = p.pool.slabs[lslot].view_range(0, u)
+                let span = leaf_dense_span(page, first, count, content, low, high, target)
+                if span != 0u64 { let b = span >> 32u64; return .Some(.Local(page[b..(b + (span & 0xffff_ffffu64))])) }
+                return .Some(leaf_land_slow(p, lslot_u32, lpage, linc, SeekLayout { header: PageLayout { kind: PAGE_LEAF_TABLE, first, count, content }, low, high }, target)?)
+            }
+        }
+    }
+    let n = p.memo.pages.len()
+    if n == 0u64 { return .None }
+    let mask = n - 1u64
+    while st.depth < MAX_BTREE_DEPTH {
+        let pgno = st.pgno
+        let m = p.memo.pages[pgno.to_u64() & mask]
+        let sidx = m.slot.to_u64()
+        if m.gen != gen || m.page != pgno || sidx >= p.pool.frames.len() { return .None }
+        if p.pool.frames[sidx] is .Some(f) &&
+            f.incarnation.raw == m.incarnation.raw && f.tag.page.raw == pgno && !(f.tag.version is .Private) &&
+            f.layout is .Table(epoch, sl) && epoch.raw == f.content.raw {
+            let (kind, first, count, content, low, high) = (sl.header.kind, sl.header.first, sl.header.count, sl.header.content, sl.low, sl.high)
+            let (mslot, minc, heat) = (m.slot, m.incarnation, f.heat)
+            count_request(mut p)?
+            if count == 0u64 && st.depth != 0u64 { fail Error.Corrupt }
+            if kind == PAGE_LEAF_TABLE {
+                if frame_needs_touch(heat, .Seek) { touch_frame_slow(mut p.pool, FrameId { raw: mslot }, .Seek) }
+                let lsl = SeekLayout { header: PageLayout { kind, first, count, content }, low, high }
+                if st.write_leaf {
+                    p.memo.leaf = LeafMemo { gen, root, page: pgno, slot: mslot, incarnation: minc, low: st.bounds.lo, high: st.bounds.hi }
+                } else {
+                    st.slot = mslot; st.inc = minc; st.sl = .Some(lsl)
+                }
+                if count == 0u64 || target < low || target > high { return .Some(.Missing) }
+                let page = p.pool.slabs[sidx].view_range(0, u)
+                let span = leaf_dense_span(page, first, count, content, low, high, target)
+                if span != 0u64 { let b = span >> 32u64; return .Some(.Local(page[b..(b + (span & 0xffff_ffffu64))])) }
+                return .Some(leaf_land_slow(p, mslot, pgno, minc, lsl, target)?)
+            }
+            if frame_needs_touch(heat, .Branch) { touch_frame_slow(mut p.pool, FrameId { raw: mslot }, .Branch) }
+            st.pgno = step_child_fast(p, sidx, u, first, count, content, low, high, target, mut st.bounds)?
+            st.depth += 1u64
+        } else {
+            return .None
+        }
+    }
+    fail Error.Corrupt
+}
+
+/// Resident-only rowid seek starting from an already-validated root frame.
+/// Caller guarantees `gen == memo_gen(p)`, `root_slot` is in bounds and holds
+/// `root` with `root_layout`, and no frame eviction happens during the batch.
+@inline
+priv fn seek_resident_rowid_from_root(mut p: Pager, root: u32, gen: u64, limit: u64,
+                                 root_slot: u32, root_inc: Epoch, root_sl: SeekLayout,
+                                 target: i64, mut out_slot: u32, mut out_pgno: u32,
+                                 mut out_inc: Epoch, mut out_sl: SeekLayout,
+                                 mut out_lo: i64, mut out_hi: i64) -> Option<LocalRow> from { p } fails { Error } {
+    let u = p.pool.geometry.usable
+    let bounds = RowRange {}
+    count_request(mut p)?
+    if root_sl.header.kind == PAGE_LEAF_TABLE {
+        out_slot = root_slot; out_pgno = root; out_inc = root_inc; out_sl = root_sl
+        out_lo = bounds.lo; out_hi = bounds.hi
+        let rh = root_sl.header
+        if rh.count == 0u64 || target < root_sl.low || target > root_sl.high { return .Some(.Missing) }
+        let page = p.pool.slabs[root_slot.to_u64()].view_range(0, u)
+        let span = leaf_dense_span(page, rh.first, rh.count, rh.content, root_sl.low, root_sl.high, target)
+        if span != 0u64 { let b = span >> 32u64; return .Some(.Local(page[b..(b + (span & 0xffff_ffffu64))])) }
+        return .Some(leaf_land_slow(p, root_slot, root, root_inc, root_sl, target)?)
+    }
+    let pgno = table_child(p.pool.slabs[root_slot.to_u64()].view_range(0, u), root_sl, target, mut bounds)?
+    if pgno < 2u32 { fail Error.Corrupt }
+    let st = MemoSeek { pgno, depth: 1u64, bounds, slot: 0u32, inc: root_inc, sl: .None, write_leaf: false }
+    while st.depth < MAX_BTREE_DEPTH {
+        if seek_memo_rowid(mut p, root, gen, target, mut st)? is .Some(row) {
+            out_slot = st.slot; out_pgno = st.pgno; out_inc = st.inc
+            if st.sl is .Some(lsl) { out_sl = lsl }
+            out_lo = st.bounds.lo; out_hi = st.bounds.hi
+            return .Some(row)
+        }
+        let .Some((slot, sl, inc)) = seek_resident_slot_miss(mut p, st.pgno, gen, limit)? else { return .None }
+        if sl.header.count == 0u64 { fail Error.Corrupt }
+        let page = p.pool.slabs[slot.to_u64()].view_range(0, u)
+        if sl.header.kind == PAGE_LEAF_TABLE {
+            out_slot = slot; out_pgno = st.pgno; out_inc = inc; out_sl = sl
+            out_lo = st.bounds.lo; out_hi = st.bounds.hi
+            return .Some(landed_row_slot(p, slot, st.pgno, inc, leaf_hit(page, sl, target)?)?)
+        }
+        let next = table_child(page, sl, target, mut st.bounds)?
+        if next < 2u32 { fail Error.Corrupt }
+        st.pgno = next
+        st.depth += 1u64
+    }
+    fail Error.Corrupt
+}
+
+/// A seek that never reads a file. None means some page on the path is not
+/// resident (or the snapshot has no memo-proven origin), and the caller
+/// repeats the seek on the path that may read.
+@inline(always)
+priv fn seek_resident_rowid(mut p: Pager, root: u32, target: i64) -> Option<LocalRow> from { p } fails { Error } {
+    if p.phase is .Poisoned { return .None }
+    let gen = memo_gen(mut p)
+    if gen == 0u64 { return .None }
+    let st = MemoSeek { pgno: root, depth: 0u64, bounds: RowRange {}, slot: 0u32, inc: Epoch { raw: 0u64 }, sl: .None, write_leaf: true }
+    if seek_memo_rowid(mut p, root, gen, target, mut st)? is .Some(row) { return .Some(row) }
+    seek_resident_from(mut p, root, gen, st.pgno, st.depth, target, st.bounds)?
+}
+
+/// Consume Local before any pager mutation. For Overflow the caller copies
+/// the ticket's page and resumes the ordinary load_row / pull_record path.
+@derive(Copy)
+priv enum LocalRow { Missing, Local([u8]), Overflow(BorrowedRow) }
+
+/// The row a landing found, on either seek path.
+@inline
+priv fn landed_row(p: Pager, t: Ticket, found: Option<TableCell>) -> LocalRow from { p } fails { Error } {
+    let .Some(cell) = found else { return .Missing }
+    if cell.local != cell.total { return .Overflow(BorrowedRow { ticket: t, cell }) }
+    let page = slot_bytes(p.pool, t.slot)
+    if !span_ok(page, cell.payload_off, cell.total) { fail Error.Corrupt }
+    .Local(page[cell.payload_off..(cell.payload_off + cell.total)])
+}
+
+priv fn seek_local_rowid(mut p: Pager, root: u32, target: i64) -> LocalRow from { p } needs { std.sys.Fs } fails { Error } {
+    let gen = memo_gen(mut p)
+    if gen == 0u64 { return seek_local_from(mut p, root, 0u64, root, 0u64, target, RowRange {})? }
+    let st = MemoSeek { pgno: root, depth: 0u64, bounds: RowRange {}, slot: 0u32, inc: Epoch { raw: 0u64 }, sl: .None, write_leaf: true }
+    if seek_memo_rowid(mut p, root, gen, target, mut st)? is .Some(row) { return row }
+    seek_local_from(mut p, root, gen, st.pgno, st.depth, target, st.bounds)?
+}
+
+priv fn seek_borrowed_rowid(mut p: Pager, root: u32, target: i64) -> Option<BorrowedRow> needs { std.sys.Fs } fails { Error } {
+    let (ticket, found, _) = seek_landing(mut p, root, target)?
+    let .Some(cell) = found else { return .None }
+    .Some(BorrowedRow { ticket, cell })
+}
+
+/// None means overflow. Copy out the landing page before calling load_row,
+/// which may evict it while walking the chain.
+@inline
+priv fn local_record(p: Pager, hit: BorrowedRow) -> Option<[u8]> from { p } fails { Error } {
+    let page = page_view(p, hit.ticket)?
+    let c = hit.cell
+    if c.local != c.total { return .None }
+    if !span_ok(page, c.payload_off, c.total) { fail Error.Corrupt }
+    .Some(page[c.payload_off..(c.payload_off + c.total)])
+}
+
+/// Retained callers own the complete landing page, even on a miss.
+priv fn seek_cell(mut p: Pager, root: u32, target: i64, mut pagebuf: std.bytes.Bytes) -> Option<SeekHit> needs { std.sys.Fs } fails { Error } {
+    let (ticket, found, page) = seek_landing(mut p, root, target)?
+    pagebuf.clear()
+    pagebuf.push_bytes(page)
+    let .Some(cell) = found else { return .None }
+    .Some(SeekHit { cell, pgno: ticket.tag.page.raw })
+}

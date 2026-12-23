@@ -1,0 +1,656 @@
+/// `bsqlite` fast upsert application, `Arbitration`, and `mu_upsert`.
+namespace bsqlite
+
+priv fn apply_upsert_fast(t: Table, targets: [Target], terms: BoundTerms, filter: Option<ExprId>,
+                     stored: WriteRow, proposed: WriteRow, bindings: [OwnedVal], sql: SqlState,
+                     mut scratch: std.bytes.Bytes) -> Option<UpsertChoice> fails { Error } {
+    let q = terms.arena
+    let n_ops = q.operands.len()
+    let op_bytes = q.lits.len()
+    if op_bytes > MAX_BUFFERED_RECORD { return .None }
+    for i in 0..n_ops {
+        let n = q.operands[i].slot.raw.to_u64()
+        if n >= bindings.len { fail Error.Corrupt }
+        let b = binding_bytes(bindings[n])
+        if b > MAX_BUFFERED_RECORD - op_bytes { return .None }
+        op_bytes += b
+    }
+    let read_bytes = 0u64
+    for read in terms.reads {
+        let b: u64 = match read.target {
+            .Rowid => 0,
+            .Column(c) => if read.side is .Target { binding_bytes(stored.vals[c.raw]) }
+                else { binding_bytes(proposed.vals[c.raw]) },
+        }
+        if b > MAX_BUFFERED_RECORD - read_bytes { return .None }
+        read_bytes += b
+    }
+    if filter is .Some(fe) {
+        scratch.clear()
+        let .Some(fv) = fast_eval_val(terms, stored, proposed, bindings, fe, mut scratch) else { return .None }
+        let buf = Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" }
+        if !(truth(fv, buf) is .True) { return .Some(.Ignore) }
+    }
+    // Simultaneous assignment: every RHS sees the same old registers.
+    let next = WriteRow { id: stored.id, vals: stored.vals.clone() }
+    let data = 0u64
+    for i in 0..targets.len {
+        let root = terms.roots[i]
+        let value: OwnedVal = match q.exprs[root.raw].kind {
+            .Lit(v) => owned_of(v, Buf { row: b"", lits: q.lits.view_of(), agg: b"" }),
+            .Truth(b) => if b { .Int(1) } else { .Int(0) },
+            .Extension(id) => {
+                let k = id.to_u64()
+                if k < n_ops {
+                    owned_norm_val(bindings[q.operands[k].slot.raw], .None)
+                } else {
+                    let read = terms.reads[k - n_ops]
+                    let aff = q.facts[root.raw].aff
+                    match read.target {
+                        .Rowid => {
+                            let rid = if read.side is .Target { stored.id } else { proposed.id }
+                            if aff is .Real { .Real(rid.to_f64()) } else { .Int(rid) }
+                        }
+                        .Column(c) => if read.side is .Target {
+                            owned_norm_val(stored.vals[c.raw], aff)
+                        } else {
+                            owned_norm_val(proposed.vals[c.raw], aff)
+                        },
+                    }
+                }
+            }
+            _ => {
+                scratch.clear()
+                let .Some(v) = fast_eval_val(terms, stored, proposed, bindings, root, mut scratch) else { return .None }
+                owned_of(v, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            }
+        }
+        mu_assign(mut next, targets[i], move value, terms.affinities[i], terms.rowid_alias, true, mut data)?
+    }
+    if t.generated_order.len() != 0 {
+        scratch.clear()
+        compute_generated_row(t, mut next, mut scratch, sql)?
+    }
+    .Some(.Update(move next))
+}
+
+priv fn apply_upsert_into(t: Table, arm: UpsertArm, stored: WriteRow, proposed: WriteRow, bindings: [OwnedVal],
+                     sql: SqlState, mut scratch: std.bytes.Bytes) -> UpsertChoice fails { Error } {
+    let .Assign(targets, terms, filter) = arm.effect else { return .Ignore }
+    if arm.fast_terms {
+        if apply_upsert_fast(t, targets.view_of(), terms, filter, stored, proposed, bindings, sql, mut scratch)? is .Some(choice) {
+            return choice
+        }
+    }
+    let q = terms.arena.clone()
+    resolve_operands(mut q, bindings)?
+    let tuple = Tuple { values: [], bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new() }
+    for read in terms.reads {
+        let v = match read.side {
+            .Target => register_value(stored, read.target, mut tuple.bytes)?
+            .Proposed => register_value(proposed, read.target, mut tuple.bytes)?
+            .Old | .New => fail Error.Corrupt
+        }
+        tuple.values.push(v)
+    }
+    for i in 0..q.exprs.len() {
+        if q.exprs[i].kind is .Extension(id) {
+            if id.to_u64() < q.operands.len() { fail Error.Corrupt }
+            let slot = id.to_u64() - q.operands.len()
+            if slot >= tuple.values.len() { fail Error.Corrupt }
+            q.exprs[i].kind = .Lit(real_affinity(tuple.values[slot], q.facts[i].aff))
+        }
+    }
+    let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
+    let row = mu_view(tab, tuple, stored.id, [], sql)
+    scratch.clear()
+    if filter is .Some(e) && !(predicate(q, row, e, mut scratch)? is .True) { return .Ignore }
+    // Simultaneous assignment: every RHS sees the same old registers.
+    let next = WriteRow { id: stored.id, vals: stored.vals.clone() }
+    let data = 0u64
+    for i in 0..targets.len() {
+        scratch.clear()
+        let v = eval_expr(q, row, terms.roots[i], mut scratch)?
+        let value = owned_of(v, row.buf(q, scratch))
+        mu_assign(mut next, targets[i], move value, terms.affinities[i], terms.rowid_alias, true, mut data)?
+    }
+    if t.generated_order.len() != 0 {
+        scratch.clear()
+        compute_generated_row(t, mut next, mut scratch, sql)?
+    }
+    .Update(move next)
+}
+
+priv fn simple_default(c: ColSpec) -> Option<OwnedVal> {
+    match c.dflt {
+        .None => .Some(.Null),
+        .Null => .Some(.Null),
+        .Unsupported => .Some(.Null),
+        .Int(n) => if c.affinity is .Real { .Some(.Real(n.to_f64())) }
+            else if c.affinity is .Text { .None }
+            else { .Some(.Int(n)) },
+        .Real(f) => if c.affinity is .Text { .None }
+            else if c.affinity is .Integer | .Numeric {
+                if affinity_integer(f, .Real) is .Some(i) { .Some(.Int(i)) } else { .Some(.Real(f)) }
+            } else { .Some(.Real(f)) },
+        _ => .None,
+    }
+}
+
+priv fn decode_upsert_bytes(primary: TreeSpec, t: Table, id: i64, now_ns: i64,
+                       payload: [u8], mut rec: Rec) -> WriteRow fails { Error } {
+    let vals: Vec<OwnedVal> = Vec.with_capacity(t.cols.len())
+    let ok = for c in t.cols {
+        if simple_default(c) is .Some(v) {
+            vals.push(move v)
+        } else {
+            break false
+        }
+    } else { true }
+    if ok {
+        rec_fill(payload, primary.slots.len(), mut rec)?
+        let buf = Buf { row: payload, lits: b"", agg: b"" }
+        for i in 0..primary.slots.len() {
+            match primary.slots[i] {
+                .Column(c) => {
+                    if c.raw.to_u64() >= vals.len() { fail Error.Corrupt }
+                    if i < rec.types.len() { vals[c.raw] = owned_of(rec_val(payload, rec, i)?, buf) }
+                }
+                .NullAlias => {
+                    if t.rowid_alias is .Some(a) { vals[a] = .Int(id) }
+                }
+                .Rowid => fail Error.Corrupt
+            }
+        }
+    } else {
+        let defaults = ss_defaults_at(t, now_ns)?
+        ss_row_values(primary, t, defaults.view_of(), payload, id, mut rec, mut vals)?
+    }
+    let row = WriteRow { id, vals }
+    if t.generated_order.len() != 0 {
+        let gtmp = std.bytes.Bytes.new()
+        compute_virtual_row(t, mut row, mut gtmp, SqlState {})?
+    }
+    row
+}
+
+priv fn save_key(locator: Key) -> SavedKey {
+    match locator {
+        .Rowid(id) => .Rowid(id),
+        .Record(b, n) => {
+            let saved = std.bytes.Bytes.new()
+            saved.push_bytes(b)
+            .Record(move saved, n)
+        }
+    }
+}
+
+priv fn save_hit(primary: TreeSpec, tree: TreeId, old: Option<Key>, buf: [u8], mut d: Decode,
+            mut hits: Vec<UniqueHit>, mut bytes: u64) fails { Error } {
+    let locator = mu_key(primary, buf)?
+    if old is .Some(own) && mu_same(primary, locator, own, mut d)? { return }
+    charge(mut bytes, buf.len + 64)?
+    hits.push(UniqueHit { tree, victim: save_key(locator) })
+}
+
+priv fn primary_conflict(mut p: Pager, primary: TreeSpec, bytes: [u8], mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
+    mu_find(mut p, primary, mu_key(primary, bytes)?, mut d)?
+}
+
+/// Collect every exact hit, including its physical primary key (which can
+/// compare equal without being byte-identical). Never keep a cursor or a
+/// decode buffer live across a second lookup or an edit.
+priv fn probe_uniques(mut p: Pager, cat: Catalog, table: TableId, order: [TreeId], proposed: WriteRow, old: Option<Key>,
+                 facts: Evidence, mut d: Decode, mut hits: Vec<UniqueHit>) needs { std.sys.Fs } fails { Error } {
+    let t = cat.schema.tables[table.raw]
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let buf = std.bytes.Bytes.new()
+    let bytes = 0u64
+    hits.clear()
+    for tree in order {
+        let spec = cat.trees[tree.raw]
+        if tree == primary.id {
+            if primary.kind is .Rowids {
+                if !mu_find(mut p, primary, .Rowid(proposed.id), mut d)? { continue }
+                if old is .Some(own) && mu_same(primary, .Rowid(proposed.id), own, mut d)? { continue }
+                charge(mut bytes, 72)?
+                hits.push(UniqueHit { tree, victim: .Rowid(proposed.id) })
+                continue
+            }
+            mu_locator(primary, proposed, mut buf)?
+            if !primary_conflict(mut p, primary, buf.view_of(), mut d)? { continue }
+            let stored = decode_upsert_bytes(primary, t, 0, p.sql.now_ns, d.bytes.view_of(), mut d.left)?
+            mu_locator(primary, stored, mut buf)?
+        } else {
+            let .Some(row) = mu_unique_hit(mut p, cat, table, spec, facts, proposed, mut d, mut buf)? else { continue }
+            if primary.kind is .Rowids {
+                if old is .Some(own) && mu_same(primary, .Rowid(row.id), own, mut d)? { continue }
+                charge(mut bytes, 72)?
+                hits.push(UniqueHit { tree, victim: .Rowid(row.id) })
+                continue
+            }
+            mu_locator(primary, row, mut buf)?
+        }
+        save_hit(primary, tree, old, buf.view_of(), mut d, mut hits, mut bytes)?
+    }
+}
+
+priv enum Arbitration { Insert, Rejected(i32), Ignore, Update(WriteRow, WriteRow, u32) }
+priv enum UpsertOutcome { CleanInsert, ConflictInsert, Rejected(i32), Ignore, Update(WriteRow, WriteRow, u32) }
+@derive(Copy, Eq)
+priv enum RowidAssign { Eager, Deferred }
+
+priv fn decode_upsert_payload(mut p: Pager, primary: TreeSpec, t: Table, id: i64,
+                         data: Payload, ticket: Ticket, mut d: Decode) -> WriteRow needs { std.sys.Fs } fails { Error } {
+    let stepped = p.stepped
+    let now_ns = p.sql.now_ns
+    if data.first is .None {
+        if stepped && data.total > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+        let page = page_view(p, ticket)?
+        let off = data.off.to_u64()
+        let len = data.local.to_u64()
+        if off > page.len || len > page.len - off { fail Error.Corrupt }
+        return decode_upsert_bytes(primary, t, id, now_ns, page[off..off + len], mut d.left)?
+    }
+    load_payload(mut p, .Current, data, mut d.bytes)?
+    decode_upsert_bytes(primary, t, id, now_ns, d.bytes.view_of(), mut d.left)?
+}
+
+priv fn upsert_unique_hit(mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec, facts: Evidence,
+                     row: WriteRow, want_hint: bool, mut tmp: TreeWork, mut buf: std.bytes.Bytes,
+                     mut out_hint: Option<ChangeHint>) -> Option<WriteRow> needs { std.sys.Fs } fails { Error } {
+    out_hint = .None
+    let .Terms(n) = ix.unique else { return .None }
+    if n == 0 || n.to_u64() > ix.slots.len() { fail Error.Corrupt }
+    let t = cat.schema.tables[table.raw]
+    if ix.partial is .Some {
+        let pbuf = std.bytes.Bytes.new()
+        if !partial_match(ix, t, row, mut pbuf)? { return .None }
+    }
+    let prefix = ix.slots.view_of()[0..n.to_u64()]
+    for field in prefix {
+        let .Column(col) = field else { fail Error.Corrupt }
+        if row.vals[col.raw] is .Null { return .None }
+    }
+    put_record(row.vals.view_of(), row.id, prefix, mut buf)?
+    let (hit, node, ticket) = tr_find_record(mut p, ix, buf.view_of(), n, mut tmp)?
+    if !hit {
+        mu_verify_miss(mut p, cat, table, ix, n, facts, row, buf.view_of(), mut tmp.decode)?
+        if want_hint && tr_order_is_prefix(ix, n) {
+            out_hint = tr_record_hint_of(p, ix, false, node, ticket, tmp.path.view_of())
+        }
+        return .None
+    }
+    let depth = tmp.path.len() - 1
+    let at = tmp.path[depth].page
+    let slot = tmp.path[depth].child
+    let (_, data) = tr_cell_view(p, ticket, at, node, slot)?
+    let .Some(d) = data else { fail Error.Corrupt }
+    if d.first is .None {
+        let stepped = p.stepped
+        if stepped && d.total > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+        let page = page_view(p, ticket)?
+        let off = d.off.to_u64()
+        let len = d.local.to_u64()
+        if off > page.len || len > page.len - off { fail Error.Corrupt }
+        buf.clear()
+        buf.push_bytes(page[off..off + len])
+    } else {
+        load_payload(mut p, .Current, d, mut buf)?
+    }
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    if primary.kind is .Rowids {
+        checked_record(buf.view_of(), buf.len(), mut tmp.decode.left)?
+        if tmp.decode.left.types.len() != ix.slots.len() { fail Error.Corrupt }
+        let last = ix.slots.len() - 1
+        if !(ix.slots[last] is .Rowid) { fail Error.Corrupt }
+        let .Int(id) = rec_val(buf.view_of(), tmp.decode.left, last)? else { fail Error.Corrupt }
+        let (found, pnode, pticket) = tr_rowid_hit(mut p, primary, id, mut tmp.path)?
+        let .Some((pdata, pcell)) = found else { fail Error.Corrupt }
+        let victim = decode_upsert_payload(mut p, primary, t, id, pdata, pticket, mut tmp.decode)?
+        put_record(victim.vals.view_of(), victim.id, ix.slots.view_of(), mut tmp.decode.aux)?
+        let entry = buf.view_of()
+        let expected = tmp.decode.aux.view_of()
+        if !mu_bytes(entry, expected) &&
+            !mu_certify_entry_eq(t, ix, expected, entry, mut tmp.decode.left, mut tmp.decode.right)? {
+            fail Error.Corrupt
+        }
+        if want_hint {
+            out_hint = tr_rowid_hit_hint(p, primary, id, pnode, pticket, pdata, pcell, tmp.path.view_of())
+        }
+        return .Some(move victim)
+    }
+    let victim = mu_resolve(mut p, primary, t, ix, buf.view_of(), mut tmp.decode)?
+    .Some(move victim)
+}
+
+priv fn arbitrate_upsert(mut p: Pager, cat: Catalog, table: TableId, plan: UpsertPlan,
+                    row: WriteRow, bindings: [OwnedVal], mut facts: Evidence,
+                    mut tmp: TreeWork) -> Arbitration needs { std.sys.Fs } fails { Error } {
+    let key_buf = std.bytes.Bytes.new()
+    let hint: Option<ChangeHint> = .None
+    match arbitrate_upsert_inner(mut p, cat, table, plan, row, bindings, false, mut facts, mut tmp, mut key_buf, mut hint)? {
+        .CleanInsert => .Insert,
+        .ConflictInsert => .Insert,
+        .Rejected(rej) => .Rejected(rej),
+        .Ignore => .Ignore,
+        .Update(stored, next, i) => .Update(move stored, move next, i),
+    }
+}
+
+/// SQLite defers `STRICT` `TypeCheck` past the rowid probe in an `UPSERT` when
+/// the first conflict arm handles `rules.primary` with `DO NOTHING` (including a
+/// catch-all), regardless of the outer `INSERT OR ...` conflict clause.
+priv fn upsert_defer_strict(t: Table, rules: Rules, primary: TreeSpec, plan: UpsertPlan) -> bool {
+    if !mu_defer_strict(t, rules, primary, .Ignore) || plan.arms.len() == 0 { return false }
+    if plan.order.len() == 0 || plan.order[0] != rules.primary { return false }
+    let first = plan.arms[0]
+    first.effect is .Nothing && (first.unique is .None || first.unique == .Some(rules.primary))
+}
+
+priv fn arbitrate_upsert_inner(mut p: Pager, cat: Catalog, table: TableId, plan: UpsertPlan,
+                          row: WriteRow, bindings: [OwnedVal], defer_id: bool,
+                          mut facts: Evidence, mut tmp: TreeWork, mut key_buf: std.bytes.Bytes,
+                          mut hint: Option<ChangeHint>) -> UpsertOutcome needs { std.sys.Fs } fails { Error } {
+    hint = .None
+    let t = cat.schema.tables[table.raw]
+    let rules = cat.tables[table.raw]
+    let primary = cat.trees[rules.primary.raw]
+    let defer_strict = upsert_defer_strict(t, rules, primary, plan)
+    if defer_strict && primary.id != rules.primary { fail Error.Corrupt }
+    let rej = mu_precheck_row(mut p, t, rules, row, defer_strict)?
+    if rej != 0 { return .Rejected(rej) }
+    // A hit, including one which suppresses a write, must not rely on a
+    // missing, extra or misdirected index entry. Prove untrusted keys once
+    // per evidence epoch; subsequent edits advance the same proof.
+    if rules.secondaries.len() != 0 {
+        mu_batch(mut p, cat, table, .All, mut facts, mut tmp)?
+    }
+    if plan.order.len() == 1 && plan.order[0] == rules.primary {
+        if primary.kind is .Rowids {
+            if defer_id {
+                if defer_strict { strict_row(mut p, rules, row)? }
+                return .CleanInsert
+            }
+            let (found, node, ticket) = tr_rowid_hit(mut p, primary, row.id, mut tmp.path)?
+            let .Some((data, cell)) = found else {
+                if defer_strict { strict_row(mut p, rules, row)? }
+                hint = tr_rowid_miss_hint(p, primary, row.id, node, ticket, tmp.path.view_of())
+                return .CleanInsert
+            }
+            // upsert_defer_strict + primary.id == rules.primary guarantee arm 0 is .Nothing for primary.
+            if defer_strict { return .Ignore }
+            let .Some(i) = select_upsert_tree(plan, primary.id) else {
+                return .ConflictInsert
+            }
+            let arm = plan.arms[i]
+            if arm.effect is .Nothing { return .Ignore }
+            let stored = if p.fast_paths {
+                decode_upsert_payload(mut p, primary, t, row.id, data, ticket, mut tmp.decode)?
+            } else {
+                load_payload(mut p, .Current, data, mut tmp.decode.bytes)?
+                decode_upsert_bytes(primary, t, row.id, p.sql.now_ns, tmp.decode.bytes.view_of(), mut tmp.decode.left)?
+            }
+            let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+            if choice is .Ignore { return .Ignore }
+            let .Update(next) = move choice else { fail Error.Corrupt }
+            if stored.id == next.id && arm.indexes.len() == 0 {
+                hint = tr_rowid_hit_hint(p, primary, row.id, node, ticket, data, cell, tmp.path.view_of())
+            }
+            return .Update(move stored, move next, i)
+        }
+        if p.fast_paths {
+            let terms = primary.order.len().to_u32()
+            mu_locator(primary, row, mut key_buf)?
+            let (found, node, ticket) = tr_find_record(mut p, primary, key_buf.view_of(), terms, mut tmp)?
+            if !found {
+                hint = tr_record_hint_of(p, primary, false, node, ticket, tmp.path.view_of())
+                return .CleanInsert
+            }
+            let .Some(i) = select_upsert_tree(plan, primary.id) else { return .ConflictInsert }
+            let arm = plan.arms[i]
+            if arm.effect is .Nothing { return .Ignore }
+            let depth = tmp.path.len() - 1
+            let top = tmp.path[depth]
+            let (_, data) = tr_cell_view(p, ticket, top.page, node, top.child)?
+            let .Some(d) = data else { fail Error.Corrupt }
+            let stored = decode_upsert_payload(mut p, primary, t, 0, d, ticket, mut tmp.decode)?
+            if d.total > MAX_RETAINED - 64 {
+                mu_locator(primary, stored, mut tmp.cell)?
+                let bytes = 0u64
+                charge(mut bytes, tmp.cell.len() + 64)?
+            }
+            let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+            if choice is .Ignore { return .Ignore }
+            let .Update(next) = move choice else { fail Error.Corrupt }
+            if !arm.touches_pk && arm.indexes.len() == 0 {
+                hint = tr_record_hint_of(p, primary, true, node, ticket, tmp.path.view_of())
+            }
+            return .Update(move stored, move next, i)
+        }
+        mu_locator(primary, row, mut tmp.cell)?
+        let key = mu_key(primary, tmp.cell.view_of())?
+        if !mu_find(mut p, primary, key, mut tmp.decode)? { return .CleanInsert }
+        let .Some(i) = select_upsert_tree(plan, primary.id) else { return .ConflictInsert }
+        let arm = plan.arms[i]
+        if arm.effect is .Nothing { return .Ignore }
+        let stored = decode_upsert_bytes(primary, t, 0, p.sql.now_ns, tmp.decode.bytes.view_of(), mut tmp.decode.left)?
+        if tmp.decode.bytes.len() > MAX_RETAINED - 64 {
+            mu_locator(primary, stored, mut tmp.cell)?
+            let bytes = 0u64
+            charge(mut bytes, tmp.cell.len() + 64)?
+        }
+        let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+        if choice is .Ignore { return .Ignore }
+        let .Update(next) = move choice else { fail Error.Corrupt }
+        return .Update(move stored, move next, i)
+    }
+    let hits: Vec<UniqueHit> = []
+    let bytes = 0u64
+    let live_primary: Option<u64> = .None
+    let saved_idx: Option<u64> = .None
+    let saved_payload = std.bytes.Bytes.new()
+    // Retain at most one decoded row for the earliest-arm, first-order winner (<= 4 KiB).
+    let best_arm: Option<u32> = .None
+    let best_hit = 0u64
+    let best_row: Option<WriteRow> = .None
+    let best_bytes = 0u64
+    let start_oi: u64 = 0
+    if defer_strict {
+        if defer_id {
+            strict_row(mut p, rules, row)?
+            start_oi = 1
+        } else {
+            let (found, _, _) = tr_rowid_hit(mut p, primary, row.id, mut tmp.path)?
+            if found is .Some {
+                return .Ignore
+            } else {
+                strict_row(mut p, rules, row)?
+                start_oi = 1
+            }
+        }
+    }
+    for oi in start_oi..plan.order.len() {
+        let tree = plan.order[oi]
+        let spec = cat.trees[tree.raw]
+        let is_last = oi + 1 == plan.order.len()
+        live_primary = .None
+        if tree == primary.id {
+            if primary.kind is .Rowids {
+                if defer_id { continue }
+                let .Some(data) = tr_rowid_path(mut p, primary, row.id, mut tmp.path)? else { continue }
+                charge(mut bytes, 72)?
+                trim_upsert_cache(bytes, mut best_row, mut best_bytes, mut saved_idx, mut saved_payload)
+                let idx = hits.len()
+                hits.push(UniqueHit { tree, victim: .Rowid(row.id) })
+                if select_upsert_tree(plan, tree) is .Some(a) && arm_beats(best_arm, a) {
+                    best_arm = .Some(a)
+                    best_hit = idx
+                    best_row = .None
+                    best_bytes = 0
+                    saved_idx = .None
+                    saved_payload.clear()
+                    if plan.arms[a].effect is .Assign {
+                        if is_last {
+                            load_payload(mut p, .Current, data, mut tmp.decode.bytes)?
+                            live_primary = .Some(idx)
+                        } else if data.total <= UPSERT_ROW_CACHE_CAP && data.total <= MAX_RETAINED - bytes {
+                            load_payload(mut p, .Current, data, mut saved_payload)?
+                            saved_idx = .Some(idx)
+                        }
+                    }
+                }
+            } else {
+                mu_locator(primary, row, mut tmp.cell)?
+                let key = mu_key(primary, tmp.cell.view_of())?
+                if !mu_find(mut p, primary, key, mut tmp.decode)? { continue }
+                let stored = decode_upsert_bytes(primary, t, 0, p.sql.now_ns, tmp.decode.bytes.view_of(), mut tmp.decode.left)?
+                mu_locator(primary, stored, mut tmp.cell)?
+                let loc = mu_key(primary, tmp.cell.view_of())?
+                charge(mut bytes, tmp.cell.len() + 64)?
+                trim_upsert_cache(bytes, mut best_row, mut best_bytes, mut saved_idx, mut saved_payload)
+                let idx = hits.len()
+                hits.push(UniqueHit { tree, victim: save_key(loc) })
+                let _ = cache_upsert_winner(plan, tree, idx, bytes, move stored, mut best_arm, mut best_hit, mut best_row, mut best_bytes)
+            }
+            hint = .None
+        } else {
+            let cand_hint: Option<ChangeHint> = .None
+            let found_opt = if p.fast_paths {
+                upsert_unique_hit(mut p, cat, table, spec, facts, row, is_last, mut tmp, mut key_buf, mut cand_hint)?
+            } else {
+                mu_unique_hit(mut p, cat, table, spec, facts, row, mut tmp.decode, mut tmp.cell)?
+            }
+            let .Some(found) = move found_opt else {
+                if is_last && hits.len() == 0 { hint = move cand_hint }
+                continue
+            }
+            let idx = hits.len()
+            if primary.kind is .Rowids {
+                charge(mut bytes, 72)?
+                trim_upsert_cache(bytes, mut best_row, mut best_bytes, mut saved_idx, mut saved_payload)
+                hits.push(UniqueHit { tree, victim: .Rowid(found.id) })
+                if cache_upsert_winner(plan, tree, idx, bytes, move found, mut best_arm, mut best_hit, mut best_row, mut best_bytes) {
+                    saved_idx = .None
+                    saved_payload.clear()
+                    hint = if is_last { move cand_hint } else { .None }
+                } else {
+                    hint = .None
+                }
+            } else {
+                mu_locator(primary, found, mut tmp.cell)?
+                let loc = mu_key(primary, tmp.cell.view_of())?
+                charge(mut bytes, tmp.cell.len() + 64)?
+                trim_upsert_cache(bytes, mut best_row, mut best_bytes, mut saved_idx, mut saved_payload)
+                hits.push(UniqueHit { tree, victim: save_key(loc) })
+                let _ = cache_upsert_winner(plan, tree, idx, bytes, move found, mut best_arm, mut best_hit, mut best_row, mut best_bytes)
+                hint = .None
+            }
+        }
+    }
+    if hits.len() == 0 { return .CleanInsert }
+    let .Some(i) = select_upsert(plan, hits.view_of()) else { hint = .None; return .ConflictInsert }
+    let arm = plan.arms[i]
+    if arm.effect is .Nothing { hint = .None; return .Ignore }
+    let pick_opt: Option<u64> = .None
+    for j in 0..hits.len() {
+        if arm.unique is .Some(id) && id != hits[j].tree { continue }
+        pick_opt = .Some(j)
+        break
+    }
+    let .Some(pick) = pick_opt else { fail Error.Corrupt }
+    if !(best_arm == .Some(i) && best_hit == pick) {
+        best_row = .None
+        hint = .None
+    }
+    if best_row is .None { hint = .None }
+    let stored = match move best_row {
+        .Some(r) => move r,
+        .None => match hits[pick].victim {
+            .Rowid(n) => if live_primary == .Some(pick) {
+                decode_upsert_bytes(primary, t, n, p.sql.now_ns, tmp.decode.bytes.view_of(), mut tmp.decode.left)?
+            } else if saved_idx == .Some(pick) {
+                decode_upsert_bytes(primary, t, n, p.sql.now_ns, saved_payload.view_of(), mut tmp.decode.left)?
+            } else {
+                mu_load(mut p, primary, t, .Rowid(n), mut tmp.decode)?
+            },
+            .Record(b, n) => mu_load(mut p, primary, t, .Record(b.view_of(), n), mut tmp.decode)?,
+        },
+    }
+    let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+    if choice is .Ignore { hint = .None; return .Ignore }
+    let .Update(next) = move choice else { fail Error.Corrupt }
+    if !(primary.kind is .Rowids && stored.id == next.id && arm.indexes.len() == 0) { hint = .None }
+    .Update(move stored, move next, i)
+}
+
+priv fn submit_upsert_checked(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet,
+                         returning: Option<Query>, move change: RowChange, hint: Option<ChangeHint>,
+                         mut facts: Evidence, mut work: StatementWork, mut tmp: TreeWork, header: bool,
+                         mut out: Output) needs { std.sys.Fs } fails { Error } {
+    work.conflicts.clear()
+    if cat.epoch != p.schema_epoch { fail Error.Corrupt }
+    let inserted: bool = change is .Insert
+    let inserted_id: i64 = if change is .Insert(r) { r.id } else { 0 }
+    let t = cat.schema.tables[table.raw]
+    if returning is .Some(q) {
+        if header && work.affected == 0 { put_header(q, mut out)? }
+        match change {
+            .Insert(r) => {
+                note_live_last(mut p, t, r.id)
+                mu_return(mut p.work, t, q, r, mut work.val_buf.bytes, mut out, live_sql(p))?
+            }
+            .Update(_, r) => mu_return(mut p.work, t, q, r, mut work.val_buf.bytes, mut out, live_sql(p))?
+            .Delete(r) => mu_return(mut p.work, t, q, r, mut work.val_buf.bytes, mut out, live_sql(p))?
+        }
+    }
+    apply_checked_hinted(mut p, cat, table, indexes, mut facts, change, hint, false, mut work, mut tmp)?
+    if inserted { note_live_last(mut p, t, inserted_id) }
+}
+
+priv fn mu_upsert(mut p: Pager, cat: Catalog, table: TableId, plan: UpsertPlan, mode: Conflict, returning: Option<Query>,
+             move row: WriteRow, assign: RowidAssign, src: DmlInput, mut facts: Evidence, mut work: StatementWork,
+             mut tmp: TreeWork, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let defer_id = assign is .Deferred
+    let bindings: [OwnedVal] = match src { .Script => [], .Prepared(values, _) => values }
+    let hint: Option<ChangeHint> = .None
+    let action = arbitrate_upsert_inner(mut p, cat, table, plan, row, bindings, defer_id, mut facts, mut tmp, mut work.key_buf.bytes, mut hint)?
+    match move action {
+        .Rejected(rej) => { if mode != .Ignore { fail_constraint(mut p, rej)? }; p.err_ext = 0 }
+        .Ignore => { p.err_ext = 0 }
+        .CleanInsert => {
+            if defer_id {
+                let rules = cat.tables[table.raw]
+                row.id = mu_next_id(mut p, cat.trees[rules.primary.raw], cat.schema.tables[table.raw].name, mut tmp.decode)?
+                if src is .Prepared { write_budget(cat, rules, row, .All)? }
+            }
+            submit_upsert_checked(mut p, cat, table, .All, returning, .Insert(move row), hint, mut facts, mut work, mut tmp, header, mut out)?
+        }
+        .ConflictInsert => {
+            if defer_id {
+                let rules = cat.tables[table.raw]
+                row.id = mu_next_id(mut p, cat.trees[rules.primary.raw], cat.schema.tables[table.raw].name, mut tmp.decode)?
+                if src is .Prepared { write_budget(cat, rules, row, .All)? }
+            }
+            mu_submit(mut p, cat, table, .All, mode, returning, .Insert(move row), mut facts, mut work, mut tmp, header, mut out)?
+        }
+        .Update(stored, next, i) => {
+            let arm = plan.arms[i]
+            let rules = cat.tables[table.raw]
+            let indexes: IndexSet = .Selected(arm.indexes.view_of())
+            if src is .Prepared { write_budget(cat, rules, next, .All)? }
+            let primary = cat.trees[rules.primary.raw]
+            let same_pk = if primary.kind is .Rowids { stored.id == next.id } else { !arm.touches_pk }
+            if arm.indexes.len() == 0 && same_pk {
+                work.conflicts.clear()
+                if cat.epoch != p.schema_epoch { fail Error.Corrupt }
+                let rej = mu_accepts(mut p, cat.schema.tables[table.raw], rules, next, live_sql(p))?
+                if rej != 0 { fail_constraint(mut p, rej)? }
+                submit_upsert_checked(mut p, cat, table, indexes, returning, .Update(move stored, move next), hint, mut facts, mut work, mut tmp, header, mut out)?
+            } else {
+                // DO UPDATE always uses statement ABORT, irrespective of the enclosing INSERT.
+                mu_submit(mut p, cat, table, indexes, .Abort, returning, .Update(move stored, move next), mut facts, mut work, mut tmp, header, mut out)?
+            }
+        }
+    }
+}

@@ -1,0 +1,646 @@
+namespace bsqlite
+
+/// A large batch of point seeks costs more than abandoning an optional probe
+/// and scanning the table. Explicit INDEXED BY instead has a hard memory limit.
+priv const INDEX_PROBE_CAP: u64 = 256
+priv const MAX_INDEX_IDS: u64 = 1_048_576
+priv const MAX_INDEX_EQ: u64 = 4
+priv const EMPTY_INDEX_KEY: IndexKey = IndexKey { column: 0, coll: .Binary, desc: false }
+
+@derive(Copy)
+priv struct Edge { priv value: Val, priv inclusive: bool }
+
+@derive(Copy)
+priv struct Bounds {
+    priv lo: Option<Edge> = .None,
+    priv hi: Option<Edge> = .None,
+    priv equal: bool = false,
+}
+
+/// One bound operand stored inside a `Copy` [[IndexPlan]] without heap allocation.
+@derive(Copy)
+priv enum BoundVal {
+    Lit(Val),
+    /// Parameter slot index (0-based) resolved per execution against `values`.
+    Param(u32),
+    /// `TEXT` equal to `lits[off..off+len]` followed by one byte `last`.
+    PlusByte { off: u32, len: u32, last: u8 },
+    /// `TEXT` equal to `lits[a_off..a_off+a_len]` followed by `lits[b_off..b_off+b_len]`.
+    Concat { a_off: u32, a_len: u32, b_off: u32, b_len: u32 },
+    /// Single-byte `BLOB` `[byte]` used for the `BLOB` pass of `LIKE` prefix narrowing.
+    BlobByte(u8),
+}
+
+@derive(Copy)
+priv struct KeyEdge {
+    priv value: BoundVal,
+    priv inclusive: bool,
+}
+
+/// Leading equality prefix `0..eq_count` plus an optional range bound on the next key.
+@derive(Copy)
+priv struct CompositeSpec {
+    priv eq_count: u8 = 0,
+    priv has_range: bool = false,
+    /// Non-zero (`1..=0x7e`) when the range came from `LIKE 'prefix%'` on a `TEXT`
+    /// `NOCASE` index: holds the ASCII first byte so a second pass scans matching `BLOB`s.
+    priv like_byte: u8 = 0,
+    priv eq_keys: [IndexKey; 4] = [EMPTY_INDEX_KEY; 4],
+    priv eq_affs: [Affinity; 4] = [Affinity.None; 4],
+    priv eq_vals: [BoundVal; 4] = [BoundVal.Lit(.Null); 4],
+    priv range_key: IndexKey = EMPTY_INDEX_KEY,
+    priv range_aff: Affinity = .None,
+    priv range_lo: Option<KeyEdge> = .None,
+    priv range_hi: Option<KeyEdge> = .None,
+}
+
+@derive(Copy)
+priv enum IndexAccess {
+    All,
+    Bounded(IndexKey, Affinity, Bounds),
+    Composite(CompositeSpec),
+}
+
+@derive(Copy)
+enum IndexTail { Rowid, Primary(u64), Clustered(u64) }
+
+@derive(Copy)
+struct IndexPlan {
+    tail: IndexTail = .Rowid,
+    root: u32,
+    unique_eq: bool = false,
+    arity: u64,
+    access: IndexAccess,
+    all_stripped: bool = false,
+    ord_key: Option<IndexKey> = .None,
+}
+
+priv fn expr_all_stripped(q: Query, e: ExprId, strip: ExprStripSet) -> bool {
+    if expr_strip_set_contains(strip, e) { return true }
+    if q.exprs[e.raw].kind is .And(a, b) {
+        return expr_all_stripped(q, a, strip) && expr_all_stripped(q, b, strip)
+    }
+    false
+}
+
+priv fn plan_ord_key(keys: [IndexKey], access: IndexAccess) -> Option<IndexKey> {
+    match access {
+        .All => .None,
+        .Bounded(k, _, b) => {
+            if b.equal {
+                if keys.len >= 2 { .Some(keys[1]) } else { .None }
+            } else {
+                .Some(k)
+            }
+        }
+        .Composite(spec) => {
+            if spec.has_range {
+                .Some(spec.range_key)
+            } else {
+                let idx = spec.eq_count.to_u64()
+                if idx < keys.len { .Some(keys[idx]) } else { .None }
+            }
+        }
+    }
+}
+
+/// Exact `WHERE` conjunct IDs fully enforced by a planned [[IndexPlan]].
+priv struct ExprStripSet {
+    priv count: u8 = 0,
+    priv ids: [u32; 16] = [0; 16],
+}
+
+priv fn ExprStripSet.add(mut s: ExprStripSet, id: ExprId) {
+    for i in 0..s.count.to_u64() {
+        if s.ids[i] == id.raw { return }
+    }
+    if s.count.to_u64() < 16 {
+        s.ids[s.count.to_u64()] = id.raw
+        s.count += 1
+    }
+}
+
+priv fn expr_strip_set_contains(s: ExprStripSet, id: ExprId) -> bool {
+    for i in 0..s.count.to_u64() {
+        if s.ids[i] == id.raw { return true }
+    }
+    false
+}
+
+priv struct ColNarrow {
+    priv lo: Option<KeyEdge> = .None,
+    priv hi: Option<KeyEdge> = .None,
+    priv equal: bool = false,
+    priv like_byte: u8 = 0,
+    priv eq_expr: Option<ExprId> = .None,
+    priv lo_expr: Option<ExprId> = .None,
+    priv hi_expr: Option<ExprId> = .None,
+    priv between_expr: Option<ExprId> = .None,
+}
+
+/// Exact immediate successor of ASCII byte `b` (`1..=0x7e`) under `NOCASE` order.
+@inline
+priv fn nocase_next_byte(b: u8) -> u8 {
+    if b == 0x40 { return 0x5b }
+    if b >= 0x41 && b <= 0x5a { return b + 33 }
+    b + 1
+}
+
+@inline @overflow(wrap)
+priv fn swar_ascii_lower(x: u64) -> u64 {
+    let lo7 = x & 0x7f7f_7f7f_7f7f_7f7fu64
+    let hi_bit = 0x8080_8080_8080_8080u64
+    let ge_a = lo7 + 0x3f3f_3f3f_3f3f_3f3fu64
+    let le_z = (lo7 + 0x2525_2525_2525_2525u64) ^ hi_bit
+    let is_ascii = (x & hi_bit) ^ hi_bit
+    x | ((ge_a & le_z & is_ascii & hi_bit) >> 2u64)
+}
+
+@inline
+priv fn coll_tag(c: Collation) -> u8 {
+    match c { .Binary => 0u8, .NoCase => 1u8, .RTrim => 2u8, .Unknown => 3u8 }
+}
+
+@inline
+priv fn tag_coll(t: u8) -> Collation {
+    if t == 2u8 { .RTrim } else if t == 1u8 { .NoCase } else if t == 0u8 { .Binary } else { .Unknown }
+}
+
+@inline(always)
+priv fn int_w(t: u8) -> u64 {
+    if t <= 4u8 { t.to_u64() } else if t >= 8u8 { 0u64 } else if t == 6u8 { 8u64 } else { 6u64 }
+}
+
+@cold
+priv fn read_int_wide(b: [u8], at: u64, t: u8) -> i64 {
+    page_int(b, at, t)
+}
+
+/// Signed integer of SQLite serial type `t` (1..=6, 8, 9) at `at` without a
+/// byte-by-byte loop when fewer than 8 bytes remain in the slice.
+@inline(always) @overflow(wrap)
+priv fn read_int_fast(b: [u8], at: u64, t: u8) -> i64 {
+    if t == 1u8 && at < b.len { return (b[at].to_u64() << 56u64).to_i64() >> 56i64 }
+    if t == 2u8 && b.len >= 2 && at <= b.len - 2 {
+        return (std.bytes.load_u16_be(b, at).to_u64() << 48u64).to_i64() >> 48i64
+    }
+    if t == 3u8 && b.len >= 3 && at <= b.len - 3 {
+        return (((b[at].to_u64() << 16u64) | std.bytes.load_u16_be(b, at + 1u64).to_u64()) << 40u64).to_i64() >> 40i64
+    }
+    if t == 4u8 && b.len >= 4 && at <= b.len - 4 {
+        return (std.bytes.load_u32_be(b, at).to_u64() << 32u64).to_i64() >> 32i64
+    }
+    if t == 8u8 { return 0i64 }
+    if t == 9u8 { return 1i64 }
+    if t == 6u8 && b.len >= 8 && at <= b.len - 8 { return std.bytes.load_u64_be(b, at).to_i64() }
+    read_int_wide(b, at, t)
+}
+
+/// Cold wrapper so the rare final-7-byte integer tail stays out of hot seek loops.
+priv fn page_int_tail(page: [u8], at: u64, t: u8) -> i64 {
+    if t == 8u8 { return 0i64 }
+    if t == 9u8 { return 1i64 }
+    if t < 1u8 || t > 6u8 { return 0i64 }
+    let w = int_width(t)
+    if w > page.len() || at > page.len() - w { return 0i64 }
+    read_int_fast(page, at, t)
+}
+
+@inline(always) @overflow(wrap)
+priv fn page_int_inline(page: [u8], at: u64, t: u8, w: u64) -> i64 {
+    if w == 0 { return (t - 8u8).to_i64() }
+    if page.len() >= 8 && at <= page.len() - 8 {
+        return std.bytes.load_u64_be(page, at).to_i64() >> ((8u64 - w) << 3u64).to_i64()
+    }
+    page_int_tail(page, at, t)
+}
+
+/// Conservative check for whether text `b` could equal any numeric value under
+/// SQLite TEXT comparison affinity (used to gate early 1-row unique termination).
+@inline
+priv fn text_could_be_num(b: [u8]) -> bool {
+    let i = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0bu8 || c == 0x0cu8 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i < b.len && (b[i] == '-' || b[i] == '+') { i += 1 }
+    if i >= b.len { return false }
+    let d = b[i]
+    (d >= '0' && d <= '9') || d == '.' || d == 'I' || d == 'i' || d == 'N' || d == 'n'
+}
+
+@inline
+priv fn is_full_eq_access(access: IndexAccess, key_count: u64) -> bool {
+    if key_count == 0 { return false }
+    match access {
+        .All => false,
+        .Bounded(_, _, b) => b.equal && key_count == 1,
+        .Composite(s) => !s.has_range && s.like_byte == 0 && s.eq_count.to_u64() == key_count,
+    }
+}
+
+@cold
+priv fn cmp_text_other(a: [u8], b: [u8], coll: u8) -> Ordering {
+    compare_text(a, b, tag_coll(coll))
+}
+
+@cold @overflow(wrap)
+priv fn cmp_text_nocase_slow(a: [u8], b: [u8], start: u64) -> Ordering {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = start
+    while n - i >= 8 {
+        let la = swar_ascii_lower(std.bytes.load_u64_be(a, i))
+        if has_zero_byte(la) { break }
+        let lb = swar_ascii_lower(std.bytes.load_u64_be(b, i))
+        if la != lb { return if la < lb { .Less } else { .Greater } }
+        i += 8
+    }
+    while i < n {
+        let x = std.text.ascii_lower(a[i])
+        let y = std.text.ascii_lower(b[i])
+        if x != y { return x.cmp(y) }
+        if x == 0 { break }
+        i += 1
+    }
+    a.len.cmp(b.len)
+}
+
+@inline @overflow(wrap)
+priv fn cmp_bytes_bin(a: [u8], b: [u8]) -> Ordering {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    if n >= 8 {
+        let xa = std.bytes.load_u64_be(a, 0)
+        let xb = std.bytes.load_u64_be(b, 0)
+        if xa != xb { return if xa < xb { .Less } else { .Greater } }
+        if n <= 16 {
+            let ta = std.bytes.load_u64_be(a, n - 8)
+            let tb = std.bytes.load_u64_be(b, n - 8)
+            if ta != tb { return if ta < tb { .Less } else { .Greater } }
+            return a.len.cmp(b.len)
+        }
+        return bytes_cmp_after8(a, b)
+    }
+    if n >= 4 {
+        let xa = std.bytes.load_u32_be(a, 0)
+        let xb = std.bytes.load_u32_be(b, 0)
+        if xa != xb { return if xa < xb { .Less } else { .Greater } }
+        let ta = std.bytes.load_u32_be(a, n - 4)
+        let tb = std.bytes.load_u32_be(b, n - 4)
+        if ta != tb { return if ta < tb { .Less } else { .Greater } }
+        return a.len.cmp(b.len)
+    }
+    let i: u64 = 0
+    while i < n {
+        let x = a[i]
+        let y = b[i]
+        if x != y { return x.cmp(y) }
+        i += 1
+    }
+    a.len.cmp(b.len)
+}
+
+@inline @overflow(wrap)
+priv fn cmp_text_nocase(a: [u8], b: [u8]) -> Ordering {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    if n >= 8 {
+        let la = swar_ascii_lower(std.bytes.load_u64_be(a, 0))
+        if !has_zero_byte(la) {
+            let lb = swar_ascii_lower(std.bytes.load_u64_be(b, 0))
+            if la != lb { return if la < lb { .Less } else { .Greater } }
+            if n <= 16 {
+                let ta = swar_ascii_lower(std.bytes.load_u64_be(a, n - 8))
+                if !has_zero_byte(ta) {
+                    let tb = swar_ascii_lower(std.bytes.load_u64_be(b, n - 8))
+                    if ta != tb { return if ta < tb { .Less } else { .Greater } }
+                    return a.len.cmp(b.len)
+                }
+            }
+            return cmp_text_nocase_slow(a, b, 8)
+        }
+    }
+    cmp_text_nocase_slow(a, b, 0)
+}
+
+/// Fast text comparison matching `compare_text` (including `NOCASE` NUL-stop + length tie-break).
+@inline @overflow(wrap)
+priv fn cmp_text_fast(a: [u8], b: [u8], coll: u8) -> Ordering {
+    if coll == 0u8 { return cmp_bytes_bin(a, b) }
+    if coll == 1u8 { return cmp_text_nocase(a, b) }
+    cmp_text_other(a, b, coll)
+}
+
+/// Compares `va` against the logical concatenation `a ++ b` without allocating.
+priv fn cmp_text_parts(va: [u8], a: [u8], b: [u8], coll: u8) -> Ordering {
+    if coll == 0u8 {
+        let m = if va.len < a.len { va.len } else { a.len }
+        let o1 = std.bytes.cmp(va[0..m], a[0..m])
+        if !(o1 is .Equal) { return o1 }
+        if va.len < a.len { return .Less }
+        return std.bytes.cmp(va[a.len..va.len], b)
+    }
+    if coll == 1u8 {
+        let total = a.len + b.len
+        let m = if va.len < a.len { va.len } else { a.len }
+        let i = 0u64
+        while i < m {
+            let x = std.text.ascii_lower(va[i])
+            let y = std.text.ascii_lower(a[i])
+            if x != y { return x.cmp(y) }
+            if x == 0 { return va.len.cmp(total) }
+            i += 1
+        }
+        if va.len < a.len { return .Less }
+        let rem = va.len - a.len
+        let m2 = if rem < b.len { rem } else { b.len }
+        let j = 0u64
+        while j < m2 {
+            let x = std.text.ascii_lower(va[a.len + j])
+            let y = std.text.ascii_lower(b[j])
+            if x != y { return x.cmp(y) }
+            if x == 0 { return va.len.cmp(total) }
+            j += 1
+        }
+        return va.len.cmp(total)
+    }
+    let vn = rtrim_len(va)
+    let bn = rtrim_len(b)
+    let an = if bn == 0 { rtrim_len(a) } else { a.len }
+    let m = if vn < an { vn } else { an }
+    let o1 = std.bytes.cmp(va[0..m], a[0..m])
+    if !(o1 is .Equal) { return o1 }
+    if vn < an { return .Less }
+    std.bytes.cmp(va[an..vn], b[0..bn])
+}
+
+@inline
+priv fn cmp_text_bound(va: [u8], bv: BoundVal, coll: u8, lits: [u8]) -> Option<Ordering> {
+    match bv {
+        .Lit(.LitText { off, len }) =>
+            .Some(cmp_text_fast(va, lits[off.to_u64()..(off.to_u64() + len.to_u64())], coll)),
+        .PlusByte { off, len, last } => {
+            let one: [u8; 1] = [last]
+            .Some(cmp_text_parts(va, lits[off.to_u64()..(off.to_u64() + len.to_u64())], one, coll))
+        }
+        .Concat { a_off, a_len, b_off, b_len } => {
+            let a = lits[a_off.to_u64()..(a_off.to_u64() + a_len.to_u64())]
+            let b = lits[b_off.to_u64()..(b_off.to_u64() + b_len.to_u64())]
+            .Some(cmp_text_parts(va, a, b, coll))
+        }
+        _ => .None,
+    }
+}
+
+priv fn bound_text_slice(bv: BoundVal, lits: [u8]) -> Option<[u8]> from { lits } {
+    match bv {
+        .Lit(.LitText { off, len }) => .Some(lits[off.to_u64()..(off.to_u64() + len.to_u64())]),
+        _ => .None,
+    }
+}
+
+priv fn bound_is_text(bv: BoundVal) -> bool {
+    match bv {
+        .Lit(v) => is_text(v),
+        .PlusByte { .. } => true,
+        .Concat { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn bound_is_blob(bv: BoundVal) -> bool {
+    match bv {
+        .Lit(v) => class_rank(v) == 3,
+        .BlobByte(_) => true,
+        _ => false,
+    }
+}
+
+priv fn bound_is_below_blob(bv: BoundVal) -> bool {
+    match bv {
+        .Lit(v) => !(v is .Null) && class_rank(v) < 3,
+        .PlusByte { .. } => true,
+        .Concat { .. } => true,
+        .BlobByte(_) => false,
+        .Param(_) => false,
+    }
+}
+
+priv fn cmp_bounds_same(a: BoundVal, b: BoundVal, aff: Affinity, coll: Collation, lits: [u8]) -> Option<Ordering> {
+    if !(aff is .Real) && a is .Lit(.Int(x)) && b is .Lit(.Int(y)) { return .Some(x.cmp(y)) }
+    if !numeric_affinity(aff) {
+        if bound_is_text(a) && bound_is_blob(b) { return .Some(.Less) }
+        if bound_is_blob(a) && bound_is_text(b) { return .Some(.Greater) }
+        if bound_text_slice(a, lits) is .Some(sa) { return cmp_text_bound(sa, b, coll_tag(coll), lits) }
+        if bound_text_slice(b, lits) is .Some(sb) {
+            if cmp_text_bound(sb, a, coll_tag(coll), lits) is .Some(o) { return .Some(flip_ord(o)) }
+        }
+    }
+    .None
+}
+
+priv fn tighter_lo(cand: KeyEdge, prev: KeyEdge, aff: Affinity, coll: Collation, lits: [u8]) -> bool {
+    match cmp_bounds_same(cand.value, prev.value, aff, coll, lits) {
+        .Some(.Greater) => true,
+        .Some(.Equal) => !cand.inclusive && prev.inclusive,
+        _ => false,
+    }
+}
+
+priv fn tighter_hi(cand: KeyEdge, prev: KeyEdge, aff: Affinity, coll: Collation, lits: [u8]) -> bool {
+    match cmp_bounds_same(cand.value, prev.value, aff, coll, lits) {
+        .Some(.Less) => true,
+        .Some(.Equal) => !cand.inclusive && prev.inclusive,
+        _ => false,
+    }
+}
+
+priv fn is_strippable_col(t: TableRef, key: IndexKey, aff: Affinity) -> bool {
+    if key.coll is .Unknown || is_rowid_col(t, key.column) || key.column.to_u64() >= t.cols.len { return false }
+    let col = t.cols[key.column]
+    !col.generated_virtual && col.slot >= 0 && col.affinity == aff
+}
+
+priv fn extract_bound_val(q: Query, aff: Affinity, allow_params: bool, e: ExprId) -> Option<(BoundVal, bool)> {
+    if !(q.facts[e.raw].aff is .None) { return .None }
+    match q.exprs[e.raw].kind {
+        .Lit(v) => if v is .Null { .None } else { .Some((.Lit(v), true)) },
+        .Extension(site) => {
+            if allow_params && site.to_u64() < q.operands.len() {
+                .Some((.Param(q.operands[site].slot.raw), true))
+            } else { .None }
+        }
+        .Bin(cb) => {
+            if cb.op != OP_CONCAT || numeric_affinity(aff) { return .None }
+            let .Lit(.LitText { off: ao, len: al }) = q.exprs[cb.lhs.raw].kind else { return .None }
+            let .Lit(.LitText { off: bo, len: bl }) = q.exprs[cb.rhs.raw].kind else { return .None }
+            .Some((.Concat { a_off: ao, a_len: al, b_off: bo, b_len: bl }, false))
+        }
+        _ => .None,
+    }
+}
+
+priv fn apply_cmp_edge(op: u8, edge: KeyEdge, aff: Affinity, coll: Collation, lits: [u8],
+                       tag: Option<ExprId>, mut n: ColNarrow) {
+    if op == CMP_EQ {
+        n.lo = .Some(edge)
+        n.hi = .Some(edge)
+        n.equal = true
+        n.like_byte = 0
+        n.eq_expr = tag
+        n.lo_expr = .None
+        n.hi_expr = .None
+        n.between_expr = .None
+    } else if op == CMP_LT || op == CMP_LE {
+        let replace = match n.hi {
+            .None => true,
+            .Some(prev) => tighter_hi(edge, prev, aff, coll, lits),
+        }
+        if replace {
+            n.hi = .Some(edge)
+            n.hi_expr = tag
+        }
+    } else if op == CMP_GT || op == CMP_GE {
+        let replace = match n.lo {
+            .None => true,
+            .Some(prev) => tighter_lo(edge, prev, aff, coll, lits),
+        }
+        if replace {
+            n.lo = .Some(edge)
+            n.lo_expr = tag
+        }
+    }
+}
+
+priv fn narrow_col(q: Query, t: TableRef, key: IndexKey, aff: Affinity, allow_params: bool,
+                   e: ExprId, mut n: ColNarrow) {
+    if n.equal { return }
+    let lits = q.lits.view_of()
+    let expr: ExprKind = q.exprs[e.raw].kind
+    if expr is .And(x, y) {
+        narrow_col(q, t, key, aff, allow_params, x, mut n)
+        narrow_col(q, t, key, aff, allow_params, y, mut n)
+    } else if expr is .CmpCol(x) && x.col == key.column && x.coll == key.coll && !(x.lit is .Null) {
+        if x.op == CMP_NE || x.op < CMP_EQ || x.op > CMP_GE { return }
+        let edge = KeyEdge { value: .Lit(x.lit), inclusive: x.op != CMP_LT && x.op != CMP_GT }
+        let tag: Option<ExprId> = if x.aff == aff && is_strippable_col(t, key, aff) { .Some(e) } else { .None }
+        apply_cmp_edge(x.op, edge, aff, key.coll, lits, tag, mut n)
+    } else if expr is .Bin(bn) && bn.op != CMP_NE && bn.op >= CMP_EQ && bn.op <= CMP_GE {
+        let (col_e, other_e, op) = if q.exprs[bn.lhs.raw].kind is .Col {
+            (bn.lhs, bn.rhs, bn.op)
+        } else {
+            (bn.rhs, bn.lhs, flip_cmp(bn.op))
+        }
+        let .Col(ci) = q.exprs[col_e.raw].kind else { return }
+        if ci != key.column || comparison_coll(q, bn.lhs, bn.rhs) != key.coll { return }
+        let .Some((bv, strippable)) = extract_bound_val(q, aff, allow_params, other_e) else { return }
+        let edge = KeyEdge { value: bv, inclusive: op != CMP_LT && op != CMP_GT }
+        let tag: Option<ExprId> = if strippable && is_strippable_col(t, key, aff) { .Some(e) } else { .None }
+        apply_cmp_edge(op, edge, aff, key.coll, lits, tag, mut n)
+    } else if expr is .Between(b) && !b.negated {
+        let .Col(ci) = q.exprs[b.operand.raw].kind else { return }
+        if ci != key.column { return }
+        let had_lo = n.lo is .Some
+        let had_hi = n.hi is .Some
+        let can_strip = is_strippable_col(t, key, aff) && !had_lo && !had_hi
+        let lo_strip = false
+        let hi_strip = false
+        if comparison_coll(q, b.operand, b.lo) == key.coll {
+            if extract_bound_val(q, aff, allow_params, b.lo) is .Some((bv, st)) {
+                let edge = KeyEdge { value: bv, inclusive: true }
+                apply_cmp_edge(CMP_GE, edge, aff, key.coll, lits, .None, mut n)
+                if !had_lo && st { lo_strip = true }
+            }
+        }
+        if comparison_coll(q, b.operand, b.hi) == key.coll {
+            if extract_bound_val(q, aff, allow_params, b.hi) is .Some((bv, st)) {
+                let edge = KeyEdge { value: bv, inclusive: true }
+                apply_cmp_edge(CMP_LE, edge, aff, key.coll, lits, .None, mut n)
+                if !had_hi && st { hi_strip = true }
+            }
+        }
+        if can_strip && lo_strip && hi_strip {
+            n.lo_expr = .Some(e)
+            n.hi_expr = .Some(e)
+            n.between_expr = .Some(e)
+        }
+    } else if expr is .Like(la) && !la.negated && la.escape is .None && aff is .Text && key.coll is .NoCase {
+        let .Col(ci) = q.exprs[la.operand.raw].kind else { return }
+        if ci != key.column || !(q.facts[la.pattern.raw].aff is .None) { return }
+        let .Lit(.LitText { off, len }) = q.exprs[la.pattern.raw].kind else { return }
+        if len.to_u64() > 50_000 { return }
+        let raw = lits[off.to_u64()..(off.to_u64() + len.to_u64())]
+        let plen = 0u64
+        while plen < raw.len && raw[plen] != 0 && raw[plen] != '%' && raw[plen] != '_' { plen += 1 }
+        while plen > 0 && raw[plen - 1] >= 0x7f { plen -= 1 }
+        if plen == 0 || raw[0] >= 0x7f { return }
+        let next_b = nocase_next_byte(raw[plen - 1])
+        let lo_edge = KeyEdge { value: .Lit(.LitText { off, len: plen.to_u32() }), inclusive: true }
+        let hi_edge = KeyEdge { value: .PlusByte { off, len: (plen - 1).to_u32(), last: next_b }, inclusive: false }
+        apply_cmp_edge(CMP_GE, lo_edge, aff, key.coll, lits, .None, mut n)
+        apply_cmp_edge(CMP_LT, hi_edge, aff, key.coll, lits, .None, mut n)
+        if n.like_byte == 0 { n.like_byte = raw[0] }
+    }
+}
+
+priv fn record_col_strip(n: ColNarrow, mut strip: ExprStripSet) {
+    if n.equal {
+        if n.eq_expr is .Some(id) { strip.add(id) }
+        return
+    }
+    // Two-phase LIKE overwrites range bounds during the BLOB pass, so keep range/BETWEEN filters.
+    if n.like_byte != 0 { return }
+    if n.between_expr is .Some(be) {
+        if n.lo_expr == .Some(be) && n.hi_expr == .Some(be) { strip.add(be) }
+        else {
+            if n.lo_expr is .Some(id) && id != be { strip.add(id) }
+            if n.hi_expr is .Some(id) && id != be { strip.add(id) }
+        }
+        return
+    }
+    if n.lo_expr is .Some(id) { strip.add(id) }
+    if n.hi_expr is .Some(id) { strip.add(id) }
+}
+
+priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_params: bool,
+                    mut strip: ExprStripSet) -> Option<IndexAccess> {
+    if keys.len == 0 { return .None }
+    let spec = CompositeSpec {}
+    let limit = std.num.min(keys.len, MAX_INDEX_EQ + 1)
+    let k = 0u64
+    while k < limit {
+        let key = keys[k]
+        if key.coll is .Unknown { break }
+        if allow_params && is_rowid_col(t, key.column) { break }
+        let aff = column_affinity(t, key.column)
+        let n = ColNarrow {}
+        narrow_col(q, t, key, aff, allow_params, fe, mut n)
+        if n.equal {
+            if spec.eq_count.to_u64() >= MAX_INDEX_EQ { break }
+            let .Some(edge) = n.lo else { break }
+            let slot = spec.eq_count.to_u64()
+            spec.eq_keys[slot] = key
+            spec.eq_affs[slot] = aff
+            spec.eq_vals[slot] = edge.value
+            spec.eq_count += 1
+            record_col_strip(n, mut strip)
+            k += 1
+            continue
+        }
+        if n.lo is .Some || n.hi is .Some {
+            spec.has_range = true
+            spec.range_key = key
+            spec.range_aff = aff
+            spec.range_lo = n.lo
+            spec.range_hi = n.hi
+            spec.like_byte = n.like_byte
+            record_col_strip(n, mut strip)
+        }
+        break
+    }
+    if spec.eq_count == 0 && !spec.has_range { return .None }
+    .Some(pack_access(spec))
+}

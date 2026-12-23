@@ -1,0 +1,322 @@
+namespace bsqlite
+
+// Only a child may claim a parent. A slot holds one 24-byte Vec owner;
+// neither the database nor the prepared statement moves on a normal call.
+// Place small hot ABI metadata before the multi-kilobyte engine structs so
+// `parent`/`last` share the leading cache line of each cell.
+@derive(Copy)
+priv enum AbiDiagnostic { Good, Range, Error(Error) }
+@derive(Copy)
+priv struct AbiErrMeta { priv primary: i32 = 0, priv ext: i32 = 0, priv offset: i32 = -1 }
+@repr(C)
+priv struct AbiConnection { priv last: AbiDiagnostic, priv meta: AbiErrMeta = AbiErrMeta {}, priv gate_val: u64 = GATE_BUSY, priv db: Database }
+@repr(C)
+priv struct AbiPrepared { priv parent: u64, priv last: AbiDiagnostic, priv meta: AbiErrMeta = AbiErrMeta {}, priv stmt: Statement }
+
+priv const DB_KEY: std.hot.BoxKey<Vec<AbiConnection>> = std.hot.box_key<Vec<AbiConnection>>()
+priv const CHILD_KEY: std.hot.BoxKey<Vec<AbiPrepared>> = std.hot.box_key<Vec<AbiPrepared>>()
+priv struct DbClaim { priv lease: std.hot.BoxLease<Vec<AbiConnection>>, priv data: Vec<AbiConnection> }
+priv struct ChildClaim { priv lease: std.hot.BoxLease<Vec<AbiPrepared>>, priv data: Vec<AbiPrepared> }
+
+pub const ABI_READER: u32 = 1
+pub const ABI_WRITER: u32 = 6
+
+pub const ABI_INTEGER: u32 = 1
+pub const ABI_FLOAT: u32 = 2
+pub const ABI_TEXT: u32 = 3
+pub const ABI_BLOB: u32 = 4
+pub const ABI_NULL: u32 = 5
+
+/// The runtime returns zero when a trap crosses the export boundary.
+pub const ABI_TRAP: i32 = 0
+pub const ABI_OK: i32 = 1
+pub const ABI_ROW: i32 = 100
+pub const ABI_DONE: i32 = 101
+
+pub const ABI_SQL: i32 = -1
+/// Handle contention returns ABI_BUSY; file lock contention returns ABI_FILE_BUSY.
+pub const ABI_BUSY: i32 = -5
+pub const ABI_FILE_BUSY: i32 = -6
+pub const ABI_IO: i32 = -10
+pub const ABI_CORRUPT: i32 = -11
+pub const ABI_NOTFOUND: i32 = -12
+pub const ABI_FULL: i32 = -13
+pub const ABI_LIMIT: i32 = -18
+pub const ABI_CONSTRAINT: i32 = -19
+pub const ABI_MISMATCH: i32 = -20
+pub const ABI_MISUSE: i32 = -21
+pub const ABI_RANGE: i32 = -25
+pub const ABI_NOTADB: i32 = -26
+pub const ABI_UNSUPPORTED: i32 = -1001
+pub const ABI_TX: i32 = -1002
+pub const ABI_AMBIGUOUS: i32 = -1003
+pub const ABI_OVERFLOW: i32 = -1004
+pub const ABI_TRUNCATED: i32 = -1005
+pub const ABI_PIPE: i32 = -1006
+
+priv const ABI_READONLY: i32 = -8
+priv const ABI_CANTOPEN: i32 = -14
+
+priv const EXT_BUSY_SNAPSHOT: i32 = 517
+priv const EXT_CONSTRAINT_CHECK: i32 = 275
+priv const EXT_CONSTRAINT_FOREIGNKEY: i32 = 787
+priv const EXT_CONSTRAINT_NOTNULL: i32 = 1299
+priv const EXT_CONSTRAINT_PRIMARYKEY: i32 = 1555
+priv const EXT_CONSTRAINT_TRIGGER: i32 = 1811
+priv const EXT_CONSTRAINT_UNIQUE: i32 = 2067
+priv const EXT_CONSTRAINT_ROWID: i32 = 2579
+priv const EXT_CONSTRAINT_DATATYPE: i32 = 3091
+
+@inline
+priv fn clear_pager_err(mut p: Pager) {
+    if p.err_primary != 0 { p.err_primary = 0 }
+    if p.err_ext != 0 { p.err_ext = 0 }
+}
+
+@inline
+priv fn fail_constraint(mut p: Pager, ext: i32) fails { Error } {
+    p.err_ext = ext
+    fail Error.Constraint
+}
+
+priv fn abi_code(e: Error) -> i32 {
+    match e {
+        .Sql => ABI_SQL,
+        .Busy => ABI_FILE_BUSY,
+        .Io => ABI_IO,
+        .Corrupt => ABI_CORRUPT,
+        .NotFound => ABI_NOTFOUND,
+        .ResourceLimit => ABI_LIMIT,
+        .Full => ABI_FULL,
+        .Constraint => ABI_CONSTRAINT,
+        .Mismatch => ABI_MISMATCH,
+        .Usage => ABI_MISUSE,
+        .InvalidHeader => ABI_NOTADB,
+        .Unsupported => ABI_UNSUPPORTED,
+        .Transaction => ABI_TX,
+        .Ambiguous => ABI_AMBIGUOUS,
+        .IntegerOverflow => ABI_OVERFLOW,
+        .Truncated => ABI_TRUNCATED,
+        .BrokenPipe => ABI_PIPE,
+    }
+}
+
+@inline
+priv fn err_offset_of(e: Error) -> i32 {
+    match e {
+        .Sql(at) => if at > 2147483647u64 { 2147483647i32 } else { at.to_i32() }
+        _ => -1i32,
+    }
+}
+
+@inline
+priv fn meta_from_err(p: Pager, e: Error) -> AbiErrMeta {
+    let primary = if p.err_primary == ABI_READONLY && e is .Transaction { ABI_READONLY }
+        else if p.err_primary == ABI_BUSY && e is .Busy { ABI_BUSY }
+        else { abi_code(e) }
+    let ext = match e {
+        .Constraint => p.err_ext,
+        .Busy => if p.err_ext == EXT_BUSY_SNAPSHOT { p.err_ext } else { 0 },
+        _ => 0,
+    }
+    AbiErrMeta { primary, ext, offset: err_offset_of(e) }
+}
+
+@inline
+priv fn clear_diag(mut last: AbiDiagnostic, mut meta: AbiErrMeta) {
+    if !(last is .Good) { last = .Good }
+    if meta.primary != 0 || meta.ext != 0 || meta.offset != -1 { meta = AbiErrMeta {} }
+}
+
+@inline
+priv fn set_range_diag(mut last: AbiDiagnostic, mut meta: AbiErrMeta) -> i32 {
+    last = .Range
+    meta = AbiErrMeta { primary: ABI_RANGE, ext: 0, offset: -1 }
+    ABI_RANGE
+}
+
+@inline
+priv fn set_simple_err(mut last: AbiDiagnostic, mut meta: AbiErrMeta, e: Error) -> i32 {
+    let rc = abi_code(e)
+    last = .Error(e)
+    meta = AbiErrMeta { primary: rc, ext: 0, offset: err_offset_of(e) }
+    rc
+}
+
+priv fn record_pager_err(mut p: Pager, mut last: AbiDiagnostic, mut meta: AbiErrMeta, e: Error) -> i32 {
+    meta = meta_from_err(p, e)
+    clear_pager_err(mut p)
+    last = .Error(e)
+    abi_code(e)
+}
+
+priv fn abi_copy(src: [u8], mut out: [u8]) -> u64 {
+    if src.len == 0 || out.len == 0 { return src.len }
+    let _ = std.slice.copy_bytes(mut out, src)
+    src.len
+}
+
+priv fn abi_message(last: AbiDiagnostic, mut out: [u8]) -> u64 {
+    match last {
+        .Good => abi_copy(b"not an error", mut out),
+        .Range => abi_copy(b"index out of range", mut out),
+        .Error(e) => abi_copy(error_text(e), mut out),
+    }
+}
+
+priv fn abi_sql(bytes: [u8]) -> str fails { Error } {
+    if until_nul(bytes).len != bytes.len { fail Error.Usage }
+    try { std.text.from_utf8_slice(bytes)? } catch { _ => fail Error.Usage }
+}
+
+priv fn abi_close(move slot: Vec<AbiConnection>) needs { std.sys.Fs } {
+    abi_invariant(slot.len_linear() == 1)
+    for c in move slot {
+        let AbiConnection { db, .. } = move c
+        Database.close(move db)
+    }
+}
+
+priv fn abi_invariant(ok: bool) requires ok {}
+
+/// Bit layout of `StatementFamily.gate`.
+/// - Bit 0 (`GATE_BUSY`): 1 while `DB_KEY` is claimed by `claim_db`,
+///   `finish_child`, `step_child_with_db`, or `reset_child_with_db` (odd word).
+///   There is a narrow two-op window between `try_box_ticket(DB_KEY)` and
+///   `db_gate_acquire` before any mutation of `db`; a concurrent `reset_child`
+///   or `try_pop_range_buf` reading `gate` in that window never touches `DB_KEY`
+///   memory and linearizes before the claim.
+/// - Bits 1..3: mirror parent flags forcing `reset_child` or `step_child_live`
+///   to claim `DB_KEY`.
+/// - Bits 4..63: wrapping sequence incremented on releases that publish a new
+///   flag state or may invalidate buffered `FastRange` rows (`rb_gate`).
+/// `AbiConnection.gate_val` caches the last released even value (initialized to
+/// `GATE_BUSY` until the first release); every claim writes `gate_val | 1` with
+/// `.Release` on entry and unconditionally writes an even value back with
+/// `.Release` before `box_restore`.
+priv const GATE_BUSY: u64 = 1
+priv const GATE_DIRTY: u64 = 2
+priv const GATE_NO_FAST: u64 = 4
+priv const GATE_STEP_SLOW: u64 = 8
+priv const GATE_RESET_MASK: u64 = 7
+priv const GATE_STEP_MASK: u64 = 15
+priv const GATE_SEQ_STEP: u64 = 16
+priv const GATE_SEQ_MASK: u64 = 0xffff_ffff_ffff_fff0
+
+@inline
+priv fn gate_store(gate: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(gate, |word: std.sync.Atomic<u64>| {
+        std.sync.Atomic.store(word, value, .Release)
+    })
+}
+
+@inline
+priv fn db_gate_set(c: AbiConnection, value: u64) {
+    if c.db.family is .Some(f) {
+        gate_store(f.gate, value)
+    }
+}
+
+@inline
+priv fn db_gate_acquire(c: AbiConnection) {
+    db_gate_set(c, c.gate_val | GATE_BUSY)
+}
+
+priv fn db_gate_flags(c: AbiConnection) -> u64 {
+    let flags = 0u64
+    if !(c.last is .Good) { flags |= GATE_DIRTY }
+    let p = c.db.session.pager
+    if !p.fast_paths || p.phase is .Poisoned { flags |= GATE_NO_FAST | GATE_STEP_SLOW }
+    if p.phase is .Opening || p.lease.guard is .Watch | .Absent ||
+        p.live_sql is .Some || p.real_now_ns is .Some ||
+        p.err_primary != 0 || p.err_ext != 0 || c.db.session.active_readers == 0 {
+        flags |= GATE_STEP_SLOW
+    }
+    flags
+}
+
+priv fn db_gate_write(mut c: AbiConnection, flags: u64, bump: bool) -> u64 {
+    let seq = c.gate_val & GATE_SEQ_MASK
+    let next = (if bump { seq.wrapping_add(GATE_SEQ_STEP) } else { seq }) | flags
+    c.gate_val = next
+    if c.db.family is .Some(f) {
+        gate_store(f.gate, next)
+        return next
+    }
+    1
+}
+
+priv fn db_gate_sync(mut c: AbiConnection, bump: bool) {
+    let flags = db_gate_flags(c)
+    let _ = db_gate_write(mut c, flags, bump)
+}
+
+@inline
+priv fn put_db(move held: DbClaim) {
+    let DbClaim { lease, data } = move held
+    if data.len_linear() == 1 { db_gate_sync(mut data[0], true) }
+    std.hot.box_restore(move lease, move data)
+}
+
+@inline
+priv fn put_child(move held: ChildClaim) {
+    let ChildClaim { lease, data } = move held
+    std.hot.box_restore(move lease, move data)
+}
+
+@inline
+priv fn claim_db(handle: u64) -> Result<DbClaim, i32> {
+    let ticket = match std.hot.try_box_ticket<Vec<AbiConnection>>(handle, DB_KEY) {
+        .Busy => return .Err(ABI_BUSY),
+        .Invalid => return .Err(ABI_MISUSE),
+        .Claimed(t) => move t,
+    }
+    let (lease, data) = std.hot.box_open(move ticket)
+    if data.len_linear() == 1 { db_gate_acquire(data[0]) }
+    .Ok(DbClaim { lease, data })
+}
+
+@inline
+priv fn claim_child(handle: u64) -> Result<ChildClaim, i32> {
+    let ticket = match std.hot.try_box_ticket<Vec<AbiPrepared>>(handle, CHILD_KEY) {
+        .Busy => return .Err(ABI_BUSY),
+        .Invalid => return .Err(ABI_MISUSE),
+        .Claimed(t) => move t,
+    }
+    let (lease, data) = std.hot.box_open(move ticket)
+    .Ok(ChildClaim { lease, data })
+}
+
+priv fn publish_db(move db: Database, mut out: u64) -> i32 needs { std.sys.Fs } {
+    let slot = Vec.new_linear<AbiConnection>()
+    slot.push_linear(AbiConnection { last: .Good, db })
+    match std.hot.try_box_new_shared_with_key(move slot, DB_KEY) {
+        .Ok(id) => { out = id; ABI_OK }
+        .Err(lost) => { abi_close(move lost); abi_code(.ResourceLimit) }
+    }
+}
+
+priv fn box_statement(parent: u64, mut db: Database, move stmt: Statement) -> u64 needs { std.sys.Fs } fails { Error } {
+    let slot = Vec.new_linear<AbiPrepared>()
+    slot.push_linear(AbiPrepared { parent, last: .Good, stmt })
+    match std.hot.try_box_new_shared_with_key(move slot, CHILD_KEY) {
+        .Ok(id) => id,
+        .Err(lost) => {
+            let error = Error.ResourceLimit
+            for child in move lost {
+                let AbiPrepared { stmt: held_stmt, .. } = move child
+                match Statement.finish(move held_stmt, mut db) {
+                    .Closed => (),
+                    .Failed(e) => { error = e }
+                    .WrongOwner(st) => { release_statement(move st); abi_invariant(false) }
+                }
+            }
+            fail error
+        }
+    }
+}
+
+priv fn publish_child(parent: u64, mut db: Database, move sql: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let stmt = prepare_owned_checked(mut db, move sql)?
+    box_statement(parent, mut db, move stmt)?
+}

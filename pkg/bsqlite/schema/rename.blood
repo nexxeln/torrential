@@ -1,0 +1,243 @@
+namespace bsqlite
+
+priv fn add_key_uses(sql: str, open: u64, t: Table, table: TableId, mut refs: Vec<BoundUse>) fails { Error } {
+    let end = find_close_paren(sql, open)
+    if end >= sql.len { fail Error.Corrupt }
+    for seg in split_items(sql, open + 1, end) {
+        let key = plain_key(sql, seg, false)?
+        let .Some(ci) = t.col_index(span_text(sql, key.field)) else { fail Error.Corrupt }
+        let part: RefPart = .Column(ColumnId { raw: ci.to_u32() })
+        refs.push(BoundUse { table, part, span: token_span(key.field, 0)? })
+    }
+}
+
+priv fn index_uses(schema: Schema, ix: DbIndex) -> Vec<BoundUse> fails { Error } {
+    let refs: Vec<BoundUse> = []
+    if ix.sql.len == 0 { return refs }
+    let .Some(ti) = schema.table_index(ix.table) else { fail Error.Corrupt }
+    let table = TableId { raw: ti.to_u32() }
+    let d = Ddl { b: ix.sql, at: 0 }
+    d.expect("CREATE")?
+    let _ = d.accept("UNIQUE")
+    d.expect("INDEX")?
+    ddl_if_clause(mut d, true)?
+    let _ = object_name(mut d)?
+    d.expect("ON")?
+    let owner = d.take_name()?
+    refs.push(BoundUse { table, part: .Object, span: token_span(owner, 0)? })
+    add_key_uses(ix.sql, d.peek().off, schema.tables[ti], table, mut refs)?
+    let .Some(open) = find_open_paren(ix.sql, 0) else { return refs }
+    let close = find_close_paren(ix.sql, open)
+    let at = lex_at(ix.sql, close + 1)
+    if tok_is(ix.sql, at, "WHERE") {
+        let first = lex_at(ix.sql, tok_after(at))
+        if first.kind != TK_END {
+            let end = sql_extent(ix.sql, first.off)?.end
+            if end > first.off {
+                span_uses(schema, schema.tables[ti], ix.sql, first.off, end, mut refs)?
+            }
+        }
+    }
+    refs
+}
+
+priv fn bind_stored_expr(mut q: Query, t: Table) fails { Error } {
+    if q.agg_args.len() != 0 || has_win_syntax(q) || q.subqueries.len() != 0 { fail Error.Unsupported }
+    q.sources.push(Source { name: t.name.clone(), alias: .None, sql: "", is_main_table: true, join: .First, on: .None, using_cols: [] })
+    bind_query(mut q, writable_ref(t))?
+}
+
+priv fn span_uses(schema: Schema, t: Table, sql: str, from: u64, to: u64, mut refs: Vec<BoundUse>) fails { Error } {
+    if to <= from || to > sql.len { fail Error.Corrupt }
+    // Parse the original slice directly so comments, whitespace, and multibyte
+    // names keep their exact byte offsets against `base = Some(from)`.
+    let expr = sql[from..to]
+    let slots = SlotSource { uses: [], base: .Some(from) }
+    let q = parse_single_expr(expr, .Some(slots), .Track)?
+    bind_stored_expr(mut q, t)?
+    resolve_sites(q, schema, writable_ref(t), mut refs)?
+}
+
+priv fn check_uses(schema: Schema, t: Table, open: u64, mut refs: Vec<BoundUse>) fails { Error } {
+    let close = find_close_paren(t.sql, open)
+    if close >= t.sql.len { fail Error.Corrupt }
+    span_uses(schema, t, t.sql, open, close + 1, mut refs)?
+}
+
+priv fn table_uses(schema: Schema, table: TableId) -> Vec<BoundUse> fails { Error } {
+    let t = schema.tables[table.raw]
+    let sites = DefinitionSites { collect: true }
+    let _ = table_definition_with_key(t.sql, mut sites, schema.hash_key)?
+    let .Some(header) = sites.table else { fail Error.Corrupt }
+    let refs: Vec<BoundUse> = [BoundUse { table, part: .Object, span: token_span(header, 0)? }]
+    for i in 0..t.cols.len() {
+        let col = lex_at(t.sql, sites.segments[i].0)
+        let part: RefPart = .Column(ColumnId { raw: i.to_u32() })
+        refs.push(BoundUse { table, part, span: token_span(col, 0)? })
+    }
+    for site in sites.rules {
+        let d = Ddl { b: t.sql, at: tok_after(site.keyword) }
+        if tok_is(t.sql, site.keyword, "CHECK") {
+            check_uses(schema, t, d.peek().off, mut refs)?
+        } else if site.column is .None && !tok_is(t.sql, site.keyword, "FOREIGN") {
+            if tok_is(t.sql, site.keyword, "PRIMARY") { d.expect("KEY")? }
+            add_key_uses(t.sql, d.peek().off, t, table, mut refs)?
+        } else if !(site.column is .None) {
+            let .Some(col) = site.column else { continue }
+            if !t.cols[col].generated ||
+                !(tok_is(t.sql, site.keyword, "GENERATED") || tok_is(t.sql, site.keyword, "AS")) { continue }
+            if tok_is(t.sql, site.keyword, "GENERATED") {
+                if d.is_word("ALWAYS") { d.take() }
+                if !d.accept("AS") { continue }
+            }
+            let open = d.peek()
+            if !tok_punct(t.sql, open, '(') { continue }
+            let close = find_close_paren(t.sql, open.off)
+            if close >= t.sql.len || !tok_punct(t.sql, lex_at(t.sql, close), ')') { fail Error.Corrupt }
+            span_uses(schema, t, t.sql, open.off, close + 1, mut refs)?
+        }
+    }
+    for site in sites.references { reference_uses(schema, table, site, mut refs)? }
+    refs
+}
+
+/// Write definitions have already passed admission; the additional spans
+/// are only needed by a dependency edit. View uses were bound by describe.
+priv fn resolve_objects(cat: Catalog, rows: [SchemaLine]) -> SqlObjects fails { Error } {
+    let .Some(input) = cat.objects else { fail Error.Corrupt }
+    if input.order.len() != rows.len { fail Error.Corrupt }
+    if input.state is .Deferred && cat.schema.views.len() > 0 { fail Error.Usage }
+    let ids = table_ids(input)?
+    let objects = SqlObjects { triggers: input.triggers.clone(), references: input.references.clone(), order: input.order.clone(), names: input.names.clone(), joins: input.joins.clone(), state: input.state }
+    for i in 0..rows.len {
+        let entry = input.order[i]
+        if entry.id != rows[i].id { fail Error.Corrupt }
+        let refs = match entry.slot {
+            .Table(table) => table_uses(cat.schema, table)?,
+            .Index(index) => index_uses(cat.schema, cat.schema.indexes[index.raw])?,
+            // Trigger bodies need a pager-backed bind pass to track token spans;
+            // fail closed instead of emitting a delta with stale trigger SQL.
+            .Trigger => fail Error.Unsupported,
+            .View | .Virtual => continue,
+        }
+        bind_uses(mut objects, ids.view_of(), entry.id, refs.view_of())?
+    }
+    objects.names.sort_by(|a: NameUse, b: NameUse| -> std.Ordering {
+        if a.source == b.source { b.span.off.cmp(a.span.off) }
+        else { a.source.rowid.cmp(b.source.rowid) }
+    })
+    objects
+}
+
+/// Fill backwards in one allocation. A replacement that ends in a quote
+/// must not coalesce with an immediately following double-quoted alias.
+priv fn rename_tokens(sql: str, spans: [StrSpan], old: str, name: str, quote: bool) -> str fails { Error } {
+    let quoted = quoted_name(name)
+    let total = 0u64
+    let end = sql.len
+    for span in spans {
+        let off = span.off.to_u64()
+        let after = off + span.len.to_u64()
+        if span.len == 0 || after > end { fail Error.Corrupt }
+        let tok = lex_at(sql, off)
+        if tok.off != off || tok_after(tok) != after || !name_eq(span_text(sql, tok), old) { fail Error.Corrupt }
+        let escape = quote || tok.kind != TK_IDENT
+        total += (end - after) + if escape { quoted.len } else { name.len }
+        if escape && after < sql.len && sql.byte(after) == '"' { total += 1 }
+        if total > 1_048_576 { fail Error.ResourceLimit }
+        end = off
+    }
+    total += end
+    if total > 1_048_576 { fail Error.ResourceLimit }
+    let result = std.bytes.Bytes.new()
+    result.resize(total, 0)
+    let dest = total
+    end = sql.len
+    for span in spans {
+        let off = span.off.to_u64()
+        let after = off + span.len.to_u64()
+        dest -= end - after
+        result.copy_from_str(dest, sql, after, end - after)
+        let escape = quote || lex_at(sql, off).kind != TK_IDENT
+        if escape && after < sql.len && sql.byte(after) == '"' {
+            dest -= 1
+            result.copy_from_str(dest, " ", 0, 1)
+        }
+        if escape {
+            dest -= quoted.len
+            result.copy_from_str(dest, quoted, 0, quoted.len)
+        } else {
+            dest -= name.len
+            result.copy_from_str(dest, name, 0, name.len)
+        }
+        end = off
+    }
+    if dest != end { fail Error.Corrupt }
+    result.copy_from_str(0, sql, 0, end)
+    try { result.to_str()? } catch { e => fail Error.Corrupt }
+}
+
+/// Admission has checked the complete automatic index name against the
+/// canonical DDL. Retain its ordinal (including gaps for a clustered PK).
+priv fn renamed_index(index: str, table: str, name: str) -> str fails { Error } {
+    let prefix = "sqlite_autoindex_${table}_"
+    if index.len <= prefix.len || !admit_prefix(index, prefix) { fail Error.Corrupt }
+    let number = index[prefix.len..index.len]
+    "sqlite_autoindex_${name}_$number"
+}
+
+/// Owner and object name are independent fields of the durable record.
+priv fn rename_owner(mut line: SchemaLine, target: ObjectRef, table: str, name: str) fails { Error } {
+    line.owner = name.clone()
+    if line.id == target { line.name = name.clone() }
+    else if line.sql is .None { line.name = renamed_index(line.name, table, name)? }
+}
+
+priv fn plan_rename(cat: Catalog, rows: [SchemaLine], table: TableId, part: RefPart, name: str, quote: bool) -> SchemaDelta fails { Error } {
+    let t = cat.schema.tables[table.raw]
+    if name.len == 0 { fail Error.Unsupported }
+    if name.len > 1_048_576 { fail Error.ResourceLimit }
+    if part is .Object {
+        if cat.schema.table_index(name) is .Some || cat.schema.view_index(name) is .Some || ss_index_of(cat, name) is .Some {
+            fail Error.Sql { at: 0 }
+        }
+    } else if shadows_rowid(t, name) { fail Error.Sql { at: 0 } }
+    let objects = resolve_objects(cat, rows)?
+    let ids = table_ids(objects)?
+    let target = ids[table.raw]
+    let rule = AlterRule { table, dependencies: true, renamed: true, rejected: objects.state is .InvalidView }
+    if part is .Object {
+        rule.rename_from = t.name.clone()
+        rule.rename_to = name.clone()
+    }
+    for pair in objects.joins {
+        if pair.0 == target && part == .Column(pair.1) { rule.rejected = true }
+    }
+    let edits: Vec<LineEdit> = []
+    let pos = 0u64
+    let retained = 0u64
+    let spans: Vec<StrSpan> = []
+    for row in rows {
+        spans.clear()
+        while pos < objects.names.len() && objects.names[pos].source == row.id {
+            let item = objects.names[pos]
+            if item.target == target && item.part == part { spans.push(item.span) }
+            pos += 1
+        }
+        let owned = part is .Object && name_eq(row.owner, t.name)
+        if !owned && spans.len() == 0 { continue }
+        let line = row.clone()
+        if owned { rename_owner(mut line, target, t.name, name)? }
+        charge(mut retained, 128 + line.name.len + line.owner.len)?
+        if row.sql is .Some(sql) {
+            let changed = if part is .Column(col) {
+                rename_tokens(sql, spans.view_of(), t.cols[col.raw].name, name, quote)?
+            } else { rename_tokens(sql, spans.view_of(), t.name, name, true)? }
+            charge(mut retained, changed.len)?
+            line.sql = .Some(move changed)
+        } else if spans.len() != 0 { fail Error.Corrupt }
+        edits.push(.Replace(row.id, move line))
+    }
+    if pos != objects.names.len() || edits.len() == 0 { fail Error.Corrupt }
+    SchemaDelta { stamp: cat.epoch, edits, rewrite: .Metadata, alter: .Some(move rule) }
+}

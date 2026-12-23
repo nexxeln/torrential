@@ -1,0 +1,300 @@
+namespace bsqlite
+
+/// A trigger owns a separate schema name. Its owner, on the other hand,
+/// must be an existing object in the table/view namespace. As for views,
+/// validate the whole stored grammar now, not the body's dependencies.
+priv struct TriggerRule {
+    priv line: ObjectRef, priv target: ObjectRef, priv verb: RowVerb, priv timing: FireAt,
+    priv update_of: Vec<str>, priv guard: str, priv body: Vec<str>,
+    priv name: str, priv owner: str, priv definition: str,
+}
+
+/// A semicolon inside BEGIN ends a command. Only a command boundary
+/// followed by the unquoted END token can terminate a trigger. In
+/// particular, CASE ... END and quoted or commented '; END' cannot.
+priv fn trigger_end(sql: [u8], head: Token, mut out: TokenSink) -> u64 fails { Error } {
+    let token = head
+    let boundary = false
+    let closing = false
+    loop {
+        if token.kind == TK_BAD { fail Error.Sql { at: token.off } }
+        if token.kind == TK_END || (closing && tok_punct(sql, token, ';')) { return token.off }
+        out.push(token)
+        closing = boundary && tok_is(sql, token, "END")
+        boundary = tok_punct(sql, token, ';')
+        token = lex_at(sql, tok_after(token))
+    }
+}
+
+priv fn trigger_target(cat: Catalog, owner: str, timing: FireAt) -> ObjectRef fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    if cat.schema.view_index(owner) is .Some(i) {
+        if timing != .Instead { fail Error.Sql { at: 0 } }
+        return view_object(cat, i)?
+    }
+    if fts_is_shadow(cat.schema, owner) { fail Error.Unsupported }
+    let .Some(t) = cat.schema.table_index(owner) else { fail Error.NotFound }
+    if timing == .Instead { fail Error.Sql { at: 0 } }
+    for entry in objects.order {
+        if entry.slot is .Table(table) && table.raw.to_u64() == t { return entry.id }
+    }
+    fail Error.Corrupt
+}
+
+priv fn trigger_tokens(sql: [u8]) -> Vec<Token> fails { Error } {
+    let toks = tokenize(sql)?
+    if toks.len() > 960 { fail Error.ResourceLimit }
+    toks
+}
+
+priv fn trigger_when_end(sql: [u8], start: u64) -> u64 fails { Error } {
+    let at: u64 = start
+    let paren: u64 = 0
+    let case_depth: u64 = 0
+    let after_dot: bool = false
+    loop {
+        let t: Token = lex_at(sql, at)
+        if t.kind == TK_BAD { fail Error.Sql { at: t.off } }
+        if t.kind == TK_END { return t.off }
+        if tok_punct(sql, t, '(') { paren += 1 }
+        else if tok_punct(sql, t, ')') && paren > 0 { paren -= 1 }
+        else if !after_dot && tok_is(sql, t, "CASE") { case_depth += 1 }
+        else if !after_dot && tok_is(sql, t, "END") && case_depth > 0 { case_depth -= 1 }
+        else if paren == 0 && case_depth == 0 && !after_dot &&
+            (tok_is(sql, t, "BEGIN") || tok_punct(sql, t, ';')) {
+            return t.off
+        }
+        after_dot = tok_punct(sql, t, '.')
+        at = tok_after(t)
+    }
+}
+
+priv fn trigger_header(sql: str, id: ObjectRef, target: ObjectRef) -> TriggerRule fails { Error } {
+    let d = Ddl { b: sql, at: 0 }
+    d.expect("CREATE")?
+    d.expect("TRIGGER")?
+    ddl_if_clause(mut d, true)?
+    let token = object_name(mut d)?
+    let name = span_text(sql, token)
+    ddl_reserved(name, token.off)?
+    let timing: FireAt = if d.accept("AFTER") { .After }
+        else if d.accept("INSTEAD") { d.expect("OF")?; .Instead }
+        else { let _ = d.accept("BEFORE"); .Before }
+    let update_of: Vec<str> = []
+    let verb: RowVerb = if d.accept("INSERT") { .Insert }
+        else if d.accept("DELETE") { .Delete }
+        else {
+            d.expect("UPDATE")?
+            if d.accept("OF") {
+                loop {
+                    if update_of.len() >= 2000 { fail Error.ResourceLimit }
+                    update_of.push(span_text(sql, d.take_name()?))
+                    if !d.punct(',') { break }
+                    let _ = d.take()
+                }
+            }
+            .Update
+        }
+    d.expect("ON")?
+    let owner = span_text(sql, object_name(mut d)?)
+    if d.accept("FOR") { d.expect("EACH")?; d.expect("ROW")? }
+    let guard = ""
+    if d.accept("WHEN") {
+        let start = d.peek().off
+        let end = trigger_when_end(sql, start)?
+        let tail = sql[start..end]
+        let p = Parser { b: tail, toks: trigger_tokens(tail)?, params: [], pos: 0,
+            syntax: .StoredRead, slots: .Some(SlotSource { uses: [], base: .None }) }
+        let q = empty_query()
+        let _ = parse_expr(mut p, mut q, 0)?
+        if q.subqueries.len() != 0 { trigger_check_subqueries(q.subqueries.view_of(), 0)? }
+        d.at = start + p.peek().off
+        guard = ddl_slice(sql, start, d.at)?
+    }
+    d.expect("BEGIN")?
+    let body: Vec<str> = []
+    loop {
+        if body.len() >= 128 { fail Error.ResourceLimit }
+        let start = d.peek().off
+        if !is_dml(sql, d.peek()) && !d.is_word("SELECT") { fail Error.Sql { at: start } }
+        let extent = sql_extent(sql, start)?
+        if extent.end == sql.len || extent.returning is .Some { fail Error.Sql { at: extent.end } }
+        let command = ddl_slice(sql, start, extent.end)?
+        check_trigger_command(command)?
+        body.push(move command)
+        d.at = extent.end + 1
+        if d.accept("END") { break }
+    }
+    ddl_finish(sql, d.at)?
+    let definition = ddl_canonical("CREATE TRIGGER ", raw_text(sql, token), d.b[tok_after(token)..d.at])?
+    TriggerRule { line: id, target, verb, timing, update_of, guard, body, name, owner, definition }
+}
+
+priv fn parse_trigger(cat: Catalog, rows: [SchemaLine], sql: str) -> TriggerRule fails { Error } {
+    let id = new_object(rows)?
+    let rule = trigger_header(sql, id, id)?
+    rule.target = trigger_target(cat, rule.owner, rule.timing)?
+    rule
+}
+
+priv fn plan_trigger(cat: Catalog, rows: [SchemaLine], sql: str) -> SchemaDelta fails { Error } {
+    let d = Ddl { b: sql, at: 0 }
+    let create = d.accept("CREATE")
+    if !create { d.expect("DROP")? }
+    d.expect("TRIGGER")?
+    let optional = d.is_word("IF")
+    ddl_if_clause(mut d, create)?
+    let token = object_name(mut d)?
+    let name = span_text(sql, token)
+    let delta = SchemaDelta { stamp: cat.epoch, edits: [], rewrite: .Metadata }
+    let found: Option<ObjectRef> = .None
+    for row in rows {
+        if name_eq(row.kind, "trigger") && name_eq(row.name, name) { found = .Some(row.id); break }
+    }
+    if create {
+        let rule = parse_trigger(cat, rows, sql)?
+        if found is .Some {
+            if optional { return delta }
+            fail Error.Sql { at: token.off }
+        }
+        delta.edits.push(.Insert(SchemaLine {
+            id: rule.line, kind: "trigger", name: move rule.name, owner: move rule.owner,
+            root: 0, sql: .Some(move rule.definition),
+        }))
+    } else {
+        ddl_finish(sql, d.at)?
+        if found is .Some(id) { delta.edits.push(.Remove(id)) }
+        else if !optional { fail Error.NotFound }
+    }
+    delta
+}
+
+priv fn catalog_triggers(cat: Catalog, rows: [Vec<OwnedVal>]) -> Vec<TriggerRule> fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    let rules: Vec<TriggerRule> = []
+    let retained = 0u64
+    for i in 0..objects.order.len() {
+        let entry = objects.order[i]
+        if !(entry.slot is .Trigger) { continue }
+        if !(rows[i][3] is .Int(0)) { fail Error.Corrupt }
+        let sql = text_field(rows[i], 4)?
+        if sql.len > 1_048_576 { fail Error.ResourceLimit }
+        let rule = try { trigger_header(sql, entry.id, entry.id)? } catch { e => fail catalog_error(e) }
+        if !name_eq(rule.name, text_field(rows[i], 1)?) || !name_eq(rule.owner, text_field(rows[i], 2)?) { fail Error.Corrupt }
+        for prior in rules { if name_eq(rule.name, prior.name) { fail Error.Corrupt } }
+        rule.target = try { trigger_target(cat, rule.owner, rule.timing)? } catch {
+            e => { if e is .NotFound { fail Error.Corrupt }; fail catalog_error(e) }
+        }
+        charge(mut retained, 512 + sql.len * 3 + (rule.update_of.len() + rule.body.len()) * 48)?
+        rule.definition = move sql
+        rules.push(move rule)
+    }
+    rules
+}
+
+@derive(Copy, Eq)
+priv enum TriggerVerb { Select, Insert, Update, Delete, Raise }
+@derive(Copy)
+priv enum RaiseKind { Ignore, Fail, Abort, Rollback }
+@derive(Copy)
+priv struct RaiseGuard { priv condition: ExprId, priv otherwise: Option<ExprId> }
+@derive(Copy)
+priv struct RaiseSpec { priv kind: RaiseKind, priv message: Option<ExprId>, priv guard: Option<RaiseGuard> }
+priv struct TriggerSyntax {
+    priv verb: TriggerVerb, priv table: str = "", priv fields: Vec<str> = [], priv mode: Option<ConflictPolicy> = .None,
+    priv arena: Query, priv action: Option<RaiseSpec> = .None,
+}
+
+priv fn raise_syntax(mut p: Parser) -> TriggerSyntax fails { Error } {
+    let q = empty_query()
+    p.expect("SELECT")?
+    let predicate_id: Option<ExprId> = .None
+    if p.consume("CASE") {
+        p.expect("WHEN")?
+        predicate_id = .Some(parse_expr(mut p, mut q, 0)?)
+        p.expect("THEN")?
+    }
+    p.expect("RAISE")?
+    p.expect_punct('(')?
+    let message: Option<ExprId> = .None
+    let kind: RaiseKind = if p.consume("IGNORE") { .Ignore } else {
+        let effect: RaiseKind = if p.consume("FAIL") { .Fail }
+            else if p.consume("ROLLBACK") { .Rollback }
+            else { p.expect("ABORT")?; .Abort }
+        p.expect_punct(',')?
+        message = .Some(parse_expr(mut p, mut q, 0)?)
+        effect
+    }
+    p.expect_punct(')')?
+    let guard: Option<RaiseGuard> = if predicate_id is .Some(condition) {
+        let otherwise: Option<ExprId> = .None
+        if p.consume("ELSE") { otherwise = .Some(parse_expr(mut p, mut q, 0)?) }
+        p.expect("END")?
+        .Some(RaiseGuard { condition, otherwise })
+    } else { .None }
+    if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
+    end_statement(p)?
+    if q.subqueries.len() != 0 || q.agg_args.len() != 0 || has_win_syntax(q) { fail Error.Unsupported }
+    let action = RaiseSpec { kind, message, guard }
+    TriggerSyntax { verb: .Raise, arena: q, action: .Some(action) }
+}
+
+/// Trigger DML has its own, narrower grammar (in particular no schema on
+/// the target, DEFAULT VALUES, ORDER/LIMIT, WITH or RETURNING). SELECT and
+/// expression parsing use the ordinary parser in syntax and binding passes.
+priv fn trigger_syntax(sql: str, syntax: SyntaxUse) -> TriggerSyntax fails { Error } {
+    let p = Parser { b: sql, toks: trigger_tokens(sql)?, params: [], pos: 0,
+        syntax, slots: .Some(SlotSource { uses: [], base: .None }) }
+    let select = p.word("SELECT")
+    if select {
+        for i in 0..p.toks.len() {
+            if tok_is(sql, p.toks[i], "RAISE") { return raise_syntax(mut p)? }
+        }
+    }
+    let replace = p.consume("REPLACE")
+    let verb: TriggerVerb = if select { .Select }
+        else if replace || p.consume("INSERT") { .Insert }
+        else if p.consume("UPDATE") { .Update }
+        else { p.expect("DELETE")?; p.expect("FROM")?; .Delete }
+    let mode: Option<ConflictPolicy> = if replace { .Some(.Replace) }
+        else if verb == .Insert || verb == .Update { conflict_policy(mut p)? }
+        else { .None }
+    if verb == .Insert { p.expect("INTO")? }
+    let table = if select { "" } else { p.ident()? }
+    if p.punct('.') { fail Error.Sql { at: p.peek().off } }
+    let fields: Vec<str> = []
+    let q = empty_query()
+    if verb == .Insert || select {
+        if !select && p.punct('(') { fields = ident_list(mut p)? }
+        if !p.word("SELECT") && !p.word("VALUES") { fail Error.Sql { at: p.peek().off } }
+        let at = p.peek().off
+        let sb: [u8] = sql
+        q = read_syntax(sb[at..sb.len], [], .Some(SlotSource { uses: [], base: .None }), syntax)?
+        if q.arms.len() > 0 || q.ctes.len() > 0 { fail Error.Unsupported }
+        for src in q.sources { if src.sql.len > 0 { fail Error.Unsupported } }
+    } else {
+        if verb == .Update {
+            p.expect("SET")?
+            loop {
+                fields.push(p.ident()?)
+                p.expect_punct('=')?
+                let expr = parse_expr(mut p, mut q, 0)?
+                q.cols.push(ProjCol { expr, alias: .None, is_star: false })
+                if !p.punct(',') { break }
+                p.pos += 1
+            }
+        }
+        q.projected = q.exprs.len()
+        if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
+        end_statement(p)?
+    }
+    if q.subqueries.len() != 0 {
+        if verb != .Delete { fail Error.Unsupported }
+        trigger_check_subqueries(q.subqueries.view_of(), 0)?
+    }
+    TriggerSyntax { verb, table, fields, mode, arena: move q }
+}
+
+priv fn check_trigger_command(sql: str) fails { Error } {
+    let _ = trigger_syntax(sql, .StoredRead)?
+}

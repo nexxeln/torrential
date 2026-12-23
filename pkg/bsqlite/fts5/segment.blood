@@ -1,0 +1,1056 @@
+/// `bsqlite` FTS5 config, docreader/page builder, segment writing, and compaction.
+namespace bsqlite
+
+priv fn fts_write_config_int(mut p: Pager, sh: FtsShadows, key: str, val: i64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let kv: Vec<OwnedVal> = [ss_text(key)]
+    let kbuf = std.bytes.Bytes.new()
+    put_record(kv.view_of(), 0, [], mut kbuf)?
+    let exists = false
+    let c = open_cursor(p, sh.config, .Current, .Asc)
+    if seek(mut p, sh.config, mut c, .Record(kbuf.view_of(), 1u32), .Lower, mut tmp.decode)? is .Some(pos) {
+        let data = payload_at(mut p, sh.config, c, pos)?
+        load_payload(mut p, .Current, data, mut tmp.decode.bytes)?
+        rec_fill(tmp.decode.bytes.view_of(), 2, mut tmp.decode.left)?
+        let got = rec_val(tmp.decode.bytes.view_of(), tmp.decode.left, 0)?
+        let buf = Buf { row: tmp.decode.bytes.view_of(), lits: b"", agg: b"" }
+        if is_text(got) && (std.text.from_utf8_slice(val_bytes(got, buf)) ?? "") == key {
+            exists = true
+        }
+    }
+    let vals: Vec<OwnedVal> = [ss_text(key), .Int(val)]
+    let rec = std.bytes.Bytes.new()
+    put_record(vals.view_of(), 0, [], mut rec)?
+    if exists {
+        change_cell(mut p, sh.config, .Replace(.Record(rec.view_of(), 1u32), rec.view_of()), mut tmp)?
+    } else {
+        change_cell(mut p, sh.config, .Add(.Record(rec.view_of(), 1u32), rec.view_of()), mut tmp)?
+    }
+}
+
+priv fn fts_read_config(mut p: Pager, sh: FtsShadows, mut d: Decode) -> FtsConfig needs { std.sys.Fs } fails { Error } {
+    let cfg = FtsConfig { version: 0, pgsz: FTS_DEFAULT_PGSZ, has_version: false }
+    let c = open_cursor(p, sh.config, .Current, .Asc)
+    let at = first(mut p, sh.config, mut c)?
+    while at is .Some(pos) {
+        let data = payload_at(mut p, sh.config, c, pos)?
+        load_payload(mut p, .Current, data, mut d.bytes)?
+        rec_fill(d.bytes.view_of(), 2, mut d.left)?
+        let kv = rec_val(d.bytes.view_of(), d.left, 0)?
+        let vv = rec_val(d.bytes.view_of(), d.left, 1)?
+        let buf = Buf { row: d.bytes.view_of(), lits: b"", agg: b"" }
+        if is_text(kv) {
+            let k = std.text.from_utf8_slice(val_bytes(kv, buf)) ?? ""
+            if k == "version" {
+                let .Int(v) = vv else { fail Error.Corrupt }
+                cfg.version = v
+                cfg.has_version = true
+            } else if k == "pgsz" {
+                if vv is .Int(v) {
+                    let pv = if v < FTS_MIN_PGSZ.to_i64() { FTS_MIN_PGSZ }
+                        else if v > FTS_MAX_PGSZ.to_i64() { FTS_MAX_PGSZ }
+                        else { v.to_u64() }
+                    cfg.pgsz = pv
+                }
+            } else if k == "secure-delete" || k == "insttoken" {
+                if vv is .Int(v) && v != 0 { fail Error.Unsupported }
+            }
+        }
+        at = advance(mut p, sh.config, mut c, mut d)?
+    }
+    if !cfg.has_version { fail Error.Corrupt }
+    if cfg.version != FTS_VERSION { fail Error.Unsupported }
+    cfg
+}
+
+priv fn fts_read_avg(mut p: Pager, sh: FtsShadows, ncols: u64, mut d: Decode) -> FtsAvg needs { std.sys.Fs } fails { Error } {
+    let .Some(raw) = fts_get_blob(mut p, sh.data, FTS_AVG_ROWID, mut d)? else { fail Error.Corrupt }
+    if raw.len() == 0 {
+        return FtsAvg { n_row: 0, sums: Vec.filled(ncols, 0u64) }
+    }
+    let b = raw.view_of()
+    let (n_row, at) = varint(b, 0)?
+    if n_row > std.i64.MAX.to_u64() { fail Error.Corrupt }
+    let sums: Vec<u64> = Vec.with_capacity(ncols)
+    let i: u64 = 0
+    while i < ncols {
+        if at >= b.len { fail Error.Corrupt }
+        let (v, next) = varint(b, at)?
+        sums.push(v)
+        at = next
+        i += 1
+    }
+    if at != b.len { fail Error.Corrupt }
+    FtsAvg { n_row, sums }
+}
+
+priv fn fts_write_avg(mut p: Pager, sh: FtsShadows, avg: FtsAvg, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    put_varint(mut out, avg.n_row)
+    for s in avg.sums { put_varint(mut out, s) }
+    fts_put_blob(mut p, sh.data, FTS_AVG_ROWID, out.view_of(), mut tmp)?
+}
+
+priv fn fts_read_struct(mut p: Pager, sh: FtsShadows, mut d: Decode) -> FtsStruct needs { std.sys.Fs } fails { Error } {
+    let .Some(raw) = fts_get_blob(mut p, sh.data, FTS_STRUCT_ROWID, mut d)? else { fail Error.Corrupt }
+    let b = raw.view_of()
+    if b.len < 7 { fail Error.Corrupt }
+    let cookie = be32(b, 0)?
+    let is_v2 = b.len >= 8 && b[4] == 0xffu8 && b[5] == 0u8 && b[6] == 0u8 && b[7] == 1u8
+    let start: u64 = if is_v2 { 8 } else { 4 }
+    if b.len < start + 3 { fail Error.Corrupt }
+    let (n_level, at) = varint(b, start)?
+    if at >= b.len { fail Error.Corrupt }
+    let (claimed_total, at2) = varint(b, at)?
+    at = at2
+    if at >= b.len { fail Error.Corrupt }
+    let (n_write, at3) = varint(b, at)?
+    at = at3
+    if n_level > 64 || claimed_total > FTS_MAX_SEGID + 1 { fail Error.Corrupt }
+    let levels: Vec<FtsLevel> = Vec.with_capacity(n_level)
+    let seen_ids: Vec<u64> = Vec.with_capacity(claimed_total)
+    let total_segs: u64 = 0
+    let max_origin: u64 = 0
+    let li: u64 = 0
+    while li < n_level {
+        if at >= b.len { fail Error.Corrupt }
+        let (n_merge, a1) = varint(b, at)?
+        at = a1
+        if at >= b.len { fail Error.Corrupt }
+        let (n_seg, a2) = varint(b, at)?
+        at = a2
+        if n_merge > n_seg || n_seg > FTS_MAX_SEGID + 1 { fail Error.Corrupt }
+        total_segs += n_seg
+        if total_segs > FTS_MAX_SEGID + 1 { fail Error.Corrupt }
+        let segs: Vec<FtsSeg> = Vec.with_capacity(n_seg)
+        let si: u64 = 0
+        while si < n_seg {
+            if at >= b.len { fail Error.Corrupt }
+            let (segid, b1) = varint(b, at)?
+            at = b1
+            if at >= b.len { fail Error.Corrupt }
+            let (pf, b2) = varint(b, at)?
+            at = b2
+            if at >= b.len { fail Error.Corrupt }
+            let (pl, b3) = varint(b, at)?
+            at = b3
+            let origin1: u64 = 0
+            let origin2: u64 = 0
+            let n_pg_tombstone: u64 = 0
+            let n_entry_tombstone: u64 = 0
+            let n_entry: u64 = 0
+            if is_v2 {
+                if at >= b.len { fail Error.Corrupt }
+                let (o1, b4) = varint(b, at)?
+                at = b4
+                if at >= b.len { fail Error.Corrupt }
+                let (o2, b5) = varint(b, at)?
+                at = b5
+                if at >= b.len { fail Error.Corrupt }
+                let (npt, b6) = varint(b, at)?
+                at = b6
+                if at >= b.len { fail Error.Corrupt }
+                let (net, b7) = varint(b, at)?
+                at = b7
+                if at >= b.len { fail Error.Corrupt }
+                let (ne, b8) = varint(b, at)?
+                at = b8
+                if o1 > o2 || npt > 0x7fff_ffffu64 { fail Error.Corrupt }
+                if o2 > max_origin { max_origin = o2 }
+                origin1 = o1
+                origin2 = o2
+                n_pg_tombstone = npt
+                n_entry_tombstone = net
+                n_entry = ne
+            }
+            if segid == 0 || segid > FTS_MAX_SEGID || pl > 0x7fff_ffffu64 { fail Error.Corrupt }
+            if pf != 0 && pf > pl { fail Error.Corrupt }
+            seen_ids.push(segid)
+            segs.push(FtsSeg { segid, pgno_first: pf, pgno_last: pl, origin1, origin2, n_pg_tombstone, n_entry_tombstone, n_entry })
+            si += 1
+        }
+        levels.push(FtsLevel { n_merge, segs })
+        li += 1
+    }
+    if at != b.len || total_segs != claimed_total { fail Error.Corrupt }
+    let mi: u64 = 0
+    while mi < levels.len() {
+        if levels[mi].n_merge > 0 {
+            if mi + 1 >= levels.len() { fail Error.Corrupt }
+            if levels[mi + 1].segs.len() <= levels[mi + 1].n_merge { fail Error.Corrupt }
+        }
+        mi += 1
+    }
+    seen_ids.sort_by(fts_cmp_u64)
+    let dup_i: u64 = 1
+    while dup_i < seen_ids.len() {
+        if seen_ids[dup_i] == seen_ids[dup_i - 1] { fail Error.Corrupt }
+        dup_i += 1
+    }
+    let origin_cntr: u64 = if is_v2 {
+        if max_origin > std.i64.MAX.to_u64() { fail Error.Corrupt }
+        max_origin + 1
+    } else { 0 }
+    FtsStruct { cookie, n_write, is_v2, origin_cntr, levels }
+}
+
+priv fn fts_write_struct(mut p: Pager, sh: FtsShadows, st: FtsStruct, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let total_segs: u64 = 0
+    for lvl in st.levels { total_segs += lvl.segs.len() }
+    let out = std.bytes.Bytes.new()
+    push_be32(mut out, st.cookie)
+    if st.is_v2 || st.origin_cntr > 0 {
+        let v2: [u8; 4] = [0xffu8, 0u8, 0u8, 1u8]
+        out.push_bytes(v2)
+    }
+    put_varint(mut out, st.levels.len())
+    put_varint(mut out, total_segs)
+    put_varint(mut out, st.n_write)
+    for lvl in st.levels {
+        put_varint(mut out, lvl.n_merge)
+        put_varint(mut out, lvl.segs.len())
+        for seg in lvl.segs {
+            put_varint(mut out, seg.segid)
+            put_varint(mut out, seg.pgno_first)
+            put_varint(mut out, seg.pgno_last)
+            if st.is_v2 || st.origin_cntr > 0 {
+                put_varint(mut out, seg.origin1)
+                put_varint(mut out, seg.origin2)
+                put_varint(mut out, seg.n_pg_tombstone)
+                put_varint(mut out, seg.n_entry_tombstone)
+                put_varint(mut out, seg.n_entry)
+            }
+        }
+    }
+    fts_put_blob(mut p, sh.data, FTS_STRUCT_ROWID, out.view_of(), mut tmp)?
+}
+
+priv fn fts_segid_used(st: FtsStruct, id: u64) -> bool {
+    for lvl in st.levels {
+        for seg in lvl.segs {
+            if seg.segid == id { return true }
+        }
+    }
+    false
+}
+
+priv fn fts_next_segid(st: FtsStruct) -> u64 fails { Error } {
+    let id: u64 = 1
+    while id <= FTS_MAX_SEGID {
+        if !fts_segid_used(st, id) { return id }
+        id += 1
+    }
+    fail Error.Full
+}
+
+// ---- Leaf page reading & doclist streaming ------------------------------------
+
+priv fn fts_load_leaf(mut p: Pager, sh: FtsShadows, segid: u64, pgno: u64, mut d: Decode) -> FtsLeafPage needs { std.sys.Fs } fails { Error } {
+    let key = ((segid << 37u64) | pgno).to_i64()
+    let .Some(raw) = fts_get_blob(mut p, sh.data, key, mut d)? else { fail Error.Corrupt }
+    let b = raw.view_of()
+    if b.len < 4 { fail Error.Corrupt }
+    let roff = be16(b, 0)?.to_u64()
+    let sz = be16(b, 2)?.to_u64()
+    if sz < 4 || sz > b.len { fail Error.Corrupt }
+    let offs: Vec<u64> = []
+    let at = sz
+    let acc: u64 = 0
+    while at < b.len {
+        let (delta, next) = varint(b, at)?
+        at = next
+        if delta > sz - acc { fail Error.Corrupt }
+        acc += delta
+        if acc < 4 || acc >= sz { fail Error.Corrupt }
+        if offs.len() > 0 && acc <= offs[offs.len() - 1] { fail Error.Corrupt }
+        offs.push(acc)
+    }
+    FtsLeafPage { bytes: raw, roff, sz, offs }
+}
+
+priv fn fts_idx_seek_pg(mut p: Pager, sh: FtsShadows, seg: FtsSeg, key: [u8], mut d: Decode) -> u64 needs { std.sys.Fs } fails { Error } {
+    let kv: Vec<OwnedVal> = [.Int(seg.segid.to_i64()), .Blob(own_bytes(key))]
+    let kbuf = std.bytes.Bytes.new()
+    put_record(kv.view_of(), 0, [], mut kbuf)?
+    let c = open_cursor(p, sh.idx, .Current, .Desc)
+    let .Some(pos) = seek(mut p, sh.idx, mut c, .Record(kbuf.view_of(), 2u32), .Lower, mut d)? else {
+        return seg.pgno_first
+    }
+    let data = payload_at(mut p, sh.idx, c, pos)?
+    load_payload(mut p, .Current, data, mut d.bytes)?
+    rec_fill(d.bytes.view_of(), 3, mut d.left)?
+    let sv = rec_val(d.bytes.view_of(), d.left, 0)?
+    let .Int(got) = sv else { return seg.pgno_first }
+    if got != seg.segid.to_i64() { return seg.pgno_first }
+    let pv = rec_val(d.bytes.view_of(), d.left, 2)?
+    let .Int(enc) = pv else { fail Error.Corrupt }
+    if enc < 2 { fail Error.Corrupt }
+    let pg = (enc >> 1i64).to_u64()
+    if pg < seg.pgno_first { seg.pgno_first } else if pg > seg.pgno_last { seg.pgno_last } else { pg }
+}
+
+priv fn fts_dr_ensure(mut p: Pager, sh: FtsShadows, mut dr: FtsDocReader, mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
+    while dr.pos >= dr.end {
+        if !dr.can_continue || dr.pg >= dr.pgno_last { return false }
+        let next_pg = dr.pg + 1
+        let lp = fts_load_leaf(mut p, sh, dr.segid, next_pg, mut d)?
+        let first_off = if lp.offs.len() > 0 { lp.offs[0] } else { lp.sz }
+        if first_off == 4 {
+            // Next term starts immediately at byte 4; keep next page available for caller.
+            dr.pg = next_pg
+            dr.page = move lp
+            dr.pos = 4
+            dr.end = 4
+            dr.can_continue = false
+            dr.on_cont = false
+            return false
+        }
+        dr.can_continue = lp.offs.len() == 0 && next_pg < dr.pgno_last
+        dr.on_cont = lp.roff >= 4 && lp.roff < first_off
+        dr.cont_roff = lp.roff
+        dr.pg = next_pg
+        dr.page = move lp
+        dr.pos = 4
+        dr.end = first_off
+    }
+    true
+}
+
+priv fn fts_dr_varint(mut p: Pager, sh: FtsShadows, mut dr: FtsDocReader, mut d: Decode) -> u64 needs { std.sys.Fs } fails { Error } {
+    let v: u64 = 0
+    let k: u64 = 0
+    while k < 9 {
+        if !fts_dr_ensure(mut p, sh, mut dr, mut d)? { fail Error.Corrupt }
+        let c = dr.page.bytes[dr.pos]
+        dr.pos += 1
+        if k == 8 {
+            return (v << 8u64) | c.to_u64()
+        }
+        v = (v << 7u64) | (c & 0x7fu8).to_u64()
+        if (c & 0x80u8) == 0u8 { return v }
+        k += 1
+    }
+    fail Error.Corrupt
+}
+
+priv fn fts_dr_bytes(mut p: Pager, sh: FtsShadows, mut dr: FtsDocReader, n: u64, keep: bool, mut out: Vec<u8>, mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    let rem = n
+    if keep && rem > 0 { out.reserve(if rem < 65_536 { rem } else { 65_536 }) }
+    while rem > 0 {
+        if !fts_dr_ensure(mut p, sh, mut dr, mut d)? { fail Error.Corrupt }
+        let avail = dr.end - dr.pos
+        let take = if rem < avail { rem } else { avail }
+        if keep {
+            out.push_bytes(dr.page.bytes.view_of()[dr.pos..(dr.pos + take)])
+        }
+        dr.pos += take
+        rem -= take
+    }
+}
+
+priv fn fts_decode_term_hdr(page: FtsLeafPage, ti: u64, mut cur_term: Vec<u8>) -> (u64, u64) fails { Error } {
+    let off = page.offs[ti]
+    let next_off = if ti + 1 < page.offs.len() { page.offs[ti + 1] } else { page.sz }
+    if off >= next_off || next_off > page.sz || page.sz > page.bytes.len() { fail Error.Corrupt }
+    let bounded = page.bytes.view_of()[0..next_off]
+    let at = off
+    let n_pref: u64 = 0
+    if ti > 0 {
+        let (np, a1) = try { varint(bounded, at)? } catch { _ => fail Error.Corrupt }
+        n_pref = np
+        at = a1
+        if n_pref > cur_term.len() || at >= next_off { fail Error.Corrupt }
+    } else {
+        cur_term.clear()
+    }
+    let (n_suf, a2) = try { varint(bounded, at)? } catch { _ => fail Error.Corrupt }
+    at = a2
+    if n_suf > next_off - at { fail Error.Corrupt }
+    cur_term.truncate(n_pref)
+    let j: u64 = 0
+    while j < n_suf { cur_term.push(bounded[at + j]); j += 1 }
+    (at + n_suf, next_off)
+}
+
+priv fn fts_scan_segment(
+    mut p: Pager,
+    sh: FtsShadows,
+    seg: FtsSeg,
+    seg_rank: u32,
+    key: [u8],
+    is_prefix: bool,
+    keep_pos: bool,
+    mut retained: u64,
+    mut out: Vec<FtsRawPosting>,
+    mut d: Decode,
+) needs { std.sys.Fs } fails { Error } {
+    if seg.pgno_first == 0 || seg.pgno_first > seg.pgno_last { return }
+    let tomb = fts_tomb_cache_new(seg)
+    defer { fts_tomb_cache_release(mut tomb, mut retained) }
+    let pg = fts_idx_seek_pg(mut p, sh, seg, key, mut d)?
+    let page = fts_load_leaf(mut p, sh, seg.segid, pg, mut d)?
+    let ti: u64 = 0
+    let cur_term: Vec<u8> = []
+    loop {
+        while ti >= page.offs.len() {
+            if pg >= seg.pgno_last { return }
+            pg += 1
+            page = fts_load_leaf(mut p, sh, seg.segid, pg, mut d)?
+            ti = 0
+            cur_term.clear()
+        }
+        let (doc_start, next_off) = fts_decode_term_hdr(page, ti, mut cur_term)?
+        let want = false
+        let past = false
+        let tv = cur_term.view_of()
+        if is_prefix {
+            if std.bytes.starts_with(tv, key) { want = true }
+            else if std.slice.cmp<u8>(tv, key) is .Greater { past = true }
+        } else {
+            match std.slice.cmp<u8>(tv, key) {
+                .Equal => want = true,
+                .Greater => past = true,
+                .Less => (),
+            }
+        }
+        if past { return }
+        if !want {
+            ti += 1
+            continue
+        }
+
+        let start_pg = pg
+        let can_cont = ti + 1 == page.offs.len() && pg < seg.pgno_last
+        let dr = FtsDocReader {
+            segid: seg.segid, pgno_last: seg.pgno_last, pg, page: move page,
+            pos: doc_start, end: next_off, can_continue: can_cont,
+            on_cont: false, cont_roff: 0,
+        }
+        let first_row = true
+        let prev_rowid: i64 = 0
+        while fts_dr_ensure(mut p, sh, mut dr, mut d)? {
+            let is_abs = first_row || (dr.on_cont && dr.pos == dr.cont_roff)
+            let delta = fts_dr_varint(mut p, sh, mut dr, mut d)?
+            let rowid = if is_abs { delta.to_i64() } else { prev_rowid.wrapping_add(delta.to_i64()) }
+            if !first_row && rowid <= prev_rowid { fail Error.Corrupt }
+            if dr.on_cont && is_abs { dr.on_cont = false }
+            prev_rowid = rowid
+            first_row = false
+            let sz_del = fts_dr_varint(mut p, sh, mut dr, mut d)?
+            let is_del = (sz_del & 1u64) != 0u64
+            let pos_len = sz_del >> 1u64
+            if pos_len == 0 && !is_del { fail Error.Corrupt }
+            if pos_len > MAX_RETAINED { fail Error.Corrupt }
+            let has_pos = pos_len > 0u64
+            let dead = tomb.n_pg > 0 && fts_tomb_is_deleted(mut p, sh, mut tomb, rowid, mut retained, mut d)?
+            let keep_here = !dead && keep_pos && has_pos
+            let poslist: Vec<u8> = []
+            let add_bytes = if keep_here { pos_len } else { 0u64 }
+            if !dead {
+                charge(mut retained, 64 + cur_term.len())?
+                if add_bytes > MAX_RETAINED || retained > MAX_RETAINED - add_bytes { fail Error.ResourceLimit }
+            }
+            fts_dr_bytes(mut p, sh, mut dr, pos_len, keep_here, mut poslist, mut d)?
+            if dead { continue }
+            charge(mut retained, poslist.len())?
+            out.push(FtsRawPosting {
+                term: cur_term.clone(), rowid, seg_rank, delete: is_del, has_pos, poslist,
+            })
+        }
+        if !is_prefix { return }
+        page = move dr.page
+        if dr.pg != start_pg {
+            pg = dr.pg
+            ti = 0
+            cur_term.clear()
+        } else {
+            ti += 1
+        }
+    }
+}
+
+priv fn fts_cmp_raw(a: FtsRawPosting, b: FtsRawPosting) -> std.Ordering {
+    match std.slice.cmp<u8>(a.term.view_of(), b.term.view_of()) {
+        .Equal => match a.rowid.cmp(b.rowid) {
+            .Equal => a.seg_rank.cmp(b.seg_rank),
+            ord => ord,
+        },
+        ord => ord,
+    }
+}
+
+priv fn fts_decode_poslist(poslist: [u8], col_filter: Option<u32>, collect: bool, mut retained: u64, mut out: Vec<u64>) -> bool fails { Error } {
+    let col: u32 = 0
+    let pos: u32 = 0
+    let at: u64 = 0
+    let matched = false
+    while at < poslist.len {
+        let (v, next) = varint(poslist, at)?
+        at = next
+        if v == 1u64 {
+            if at >= poslist.len { fail Error.Corrupt }
+            let (c, next2) = varint(poslist, at)?
+            at = next2
+            if c > 0xffff_ffffu64 { fail Error.Corrupt }
+            col = c.to_u32()
+            pos = 0
+        } else if v >= 2u64 {
+            let delta = v - 2u64
+            if delta > 0xffff_ffffu64 - pos.to_u64() { fail Error.Corrupt }
+            pos += delta.to_u32()
+            let ok = match col_filter { .None => true, .Some(want) => col == want }
+            if ok {
+                matched = true
+                if collect {
+                    charge(mut retained, 8)?
+                    if retained > MAX_RETAINED { fail Error.ResourceLimit }
+                    out.push((col.to_u64() << 32u64) | pos.to_u64())
+                }
+            }
+        } else {
+            fail Error.Corrupt
+        }
+    }
+    matched
+}
+
+// ---- Segment writer & compaction ----------------------------------------------
+
+priv fn fts_pb_new(segid: u64, pgsz: u64) -> FtsPageBuilder {
+    let buf = std.bytes.Bytes.with_capacity(pgsz + 64)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    FtsPageBuilder {
+        segid, pgsz, pgno: 1, buf, term_offs: [], first_term: [], prev_term: [],
+        roff: 0, footer_bytes: 0, last_term_off: 0, on_cont_page: false, cont_rowid_written: false,
+    }
+}
+
+priv fn fts_pb_flush(mut p: Pager, sh: FtsShadows, mut pb: FtsPageBuilder, cont: bool, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let sz = pb.buf.len()
+    if sz <= 4 || sz > 65_535 { fail Error.Corrupt }
+    pb.buf.set(0, ((pb.roff >> 8u64) & 0xffu64).to_u8())
+    pb.buf.set(1, (pb.roff & 0xffu64).to_u8())
+    pb.buf.set(2, ((sz >> 8u64) & 0xffu64).to_u8())
+    pb.buf.set(3, (sz & 0xffu64).to_u8())
+    let prev: u64 = 0
+    for off in pb.term_offs {
+        put_varint(mut pb.buf, off - prev)
+        prev = off
+    }
+    let key = ((pb.segid << 37u64) | pb.pgno).to_i64()
+    fts_put_blob(mut p, sh.data, key, pb.buf.view_of(), mut tmp)?
+    if pb.pgno == 1 {
+        fts_put_idx(mut p, sh.idx, pb.segid, b"", 2i64, mut tmp)?
+    } else if pb.term_offs.len() > 0 {
+        fts_put_idx(mut p, sh.idx, pb.segid, pb.first_term.view_of(), (pb.pgno << 1u64).to_i64(), mut tmp)?
+    }
+    pb.pgno += 1
+    if pb.pgno > 0x7fff_ffffu64 { fail Error.Full }
+    pb.buf.clear()
+    pb.buf.push_byte(0u8)
+    pb.buf.push_byte(0u8)
+    pb.buf.push_byte(0u8)
+    pb.buf.push_byte(0u8)
+    pb.term_offs.clear()
+    pb.first_term.clear()
+    pb.prev_term.clear()
+    pb.roff = 0
+    pb.footer_bytes = 0
+    pb.last_term_off = 0
+    pb.on_cont_page = cont
+    pb.cont_rowid_written = false
+}
+
+priv fn fts_lcp(a: [u8], b: [u8]) -> u64 {
+    let lim = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = 0
+    while i < lim && a[i] == b[i] { i += 1 }
+    i
+}
+
+priv fn fts_pb_begin_term(
+    mut p: Pager,
+    sh: FtsShadows,
+    mut pb: FtsPageBuilder,
+    tv: [u8],
+    first_rowid: i64,
+    first_sz_del: u64,
+    mut tmp: TreeWork,
+) needs { std.sys.Fs } fails { Error } {
+    let first_entry_min = varint_len(first_rowid.to_u64()) + varint_len(first_sz_del)
+    let n_pref = if pb.term_offs.len() == 0 { 0u64 } else { fts_lcp(pb.prev_term.view_of(), tv) }
+    let n_suf = tv.len - n_pref
+    let hdr = (if pb.term_offs.len() == 0 { 0u64 } else { varint_len(n_pref) }) + varint_len(n_suf) + n_suf
+    let add_footer = varint_len(pb.buf.len() - pb.last_term_off)
+    let lim = if pb.pgsz < 65_535u64 { pb.pgsz } else { 65_535u64 }
+    if pb.buf.len() > 4 && pb.buf.len() + hdr + first_entry_min + pb.footer_bytes + add_footer > lim {
+        fts_pb_flush(mut p, sh, mut pb, false, mut tmp)?
+        n_pref = 0
+        n_suf = tv.len
+        hdr = varint_len(n_suf) + n_suf
+        add_footer = varint_len(4)
+    }
+    if pb.buf.len() + hdr + first_entry_min + pb.footer_bytes + add_footer > 65_535 {
+        fail Error.ResourceLimit
+    }
+    let off = pb.buf.len()
+    pb.term_offs.push(off)
+    pb.footer_bytes += varint_len(off - pb.last_term_off)
+    pb.last_term_off = off
+    if pb.term_offs.len() == 1 { pb.first_term = own_bytes(tv) }
+    if pb.term_offs.len() > 1 { put_varint(mut pb.buf, n_pref) }
+    put_varint(mut pb.buf, n_suf)
+    pb.buf.push_bytes(tv[n_pref..tv.len])
+    pb.prev_term = own_bytes(tv)
+    pb.on_cont_page = false
+    pb.cont_rowid_written = false
+}
+
+priv fn fts_varint_end(pv: [u8], pi: u64) -> u64 {
+    let vi = pi
+    let vk: u64 = 0
+    while vi < pv.len && vk < 8 && (pv[vi] & 0x80u8) != 0u8 {
+        vi += 1
+        vk += 1
+    }
+    if vi < pv.len { vi += 1 }
+    vi
+}
+
+priv fn fts_pb_push_posting(
+    mut p: Pager,
+    sh: FtsShadows,
+    mut pb: FtsPageBuilder,
+    is_first: bool,
+    rowid: i64,
+    prev_rowid: i64,
+    is_del: bool,
+    pv: [u8],
+    mut tmp: TreeWork,
+) needs { std.sys.Fs } fails { Error } {
+    let sz_del = (pv.len << 1u64) | (if is_del { 1u64 } else { 0u64 })
+    let is_abs = is_first || (pb.on_cont_page && !pb.cont_rowid_written)
+    let rv = if is_abs { rowid.to_u64() } else { rowid.wrapping_sub(prev_rowid).to_u64() }
+    let need = varint_len(rv) + varint_len(sz_del)
+    let lim = if pb.pgsz < 65_535u64 { pb.pgsz } else { 65_535u64 }
+    if !is_first && pb.buf.len() > 4 && pb.buf.len() + need + pb.footer_bytes > lim {
+        fts_pb_flush(mut p, sh, mut pb, true, mut tmp)?
+        rv = rowid.to_u64()
+    }
+    if pb.on_cont_page && !pb.cont_rowid_written {
+        pb.roff = pb.buf.len()
+        pb.cont_rowid_written = true
+    }
+    put_varint(mut pb.buf, rv)
+    put_varint(mut pb.buf, sz_del)
+
+    // Keep every varint (and `1, col` column-switch pair) intact on a single page,
+    // matching SQLite's `fts5WriteAppendPoslistData`.
+    let pi: u64 = 0
+    while pi < pv.len {
+        let vi = fts_varint_end(pv, pi)
+        if pv[pi] == 1u8 && vi < pv.len {
+            vi = fts_varint_end(pv, vi)
+        }
+        let chunk = vi - pi
+        let cap = if pb.pgsz > pb.footer_bytes { pb.pgsz - pb.footer_bytes } else { 4u64 }
+        let hard = if 65_535u64 > pb.footer_bytes { 65_535u64 - pb.footer_bytes } else { 4u64 }
+        let plim = if cap < hard { cap } else { hard }
+        if pb.buf.len() > 4 && pb.buf.len() + chunk > plim {
+            fts_pb_flush(mut p, sh, mut pb, true, mut tmp)?
+        }
+        pb.buf.push_bytes(pv[pi..vi])
+        pi = vi
+    }
+}
+
+/// Write a sorted, non-empty list of term postings as a single FTS5 v4 segment.
+/// Returns `pgno_last`.
+priv fn fts_write_seg(mut p: Pager, sh: FtsShadows, segid: u64, pgsz: u64, terms: [FtsTermPostings], mut tmp: TreeWork) -> u64 needs { std.sys.Fs } fails { Error } {
+    let pb = fts_pb_new(segid, pgsz)
+    for tp in terms {
+        if tp.entries.len() == 0 { continue }
+        let first_e = tp.entries[0]
+        let first_sz_del = (first_e.poslist.len() << 1u64) | (if first_e.delete { 1u64 } else { 0u64 })
+        fts_pb_begin_term(mut p, sh, mut pb, tp.term.view_of(), first_e.rowid, first_sz_del, mut tmp)?
+        let prev_rowid: i64 = 0
+        let ei: u64 = 0
+        while ei < tp.entries.len() {
+            let e = tp.entries[ei]
+            fts_pb_push_posting(mut p, sh, mut pb, ei == 0, e.rowid, prev_rowid, e.delete, e.poslist.view_of(), mut tmp)?
+            prev_rowid = e.rowid
+            ei += 1
+        }
+    }
+    if pb.buf.len() > 4 {
+        fts_pb_flush(mut p, sh, mut pb, false, mut tmp)?
+    }
+    pb.pgno - 1
+}
+
+priv fn fts_sc_next(mut p: Pager, sh: FtsShadows, mut sc: FtsSegCursor, mut tomb_ret: u64, mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    loop {
+        if sc.done { return }
+        if sc.in_term {
+            if fts_dr_ensure(mut p, sh, mut sc.dr, mut d)? {
+                let is_abs = sc.first_row || (sc.dr.on_cont && sc.dr.pos == sc.dr.cont_roff)
+                let delta = fts_dr_varint(mut p, sh, mut sc.dr, mut d)?
+                let rowid = if is_abs { delta.to_i64() } else { sc.prev_rowid.wrapping_add(delta.to_i64()) }
+                if !sc.first_row && rowid <= sc.prev_rowid { fail Error.Corrupt }
+                if sc.dr.on_cont && is_abs { sc.dr.on_cont = false }
+                sc.prev_rowid = rowid
+                sc.first_row = false
+                let sz_del = fts_dr_varint(mut p, sh, mut sc.dr, mut d)?
+                let is_del = (sz_del & 1u64) != 0u64
+                let pos_len = sz_del >> 1u64
+                if pos_len == 0 && !is_del { fail Error.Corrupt }
+                if pos_len > MAX_RETAINED { fail Error.Corrupt }
+                if sc.poslist.len() > 65_536 { sc.poslist = [] } else { sc.poslist.clear() }
+                let dead = if sc.tomb.n_pg > 0 {
+                    let self_b = fts_sc_bytes(sc)
+                    if self_b > MAX_RETAINED || tomb_ret > MAX_RETAINED - self_b { fail Error.ResourceLimit }
+                    tomb_ret += self_b
+                    let hit = try fts_tomb_is_deleted(mut p, sh, mut sc.tomb, rowid, mut tomb_ret, mut d)
+                    tomb_ret -= self_b
+                    hit?
+                } else { false }
+                let has_pos = pos_len > 0u64
+                if !dead && has_pos {
+                    let self_b = fts_sc_bytes(sc)
+                    if self_b > MAX_RETAINED || tomb_ret > MAX_RETAINED - self_b ||
+                        pos_len > MAX_RETAINED - tomb_ret - self_b {
+                        fail Error.ResourceLimit
+                    }
+                }
+                fts_dr_bytes(mut p, sh, mut sc.dr, pos_len, !dead && has_pos, mut sc.poslist, mut d)?
+                if dead { continue }
+                sc.rowid = rowid
+                sc.delete = is_del
+                sc.has_pos = has_pos
+                return
+            }
+            sc.in_term = false
+            if sc.dr.pg != sc.start_pg {
+                sc.ti = 0
+                sc.cur_term.clear()
+            } else {
+                sc.ti += 1
+            }
+        }
+        while sc.ti >= sc.dr.page.offs.len() {
+            if sc.dr.pg >= sc.dr.pgno_last {
+                sc.done = true
+                sc.poslist = []
+                sc.cur_term = []
+                sc.dr.page.bytes = []
+                fts_tomb_cache_release(mut sc.tomb, mut tomb_ret)
+                return
+            }
+            sc.dr.pg += 1
+            sc.dr.page = fts_load_leaf(mut p, sh, sc.dr.segid, sc.dr.pg, mut d)?
+            sc.ti = 0
+            sc.cur_term.clear()
+        }
+        let (doc_start, next_off) = fts_decode_term_hdr(sc.dr.page, sc.ti, mut sc.cur_term)?
+        sc.start_pg = sc.dr.pg
+        sc.dr.pos = doc_start
+        sc.dr.end = next_off
+        sc.dr.can_continue = sc.ti + 1 == sc.dr.page.offs.len() && sc.dr.pg < sc.dr.pgno_last
+        sc.dr.on_cont = false
+        sc.dr.cont_roff = 0
+        sc.first_row = true
+        sc.prev_rowid = 0
+        sc.in_term = true
+    }
+}
+
+priv fn fts_sc_open(mut p: Pager, sh: FtsShadows, seg: FtsSeg, rank: u32, mut tomb_ret: u64, mut d: Decode) -> FtsSegCursor needs { std.sys.Fs } fails { Error } {
+    if seg.pgno_first == 0 || seg.pgno_first > seg.pgno_last {
+        return FtsSegCursor {
+            dr: FtsDocReader {
+                segid: seg.segid, pgno_last: seg.pgno_last, pg: seg.pgno_first,
+                page: FtsLeafPage { bytes: [], roff: 0, sz: 0, offs: [] },
+                pos: 0, end: 0, can_continue: false, on_cont: false, cont_roff: 0,
+            },
+            tomb: fts_tomb_cache_new(seg),
+            ti: 0, cur_term: [], in_term: false, start_pg: 0, first_row: true, prev_rowid: 0,
+            rank, done: true, rowid: 0, delete: false, has_pos: false, poslist: [],
+        }
+    }
+    let page = fts_load_leaf(mut p, sh, seg.segid, seg.pgno_first, mut d)?
+    let sc = FtsSegCursor {
+        dr: FtsDocReader {
+            segid: seg.segid, pgno_last: seg.pgno_last, pg: seg.pgno_first,
+            page: move page, pos: 0, end: 0, can_continue: false, on_cont: false, cont_roff: 0,
+        },
+        tomb: fts_tomb_cache_new(seg),
+        ti: 0, cur_term: [], in_term: false, start_pg: seg.pgno_first, first_row: true, prev_rowid: 0,
+        rank, done: false, rowid: 0, delete: false, has_pos: false, poslist: [],
+    }
+    fts_sc_next(mut p, sh, mut sc, mut tomb_ret, mut d)?
+    sc
+}
+
+priv fn fts_sc_bytes(sc: FtsSegCursor) -> u64 {
+    if sc.done { return 0 }
+    sc.dr.page.bytes.len() + sc.cur_term.len() + sc.poslist.len()
+}
+
+priv fn fts_cursors_bytes(cursors: [FtsSegCursor], skip: u64) -> u64 fails { Error } {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < cursors.len {
+        if i != skip { charge(mut total, fts_sc_bytes(cursors[i]))? }
+        i += 1
+    }
+    total
+}
+
+priv fn fts_sc_check_budget(cursors: [FtsSegCursor], tomb_ret: u64) fails { Error } {
+    let used: u64 = tomb_ret
+    charge(mut used, fts_cursors_bytes(cursors, std.u64.MAX)?)?
+    if used > MAX_RETAINED { fail Error.ResourceLimit }
+}
+
+priv fn fts_sc_better(a: FtsSegCursor, b: FtsSegCursor) -> bool {
+    match std.slice.cmp<u8>(a.cur_term.view_of(), b.cur_term.view_of()) {
+        .Less => true,
+        .Greater => false,
+        .Equal => if a.rowid != b.rowid { a.rowid < b.rowid } else { a.rank < b.rank },
+    }
+}
+
+priv fn fts_stream_merge(
+    mut p: Pager,
+    sh: FtsShadows,
+    new_id: u64,
+    pgsz: u64,
+    segs: [FtsSeg],
+    drop_tombstones: bool,
+    mut tmp: TreeWork,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let tomb_ret: u64 = 0
+    let cursors: Vec<FtsSegCursor> = Vec.with_capacity(segs.len)
+    let rank: u32 = 0
+    let k = segs.len
+    while k > 0 {
+        k -= 1
+        let base = fts_cursors_bytes(cursors.view_of(), std.u64.MAX)?
+        let budget = tomb_ret
+        charge(mut budget, base)?
+        let sc = fts_sc_open(mut p, sh, segs[k], rank, mut budget, mut tmp.decode)?
+        tomb_ret = budget - base
+        if !sc.done { cursors.push(move sc) }
+        rank += 1
+    }
+    fts_sc_check_budget(cursors.view_of(), tomb_ret)?
+    let pb = fts_pb_new(new_id, pgsz)
+    let emitted = false
+    let has_out_term = false
+    let out_term: Vec<u8> = []
+    let out_prev_rowid: i64 = 0
+    loop {
+        let best: Option<u64> = .None
+        let ci: u64 = 0
+        while ci < cursors.len() {
+            if !cursors[ci].done {
+                match best {
+                    .None => best = .Some(ci),
+                    .Some(bi) => if fts_sc_better(cursors[ci], cursors[bi]) { best = .Some(ci) },
+                }
+            }
+            ci += 1
+        }
+        let .Some(bi) = best else { break }
+        let win_term = cursors[bi].cur_term.clone()
+        let win_rowid = cursors[bi].rowid
+        let win_has_pos = cursors[bi].has_pos
+        let win_pos = std.mem.replace(mut cursors[bi].poslist, [])
+        let saw_del = cursors[bi].delete
+        let hold = win_term.len() + win_pos.len()
+        let base_b = fts_cursors_bytes(cursors.view_of(), bi)?
+        charge(mut base_b, hold)?
+        let budget_b = tomb_ret
+        charge(mut budget_b, base_b)?
+        fts_sc_next(mut p, sh, mut cursors[bi], mut budget_b, mut tmp.decode)?
+        tomb_ret = budget_b - base_b
+        let oi: u64 = 0
+        while oi < cursors.len() {
+            if oi != bi && !cursors[oi].done && cursors[oi].rowid == win_rowid &&
+                (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), win_term.view_of()) is .Equal) {
+                if cursors[oi].delete { saw_del = true }
+                let base_o = fts_cursors_bytes(cursors.view_of(), oi)?
+                charge(mut base_o, hold)?
+                let budget_o = tomb_ret
+                charge(mut budget_o, base_o)?
+                fts_sc_next(mut p, sh, mut cursors[oi], mut budget_o, mut tmp.decode)?
+                tomb_ret = budget_o - base_o
+            }
+            oi += 1
+        }
+        let chk = tomb_ret
+        charge(mut chk, hold)?
+        fts_sc_check_budget(cursors.view_of(), chk)?
+        let emit_del = if !win_has_pos {
+            if drop_tombstones { continue }
+            true
+        } else {
+            if drop_tombstones { false } else { saw_del }
+        }
+        let new_term = if !has_out_term {
+            true
+        } else {
+            match std.slice.cmp<u8>(win_term.view_of(), out_term.view_of()) {
+                .Equal => {
+                    if win_rowid <= out_prev_rowid { fail Error.Corrupt }
+                    false
+                }
+                .Greater => true,
+                .Less => fail Error.Corrupt,
+            }
+        }
+        if new_term {
+            let sz_del = (win_pos.len() << 1u64) | (if emit_del { 1u64 } else { 0u64 })
+            fts_pb_begin_term(mut p, sh, mut pb, win_term.view_of(), win_rowid, sz_del, mut tmp)?
+            fts_pb_push_posting(mut p, sh, mut pb, true, win_rowid, 0i64, emit_del, win_pos.view_of(), mut tmp)?
+            out_term = move win_term
+            has_out_term = true
+        } else {
+            fts_pb_push_posting(mut p, sh, mut pb, false, win_rowid, out_prev_rowid, emit_del, win_pos.view_of(), mut tmp)?
+        }
+        out_prev_rowid = win_rowid
+        emitted = true
+    }
+    if !emitted { return 0u64 }
+    if pb.buf.len() > 4 {
+        fts_pb_flush(mut p, sh, mut pb, false, mut tmp)?
+    }
+    pb.pgno - 1
+}
+
+priv fn fts_maybe_compact(mut p: Pager, sh: FtsShadows, pgsz: u64, mut st: FtsStruct, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let lvl: u64 = 0
+    while lvl < st.levels.len() {
+        let nm = st.levels[lvl].n_merge
+        let ns = st.levels[lvl].segs.len()
+        let has_out = lvl > 0 && st.levels[lvl - 1].n_merge > 0
+        let avail = if has_out && ns > 0 { ns - 1 } else { ns }
+        if (has_out && ns == 0) || avail <= nm || avail - nm < FTS_MERGE_FANIN {
+            lvl += 1
+            continue
+        }
+        if nm == 0 && lvl + 1 == st.levels.len() && st.levels.len() >= 64 {
+            lvl += 1
+            continue
+        }
+        let end = nm + FTS_MERGE_FANIN
+        let drop_tomb = nm == 0 && lvl + 1 == st.levels.len()
+        let new_id = fts_next_segid(st)?
+        let pg_last = fts_stream_merge(mut p, sh, new_id, pgsz, st.levels[lvl].segs.view_of()[nm..end], drop_tomb, mut tmp)?
+        let new_orig1 = if st.is_v2 { st.levels[lvl].segs[nm].origin1 } else { 0u64 }
+        let new_orig2 = if st.is_v2 { st.levels[lvl].segs[nm].origin2 } else { 0u64 }
+        let new_entries: u64 = 0
+        let d_i = nm
+        while d_i < end {
+            let old_seg = st.levels[lvl].segs[d_i]
+            if st.is_v2 {
+                if old_seg.origin1 < new_orig1 { new_orig1 = old_seg.origin1 }
+                if old_seg.origin2 > new_orig2 { new_orig2 = old_seg.origin2 }
+                if old_seg.n_entry > old_seg.n_entry_tombstone {
+                    let live = old_seg.n_entry - old_seg.n_entry_tombstone
+                    if live > std.u64.MAX - new_entries { fail Error.Corrupt }
+                    new_entries += live
+                }
+            }
+            fts_del_seg_data(mut p, sh, old_seg, mut tmp)?
+            d_i += 1
+        }
+        let merged_seg = FtsSeg {
+            segid: new_id, pgno_first: 1, pgno_last: pg_last,
+            origin1: new_orig1, origin2: new_orig2, n_entry: new_entries,
+        }
+        let kept: Vec<FtsSeg> = Vec.with_capacity(ns - (end - nm) + 1)
+        let ki: u64 = 0
+        while ki < nm { kept.push(st.levels[lvl].segs[ki]); ki += 1 }
+        if nm > 0 && pg_last > 0 {
+            kept.push(merged_seg)
+        }
+        let ti = end
+        while ti < ns { kept.push(st.levels[lvl].segs[ti]); ti += 1 }
+        st.levels[lvl].segs = move kept
+        st.cookie = st.cookie.wrapping_add(1u32)
+        if nm == 0 && pg_last > 0 {
+            if lvl + 1 == st.levels.len() {
+                st.levels.push(FtsLevel { n_merge: 0, segs: [] })
+            }
+            st.levels[lvl + 1].segs.push(merged_seg)
+        }
+    }
+    while st.levels.len() > 0 {
+        let last = st.levels.len() - 1
+        let is_merge_target = last > 0 && st.levels[last - 1].n_merge > 0
+        if !is_merge_target && st.levels[last].n_merge == 0 && st.levels[last].segs.len() == 0 {
+            st.levels.truncate(last)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn fts_append_terms(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, terms: [FtsTermPostings], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if terms.len == 0 { return }
+    let st = fts_read_struct(mut p, sh, mut tmp.decode)?
+    if st.levels.len() == 0 {
+        st.levels.push(FtsLevel { n_merge: 0, segs: [] })
+    }
+    let segid = fts_next_segid(st)?
+    let pg_last = fts_write_seg(mut p, sh, segid, cfg.pgsz, terms, mut tmp)?
+    let seg = if st.is_v2 {
+        let orig = st.origin_cntr
+        if orig > std.i64.MAX.to_u64() { fail Error.Full }
+        st.origin_cntr = orig + 1
+        FtsSeg { segid, pgno_first: 1, pgno_last: pg_last, origin1: orig, origin2: orig, n_entry: 1 }
+    } else {
+        FtsSeg { segid, pgno_first: 1, pgno_last: pg_last }
+    }
+    st.levels[0].segs.push(seg)
+    st.n_write = st.n_write.wrapping_add(pg_last)
+    fts_maybe_compact(mut p, sh, cfg.pgsz, mut st, mut tmp)?
+    let total: u64 = 0
+    for lvl in st.levels { total += lvl.segs.len() }
+    if total > FTS_MAX_SEGMENTS { fail Error.Full }
+    fts_write_struct(mut p, sh, st, mut tmp)?
+}
+
+/// Record a tombstone for `rowid` in every V2 segment whose origin range covers
+/// `origin`, matching `sqlite3Fts5IndexContentlessDelete`.
+priv fn fts_contentless_delete_origin(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, origin: u64, rowid: i64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let st = fts_read_struct(mut p, sh, mut tmp.decode)?
+    if !st.is_v2 { fail Error.Corrupt }
+    let found = false
+    let added: u64 = 0
+    let li = st.levels.len()
+    while li > 0 {
+        li -= 1
+        let si = st.levels[li].segs.len()
+        while si > 0 {
+            si -= 1
+            let seg = st.levels[li].segs[si]
+            if seg.origin1 <= origin && origin <= seg.origin2 {
+                if !found {
+                    seg.n_entry_tombstone = seg.n_entry_tombstone.wrapping_add(1)
+                    found = true
+                }
+                let _ = fts_tomb_add(mut p, sh, mut seg, cfg.pgsz, rowid, mut tmp)?
+                st.levels[li].segs[si] = seg
+                added += 1
+            }
+        }
+    }
+    if added > 0 {
+        st.n_write = st.n_write.wrapping_add(added)
+        fts_write_struct(mut p, sh, st, mut tmp)?
+    }
+}

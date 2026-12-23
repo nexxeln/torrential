@@ -1,0 +1,876 @@
+namespace bsqlite
+
+/// Captured by the regular binder only for a caller-driven row source. A
+/// SELECT on an empty table and a non-SELECT control returning no columns
+/// are distinct. Neither invents an initial row.
+@derive(Copy)
+priv struct ScanSpec { priv table: Option<u64>, priv index: Option<IndexPlan>, priv root: u32 }
+
+@derive(Copy)
+priv enum ScanResume { Singleton, Ordered, Point(i64), Index, End, Stored, Flat }
+
+/// Where an ordered scan's current leaf bytes live. Pooled frames and
+/// read-ahead window slices stay borrowed across steps under `active_serial`
+/// and revalidate before each read; evicted or overflowing leaves live in `buf.page`.
+@derive(Copy)
+priv enum LeafBytes { Pooled(Ticket), Window(u32, Epoch, std.bytes.Span), Owned }
+
+@derive(Copy)
+priv struct CursorLeaf { priv layout: PageLayout, priv src: LeafBytes, priv end: u64 = 0, priv proven: bool = false, priv high: i64 = 0 }
+
+priv struct RangeLeafSeg { priv leaf: CursorLeaf, priv first_at: u64, priv start_n: u32, priv end_n: u32, priv pop_count: u64 }
+
+/// A general read: a private bound program and the frame executing it, owned
+/// by the connection for one execution. The family serial excludes mutation
+/// and sibling scans.
+priv struct PendingRead { priv columns: Vec<ColSpec>, priv query: Option<Box<Query>>, priv cursor: ReadCursor }
+
+/// One execution's working memory. Positions, borrowed leaf coordinates and
+/// derived bounds expire at end, failure or reset. Buffers stay with the
+/// connection for its next execution.
+priv struct ReadCursor {
+    priv source: ScanSpec,
+    priv resume: ScanResume,
+    priv walk: TableCursor,
+    priv leaf: Option<CursorLeaf> = .None,
+    priv at: u64 = 0,
+    priv ordered: Vec<IndexCursor> = [],
+    priv primary: Vec<IndexKey> = [],
+    priv slots: Vec<u64> = [],
+    priv target: Vec<OwnedVal> = [],
+    priv buf: ScanBuffers,
+    priv idx_key: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv bound_lits: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv use_bound_lits: bool = false,
+    priv tmp: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv rows: Vec<OutRow> = [],
+    priv order_rows: OrderRows = OrderRows {},
+    priv skip: u64 = 0,
+    priv remaining: u64 = std.u64.MAX,
+    priv cap: u64 = MAX_BUFFERED_RECORD,
+    priv usable: u64 = 0,
+    priv schema_epoch: Option<Epoch> = .None,
+    priv mutation: Option<Epoch> = .None,
+    priv fast: FastRange = FastRange {},
+    priv fields: LocalFields = LocalFields.empty(),
+    priv clocked_query: Vec<Query> = [],
+}
+
+priv fn idle_walk() -> TableCursor {
+    TableCursor { pending: [], remaining: 0, reverse: false, range: RowRange {} }
+}
+
+priv fn empty_cursor(source: ScanSpec) -> ReadCursor {
+    ReadCursor { source, resume: .End, walk: idle_walk(), buf: ScanBuffers.empty() }
+}
+
+/// How a prepared plan reaches its rows. The value-dependent choice among a
+/// point seek, a proven miss, a rowid range, an index and a table walk is
+/// made per execution from the same bound filter.
+@derive(Copy, Eq)
+priv enum PlanAccess { Once, RowidEq, Walk }
+
+/// A bound, at-most-one-row projection. Column slots and affinity are valid
+/// only under the statement's schema stamp. Parameter slots are zero based.
+@derive(Copy)
+priv struct FastSelect { priv slot: u32, priv budget: u64, priv source: FastSource }
+
+@derive(Copy)
+priv enum FastSource {
+    Once,
+    Point { root: u32, table: u64, field: PointField },
+}
+
+@derive(Copy)
+priv enum PointField { Rowid, Stored { slot: u64, affinity: Affinity } }
+
+priv fn single_projection(q: Query, narrow: Option<ExprId>, src: ScanSpec, schema: Schema) -> Option<FastSelect> {
+    if q.cols.len() != 1 || q.operands.len() != 1 { return .None }
+    if q.filter is .Some || q.offset != 0 || q.limit is .Some(0) || q.value_rows.len() != 0 { return .None }
+    let kind = q.exprs[q.cols[0].expr.raw].kind
+    let slot = q.operands[0].slot.raw
+    let budget = MAX_BUFFERED_RECORD - std.num.min(q.lits.len(), MAX_BUFFERED_RECORD)
+    if src.root == 0 {
+        if narrow is .None && kind is .Extension(0) { return .Some(FastSelect { slot, budget, source: .Once }) }
+        return .None
+    }
+    let .Some(id) = src.table else { return .None }
+    let .Some(e) = narrow else { return .None }
+    let .Ok(t) = try cursor_table(schema, src, []) else { return .None }
+    if !(rowid_operand(q, t, e) is .Some(0)) { return .None }
+    let field: PointField = if kind is .Rowid { .Rowid } else {
+        let .Col(ci) = kind else { return .None }
+        if is_rowid_col(t, ci) { .Rowid } else {
+            if ci.to_u64() >= t.cols.len { return .None }
+            let col = t.cols[ci]
+            if col.slot < 0 || !(col.dflt is .None) { return .None }
+            .Stored { slot: col.slot.to_u64(), affinity: col.affinity }
+        }
+    }
+    .Some(FastSelect { slot, budget, source: .Point { root: src.root, table: id, field } })
+}
+
+/// A pullable one-source read, bound once per schema stamp and never
+/// written afterwards. Operand sites stay `.Extension`: a bare projected
+/// operand is copied from the bindings, and the one top-level rowid
+/// equality becomes an access bound instead of a per-row test.
+priv struct SelectPlan {
+    priv query: Query,
+    /// The original filter. `query.filter` holds only its residual.
+    priv narrow: Option<ExprId>,
+    priv source: ScanSpec,
+    priv storage: Vec<ColSpec>,
+    priv access: PlanAccess,
+    priv range: FastRange = FastRange {},
+}
+
+@inline
+priv fn cursor_table(schema: Schema, src: ScanSpec, cols: [ColSpec]) -> TableRef from { schema, cols } fails { Error } {
+    if src.table is .Some(id) {
+        if id >= schema.tables.len() { fail Error.Corrupt }
+        let t = schema.tables[id]
+        if t.root != src.root { fail Error.Corrupt }
+        return TableRef { cols: t.cols.view_of(), root: t.root, without_rowid: t.without_rowid, rowid_alias: t.rowid_alias, generated: .Some(t.generated.view_of()) }
+    }
+    if src.root > 1 { fail Error.Corrupt }
+    TableRef { cols, root: src.root, rowid_alias: .None }
+}
+
+priv fn strip_cursor_index_eq(schema: Schema, src: ScanSpec, cols: [ColSpec], ix: IndexPlan, mut q: Query) fails { Error } {
+    let .Some(fe) = q.filter else { return }
+    let t = cursor_table(schema, src, cols)?
+    if !has_clock_defaults(q, t) { q.filter = strip_index_eq(mut q, t, ix, fe) }
+}
+
+priv fn read_cursor(p: Pager, schema: Schema, move q: Query, move rel: Relation) -> PendingRead fails { Error } {
+    let src = rel.pull ?? ScanSpec { root: 0, index: .None, table: .None }
+    let c = empty_cursor(src)
+    if rel.pull is .None {
+        if rel.ordered.pos < rel.ordered.end {
+            c.order_rows = move rel.ordered
+            c.resume = .Flat
+        } else {
+            c.rows = move rel.rows
+            c.rows.reverse()
+            c.resume = .Stored
+        }
+        return PendingRead { columns: [], query: .None, cursor: move c }
+    }
+    start_cursor(p, schema, rel.storage.view_of(), q, q.filter, [], mut c)?
+    if c.resume is .Index && src.index is .Some(ix) {
+        strip_cursor_index_eq(schema, src, rel.storage.view_of(), ix, mut q)?
+        if p.fast_paths { c.fast = range_projection(q, src, schema) }
+    }
+    PendingRead { columns: move rel.storage, query: .Some(Box.new(move q)), cursor: move c }
+}
+
+/// Wrap already-materialized typed rows as a `PendingRead` without allocating
+/// or moving a `Query` or `Relation`.
+priv fn read_stored_rows(move rows: Vec<OutRow>) -> PendingRead {
+    let c = empty_cursor(ScanSpec { root: 0, index: .None, table: .None })
+    rows.reverse()
+    c.rows = move rows
+    c.resume = .Stored
+    PendingRead { columns: [], query: .None, cursor: move c }
+}
+
+priv fn start_cursor(p: Pager, schema: Schema, cols: [ColSpec], q: Query, narrow: Option<ExprId>,
+                values: [OwnedVal], mut c: ReadCursor) fails { Error } {
+    c.skip = q.offset
+    c.remaining = q.limit ?? std.u64.MAX
+    c.usable = usable(p)
+    c.mutation = .Some(p.mutation)
+    c.clocked_query = []
+    if c.source.root == 0 { c.resume = .Singleton }
+    else { open_scan(p, schema, cols, q, narrow, values, mut c)? }
+}
+
+priv fn open_scan(p: Pager, schema: Schema, cols: [ColSpec], q: Query, narrow: Option<ExprId>,
+             values: [OwnedVal], mut c: ReadCursor) fails { Error } {
+    let src = c.source
+    let t = cursor_table(schema, src, cols)?
+    let range = RowRange {}
+    if !t.without_rowid && narrow is .Some(e) { narrow_bound(q, t, e, values, mut range) }
+    c.walk.range = range
+    let forced = q.sources[0].hint is .Force
+    if range.lo > range.hi { c.resume = .End }
+    else if !forced && range.lo == range.hi { c.resume = .Point(range.lo) }
+    else if src.index is .Some(plan) && (forced || q.row_order is .None) {
+        let active = if plan_has_params(plan) {
+            c.bound_lits.clear()
+            c.use_bound_lits = false
+            let .Some(resolved) = bind_index_plan(plan, q.lits.view_of(), values, mut c.bound_lits, mut c.use_bound_lits) else {
+                c.resume = .End
+                return
+            }
+            c.source.index = .Some(resolved)
+            resolved
+        } else { plan }
+        if active.tail is .Primary(i) {
+            let .Some(ti) = src.table else { fail Error.Corrupt }
+            let .Some(k) = schema.tables[ti].cluster else { fail Error.Unsupported }
+            if !k.ordered { fail Error.Unsupported }
+            c.slots = locator_slots(schema.indexes[i].layout.keys, k.terms)?
+            c.primary = k.terms.clone()
+        }
+        let eff = plan_for_phase(active, 0)
+        if c.ordered.len() == 0 {
+            c.ordered.push(IndexCursor.open_borrowed(p, active.root, .Some(eff)))
+        } else {
+            c.ordered[0].reopen(p, active.root, .Some(eff), true, 0)
+        }
+        c.idx_key.clear()
+        c.resume = .Index
+    } else if t.without_rowid {
+        if c.ordered.len() == 0 {
+            c.ordered.push(IndexCursor.open(p, t.root, .None))
+        } else {
+            c.ordered[0].reopen(p, t.root, .None, false, 0)
+        }
+        c.idx_key.clear()
+        c.resume = .Index
+    } else {
+        c.walk = TableCursor.open(p, src.root, q.row_order ?? false)
+        c.walk.range = range
+        c.resume = .Ordered
+    }
+}
+
+priv fn start_read(mut s: Session, prog: Program, values: [OwnedVal], fragments: [ReadFragment]) needs { std.sys.Fs } fails { Error } {
+    let .Select(src) = prog.body else { fail Error.Usage }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if s.reading.len() != 0 { fail Error.Corrupt }
+    // hand: a private expression arena while binding resolves names and
+    // specializes comparisons. The parsed plan never sees execution values.
+    let q = src.clone()
+    resolve_operands(mut q, values)?
+    let env = Scope { tables: [], retained: 0, statements: 0, params: values, pass: .Execute(fragments), hash_key: s.hash_key }
+    let rel = relation()
+    let sink = Output.memory()
+    let result = run_query(mut s.pager, mut q, cat.schema, mut env, Run { destination: .Typed, pull: true }, mut rel, mut sink)?
+    let read = read_cursor(s.pager, cat.schema, move q, move rel)?
+    s.reading.push(move read)
+    finish_read_rules(mut s, result)
+    if !(result.plan is .NoTable) { ss_page_access(mut s) }
+}
+
+priv fn restore_join_plan(mut jp: JoinPlan) {
+    let nops: u64 = jp.query.operands.len()
+    for i in 0..nops {
+        jp.query.exprs[jp.query.operands[i].node.raw].kind = .Extension(i.to_u32())
+    }
+    if jp.query.lits.len() != jp.base_lits_len {
+        jp.query.lits.truncate(jp.base_lits_len)
+    }
+    jp.query.skip_proj = jp.base_skip_proj
+    if jp.query.bounds.len() > 0 {
+        jp.query.limit = jp.base_limit
+        jp.query.offset = jp.base_offset
+        jp.query.bad_limit = jp.base_bad_limit
+        jp.query.bad_limit_zero = jp.base_bad_limit_zero
+    }
+    for value in mut jp.tuple.values { value = Val.Null }
+    jp.tuple.bytes.clear()
+    jp.tuple.key.clear()
+    jp.tuple.steps = 0
+    jp.outer_walk.pending.clear()
+    for probe in mut jp.probes {
+        probe.ic.park()
+        probe.key_buf.clear()
+        probe.cell_tmp.clear()
+        probe.target.clear()
+    }
+}
+
+priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut reading: Vec<PendingRead>) needs { std.sys.Fs } fails { Error } {
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if s.reading.len() != 0 { fail Error.Corrupt }
+    let schema: Schema = cat.schema
+    let pages: u64 = page_count(s.pager)
+    let n: u64 = jp.table_idxs.len()
+    for i in 0..n {
+        let tidx: u64 = jp.table_idxs[i]
+        let root: u32 = jp.table_roots[i]
+        if tidx >= schema.tables.len() || schema.tables[tidx].root != root || root.to_u64() > pages {
+            fail Error.Corrupt
+        }
+    }
+    defer { restore_join_plan(mut jp) }
+    if jp.query.operands.len() > 0 || jp.query.bounds.len() > 0 {
+        resolve_operands(mut jp.query, values)?
+    }
+    stamp_sql_clock(mut s.pager)
+    if jp.query.bad_limit is .Some(at) { fail Error.Sql { at } }
+    if jp.query.limit == .Some(0) {
+        if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
+        finish_read_rules(mut s, Outcome { rows: 0, plan: .LimitZero, peak_rows: 0 })
+        ss_page_access(mut s)
+        return
+    }
+    let live: SqlState = live_sql(s.pager)
+    jp.query.sql = live
+    jp.tuple.sql = live
+    jp.tuple.steps = 0
+    for i in 0..n {
+        jp.scans[i].scan.sql = live
+        if jp.has_clock_default {
+            refresh_defaults(mut jp.scans[i].scan, table_ref_of(schema.tables[jp.table_idxs[i]]), live.now_ns)
+        }
+    }
+    if jp.query.order.len() == 0 && !jp.query.distinct && jp.query.offset > 0 && jp.query.skip_proj == 0 {
+        jp.query.skip_proj = jp.query.offset
+    }
+    let simple = !jp.query.stream && !jp.query.has_agg && jp.query.order.len() == 0 &&
+        !jp.query.distinct && jp.query.offset == 0 && jp.query.limit is .None
+    let sink = Output.memory()
+    let result = Outcome { plan: .Join, rows: 0, peak_rows: 0 }
+    if simple {
+        let acc_vec = std.mem.replace(mut jp.acc, [])
+        if acc_vec.len() == 0 {
+            acc_vec.push(accumulator_with_key(jp.query, false, s.hash_key))
+        }
+        defer {
+            if acc_vec.len() != 0 {
+                acc_vec[0].results.rows.clear()
+                acc_vec[0].results.retained = 0
+                acc_vec[0].results.skipped = 0
+                acc_vec[0].results.peak = 0
+                acc_vec[0].seen = 0
+                acc_vec[0].visible = 0
+                acc_vec[0].stopped = false
+                if acc_vec[0].tmp.len() != 0 { acc_vec[0].tmp.clear() }
+                if acc_vec[0].num.len() != 0 { acc_vec[0].num.clear() }
+            }
+            jp.acc = move acc_vec
+        }
+        let (plan, built_cache) = run_cached_join(mut s.pager, mut jp, schema, mut acc_vec[0], mut sink)?
+        let retained_chk = 0u64
+        charge(mut retained_chk, acc_vec[0].results.retained)?
+        let rows = std.mem.replace(mut acc_vec[0].results.rows, [])
+        let shown = rows.len()
+        let peak = acc_vec[0].results.peak
+        result = Outcome { plan, rows: shown, peak_rows: peak }
+        if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
+        if shown > 0 {
+            let read = read_stored_rows(move rows)
+            reading.push(move read)
+        }
+        if built_cache is .Some(cs) {
+            if jp.cached is .None { jp.cached = .Some(move cs) } else { jp.cached_alt = .Some(move cs) }
+        }
+    } else {
+        let acc: Acc = accumulator_with_key(jp.query, false, s.hash_key)
+        let rel: Relation = relation()
+        let (plan, built_cache) = run_cached_join(mut s.pager, mut jp, schema, mut acc, mut sink)?
+        let t: TableRef = TableRef { cols: jp.cols.view_of(), rowid_alias: .None, root: 0 }
+        result = finish(jp.query, t, plan, Run { destination: .Typed, pull: true }, move acc, mut rel, mut sink)?
+        if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
+        if rel.ordered.pos < rel.ordered.end || rel.rows.len() > 0 {
+            let read = read_cursor(s.pager, schema, empty_query(), move rel)?
+            reading.push(move read)
+        }
+        if built_cache is .Some(cs) {
+            if jp.cached is .None { jp.cached = .Some(move cs) } else { jp.cached_alt = .Some(move cs) }
+        }
+    }
+    finish_read_rules(mut s, result)
+    if !(result.plan is .NoTable) { ss_page_access(mut s) }
+}
+
+// ---- prepared plans ------------------------------------------------------------
+
+/// Whether an expression can reach an operand. Unknown forms count as yes.
+priv fn mentions_operand(q: Query, e: ExprId) -> bool {
+    match q.exprs[e.raw].kind {
+        .Extension(_) => true,
+        .Lit(_) | .Truth(_) | .Col(_) | .Rowid | .CmpCol(_) | .Star => false,
+        .Neg(x) | .Not(x) | .Alias(x) | .Positive(x) => mentions_operand(q, x),
+        .Bin(b) => mentions_operand(q, b.lhs) || mentions_operand(q, b.rhs),
+        .And(a, b) | .Or(a, b) => mentions_operand(q, a) || mentions_operand(q, b),
+        .IsNull(x) => mentions_operand(q, x.operand),
+        .Between(x) => mentions_operand(q, x.operand) || mentions_operand(q, x.lo) || mentions_operand(q, x.hi),
+        .Like(x) => {
+            if mentions_operand(q, x.operand) || mentions_operand(q, x.pattern) { return true }
+            if x.escape is .Some(esc) { return mentions_operand(q, esc) }
+            false
+        }
+        .InList(x) => {
+            if mentions_operand(q, x.operand) { return true }
+            for k in 0..x.count.to_u64() { if mentions_operand(q, q.args[x.first.to_u64() + k]) { return true } }
+            false
+        }
+        .Call(x) => {
+            for k in 0..x.count.to_u64() { if mentions_operand(q, q.args[x.first.to_u64() + k]) { return true } }
+            false
+        }
+        _ => true,
+    }
+}
+
+/// `rowid op operand` in either order for a `rowid_op`, before any coercion:
+/// the comparison as seen from the rowid, and the operand's site.
+priv fn rowid_cmp_operand(q: Query, t: TableRef, e: ExprId) -> Option<(u8, u32)> {
+    let .Bin(b) = q.exprs[e.raw].kind else { return .None }
+    if !rowid_op(b.op) { return .None }
+    let (key, other, op) = if q.exprs[b.rhs.raw].kind is .Extension { (b.lhs, b.rhs, b.op) }
+        else { (b.rhs, b.lhs, flip_cmp(b.op)) }
+    let .Extension(site) = q.exprs[other.raw].kind else { return .None }
+    if !(q.facts[other.raw].aff is .None) || !is_rowid_expr(q, t, key) || site.to_u64() >= q.operands.len() { return .None }
+    .Some((op, site))
+}
+
+/// `rowid = operand` in either order: the site of the one key it seeks.
+priv fn rowid_operand(q: Query, t: TableRef, e: ExprId) -> Option<u32> {
+    if rowid_cmp_operand(q, t, e) is .Some((op, site)) && op == CMP_EQ { .Some(site) } else { .None }
+}
+
+/// Where a plan's operands may occur: rowid bounds among the conjuncts,
+/// which become access bounds, and bare projected columns.
+@derive(Copy)
+priv struct PlanShape { priv served: bool, priv access: PlanAccess, priv residual: Option<ExprId> }
+
+priv fn rebuild_and(mut q: Query, e: ExprId, a: ExprId, b: ExprId, left: Option<ExprId>, right: Option<ExprId>) -> Option<ExprId> {
+    let .Some(x) = left else { return right }
+    let .Some(y) = right else { return left }
+    if x == a && y == b { return .Some(e) }
+    let facts = q.facts[e.raw]
+    q.exprs.push(ExprNode { kind: .And(x, y) })
+    q.facts.push(facts)
+    .Some(expr_id(q.exprs.len() - 1))
+}
+
+/// Drop every `exact_rowid_bound` conjunct: the derived range enforces each
+/// one exactly. `found` marks a `rowid = operand` key. A rebuilt
+/// conjunction is a new node of this plan's own arena.
+priv fn strip_keys(mut q: Query, t: TableRef, e: ExprId, mut found: bool) -> Option<ExprId> {
+    if exact_rowid_bound(q, t, e) {
+        if rowid_operand(q, t, e) is .Some { found = true }
+        return .None
+    }
+    let .And(a, b) = q.exprs[e.raw].kind else { return .Some(e) }
+    let left = strip_keys(mut q, t, a, mut found)
+    let right = strip_keys(mut q, t, b, mut found)
+    rebuild_and(mut q, e, a, b, left, right)
+}
+
+/// Drop every conjunct identical to a non-NULL equality key enforced
+/// by `ix`. Callers only strip when `open_scan` is guaranteed to enter `.Index`.
+priv fn strip_index_eq(mut q: Query, t: TableRef, ix: IndexPlan, e: ExprId) -> Option<ExprId> {
+    if exact_index_eq(q, t, ix, e) { return .None }
+    let .And(a, b) = q.exprs[e.raw].kind else { return .Some(e) }
+    let left = strip_index_eq(mut q, t, ix, a)
+    let right = strip_index_eq(mut q, t, ix, b)
+    rebuild_and(mut q, e, a, b, left, right)
+}
+
+/// Drop only the exact `ExprId` conjuncts recorded in `strip`.
+priv fn strip_expr_set(mut q: Query, strip: ExprStripSet, e: ExprId) -> Option<ExprId> {
+    if expr_strip_set_contains(strip, e) { return .None }
+    let .And(a, b) = q.exprs[e.raw].kind else { return .Some(e) }
+    let left = strip_expr_set(mut q, strip, a)
+    let right = strip_expr_set(mut q, strip, b)
+    rebuild_and(mut q, e, a, b, left, right)
+}
+
+priv fn operand_shape(mut q: Query, schema: Schema, source: ScanSpec, storage: [ColSpec]) -> PlanShape fails { Error } {
+    let shape = PlanShape { served: false, access: .Walk, residual: q.filter }
+    if q.value_rows.len() > 0 { return shape }
+    if q.sources.len() == 1 && (q.sources[0].on is .Some || q.sources[0].hint is .Force) { return shape }
+    let t = cursor_table(schema, source, storage)?
+    let filter: Option<ExprId> = q.filter
+    if filter is .Some(f) {
+        let found = false
+        shape.residual = strip_keys(mut q, t, f, mut found)
+        if found { shape.access = .RowidEq }
+        if shape.residual is .Some(r) && mentions_operand(q, r) { return shape }
+    }
+    for col in q.cols {
+        if !(q.exprs[col.expr.raw].kind is .Extension) && mentions_operand(q, col.expr) { return shape }
+    }
+    shape.served = true
+    shape
+}
+
+@derive(Copy)
+priv struct PlanHead { priv narrow: Option<ExprId>, priv source: ScanSpec, priv access: PlanAccess }
+
+/// Accept only operand sites the frame can serve without writing the tree.
+/// Every other prepared read keeps the general per-execution binder.
+priv fn select_plan(mut q: Query, pull: Option<ScanSpec>, storage: [ColSpec], schema: Schema) -> Option<PlanHead> fails { Error } {
+    let .Some(source) = pull else { return .None }
+    if q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0 || q.bounds.len() > 0 { return .None }
+    if q.has_agg || has_win(q) || q.order.len() > 0 || q.having is .Some || q.sources.len() > 1 { return .None }
+    let narrow = q.filter
+    let access: PlanAccess = if source.root == 0 { .Once } else { .Walk }
+    let param_indexed = false
+    if q.operands.len() > 0 {
+        let shape = operand_shape(mut q, schema, source, storage)?
+        if shape.served {
+            if source.root != 0 { access = shape.access }
+            q.filter = shape.residual
+        } else {
+            if source.root == 0 || q.row_order is .Some || !(shape.access is .Walk) { return .None }
+            if q.value_rows.len() > 0 || q.sources.len() != 1 || q.sources[0].on is .Some || q.sources[0].hint is .Force | .Table {
+                return .None
+            }
+            let .Some(nf) = narrow else { return .None }
+            if shape.residual != .Some(nf) { return .None }
+            for col in q.cols {
+                if !(q.exprs[col.expr.raw].kind is .Extension) && mentions_operand(q, col.expr) { return .None }
+            }
+            let t = cursor_table(schema, source, storage)?
+            if has_clock_defaults(q, t) { return .None }
+            if !t.without_rowid {
+                let r = RowRange {}
+                narrow_bound(q, t, nf, [], mut r)
+                if r.lo != std.i64.MIN || r.hi != std.i64.MAX { return .None }
+            }
+            let .Some((ix, strip)) = plan_param_index(schema, q, t, nf) else { return .None }
+            let rem = strip_expr_set(mut q, strip, nf)
+            if rem is .Some(r) {
+                if mentions_operand(q, r) { return .None }
+            } else { () }
+            source.index = .Some(ix)
+            q.filter = rem
+            access = .Walk
+            param_indexed = true
+        }
+    } else if source.root != 0 && q.filter is .Some(f) && q.value_rows.len() == 0 &&
+        !(q.sources.len() == 1 && (q.sources[0].on is .Some || q.sources[0].hint is .Force)) {
+        let t = cursor_table(schema, source, storage)?
+        let found = false
+        q.filter = strip_keys(mut q, t, f, mut found)
+    }
+    if !param_indexed && source.root != 0 && source.index is .Some(ix) && q.filter is .Some(fe) &&
+        q.value_rows.len() == 0 && q.sources.len() == 1 && q.sources[0].on is .None {
+        let forced = q.sources[0].hint is .Force
+        if forced || q.row_order is .None {
+            let t = cursor_table(schema, source, storage)?
+            let always_index = if t.without_rowid || forced { true }
+                else if narrow is .Some(nf) && mentions_operand(q, nf) { false }
+                else {
+                    let r = RowRange {}
+                    if narrow is .Some(nf) { narrow_bound(q, t, nf, [], mut r) }
+                    r.lo != r.hi
+                }
+            if always_index && !has_clock_defaults(q, t) {
+                q.filter = strip_index_eq(mut q, t, ix, fe)
+            }
+        }
+    }
+    q.stepped = true
+    .Some(PlanHead { narrow, source, access })
+}
+
+/// Drop names and token sites used only for binding and description so a
+/// retained [[SelectPlan]] has less to tear down.
+priv fn strip_plan_query(mut q: Query) {
+    q.sites = []
+    for col in mut q.cols { col.label = ""; col.alias = .None }
+    for source in mut q.sources {
+        source.name = ""
+        source.alias = .None
+        source.using_cols = []
+    }
+}
+
+/// A general execution copies each distinct bound value once into its
+/// literal pool. Keep that limit and its timing, before any page is read.
+priv fn operand_budget(q: Query, values: [OwnedVal]) fails { Error } {
+    let count: u64 = q.operands.len()
+    if count == 0 { return }
+    let total: u64 = q.lits.len()
+    let seen_lo: u64 = 0u64
+    let seen_hi: Vec<u64> = []
+    for i in 0..count {
+        let slot: u64 = q.operands[i].slot.raw.to_u64()
+        if slot >= values.len { fail Error.Corrupt }
+        let n: u64 = binding_bytes(values[slot])
+        if n == 0 { continue }
+        if count > 1 {
+            if slot < 64u64 {
+                let bit: u64 = 1u64 << slot
+                if (seen_lo & bit) != 0u64 { continue }
+                seen_lo |= bit
+            } else {
+                let hi: u64 = slot - 64u64
+                let word: u64 = hi >> 6u64
+                let bit: u64 = 1u64 << (hi & 63u64)
+                if seen_hi.len() == 0 {
+                    seen_hi = Vec.filled(((values.len - 65u64) >> 6u64) + 1u64, 0u64)
+                }
+                if (seen_hi[word] & bit) != 0u64 { continue }
+                seen_hi[word] |= bit
+            }
+        }
+        if n > MAX_BUFFERED_RECORD - std.num.min(total, MAX_BUFFERED_RECORD) { fail Error.ResourceLimit }
+        total += n
+    }
+}
+
+/// Derive this execution's bounds from the bindings. Nothing in the plan
+/// changes, and `stop_frame` discards everything derived here.
+priv fn start_frame(p: Pager, schema: Schema, plan: SelectPlan, values: [OwnedVal], mut c: ReadCursor) fails { Error } {
+    operand_budget(plan.query, values)?
+    c.source.table = plan.source.table
+    c.source.root = plan.source.root
+    if plan.source.index is .Some { c.source.index = plan.source.index }
+    else if c.source.index is .Some { c.source.index = .None }
+    c.leaf = .None
+    c.at = 0
+    c.schema_epoch = .None
+    c.use_bound_lits = false
+    c.bound_lits.clear()
+    c.fast = if p.fast_paths { plan.range } else { FastRange {} }
+    start_cursor(p, schema, plan.storage.view_of(), plan.query, plan.narrow, values, mut c)?
+}
+
+/// Reset keeps the buffers and the bindings, never a position or bound.
+priv fn stop_frame(mut c: ReadCursor) {
+    c.resume = .End
+    c.leaf = .None
+    c.at = 0
+    c.schema_epoch = .None
+    c.mutation = .None
+    c.fast = FastRange {}
+    if c.ordered.len() > 0 { c.ordered[0].park() }
+    c.idx_key.clear()
+    c.use_bound_lits = false
+    c.bound_lits.clear()
+    c.primary.clear()
+    c.slots.clear()
+    c.target.clear()
+    c.rows.clear()
+    c.order_rows.vals.clear()
+    c.order_rows.arena.clear()
+    c.order_rows.slots.clear()
+    c.order_rows.width = 0
+    c.order_rows.pos = 0
+    c.order_rows.end = 0
+    c.order_rows.retained = 0
+    c.clocked_query = []
+}
+
+/// The connection's frame, created by its first bound execution.
+priv fn session_frame(mut frame: Vec<ReadCursor>, source: ScanSpec, cap: u64) {
+    if frame.len() == 0 { frame.push(empty_cursor(source)) }
+    frame[0].cap = cap
+}
+
+/// Keep the read boundary identical for framed and frameless executions.
+/// Stepped readers validate at delivery; writers also check before reading.
+@inline
+priv fn plan_rules(mut s: Session, root: u32) needs { std.sys.Fs } fails { Error } {
+    if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
+    settle_plan_rules(mut s, root)
+}
+
+/// The rules a frameless read of `root` (zero: no table) ends with.
+@inline
+priv fn settle_plan_rules(mut s: Session, root: u32) {
+    let result = Outcome { rows: 0, plan: if root == 0 { .NoTable } else { .TableScan }, peak_rows: 0 }
+    finish_read_rules(mut s, result)
+    if root != 0 { ss_page_access(mut s) }
+}
+
+priv fn start_plan_in(mut p: Pager, cat: Catalog, plan: SelectPlan, values: [OwnedVal], mut frame: Vec<ReadCursor>) fails { Error } {
+    stamp_sql_clock(mut p)
+    if plan.source.root > 1 && plan.source.root.to_u64() > page_count(p) { fail Error.Corrupt }
+    session_frame(mut frame, plan.source, MAX_BUFFERED_RECORD)
+    let started = try start_frame(p, cat.schema, plan, values, mut frame[0])
+    if started is .Err(e) { stop_frame(mut frame[0]); fail e }
+    frame[0].schema_epoch = .Some(cat.epoch)
+}
+
+priv fn start_plan(mut s: Session, plan: SelectPlan, values: [OwnedVal]) fails { Error } {
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if s.reading.len() != 0 { fail Error.Corrupt }
+    start_plan_in(mut s.pager, cat, plan, values, mut s.frame)?
+}
+
+/// A single bound site uses the literal budget computed by the binder.
+/// Return None only when a full cursor is needed.
+@inline
+priv fn start_single(mut s: Session, plan: FastSelect, values: [OwnedVal], mut cell: OwnedVal,
+                mut phase: StatementPhase) -> Option<StepResult> needs { std.sys.Fs } fails { Error } {
+    stamp_sql_clock(mut s.pager)
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if s.reading.len() != 0 || plan.slot.to_u64() >= values.len { fail Error.Corrupt }
+    let arg = values[plan.slot]
+    let n = binding_bytes(arg)
+    match plan.source {
+        .Once => {
+            if n > plan.budget { fail Error.ResourceLimit }
+            plan_rules(mut s, 0)?
+            // Bindings are immutable through ROW and already normalize NaNs.
+            let bytes = 0u64
+            charge(mut bytes, 32 + n)?
+            phase = .BoundRow(plan.slot)
+            .Some(.Row)
+        }
+        .Point { root, table, field } => {
+            if !point_root_current(s.pager, cat.schema, root, table) { fail Error.Corrupt }
+            if n > plan.budget { fail Error.ResourceLimit }
+            let key = rowid_seek(arg)
+            plan_rules(mut s, root)?
+            let .Some(k) = key else { phase = .SingleRow; return .Some(.Done) }
+            match point_answer(field, k, seek_local_rowid(mut s.pager, root, k)?)? {
+                .Row(v) => {
+                    cell = move v
+                    phase = .SingleRow
+                    .Some(.Row)
+                }
+                .Absent => { phase = .SingleRow; .Some(.Done) }
+                .Spilled => .None,
+            }
+        }
+    }
+}
+
+/// Whether a point plan still names its table's root inside the file.
+@inline
+priv fn point_root_current(p: Pager, schema: Schema, root: u32, table: u64) -> bool {
+    root.to_u64() <= page_count(p) && table < schema.tables.len() && schema.tables[table].root == root
+}
+
+/// What a point read answers from its seek. Spilled: the projected column
+/// lies past the leaf, so only the full cursor can read it.
+priv enum PointAnswer { Row(OwnedVal), Absent, Spilled }
+
+priv fn point_answer(field: PointField, k: i64, found: LocalRow) -> PointAnswer fails { Error } {
+    match found {
+        .Missing => .Absent,
+        .Overflow(_) => if field is .Rowid { .Row(OwnedVal.Int(k)) } else { .Spilled },
+        .Local(payload) => match field {
+            .Rowid => .Row(OwnedVal.Int(k)),
+            .Stored { slot, affinity } => {
+                let v = decode_local_col(payload, slot, affinity, Val.Null)?
+                let buf = Buf { row: payload, lits: [], agg: [] }
+                let bytes = 0u64
+                charge(mut bytes, 32 + val_bytes(v, buf).len)?
+                .Row(owned_of(v, buf))
+            }
+        },
+    }
+}
+
+priv fn resume_plan_in(mut p: Pager, cat: Catalog, plan: SelectPlan, values: [OwnedVal], mut frame: Vec<ReadCursor>, mut cells: Vec<OwnedVal>) -> StepResult needs { std.sys.Fs } fails { Error } {
+    if frame.len() != 1 { fail Error.Corrupt }
+    if frame[0].remaining == 0 || frame[0].resume is .End {
+        frame[0].resume = .End
+        return .Done
+    }
+    if p.fast_paths && plan.range.count != 0 {
+        if frame[0].resume is .Ordered {
+            return pull_range_plan(mut p, cat, plan, values, mut frame[0], mut cells)?
+        }
+        if frame[0].resume is .Index && frame[0].schema_epoch == .Some(cat.epoch) &&
+            frame[0].skip == 0 && frame[0].source.index is .Some(ix) && ix.tail is .Rowid {
+            return pull_index_plan(mut p, cat.schema, plan, ix, values, mut frame[0], mut cells)?
+        }
+    }
+    let t = cursor_table(cat.schema, plan.source, plan.storage.view_of())?
+    pull_next(mut p, cat.schema, plan.query, values, t, mut frame[0], mut cells)?
+}
+
+// ---- rows ---------------------------------------------------------------------
+
+/// A bound operand projects as the value the caller bound, with the same
+/// NaN rule and the same charge as a literal copy.
+priv fn operand_cell(q: Query, site: u32, values: [OwnedVal]) -> OwnedVal fails { Error } {
+    if site.to_u64() >= q.operands.len() { fail Error.Corrupt }
+    let slot = q.operands[site].slot.raw.to_u64()
+    if slot >= values.len { fail Error.Corrupt }
+    if values[slot] is .Real(f) && std.f64.is_nan(f) { return .Null }
+    values[slot].clone()
+}
+
+/// The same resident projections serve point seeks, table scans and index
+/// cursors. Charge each value before copying and never stringify it.
+priv fn freeze_projection(q: Query, row: RowView, mut tmp: std.bytes.Bytes, cap: u64, mut cells: Vec<OwnedVal>) -> u64 fails { Error } {
+    freeze_cells(q, row, [], .None, mut tmp, cap, mut cells)?
+}
+
+priv fn freeze_cells(q: Query, row: RowView, values: [OwnedVal], line: Option<u64>, mut tmp: std.bytes.Bytes, cap: u64, mut cells: Vec<OwnedVal>) -> u64 fails { Error } {
+    let bytes = 0u64
+    let data = 0u64
+    for k in 0..q.cols.len() {
+        let e = if line is .Some(i) { q.value_rows[i][k] } else { q.cols[k].expr }
+        let kind = q.exprs[e.raw].kind
+        if kind is .Extension(site) {
+            let cell = operand_cell(q, site, values)?
+            let n = binding_bytes(cell)
+            if n > cap - data { fail Error.ResourceLimit }
+            data += n
+            charge(mut bytes, 32 + n)?
+            cells.push(move cell)
+            continue
+        }
+        let v = if kind is .Col(ci) { read_col(q, row, ci, mut tmp)? } else { eval_expr(q, row, e, mut tmp)? }
+        let buf = row.buf(q, tmp)
+        let n = val_bytes(v, buf).len
+        if n > cap - data { fail Error.ResourceLimit }
+        data += n
+        charge(mut bytes, 32 + n)?
+        cells.push(owned_of(v, buf))
+    }
+    bytes
+}
+
+/// What one pulled row needs besides its storage: the bindings, the
+/// position among VALUES rows, OFFSET still to skip and the value budget.
+@derive(Copy)
+priv struct RowArgs { priv values: [OwnedVal], priv line: Option<u64>, priv cap: u64 }
+
+priv fn pull_row(q: Query, row: RowView, args: RowArgs, mut skip: u64, mut tmp: std.bytes.Bytes, mut cells: Vec<OwnedVal>) -> bool fails { Error } {
+    tmp.clear()
+    if q.filter is .Some(e) && !(predicate(q, row, e, mut tmp)? is .True) { return false }
+    if skip > 0 { skip -= 1; return false }
+    let _ = freeze_cells(q, row, args.values, args.line, mut tmp, args.cap, mut cells)?
+    true
+}
+
+priv fn pull_local(q: Query, args: RowArgs, t: TableRef, rowid: i64, payload: [u8],
+              mut rec: Rec, mut fields: LocalFields, mut skip: u64, mut tmp: std.bytes.Bytes,
+              mut cells: Vec<OwnedVal>, sql: SqlState) -> bool fails { Error } {
+    if q.need == 0 {
+        let row = RowView { table: t, payload, rowid, types: [], offsets: [], aggs: [], values: [], sql }
+        return pull_row(q, row, args, mut skip, mut tmp, mut cells)?
+    }
+    if q.need <= LOCAL_FIELDS {
+        fields.read(payload, q.need)?
+        let row = RowView {
+            table: t, payload, rowid,
+            types: fields.types[0..fields.count], offsets: fields.offs[0..fields.count], aggs: [], values: [], sql,
+        }
+        return pull_row(q, row, args, mut skip, mut tmp, mut cells)?
+    }
+    rec_fill(payload, q.need, mut rec)?
+    let row = RowView {
+        table: t, payload, rowid,
+        types: rec.types.view_of(), offsets: rec.offs.view_of(), aggs: [], values: [], sql,
+    }
+    pull_row(q, row, args, mut skip, mut tmp, mut cells)?
+}
+
+priv fn pull_record(mut p: Pager, q: Query, args: RowArgs, t: TableRef, page: [u8], cell: TableCell,
+               mut rec: Rec, mut bytes: std.bytes.Bytes, mut skip: u64, mut tmp: std.bytes.Bytes,
+               mut cells: Vec<OwnedVal>, sql: SqlState) -> bool needs { std.sys.Fs } fails { Error } {
+    let tail = load_row(mut p, page, cell, q, mut rec, mut bytes)?
+    let row = RowView {
+        table: t, payload: row_payload(page, cell, tail, bytes), rowid: cell.rowid,
+        types: rec.types.view_of(), offsets: rec.offs.view_of(), aggs: [], values: [], sql,
+    }
+    pull_row(q, row, args, mut skip, mut tmp, mut cells)?
+}
+
+priv fn index_record_cmp(payload: [u8], keys: [IndexKey], target: [OwnedVal], mut rec: Rec) -> Ordering fails { Error } {
+    rec_fill(payload, keys.len, mut rec)?
+    let buf = Buf { row: payload, lits: b"", agg: b"" }
+    for j in 0..keys.len {
+        let v = rec_val(payload, rec, j)?
+        let ord = compare_val_owned(v, buf, target[j], keys[j].coll)
+        if !(ord is .Equal) { return if keys[j].desc { flip_ord(ord) } else { ord } }
+    }
+    .Equal
+}

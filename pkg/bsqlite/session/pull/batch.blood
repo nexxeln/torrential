@@ -1,0 +1,986 @@
+/// `bsqlite` range and index leaf batch-drain emitters.
+namespace bsqlite
+
+@overflow(wrap)
+priv fn emit_range_row_general(fast: FastRange, payload: [u8], rowid: i64, dst: u64,
+                          mut f: LocalFields, mut tags: [u8], mut vals: [u64],
+                          mut bytes: [u8], byte_cap: u64, mut bp: u64) -> u8 {
+    let w = fast.count
+    if w > tags.len || dst > tags.len - w || w > vals.len || dst > vals.len - w ||
+        byte_cap > bytes.len || bp > byte_cap {
+        return DRAIN_ROW_BAIL
+    }
+    if fast.need > 0 {
+        if (try f.read(payload, fast.need)) is .Err(_) { return DRAIN_ROW_BAIL }
+    } else {
+        f.count = 0
+    }
+    let saved_bp = bp
+    let cur_bp = bp
+    let row_bytes = 0u64
+    for k in 0..w {
+        let out_idx = dst + k
+        let rf = fast.fields[k]
+        if rf.slot == RANGE_ROWID {
+            tags[out_idx] = ABI_INTEGER.to_u8()
+            vals[out_idx] = rowid.to_u64()
+            continue
+        }
+        let si = rf.slot.to_u64()
+        if si >= f.count {
+            tags[out_idx] = ABI_NULL.to_u8()
+            vals[out_idx] = 0u64
+            continue
+        }
+        let t = f.types[si]
+        let off = f.offs[si]
+        if t == 0 {
+            tags[out_idx] = ABI_NULL.to_u8()
+            vals[out_idx] = 0u64
+        } else if t <= 6 || t == 8 || t == 9 {
+            let iv = page_int(payload, off, t.to_u8())
+            if rf.affinity is .Real {
+                tags[out_idx] = ABI_FLOAT.to_u8()
+                vals[out_idx] = iv.to_f64().to_bits()
+            } else {
+                tags[out_idx] = ABI_INTEGER.to_u8()
+                vals[out_idx] = iv.to_u64()
+            }
+        } else if t == 7 {
+            if off > payload.len || 8 > payload.len - off { bp = saved_bp; return DRAIN_ROW_BAIL }
+            let bits = std.bytes.load_u64_le(payload, off).swap_bytes()
+            if std.f64.is_nan(std.f64.from_bits(bits)) {
+                tags[out_idx] = ABI_NULL.to_u8()
+                vals[out_idx] = 0u64
+            } else {
+                tags[out_idx] = ABI_FLOAT.to_u8()
+                vals[out_idx] = bits
+            }
+        } else if t >= 12 {
+            let slen = (t - 12) >> 1
+            let tag = if (t & 1) != 0 { ABI_TEXT.to_u8() } else { ABI_BLOB.to_u8() }
+            if slen == 0 {
+                tags[out_idx] = tag
+                vals[out_idx] = 0u64
+            } else {
+                if slen > 0xffff_fffeu64 || off > payload.len || slen > payload.len - off {
+                    bp = saved_bp
+                    return DRAIN_ROW_BAIL
+                }
+                row_bytes += slen + 1
+                if slen >= byte_cap - cur_bp {
+                    bp = saved_bp
+                    return if row_bytes > byte_cap { DRAIN_ROW_TOO_BIG } else { DRAIN_ROW_FULL }
+                }
+                let end_b = cur_bp + slen
+                copy_bytes_exact(mut bytes[cur_bp..end_b], payload[off..(off + slen)])
+                bytes[end_b] = 0u8
+                tags[out_idx] = tag
+                vals[out_idx] = (cur_bp << 32) | slen
+                cur_bp = end_b + 1
+            }
+        } else {
+            bp = saved_bp
+            return DRAIN_ROW_BAIL
+        }
+    }
+    bp = cur_bp
+    DRAIN_ROW_OK
+}
+
+@inline @overflow(wrap)
+priv fn emit_range_row_fast(fast: FastRange, page: [u8], u: u64, body: u64, total: u64, rowid: i64, dst: u64,
+                       mut f: LocalFields, mut tags: [u8], mut vals: [u64],
+                       mut bytes: [u8], byte_cap: u64, mut bp: u64) -> u8 {
+    let w = fast.count
+    if total < 128 && fast.need <= 8 && w <= 8 && body < u && total <= u - body && u <= page.len &&
+        dst <= tags.len && w <= tags.len - dst && dst <= vals.len && w <= vals.len - dst &&
+        byte_cap <= bytes.len && bp <= byte_cap {
+        let hdr_b = page[body]
+        if hdr_b == 0 { return DRAIN_ROW_BAIL }
+        if hdr_b < 0x80 {
+            let hdr_len = hdr_b.to_u64()
+            if hdr_len > total { return DRAIN_ROW_BAIL }
+            let types = 0u64
+            let offs = 0u64
+            let at = 1u64
+            let boff = hdr_len
+            let fcount = 0u64
+            let all_short = true
+            let need = fast.need
+            while at < hdr_len && fcount < need {
+                let s = page[body + at]
+                if s >= 0x80 { all_short = false; break }
+                if s == 10 || s == 11 { return DRAIN_ROW_BAIL }
+                let fw = fast_serial_len(s)
+                if fw > total - boff { return DRAIN_ROW_BAIL }
+                let sh = fcount << 3
+                offs |= boff << sh
+                types |= s.to_u64() << sh
+                boff += fw
+                at += 1
+                fcount += 1
+            }
+            if all_short {
+                if at == hdr_len && boff != total { return DRAIN_ROW_BAIL }
+                if w == 2 && fast.fields[0].slot == RANGE_ROWID && fast.fields[1].slot != RANGE_ROWID {
+                    let i1 = fast.fields[1].slot.to_u64()
+                    if i1 < fcount {
+                        let st1 = ((types >> ((i1 & 7) << 3)) & 0xff).to_u8()
+                        if st1 >= 15 && (st1 & 1) != 0 {
+                            let slen = (st1 - 12).to_u64() >> 1
+                            if slen >= byte_cap - bp {
+                                return if slen + 1 > byte_cap { DRAIN_ROW_TOO_BIG } else { DRAIN_ROW_FULL }
+                            }
+                            let o1 = body + ((offs >> ((i1 & 7) << 3)) & 0xff)
+                            let end_b = bp + slen
+                            copy_bytes_exact(mut bytes[bp..end_b], page[o1..(o1 + slen)])
+                            bytes[end_b] = 0u8
+                            tags[dst] = ABI_INTEGER.to_u8()
+                            vals[dst] = rowid.to_u64()
+                            tags[dst + 1] = ABI_TEXT.to_u8()
+                            vals[dst + 1] = (bp << 32) | slen
+                            bp = end_b + 1
+                            return DRAIN_ROW_OK
+                        }
+                        if st1 >= 1 && st1 <= 9 && st1 != 7 && !(fast.fields[1].affinity is .Real) {
+                            let o1 = (offs >> ((i1 & 7) << 3)) & 0xff
+                            tags[dst] = ABI_INTEGER.to_u8()
+                            vals[dst] = rowid.to_u64()
+                            tags[dst + 1] = ABI_INTEGER.to_u8()
+                            vals[dst + 1] = drain_read_int(page, u, body, total, o1, st1).to_u64()
+                            return DRAIN_ROW_OK
+                        }
+                    }
+                }
+                if w == 2 && fast.fields[0].slot != RANGE_ROWID && fast.fields[1].slot != RANGE_ROWID &&
+                    !(fast.fields[0].affinity is .Real) && !(fast.fields[1].affinity is .Real) {
+                    let i0 = fast.fields[0].slot.to_u64()
+                    let i1 = fast.fields[1].slot.to_u64()
+                    if i0 < fcount && i1 < fcount {
+                        let st0 = ((types >> ((i0 & 7) << 3)) & 0xff).to_u8()
+                        let st1 = ((types >> ((i1 & 7) << 3)) & 0xff).to_u8()
+                        if st0 >= 15 && (st0 & 1) != 0 && st1 >= 1 && st1 <= 9 && st1 != 7 {
+                            let slen = (st0 - 12).to_u64() >> 1
+                            if slen >= byte_cap - bp {
+                                return if slen + 1 > byte_cap { DRAIN_ROW_TOO_BIG } else { DRAIN_ROW_FULL }
+                            }
+                            let o0 = body + ((offs >> ((i0 & 7) << 3)) & 0xff)
+                            let end_b = bp + slen
+                            copy_bytes_exact(mut bytes[bp..end_b], page[o0..(o0 + slen)])
+                            bytes[end_b] = 0u8
+                            let o1 = (offs >> ((i1 & 7) << 3)) & 0xff
+                            tags[dst] = ABI_TEXT.to_u8()
+                            vals[dst] = (bp << 32) | slen
+                            tags[dst + 1] = ABI_INTEGER.to_u8()
+                            vals[dst + 1] = drain_read_int(page, u, body, total, o1, st1).to_u64()
+                            bp = end_b + 1
+                            return DRAIN_ROW_OK
+                        }
+                    }
+                }
+                let saved_bp = bp
+                let cur_bp = bp
+                let row_bytes = 0u64
+                for k in 0..w {
+                    let rc = drain_emit_packed_col(
+                        fast.fields[k], rowid, page, u, body, total, fcount, types, offs, dst + k,
+                        mut tags, mut vals, mut bytes, byte_cap, mut cur_bp, mut row_bytes,
+                    )
+                    if rc != DRAIN_ROW_OK {
+                        bp = saved_bp
+                        return rc
+                    }
+                }
+                bp = cur_bp
+                return DRAIN_ROW_OK
+            }
+        }
+    }
+    emit_range_row_general(fast, page[body..(body + total)], rowid, dst, mut f, mut tags, mut vals, mut bytes, byte_cap, mut bp)
+}
+
+@overflow(wrap)
+priv fn drain_range_leaf(page: [u8], u: u64, leaf: CursorLeaf, fast: FastRange, lo: i64, hi: i64,
+                    mut at: u64, mut last: Option<i64>, cap: u64, mut n: u64,
+                    mut f: LocalFields, mut tags: [u8], mut vals: [u64],
+                    mut bytes: [u8], byte_cap: u64, mut bp: u64,
+                    mut rowids: [i64], mut start_last: Option<i64>) -> u8 {
+    let w = fast.count
+    if u < MIN_USABLE_SIZE || u > page.len || leaf.layout.first > u || leaf.layout.content > u ||
+        leaf.end > leaf.layout.count || leaf.end > 32_768 || cap > rowids.len ||
+        w == 0 || cap > tags.len / w || cap > vals.len / w || byte_cap > bytes.len || bp > byte_cap {
+        return DRAIN_ROW_BAIL
+    }
+    let first = leaf.layout.first
+    let content = leaf.layout.content
+    let end = leaf.end
+    let proven = leaf.proven
+    let max_local = u - 35
+    let cur_at = at
+    let cur_n = n
+    let cur_bp = bp
+    let prev = last
+    while cur_n < cap && cur_at < end {
+        let ptr = first + (cur_at << 1)
+        if ptr + 2 > u {
+            at = cur_at; n = cur_n; bp = cur_bp; last = prev
+            return DRAIN_ROW_BAIL
+        }
+        let off = (page[ptr].to_u64() << 8) | page[ptr + 1].to_u64()
+        if (!proven && off < content) || off >= u {
+            at = cur_at; n = cur_n; bp = cur_bp; last = prev
+            return DRAIN_ROW_BAIL
+        }
+        let total = 0u64
+        let raw_id = 0u64
+        let body = 0u64
+        if off + 4 <= u && page[off] > 0 && page[off] < 0x80 {
+            total = page[off].to_u64()
+            let b0 = page[off + 1]
+            if b0 < 0x80 {
+                raw_id = b0.to_u64()
+                body = off + 2
+            } else {
+                let b1 = page[off + 2]
+                let v1 = ((b0 & 0x7f).to_u64() << 7) | (b1 & 0x7f).to_u64()
+                if b1 < 0x80 {
+                    raw_id = v1
+                    body = off + 3
+                } else {
+                    let b2 = page[off + 3]
+                    if b2 < 0x80 {
+                        raw_id = (v1 << 7) | b2.to_u64()
+                        body = off + 4
+                    } else {
+                        let (rk, rb) = page_varint(page, off + 1)
+                        raw_id = rk
+                        body = rb
+                    }
+                }
+            }
+        } else {
+            let (rt, ka) = page_varint(page, off)
+            if ka == 0 {
+                at = cur_at; n = cur_n; bp = cur_bp; last = prev
+                return DRAIN_ROW_BAIL
+            }
+            let (rk, rb) = page_varint(page, ka)
+            total = rt
+            raw_id = rk
+            body = rb
+        }
+        if body == 0 || total == 0 || total > max_local || body > u || total > u - body {
+            at = cur_at; n = cur_n; bp = cur_bp; last = prev
+            return DRAIN_ROW_BAIL
+        }
+        let rowid = raw_id.to_i64()
+        if !proven {
+            if prev is .Some(prev_id) && rowid <= prev_id {
+                at = cur_at; n = cur_n; bp = cur_bp; last = prev
+                return DRAIN_ROW_BAIL
+            }
+            if rowid < lo {
+                prev = .Some(rowid)
+                cur_at += 1
+                continue
+            }
+            if rowid > hi {
+                at = cur_at; n = cur_n; bp = cur_bp; last = prev
+                return DRAIN_ROW_BAIL
+            }
+        }
+        let rc = emit_range_row_fast(fast, page, u, body, total, rowid, cur_n * w, mut f, mut tags, mut vals, mut bytes, byte_cap, mut cur_bp)
+        if rc != DRAIN_ROW_OK {
+            at = cur_at; n = cur_n; bp = cur_bp; last = prev
+            return rc
+        }
+        if cur_n == 0 { start_last = prev }
+        rowids[cur_n] = rowid
+        prev = .Some(rowid)
+        cur_n += 1
+        cur_at += 1
+    }
+    at = cur_at; n = cur_n; bp = cur_bp; last = prev
+    DRAIN_ROW_OK
+}
+
+priv fn try_resident_scan_leaf(mut p: Pager, pgno: u32, u: u64, gen: u64, limit: u64,
+                          walk_last: Option<i64>, range: RowRange) -> Option<(CursorLeaf, u64)> {
+    if pgno == 0 || pgno == 0xffff_ffff || pgno.to_u64() > page_count(p) ||
+        is_lock_page(p.pool.geometry, pgno.to_u64()) || p.requests == std.u64.MAX ||
+        p.snap.base is .Virtual {
+        return .None
+    }
+    let id = PageId { raw: pgno }
+    let src: Option<LeafBytes> = if p.edits.heads.count != 0 {
+        .None
+    } else if memo_frame(p, pgno, gen) is .Some(t) {
+        .Some(.Pooled(t))
+    } else if pgno.to_u64() <= limit {
+        let tag = Tag { page: id, version: .Main(p.snap.main_epoch) }
+        match resident(p.pool, tag) {
+            .Some(t) => .Some(.Pooled(t)),
+            .None => if !(p.proof is .Checking) {
+                match p.io.proof_run {
+                    .Some(run) => match window_span(p, run, tag) {
+                        .Some(span) if run.stride != 0 && span.off % run.stride == 0 &&
+                            span.off / run.stride < run.count && span.len.to_u64() >= u &&
+                            span.off.to_u64() + span.len.to_u64() <= p.io.read.len() =>
+                            .Some(.Window(pgno, run.stamp, span)),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+            } else { .None },
+        }
+    } else { .None }
+    let .Some(leaf_src) = src else { return .None }
+    if leaf_src is .Pooled(tk) && tk.tag.version is .Virtual | .Hot { return .None }
+    let hdr_off = page_header_off(pgno)
+    let h_opt: Option<PageLayout> = match leaf_src {
+        .Pooled(tk) => (try page_layout(slot_bytes(p.pool, tk.slot)[0..u], hdr_off)).ok(),
+        .Window(_, _, span) => {
+            let so = span.off.to_u64()
+            (try page_layout(p.io.read.view_range(so, so + u), hdr_off)).ok()
+        }
+        .Owned => .None,
+    }
+    let .Some(h) = h_opt else { return .None }
+    if h.kind != PAGE_LEAF_TABLE || h.count == 0 { return .None }
+    let start = 0u64
+    let end = h.count
+    let proven = false
+    let high = 0i64
+    if leaf_src is .Pooled(tk) && u == p.pool.geometry.usable {
+        if cached_seek_layout(p.pool, tk) is .Some(s) {
+            if walk_last is .Some(prev) && s.low <= prev { return .None }
+            let page = slot_bytes(p.pool, tk.slot)[0..u]
+            let bounds_res = try {
+                let st = if range.lo == std.i64.MIN { 0 } else { leaf_floor(page, h, s, range.lo)? }
+                let en = if range.hi == std.i64.MAX { h.count } else { leaf_floor(page, h, s, range.hi + 1)? }
+                (st, en)
+            }
+            let .Ok((st, en)) = bounds_res else { return .None }
+            if st >= en { return .None }
+            start = st
+            end = en
+            proven = true
+            high = s.high
+        } else if range.lo != std.i64.MIN || range.hi != std.i64.MAX {
+            return .None
+        }
+    }
+    p.requests += 1
+    if leaf_src is .Pooled(tk) {
+        touch_frame(mut p.pool, tk.slot, .Scan)
+        if gen != 0 { memo_note(mut p, gen, tk) }
+    }
+    .Some((CursorLeaf { layout: h, src: leaf_src, end, proven, high }, start))
+}
+
+priv fn drain_range_batch(mut db: Database, mut st: Statement, fast: FastRange, max_rows: u32,
+                     mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                     mut out_rows: u32, mut out_bytes: u32) -> i32 {
+    let w = fast.count
+    if w == 0 || w > LOCAL_FIELDS || st.plan.columns.len() != w { return DRAIN_INELIGIBLE }
+    if db.session.frame_owner != st.serial || db.session.frame.len() != 1 { return DRAIN_FALLBACK_KEEP }
+    let .Some(cat) = db.session.catalog else { return DRAIN_FALLBACK_KEEP }
+    let cat_epoch = cat.epoch
+    let u = db.session.frame[0].usable
+    if !(db.session.frame[0].resume is .Ordered) || db.session.frame[0].walk.reverse ||
+        db.session.frame[0].skip != 0 || db.session.frame[0].remaining == 0 ||
+        db.session.frame[0].schema_epoch != .Some(cat_epoch) ||
+        db.session.frame[0].mutation != .Some(db.session.pager.mutation) ||
+        u < MIN_USABLE_SIZE || u > db.session.pager.pool.geometry.size ||
+        u > 65_536 || u != db.session.pager.pool.geometry.usable {
+        return DRAIN_FALLBACK_KEEP
+    }
+    let start_rem = db.session.frame[0].remaining
+    let cap = std.num.min(std.num.min(max_rows.to_u64(), DRAIN_BATCH_MAX), start_rem)
+    if cap == 0 || cap > tags.len / w || cap > vals.len / w { return DRAIN_FALLBACK_KEEP }
+    let byte_cap = std.num.min(bytes.len, std.num.min(DRAIN_MAX_BYTES, db.session.frame[0].cap))
+    if db.session.frame[0].cap == 0 || (byte_cap == 0 && bytes.len > 0) { return DRAIN_FALLBACK_KEEP }
+    if st.rb_rowids.len() < DRAIN_BATCH_MAX { st.rb_rowids = Vec.filled(DRAIN_BATCH_MAX, 0i64) }
+    st.rb_segs.clear()
+    st.rb_popped.clear()
+    let lo = db.session.frame[0].walk.range.lo
+    let hi = db.session.frame[0].walk.range.hi
+    let gen = memo_gen(mut db.session.pager)
+    let limit = main_seek_limit(db.session.pager)
+    let n = 0u64
+    let bp = 0u64
+    let orig_last = db.session.frame[0].walk.last
+    let start_leaf: Option<CursorLeaf> = match db.session.frame[0].leaf {
+        .Some(cur) if db.session.frame[0].at < cur.end => .Some(cur),
+        _ => .None,
+    }
+    let start_at = if start_leaf is .Some { db.session.frame[0].at } else { 0u64 }
+    let start_last = orig_last
+    let step_next = false
+    let need_bytes = false
+    while n < cap {
+        let popped = false
+        let pre_leaf_last = db.session.frame[0].walk.last
+        if db.session.frame[0].leaf is .Some(cur) && db.session.frame[0].at >= cur.end {
+            db.session.frame[0].leaf = .None
+        }
+        let leaf: CursorLeaf = match db.session.frame[0].leaf {
+            .Some(cur) => cur,
+            .None => {
+                let plen = db.session.frame[0].walk.pending.len()
+                if plen == 0 || db.session.frame[0].walk.remaining == 0 {
+                    step_next = true
+                    break
+                }
+                let node = db.session.frame[0].walk.pending[plen - 1]
+                if node.depth > MAX_BTREE_DEPTH {
+                    step_next = true
+                    break
+                }
+                let .Some((next_leaf_v, next_at)) = try_resident_scan_leaf(
+                    mut db.session.pager, node.pgno, u, gen, limit,
+                    db.session.frame[0].walk.last, db.session.frame[0].walk.range,
+                ) else {
+                    step_next = true
+                    break
+                }
+                let _ = (try db.session.frame[0].walk.pending.pop()).ok()
+                db.session.frame[0].walk.remaining -= 1
+                st.rb_popped.push(node)
+                popped = true
+                db.session.frame[0].leaf = .Some(next_leaf_v)
+                db.session.frame[0].at = next_at
+                next_leaf_v
+            }
+        }
+        let seg_start_n = n
+        let rc = match leaf.src {
+            .Pooled(tk) => if ticket_current_fast(db.session.pager.pool, tk) {
+                drain_range_leaf(
+                    slot_bytes(db.session.pager.pool, tk.slot)[0..u], u, leaf, fast, lo, hi,
+                    mut db.session.frame[0].at, mut db.session.frame[0].walk.last, cap, mut n,
+                    mut db.session.frame[0].fields, mut tags, mut vals, mut bytes, byte_cap, mut bp,
+                    mut st.rb_rowids.view_of_mut(), mut start_last,
+                )
+            } else { DRAIN_ROW_BAIL },
+            .Window(_, stamp, span) => match db.session.pager.io.proof_run {
+                .Some(run) if run.stamp == stamp && span.len.to_u64() >= u &&
+                    span.off.to_u64() + span.len.to_u64() <= db.session.pager.io.read.len() => {
+                    let so = span.off.to_u64()
+                    drain_range_leaf(
+                        db.session.pager.io.read.view_range(so, so + u), u, leaf, fast, lo, hi,
+                        mut db.session.frame[0].at, mut db.session.frame[0].walk.last, cap, mut n,
+                        mut db.session.frame[0].fields, mut tags, mut vals, mut bytes, byte_cap, mut bp,
+                        mut st.rb_rowids.view_of_mut(), mut start_last,
+                    )
+                }
+                _ => DRAIN_ROW_BAIL,
+            },
+            .Owned => if db.session.frame[0].buf.page.len() >= u {
+                drain_range_leaf(
+                    db.session.frame[0].buf.page.view_range(0, u), u, leaf, fast, lo, hi,
+                    mut db.session.frame[0].at, mut db.session.frame[0].walk.last, cap, mut n,
+                    mut db.session.frame[0].fields, mut tags, mut vals, mut bytes, byte_cap, mut bp,
+                    mut st.rb_rowids.view_of_mut(), mut start_last,
+                )
+            } else { DRAIN_ROW_BAIL },
+        }
+        if n > seg_start_n {
+            let emitted = n - seg_start_n
+            st.rb_segs.push(RangeLeafSeg {
+                leaf,
+                first_at: db.session.frame[0].at - emitted,
+                start_n: seg_start_n.to_u32(),
+                end_n: n.to_u32(),
+                pop_count: st.rb_popped.len(),
+            })
+        }
+        if rc == DRAIN_ROW_OK {
+            if db.session.frame[0].at >= leaf.end {
+                db.session.frame[0].leaf = .None
+            }
+            continue
+        }
+        if popped && n == seg_start_n {
+            if (try st.rb_popped.pop()).ok() is .Some(node) {
+                db.session.frame[0].walk.pending.push(node)
+                db.session.frame[0].walk.remaining += 1
+                if db.session.pager.requests > 0 { db.session.pager.requests -= 1 }
+                db.session.frame[0].leaf = .None
+                db.session.frame[0].at = 0
+                db.session.frame[0].walk.last = pre_leaf_last
+            }
+        }
+        if rc == DRAIN_ROW_FULL {
+            step_next = false
+        } else if rc == DRAIN_ROW_TOO_BIG {
+            if bytes.len == 0 { need_bytes = true } else { step_next = true }
+        } else {
+            step_next = true
+        }
+        break
+    }
+    if n == 0 {
+        return if need_bytes { DRAIN_NEED_BYTES } else { DRAIN_FALLBACK_KEEP }
+    }
+    let next_rem = start_rem - n
+    db.session.frame[0].remaining = next_rem
+    if next_rem == 0 {
+        db.session.frame[0].leaf = .None
+        db.session.frame[0].resume = .End
+        step_next = true
+    }
+    st.rb_pos = 0
+    st.rb_len = n.to_u32()
+    st.rb_kind = .Range
+    st.rb_has_keys = false
+    st.rb_start_rem = start_rem
+    st.rb_start_last = orig_last
+    st.rb_start_leaf = start_leaf
+    st.rb_start_at = start_at
+    st.rb_gate = 1
+    out_rows = n.to_u32()
+    out_bytes = bp.to_u32()
+    if step_next { DRAIN_RANGE_ROWS_STEP_NEXT } else { DRAIN_RANGE_ROWS }
+}
+
+priv fn scan_index_leaf_batch(idx_page: [u8], h: PageLayout, eff: IndexPlan, lits: [u8],
+                         start_at: u64, lo: i64, hi: i64, cap: u64, need_keys: bool,
+                         mut rec: Rec, mut rids: [i64], mut out_ats: [i64],
+                         mut out_kpacks: [i64], mut rb_keys: std.bytes.Bytes) -> (u64, bool) {
+    let matched = 0u64
+    let hit_end = false
+    let cur_at = start_at
+    while matched < cap && cur_at < h.count {
+        let .Ok(cell) = (try index_cell(idx_page, h, cur_at)) else { hit_end = true; break }
+        if cell.local != cell.total || cell.payload_off > idx_page.len || cell.local > idx_page.len - cell.payload_off {
+            hit_end = true
+            break
+        }
+        let payload = idx_page[cell.payload_off..(cell.payload_off + cell.local)]
+        let .Ok((ord, id)) = (try index_entry(payload, eff, lits, mut rec)) else { hit_end = true; break }
+        if ord is .Greater || ord is .Less {
+            hit_end = true
+            break
+        }
+        let .Some(key) = id else { hit_end = true; break }
+        cur_at += 1
+        if key < lo || key > hi { continue }
+        rids[matched] = key
+        out_ats[matched] = cur_at.to_i64()
+        if need_keys {
+            let koff = rb_keys.len()
+            rb_keys.push_bytes(payload)
+            out_kpacks[matched] = ((koff << 32) | payload.len).to_i64()
+        }
+        matched += 1
+    }
+    if cur_at >= h.count { hit_end = true }
+    (matched, hit_end)
+}
+
+priv struct IndexLeafCache {
+    priv has_last: bool = false,
+    priv dirty: bool = false,
+    priv slot: u32 = 0u32,
+    priv pgno: u32 = 0u32,
+    priv inc: Epoch = Epoch { raw: 0 },
+    priv sl: SeekLayout = SeekLayout { header: PageLayout { kind: 0, first: 0, count: 0, content: 0 }, low: 0, high: 0 },
+    priv lo: i64 = 0i64,
+    priv hi: i64 = -1i64,
+    priv blo: i64 = 0i64,
+    priv bhi: i64 = -1i64,
+}
+
+@inline
+priv fn index_leaf_cache_init(p: Pager, gen: u64, root: u32) -> IndexLeafCache {
+    let init_lm = p.memo.leaf
+    if init_lm.gen == gen && init_lm.root == root {
+        let islot = init_lm.slot.to_u64()
+        if islot < p.pool.frames.len() {
+            if p.pool.frames[islot] is .Some(f) {
+                if f.incarnation.raw == init_lm.incarnation.raw && f.tag.page.raw == init_lm.page && !(f.tag.version is .Private) {
+                    if f.layout is .Table(epoch, sl) && epoch.raw == f.content.raw && sl.header.kind == PAGE_LEAF_TABLE {
+                        let eff_lo = if sl.low > init_lm.low { sl.low } else { init_lm.low }
+                        let eff_hi = if sl.high < init_lm.high { sl.high } else { init_lm.high }
+                        if eff_lo <= eff_hi {
+                            return IndexLeafCache {
+                                has_last: true,
+                                dirty: false,
+                                slot: init_lm.slot,
+                                pgno: init_lm.page,
+                                inc: init_lm.incarnation,
+                                sl,
+                                lo: eff_lo,
+                                hi: eff_hi,
+                                blo: init_lm.low,
+                                bhi: init_lm.high,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    IndexLeafCache {}
+}
+
+@inline
+priv fn index_leaf_cache_record(mut lm: IndexLeafCache, key: i64, slot: u32, pgno: u32, inc: Epoch, sl: SeekLayout, lo: i64, hi: i64) {
+    if sl.header.kind == PAGE_LEAF_TABLE {
+        let eff_lo = if sl.low > lo { sl.low } else { lo }
+        let eff_hi = if sl.high < hi { sl.high } else { hi }
+        if eff_lo <= eff_hi && key >= eff_lo && key <= eff_hi {
+            lm = IndexLeafCache {
+                has_last: true,
+                dirty: true,
+                slot,
+                pgno,
+                inc,
+                sl,
+                lo: eff_lo,
+                hi: eff_hi,
+                blo: lo,
+                bhi: hi,
+            }
+        }
+    }
+}
+
+@inline
+priv fn index_leaf_cache_flush(mut p: Pager, gen: u64, root: u32, lm: IndexLeafCache) {
+    if lm.dirty {
+        p.memo.leaf = LeafMemo {
+            gen, root, page: lm.pgno, slot: lm.slot, incarnation: lm.inc, low: lm.blo, high: lm.bhi,
+        }
+    }
+}
+
+@inline
+priv fn resume_index_scan_leaf(mut db: Database, mut st: Statement, plan: SelectPlan, top: u64, h: PageLayout, eff: IndexPlan, u: u64, from_at: u64, lo: i64, hi: i64, cap: u64, is_borrowed: bool, need_keys: bool, mut rids: [i64], mut ats: [i64], mut kpacks: [i64]) -> (u64, bool) {
+    if is_borrowed {
+        let .Some(itk) = db.session.frame[0].ordered[0].frames[top].ticket else { return (0u64, true) }
+        if !ticket_current_fast(db.session.pager.pool, itk) { return (0u64, true) }
+        let lits = if db.session.frame[0].use_bound_lits { db.session.frame[0].bound_lits.view_of() } else { plan.query.lits.view_of() }
+        scan_index_leaf_batch(
+            slot_bytes(db.session.pager.pool, itk.slot)[0..u], h, eff, lits, from_at, lo, hi, cap, need_keys,
+            mut db.session.frame[0].buf.rec, mut rids, mut ats, mut kpacks, mut st.rb_keys,
+        )
+    } else {
+        if db.session.frame[0].ordered[0].frames[top].bytes.len() < u { return (0u64, true) }
+        let lits = if db.session.frame[0].use_bound_lits { db.session.frame[0].bound_lits.view_of() } else { plan.query.lits.view_of() }
+        scan_index_leaf_batch(
+            db.session.frame[0].ordered[0].frames[top].bytes.view_range(0, u), h, eff, lits, from_at, lo, hi, cap, need_keys,
+            mut db.session.frame[0].buf.rec, mut rids, mut ats, mut kpacks, mut st.rb_keys,
+        )
+    }
+}
+
+@inline
+priv fn resume_index_fetch_int2(mut p: Pager, root: u32, gen: u64, limit: u64, u: u64, root_slot: u32, root_inc: Epoch, root_sl: SeekLayout, key: i64, s0: u8, s1: u8, need: u64, mut lm: IndexLeafCache, mut hc: Int2HdrCache, mut v0: i64, mut v1: i64) -> bool {
+    let mark = seek_mark(p)
+    let used_cache = false
+    let out_slot = 0u32
+    let out_pgno = 0u32
+    let out_inc = Epoch { raw: 0 }
+    let out_sl = lm.sl
+    let out_lo = 0i64
+    let out_hi = -1i64
+    let ok = false
+    if lm.has_last && key >= lm.lo && key <= lm.hi {
+        if (try count_request(mut p)) is .Ok {
+            used_cache = true
+            let tpage = p.pool.slabs[lm.slot.to_u64()].view_range(0, u)
+            ok = match (try leaf_hit(tpage, lm.sl, key)) {
+                .Ok(.Some(tcell)) if tcell.local == tcell.total && span_ok(tpage, tcell.payload_off, tcell.total) =>
+                    decode_local_int2(tpage, u, tcell.payload_off, tcell.total, key, s0, s1, need, mut hc, mut v0, mut v1),
+                _ => false,
+            }
+        }
+    } else {
+        ok = match (try seek_resident_rowid_from_root(
+            mut p, root, gen, limit, root_slot, root_inc, root_sl,
+            key, mut out_slot, mut out_pgno, mut out_inc, mut out_sl, mut out_lo, mut out_hi,
+        )) {
+            .Ok(.Some(.Local(payload))) =>
+                decode_local_int2(payload, payload.len(), 0, payload.len(), key, s0, s1, need, mut hc, mut v0, mut v1),
+            _ => false,
+        }
+    }
+    if !ok {
+        seek_undo(mut p, mark)
+        return false
+    }
+    if !used_cache {
+        index_leaf_cache_record(mut lm, key, out_slot, out_pgno, out_inc, out_sl, out_lo, out_hi)
+    }
+    true
+}
+
+@derive(Copy)
+priv enum IndexLeafPrep {
+    Ineligible,
+    Fallback,
+    Ready { u: u64, ix: IndexPlan, top: u64, h: PageLayout, start_at: u64, start_rem: u64 },
+}
+
+@inline priv fn prepare_index_leaf(db: Database, cat_epoch: Epoch) -> IndexLeafPrep {
+    let u = db.session.frame[0].usable
+    if !(db.session.frame[0].resume is .Index) || db.session.frame[0].skip != 0 ||
+        db.session.frame[0].remaining == 0 ||
+        db.session.frame[0].schema_epoch != .Some(cat_epoch) ||
+        db.session.frame[0].mutation != .Some(db.session.pager.mutation) ||
+        u < MIN_USABLE_SIZE || u > db.session.pager.pool.geometry.size ||
+        u > 65_536 || u != db.session.pager.pool.geometry.usable {
+        return .Fallback
+    }
+    let .Some(ix) = db.session.frame[0].source.index else { return .Ineligible }
+    if !(ix.tail is .Rowid) { return .Ineligible }
+    if db.session.frame[0].ordered.len() == 0 ||
+        db.session.frame[0].ordered[0].next_page is .Some ||
+        db.session.frame[0].ordered[0].exhausted ||
+        db.session.frame[0].ordered[0].frames.len() == 0 {
+        return .Fallback
+    }
+    let top = db.session.frame[0].ordered[0].frames.len() - 1
+    let h = db.session.frame[0].ordered[0].frames[top].layout
+    let start_at = db.session.frame[0].ordered[0].frames[top].at
+    if h.kind != PAGE_LEAF_INDEX || db.session.frame[0].ordered[0].frames[top].child_next || start_at >= h.count {
+        return .Fallback
+    }
+    let start_rem = db.session.frame[0].remaining
+    .Ready { u, ix, top, h, start_at, start_rem }
+}
+
+priv fn resume_index_int2(mut db: Database, mut st: Statement, cat_epoch: Epoch, plan: SelectPlan) -> bool {
+    let fast = plan.range
+    if fast.count != 2 || fast.need > 8 || (fast.fields[0].affinity is .Real) || (fast.fields[1].affinity is .Real) {
+        return false
+    }
+    let .Ready { u, ix, top, h, start_at, start_rem } = prepare_index_leaf(db, cat_epoch) else { return false }
+    let gen = memo_gen(mut db.session.pager)
+    if gen == 0 { return false }
+    let is_borrowed = db.session.frame[0].ordered[0].frames[top].bytes.len() == 0
+    let need_keys = is_borrowed && !(db.session.pager.lease.access is .Reader)
+    let eff = plan_for_phase(ix, db.session.frame[0].ordered[0].phase)
+    let lo = db.session.frame[0].walk.range.lo
+    let hi = db.session.frame[0].walk.range.hi
+    let rem1 = start_rem - 1
+    let save_row0_key = need_keys && rem1 > 0
+    if save_row0_key { st.rb_keys.clear() }
+    let rids = [0i64; 128]
+    let ats = [0i64; 128]
+    let kpacks = [0i64; 128]
+    let (m0, hit_end0) = resume_index_scan_leaf(mut db, mut st, plan, top, h, eff, u, start_at, lo, hi, 1u64, is_borrowed, save_row0_key, mut rids, mut ats, mut kpacks)
+    if m0 == 0 { return false }
+    if db.session.pager.phase is .Poisoned { return false }
+    let limit = main_seek_limit(db.session.pager)
+    let root_mark = seek_mark(db.session.pager)
+    let .Ok(.Some((root_slot, root_sl, root_inc))) = (try seek_resident_slot(mut db.session.pager, fast.root, gen, limit)) else {
+        seek_undo(mut db.session.pager, root_mark)
+        return false
+    }
+    seek_undo(mut db.session.pager, root_mark)
+    let lm = index_leaf_cache_init(db.session.pager, gen, fast.root)
+    let hc = Int2HdrCache {}
+    let s0 = fast.fields[0].slot
+    let s1 = fast.fields[1].slot
+    let first0 = 0i64
+    let first1 = 0i64
+    if !resume_index_fetch_int2(mut db.session.pager, fast.root, gen, limit, u, root_slot, root_inc, root_sl, rids[0], s0, s1, fast.need, mut lm, mut hc, mut first0, mut first1) {
+        return false
+    }
+    set_owned_int(mut st.cells[0], first0)
+    set_owned_int(mut st.cells[1], first1)
+    let at0 = ats[0].to_u64()
+    db.session.frame[0].ordered[0].frames[top].at = at0
+    db.session.frame[0].ordered[0].has_seek = false
+    db.session.frame[0].remaining = rem1
+    if rem1 == 0 {
+        db.session.frame[0].resume = .End
+    } else if save_row0_key {
+        let kp0 = kpacks[0].to_u64()
+        let off0 = kp0 >> 32
+        let len0 = kp0 & 0xffff_ffffu64
+        if off0 + len0 <= st.rb_keys.len() {
+            db.session.frame[0].idx_key.clear()
+            db.session.frame[0].idx_key.push_bytes(st.rb_keys.view_range(off0, off0 + len0))
+        }
+    }
+    if rem1 > 0 && !hit_end0 && at0 < h.count {
+        let bcap = std.num.min(RANGE_BUF_CAP, rem1)
+        let buf_keys = need_keys && rem1 > 1
+        if buf_keys { st.rb_keys.clear() }
+        let (matched, _) = resume_index_scan_leaf(mut db, mut st, plan, top, h, eff, u, at0, lo, hi, bcap, is_borrowed, buf_keys, mut rids, mut ats, mut kpacks)
+        if matched > 0 {
+            if st.rb_vals.len() < RANGE_BUF_CAP * 2 { st.rb_vals = Vec.filled(RANGE_BUF_CAP * 2, 0i64) }
+            if st.rb_rowids.len() < RANGE_BUF_CAP { st.rb_rowids = Vec.filled(RANGE_BUF_CAP, 0i64) }
+            let n = 0u64
+            while n < matched {
+                if buf_keys {
+                    let a = ats[n]
+                    let kp = kpacks[n].to_u64()
+                    let koff = kp >> 32
+                    let klen = kp & 0xffff_ffffu64
+                    if a < 0 || a.to_u64() >= 0x1_0000u64 || koff >= 0x100_0000u64 || klen > 0x1_ffffu64 { break }
+                }
+                let bv0 = 0i64
+                let bv1 = 0i64
+                if !resume_index_fetch_int2(mut db.session.pager, fast.root, gen, limit, u, root_slot, root_inc, root_sl, rids[n], s0, s1, fast.need, mut lm, mut hc, mut bv0, mut bv1) {
+                    break
+                }
+                let base = n << 1
+                st.rb_vals[base] = bv0
+                st.rb_vals[base + 1] = bv1
+                st.rb_rowids[n] = if buf_keys {
+                    let kp = kpacks[n].to_u64()
+                    (ats[n].to_u64() | ((kp >> 32) << 16) | ((kp & 0xffff_ffffu64) << 40)).to_i64()
+                } else {
+                    ats[n]
+                }
+                n += 1
+            }
+            if n > 0 {
+                st.rb_pos = 0
+                st.rb_len = n.to_u32()
+                st.rb_kind = .IndexInt2
+                st.rb_has_keys = buf_keys
+                st.rb_start_rem = rem1
+            }
+        }
+    }
+    index_leaf_cache_flush(mut db.session.pager, gen, fast.root, lm)
+    true
+}
+
+priv fn drain_index_batch(mut db: Database, mut st: Statement, plan: SelectPlan, max_rows: u32,
+                     mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                     mut out_rows: u32, mut out_bytes: u32) -> i32 {
+    let fast = plan.range
+    let w = fast.count
+    if w == 0 || w > LOCAL_FIELDS || st.plan.columns.len() != w { return DRAIN_INELIGIBLE }
+    if db.session.frame_owner != st.serial || db.session.frame.len() != 1 { return DRAIN_FALLBACK_KEEP }
+    let .Some(cat) = db.session.catalog else { return DRAIN_FALLBACK_KEEP }
+    let cat_epoch = cat.epoch
+    let (u, ix, top, h, start_at, start_rem) = match prepare_index_leaf(db, cat_epoch) {
+        .Ready { u, ix, top, h, start_at, start_rem } => (u, ix, top, h, start_at, start_rem),
+        .Ineligible => return DRAIN_INELIGIBLE,
+        .Fallback => return DRAIN_FALLBACK_KEEP,
+    }
+    let cap = std.num.min(std.num.min(max_rows.to_u64(), DRAIN_BATCH_MAX), start_rem)
+    if cap == 0 || cap > tags.len / w || cap > vals.len / w { return DRAIN_FALLBACK_KEEP }
+    let gen = memo_gen(mut db.session.pager)
+    if gen == 0 { return DRAIN_FALLBACK_KEEP }
+    if st.rb_vals.len() < DRAIN_BATCH_MAX { st.rb_vals = Vec.filled(DRAIN_BATCH_MAX, 0i64) }
+    if st.rb_rowids.len() < DRAIN_BATCH_MAX { st.rb_rowids = Vec.filled(DRAIN_BATCH_MAX, 0i64) }
+    let is_borrowed = db.session.frame[0].ordered[0].frames[top].bytes.len() == 0
+    let need_keys = is_borrowed && !(db.session.pager.lease.access is .Reader)
+    if need_keys { st.rb_keys.clear() }
+    let eff = plan_for_phase(ix, db.session.frame[0].ordered[0].phase)
+    let lo = db.session.frame[0].walk.range.lo
+    let hi = db.session.frame[0].walk.range.hi
+    let rids = [0i64; 129]
+    let (matched, hit_end): (u64, bool) = if is_borrowed {
+        let .Some(itk) = db.session.frame[0].ordered[0].frames[top].ticket else { return DRAIN_FALLBACK_KEEP }
+        if !ticket_current_fast(db.session.pager.pool, itk) { return DRAIN_FALLBACK_KEEP }
+        let lits = if db.session.frame[0].use_bound_lits { db.session.frame[0].bound_lits.view_of() } else { plan.query.lits.view_of() }
+        scan_index_leaf_batch(
+            slot_bytes(db.session.pager.pool, itk.slot)[0..u], h, eff, lits, start_at, lo, hi, cap, need_keys,
+            mut db.session.frame[0].buf.rec, mut rids, mut st.rb_vals.view_of_mut(),
+            mut st.rb_rowids.view_of_mut(), mut st.rb_keys,
+        )
+    } else {
+        if db.session.frame[0].ordered[0].frames[top].bytes.len() < u { return DRAIN_FALLBACK_KEEP }
+        let lits = if db.session.frame[0].use_bound_lits { db.session.frame[0].bound_lits.view_of() } else { plan.query.lits.view_of() }
+        scan_index_leaf_batch(
+            db.session.frame[0].ordered[0].frames[top].bytes.view_range(0, u), h, eff, lits, start_at, lo, hi, cap, need_keys,
+            mut db.session.frame[0].buf.rec, mut rids, mut st.rb_vals.view_of_mut(),
+            mut st.rb_rowids.view_of_mut(), mut st.rb_keys,
+        )
+    }
+    if matched == 0 { return DRAIN_FALLBACK_KEEP }
+    let byte_cap = std.num.min(bytes.len, std.num.min(DRAIN_MAX_BYTES, db.session.frame[0].cap))
+    if db.session.frame[0].cap == 0 || (byte_cap == 0 && bytes.len > 0) { return DRAIN_FALLBACK_KEEP }
+    if db.session.pager.phase is .Poisoned { return DRAIN_FALLBACK_KEEP }
+    let limit = main_seek_limit(db.session.pager)
+    let root_mark = seek_mark(db.session.pager)
+    let .Ok(.Some((root_slot, root_sl, root_inc))) = (try seek_resident_slot(mut db.session.pager, fast.root, gen, limit)) else {
+        seek_undo(mut db.session.pager, root_mark)
+        return DRAIN_FALLBACK_KEEP
+    }
+    // Refund the one-time batch probe; each descending rowid charges count_request.
+    seek_undo(mut db.session.pager, root_mark)
+    let lm = index_leaf_cache_init(db.session.pager, gen, fast.root)
+    let n = 0u64
+    let bp = 0u64
+    let step_next = hit_end
+    let need_bytes = false
+    while n < matched {
+        let key = rids[n]
+        let used_cache = false
+        let rc = DRAIN_ROW_BAIL
+        let mark = seek_mark(db.session.pager)
+        let out_slot = 0u32
+        let out_pgno = 0u32
+        let out_inc = Epoch { raw: 0 }
+        let out_sl = lm.sl
+        let out_lo = 0i64
+        let out_hi = -1i64
+        if lm.has_last && key >= lm.lo && key <= lm.hi {
+            if (try count_request(mut db.session.pager)) is .Ok {
+                used_cache = true
+                let tpage = db.session.pager.pool.slabs[lm.slot.to_u64()].view_range(0, u)
+                rc = match (try leaf_hit(tpage, lm.sl, key)) {
+                    .Ok(.Some(tcell)) if tcell.local == tcell.total && span_ok(tpage, tcell.payload_off, tcell.total) =>
+                        emit_range_row_fast(
+                            fast, tpage, u, tcell.payload_off, tcell.total, key, n * w,
+                            mut db.session.frame[0].fields, mut tags, mut vals, mut bytes, byte_cap, mut bp,
+                        ),
+                    _ => DRAIN_ROW_BAIL,
+                }
+            }
+        } else {
+            rc = match (try seek_resident_rowid_from_root(
+                mut db.session.pager, fast.root, gen, limit, root_slot, root_inc, root_sl,
+                key, mut out_slot, mut out_pgno, mut out_inc, mut out_sl, mut out_lo, mut out_hi,
+            )) {
+                .Ok(.Some(.Local(payload))) =>
+                    emit_range_row_fast(
+                        fast, payload, payload.len(), 0, payload.len(), key, n * w,
+                        mut db.session.frame[0].fields, mut tags, mut vals, mut bytes, byte_cap, mut bp,
+                    ),
+                _ => DRAIN_ROW_BAIL,
+            }
+        }
+        if rc != DRAIN_ROW_OK {
+            seek_undo(mut db.session.pager, mark)
+            if rc == DRAIN_ROW_FULL {
+                step_next = false
+            } else if rc == DRAIN_ROW_TOO_BIG {
+                if bytes.len() == 0 { need_bytes = true } else { step_next = true }
+            } else {
+                step_next = true
+            }
+            break
+        }
+        if !used_cache {
+            index_leaf_cache_record(mut lm, key, out_slot, out_pgno, out_inc, out_sl, out_lo, out_hi)
+        }
+        n += 1
+    }
+    index_leaf_cache_flush(mut db.session.pager, gen, fast.root, lm)
+    if n == 0 {
+        return if need_bytes { DRAIN_NEED_BYTES } else { DRAIN_FALLBACK_KEEP }
+    }
+    if n == start_rem { step_next = true }
+    st.rb_pos = 0
+    st.rb_len = n.to_u32()
+    st.rb_kind = .Index
+    st.rb_has_keys = need_keys
+    st.rb_start_rem = start_rem
+    st.rb_gate = 1
+    out_rows = n.to_u32()
+    out_bytes = bp.to_u32()
+    if step_next { DRAIN_RANGE_ROWS_STEP_NEXT } else { DRAIN_RANGE_ROWS }
+}

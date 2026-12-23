@@ -1,0 +1,847 @@
+namespace bsqlite;
+
+// One script against one database: the writer lease, transaction controls,
+// schema changes, the compiled-program cache and the statement scratch that
+// every DML statement shares. Readers and writers run the same programs.
+
+// ---- program shapes -----------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum Conflict { Abort, Ignore, Replace }
+
+/// SQL can prescribe the extent of an undo as well as a row decision.
+/// No clause is distinct from explicit ABORT: the former lets a trigger
+/// supply its own policy. Only the statement owner can unwind a mark.
+@derive(Copy, Eq)
+priv enum ConflictPolicy { Abort, Fail, Rollback, Ignore, Replace }
+
+priv fn conflict_policy(mut p: Parser) -> Option<ConflictPolicy> fails { Error } {
+    if !p.consume("OR") { return .None }
+    if p.consume("IGNORE") { return .Some(.Ignore) }
+    if p.consume("FAIL") { return .Some(.Fail) }
+    if p.consume("ROLLBACK") { return .Some(.Rollback) }
+    if p.consume("REPLACE") { return .Some(.Replace) }
+    p.expect("ABORT")?
+    .Some(.Abort)
+}
+
+priv fn row_policy(mode: Option<ConflictPolicy>) -> Conflict {
+    if mode == .Some(.Replace) { return .Replace }
+    if mode == .Some(.Ignore) { return .Ignore }
+    .Abort
+}
+
+priv fn statement_policy(mode: Option<ConflictPolicy>) -> bool {
+    mode == .Some(.Fail) || mode == .Some(.Rollback)
+}
+
+@derive(Copy, Eq)
+priv enum Target { Column(ColumnId), Rowid }
+@derive(Copy, Eq)
+priv enum HoleKind { Int, Real, Text, Blob, Null, Parameter }
+/// One rebindable value: a parameter slot or a literal of the SQL skeleton.
+@derive(Copy)
+priv struct Hole { priv param: ParamId, priv expr: ExprId, priv kind: HoleKind }
+@derive(Copy)
+priv enum IndexSet { All, Selected([TreeId]) }
+/// UPDATE or DELETE: query.cols are the SET expressions in target order,
+/// query.filter the WHERE clause, both bound to the table. indexes is the
+/// compiled set of secondaries an UPDATE can touch (empty for DELETE).
+priv struct Mutation {
+    priv target: ChangeTarget, priv policy: Option<ConflictPolicy>, priv targets: Vec<Target>,
+    priv query: Query, priv returning: Option<Query>, priv indexes: Vec<TreeId>, priv mentioned: Vec<str> = [],
+    priv deferred: bool = false,
+    priv validated: bool = false,
+    priv correlated: Vec<bool> = [],
+}
+priv enum InsertSource { Defaults, Values, Select(Query) }
+priv struct InsertProgram {
+    priv target: ChangeTarget, priv policy: Option<ConflictPolicy>, priv targets: Vec<Target>,
+    priv input: InsertSource, priv returning: Option<Query>,
+    priv tuples: ValueList = ValueList { fields: [], expressions: [] },
+    priv upsert: Option<UpsertPlan> = .None,
+    priv suffix_bytes: u64 = 0,
+}
+priv enum ProgramBody {
+    Select(Query), Update(Mutation), Delete(Mutation), Insert(InsertProgram),
+}
+priv struct Program {
+    priv epoch: Epoch, priv key: std.bytes.Bytes, priv holes: Vec<Hole>,
+    priv parameter_count: u32, priv body: ProgramBody,
+}
+priv struct Programs { priv entries: Vec<Option<Program>>, priv hand: u32, priv retained: u64, priv probe: std.bytes.Bytes = std.bytes.Bytes.new() }
+/// The all-zero `SipKey` behind every `Database.open*` that takes no key. For
+/// untrusted data, use the `*_with_key` versions. Non-test code that still uses it:
+/// - the 7 unkeyed `Database.open*` wrappers (`database.blood` x5, `memory.blood` x2);
+/// - `open_session` (`session/schema_exec.blood`, via `open_script` for `execute_script`,
+///   `execute_script_in`, and `execute_script_stdio`), which calls `writer_session`,
+///   `write_session`, and `read_session` directly;
+/// - `open_memory_v2` read-only branch (`ffi/ext.blood`), via `physical_catalog` and `session_of`;
+/// - 21 unkeyed internal wrappers delegating to keyed `*_with_key` / `*_with` helpers
+///   (5 used by the non-test entry points above; 16 currently test-only, including `write_table`);
+/// - `ExecScratch.hash_key` and `exec_scratch()` (this file; all 5 `exec_scratch()` callers
+///   overwrite `.hash_key` directly) and `opening_pager` (`storage/pager.blood`, overwritten
+///   during session construction in `session_of_with_key`, not by `Pager.open` directly);
+/// - `ddl_table_constraint` (`schema/ddl.blood`, immutable empty map for `ALTER`);
+/// - `IntSet`/`Membership` initializers in `query/subquery.blood`,
+///   `query/subquery/bind.blood`, `query/subquery/row_set.blood`, and `write/subquery.blood`
+///   (re-stamped before indexing).
+@inline(always)
+priv fn default_hash_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0u8; 16])
+}
+priv struct ExecScratch {
+    priv values: Vec<OwnedVal>, priv cursor: Option<Cursor>, priv decode: Decode,
+    priv row: std.bytes.Bytes, priv result: std.bytes.Bytes,
+    priv hash_key: std.crypto.SipKey = default_hash_key(),
+}
+/// A closed script aborts its whole pending transaction on error. An open
+/// connection needs an undo level below the caller's savepoints instead.
+@derive(Copy)
+priv enum ErrorBoundary { Script, Statement }
+
+priv struct Session {
+    priv rules: RuleState,
+    priv semantics: Epoch = Epoch { raw: 1 }, priv expire: Epoch = Epoch { raw: 1 }, priv reading: Vec<PendingRead> = [],
+    /// The hot reusable execution frame for bound plans, shared across
+    /// sequential single-statement executions without reallocation. While
+    /// `frame_owner != 0`, concurrent sibling statements use their own frame.
+    priv frame: Vec<ReadCursor> = [],
+    priv frame_owner: u64 = 0,
+    priv active_readers: u32 = 0,
+    priv active_writer: u64 = 0,
+    priv draining: Vec<ResultDrain> = [],
+    priv boundary: ErrorBoundary = .Statement, priv layout: Epoch = Epoch { raw: 1 },
+    /// Connection-local `PRAGMA trusted_schema` flag (SQLite default `true`).
+    /// All built-in bsqlite functions are INNOCUOUS and UDFs/virtual tables/TVFs
+    /// are unsupported; if any non-INNOCUOUS or DIRECTONLY item is added later,
+    /// enforce this flag on schema objects and invalidate cached plans on flip.
+    priv trusted_schema: bool = true,
+    /// Caller-vouched integrity mode (set only by `Database.open_writer_trusted`).
+    /// Independent of `PRAGMA trusted_schema`: skips full-database admission
+    /// walks and trusts secondary indexes to stay consistent with their tables.
+    priv trusted: bool = false,
+    /// Per-connection SipHash-1-3 key for internal custom hash tables (supplied explicitly by every `Session` constructor; a `Database.open*` that takes no key passes an all-zero one).
+    priv hash_key: std.crypto.SipKey,
+    priv pager: Pager, priv catalog: Option<Catalog>, priv settings: Settings, priv programs: Programs,
+    priv facts: Evidence, priv tree: TreeWork, priv exec: ExecScratch, priv work: StatementWork,
+    priv insert: InsertScratch,
+}
+@derive(Copy, Eq)
+priv enum BeginMode { Deferred, Immediate, Exclusive }
+priv enum Control {
+    Begin(BeginMode), Commit, Rollback, Save(str), Release(str), RollbackTo(str),
+    Pragma(PragmaOp), Schema(str), Vacuum, Reindex(Option<str>),
+}
+@derive(Copy, Eq)
+priv enum SearchProof { Primary, Complete(TreeId), Bounded(TreeId, u64) }
+priv enum RowChange { Insert(WriteRow), Update(WriteRow, WriteRow), Delete(WriteRow) }
+priv struct StatementWork {
+    priv targets: Spool, priv changes: Sorter, priv conflicts: Vec<SavedKey>, priv affected: u64,
+    priv key_buf: Encoded, priv val_buf: Encoded, priv view_rows: u64 = 0,
+    priv nested_total: u64 = 0, priv last_rowid: i64 = 0, priv has_insert: bool = false,
+    priv record_last: bool = true,
+}
+@derive(Copy, Eq)
+priv enum Decision { Apply, Skip }
+
+/// Eight reusable programs share one budget of keys, syntax and labels.
+priv const SS_SLOTS: u64 = 8
+priv const SS_BUDGET: u64 = 262_144
+/// Only short statements are keyed; longer text compiles afresh.
+priv const SS_KEY_TEXT: u64 = 4096
+priv const SS_KEY_TOKENS: u64 = 128
+/// Outsized one-off statement storage is dropped at reset.
+priv const SS_KEEP_BYTES: u64 = 1_048_576
+
+priv const SS_SELECT: u8 = 'S'
+priv const SS_POINT: u8 = 'P'
+priv const SS_CHANGE: u8 = 'C'
+priv const SS_OPERAND: u8 = 'O'
+priv const SS_INSERT: u8 = 'I'
+
+priv fn statement_work() -> StatementWork {
+    StatementWork {
+        targets: spool_new(), changes: sort_new(.SecondaryChanges), conflicts: [], affected: 0,
+        key_buf: encoded_new(), val_buf: encoded_new(),
+        nested_total: 0, last_rowid: 0, has_insert: false, record_last: true,
+    }
+}
+
+priv fn exec_scratch() -> ExecScratch {
+    ExecScratch {
+        values: [], cursor: .None, decode: decode_new(),
+        row: std.bytes.Bytes.new(), result: std.bytes.Bytes.new(),
+        hash_key: default_hash_key(),
+    }
+}
+
+priv fn programs_new() -> Programs { Programs { entries: [], hand: 0, retained: 0 } }
+
+/// Clear every statement-local length, head, count and range and rewind the
+/// spool top. Capacity and the unlinked spool file stay with the workspace.
+priv fn reset_work(mut w: Workspace, mut work: StatementWork) {
+    reset_work_to(mut w, mut work, 0)
+}
+
+priv fn reset_work_to(mut w: Workspace, mut work: StatementWork, floor: u64) {
+    if work.targets.memory.cap() > SS_KEEP_BYTES { work.targets.memory = std.bytes.Bytes.new() }
+    work.targets.memory.clear()
+    work.targets.span = .None
+    work.targets.pos = 0
+    if work.changes.data.cap() > SS_KEEP_BYTES { work.changes.data = std.bytes.Bytes.new() }
+    work.changes.data.clear()
+    work.changes.items.clear()
+    work.changes.input = bk_stream()
+    work.changes.output = bk_stream()
+    work.changes.heads.clear()
+    work.changes.position = 0
+    work.conflicts.clear()
+    work.affected = 0
+    work.view_rows = 0
+    work.nested_total = 0
+    work.last_rowid = 0
+    work.has_insert = false
+    work.record_last = true
+    ss_clear_encoded(mut work.key_buf)
+    ss_clear_encoded(mut work.val_buf)
+    rewind_spool(mut w, floor)
+}
+
+priv fn ss_clear_encoded(mut e: Encoded) {
+    if e.bytes.cap() > SS_KEEP_BYTES { e.bytes = std.bytes.Bytes.new() }
+    e.bytes.clear()
+    e.offsets.clear()
+    e.ops.clear()
+}
+
+// ---- statement text -----------------------------------------------------------
+
+priv fn end_statement(p: Parser) fails { Error } {
+    if p.peek().kind != TK_END { fail Error.Sql { at: p.peek().off } }
+}
+
+priv fn main_name(mut p: Parser) -> str fails { Error } {
+    let name: str = p.ident()?
+    if !p.punct('.') { return name }
+    if !name_eq(name, "main") { fail Error.Unsupported }
+    p.pos += 1
+    p.ident()?
+}
+
+priv fn is_read(b: [u8], t: Token) -> bool {
+    tok_is(b, t, "SELECT") || tok_is(b, t, "WITH") || tok_is(b, t, "VALUES")
+}
+
+priv fn is_dml(b: [u8], t: Token) -> bool {
+    tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") || tok_is(b, t, "UPDATE") || tok_is(b, t, "DELETE")
+}
+
+/// Preserve statement-relative coordinates in cached compilers. The scanner
+/// never tokenizes a whole streamed VALUES list just to split its tail.
+@derive(Copy)
+priv struct SqlExtent { priv end: u64, priv returning: Option<u64>, priv main_verb: Token, priv conflict: Option<u64> }
+@derive(Copy)
+priv struct InsertTail { priv values_end: u64, priv returning: u64 }
+
+priv fn insert_tail(extent: SqlExtent, base: u64) -> InsertTail {
+    let ret = extent.returning ?? extent.end
+    InsertTail { values_end: (extent.conflict ?? ret) - base, returning: ret - base }
+}
+
+priv fn sql_extent(sql: [u8], start: u64) -> SqlExtent fails { Error } {
+    let skip = TokenSink { keep: false, toks: [] }
+    scan_extent(sql, lex_at(sql, start), mut skip)?
+}
+
+/// Lex once from `main` to the statement's `;` or EOF, handing each token
+/// of the statement to `out`.
+priv fn scan_extent(sql: [u8], main: Token, mut out: TokenSink) -> SqlExtent fails { Error } {
+    if tok_is(sql, main, "CREATE") {
+        let next = lex_at(sql, tok_after(main))
+        if tok_is(sql, next, "TRIGGER") {
+            out.push(main)
+            let end = trigger_end(sql, next, mut out)?
+            return SqlExtent { end, returning: .None, main_verb: main, conflict: .None }
+        }
+    }
+    let t = main
+    let ret: Option<u64> = .None
+    let conflict: Option<u64> = .None
+    let depth = 0u64
+    loop {
+        if t.kind == TK_BAD { fail Error.Sql { at: t.off } }
+        if t.kind == TK_END || tok_punct(sql, t, ';') {
+            return SqlExtent { end: t.off, returning: ret, main_verb: main, conflict }
+        }
+        out.push(t)
+        if tok_punct(sql, t, '(') { depth += 1 }
+        if tok_punct(sql, t, ')') && depth > 0 { depth -= 1 }
+        if depth == 0 && t.kind == TK_IDENT && ret is .None {
+            if tok_is(sql, t, "RETURNING") { ret = .Some(t.off) }
+            else if conflict is .None && tok_is(sql, t, "ON") {
+                let word = lex_at(sql, tok_after(t))
+                if tok_is(sql, word, "CONFLICT") {
+                    let next = lex_at(sql, tok_after(word))
+                    if tok_punct(sql, next, '(') || tok_is(sql, next, "DO") { conflict = .Some(t.off) }
+                }
+            }
+        }
+        t = lex_at(sql, tok_after(t))
+    }
+}
+
+@inline
+pub fn bsqlite.internal.next_sql(b: [u8], start: u64) -> (u64, u64) fails { Error } {
+    next_sql_inner(b, start)?
+}
+
+@inline
+priv fn next_sql(b: [u8], start: u64) -> (u64, u64) fails { Error } {
+    next_sql_inner(b, start)?
+}
+
+priv fn next_sql_inner(b: [u8], start: u64) -> (u64, u64) fails { Error } {
+    let extent = sql_extent(b, start)?
+    (extent.end, extent.returning ?? extent.end)
+}
+
+priv fn target_column(t: Table, name: str) -> Target fails { Error } {
+    if t.col_index(name) is .Some(i) {
+        if t.rowid_alias == .Some(i.to_u32()) { return .Rowid }
+        return .Column(ColumnId { raw: i.to_u32() })
+    }
+    if !t.without_rowid && (name_eq(name, "rowid") || name_eq(name, "_rowid_") || name_eq(name, "oid")) {
+        return .Rowid
+    }
+    fail Error.NotFound
+}
+
+/// The executor's view of a stored table; the root is irrelevant to binding.
+priv fn writable_ref(t: Table) -> TableRef {
+    TableRef { cols: t.cols.view_of(), without_rowid: t.without_rowid, rowid_alias: t.rowid_alias, root: 2, generated: .Some(t.generated.view_of()) }
+}
+
+/// Bind a statement-local expression arena against one table.
+priv fn bind_write(mut q: Query, t: Table) fails { Error } {
+    if q.agg_args.len() != 0 || has_win_syntax(q) || q.subqueries.len() != 0 { fail Error.Unsupported }
+    q.sources.push(Source { name: t.name.clone(), alias: .None, sql: "", join: .First, on: .None, using_cols: [] })
+    bind_query(mut q, writable_ref(t))?
+}
+
+/// Bind a mutation query after its subqueries have been resolved to literals.
+priv fn bind_write_resolved(mut q: Query, t: Table) fails { Error } {
+    if q.agg_args.len() != 0 || has_win_syntax(q) { fail Error.Unsupported }
+    q.sources.push(Source { name: t.name.clone(), alias: .None, sql: "", join: .First, on: .None, using_cols: [] })
+    bind_query(mut q, writable_ref(t))?
+}
+
+priv fn returning_query(mut p: Parser, t: Table) -> Option<Query> fails { Error } {
+    if !p.consume("RETURNING") {
+        end_statement(p)?
+        return .None
+    }
+    let q: Query = empty_query()
+    parse_projection(mut p, mut q)?
+    bind_write(mut q, t)?
+    end_statement(p)?
+    .Some(q)
+}
+
+// ---- compile ------------------------------------------------------------------
+
+/// The single-occurrence integer parameter of a one-table rowid point query.
+priv fn ss_point_hole(sql: str, params: [OwnedVal], q: Query) -> Option<ExprId> {
+    if params.len != 1 || !(params[0] is .Int) || sql.len > SS_KEY_TEXT || !point_filter(q) { return .None }
+    q.parameter
+}
+
+/// The checked shape of an UPDATE/DELETE whose last token is the integer
+/// operand of its bound filter comparison: that literal becomes a hole.
+priv fn ss_operand(p: Parser, q: Query) -> Option<u64> {
+    let n = p.toks.len()
+    if p.pos != n || n < 3 || n > SS_KEY_TOKENS || p.b.len > SS_KEY_TEXT { return .None }
+    // Binding can copy defaults or a rowid alias longer than the SQL.
+    if q.defaults.len() > SS_KEY_TOKENS || q.lits.len() > SS_KEY_TEXT { return .None }
+    let .Some(e) = q.filter else { return .None }
+    let .CmpCol(cmp) = q.exprs[e.raw].kind else { return .None }
+    if !(cmp.lit is .Int) || p.toks[n - 1].kind != TK_NUM { return .None }
+    let at = if tok_punct(p.b, p.toks[n - 2], '-') { n - 2 } else { n - 1 }
+    if punct_op(p.b, p.toks[at - 1]) != cmp.op { return .None }
+    .Some(tok_after(p.toks[at - 1]))
+}
+
+priv fn ss_key(kind: u8, text: [u8]) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.with_capacity(text.len + 1)
+    key.push_byte(kind)
+    key.push_bytes(text)
+    key
+}
+
+priv fn ss_table(cat: Catalog, name: str) -> u64 fails { Error } {
+    let .Some(ti) = cat.schema.table_index(name) else { fail Error.NotFound }
+    if ti >= cat.tables.len() { fail Error.Corrupt }
+    ti
+}
+
+/// Slot skipping: every secondary whose physical slots (including its
+/// locator suffix) or partial predicate read a target column, a generated
+/// column, the rowid or a changed PK term.
+priv fn dependent_indexes(cat: Catalog, ti: u64, targets: [Target]) -> Vec<TreeId> fails { Error } {
+    let out: Vec<TreeId> = []
+    let t = cat.schema.tables[ti]
+    let rules = cat.tables[ti]
+    let changed = Vec.filled(t.cols.len(), false)
+    let rowid_changed = false
+    for target in targets {
+        match target {
+            .Column(x) => if x.raw.to_u64() < changed.len() { changed[x.raw] = true },
+            .Rowid => {
+                rowid_changed = true
+                if t.rowid_alias is .Some(a) { changed[a.to_u64()] = true }
+            }
+        }
+    }
+    // UPDATE recomputes every generated column via compute_generated_row, so
+    // any generated column's value or storage class may change even when none
+    // of its referenced inputs are targeted.
+    for g in t.generated {
+        if g.col.to_u64() < changed.len() { changed[g.col.to_u64()] = true }
+    }
+    for tree in rules.secondaries {
+        if tree.raw.to_u64() >= cat.trees.len() { fail Error.Corrupt }
+        let spec = cat.trees[tree.raw]
+        let hit = false
+        for slot in spec.slots {
+            match slot {
+                .Rowid => if rowid_changed { hit = true },
+                .NullAlias => if rowid_changed { hit = true },
+                .Column(c) => if changed[c.raw.to_u64()] { hit = true },
+            }
+        }
+        if !hit && spec.partial is .Some(pq) {
+            for c in 0..t.cols.len() {
+                if changed[c] && query_reads_col(pq, c.to_u32()) { hit = true; break }
+            }
+        }
+        // A WITHOUT ROWID locator is the primary key: moving it moves every entry.
+        if !hit && t.without_rowid {
+            for target in targets {
+                if target is .Column(x) && x.raw.to_u64() < t.cols.len() && t.cols[x.raw].pk { hit = true }
+            }
+        }
+        if hit { out.push(tree) }
+    }
+    out
+}
+
+priv fn assignments(mut p: Parser, table: Table, mut q: Query, mut targets: Vec<Target>, mut mentioned: Vec<str>) fails { Error } {
+    p.expect("SET")?
+    loop {
+        let column: str = p.ident()?
+        let target = target_column(table, column)?
+        if target is .Column(c) && table.cols[c.raw].generated { fail Error.Sql { at: 0 } }
+        mentioned.push(move column)
+        p.expect_punct('=')?
+        let expr = parse_expr(mut p, mut q, 0)?
+        // Only the rightmost assignment to a target is evaluated,
+        // including different spellings of the same rowid alias.
+        let slot = targets.len()
+        for j in 0..targets.len() { if targets[j] == target { slot = j; break } }
+        if slot == targets.len() {
+            targets.push(target)
+            q.cols.push(ProjCol { expr, alias: .None, is_star: false })
+        } else { q.cols[slot].expr = expr }
+        if !p.punct(',') { break }
+        p.pos += 1
+    }
+}
+
+priv fn compile_change(sql: [u8], cat: Catalog, update: bool, slots: Option<SlotSource>, views: [ViewSource]) -> Program fails { Error } {
+    let p = Parser { b: sql, toks: tokenize(sql)?, params: [], pos: 0, slots }
+    if update { p.expect("UPDATE")? } else {
+        p.expect("DELETE")?
+        p.expect("FROM")?
+    }
+    let policy: Option<ConflictPolicy> = if update { conflict_policy(mut p)? } else { .None }
+    let name: str = main_name(mut p)?
+    let dest = resolve_target(cat, name)?
+    if dest is .Virtual && update { fail Error.Unsupported }
+    let table = target_meta(cat, views, dest)?
+    let q: Query = empty_query()
+    let targets: Vec<Target> = []
+    let mentioned: Vec<str> = []
+    if update {
+        assignments(mut p, table, mut q, mut targets, mut mentioned)?
+    }
+    q.projected = q.exprs.len()
+    if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
+    let deferred: bool = q.subqueries.len() != 0 && (dest is .Table(_) || dest is .Virtual(_))
+    if !deferred { bind_write(mut q, table)? }
+    let operand: Option<u64> = if !deferred && slots is .None && dest is .Table { ss_operand(p, q) } else { .None }
+    let returning = returning_query(mut p, table)?
+    if dest is .Virtual && returning is .Some { fail Error.Unsupported }
+    let indexes = if update && dest is .Table(ti) { dependent_indexes(cat, ti.raw.to_u64(), targets.view_of())? } else { [] }
+    let holes: Vec<Hole> = []
+    let b: [u8] = sql
+    let key = match operand {
+        .Some(end) => {
+            let .Some(e) = q.filter else { fail Error.Corrupt }
+            holes.push(Hole { param: ParamId { raw: 0 }, expr: e, kind: .Int })
+            ss_key(SS_OPERAND, b[0..end])
+        }
+        .None => if slots is .None { ss_key(SS_CHANGE, b) } else { std.bytes.Bytes.new() }
+    }
+    let change = Mutation {
+        target: dest, policy, targets, query: q, returning, indexes, mentioned, deferred,
+    }
+    let body: ProgramBody = if update { .Update(change) } else { .Delete(change) }
+    Program { epoch: cat.epoch, key, holes, parameter_count: 0, body }
+}
+
+/// The first token of an INSERT's row source (VALUES, DEFAULT, SELECT or
+/// WITH), found after the INTO target and its column list: a column may be
+/// named with, values or select.
+priv fn ss_source(b: [u8]) -> Token {
+    let t: Token = lex_at(b, 0)
+    while t.kind != TK_END && !tok_is(b, t, "INTO") { t = lex_at(b, tok_after(t)) }
+    if t.kind == TK_END { return t }
+    t = lex_at(b, tok_after(t))
+    if !is_ident_token(t) { return t }
+    t = lex_at(b, tok_after(t))
+    if tok_punct(b, t, '.') {
+        t = lex_at(b, tok_after(t))
+        if !is_ident_token(t) { return t }
+        t = lex_at(b, tok_after(t))
+    }
+    if tok_is(b, t, "AS") {
+        t = lex_at(b, tok_after(t))
+        if !is_ident_token(t) { return t }
+        t = lex_at(b, tok_after(t))
+    }
+    if tok_punct(b, t, '(') {
+        let depth: u64 = 1
+        t = lex_at(b, tok_after(t))
+        while t.kind != TK_END && t.kind != TK_BAD {
+            if tok_punct(b, t, '(') { depth += 1 }
+            if tok_punct(b, t, ')') {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            t = lex_at(b, tok_after(t))
+        }
+        if t.kind == TK_END || t.kind == TK_BAD { return t }
+        t = lex_at(b, tok_after(t))
+    }
+    t
+}
+
+/// ASCII case-insensitive prefix test on raw bytes.
+priv fn ss_prefix_ci(b: [u8], word: str) -> bool {
+    let w: [u8] = word
+    if b.len < w.len { return false }
+    for i in 0..w.len {
+        let c = b[i]
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lower != w[i] { return false }
+    }
+    true
+}
+
+/// The VALUES skeleton is the header through VALUES plus the conflict/RETURNING
+/// tail: run_sql_dml reads every tuple from the current SQL, never the cache.
+priv fn ss_write_insert_key(b: [u8], mut key: std.bytes.Bytes) -> bool {
+    if b.len > SS_KEY_TEXT { return false }
+    let source = ss_source(b)
+    if source.kind == TK_END { return false }
+    let .Some(extent) = (try sql_extent(b, 0)).ok() else { return false }
+    let ret = insert_tail(extent, 0).values_end
+    if extent.end != b.len || ret < tok_after(source) { return false }
+    key.clear()
+    key.push_byte(SS_INSERT)
+    if !tok_is(b, source, "VALUES") {
+        key.push_bytes(b)
+        return true
+    }
+    key.push_bytes(b[0..tok_after(source)])
+    key.push_byte(0)
+    key.push_bytes(b[ret..b.len])
+    true
+}
+
+priv fn ss_insert_key(b: [u8]) -> Option<std.bytes.Bytes> {
+    let key = std.bytes.Bytes.new()
+    if !ss_write_insert_key(b, mut key) { return .None }
+    .Some(key)
+}
+
+priv fn compile_insert(b: [u8], cat: Catalog, scanned: Option<InsertTail>, slots: Option<SlotSource>, views: [ViewSource]) -> Program fails { Error } {
+    let source = ss_source(b)
+    let split = if scanned is .Some(at) { at } else {
+        let extent = sql_extent(b, 0)?
+        if extent.end != b.len { fail Error.Sql { at: extent.end } }
+        insert_tail(extent, 0)
+    }
+    let stop = split.values_end
+    let ret = split.returning
+    if source.kind == TK_END { fail Error.Sql { at: source.off } }
+    if stop < tok_after(source) || stop > ret || ret > b.len { fail Error.Sql { at: ret } }
+    let head: [u8] = b[0..source.off]
+    let p = Parser { b: head, toks: tokenize(head)?, params: [], pos: 0 }
+    let policy: Option<ConflictPolicy> = if p.consume("REPLACE") { .Some(.Replace) } else {
+        p.expect("INSERT")?
+        conflict_policy(mut p)?
+    }
+    p.expect("INTO")?
+    let name: str = main_name(mut p)?
+    let dest = resolve_target(cat, name)?
+    let table = target_meta(cat, views, dest)?
+    let alias = if p.consume("AS") { p.ident()? } else { name.clone() }
+    let targets: Vec<Target> = []
+    let defaults = tok_is(b, source, "DEFAULT")
+    if p.punct('(') {
+        if defaults { fail Error.Sql { at: p.peek().off } }
+        let names: Vec<str> = ident_list(mut p)?
+        for column in names {
+            let target = target_column(table, column)?
+            if target is .Column(c) && table.cols[c.raw].generated { fail Error.Sql { at: 0 } }
+            for seen in targets { if seen == target { fail Error.Unsupported } }
+            targets.push(target)
+        }
+    } else if !defaults {
+        let lim = if dest is .Virtual(vid) { cat.schema.fts[fts_slot(cat, vid)?].cols.len() } else { table.cols.len() }
+        for i in 0..lim {
+            if table.cols[i].generated { continue }
+            let target: Target = if table.rowid_alias == .Some(i.to_u32()) { .Rowid } else { .Column(ColumnId { raw: i.to_u32() }) }
+            targets.push(target)
+        }
+    }
+    end_statement(p)?
+    let upsert: Option<UpsertPlan> = if stop < ret {
+        let .Table(id) = dest else { fail Error.Sql { at: stop } }
+        if defaults { fail Error.Sql { at: stop } }
+        let plan = tail_slots(slots, stop, ret)
+        .Some(plan_upsert(cat, id, alias, b[stop..ret], plan)?)
+    } else { .None }
+    let tuples = ValueList { fields: [], expressions: [] }
+    let input: InsertSource = if defaults {
+        let next = lex_at(b, tok_after(source))
+        if !tok_is(b, next, "VALUES") || tok_after(next) > ret || lex_at(b, tok_after(next)).off != ret {
+            fail Error.Sql { at: next.off }
+        }
+        .Defaults
+    } else if tok_is(b, source, "VALUES") {
+        if slots is .Some(src) {
+            tuples = plan_values(b[0..stop], tok_after(source), targets.len(), src.uses, true)?
+        }
+        .Values
+    } else {
+        let select = b[source.off..stop]
+        if upsert is .Some && ambiguous_join(select) { fail Error.Sql { at: stop } }
+        .Select(parse_read(select, [], slot_source(slots, source.off))?)
+    }
+    let tail: [u8] = b[ret..b.len]
+    let rp = Parser { b: tail, toks: tokenize(tail)?, params: [], pos: 0, slots: slot_source(slots, ret) }
+    let returning = returning_query(mut rp, table)?
+    if dest is .Virtual && returning is .Some { fail Error.Unsupported }
+    let key = if slots is .Some || b.len > SS_KEY_TEXT { std.bytes.Bytes.new() } else { ss_insert_key(b) ?? ss_key(SS_INSERT, b) }
+    let body: ProgramBody = .Insert(InsertProgram {
+        target: dest, policy, targets, input, returning, tuples, upsert, suffix_bytes: b.len - stop,
+    })
+    Program { epoch: cat.epoch, key, holes: [], parameter_count: 0, body }
+}
+
+/// Compile one statement against one catalog epoch. A SELECT keeps its
+/// unbound syntax: each execution binds a private copy, so a fresh compile
+/// and a cache hit run the same interpreter. DML is bound here once.
+priv fn compile(sql: str, cat: Catalog, params: [OwnedVal]) -> Program fails { Error } {
+    compile_session(sql, cat, params, [])?
+}
+
+priv fn compile_session(sql: str, cat: Catalog, params: [OwnedVal], views: [ViewSource]) -> Program fails { Error } {
+    let b: [u8] = sql
+    let t = lex_at(b, 0)
+    if is_read(b, t) {
+        let q = statement_with_key(sql, params, cat.schema.hash_key)?
+        let holes: Vec<Hole> = []
+        let kind = SS_SELECT
+        if ss_point_hole(sql, params, q) is .Some(e) {
+            holes.push(Hole { param: ParamId { raw: 0 }, expr: e, kind: .Parameter })
+            kind = SS_POINT
+        }
+        return Program {
+            epoch: cat.epoch, key: ss_key(kind, b), holes,
+            parameter_count: params.len.to_u32(), body: .Select(q),
+        }
+    }
+    if params.len != 0 { fail Error.Usage }
+    if tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") { return compile_insert(sql, cat, .None, .None, views)? }
+    if tok_is(b, t, "UPDATE") { return compile_change(sql, cat, true, .None, views)? }
+    if tok_is(b, t, "DELETE") { return compile_change(sql, cat, false, .None, views)? }
+    fail Error.Sql { at: t.off }
+}
+
+// ---- the program cache --------------------------------------------------------
+
+/// Retained bytes charged to a cached program: key, syntax, literals, labels.
+priv fn ss_query_bytes(q: Query) -> u64 {
+    let n = q.exprs.len() * 64 + q.lits.len() + q.cols.len() * 48 +
+        q.windows.len() * 128 + q.window_defs.len() * 48 +
+        q.win_parts.len() * 4 + q.win_orders.len() * 24
+    for c in q.cols { n += c.label.len }
+    n
+}
+
+priv fn ss_program_bytes(prog: Program) -> u64 {
+    let n = 256 + prog.key.len() + prog.holes.len() * 16
+    match prog.body {
+        .Select(q) => n += ss_query_bytes(q)
+        .Update(m) | .Delete(m) => {
+            n += ss_query_bytes(m.query) + m.targets.len() * 8 + m.indexes.len() * 4
+            for name in m.mentioned { n += name.len + 32 }
+            if m.returning is .Some(r) { n += ss_query_bytes(r) }
+        }
+        .Insert(i) => {
+            n += i.targets.len() * 8
+            if i.upsert is .Some(plan) { n += upsert_bytes(plan) }
+            if i.input is .Select(q) { n += ss_query_bytes(q) }
+            if i.returning is .Some(r) { n += ss_query_bytes(r) }
+        }
+    }
+    n
+}
+
+/// A statement can be valid and uncacheable: long text, an unbound
+/// parameter outside the point shape, or a key over the budget.
+priv fn ss_cacheable(prog: Program) -> bool {
+    if prog.key.len() == 0 || prog.key.len() > SS_KEY_TEXT + 1 { return false }
+    if prog.parameter_count != 0 && prog.holes.len() == 0 { return false }
+    ss_program_bytes(prog) <= SS_BUDGET / 4
+}
+
+/// The candidate keys of the current SQL in each form a program can carry.
+priv fn ss_probe(sql: str, params: [OwnedVal], kind: u8, mut key: std.bytes.Bytes) -> bool fails { Error } {
+    let b: [u8] = sql
+    key.clear()
+    if b.len > SS_KEY_TEXT { return false }
+    if kind == SS_SELECT || kind == SS_CHANGE {
+        if kind == SS_SELECT && params.len != 0 { return false }
+        key.push_byte(kind)
+        key.push_bytes(b)
+        return true
+    }
+    if kind == SS_POINT {
+        if params.len != 1 || !(params[0] is .Int) { return false }
+        key.push_byte(kind)
+        key.push_bytes(b)
+        return true
+    }
+    if kind == SS_INSERT { return ss_write_insert_key(b, mut key) }
+    // An operand skeleton: [-]NUMBER closes the statement after an operator.
+    let toks = tokenize(sql)?
+    let n = toks.len()
+    if n < 3 || n > SS_KEY_TOKENS || toks[n - 1].kind != TK_NUM { return false }
+    let at = if tok_punct(b, toks[n - 2], '-') { n - 2 } else { n - 1 }
+    if at == 0 || punct_op(b, toks[at - 1]) == 0 { return false }
+    // Only an integer operand can rebind an integer hole: 5.0, 5.5 and 1e20
+    // miss here and compile afresh.
+    if (try ss_last_integer(b, toks.view_of())) is .Err { return false }
+    key.push_byte(SS_OPERAND)
+    key.push_bytes(b[0..tok_after(toks[at - 1])])
+    true
+}
+
+priv fn ss_match_kind(cache: Programs, sql: str, epoch: Epoch, params: [OwnedVal], kind: u8, mut key: std.bytes.Bytes) -> Option<ProgramId> fails { Error } {
+    if kind == 0 || !ss_probe(sql, params, kind, mut key)? { return .None }
+    let want = key.view_of()
+    for i in 0..cache.entries.len() {
+        if cache.entries[i] is .Some(prog) {
+            if prog.epoch == epoch && prog.parameter_count.to_u64() == params.len &&
+                prog.key.view_of().eq(want) {
+                return .Some(ProgramId { raw: i.to_u32() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn cache_match_with(cache: Programs, sql: str, epoch: Epoch, params: [OwnedVal], mut key: std.bytes.Bytes) -> Option<ProgramId> fails { Error } {
+    if cache.entries.len() == 0 || sql.len > SS_KEY_TEXT { return .None }
+    let b: [u8] = sql
+    let t = lex_at(b, 0)
+    let first: u8 = 0
+    let second: u8 = 0
+    if is_read(b, t) { first = SS_SELECT; second = SS_POINT }
+    else if tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") { first = SS_INSERT }
+    else if tok_is(b, t, "UPDATE") || tok_is(b, t, "DELETE") { first = SS_CHANGE; second = SS_OPERAND }
+    if ss_match_kind(cache, sql, epoch, params, first, mut key)? is .Some(id) { return .Some(id) }
+    ss_match_kind(cache, sql, epoch, params, second, mut key)?
+}
+
+priv fn cache_find(mut cache: Programs, sql: str, epoch: Epoch, params: [OwnedVal]) -> Option<ProgramId> fails { Error } {
+    if cache.entries.len() == 0 || sql.len > SS_KEY_TEXT { return .None }
+    let key = std.mem.replace(mut cache.probe, std.bytes.Bytes.new())
+    let found = try cache_match_with(cache, sql, epoch, params, mut key)
+    let _ = std.mem.replace(mut cache.probe, move key)
+    match found { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// Exact token/text equality of a stored key, the epoch and the parameter
+/// shape. A hash or prefix alone never selects a program.
+priv fn cache_match(cache: Programs, sql: str, epoch: Epoch, params: [OwnedVal]) -> Option<ProgramId> fails { Error } {
+    let key = std.bytes.Bytes.new()
+    cache_match_with(cache, sql, epoch, params, mut key)?
+}
+
+/// Keep a program. A clock hand evicts in slot order until eight entries
+/// and the shared budget both hold; stale epochs are dropped first.
+priv fn cache_put(mut cache: Programs, epoch: Epoch, move prog: Program) {
+    for i in 0..cache.entries.len() {
+        let stale = match cache.entries[i] {
+            .Some(old) => old.epoch != epoch
+            .None => false
+        }
+        if stale {
+            if cache.entries[i] is .Some(old) { cache.retained -= std.num.min(cache.retained, ss_program_bytes(old)) }
+            cache.entries[i] = .None
+        }
+    }
+    let size = ss_program_bytes(prog)
+    let rounds = 0u64
+    while cache.retained + size > SS_BUDGET && rounds < SS_SLOTS {
+        ss_evict(mut cache)
+        rounds += 1
+    }
+    for entry in mut cache.entries {
+        if entry is .None {
+            entry = .Some(move prog)
+            cache.retained += size
+            return
+        }
+    }
+    if cache.entries.len() < SS_SLOTS {
+        cache.entries.push(.Some(move prog))
+        cache.retained += size
+        return
+    }
+    ss_evict(mut cache)
+    let at = if cache.hand == 0 { SS_SLOTS - 1 } else { cache.hand.to_u64() - 1 }
+    cache.entries[at] = .Some(move prog)
+    cache.retained += size
+}
+
+priv fn ss_evict(mut cache: Programs) {
+    if cache.entries.len() == 0 { return }
+    let at = cache.hand.to_u64() % cache.entries.len()
+    if cache.entries[at] is .Some(old) { cache.retained -= std.num.min(cache.retained, ss_program_bytes(old)) }
+    cache.entries[at] = .None
+    cache.hand = ((at + 1) % SS_SLOTS).to_u32()
+}
+
+/// Forget every program, e.g. after a schema change was rolled back.
+priv fn cache_clear(mut cache: Programs) {
+    cache.entries.clear()
+    cache.hand = 0
+    cache.retained = 0
+    cache.probe.clear()
+}

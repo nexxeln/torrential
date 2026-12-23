@@ -1,0 +1,1031 @@
+/// `bsqlite` join probe preparation, outer/index scans, and initial inner selection.
+namespace bsqlite
+
+priv fn prepare_probe_val(v: Val, row_bytes: [u8], mut key_buf: std.bytes.Bytes) -> Option<Val> {
+    key_buf.clear()
+    match v {
+        .Null => .None,
+        .Int(n) => .Some(Val.Int(n)),
+        .Real(f) => if std.f64.is_nan(f) { .None } else { .Some(Val.Real(f)) },
+        _ => {
+            let buf: Buf = Buf { row: row_bytes, lits: b"", agg: b"" }
+            let data: [u8] = val_bytes(v, buf)
+            key_buf.push_bytes(data)
+            .Some(byte_value(is_text(v), 0, data.len.to_u32(), .Literals))
+        }
+    }
+}
+
+priv fn load_rowid_state(mut p: Pager, table: Table, sscan: SourceScan, target: i64, start: u64, mut ps: ProbeState, mut tuple: Tuple) -> bool needs { std.sys.Fs } fails { Error } {
+    load_rowid_fast(mut p, table, sscan, target, start, false, mut ps, mut tuple)?
+}
+
+priv fn step_probe_index(mut p: Pager, plan: IndexPlan, table: Table, sscan: SourceScan, start: u64, primary: Vec<IndexKey>, slots: [u64], mut ps: ProbeState, mut tuple: Tuple) -> bool needs { std.sys.Fs } fails { Error } {
+    step_index_to_tuple(mut p, mut ps.ic, plan, ps.key_buf.view_of(), table, sscan, start, primary, slots, mut ps.target, mut ps.buf, mut ps.cpage, mut tuple, mut ps.cell_tmp)?
+}
+
+@inline @overflow(wrap)
+priv fn read_arity1_int_cell(page: [u8], h: PageLayout, at: u64) -> (bool, i64, i64) {
+    let u: u64 = page.len
+    if u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || at >= h.count { return (false, 0, 0) }
+    if h.content > u || h.first > h.content || at >= ((h.content - h.first) >> 1) { return (false, 0, 0) }
+    let off: u64 = std.bytes.load_u16_be(page, h.first + (at << 1)).to_u64()
+    if off < h.content || off + 4 > u { return (false, 0, 0) }
+    let b0: u8 = page[off]
+    if b0 < 3u8 || b0 >= 0x80u8 { return (false, 0, 0) }
+    let total: u64 = b0.to_u64()
+    let start: u64 = off + 1
+    if total > max_local_1b(u) || total > u - start || page[start] != 3u8 { return (false, 0, 0) }
+    let t0: u8 = page[start + 1]
+    let t1: u8 = page[start + 2]
+    if t0 < 1u8 || t0 > 9u8 || t0 == 7u8 || t1 < 1u8 || t1 > 9u8 || t1 == 7u8 { return (false, 0, 0) }
+    let w0: u64 = int_w(t0)
+    let w1: u64 = int_w(t1)
+    if 3 + w0 + w1 != total { return (false, 0, 0) }
+    (true, page_int_inline(page, start + 3, t0, w0), page_int_inline(page, start + 3 + w0, t1, w1))
+}
+
+/// Leaf-only branchless unique equality lookup for arity-1 integer-key,
+/// integer-rowid index cells with 1-byte payload length and 3-byte header.
+/// Returns `1` on hit (writing the trailing rowid to `out_rid`), `0` on a
+/// proven in-leaf miss (strictly before `hi < count`), or `-1` to fall back.
+@overflow(wrap)
+priv fn seek_page_int_eq_arity1(page: [u8], h: PageLayout, desc: bool, ei: i64, mut out_rid: i64) -> i64 {
+    let u = page.len()
+    if u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || h.kind != PAGE_LEAF_INDEX || h.count == 0u64 { return -1i64 }
+    if h.first < 8u64 || h.content > u || h.first > h.content || h.count > ((h.content - h.first) >> 1u64) { return -1i64 }
+    let max_local = max_local_1b(u)
+    let lo = 0u64
+    let hi = h.count
+    let hi_ord = 2u64
+    while lo < hi {
+        let mid = (lo + hi) >> 1u64
+        let off = std.bytes.load_u16_be(page, h.first + (mid << 1u64)).to_u64()
+        if off < h.content || off > u - 4u64 { return -1i64 }
+        let b0 = page[off]
+        if b0 < 3u8 || b0 >= 0x80u8 { return -1i64 }
+        let total = b0.to_u64()
+        let start = off + 1u64
+        if total > max_local || total > u - start || page[start] != 3u8 { return -1i64 }
+        let t0 = page[start + 1u64]
+        let t1 = page[start + 2u64]
+        if t0 < 1u8 || t0 > 9u8 || t0 == 7u8 || t1 < 1u8 || t1 > 9u8 || t1 == 7u8 { return -1i64 }
+        let w0 = (0x0088_6432_10u64 >> (t0.to_u64() << 2u64)) & 0xfu64
+        let w1 = (0x0088_6432_10u64 >> (t1.to_u64() << 2u64)) & 0xfu64
+        if 3u64 + w0 + w1 != total { return -1i64 }
+        let v0 = page_int_inline(page, start + 3u64, t0, w0)
+        let is_eq = v0 == ei
+        let go_right = !is_eq && ((v0 < ei) != desc)
+        lo = if go_right { mid + 1u64 } else { lo }
+        hi = if go_right { hi } else { mid }
+        hi_ord = if go_right { hi_ord } else if is_eq { 0u64 } else { 1u64 }
+    }
+    if hi_ord == 0u64 {
+        if lo >= h.count { return -1i64 }
+        let off = std.bytes.load_u16_be(page, h.first + (lo << 1u64)).to_u64()
+        if off < h.content || off > u - 4u64 { return -1i64 }
+        let start = off + 1u64
+        let t0 = page[start + 1u64]
+        let t1 = page[start + 2u64]
+        let w0 = (0x0088_6432_10u64 >> (t0.to_u64() << 2u64)) & 0xfu64
+        let w1 = (0x0088_6432_10u64 >> (t1.to_u64() << 2u64)) & 0xfu64
+        let roff = start + 3u64 + w0
+        if t1 < 1u8 || t1 > 9u8 || t1 == 7u8 || roff > u || w1 > u - roff { return -1i64 }
+        out_rid = page_int_inline(page, roff, t1, w1)
+        return 1i64
+    }
+    if hi_ord == 1u64 { return 0i64 }
+    -1i64
+}
+
+/// Descends a single-key rowid-tail secondary index directly on borrowed pool
+/// frames without pushing `IndexFrame`s. Returns `0..=8` matching rowids in
+/// `out` when the entire matching range is strictly contained on one leaf (or
+/// the single match of a unique equality lookup), or `-1` to fall back to
+/// `IndexCursor`.
+@overflow(wrap)
+priv fn scan_index_int_leaf_fast(mut p: Pager, root: u32, mode: IdxScanMode, lo_v: i64, hi_v: i64, tuple: Tuple, mut out: [i64; 8]) -> i64 needs { std.sys.Fs } fails { Error } {
+    let gen: u64 = tuple.memo_gen
+    if gen == 0 || p.memo.gen != gen || lo_v > hi_v { return -1 }
+    let u: u64 = tuple.usable
+    if u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE { return -1 }
+    let max_pg: u64 = tuple.max_pg
+    let remaining: u64 = tuple.reachable
+    let desc: bool = mode is .RangeDesc | .UniqueEqDesc
+    let unique_eq: bool = mode is .UniqueEqAsc | .UniqueEqDesc
+    let is_eq: bool = lo_v == hi_v
+    let fl: u8 = (if desc { SF_DESC } else { 0u8 }) |
+        (if is_eq { 0u8 } else { SF_HAS_LO | SF_LO_INC | SF_HAS_HI | SF_HI_INC })
+    let cur: u32 = root
+    for _ in 0..MAX_BTREE_DEPTH {
+        if remaining == 0 || cur < 2 || cur.to_u64() > max_pg { return -1 }
+        remaining -= 1
+        let slot: u32 = memo_slot_fast(mut p, cur, gen)?
+        if slot == EMPTY_SLOT {
+            slot = seek_fetch_ticket(mut p, cur, gen)?.slot.raw
+        }
+        let step_next: u32 = 0
+        let done_res: i64 = -2
+        {
+            let page: [u8] = p.pool.slabs[slot.to_u64()].view_range(0, u)
+            let h: PageLayout = index_page_layout(page)?
+            let branch: bool = h.kind == PAGE_INTERIOR_INDEX
+            if !branch && h.kind != PAGE_LEAF_INDEX {
+                done_res = -1
+            } else if !branch && is_eq && unique_eq {
+                let rid = 0i64
+                done_res = seek_page_int_eq_arity1(page, h, desc, lo_v, mut rid)
+                if done_res == 1i64 { out[0] = rid }
+            } else {
+                let meta: u64 = pack_meta(h, fl)
+                let packed: u64 = if is_eq { seek_page_int_eq(page, meta, lo_v) } else { seek_page_int_range(page, meta, lo_v, hi_v) }
+                let at: u64 = packed & 0xffff
+                let tag: u64 = packed >> 32
+                if tag >= 3 {
+                    done_res = -1
+                } else if branch {
+                    if tag == 0 {
+                        done_res = -1
+                    } else {
+                        step_next = if at == h.count { page_right_child(page, 0)? } else { be32(page, h.cell(page, at)?)? }
+                    }
+                } else if tag == 1 {
+                    if is_eq {
+                        done_res = if valid_rowid_arity1_cell(page, h, at) { 0 } else { -1 }
+                    } else {
+                        let (ok, v0, _) = read_arity1_int_cell(page, h, at)
+                        done_res = if ok && (if desc { v0 < lo_v } else { v0 > hi_v }) { 0 } else { -1 }
+                    }
+                } else if tag != 0 {
+                    done_res = -1
+                } else {
+                    let count: u64 = 0
+                    let j: u64 = at
+                    let res: i64 = -1
+                    while j < h.count {
+                        let (ok, v0, rid) = read_arity1_int_cell(page, h, j)
+                        if !ok { break }
+                        if v0 >= lo_v && v0 <= hi_v {
+                            if count == INDEX_BATCH_CAP { break }
+                            out[count] = rid
+                            count += 1
+                            if unique_eq { res = 1; break }
+                        } else if (if desc { v0 < lo_v } else { v0 > hi_v }) {
+                            res = count.to_i64()
+                            break
+                        } else {
+                            break
+                        }
+                        j += 1
+                    }
+                    done_res = res
+                }
+            }
+        }
+        if done_res != -2 { return done_res }
+        cur = step_next
+    }
+    -1
+}
+
+priv fn join_probe_rowid(mut p: Pager, q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, key: JoinKey, tidx: u64, res: Residual, bytes: u64, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(target) = probe_int_val(tuple.values[key.left], key.numeric, tuple) else { return false }
+    let sp: StepPlan = steps[k]
+    if !load_rowid_state(mut p, schema.tables[tidx], scans[sp.source], target, sp.start, mut probes[k], mut tuple)? {
+        return false
+    }
+    join_step(mut tuple)?
+    let matched: bool = if res is .None && sp.on_filters.len() == 0 && sp.post_filters.len() == 0 {
+        if k + 1 == steps.len {
+            emit_join_row(mut p, q, t, tuple, mut acc, mut out)?
+        } else {
+            join_next(mut p, q, t, schema, env, ids, scans, steps, k + 1, mut tuple, mut probes, mut acc, mut out)?
+        }
+        true
+    } else {
+        join_try_loaded(mut p, q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)?
+    }
+    clear_packed_tuple(scans[sp.source].packed_locals.view_of(), sp.start, bytes, mut tuple)
+    matched
+}
+
+priv fn join_probe_index(mut p: Pager, q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, ip: IndexProbe, res: Residual, bytes: u64, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
+    let sp: StepPlan = steps[k]
+    let matched: bool = false
+    let v: Val = tuple.values[ip.key.left]
+    if tuple.memo_gen != 0 && ip.tail is .Rowid && ip.arity == 1 && !(ip.probe_aff is .Real | .Text) &&
+        ip.index_key.coll is .Binary && v is .Int(ei) {
+        let rowids: [i64; 8] = [0i64; 8]
+        let smode: IdxScanMode = match (ip.index_key.desc, ip.unique_single) {
+            (false, false) => .RangeAsc, (true, false) => .RangeDesc,
+            (false, true) => .UniqueEqAsc, (true, true) => .UniqueEqDesc,
+        }
+        let hit_n: i64 = scan_index_int_leaf_fast(mut p, ip.root, smode, ei, ei, tuple, mut rowids)?
+        if hit_n >= 0 {
+            if hit_n == 0 { return false }
+            let table: Table = schema.tables[ip.table_idx]
+            let sscan: SourceScan = scans[sp.source]
+            let n_hits: u64 = hit_n.to_u64()
+            for j in 0..n_hits {
+                if acc.stopped { break }
+                let _ = load_rowid_fast(mut p, table, sscan, rowids[j], sp.start, true, mut probes[k], mut tuple)?
+                join_step(mut tuple)?
+                if join_try_loaded(mut p, q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)? {
+                    matched = true
+                }
+                clear_packed_tuple(sscan.packed_locals.view_of(), sp.start, bytes, mut tuple)
+            }
+            return matched
+        }
+    }
+    let ps: ProbeState = std.mem.replace(mut probes[k], empty_probe_state())
+    if prepare_probe_val(v, tuple.bytes.view_of(), mut ps.key_buf) is .Some(ev) {
+        let edge: Edge = Edge { value: ev, inclusive: true }
+        let plan: IndexPlan = IndexPlan {
+            tail: ip.tail, root: ip.root, arity: ip.arity,
+            access: .Bounded(ip.index_key, ip.probe_aff, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+        }
+        let table: Table = schema.tables[ip.table_idx]
+        ps.ic.reopen(p, ip.root, .Some(plan), true, 0)
+        while !acc.stopped && step_probe_index(mut p, plan, table, scans[sp.source], sp.start, ip.primary, ip.slots.view_of(), mut ps, mut tuple)? {
+            join_step(mut tuple)?
+            if join_try_loaded(mut p, q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)? {
+                matched = true
+            }
+            clear_packed_tuple(scans[sp.source].packed_locals.view_of(), sp.start, bytes, mut tuple)
+            if ip.unique_single { break }
+        }
+        ps.ic.park()
+    }
+    probes[k] = move ps
+    matched
+}
+
+priv fn join_next(mut p: Pager, q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if k == steps.len {
+        emit_join_row(mut p, q, t, tuple, mut acc, mut out)?
+        return
+    }
+    let sp: StepPlan = steps[k]
+    let bytes: u64 = tuple.bytes.len()
+    let matched: bool = false
+    match sp.step {
+        .ProbeRowid(key, tidx, res) => {
+            matched = join_probe_rowid(mut p, q, t, schema, env, ids, scans, steps, k, key, tidx, res, bytes, mut tuple, mut probes, mut acc, mut out)?
+        }
+        .ProbeIndex(ip, res) => {
+            matched = join_probe_index(mut p, q, t, schema, env, ids, scans, steps, k, ip, res, bytes, mut tuple, mut probes, mut acc, mut out)?
+        }
+        .ProbeInt(lookup, res) => {
+            if lookup.head.len() > 0 {
+                let rel: Relation = env.tables[ids[sp.source]]
+                if probe_int_val(tuple.values[lookup.key.left], lookup.key.numeric, tuple) is .Some(target) {
+                    let cur: u32 = lookup.head[lookup.hash_key.hash13_le(target.to_u64(), 8u64) & lookup.mask]
+                    while cur != EMPTY_SLOT && !acc.stopped {
+                        let pos: u64 = cur.to_u64()
+                        cur = lookup.next[pos]
+                        if lookup.keys[pos] != target {
+                            join_step(mut tuple)?
+                            continue
+                        }
+                        let at: u64 = if lookup.rows.len() > 0 { lookup.rows[pos].to_u64() } else { pos }
+                        if join_try_row(mut p, q, t, schema, env, ids, scans, steps, k, rel, at, bytes, res, mut tuple, mut probes, mut acc, mut out)? {
+                            matched = true
+                        }
+                    }
+                }
+            }
+        }
+        .Probe(index, res) => {
+            let rel: Relation = env.tables[ids[sp.source]]
+            let v: Val = tuple.values[index.key.left]
+            let buf: Buf = Buf { row: tuple.bytes.view_of(), lits: b"", agg: b"" }
+            join_bytes(index.key, v, buf, mut tuple.key)
+            if (try index.positions.index_of_slice(tuple.key.view_of())).ok() is .Some(slot) {
+                let pos: u64 = index.positions.values_view()[slot]
+                let hits: [u64] = index.runs[pos].view_of()
+                for at in hits {
+                    if acc.stopped { break }
+                    if join_try_row(mut p, q, t, schema, env, ids, scans, steps, k, rel, at, bytes, res, mut tuple, mut probes, mut acc, mut out)? {
+                        matched = true
+                    }
+                }
+            }
+        }
+        .WalkRows(rows, res) => {
+            let rel: Relation = env.tables[ids[sp.source]]
+            for at in rows {
+                if acc.stopped { break }
+                if join_try_row(mut p, q, t, schema, env, ids, scans, steps, k, rel, at, bytes, res, mut tuple, mut probes, mut acc, mut out)? {
+                    matched = true
+                }
+            }
+        }
+        .Walk(res) => {
+            let rel: Relation = env.tables[ids[sp.source]]
+            for at in 0..rel.rows.len() {
+                if acc.stopped { break }
+                if join_try_row(mut p, q, t, schema, env, ids, scans, steps, k, rel, at, bytes, res, mut tuple, mut probes, mut acc, mut out)? {
+                    matched = true
+                }
+            }
+        }
+    }
+    if !acc.stopped && !matched && q.sources[sp.source].join is .Left {
+        // Unplaced slots are already Val.Null after initialization and backtrack.
+        if eval_filters(q, t, sp.post_filters.view_of(), tuple, mut acc.tmp)? {
+            if k + 1 == steps.len {
+                emit_join_row(mut p, q, t, tuple, mut acc, mut out)?
+            } else {
+                join_next(mut p, q, t, schema, env, ids, scans, steps, k + 1, mut tuple, mut probes, mut acc, mut out)?
+            }
+        }
+    }
+}
+
+priv fn emit_outer_loaded(mut p: Pager, q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let sp0: StepPlan = steps[0]
+    if eval_filters(q, t, sp0.on_filters.view_of(), tuple, mut acc.tmp)? &&
+        eval_filters(q, t, sp0.post_filters.view_of(), tuple, mut acc.tmp)? {
+        if steps.len == 1 {
+            emit_join_row(mut p, q, t, tuple, mut acc, mut out)?
+        } else {
+            join_next(mut p, q, t, schema, env, ids, scans, steps, 1, mut tuple, mut probes, mut acc, mut out)?
+        }
+    }
+}
+
+priv fn scan_rowid_outer(mut p: Pager, q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan, range: RowRange, emit_lo: i64, init_last: Option<i64>, start: u64, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], mut walk: TableCursor, mut b: ScanBuffers, mut cell_tmp: std.bytes.Bytes, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    walk.pending.clear()
+    walk.pending.push(PgNode { pgno: table.root, depth: 0 })
+    walk.remaining = reachable_pages(p)
+    walk.reverse = false
+    walk.range = range
+    walk.last = init_last
+    b.page.clear()
+    b.page.reserve(page_size(p))
+    let src: TableRef = table_ref_of(table)
+    let u: u64 = usable(p)
+    let bounded: bool = range.lo != std.i64.MIN || range.hi != std.i64.MAX || emit_lo != std.i64.MIN
+    let sp0: StepPlan = steps[0]
+    let direct_next: bool = steps.len > 1 && sp0.on_filters.len() == 0 && sp0.post_filters.len() == 0
+    while !acc.stopped {
+        let .Some(h) = walk.next(mut p, mut b.page)? else { break }
+        let page: [u8] = b.page.view_range(0, u)
+        for i in 0..h.count {
+            if acc.stopped { break }
+            let cell: TableCell = walk.cell(page, h, i)?
+            if bounded {
+                if cell.rowid < range.lo || cell.rowid < emit_lo { continue }
+                if cell.rowid > range.hi { return }
+            }
+            tuple.bytes.clear()
+            if cell.local == cell.total {
+                let payload: [u8] = page[cell.payload_off..(cell.payload_off + cell.local)]
+                if !(p.fast_paths && sscan.fast_load && load_local_fast(payload, cell.rowid, sscan, start, mut tuple)?) {
+                    if sscan.scan.need > 0 { rec_fill(payload, sscan.scan.need, mut b.rec)? }
+                    load_fields_into_tuple(src, sscan, payload, cell.rowid, b.rec, start, mut tuple, mut cell_tmp)?
+                }
+            } else {
+                load_cell_into_tuple(mut p, table, sscan, cell, start, mut b, mut tuple, mut cell_tmp)?
+            }
+            if direct_next {
+                join_next(mut p, q, t, schema, env, ids, scans, steps, 1, mut tuple, mut probes, mut acc, mut out)?
+            } else {
+                emit_outer_loaded(mut p, q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum OuterResume {
+    Done,
+    At(i64, i64, Option<i64>),
+}
+
+/// Zero-copy bounded rowid scan starting at `range.lo` using cached leaf
+/// layouts and `leaf_floor` lookup. Returns `.Done` when the entire range is
+/// finished (or `acc.stopped`), or `.At(seek_lo, emit_lo, init_last)` to finish
+/// via `TableCursor` while preserving cross-leaf ordering checks.
+priv fn scan_rowid_outer_fast(mut p: Pager, q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan, range: RowRange, start: u64, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> OuterResume needs { std.sys.Fs } fails { Error } {
+    let gen: u64 = tuple.memo_gen
+    if gen == 0 { return .At(range.lo, range.lo, .None) }
+    let u: u64 = tuple.usable
+    let max_pg: u64 = tuple.max_pg
+    let reachable: u64 = tuple.reachable
+    let sp0: StepPlan = steps[0]
+    let direct_next: bool = steps.len > 1 && sp0.on_filters.len() == 0 && sp0.post_filters.len() == 0
+    let cur_lo: i64 = range.lo
+    let seek_lo: i64 = range.lo
+    let has_prev: bool = false
+    let prev_last: i64 = 0
+    let prev_pgno: u32 = 0
+    let prev_bounds_hi: i64 = 0
+    let prior_visits: u64 = 0
+    while !acc.stopped {
+        if prior_visits >= reachable || p.memo.gen != gen { return .At(range.lo, cur_lo, .None) }
+        let mark: SeekMark = seek_mark(p)
+        let slot: u32 = match (try seek_rowid_leaf_fast(mut p, table.root, seek_lo, gen, max_pg, u, mut probes[0])) {
+            .Ok(got) => got
+            .Err(.Corrupt) | .Err(.Truncated) | .Err(.ResourceLimit) => {
+                seek_undo(mut p, mark)
+                probes[0].leaf_gen = 0
+                return .At(range.lo, cur_lo, .None)
+            }
+            .Err(err) => fail err
+        }
+        if slot == EMPTY_SLOT { return .At(range.lo, cur_lo, .None) }
+        let s: SeekLayout = probes[0].leaf_layout
+        let bounds: RowRange = probes[0].leaf_bounds
+        let strict: bool = probes[0].leaf_strict_bounds
+        let root_budget: u64 = probes[0].leaf_root_budget
+        let sub_budget: u64 = probes[0].leaf_sub_budget
+        let depth: u64 = probes[0].leaf_depth
+        let pgno: u32 = probes[0].leaf_pgno
+        let inc: u64 = probes[0].leaf_inc
+        let content: u64 = probes[0].leaf_content
+        let h: PageLayout = s.header
+        if p.memo.gen != gen { return .At(range.lo, cur_lo, .None) }
+        if h.count == 0 { return .Done }
+        if !strict || s.low < bounds.lo || s.high > bounds.hi ||
+            root_budget > reachable || sub_budget > reachable - prior_visits {
+            return .At(range.lo, cur_lo, .None)
+        }
+        if has_prev {
+            if pgno == prev_pgno || s.low <= prev_last || bounds.lo != prev_bounds_hi + 1 {
+                return .At(range.lo, cur_lo, .None)
+            }
+            if s.low > range.hi { return .Done }
+            if cur_lo < s.low { cur_lo = s.low }
+        } else if cur_lo > s.high {
+            if cur_lo >= bounds.lo && (bounds.hi >= range.hi || bounds.hi == std.i64.MAX) { return .Done }
+            return .At(range.lo, cur_lo, .None)
+        } else if cur_lo < s.low {
+            if cur_lo >= bounds.lo && range.hi < s.low { return .Done }
+            return .At(range.lo, cur_lo, .None)
+        }
+        if cur_lo > s.high { return .At(range.lo, cur_lo, .None) }
+        let floor: u64 = match (try {
+            let page: [u8] = p.pool.slabs[slot.to_u64()].view_range(0, u)
+            leaf_floor(page, h, s, cur_lo)?
+        }) {
+            .Ok(f) => f
+            .Err(.Corrupt) | .Err(.Truncated) => {
+                seek_undo(mut p, mark)
+                probes[0].leaf_gen = 0
+                return .At(range.lo, cur_lo, .None)
+            }
+            .Err(err) => fail err
+        }
+        let idx: u64 = floor
+        while idx < h.count && !acc.stopped {
+            let status: u8 = 0u8 // 0=ok, 1=done, 2=fallback(seek), 3=fallback(full)
+            let got_rowid: i64 = 0
+            {
+                if idx > floor && p.memo.gen != gen {
+                    status = 3u8
+                } else if idx > floor && !slot_still_valid(p.pool, slot, pgno, inc, content) {
+                    status = 2u8
+                } else {
+                    let page: [u8] = p.pool.slabs[slot.to_u64()].view_range(0, u)
+                    match table_leaf_cell_fast(page, h, idx) {
+                        .None => { status = 2u8 }
+                        .Some(cell) => {
+                            if cell.rowid > range.hi {
+                                status = 1u8
+                            } else if cell.rowid < cur_lo {
+                                status = 3u8
+                            } else {
+                                tuple.bytes.clear()
+                                let payload: [u8] = page[cell.payload_off..(cell.payload_off + cell.local)]
+                                if load_local_fast(payload, cell.rowid, sscan, start, mut tuple)? {
+                                    got_rowid = cell.rowid
+                                } else {
+                                    status = 2u8
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if status == 1u8 { return .Done }
+            if status == 2u8 {
+                if bounds.hi >= range.hi {
+                    let init_last: Option<i64> = if has_prev { .Some(prev_last) } else { .None }
+                    return .At(cur_lo, cur_lo, init_last)
+                }
+                return .At(range.lo, cur_lo, .None)
+            }
+            if status == 3u8 { return .At(range.lo, cur_lo, .None) }
+            if direct_next {
+                join_next(mut p, q, t, schema, env, ids, scans, steps, 1, mut tuple, mut probes, mut acc, mut out)?
+            } else {
+                emit_outer_loaded(mut p, q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+            }
+            if got_rowid == range.hi || got_rowid == std.i64.MAX { return .Done }
+            cur_lo = got_rowid + 1
+            idx += 1
+        }
+        if acc.stopped { return .Done }
+        if bounds.hi >= range.hi || bounds.hi == std.i64.MAX { return .Done }
+        has_prev = true
+        prev_last = s.high
+        prev_pgno = pgno
+        prev_bounds_hi = bounds.hi
+        prior_visits += depth
+        seek_lo = bounds.hi + 1
+    }
+    .Done
+}
+
+/// Streams the driving base table (`steps[0]`) without materializing it, using
+/// its narrowed rowid or index access and copying only demanded columns into
+/// the reusable tuple at `steps[0].start`.
+priv fn join_outer(mut p: Pager, q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan, access: SourceAccess, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], mut tuple: Tuple, mut probes: Vec<ProbeState>, mut walk: TableCursor, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let cur_access: SourceAccess = access
+    if cur_access is .Empty { return }
+    let resume_emit: i64 = std.i64.MIN
+    let resume_last: Option<i64> = .None
+    let start: u64 = steps[0].start
+    // `join_next` indexes `probes` starting at `k = 1`, so slot 0 holds reusable outer cursor scratch.
+    let has_ps0: bool = probes.len() > 0
+    if has_ps0 && p.fast_paths {
+        match cur_access {
+            .RowidPoint(target) => {
+                tuple.bytes.clear()
+                if load_rowid_fast(mut p, table, sscan, target, start, false, mut probes[0], mut tuple)? {
+                    emit_outer_loaded(mut p, q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+                }
+                return
+            }
+            .RowidRange(range) if sscan.fast_load && !table.without_rowid && range.lo <= range.hi &&
+                (range.lo != std.i64.MIN || range.hi != std.i64.MAX) => {
+                match scan_rowid_outer_fast(mut p, q, t, schema, table, sscan, range, start, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)? {
+                    .Done => return
+                    .At(seek_lo, emit_lo, init_last) => {
+                        cur_access = .RowidRange(RowRange { lo: seek_lo, hi: range.hi })
+                        resume_emit = emit_lo
+                        resume_last = init_last
+                    }
+                }
+            }
+            .IndexScan(plan, unique_eq, _) if plan.tail is .Rowid && plan.arity == 1 => {
+                if plan.access is .Bounded(key, aff, bounds) && !(aff is .Real | .Text) && key.coll is .Binary {
+                    if bounds.lo is .Some(le) && bounds.hi is .Some(he) && le.inclusive && he.inclusive {
+                        if le.value is .Int(lv) && he.value is .Int(hv) && lv <= hv {
+                            let rowids: [i64; 8] = [0i64; 8]
+                            let smode: IdxScanMode = match (key.desc, unique_eq && lv == hv) {
+                                (false, false) => .RangeAsc, (true, false) => .RangeDesc,
+                                (false, true) => .UniqueEqAsc, (true, true) => .UniqueEqDesc,
+                            }
+                            let hit_n: i64 = scan_index_int_leaf_fast(mut p, plan.root, smode, lv, hv, tuple, mut rowids)?
+                            if hit_n >= 0 {
+                                let n_hits: u64 = hit_n.to_u64()
+                                for j in 0..n_hits {
+                                    if acc.stopped { break }
+                                    tuple.bytes.clear()
+                                    let _ = load_rowid_fast(mut p, table, sscan, rowids[j], start, true, mut probes[0], mut tuple)?
+                                    emit_outer_loaded(mut p, q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+                                }
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    let ps0: ProbeState = if has_ps0 { std.mem.replace(mut probes[0], empty_probe_state()) } else { empty_probe_state() }
+    defer {
+        ps0.ic.park()
+        ps0.target.clear()
+        ps0.cell_tmp.clear()
+        if has_ps0 { probes[0] = move ps0 }
+    }
+    match cur_access {
+        .Empty | .Materialized(_) => (),
+        .RowidPoint(target) => {
+            tuple.bytes.clear()
+            ps0.cpage.pgno = 0
+            if load_rowid_into_tuple(mut p, table, sscan, target, start, false, mut ps0.buf, mut tuple, mut ps0.cell_tmp)? {
+                emit_outer_loaded(mut p, q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+            }
+        }
+        .RowidRange(range) => {
+            ps0.cpage.pgno = 0
+            scan_rowid_outer(mut p, q, t, schema, table, sscan, range, resume_emit, resume_last, start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp, mut tuple, mut probes, mut acc, mut out)?
+        }
+        .FullTable => {
+            if table.without_rowid {
+                ps0.ic.reopen(p, table.root, .None, true, 0)
+                while !acc.stopped {
+                    let .Some(j) = ps0.ic.next(mut p, b"")? else { break }
+                    tuple.bytes.clear()
+                    let _ = load_clustered_local(mut p, mut ps0.ic, j, .None, b"", table, sscan, start, mut ps0.buf, mut ps0.cpage, mut tuple, mut ps0.cell_tmp)?
+                    emit_outer_loaded(mut p, q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+                }
+            } else {
+                ps0.cpage.pgno = 0
+                scan_rowid_outer(mut p, q, t, schema, table, sscan, RowRange {}, std.i64.MIN, .None, start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp, mut tuple, mut probes, mut acc, mut out)?
+            }
+        }
+        .IndexScan(plan, unique_eq, _) => {
+            let lits: [u8] = q.lits.view_of()
+            let (primary, slots) = index_primary_locator(schema, table, plan.tail)?
+            ps0.target.clear()
+            ps0.ic.reopen(p, plan.root, .Some(plan), true, 0)
+            while !acc.stopped {
+                tuple.bytes.clear()
+                if !step_index_to_tuple(mut p, mut ps0.ic, plan, lits, table, sscan, start, primary, slots.view_of(), mut ps0.target, mut ps0.buf, mut ps0.cpage, mut tuple, mut ps0.cell_tmp)? { break }
+                emit_outer_loaded(mut p, q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+                if unique_eq { break }
+            }
+        }
+    }
+}
+
+priv fn next_outer_est(outer_est: u64, inner_est: u64, step: JoinStep, is_left: bool) -> u64 {
+    let joined: u64 = match step {
+        .ProbeRowid(_, _, _) => outer_est,
+        .ProbeIndex(ip, _) => {
+            if ip.unique_single { outer_est }
+            else { std.num.min(outer_est.saturating_mul(2), std.num.max(outer_est, inner_est)) }
+        }
+        .ProbeInt(_, _) | .Probe(_, _) => {
+            std.num.min(outer_est.saturating_mul(2), std.num.max(outer_est, inner_est))
+        }
+        .Walk(_) | .WalkRows(_, _) => outer_est.saturating_mul(std.num.max(1u64, inner_est)),
+    }
+    let out: u64 = if is_left { std.num.max(outer_est, joined) } else { joined }
+    std.num.min(MAX_EST_ROWS, std.num.max(1u64, out))
+}
+
+@inline
+priv fn is_secondary_index_step(step: JoinStep) -> bool {
+    match step {
+        .ProbeIndex(ip, _) => !(ip.tail is .Clustered),
+        _ => false,
+    }
+}
+
+priv fn try_build_index_step(q: Query, schema: Schema, tidx: u64, hint: IndexHint, k: JoinKey, on: ProbeOn, outer_est: u64, inner_est: u64) -> Option<(JoinStep, bool)> fails { Error } {
+    let table: Table = schema.tables[tidx]
+    let .Some(target) = find_join_probe(schema, table, hint, k) else { return .None }
+    if !should_use_index_probe(probe_target_kind(target), outer_est, inner_est) { return .None }
+    if target is .Rowid {
+        let stripped: bool = k.can_strip
+        return .Some((JoinStep.ProbeRowid(k, tidx, probe_residual(q, on, k.matched, stripped)), stripped))
+    }
+    let .Some(ip) = build_index_probe(schema, tidx, table, k, target)? else { return .None }
+    let stripped: bool = k.can_strip && !k.numeric
+    .Some((JoinStep.ProbeIndex(move ip, probe_residual(q, on, k.matched, stripped)), stripped))
+}
+
+priv fn limit_cap_est(q: Query, est: u64) -> u64 {
+    if q.order.len() == 0 && !q.has_agg && !has_win(q) && !q.distinct {
+        if q.limit is .Some(lim) {
+            let cap: u64 = q.offset.saturating_add(lim)
+            return std.num.min(est, std.num.max(1u64, cap))
+        }
+    }
+    est
+}
+
+priv fn collect_single_on(q: Query, t: TableRef, n: u64, source: u64, mut out: Vec<ExprId>) {
+    let .Some(e) = q.sources[source].on else { return }
+    let raw: Vec<ExprId> = []
+    flatten_and(q, e, mut raw)
+    for ce in raw {
+        let srcs: Vec<u64> = []
+        if collect_sources(q, t, n, ce, mut srcs) && srcs.len() == 1 && srcs[0] == source {
+            out.push(ce)
+        }
+    }
+}
+
+priv fn ensure_materialized(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], s: u64, start: u64, sscan: SourceScan, access: SourceAccess, filters: [ExprId], mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
+    let id: u64 = ids[s]
+    let .Some(tidx) = env.tables[id].outer else { return (env.tables[id].rows.len(), true) }
+    let (rel, added, filtered) = materialize_join_source(mut p, q, t, schema, tidx, start, sscan, access, filters, mut retained, mut tuple, mut tmp)?
+    let count: u64 = rel.rows.len()
+    env.tables[id] = move rel
+    env.retained += added
+    (count, filtered)
+}
+
+priv fn materialize_src(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], s: u64, start: u64, sscan: SourceScan, access: SourceAccess, filters: [ExprId], mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> (u64, bool, bool, Vec<u32>) needs { std.sys.Fs } fails { Error } {
+    let (count, filtered) = ensure_materialized(mut p, q, t, schema, mut env, ids, s, start, sscan, access, filters, mut retained, mut tuple, mut tmp)?
+    let (packed, packed_locals) = step_packing(sscan)
+    (count, filtered, packed, packed_locals)
+}
+
+priv fn plan_fixed(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], starts: [u64], widths: [u64], scans: [SourceScan], mut ests: Vec<SourceEstimate>, wconj: [Conjunct], all_safe: bool, tail_where: TailWhere, base_plan: Plan, mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> (Vec<StepPlan>, Plan, bool) needs { std.sys.Fs } fails { Error } {
+    let n: u64 = ids.len
+    if ests[0].access is .Empty || (env.tables[ids[0]].outer is .None && env.tables[ids[0]].rows.len() == 0) {
+        return ([], base_plan, true)
+    }
+    let placed: Vec<bool> = Vec.filled(n, false)
+    let steps: Vec<StepPlan> = Vec.with_capacity(n)
+    let plan: Plan = base_plan
+    let outer_est: u64 = limit_cap_est(q, ests[0].est_rows)
+    for i in 0..n {
+        let id: u64 = ids[i]
+        let is_left: bool = q.sources[i].join is .Left
+        let has_on: bool = q.sources[i].on is .Some
+        let stripped_w: Option<u64> = .None
+        let packed: bool = false
+        let packed_locals: Vec<u32> = []
+        let step: JoinStep = if i == 0 {
+            JoinStep.Walk(.All)
+        } else {
+            let tidx: Option<u64> = env.tables[id].outer
+            let hint: IndexHint = q.sources[i].hint
+            let chosen_on: Option<JoinKey> = if q.sources[i].on is .Some(e) {
+                best_on_key(q, t, schema, tidx, hint, n, i, starts[i], e, all_safe)
+            } else { .None }
+            let chosen_w: Option<(u64, JoinKey)> = if chosen_on is .None && q.sources[i].join is .Inner {
+                let best_ci: Option<(u64, JoinKey)> = .None
+                let best_rank: u64 = 0
+                for ci in 0..wconj.len {
+                    if wconj[ci].max_src != i { continue }
+                    let .Some(k) = equi_key(q, t, i, starts[i], placed.view_of(), wconj[ci].expr) else { continue }
+                    let rank: u64 = key_rank(schema, tidx, hint, k)
+                    if best_ci is .None || rank > best_rank {
+                        best_ci = .Some((ci, k))
+                        best_rank = rank
+                    }
+                }
+                best_ci
+            } else { .None }
+            let single_exprs: Vec<ExprId> = []
+            if all_safe && tidx is .Some {
+                // Single-table ON predicates filter only matches for this source,
+                // safe for both INNER and LEFT JOIN. Single-table WHERE predicates
+                // are pushed only for INNER JOIN so LEFT JOIN NULL padding stays intact.
+                collect_single_on(q, t, n, i, mut single_exprs)
+                if q.sources[i].join is .Inner {
+                    for ci in 0..wconj.len {
+                        if wconj[ci].srcs.len() == 1 && wconj[ci].srcs[0] == i {
+                            single_exprs.push(wconj[ci].expr)
+                        }
+                    }
+                }
+            }
+            if tidx is .Some(ti) && single_exprs.len() > 0 {
+                ests[i] = plan_src_access(mut p, q, t, schema, ti, hint, starts[i], widths[i], single_exprs.view_of())?
+            }
+            let picked: Option<(JoinKey, ProbeOn, Option<u64>)> = if chosen_on is .Some(k) {
+                .Some((k, .Strip(q.sources[i].on ?? k.matched), .None))
+            } else if chosen_w is .Some((ci, k)) {
+                .Some((k, if has_on { .KeepAll } else { .None }, .Some(ci)))
+            } else {
+                .None
+            }
+            if picked is .Some((k, on_mode, w_ci)) {
+                let idx_step: Option<(JoinStep, bool)> = if tidx is .Some(ti) {
+                    try_build_index_step(q, schema, ti, hint, k, on_mode, outer_est, ests[i].est_rows)?
+                } else { .None }
+                if idx_step is .Some((built, stripped)) {
+                    if stripped && !(tail_where == .Inline && is_secondary_index_step(built)) {
+                        stripped_w = w_ci
+                    }
+                    move built
+                } else {
+                    if tidx is .Some {
+                        let (_, _, pk_flag, pk_locs) = materialize_src(mut p, q, t, schema, mut env, ids, i, starts[i], scans[i], ests[i].access, single_exprs.view_of(), mut retained, mut tuple, mut tmp)?
+                        packed = pk_flag
+                        packed_locals = pk_locs
+                    }
+                    let pk: JoinKey = pack_join_key(k, packed, packed_locals.view_of())?
+                    let (built, stripped) = build_probe_with_key(q, pk, env.tables[id], [], false, on_mode, env.hash_key, mut retained)?
+                    if stripped { stripped_w = w_ci }
+                    plan = .HashJoin
+                    move built
+                }
+            } else {
+                if tidx is .Some {
+                    let (_, _, pk_flag, pk_locs) = materialize_src(mut p, q, t, schema, mut env, ids, i, starts[i], scans[i], ests[i].access, single_exprs.view_of(), mut retained, mut tuple, mut tmp)?
+                    packed = pk_flag
+                    packed_locals = pk_locs
+                }
+                JoinStep.Walk(.All)
+            }
+        }
+        let post: Vec<ExprId> = []
+        if i + 1 < n || tail_where == .Inline {
+            for ci in 0..wconj.len {
+                if wconj[ci].max_src == i && !(stripped_w is .Some(sw) && sw == ci) {
+                    post.push(wconj[ci].expr)
+                }
+            }
+        }
+        if i > 0 {
+            outer_est = limit_cap_est(q, next_outer_est(outer_est, ests[i].est_rows, step, is_left))
+        }
+        placed[i] = true
+        steps.push(StepPlan { source: i, start: starts[i], width: widths[i], packed, packed_locals, step: move step, on_filters: [], post_filters: move post })
+    }
+    (move steps, plan, false)
+}
+
+/// Returns true when placing `s` now would move it ahead of an unplaced source
+/// across a CROSS JOIN ordering fence.
+priv fn cross_blocked(q: Query, placed: [bool], s: u64) -> bool {
+    let fenced: bool = false
+    let j: u64 = s
+    while j > 0 {
+        if q.sources[j].cross { fenced = true }
+        j -= 1
+        if fenced && !placed[j] { return true }
+    }
+    false
+}
+
+priv fn can_probe_source_zero(q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct], outer_est: u64) -> bool {
+    let .Some(ti) = env.tables[ids[0]].outer else { return true }
+    let n: u64 = ids.len
+    let placed: Vec<bool> = Vec.filled(n, false)
+    for u in 1..n {
+        if q.sources[u].cross { break }
+        placed[u] = true
+    }
+    for ci in 0..conjuncts.len {
+        if conjuncts[ci].assigned { continue }
+        let .Some(k) = equi_key(q, t, 0, starts[0], placed.view_of(), conjuncts[ci].expr) else { continue }
+        if classify_join_probe(schema, schema.tables[ti], q.sources[0].hint, k) is .Some(pk) {
+            if should_use_index_probe(pk, outer_est, ests[0].est_rows) { return true }
+        }
+    }
+    false
+}
+
+priv fn can_probe_neighbor(q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct], s: u64) -> bool {
+    let n: u64 = ids.len
+    let placed: Vec<bool> = Vec.filled(n, false)
+    placed[s] = true
+    for u in 0..n {
+        if u == s || cross_blocked(q, placed.view_of(), u) { continue }
+        let .Some(ti) = env.tables[ids[u]].outer else { continue }
+        if ests[u].est_rows < MIN_INDEX_PROBE_ROWS { continue }
+        for ci in 0..conjuncts.len {
+            if conjuncts[ci].assigned { continue }
+            let .Some(k) = equi_key(q, t, u, starts[u], placed.view_of(), conjuncts[ci].expr) else { continue }
+            if classify_join_probe(schema, schema.tables[ti], q.sources[u].hint, k) is .Some {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn choose_first_inner(q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct]) -> Option<u64> {
+    let n: u64 = ids.len
+    let best: Option<u64> = .None
+    let best_rows: u64 = std.u64.MAX
+    for s in 0..n {
+        if s > 0 && q.sources[s].cross { break }
+        let is_small_selective: bool = ests[s].selective || (env.tables[ids[s]].outer is .None && ests[s].est_rows <= 1)
+        if !is_small_selective { continue }
+        if !can_probe_neighbor(q, t, schema, env, ids, starts, ests, conjuncts, s) { continue }
+        if s > 0 {
+            let s_est: u64 = limit_cap_est(q, std.num.max(1u64, ests[s].est_rows))
+            if !can_probe_source_zero(q, t, schema, env, ids, starts, ests, conjuncts, s_est) { continue }
+        }
+        if ests[s].est_rows < best_rows {
+            best_rows = ests[s].est_rows
+            best = .Some(s)
+        }
+    }
+    if best is .Some { return best }
+    // Keep source 0 when it is a base table so hash joins stream it without
+    // materialization and preserve existing FROM-order tie breaks.
+    if env.tables[ids[0]].outer is .Some { return .Some(0) }
+    .None
+}
+
+priv fn plan_inner(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], starts: [u64], widths: [u64], scans: [SourceScan], mut ests: Vec<SourceEstimate>, base_plan: Plan, mut conjuncts: Vec<Conjunct>, mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> InnerPlan needs { std.sys.Fs } fails { Error } {
+    plan_inner_with(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, base_plan, mut conjuncts, .Defer, mut retained, mut tuple, mut tmp)?
+}
+
+priv fn plan_inner_with(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], starts: [u64], widths: [u64], scans: [SourceScan], mut ests: Vec<SourceEstimate>, base_plan: Plan, mut conjuncts: Vec<Conjunct>, tail_where: TailWhere, mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> InnerPlan needs { std.sys.Fs } fails { Error } {
+    let n: u64 = ids.len
+    let plan: Plan = base_plan
+    let single_ids_by_src: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let single_exprs_by_src: Vec<Vec<ExprId>> = Vec.with_capacity(n)
+    for s in 0..n {
+        let sids: Vec<u64> = []
+        let sexprs: Vec<ExprId> = []
+        for ci in 0..conjuncts.len() {
+            if conjuncts[ci].srcs.len() == 1 && conjuncts[ci].srcs[0] == s {
+                sids.push(ci)
+                sexprs.push(conjuncts[ci].expr)
+            }
+        }
+        single_ids_by_src.push(move sids)
+        single_exprs_by_src.push(move sexprs)
+    }
+    for s in 0..n {
+        if ests[s].access is .Empty {
+            return InnerPlan { steps: [], plan, empty: true }
+        }
+        if env.tables[ids[s]].outer is .None && env.tables[ids[s]].rows.len() == 0 {
+            return InnerPlan { steps: [], plan, empty: true }
+        }
+    }
+    // Resolve unlinked point-rowid predicates eagerly (1 seek) so a missing key
+    // short-circuits before scanning any full table.
+    for s in 0..n {
+        if ests[s].access is .RowidPoint && scans[s].is_base && !can_probe_neighbor(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of(), s) {
+            let (count, filtered) = ensure_materialized(mut p, q, t, schema, mut env, ids, s, starts[s], scans[s], ests[s].access, single_exprs_by_src[s].view_of(), mut retained, mut tuple, mut tmp)?
+            if filtered { for ci in single_ids_by_src[s] { conjuncts[ci].assigned = true } }
+            if count == 0 { return InnerPlan { steps: [], plan, empty: true } }
+            ests[s] = SourceEstimate { access: .Materialized(count), table_rows: count, est_rows: count, selective: count <= 1 }
+        }
+    }
+    let kept: Vec<Kept> = Vec.with_capacity(n)
+    let is_packed_mat: Vec<bool> = Vec.filled(n, false)
+    for s in 0..n {
+        if env.tables[ids[s]].outer is .None && scans[s].is_base {
+            is_packed_mat[s] = true
+            kept.push(Kept {})
+            continue
+        }
+        if env.tables[ids[s]].outer is .None && single_exprs_by_src[s].len() > 0 {
+            let rel: Relation = env.tables[ids[s]]
+            let res: Kept = filter_source(q, t, rel, starts[s], widths[s], single_exprs_by_src[s].view_of(), mut retained, mut tuple, mut tmp)?
+            if res.applied {
+                for ci in single_ids_by_src[s] { conjuncts[ci].assigned = true }
+                let count: u64 = if res.active { res.rows.len() } else { rel.rows.len() }
+                if count == 0 { return InnerPlan { steps: [], plan, empty: true } }
+                ests[s].est_rows = count
+            }
+            kept.push(move res)
+        } else {
+            kept.push(Kept {})
+        }
+    }
+    if conjuncts.len() == 0 {
+        let steps: Vec<StepPlan> = Vec.with_capacity(n)
+        for s in 0..n {
+            let packed: bool = false
+            let packed_locals: Vec<u32> = []
+            if s > 0 && env.tables[ids[s]].outer is .Some {
+                let (count, _, pk_flag, pk_locs) = materialize_src(mut p, q, t, schema, mut env, ids, s, starts[s], scans[s], ests[s].access, [], mut retained, mut tuple, mut tmp)?
+                if count == 0 { return InnerPlan { steps: [], plan, empty: true } }
+                packed = pk_flag
+                packed_locals = pk_locs
+            }
+            steps.push(StepPlan { source: s, start: starts[s], width: widths[s], packed, packed_locals, step: JoinStep.Walk(.None), on_filters: [], post_filters: [] })
+        }
+        return InnerPlan { steps: move steps, plan, empty: false }
+    }
+    let forced_first: Option<u64> = choose_first_inner(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of())
+    let need_probe_zero: bool = false
+    if forced_first is .Some(first) && first > 0 && env.tables[ids[0]].outer is .Some {
+        if order_probes_source_zero(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of(), first)? {
+            need_probe_zero = true
+        } else {
+            forced_first = .Some(0)
+        }
+    }
+    if need_probe_zero {
+        let saved_env_retained: u64 = env.retained
+        let saved_retained: u64 = retained
+        let orig_outer: Vec<Option<u64>> = Vec.with_capacity(n)
+        let saved_est_rows: Vec<u64> = Vec.with_capacity(n)
+        let saved_kept: Vec<Vec<u64>> = Vec.with_capacity(n)
+        for s in 0..n {
+            orig_outer.push(env.tables[ids[s]].outer)
+            saved_est_rows.push(ests[s].est_rows)
+            let rows: Vec<u64> = if kept[s].active { kept[s].rows.clone() } else { [] }
+            saved_kept.push(move rows)
+        }
+        match plan_inner_order(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, plan, mut conjuncts, single_ids_by_src.view_of(), single_exprs_by_src.view_of(), mut kept, is_packed_mat.view_of(), forced_first, true, tail_where, mut retained, mut tuple, mut tmp)? {
+            .Some(built) => return move built,
+            .None => (),
+        }
+        // Restore any intermediate state mutated before source 0 lost its probe,
+        // then replan with source 0 streamed first.
+        for s in 0..n {
+            if orig_outer[s] is .Some(tidx) && env.tables[ids[s]].outer is .None {
+                let table: Table = schema.tables[tidx]
+                let rel: Relation = table_description(table, !table.without_rowid)
+                rel.outer = .Some(tidx)
+                env.tables[ids[s]] = move rel
+            }
+            ests[s].est_rows = saved_est_rows[s]
+            if kept[s].active {
+                kept[s].rows = std.mem.replace(mut saved_kept[s], [])
+            }
+        }
+        env.retained = saved_env_retained
+        retained = saved_retained
+        forced_first = .Some(0)
+    }
+    match plan_inner_order(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, plan, mut conjuncts, single_ids_by_src.view_of(), single_exprs_by_src.view_of(), mut kept, is_packed_mat.view_of(), forced_first, false, tail_where, mut retained, mut tuple, mut tmp)? {
+        .Some(built) => move built,
+        .None => fail Error.Corrupt,
+    }
+}

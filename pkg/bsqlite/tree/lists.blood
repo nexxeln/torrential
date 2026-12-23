@@ -1,0 +1,186 @@
+/// Logical cell-list (`Neighborhood`) staging helpers (`nb_clear`, `nb_push`, `nb_insert`,
+/// `nb_replace`, `nb_remove`, `nb_load`, and run loaders) for `tree.blood`.
+namespace bsqlite;
+
+// ---- logical cell lists ------------------------------------------------------
+
+priv fn nb_clear(mut nb: Neighborhood) {
+    nb.pages.clear()
+    nb.cells.clear()
+    nb.bytes.clear()
+    nb.right = .None
+    nb.cuts.clear()
+    nb.costs.clear()
+}
+
+priv fn nb_cell(mut nb: Neighborhood, body: [u8], left: Option<PageId>, rowid: Option<i64>) -> LocalCell fails { Error } {
+    let begin = nb.bytes.len()
+    nb.bytes.push_bytes(body)
+    let end = nb.bytes.len()
+    if end > 0xffff_ffff { fail Error.ResourceLimit }
+    LocalCell { begin: begin.to_u32(), end: end.to_u32(), left, rowid }
+}
+
+priv fn nb_push(mut nb: Neighborhood, body: [u8], left: Option<PageId>, rowid: Option<i64>) fails { Error } {
+    let c = nb_cell(mut nb, body, left, rowid)?
+    nb.cells.push(c)
+}
+
+priv fn nb_insert(mut nb: Neighborhood, at: u64, body: [u8], left: Option<PageId>, rowid: Option<i64>) fails { Error } {
+    if at > nb.cells.len() { fail Error.Corrupt }
+    let c = nb_cell(mut nb, body, left, rowid)?
+    try { nb.cells.insert_copy(at, c)? } catch { e => fail Error.Corrupt }
+}
+
+priv fn nb_replace(mut nb: Neighborhood, at: u64, body: [u8], left: Option<PageId>, rowid: Option<i64>) fails { Error } {
+    if at >= nb.cells.len() { fail Error.Corrupt }
+    let c = nb_cell(mut nb, body, left, rowid)?
+    nb.cells[at] = c
+}
+
+priv fn nb_remove(mut nb: Neighborhood, at: u64) fails { Error } {
+    if at >= nb.cells.len() { fail Error.Corrupt }
+    let _ = try { nb.cells.remove_copy(at)? } catch { e => fail Error.Corrupt }
+}
+
+priv fn nb_body(nb: Neighborhood, i: u64) -> [u8] from { nb } fails { Error } {
+    if i >= nb.cells.len() { fail Error.Corrupt }
+    let c = nb.cells[i]
+    nb.bytes.view_range(c.begin.to_u64(), c.end.to_u64())
+}
+
+/// Append the cells of a proven node to nb; left overrides cell k's link when given.
+priv fn nb_take(page: [u8], id: PageId, g: Geometry, n: Node, k: u32, mut nb: Neighborhood, left: Option<PageId>) fails { Error } {
+    let (cell, data) = tr_cell_at(page, id, g, n, k)?
+    let (start, stop) = tr_body(page, cell, data)?
+    let link = if left is .Some { left } else { cell.left }
+    nb_push(mut nb, page[start..stop], link, cell.rowid)?
+}
+
+/// Append cells [from, to) of a proven node; left overrides the link of
+/// cell from. The page and geometry are checked once, each cell in full.
+/// The cell content area is copied once and each cell spans its body in it.
+@overflow(wrap)
+priv fn nb_take_run(page: [u8], id: PageId, g: Geometry, n: Node, from: u32, to: u32, mut nb: Neighborhood, left: Option<PageId>) fails { Error } {
+    if from > to || to > n.count { fail Error.Corrupt }
+    if from == to { return }
+    if !valid_geometry(g) || g.usable > MAX_PAGE_SIZE || g.usable > page.len { fail Error.Corrupt }
+    let _ = page_id(g, id.raw.to_u64(), MAX_DB_PAGES)?
+    let u = g.usable
+    let bytes = page[0..u]
+    let content = n.content.to_u64()
+    if content > u { fail Error.Corrupt }
+    let base = nb.bytes.len()
+    if base + (u - content) > 0xffff_ffff { fail Error.ResourceLimit }
+    nb.bytes.push_bytes(bytes[content..u])
+    nb.cells.reserve((to - from).to_u64())
+    if n.kind is .TableLeaf {
+        let max_loc = if u >= 35 { u - 35 } else { 0u64 }
+        for k in from..to {
+            let at = n.first.to_u64() + 2 * k.to_u64()
+            if at + 2 > u { fail Error.Corrupt }
+            let off = std.bytes.load_u16_be(bytes, at).to_u64()
+            if off < content || off >= u { fail Error.Corrupt }
+            let (total, p1) = page_varint(bytes, off)
+            let (rowid, body) = if p1 != 0 && total != 0 && total <= max_loc { page_varint(bytes, p1) } else { (0u64, 0u64) }
+            if body != 0 && body + total <= u {
+                let stop = body + total
+                let end = if off + 4 > stop { off + 4 } else { stop }
+                if end <= u {
+                    let link: Option<PageId> = if k == from && left is .Some { left } else { .None }
+                    nb.cells.push(LocalCell { begin: (base + off - content).to_u32(), end: (base + stop - content).to_u32(), left: link, rowid: .Some(rowid.to_i64()) })
+                    continue
+                }
+            }
+            let (cell, data) = node_cell(bytes, id, g, n.kind, off.to_u32())?
+            let (start, stop) = tr_body(bytes, cell, data)?
+            let link = if k == from && left is .Some { left } else { cell.left }
+            nb.cells.push(LocalCell { begin: (base + start - content).to_u32(), end: (base + stop - content).to_u32(), left: link, rowid: cell.rowid })
+        }
+        return
+    }
+    let is_ix_branch = n.kind is .IndexBranch
+    if (n.kind is .IndexLeaf) || is_ix_branch {
+        let max_loc = tr_index_max_local(g)
+        let (first, hdr_skip) = (n.first.to_u64(), if is_ix_branch { 4u64 } else { 0u64 })
+        for k in from..to {
+            let at = first + (k.to_u64() << 1)
+            if at + 2 > u { fail Error.Corrupt }
+            let off = std.bytes.load_u16_be(bytes, at).to_u64()
+            let p0 = off + hdr_skip
+            if off < content || p0 >= u { fail Error.Corrupt }
+            let b0 = bytes[p0]
+            if b0 != 0 && b0 < 0x80 {
+                let total = b0.to_u64()
+                let stop = p0 + 1 + total
+                let min_end = if off + 4 > stop { off + 4 } else { stop }
+                if total <= max_loc && min_end <= u {
+                    let link: Option<PageId> = if is_ix_branch {
+                        let own = node_page_ref(g, id, std.bytes.load_u32_be(bytes, off))?
+                        if k == from && left is .Some { left } else { .Some(own) }
+                    } else if k == from && left is .Some { left } else { .None }
+                    nb.cells.push(LocalCell { begin: (base + p0 - content).to_u32(), end: (base + stop - content).to_u32(), left: link, rowid: .None })
+                    continue
+                }
+            }
+            let (cell, data) = node_cell(bytes, id, g, n.kind, off.to_u32())?
+            let (start, stop) = tr_body(bytes, cell, data)?
+            let link = if k == from && left is .Some { left } else { cell.left }
+            nb.cells.push(LocalCell { begin: (base + start - content).to_u32(), end: (base + stop - content).to_u32(), left: link, rowid: cell.rowid })
+        }
+        return
+    }
+    for k in from..to {
+        let off = be16(bytes, n.first.to_u64() + 2 * k.to_u64())?.to_u64()
+        if off < content || off >= u { fail Error.Corrupt }
+        let (cell, data) = node_cell(bytes, id, g, n.kind, off.to_u32())?
+        let (start, stop) = tr_body(bytes, cell, data)?
+        let link = if k == from && left is .Some { left } else { cell.left }
+        nb.cells.push(LocalCell { begin: (base + start - content).to_u32(), end: (base + stop - content).to_u32(), left: link, rowid: cell.rowid })
+    }
+}
+
+/// Append every cell of src with one byte copy, keeping links and rowids.
+priv fn nb_append(mut dst: Neighborhood, src: Neighborhood) fails { Error } {
+    let base = dst.bytes.len()
+    if base + src.bytes.len() > 0xffff_ffff { fail Error.ResourceLimit }
+    dst.bytes.push_bytes(src.bytes.view_of())
+    let shift = base.to_u32()
+    for c in src.cells {
+        dst.cells.push(LocalCell { begin: c.begin + shift, end: c.end + shift, left: c.left, rowid: c.rowid })
+    }
+}
+
+priv fn nb_fill(p: Pager, t: Ticket, id: PageId, spec: TreeSpec, mut nb: Neighborhood, mut check: LayoutScratch) -> Node fails { Error } {
+    let page = page_view(p, t)?
+    let g = p.pool.geometry
+    let n = if p.phase is .Editing && vs_proven(p) { tr_head(page, id, g, spec)? }
+        else { check_node(page, id, g, spec, mut check)? }
+    nb_take_run(page, id, g, n, 0, n.count, mut nb, .None)?
+    nb.right = n.right
+    n
+}
+
+/// Append each checked cell, reusing the layout proof within an admitted edit.
+priv fn nb_load(mut p: Pager, spec: TreeSpec, id: PageId, mut nb: Neighborhood, mut check: LayoutScratch) -> Node needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, id, .Current, .Seek)?
+    nb_fill(p, t, id, spec, mut nb, mut check)?
+}
+
+priv fn nb_take_one(p: Pager, t: Ticket, id: PageId, n: Node, k: u32, mut nb: Neighborhood, left: Option<PageId>) fails { Error } {
+    nb_take(page_view(p, t)?, id, p.pool.geometry, n, k, mut nb, left)?
+}
+
+/// Append cells [from, to) of a proven node (fetched again by id); left
+/// overrides the link of cell from.
+priv fn nb_load_run(mut p: Pager, id: PageId, n: Node, from: u32, to: u32, mut nb: Neighborhood, left: Option<PageId>) needs { std.sys.Fs } fails { Error } {
+    if from == to { return }
+    let t = fetch(mut p, id, .Current, .Seek)?
+    nb_take_run(page_view(p, t)?, id, p.pool.geometry, n, from, to, mut nb, left)?
+}
+
+/// Append cell k of a proven node (fetched again by id) with an optional link override.
+priv fn nb_load_cell(mut p: Pager, id: PageId, n: Node, k: u32, mut nb: Neighborhood, left: Option<PageId>) needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, id, .Current, .Seek)?
+    nb_take_one(p, t, id, n, k, mut nb, left)?
+}

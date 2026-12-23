@@ -1,0 +1,74 @@
+namespace bsqlite;
+
+/// Every failure the engine raises: one closed set so `?` composes everywhere.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    Io,
+    Truncated,
+    Corrupt,
+    InvalidHeader,
+    Unsupported,
+    Sql { at: u64 },
+    NotFound,
+    Usage,
+    Ambiguous,
+    IntegerOverflow,
+    ResourceLimit,
+    Full,
+    BrokenPipe,
+    Busy,
+    Constraint,
+    Mismatch,
+    Transaction,
+}
+
+/// Sub-classification of [[Error.Constraint]] derived from the engine's last extended
+/// SQLite constraint code (`pager.err_ext`).
+@derive(Copy, std.Eq, std.Show)
+pub enum ConstraintKind {
+    Check,
+    ForeignKey,
+    NotNull,
+    PrimaryKey,
+    Trigger,
+    Unique,
+    RowId,
+    DataType,
+}
+
+/// Maps an internal SQLite extended constraint code (`EXT_CONSTRAINT_*`) to its
+/// [[ConstraintKind]], returning `None` when `code` is `0` or not a constraint subcode.
+priv fn constraint_kind_of_ext(code: i32) -> Option<ConstraintKind> {
+    if code == EXT_CONSTRAINT_CHECK { return .Some(.Check) }
+    if code == EXT_CONSTRAINT_FOREIGNKEY { return .Some(.ForeignKey) }
+    if code == EXT_CONSTRAINT_NOTNULL { return .Some(.NotNull) }
+    if code == EXT_CONSTRAINT_PRIMARYKEY { return .Some(.PrimaryKey) }
+    if code == EXT_CONSTRAINT_TRIGGER { return .Some(.Trigger) }
+    if code == EXT_CONSTRAINT_UNIQUE { return .Some(.Unique) }
+    if code == EXT_CONSTRAINT_ROWID { return .Some(.RowId) }
+    if code == EXT_CONSTRAINT_DATATYPE { return .Some(.DataType) }
+    .None
+}
+
+/// The one home for engine failure prose (CLI and tests read this; `Error` derives `std.Show`).
+pub fn error_text(e: Error) -> str {
+    match e {
+        .Io => "i/o error"
+        .Truncated => "unexpected end of file"
+        .Corrupt => "corrupt page, cell, or record"
+        .InvalidHeader => "not a SQLite 3 database"
+        .Unsupported => "unsupported SQLite feature"
+        .Sql(at) => "SQL syntax error at byte $at"
+        .NotFound => "not found"
+        .Usage => "usage error"
+        .Ambiguous => "ambiguous column name"
+        .IntegerOverflow => "integer overflow"
+        .ResourceLimit => "query exceeds resource limit"
+        .Full => "database or disk is full"
+        .Busy => "database is locked"
+        .Constraint => "constraint failed"
+        .Mismatch => "datatype mismatch"
+        .Transaction => "invalid transaction state"
+        .BrokenPipe => "broken pipe"
+    }
+}

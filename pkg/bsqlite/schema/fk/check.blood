@@ -1,0 +1,266 @@
+namespace bsqlite
+
+/// A REAL column can store an integral payload compactly, but the value
+/// handed to TEXT affinity (and to an ON UPDATE assignment) is still REAL.
+priv fn reference_value(t: Table, row: WriteRow, col: ColumnId) -> OwnedVal {
+    let v = row.vals[col.raw]
+    if t.cols[col.raw].affinity is .Real && v is .Int(n) { return .Real(n.to_f64()) }
+    v.clone()
+}
+
+/// A key probe applies the parent's *comparison* affinity. In particular
+/// REAL does not round a child INTEGER to double before comparing it.
+priv fn reference_operand(t: Table, child: WriteRow, pair: RefPair) -> OwnedVal {
+    let v = reference_value(t, child, pair.child)
+    let aff = if pair.affinity is .Real { Affinity.Numeric } else { pair.affinity }
+    coerce(move v, aff)
+}
+
+priv fn exempt(rule: ReferenceRule, child: WriteRow) -> bool {
+    if rule.resolved is .Some(key) {
+        for pair in key.pairs { if child.vals[pair.child.raw] is .Null { return true } }
+    } else {
+        for col in rule.columns { if child.vals[col.raw] is .Null { return true } }
+    }
+    false
+}
+
+@derive(Copy)
+priv enum ForeignProbe { Present, Missing, SecondaryMiss(TableId, TreeId, IndexId, u32) }
+
+/// Per-index miss certification state within a single read-only report at a
+/// fixed `(cat.epoch, p.mutation)`. The first miss checks only its own prefix;
+/// a second miss certifies the whole secondary index once via `mu_certify` so
+/// subsequent orphans skip full parent scans.
+@derive(Copy, Eq)
+priv enum MissCert { Unseen, Seen, Certified, Uncertifiable }
+
+priv fn probe_foreign(mut p: Pager, cat: Catalog, rule: ReferenceRule, child: WriteRow,
+                      mut buf: std.bytes.Bytes, mut d: Decode, enforcing: bool) -> ForeignProbe needs { std.sys.Fs } fails { Error } {
+    if exempt(rule, child) { return .Present }
+    let .Some(key) = rule.resolved else { return .Missing }
+    let t = cat.schema.tables[rule.owner.raw]
+    let spec = cat.trees[key.tree.raw]
+    if spec.kind is .Rowids {
+        let v = if enforcing { reference_value(t, child, key.pairs[0].child) }
+            else { reference_operand(t, child, key.pairs[0]) }
+        // The diagnostic uses a rowid *seek*, not an assignment. Even
+        // TEXT which converts to an integral REAL is comparable here.
+        let .Int(id) = coerce_rowid(move v) else { return .Missing }
+        return if mu_find(mut p, spec, .Rowid(id), mut d)? { .Present } else { .Missing }
+    }
+    // Keep one operand per key *term*, not per column. For an implicit
+    // composite PK(x,x), REFERENCES p compares both child fields to x.
+    let vals: Vec<OwnedVal> = []
+    let retained = 0u64
+    for pair in key.pairs {
+        charge(mut retained, 64 + binding_bytes(child.vals[pair.child.raw]))?
+        vals.push(reference_operand(t, child, pair))
+    }
+    let n = vals.len().to_u32()
+    put_record(vals.view_of(), 0, [], mut buf)?
+    let found = mu_find(mut p, spec, .Record(buf.view_of(), n), mut d)?
+    if spec.kind is .Secondary(id) {
+        if found {
+            let primary = cat.trees[cat.tables[key.table.raw].primary.raw]
+            buf.clear()
+            buf.push_bytes(d.bytes.view_of())
+            let _ = mu_resolve(mut p, primary, cat.schema.tables[key.table.raw], spec, buf.view_of(), mut d)?
+            return .Present
+        }
+        return .SecondaryMiss(key.table, key.tree, id, n)
+    }
+    if found { .Present } else { .Missing }
+}
+
+/// Use the same checked unique hit and miss proof as a write. A stale
+/// secondary is corruption, not a missing parent or a satisfied reference.
+priv fn foreign_missing(mut p: Pager, cat: Catalog, rule: ReferenceRule, child: WriteRow,
+                   facts: Evidence, mut d: Decode, enforcing: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    let buf = std.bytes.Bytes.new()
+    match probe_foreign(mut p, cat, rule, child, mut buf, mut d, enforcing)? {
+        .Present => false,
+        .Missing => true,
+        .SecondaryMiss(table, tree, _, n) => {
+            let spec = cat.trees[tree.raw]
+            if !facts.trusted && !mu_coverage_exact(cat, p, facts, spec) {
+                verify_prefix_miss(mut p, cat, table, spec, n, buf.view_of(), mut d)?
+            }
+            true
+        }
+    }
+}
+
+priv fn verify_report_miss(mut p: Pager, cat: Catalog, table: TableId, spec: TreeSpec,
+                           id: IndexId, terms: u32, prefix: [u8], facts: Evidence,
+                           mut certs: Vec<MissCert>, mut tw: TreeWork,
+                           mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    if facts.trusted || mu_coverage_exact(cat, p, facts, spec) { return }
+    let slot = id.raw.to_u64()
+    if slot >= cat.schema.indexes.len() { fail Error.Corrupt }
+    if certs.len() <= slot { certs.reserve(slot + 1 - certs.len()) }
+    while certs.len() <= slot { certs.push(.Unseen) }
+    match certs[slot] {
+        .Certified => (),
+        .Unseen => {
+            verify_prefix_miss(mut p, cat, table, spec, terms, prefix, mut d)?
+            certs[slot] = .Seen
+        }
+        .Seen => {
+            let floor = p.work.spool_top
+            let ok = try {
+                mu_certify(mut p, cat, table, spec, mut tw)?
+                true
+            } catch {
+                Error.Unsupported => {
+                    rewind_spool(mut p.work, floor)
+                    if !(p.work.policy is .ReadOnly) { fail Error.Unsupported }
+                    false
+                }
+                e => {
+                    rewind_spool(mut p.work, floor)
+                    fail e
+                }
+            }
+            if ok {
+                certs[slot] = .Certified
+            } else {
+                // Read-only readers cannot spill large external sorts; keep
+                // checking each miss directly instead of failing Unsupported.
+                certs[slot] = .Uncertifiable
+                verify_prefix_miss(mut p, cat, table, spec, terms, prefix, mut d)?
+            }
+        }
+        .Uncertifiable => verify_prefix_miss(mut p, cat, table, spec, terms, prefix, mut d)?,
+    }
+}
+
+/// Ordinary read-only connections need not understand every sibling's
+/// writable schema. Only the metadata query requests the checked binding,
+/// once per snapshot. Never cache a failure as an empty list of rules.
+priv fn reference_catalog(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    fresh_catalog(mut s)?
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if cat.objects is .Some { return }
+    if writer_access(s.pager.lease.access) { fail Error.Corrupt }
+    let checked = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+    if cat.trees.len() != checked.trees.len() || cat.schema.views.len() != checked.schema.views.len() {
+        fail Error.Unsupported
+    }
+    for i in 0..cat.trees.len() {
+        if cat.trees[i].root != checked.trees[i].root || cat.trees[i].kind != checked.trees[i].kind { fail Error.Corrupt }
+    }
+    s.catalog = .Some(move checked)
+}
+
+priv fn reporting(schema: Schema, op: PragmaOp, owner: TableId) -> bool {
+    match op {
+        .ForeignKeyCheck => true,
+        .ForeignKeyCheckTable(name) | .ForeignKeyList(.Some(name)) => name_eq(schema.tables[owner.raw].name, name),
+        _ => false,
+    }
+}
+
+priv fn prepare_foreign_report(mut s: Session, op: PragmaOp) needs { std.sys.Fs } fails { Error } {
+    reference_catalog(mut s)?
+    if op is .ForeignKeyList { return }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    if op is .ForeignKeyCheckTable(name) && cat.schema.table_index(name) is .None && cat.schema.view_index(name) is .None {
+        fail Error.NotFound
+    }
+    for rule in objects.references {
+        if !reporting(cat.schema, op, rule.owner) || rule.resolved is .Some { continue }
+        // No table: report each non-NULL child. Wrong key: fail even if
+        // the child table is empty, before exposing any result rows.
+        if cat.schema.table_index(rule.parent_name) is .Some || cat.schema.view_index(rule.parent_name) is .Some {
+            fail Error.Sql { at: 0 }
+        }
+    }
+}
+
+priv fn action_text(action: RefAction) -> str {
+    match action {
+        .NoAction => "NO ACTION", .Restrict => "RESTRICT", .Cascade => "CASCADE",
+        .SetNull => "SET NULL", .SetDefault => "SET DEFAULT",
+    }
+}
+
+priv fn report_row(mut r: Relation, move vals: Vec<OwnedVal>) fails { Error } {
+    let bytes = 80u64 + vals.len() * 32
+    for v in vals { bytes += binding_bytes(v) }
+    charge(mut r.retained, bytes)?
+    r.rows.push(OutRow { vals, keys: [], ord: r.rows.len(), bytes })
+}
+
+priv fn list_references(cat: Catalog, rules: [ReferenceRule], mut r: Relation) fails { Error } {
+    for rule in rules {
+        let t = cat.schema.tables[rule.owner.raw]
+        for i in 0..rule.columns.len() {
+            let parent = if rule.parent_columns.len() > 0 { ss_text(rule.parent_columns[i]) } else { OwnedVal.Null }
+            report_row(mut r, [.Int(rule.ordinal.to_i64()), .Int(i.to_i64()), ss_text(rule.parent_name),
+                ss_text(t.cols[rule.columns[i].raw].name), move parent, ss_text(action_text(rule.update)),
+                ss_text(action_text(rule.remove)), ss_text("NONE")])?
+        }
+    }
+}
+
+priv fn check_references(mut p: Pager, cat: Catalog, rules: [ReferenceRule], facts: Evidence,
+                         mut certs: Vec<MissCert>, mut tw: TreeWork,
+                         mut r: Relation) needs { std.sys.Fs } fails { Error } {
+    let owner = rules[0].owner
+    let t = cat.schema.tables[owner.raw]
+    let primary = cat.trees[cat.tables[owner.raw].primary.raw]
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let d = decode_new()
+    let buf = std.bytes.Bytes.new()
+    let cursor = open_cursor(p, primary, .Current, .Asc)
+    let at = first(mut p, primary, mut cursor)?
+    while at is .Some(pos) {
+        let row = mu_at(mut p, primary, t, defaults.view_of(), cursor, pos, mut d)?
+        for rule in rules {
+            let missing = match probe_foreign(mut p, cat, rule, row, mut buf, mut d, false)? {
+                .Present => false,
+                .Missing => true,
+                .SecondaryMiss(table, tree, id, n) => {
+                    verify_report_miss(mut p, cat, table, cat.trees[tree.raw], id, n,
+                        buf.view_of(), facts, mut certs, mut tw, mut d)?
+                    true
+                }
+            }
+            if missing {
+                let id = if t.without_rowid { OwnedVal.Null } else { OwnedVal.Int(row.id) }
+                report_row(mut r, [ss_text(t.name), move id, ss_text(rule.parent_name), .Int(rule.ordinal.to_i64())])?
+            }
+        }
+        at = advance(mut p, primary, mut cursor, mut d)?
+    }
+}
+
+priv fn foreign_report(mut s: Session, op: PragmaOp, labels: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    prepare_foreign_report(mut s, op)?
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    let rules = objects.references.view_of()
+    let r = relation()
+    let certs: Vec<MissCert> = []
+    let tw = tree_work()
+    let start = 0u64
+    while start < rules.len {
+        let owner = rules[start].owner
+        let end = start + 1
+        while end < rules.len && rules[end].owner == owner { end += 1 }
+        if reporting(cat.schema, op, owner) {
+            if op is .ForeignKeyList { list_references(cat, rules[start..end], mut r)? }
+            else { check_references(mut s.pager, cat, rules[start..end], s.facts, mut certs, mut tw, mut r)? }
+        }
+        start = end
+    }
+    if out.destination is .Typed {
+        let cursor = read_cursor(s.pager, cat.schema, empty_query(), move r)?
+        s.reading.push(move cursor)
+    } else {
+        let rows = move r.rows
+        for row in move rows { pragma_output(op, move row.vals, labels && row.ord == 0, mut out)? }
+    }
+}

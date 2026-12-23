@@ -1,0 +1,624 @@
+namespace bsqlite
+
+/// Results which must outlive a cursor step have independent typed columns.
+/// Direction, collation and NULL placement live once in the bound ORDER BY.
+pub struct OutRow {
+    pub vals: Vec<OwnedVal>,
+    pub keys: Vec<OwnedVal>,
+    pub ord: u64,
+    pub bytes: u64,
+}
+
+/// Per-row runtime error deferred for an unordered correlated scalar subquery.
+@derive(Copy)
+priv struct RowErr {
+    priv ord: u64,
+    priv err: Error,
+    priv skippable: bool,
+}
+
+/// Per-key runtime error that poisons an ordered or grouped correlation key.
+priv struct KeyErr {
+    priv key: OwnedVal,
+    priv err: Error,
+}
+
+priv struct Results {
+    priv rows: Vec<OutRow>,
+    priv row_errs: Vec<RowErr> = [],
+    priv poison_errs: Vec<KeyErr> = [],
+    priv distinct: std.SecureMap<Vec<u8>, u8>,
+    priv cap: u64,
+    priv retained: u64 = 0,
+    priv skipped: u64 = 0,
+    priv peak: u64 = 0,
+    priv key_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv alias_ready: u8 = 0,
+    priv alias_all: bool = false,
+    priv order_aliases: Vec<i64> = [],
+    priv order_colls: Vec<Collation> = [],
+    priv col_mult: Vec<u64> = [],
+    priv win: WinBuf,
+}
+
+@derive(Copy)
+priv struct IntSortSlot {
+    priv sort_key: u64,
+    priv ord: u64,
+    priv idx: u32,
+    priv null_rank: u8,
+}
+
+priv const MAX_RETAINED: u64 = 134_217_728
+
+priv const KEY_NULL: u8 = 0
+priv const KEY_INT: u8 = 1
+priv const KEY_REAL: u8 = 2
+priv const KEY_TEXT: u8 = 3
+priv const KEY_BLOB: u8 = 4
+
+@derive(Copy, Eq)
+priv enum NullPair { Neither, Left, Right, Both }
+
+@inline
+priv fn charge(mut bytes: u64, n: u64) fails { Error } {
+    if n > MAX_RETAINED - bytes { fail Error.ResourceLimit }
+    bytes += n
+}
+
+@inline
+priv fn null_rank_of(nulls: NullPlacement, desc: bool) -> u8 {
+    match nulls { .First => 0u8, .Last => 2u8, .Native => if desc { 2u8 } else { 0u8 } }
+}
+
+@inline
+priv fn apply_dir(desc: bool, ord: Ordering) -> Ordering {
+    if desc { flip_ord(ord) } else { ord }
+}
+
+@inline
+priv fn order_nulls(nulls: NullPlacement, desc: bool, pair: NullPair) -> Option<Ordering> {
+    match pair {
+        .Neither => .None,
+        .Both => .Some(.Equal),
+        .Left => .Some(if null_rank_of(nulls, desc) == 0u8 { .Less } else { .Greater }),
+        .Right => .Some(if null_rank_of(nulls, desc) == 0u8 { .Greater } else { .Less }),
+    }
+}
+
+@inline
+priv fn owned_is_null(v: OwnedVal) -> bool {
+    match v { .Null => true, .Real(f) => std.f64.is_nan(f), _ => false }
+}
+
+@inline
+priv fn val_is_null(v: Val) -> bool {
+    match v { .Null => true, .Real(f) => std.f64.is_nan(f), _ => false }
+}
+
+/// Bucket rank in `0..=4` preserving NULL placement, SQLite storage-class order
+/// (`INT/REAL < TEXT < BLOB`), and `DESC` inversion of non-NULL classes.
+@inline
+priv fn class_rank_of(tag: u8, nulls: NullPlacement, desc: bool) -> u8 {
+    if tag == KEY_NULL { return if null_rank_of(nulls, desc) == 0u8 { 0u8 } else { 4u8 } }
+    if tag == KEY_TEXT { return 2u8 }
+    if tag == KEY_BLOB { return if desc { 1u8 } else { 3u8 } }
+    if desc { 3u8 } else { 1u8 }
+}
+
+@inline
+priv fn key_class(tag: u8) -> u8 {
+    if tag == KEY_TEXT { 2u8 } else if tag == KEY_BLOB { 3u8 } else { 1u8 }
+}
+
+/// Monotonic IEEE-754 order key for non-NaN `f64` with `-0.0` canonicalized to
+/// `+0.0`. Because `i64.to_f64()` is monotonically non-decreasing, different keys
+/// strictly decide both `INT` and `REAL` pairs; equal keys fall through to exact
+/// integer and `cmp_int_real` comparison.
+@inline
+priv fn encode_f64_order(f: f64) -> u64 {
+    let x = if f == 0.0 { 0.0 } else { f }
+    let bits = x.to_bits()
+    if (bits >> 63) != 0 { bits ^ std.u64.MAX } else { bits ^ 0x8000_0000_0000_0000 }
+}
+
+@inline
+@overflow(wrap)
+priv fn has_zero_byte(w: u64) -> bool {
+    ((w - 0x0101_0101_0101_0101u64) & (w ^ std.u64.MAX) & 0x8080_8080_8080_8080u64) != 0u64
+}
+
+/// Whether any of the 5 bytes packed in the low 40 bits of `c` is zero.
+@inline
+priv fn chunk40_has_zero(c: u64) -> bool {
+    has_zero_byte((c << 24) | 0x00ff_ffffu64)
+}
+
+/// Fold ASCII `A..Z` to `a..z` across eight bytes without altering non-ASCII bytes.
+@inline
+@overflow(wrap)
+priv fn fold_ascii_u64(w: u64) -> u64 {
+    let high = w & 0x8080_8080_8080_8080u64
+    let lo7 = w & 0x7f7f_7f7f_7f7f_7f7fu64
+    let ge_a = (lo7 + 0x3f3f_3f3f_3f3f_3f3fu64) & 0x8080_8080_8080_8080u64
+    let gt_z = (lo7 + 0x2525_2525_2525_2525u64) & 0x8080_8080_8080_8080u64
+    w | ((ge_a & (gt_z ^ std.u64.MAX) & (high ^ std.u64.MAX)) >> 2)
+}
+
+/// Big-endian 8-byte prefix of `b[0..n]`, zero-padded on the right.
+@inline
+priv fn bytes_prefix_be(b: [u8], n: u64) -> u64 {
+    if n >= 8 { return std.bytes.load_u64_be(b, 0) }
+    let out = 0u64
+    for i in 0..n { out |= b[i].to_u64() << ((7 - i) * 8) }
+    out
+}
+
+/// Collation-normalized 8-byte prefix and tie-break length of TEXT bytes.
+/// `RTRIM` trims trailing ASCII spaces; `NOCASE` stops at the first NUL while
+/// retaining the full byte length for the tie-break.
+@inline
+priv fn text_prefix_be(b: [u8], coll: Collation) -> (u64, u64) {
+    if coll is .RTrim {
+        let n = rtrim_len(b)
+        return (bytes_prefix_be(b, n), n)
+    }
+    if coll is .NoCase {
+        if b.len >= 8 {
+            let raw = std.bytes.load_u64_be(b, 0)
+            if !has_zero_byte(raw) { return (fold_ascii_u64(raw), b.len) }
+        }
+        let n = std.num.min(b.len, 8)
+        let out = 0u64
+        for i in 0..n {
+            let c = b[i]
+            if c == 0 { break }
+            out |= std.text.ascii_lower(c).to_u64() << ((7 - i) * 8)
+        }
+        return (out, b.len)
+    }
+    (bytes_prefix_be(b, b.len), b.len)
+}
+
+/// Normalized 5-byte big-endian chunk starting at `depth` (in the low 40 bits),
+/// zero-padded on the right, together with the effective byte length.
+/// For `NOCASE`, callers guarantee no byte in `0..depth` was NUL.
+@inline
+priv fn bytes_chunk40(b: [u8], coll: Collation, depth: u64) -> (u64, u64) {
+    let eff = if coll is .RTrim { rtrim_len(b) } else { b.len }
+    if eff <= depth { return (0u64, eff) }
+    let rem = eff - depth
+    if coll is .NoCase {
+        if b.len - depth >= 8 {
+            let raw = std.bytes.load_u64_be(b, depth) & 0xffff_ffff_ff00_0000u64
+            let masked = raw | 0x00ff_ffffu64
+            if !has_zero_byte(masked) { return (fold_ascii_u64(raw) >> 24, eff) }
+        }
+        let take = std.num.min(rem, 5)
+        let out = 0u64
+        for i in 0..take {
+            let c = b[depth + i]
+            if c == 0 { break }
+            out |= std.text.ascii_lower(c).to_u64() << ((4 - i) * 8)
+        }
+        return (out, eff)
+    }
+    if rem >= 8 { return (std.bytes.load_u64_be(b, depth) >> 24, eff) }
+    let take = std.num.min(rem, 5)
+    let out = 0u64
+    for i in 0..take { out |= b[depth + i].to_u64() << ((4 - i) * 8) }
+    (out, eff)
+}
+
+/// Unsigned byte comparison when `a.len > 8`, `b.len > 8`, and `a[0..8] == b[0..8]`.
+@inline
+priv fn bytes_cmp_after8(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min(a.len, b.len)
+    if n <= 16 {
+        let ta = std.bytes.load_u64_be(a, n - 8)
+        let tb = std.bytes.load_u64_be(b, n - 8)
+        if ta != tb { return if ta < tb { .Less } else { .Greater } }
+        return a.len.cmp(b.len)
+    }
+    let xa = std.bytes.load_u64_be(a, 8)
+    let xb = std.bytes.load_u64_be(b, 8)
+    if xa != xb { return if xa < xb { .Less } else { .Greater } }
+    if n <= 24 {
+        let ta = std.bytes.load_u64_be(a, n - 8)
+        let tb = std.bytes.load_u64_be(b, n - 8)
+        if ta != tb { return if ta < tb { .Less } else { .Greater } }
+        return a.len.cmp(b.len)
+    }
+    let ya = std.bytes.load_u64_be(a, 16)
+    let yb = std.bytes.load_u64_be(b, 16)
+    if ya != yb { return if ya < yb { .Less } else { .Greater } }
+    if n <= 32 {
+        let ta = std.bytes.load_u64_be(a, n - 8)
+        let tb = std.bytes.load_u64_be(b, n - 8)
+        if ta != tb { return if ta < tb { .Less } else { .Greater } }
+        return a.len.cmp(b.len)
+    }
+    std.bytes.cmp(a[24..a.len], b[24..b.len])
+}
+
+/// `NOCASE` comparison starting at `start`, assuming bytes `0..start` of both
+/// slices are already known to be NUL-free and equal after ASCII folding.
+@inline
+@overflow(wrap)
+priv fn compare_nocase_from(a: [u8], b: [u8], start: u64) -> Ordering {
+    let n = std.num.min(a.len, b.len)
+    if start < n {
+        let off = start
+        while n - off >= 8 {
+            let xa = std.bytes.load_u64_be(a, off)
+            let xb = std.bytes.load_u64_be(b, off)
+            if has_zero_byte(xa) || has_zero_byte(xb) { break }
+            let fa = fold_ascii_u64(xa)
+            let fb = fold_ascii_u64(xb)
+            if fa != fb { return if fa < fb { .Less } else { .Greater } }
+            off += 8
+        }
+        for i in off..n {
+            let x = std.text.ascii_lower(a[i])
+            let y = std.text.ascii_lower(b[i])
+            if x != y { return x.cmp(y) }
+            if x == 0 { break }
+        }
+    }
+    a.len.cmp(b.len)
+}
+
+/// `NOCASE` comparison when bytes `0..8` of both slices are already known to be
+/// NUL-free and equal after ASCII folding.
+priv fn compare_nocase_from8(a: [u8], b: [u8]) -> Ordering {
+    compare_nocase_from(a, b, 8)
+}
+
+@inline
+priv fn compare_text_fast(a: [u8], b: [u8], coll: Collation, pa: u64, pb: u64) -> Ordering {
+    if pa != pb { return if pa < pb { .Less } else { .Greater } }
+    if coll is .RTrim {
+        let na = rtrim_len(a)
+        let nb = rtrim_len(b)
+        if na <= 8 && nb <= 8 { return na.cmp(nb) }
+        if na <= 8 { return .Less }
+        if nb <= 8 { return .Greater }
+        return bytes_cmp_after8(a[0..na], b[0..nb])
+    }
+    if coll is .NoCase {
+        if has_zero_byte(pa) { return a.len.cmp(b.len) }
+        return compare_nocase_from8(a, b)
+    }
+    if a.len <= 8 && b.len <= 8 { return a.len.cmp(b.len) }
+    if a.len <= 8 { return .Less }
+    if b.len <= 8 { return .Greater }
+    bytes_cmp_after8(a, b)
+}
+
+priv fn compare_text_slice(a: [u8], b: [u8], coll: Collation) -> Ordering {
+    if coll is .RTrim { return std.bytes.cmp(a[0..rtrim_len(a)], b[0..rtrim_len(b)]) }
+    if coll is .NoCase { return compare_nocase_from(a, b, 0) }
+    std.bytes.cmp(a, b)
+}
+
+priv fn compare_num_tags(ta: u8, wa: u64, tb: u8, wb: u64) -> Ordering {
+    if ta == KEY_INT {
+        if tb == KEY_INT { return wa.to_i64().cmp(wb.to_i64()) }
+        return cmp_int_real(wa.to_i64(), std.f64.from_bits(wb)) ?? .Equal
+    }
+    let rx = std.f64.from_bits(wa)
+    if tb == KEY_INT {
+        return match cmp_int_real(wb.to_i64(), rx) {
+            .Some(o) => flip_ord(o),
+            .None => .Equal,
+        }
+    }
+    let ry = std.f64.from_bits(wb)
+    if rx < ry { .Less } else if rx > ry { .Greater } else { .Equal }
+}
+
+/// Compare two non-NULL, non-NaN `OwnedVal`s whose raw 8-byte prefixes are `pa` and `pb`.
+priv fn compare_owned_with_prefix(a: OwnedVal, b: OwnedVal, coll: Collation, pa: u64, pb: u64) -> Ordering {
+    if a is .Text(sa) && b is .Text(sb) { return compare_text_fast(sa.view_of(), sb.view_of(), coll, pa, pb) }
+    if a is .Blob(ba) && b is .Blob(bb) { return compare_text_fast(ba.view_of(), bb.view_of(), .Binary, pa, pb) }
+    if a is .Int(xi) {
+        if b is .Int(yi) { return xi.cmp(yi) }
+        if b is .Real(ry) { return cmp_int_real(xi, ry) ?? .Equal }
+    } else if a is .Real(rx) {
+        if b is .Int(yi) {
+            return match cmp_int_real(yi, rx) {
+                .Some(o) => flip_ord(o),
+                .None => .Equal,
+            }
+        }
+        if b is .Real(ry) { return if rx < ry { .Less } else if rx > ry { .Greater } else { .Equal } }
+    }
+    compare_owned(a, b, coll)
+}
+
+priv fn compare_owned_term(nulls: NullPlacement, desc: bool, coll: Collation, x: OwnedVal, y: OwnedVal) -> Ordering {
+    if x is .Int(xi) && y is .Int(yi) { return apply_dir(desc, xi.cmp(yi)) }
+    if order_nulls(nulls, desc, if owned_is_null(x) { if owned_is_null(y) { .Both } else { .Left } } else if owned_is_null(y) { .Right } else { .Neither }) is .Some(ord) { return ord }
+    if x is .Text(sa) && y is .Text(sb) {
+        return apply_dir(desc, compare_text_slice(sa.view_of(), sb.view_of(), coll))
+    }
+    if x is .Blob(ba) && y is .Blob(bb) {
+        return apply_dir(desc, std.bytes.cmp(ba.view_of(), bb.view_of()))
+    }
+    apply_dir(desc, compare_owned(x, y, coll))
+}
+
+/// Whether `q.order[order_idx]` evaluates the exact same deterministic stored,
+/// rowid, or aggregate reference as projected column `j`.
+priv fn order_alias_col(q: Query, order_idx: u64) -> Option<u64> {
+    let target = gs_target(q, q.order[order_idx].expr)
+    let kind = q.exprs[target.raw].kind
+    match kind {
+        .Col(ci) => {
+            for j in 0..q.cols.len() {
+                if q.exprs[gs_target(q, q.cols[j].expr).raw].kind is .Col(cj) && cj == ci { return .Some(j) }
+            }
+            .None
+        }
+        .Rowid => {
+            for j in 0..q.cols.len() {
+                if q.exprs[gs_target(q, q.cols[j].expr).raw].kind is .Rowid { return .Some(j) }
+            }
+            .None
+        }
+        .Agg(ai) => {
+            for j in 0..q.cols.len() {
+                if q.exprs[gs_target(q, q.cols[j].expr).raw].kind is .Agg(aj) && aj == ai { return .Some(j) }
+            }
+            .None
+        }
+        .Win(wi) => {
+            for j in 0..q.cols.len() {
+                if q.exprs[gs_target(q, q.cols[j].expr).raw].kind is .Win(wj) && wj == wi { return .Some(j) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn resolve_order_terms(q: Query, mut aliases: Vec<i64>, mut colls: Vec<Collation>) {
+    let n = q.order.len()
+    aliases.clear()
+    colls.clear()
+    if n == 0 { return }
+    aliases.reserve(n)
+    colls.reserve(n)
+    for i in 0..n {
+        colls.push(expr_coll(q, q.order[i].expr))
+        aliases.push(match order_alias_col(q, i) { .Some(j) => j.to_i64(), .None => -1 })
+    }
+}
+
+/// Resolve each ORDER BY term's projected-column alias, collation, and per-column
+/// charge multiplicity once per result set (re-resolving multi-row VALUES).
+priv fn ensure_order_aliases(q: Query, t: TableRef, mut r: Results) {
+    if r.alias_ready != 0 && q.value_rows.len() <= 1 { return }
+    resolve_order_terms(q, mut r.order_aliases, mut r.order_colls)
+    r.col_mult.clear()
+    let n = q.order.len()
+    if n == 0 {
+        r.alias_all = false
+        r.alias_ready = if q.value_rows.len() > 1 { 0 } else { 1 }
+        return
+    }
+    let all = true
+    for i in 0..n {
+        if r.order_aliases[i] < 0 {
+            all = false
+        } else {
+            let kind = q.exprs[gs_target(q, q.order[i].expr).raw].kind
+            if kind is .Col(ci) && ci != ROWID_COL && ci.to_u64() < t.cols.len &&
+               (t.cols[ci].generated_virtual || t.cols[ci].dflt is .Unsupported) {
+                all = false
+            }
+        }
+    }
+    if all {
+        r.col_mult.reserve(q.cols.len())
+        for _ in 0..q.cols.len() { r.col_mult.push(1u64) }
+        for i in 0..n { r.col_mult[r.order_aliases[i].to_u64()] += 1 }
+    }
+    r.alias_all = all
+    r.alias_ready = if q.value_rows.len() > 1 { 0 } else { 1 }
+}
+
+priv fn compare_out_term_at(o: OrderKey, coll: Collation, a: OutRow, b: OutRow, i: u64, alias: i64) -> Ordering {
+    let ak = a.keys.len() > 0
+    let bk = b.keys.len() > 0
+    if ak && bk { return compare_owned_term(o.nulls, o.desc, coll, a.keys[i], b.keys[i]) }
+    if alias < 0 {
+        if ak { return compare_owned_term(o.nulls, o.desc, coll, a.keys[i], OwnedVal.Null) }
+        if bk { return compare_owned_term(o.nulls, o.desc, coll, OwnedVal.Null, b.keys[i]) }
+        return .Equal
+    }
+    let j = alias.to_u64()
+    if !ak && !bk { return compare_owned_term(o.nulls, o.desc, coll, a.vals[j], b.vals[j]) }
+    if ak { compare_owned_term(o.nulls, o.desc, coll, a.keys[i], b.vals[j]) }
+    else { compare_owned_term(o.nulls, o.desc, coll, a.vals[j], b.keys[i]) }
+}
+
+priv fn compare_out_prefix_0(o: OrderKey, coll: Collation, a: OutRow, b: OutRow, alias0: i64, pa: u64, pb: u64) -> Ordering {
+    let ak = a.keys.len() > 0
+    let bk = b.keys.len() > 0
+    if ak && bk { return apply_dir(o.desc, compare_owned_with_prefix(a.keys[0], b.keys[0], coll, pa, pb)) }
+    if alias0 < 0 { return .Equal }
+    let j = alias0.to_u64()
+    if !ak && !bk { return apply_dir(o.desc, compare_owned_with_prefix(a.vals[j], b.vals[j], coll, pa, pb)) }
+    if ak { apply_dir(o.desc, compare_owned_with_prefix(a.keys[0], b.vals[j], coll, pa, pb)) }
+    else { apply_dir(o.desc, compare_owned_with_prefix(a.vals[j], b.keys[0], coll, pa, pb)) }
+}
+
+@inline
+priv fn row_int_key0(r: OutRow, alias0: i64) -> Option<Option<i64>> {
+    if r.keys.len() > 0 {
+        return match r.keys[0] { .Int(k) => .Some(.Some(k)), .Null => .Some(.None), _ => .None }
+    }
+    if alias0 >= 0 {
+        return match r.vals[alias0.to_u64()] { .Int(k) => .Some(.Some(k)), .Null => .Some(.None), _ => .None }
+    }
+    .Some(.None)
+}
+
+@inline
+priv fn row_owned_slot0(o: OrderKey, coll: Collation, r: OutRow, alias0: i64, i: u64) -> IntSortSlot {
+    if r.keys.len() > 0 { return owned_slot(o, coll, r.keys[0], r.ord, i) }
+    if alias0 >= 0 { return owned_slot(o, coll, r.vals[alias0.to_u64()], r.ord, i) }
+    owned_slot(o, coll, OwnedVal.Null, r.ord, i)
+}
+
+@inline
+priv fn row_chunk40_0(r: OutRow, alias0: i64, coll: Collation, depth: u64) -> (u64, u64) {
+    if r.keys.len() > 0 { return owned_chunk40(r.keys[0], coll, depth) }
+    if alias0 >= 0 { return owned_chunk40(r.vals[alias0.to_u64()], coll, depth) }
+    (0u64, 0u64)
+}
+
+@inline
+priv fn owned_chunk40(v: OwnedVal, coll: Collation, depth: u64) -> (u64, u64) {
+    match v {
+        .Text(s) => bytes_chunk40(s.view_of(), coll, depth),
+        .Blob(b) => bytes_chunk40(b.view_of(), .Binary, depth),
+        _ => (0u64, 0u64),
+    }
+}
+
+priv fn order_cmp_cached(order: [OrderKey], aliases: [i64], colls: [Collation], a: OutRow, b: OutRow) -> Ordering {
+    for i in 0..order.len {
+        let ord: Ordering = compare_out_term_at(order[i], colls[i], a, b, i, aliases[i])
+        if !(ord is .Equal) { return ord }
+    }
+    a.ord.cmp(b.ord)
+}
+
+priv fn order_cmp(q: Query, a: OutRow, b: OutRow) -> Ordering {
+    for i in 0..q.order.len() {
+        let o: OrderKey = q.order[i]
+        let alias: i64 = if a.keys.len() > 0 && b.keys.len() > 0 { -1 }
+                         else { match order_alias_col(q, i) { .Some(j) => j.to_i64(), .None => -1 } }
+        let ord: Ordering = compare_out_term_at(o, expr_coll(q, o.expr), a, b, i, alias)
+        if !(ord is .Equal) { return ord }
+    }
+    a.ord.cmp(b.ord)
+}
+
+@inline
+priv fn int_slot_cmp(a: IntSortSlot, b: IntSortSlot) -> Ordering {
+    if a.null_rank != b.null_rank { return a.null_rank.cmp(b.null_rank) }
+    if a.sort_key != b.sort_key { return a.sort_key.cmp(b.sort_key) }
+    if a.ord != b.ord { return a.ord.cmp(b.ord) }
+    a.idx.cmp(b.idx)
+}
+
+@inline
+priv fn encode_int_sort_key(k: i64, desc: bool) -> u64 {
+    let u: u64 = k.to_u64() ^ 0x8000_0000_0000_0000
+    if desc { u ^ std.u64.MAX } else { u }
+}
+
+/// The slot of row `i` under `o` whose integer key is `key`, `.None` for NULL.
+@inline
+priv fn int_slot(o: OrderKey, key: Option<i64>, ord: u64, i: u64) -> IntSortSlot {
+    let .Some(k) = key else {
+        return IntSortSlot { sort_key: 0, ord, idx: i.to_u32(), null_rank: null_rank_of(o.nulls, o.desc) }
+    }
+    IntSortSlot { sort_key: encode_int_sort_key(k, o.desc), ord, idx: i.to_u32(), null_rank: 1u8 }
+}
+
+@inline
+priv fn owned_slot(o: OrderKey, coll: Collation, v: OwnedVal, ord: u64, i: u64) -> IntSortSlot {
+    let (tag, prefix): (u8, u64) = match v {
+        .Null => (KEY_NULL, 0u64),
+        .Int(k) => (KEY_INT, encode_f64_order(k.to_f64())),
+        .Real(f) => if std.f64.is_nan(f) { (KEY_NULL, 0u64) } else { (KEY_REAL, encode_f64_order(f)) },
+        .Text(s) => (KEY_TEXT, text_prefix_be(s.view_of(), coll).0),
+        .Blob(b) => (KEY_BLOB, bytes_prefix_be(b.view_of(), b.len())),
+    }
+    let rank = class_rank_of(tag, o.nulls, o.desc)
+    let sort_key = if o.desc && tag != KEY_NULL { prefix ^ std.u64.MAX } else { prefix }
+    IntSortSlot { sort_key, ord, idx: i.to_u32(), null_rank: rank }
+}
+
+/// Row indexes take the low bits of a packed slot; its rank and key the rest.
+priv const PACK_IDX_BITS: u64 = 20
+priv const PACK_IDX_MASK: u64 = (1u64 << PACK_IDX_BITS) - 1
+priv const PACK_RANK_SHIFT: u64 = 61
+priv const PACK_KEY_SHIFT: u64 = 23
+priv const CHUNK40_MASK: u64 = 0x00ff_ffff_ffffu64
+priv const MSD_RADIX_MIN: u64 = 64
+priv const MSD_MAX_DEPTH: u64 = 40
+priv const MSD_STACK_CAP: u64 = 128
+priv const RUN_INSERT_MAX: u64 = 48
+
+/// Stably sort `slots` by key and ordinal, leaving each sorted position's
+/// original row index in `.idx` (other fields are not rewritten on the packed
+/// radix path). Returns false when `slots` was already in sorted order.
+priv fn sort_slots(mut slots: Vec<IntSortSlot>) -> bool {
+    let n = slots.len()
+    let top = (1u64 << (64 - PACK_IDX_BITS)) - 1
+    let lo = std.u64.MAX
+    let hi = 0u64
+    let sorted = true
+    let packable = n <= 1u64 << PACK_IDX_BITS
+    for i in 0..n {
+        let s = slots[i]
+        if s.null_rank == 1 { lo = std.num.min(lo, s.sort_key); hi = std.num.max(hi, s.sort_key) }
+        if i > 0 && int_slot_cmp(s, slots[i - 1]) is .Less { sorted = false }
+        if i > 0 && s.ord < slots[i - 1].ord { packable = false }
+    }
+    if sorted { return false }
+    if packable && (lo > hi || hi - lo < top - 1) {
+        // NULLs take the packed key's two ends, integers the range between.
+        let packed: Vec<u64> = Vec.with_capacity(n)
+        for s in slots {
+            let key = if s.null_rank == 0 { 0 } else if s.null_rank == 2 { top } else { s.sort_key - lo + 1 }
+            packed.push((key << PACK_IDX_BITS) | s.idx.to_u64())
+        }
+        packed.sort_u64()
+        for i in 0..n { slots[i].idx = (packed[i] & PACK_IDX_MASK).to_u32() }
+    } else {
+        slots.sort_unstable_by(|a: IntSortSlot, b: IntSortSlot| -> Ordering { int_slot_cmp(a, b) })
+    }
+    true
+}
+
+/// Pack `(null_rank, top41(sort_key), row_idx)` into `u64`s and radix-sort when
+/// at least two buckets differ. Callers then refine equal-bucket runs `lo..hi`.
+priv fn pack_radix_slots(slots: [IntSortSlot]) -> Vec<u64> {
+    let n = slots.len
+    let packed: Vec<u64> = Vec.with_capacity(n)
+    let lo_b = std.u64.MAX
+    let hi_b = 0u64
+    for i in 0..n {
+        let s = slots[i]
+        let bucket = (s.null_rank.to_u64() << (PACK_RANK_SHIFT - PACK_IDX_BITS)) | (s.sort_key >> PACK_KEY_SHIFT)
+        if bucket < lo_b { lo_b = bucket }
+        if bucket > hi_b { hi_b = bucket }
+        packed.push((bucket << PACK_IDX_BITS) | i)
+    }
+    if lo_b != hi_b { packed.sort_u64() }
+    packed
+}
+
+@inline
+priv fn next_packed_run(packed: [u64], lo: u64, limit: u64) -> u64 {
+    let bucket = packed[lo] >> PACK_IDX_BITS
+    let hi = lo + 1
+    while hi < limit && (packed[hi] >> PACK_IDX_BITS) == bucket { hi += 1 }
+    hi
+}
+
+@inline
+priv fn scatter_packed_slots(packed: [u64], mut slots: Vec<IntSortSlot>) {
+    for i in 0..packed.len { slots[i].idx = (packed[i] & PACK_IDX_MASK).to_u32() }
+}
+
+@inline
+priv fn rank_is_bytes(rank: u64, desc: bool) -> bool {
+    rank == 2 || rank == (if desc { 1u64 } else { 3u64 })
+}

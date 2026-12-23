@@ -1,0 +1,849 @@
+/// `bsqlite` subquery row-value test helpers, affinity comparison, and `eval_row_set`.
+namespace bsqlite
+
+priv fn child_has_outer_truth_ref(parent: Query, probe: ExprId, child: Query, s: Schema, mut env: Scope) -> bool fails { Error } {
+    let has_alias_scope: bool = probe.raw.to_u64() >= parent.projected && !parent.exprs[probe.raw].no_alias && parent.cols.len() > 0
+    if parent.sources.len() == 0 && !has_alias_scope { return false }
+    let simple_single: bool = child.sources.len() <= 1 && child.arms.len() == 0 &&
+        child.ctes.len() == 0 && child.value_rows.len() == 0
+    let has_derived: bool = child.sources.len() == 1 && child.sources[0].sql.len > 0
+    let has_cte_src: bool = child.sources.len() == 1 && !child.sources[0].in_main &&
+        child.sources[0].sql.len == 0 && lookup_cte(env, child.sources[0].name) is .Some
+    if simple_single && !has_derived && !has_cte_src && child.subqueries.len() == 0 {
+        return false
+    }
+    let p_true: bool = parent_has_column(parent, "true", s, env) || parent_has_alias(parent, probe, "true")
+    let p_false: bool = parent_has_column(parent, "false", s, env) || parent_has_alias(parent, probe, "false")
+    let mask: OuterTruthCols = if p_true && p_false { .Both }
+        else if p_true { .TrueOnly }
+        else if p_false { .FalseOnly }
+        else { return false }
+    query_uses_outer_truth(child, s, mut env, [], mask, 0, simple_single)?
+}
+
+/// Report `true` when `child` contains a reference that cannot resolve in either
+/// `child` or `parent`, so `NotFound` is not masked as `Unsupported`.
+priv fn child_has_bad_ref(parent: Query, child: Query, s: Schema, env: Scope) -> bool {
+    for i in 0..child.exprs.len() {
+        let node: ExprNode = child.exprs[i]
+        let .Name(span) = node.kind else { continue }
+        let name: str = span_str(child.lits.view_of(), span)
+        if node.qualifier is .Some(qs) {
+            let qname: str = span_str(child.lits.view_of(), qs)
+            let in_child: bool = for cs in child.sources {
+                if qualifier_matches(cs, qname) { break true }
+            } else { false }
+            if in_child { continue }
+            let matched_parent: bool = for ps in parent.sources {
+                if !qualifier_matches(ps, qname) { continue }
+                if is_base_table_source(ps, env) {
+                    if s.table_index(ps.name) is .Some(pi) && !table_has_col_or_rowid(s.tables[pi], name) {
+                        continue
+                    }
+                }
+                break true
+            } else { false }
+            if !matched_parent && !(env.outer is .Some(o) && !(o.require_qualifier && node.in_main) && name_eq(o.name, qname) && outer_has_name(o, name)) {
+                return true
+            }
+        } else if child.sources.len() == 0 && child.arms.len() == 0 {
+            if i >= child.projected && !node.no_alias && !node.in_main && find_select_alias(child.cols.view_of(), name) is .Some { continue }
+            if parent_has_column(parent, name, s, env) { continue }
+            if !node.in_main && (node.hint & EXPR_HINT_QUOTED) == 0 && is_truth_name(name) { continue }
+            return true
+        }
+    }
+    false
+}
+
+priv fn lift_projection(mut p: Pager, mut q: Query, probe: ExprId, mut child: Query, s: Schema,
+                   mut env: Scope, depth: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if sub_is_row(q, probe) {
+        if has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? { fail Error.Unsupported }
+        return false
+    }
+    let has_alias_scope: bool = probe.raw.to_u64() >= q.projected && !q.exprs[probe.raw].no_alias && q.cols.len() > 0
+    if (q.sources.len() == 0 && !has_alias_scope) || child.cols.len() != 1 || child.sources.len() > 1 ||
+        child.arms.len() > 0 || child.value_rows.len() > 0 || child.order.len() > 0 ||
+        child.group_by.len() > 0 || child.having is .Some || child.agg_args.len() > 0 || has_win_syntax(child) || child.ctes.len() > 0 {
+        if has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? { fail Error.Unsupported }
+        return false
+    }
+    let e: ExprId = child.cols[0].expr
+    let node: ExprNode = child.exprs[e.raw]
+    let .Name(span) = node.kind else {
+        if has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? { fail Error.Unsupported }
+        return false
+    }
+    if node.collate is .Some {
+        if has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? { fail Error.Unsupported }
+        return false
+    }
+    let name: str = span_str(child.lits.view_of(), span)
+    let in_parent_unq: bool = parent_has_column(q, name, s, env) || parent_has_alias(q, probe, name)
+    let unquoted_truth: bool = node.qualifier is .None && !node.in_main && (node.hint & EXPR_HINT_QUOTED) == 0 && is_truth_name(name)
+    if child.sources.len() == 1 {
+        let saved_main: bool = child.sources[0].is_main_table
+        let .Some((table_idx, derived_cols, dm)) = inspect_single_source(mut p, s, mut env, child.sources[0], depth) else { return false }
+        child.sources[0].is_main_table = dm
+        let is_local: bool = resolve_single_source_col(child, s, table_idx, derived_cols.view_of(), name, node.qualifier, node.in_main)?
+        let qual_local: bool = node.qualifier is .Some && in_scope(child, 0, node.qualifier, node.in_main)
+        child.sources[0].is_main_table = saved_main
+        let is_truth_lit: bool = !is_local && unquoted_truth && !in_parent_unq
+        if is_local || is_truth_lit {
+            if has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? { fail Error.Unsupported }
+            return false
+        }
+        if qual_local {
+            if has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? { fail Error.Unsupported }
+            return false
+        }
+    } else if unquoted_truth && !in_parent_unq {
+        if has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? { fail Error.Unsupported }
+        return false
+    }
+    let has_lifted_alias: bool = child.cols[0].alias is .Some
+    let lifted_alias: Option<str> = match child.cols[0].alias {
+        .Some(al) => .Some(al.clone()),
+        .None => .None,
+    }
+    if env.outer is .Some(o) && o.require_qualifier && node.qualifier is .Some(qs) && !node.in_main &&
+        name_eq(o.name, span_str(child.lits.view_of(), qs)) && outer_has_name(o, name) {
+        let shadowed: bool = for psrc in q.sources { if qualifier_matches(psrc, o.name) { break true } } else { false }
+        if shadowed {
+            if has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? { fail Error.Unsupported }
+            return false
+        }
+    }
+    let col: StrSpan = intern(mut q, name)
+    q.exprs[probe.raw].kind = ExprKind.Name(col)
+    q.exprs[probe.raw].in_main = node.in_main
+    q.exprs[probe.raw].hint = node.hint & EXPR_HINT_QUOTED
+    lift_sites(mut q, probe, child, e)
+    if node.qualifier is .Some(src) {
+        let qualifier: StrSpan = intern(mut q, span_str(child.lits.view_of(), src))
+        q.exprs[probe.raw].qualifier = .Some(qualifier)
+    }
+    child.exprs[e.raw].kind = ExprKind.Lit(Val.Int(1))
+    child.exprs[e.raw].qualifier = .None
+    let valid_ref: bool = match node.qualifier {
+        .Some(qs) => {
+            let qname: str = span_str(child.lits.view_of(), qs)
+            let ok: bool = for psrc in q.sources { if qualifier_matches(psrc, qname) { break true } } else { false }
+            ok || (env.outer is .Some(o) && !(o.require_qualifier && node.in_main) && name_eq(o.name, qname) && outer_has_name(o, name))
+        }
+        .None => true,
+    }
+    if valid_ref &&
+        (has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, lifted_alias)? ||
+         (has_lifted_alias && child.subqueries.len() > 0)) {
+        fail Error.Unsupported
+    }
+    true
+}
+
+priv fn outer_result(kind: SubqueryKind, probe: ExprId, present: bool) -> ExprKind {
+    match kind {
+        .Exists => ExprKind.Lit(truth_int(present)),
+        .ScalarValue => if present { ExprKind.Alias(probe) } else { ExprKind.Lit(Val.Null) },
+        .Membership(e, negated) => {
+            if !present { return ExprKind.Lit(truth_int(negated)) }
+            let op: u8 = if negated { CMP_NE } else { CMP_EQ }
+            ExprKind.Bin(ExprBin { lhs: e, rhs: probe, op })
+        }
+    }
+}
+
+/// Number of `Query.args` slots starting at `set.probe_first` referenced by `kind`.
+priv fn row_test_args(set: Membership, kind: TestKind) -> u64 {
+    let w: u64 = set.width.to_u64()
+    match kind {
+        .RowListCmp(_) => w * 2,
+        .RowListBetween(_) => w * 3,
+        .RowListIn(_, rows) => w * (1 + rows.to_u64()),
+        .RowCase(arms) => w + arms.to_u64() * (w + 1) + 1,
+        .RowSubCmp(_, _) | .RowSubIn(_) | .RowScalar(_, _, _) => w,
+        .RowSubBetween(_) => w * 2,
+        .RowSubCase(arms) => arms.to_u64() * (w + 1) + 1,
+        _ => 0,
+    }
+}
+
+priv fn apply_expr_collate(mut f: ExprFacts, c: ExprCollate) {
+    match c {
+        .None => ()
+        .Unspecified => { f.explicit = .None; f.ep_collate = true }
+        .Seq(seq) => { f.explicit = .Some(seq); f.ep_collate = true }
+    }
+}
+
+priv fn fact_explicit_coll(f: ExprFacts) -> ExprCollate {
+    if !f.ep_collate { return .None }
+    match f.explicit {
+        .Some(c) => .Seq(c),
+        .None => .Unspecified,
+    }
+}
+
+priv fn tuple_explicit_coll(facts: [ExprFacts], args: [ExprId], start: u64, w: u64) -> ExprCollate {
+    for j in 0..w {
+        if facts[args[start + j].raw].ep_collate {
+            let f0: ExprFacts = facts[args[start].raw]
+            if f0.explicit is .Some(c) { return .Seq(c) }
+            if f0.declared is .Some(c) { return .Seq(c) }
+            return .Unspecified
+        }
+    }
+    .None
+}
+
+/// SQLite's `sqlite3ExprCollSeq` for row-value expressions: a tuple carries
+/// `EP_Collate` whenever any element has `EP_Collate`, stopping the left-to-right
+/// scan and yielding element 0's collation (or `Unspecified` when element 0 has none,
+/// so compound set operations can still inherit a later arm's collation).
+priv fn row_test_explicit_coll(facts: [ExprFacts], args: [ExprId], kind: TestKind, base: u64, w: u64, n: u64) -> ExprCollate {
+    if w == 0 { return .None }
+    match kind {
+        .RowListCmp(_) => {
+            let c: ExprCollate = tuple_explicit_coll(facts, args, base, w)
+            if !(c is .None) { c } else { tuple_explicit_coll(facts, args, base + w, w) }
+        }
+        .RowListBetween(_) => {
+            let c1: ExprCollate = tuple_explicit_coll(facts, args, base, w)
+            if !(c1 is .None) { return c1 }
+            let c2: ExprCollate = tuple_explicit_coll(facts, args, base + w, w)
+            if !(c2 is .None) { c2 } else { tuple_explicit_coll(facts, args, base + w * 2, w) }
+        }
+        .RowSubBetween(_) => {
+            let c: ExprCollate = tuple_explicit_coll(facts, args, base, w)
+            if !(c is .None) { c } else { tuple_explicit_coll(facts, args, base + w, w) }
+        }
+        .RowListIn(_, rows) => if rows > 0 { tuple_explicit_coll(facts, args, base, w) } else { .None },
+        .RowSubCmp(_, _) | .RowSubIn(_) | .RowScalar(_, _, _) => tuple_explicit_coll(facts, args, base, w),
+        .RowCase(arms) => {
+            let c0: ExprCollate = tuple_explicit_coll(facts, args, base, w)
+            if !(c0 is .None) { return c0 }
+            for r in 0..arms.to_u64() {
+                let wb: u64 = base + w + r * (w + 1)
+                let cw: ExprCollate = tuple_explicit_coll(facts, args, wb, w)
+                if !(cw is .None) { return cw }
+                let ct: ExprCollate = fact_explicit_coll(facts[args[wb + w].raw])
+                if !(ct is .None) { return ct }
+            }
+            fact_explicit_coll(facts[args[base + n - 1].raw])
+        }
+        .RowSubCase(arms) => {
+            for r in 0..arms.to_u64() {
+                let wb: u64 = base + r * (w + 1)
+                let cw: ExprCollate = tuple_explicit_coll(facts, args, wb, w)
+                if !(cw is .None) { return cw }
+                let ct: ExprCollate = fact_explicit_coll(facts[args[wb + w].raw])
+                if !(ct is .None) { return ct }
+            }
+            fact_explicit_coll(facts[args[base + n - 1].raw])
+        }
+        _ => .None,
+    }
+}
+
+priv fn row_test_is_pair(kind: TestKind) -> bool {
+    kind is .RowHold | .DeferredErr
+}
+
+priv fn empty_row_membership(probe_first: u32, width: u32) -> Membership {
+    Membership {
+        keys: [], payload: [], index: std.SecureMap.with_key<Vec<u8>, u64>(default_hash_key()),
+        aff: .None, coll: .Binary, inner_first: false,
+        width, probe_first,
+    }
+}
+
+priv fn push_row_test(mut q: Query, probe: ExprId, probe_first: u32, width: u32, kind: TestKind) -> ExprId {
+    let id: u32 = q.sets.len().to_u32()
+    q.sets.push(empty_row_membership(probe_first, width))
+    push_node(mut q, ExprKind.SetTest(SetTest { probe, id, kind }))
+}
+
+priv fn find_sub_by_probe(q: Query, probe: ExprId) -> Option<u64> {
+    for i in 0..q.subqueries.len() {
+        if q.subqueries[i].probe == probe { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_sub_by_target(q: Query, target: ExprId) -> Option<u64> {
+    for i in 0..q.subqueries.len() {
+        if q.subqueries[i].target == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sub_is_row(q: Query, probe: ExprId) -> bool {
+    if find_sub_by_probe(q, probe) is .Some(i) {
+        let sub = q.subqueries[i]
+        return sub.row_count >= 2 || sub.row_pair != 0
+    }
+    false
+}
+
+priv fn sub_arg_count(sub: Subquery) -> u64 {
+    if sub.row_count < 2 || sub.row_pair != 0 { return 0 }
+    let w: u64 = sub.row_count.to_u64()
+    if sub.row_op == ROW_OP_BETWEEN { return w * 2 }
+    if sub.row_op == ROW_OP_CASE { return sub.row_arms.to_u64() * (w + 1) + 1 }
+    w
+}
+
+priv fn child_has_star(child: Query) -> bool {
+    for c in child.cols {
+        if c.is_star || child.exprs[c.expr.raw].kind is .Star { return true }
+    }
+    false
+}
+
+priv fn col_is_virtual(cols: [ColSpec], name: str) -> bool {
+    for c in cols {
+        if c.generated_virtual && name_eq(c.name, name) { return true }
+    }
+    false
+}
+
+@inline
+priv fn expr_args_in_bounds(args_len: u64, base: u64, count: u64) -> bool {
+    count <= args_len && base <= args_len - count
+}
+
+priv fn expr_col_is_virtual(q: Query, kind: ExprKind, cols: [ColSpec]) -> Option<bool> {
+    match kind {
+        .CmpCol(x) => .Some(col_index_is_virtual(cols, x.col)),
+        .Col(ci) => .Some(col_index_is_virtual(cols, ci)),
+        .Name(span) => .Some(col_is_virtual(cols, span_str(q.lits.view_of(), span))),
+        .Star => {
+            for c in cols { if c.generated_virtual { return .Some(true) } }
+            .Some(false)
+        }
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ExprWalk { MayFail, MayFailParam, UsesRow, ParamOrSub, ColRef }
+
+priv fn expr_walk_step(q: Query, e: ExprId, mode: ExprWalk, depth: u32, cols: [ColSpec], was_operand: [bool]) -> bool {
+    match mode {
+        .MayFail => expr_may_fail_mode(q, e, cols, depth, false),
+        .MayFailParam => expr_may_fail_mode(q, e, cols, depth, true),
+        .UsesRow => expr_uses_row(q, e, depth, was_operand),
+        .ParamOrSub => expr_has_param_or_sub(q, e, depth),
+        .ColRef => expr_has_col_ref(q, e, depth),
+    }
+}
+
+priv fn expr_any_std_child(q: Query, kind: ExprKind, mode: ExprWalk, depth: u32, cols: [ColSpec], was_operand: [bool]) -> bool {
+    let check_bounds: bool = mode is .ParamOrSub
+    let (first, count): (u32, u32) = match kind {
+        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => return expr_walk_step(q, x, mode, depth, cols, was_operand),
+        .IsNull(x) => return expr_walk_step(q, x.operand, mode, depth, cols, was_operand),
+        .And(a, b) | .Or(a, b) => return expr_walk_step(q, a, mode, depth, cols, was_operand) || expr_walk_step(q, b, mode, depth, cols, was_operand),
+        .Bin(x) => return expr_walk_step(q, x.lhs, mode, depth, cols, was_operand) || expr_walk_step(q, x.rhs, mode, depth, cols, was_operand),
+        .Between(x) => return expr_walk_step(q, x.operand, mode, depth, cols, was_operand) || expr_walk_step(q, x.lo, mode, depth, cols, was_operand) || expr_walk_step(q, x.hi, mode, depth, cols, was_operand),
+        .Like(x) => return expr_walk_step(q, x.operand, mode, depth, cols, was_operand) || expr_walk_step(q, x.pattern, mode, depth, cols, was_operand) || (x.escape is .Some(es) && expr_walk_step(q, es, mode, depth, cols, was_operand)),
+        .InList(x) => {
+            if check_bounds && !expr_args_in_bounds(q.args.len(), x.first.to_u64(), x.count.to_u64()) { return true }
+            if expr_walk_step(q, x.operand, mode, depth, cols, was_operand) { return true }
+            (x.first, x.count)
+        }
+        .Call(c) => (c.first, c.count),
+        _ => return false,
+    }
+    let base: u64 = first.to_u64()
+    let n: u64 = count.to_u64()
+    if check_bounds && !expr_args_in_bounds(q.args.len(), base, n) { return true }
+    for k in 0..n {
+        if expr_walk_step(q, q.args[base + k], mode, depth, cols, was_operand) { return true }
+    }
+    false
+}
+
+priv fn expr_may_fail_mode(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_fails: bool) -> bool {
+    if depth >= MAX_EXPR_DEPTH { return true }
+    let kind = q.exprs[e.raw].kind
+    if expr_col_is_virtual(q, kind, cols) is .Some(v) { return v }
+    match kind {
+        .Lit(_) | .Truth(_) | .Rowid => false,
+        .Extension(_) => param_fails,
+        .Like(_) | .Call(_) | .SetTest(_) | .Agg(_) | .Win(_) => true,
+        .Bin(x) if x.op == OP_CONCAT || x.op == OP_ARROW || x.op == OP_ARROW2 => true,
+        _ => expr_any_std_child(q, kind, if param_fails { .MayFailParam } else { .MayFail }, depth + 1, cols, []),
+    }
+}
+
+priv fn expr_may_fail(q: Query, e: ExprId, cols: [ColSpec], depth: u32) -> bool {
+    expr_may_fail_mode(q, e, cols, depth, true)
+}
+
+priv fn between_bound_may_fail(q: Query, e: ExprId, cols: [ColSpec], depth: u32) -> bool {
+    expr_may_fail_mode(q, e, cols, depth, false)
+}
+
+priv fn child_proj_may_fail(child: Query, s: Schema) -> bool {
+    for sub in child.subqueries {
+        if sub.target.raw.to_u64() < child.projected { return true }
+    }
+    if child.sources.len() == 1 && child.sources[0].sql.len == 0 {
+        if s.table_index(child.sources[0].name) is .Some(ti) {
+            let cols: [ColSpec] = s.tables[ti].cols.view_of()
+            for c in child.cols {
+                if c.is_star {
+                    for tc in cols { if tc.generated_virtual { return true } }
+                } else if expr_may_fail_mode(child, c.expr, cols, 0, false) { return true }
+            }
+            return false
+        }
+    }
+    let empty_cols: [ColSpec] = []
+    for c in child.cols {
+        if !c.is_star && expr_may_fail_mode(child, c.expr, empty_cols, 0, false) { return true }
+    }
+    false
+}
+
+priv fn rel_in_aff(rel: Relation, j: u64) -> Affinity {
+    if j < rel.in_aff.len() { rel.in_aff[j] } else { rel.cols[j].affinity }
+}
+
+priv fn rel_in_coll(rel: Relation, j: u64) -> Collation {
+    if j < rel.in_coll.len() { rel.in_coll[j] } else { rel.cols[j].coll }
+}
+
+priv fn rel_in_explicit(rel: Relation, j: u64) -> bool {
+    j < rel.in_explicit.len() && rel.in_explicit[j]
+}
+
+priv fn rel_in_has_agg_ep(rel: Relation, j: u64) -> bool {
+    j < rel.in_agg_ep.len() && rel.in_agg_ep[j]
+}
+
+/// SQLite's `sqlite3CompareAffinity` for `IN` ephemeral tables and compound comparisons.
+priv fn in_compare_affinity(a: Affinity, b: Affinity) -> Affinity {
+    if a is .None { return if b is .Real { .Numeric } else { b } }
+    if b is .None { return if a is .Real { .Numeric } else { a } }
+    if numeric_affinity(a) || numeric_affinity(b) { return .Numeric }
+    .Blob
+}
+
+priv fn apply_in_affinity(v: Val, aff: Affinity, payload: [u8], lits: [u8], mut tmp: std.bytes.Bytes) -> Val {
+    if v is .Null || aff is .None | .Blob { return v }
+    if aff is .Text && is_num(v) {
+        let start: u64 = tmp.len()
+        push_val(v, Buf { row: payload, lits, agg: b"" }, mut tmp)
+        return byte_value(true, start.to_u32(), (tmp.len() - start).to_u32(), .Computed)
+    }
+    if numeric_affinity(aff) && is_text(v) {
+        let parsed: Option<Val> = parse_numeric(val_bytes(v, Buf { row: payload, lits, agg: tmp.view_of() }), true)
+        if parsed is .Some(n) { return affine_number(n, aff, .Text) }
+    }
+    v
+}
+
+/// Return `false` when `set_key` coercions could disagree with linear `compare`
+/// on heterogeneous storage classes stored in `set.keys`.
+priv fn row_in_can_index(facts: [ExprFacts], args: [ExprId], set: Membership, base: u64, w: u64, rows: u64) -> bool {
+    for j in 0..w {
+        let fa: Affinity = facts[args[base + j].raw].aff
+        let ca: Affinity = set.cols_aff[j]
+        let text_mix: bool = (fa is .None && ca is .Text) || (fa is .Text && ca is .None)
+        let both_num: bool = numeric_affinity(fa) && numeric_affinity(ca)
+        if !text_mix && !both_num { continue }
+        for r in 0..rows {
+            let v: Val = set.keys[r * w + j]
+            if text_mix && is_num(v) { return false }
+            if both_num && is_text(v) { return false }
+        }
+    }
+    true
+}
+
+priv fn index_row_in(facts: [ExprFacts], args: [ExprId], lits: [u8], mut set: Membership, mut retained: u64) fails { Error } {
+    let w: u64 = set.width.to_u64()
+    if w == 0 { return }
+    let base: u64 = set.probe_first.to_u64()
+    for j in 0..w {
+        let f: ExprFacts = facts[args[base + j].raw]
+        let rhs_exp: bool = j < set.cols_explicit.len() && set.cols_explicit[j]
+        set.cols_coll[j] = if f.ep_collate {
+            f.explicit ?? .Binary
+        } else if rhs_exp {
+            f.explicit ?? set.cols_coll[j]
+        } else {
+            f.explicit ?? (f.declared ?? set.cols_coll[j])
+        }
+    }
+    let rows: u64 = set.keys.len() / w
+    if rows <= 16 || set.compound_rhs || !row_in_can_index(facts, args, set, base, w, rows) { return }
+    if set.index.len() != 0 { fail Error.Corrupt }
+    set.index = std.SecureMap.with_key<Vec<u8>, u64>(set.hash_key)
+    let buf: Buf = Buf { row: b"", lits, agg: b"" }
+    let row_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let col_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for r in 0..rows {
+        let row_off: u64 = r * w
+        let any_null: bool = for j in 0..w {
+            if set.keys[row_off + j] is .Null { break true }
+        } else { false }
+        if any_null {
+            set.has_null = true
+            set.null_rows.push(r.to_u32())
+            continue
+        }
+        row_buf.clear()
+        for j in 0..w {
+            let f: ExprFacts = facts[args[base + j].raw]
+            let km: KeyCoercion = coercion(set.cols_aff[j], f.aff)
+            set_key(set.keys[row_off + j], km, set.cols_coll[j], buf, mut col_buf)
+            row_buf.push_u32_le((col_buf.len() & 0xffff_ffffu64).to_u32())
+            row_buf.push_bytes(col_buf.view_of())
+        }
+        if (try set.index.index_of_slice(row_buf.view_of())) is .Err(_) {
+            charge(mut retained, row_buf.len() + 64)?
+            set.index.insert(own_bytes(row_buf.view_of()), r)
+        }
+    }
+}
+
+/// One component step of a row-value comparison under SQLite 3VL.
+/// `IS` / `IS NOT` treat `TRUE`/`FALSE` as integers `1`/`0` (never boolean truth).
+priv fn cmp_row_step(op: u8, av: Val, aa: Affinity, bv: Val, ab: Affinity, coll: Collation, buf: Buf, mut has_null: bool) -> Option<Val> {
+    if op == CMP_IS || op == CMP_IS_NOT {
+        let same: bool = if av is .Null && bv is .Null { true }
+            else if av is .Null || bv is .Null { false }
+            else {
+                match compare(av, aa, bv, ab, coll, buf) {
+                    .Some(o) => o is .Equal,
+                    .None => false,
+                }
+            }
+        return if !same { .Some(truth_int(op == CMP_IS_NOT)) } else { .None }
+    }
+    if op == CMP_EQ || op == CMP_NE {
+        match compare(av, aa, bv, ab, coll, buf) {
+            .None => has_null = true,
+            .Some(o) => if !(o is .Equal) { return .Some(truth_int(op == CMP_NE)) },
+        }
+        return .None
+    }
+    match compare(av, aa, bv, ab, coll, buf) {
+        .None => .Some(Val.Null),
+        .Some(o) => {
+            if o is .Less { .Some(truth_int(op == CMP_LT || op == CMP_LE)) }
+            else if o is .Greater { .Some(truth_int(op == CMP_GT || op == CMP_GE)) }
+            else { .None }
+        }
+    }
+}
+
+priv fn cmp_row_finish(op: u8, has_null: bool) -> Val {
+    if op == CMP_IS || op == CMP_IS_NOT { return truth_int(op == CMP_IS) }
+    if op == CMP_EQ || op == CMP_NE { return if has_null { Val.Null } else { truth_int(op == CMP_EQ) } }
+    truth_int(op == CMP_LE || op == CMP_GE)
+}
+
+priv fn cmp_row_step_aff(op: u8, av: Val, aa: Affinity, bv: Val, ab: Affinity, coll: Collation,
+                    aff_mode: RowAffMode, payload: [u8], lits: [u8], mut tmp: std.bytes.Bytes, mut has_null: bool) -> Option<Val> {
+    if aff_mode is .Side {
+        return cmp_row_step(op, av, aa, bv, ab, coll, Buf { row: payload, lits, agg: tmp.view_of() }, mut has_null)
+    }
+    let eff: Affinity = in_compare_affinity(aa, ab)
+    let a2: Val = apply_in_affinity(av, eff, payload, lits, mut tmp)
+    let b2: Val = apply_in_affinity(bv, eff, payload, lits, mut tmp)
+    cmp_row_step(op, a2, .None, b2, .None, coll, Buf { row: payload, lits, agg: tmp.view_of() }, mut has_null)
+}
+
+/// Compare two equal-width row-value slices under SQLite 3VL.
+priv fn cmp_row_vals(op: u8, w: u64, a: [Val], aa: [Affinity], b: [Val], ab: [Affinity], colls: [Collation], buf: Buf) -> Val {
+    let has_null: bool = false
+    for j in 0..w {
+        let av: Val = if j < a.len { a[j] } else { Val.Null }
+        let bv: Val = if j < b.len { b[j] } else { Val.Null }
+        if cmp_row_step(op, av, aa[j], bv, ab[j], colls[j], buf, mut has_null) is .Some(res) { return res }
+    }
+    cmp_row_finish(op, has_null)
+}
+
+priv fn cmp_row_vals_aff(op: u8, w: u64, a: [Val], aa: [Affinity], b: [Val], ab: [Affinity], colls: [Collation],
+                    aff_mode: RowAffMode, payload: [u8], lits: [u8], mut tmp: std.bytes.Bytes) -> Val {
+    let has_null: bool = false
+    for j in 0..w {
+        let av: Val = if j < a.len { a[j] } else { Val.Null }
+        let bv: Val = if j < b.len { b[j] } else { Val.Null }
+        let jmark: u64 = tmp.len()
+        let step: Option<Val> = cmp_row_step_aff(op, av, aa[j], bv, ab[j], colls[j], aff_mode, payload, lits, mut tmp, mut has_null)
+        tmp.truncate(jmark)
+        if step is .Some(res) { return res }
+    }
+    cmp_row_finish(op, has_null)
+}
+
+priv fn cmp_row_exprs(q: Query, row: RowView, op: u8, w: u64, a_base: u64, b_base: u64, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let has_null: bool = false
+    for j in 0..w {
+        let ae: ExprId = q.args[a_base + j]
+        let be: ExprId = q.args[b_base + j]
+        let jmark: u64 = tmp.len()
+        let av: Val = eval_expr(q, row, ae, mut tmp)?
+        let bv: Val = eval_expr(q, row, be, mut tmp)?
+        let step: Option<Val> = cmp_row_step(op, av, q.facts[ae.raw].aff, bv, q.facts[be.raw].aff, comparison_coll(q, ae, be), row.buf(q, tmp), mut has_null)
+        tmp.truncate(jmark)
+        if step is .Some(res) { return res }
+    }
+    cmp_row_finish(op, has_null)
+}
+
+priv fn cmp_row_vals_vs_exprs(q: Query, row: RowView, op: u8, swapped: bool, w: u64,
+                         sv: [Val], sa: [Affinity], s_base: Option<u64>, expr_base: u64,
+                         aff_mode: RowAffMode, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let has_null: bool = false
+    let lits: [u8] = q.lits.view_of()
+    for j in 0..w {
+        let ee: ExprId = q.args[expr_base + j]
+        let ea: Affinity = q.facts[ee.raw].aff
+        let svj: Val = if j < sv.len { sv[j] } else { Val.Null }
+        let saj: Affinity = if j < sa.len { sa[j] } else { Affinity.None }
+        let coll: Collation = match s_base {
+            .Some(sb) => if swapped { comparison_coll(q, q.args[sb + j], ee) } else { comparison_coll(q, ee, q.args[sb + j]) },
+            .None => expr_coll(q, ee),
+        }
+        let jmark: u64 = tmp.len()
+        let ev: Val = eval_expr(q, row, ee, mut tmp)?
+        let step: Option<Val> = if swapped {
+            cmp_row_step_aff(op, svj, saj, ev, ea, coll, aff_mode, row.payload, lits, mut tmp, mut has_null)
+        } else {
+            cmp_row_step_aff(op, ev, ea, svj, saj, coll, aff_mode, row.payload, lits, mut tmp, mut has_null)
+        }
+        tmp.truncate(jmark)
+        if step is .Some(res) { return res }
+    }
+    cmp_row_finish(op, has_null)
+}
+
+priv fn eval_tuple_args(q: Query, row: RowView, base: u64, w: u64, mut tmp: std.bytes.Bytes) -> Vec<Val> fails { Error } {
+    let vals: Vec<Val> = []
+    for j in 0..w { vals.push(eval_expr(q, row, q.args[base + j], mut tmp)?) }
+    vals
+}
+
+priv fn tuple_affs(q: Query, base: u64, w: u64) -> Vec<Affinity> {
+    let out: Vec<Affinity> = []
+    for j in 0..w { out.push(q.facts[q.args[base + j].raw].aff) }
+    out
+}
+
+priv fn eval_row_between_vals(q: Query, row: RowView, w: u64, av: [Val], aa: [Affinity],
+                         a_base: Option<u64>, lo_base: u64, hi_base: u64,
+                         negated: bool, mode: BetweenMode, aff_mode: RowAffMode, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let low: Val = cmp_row_vals_vs_exprs(q, row, CMP_GE, true, w, av, aa, a_base, lo_base, aff_mode, mut tmp)?
+    if !(mode is .Value) {
+        if low is .Int(0) { return truth_int(negated) }
+        let skip_null: bool = match mode {
+            .CondTrue => !negated,
+            .CondFalse => negated,
+            .Value => false,
+        }
+        if skip_null && low is .Null { return Val.Null }
+    }
+    let high: Val = cmp_row_vals_vs_exprs(q, row, CMP_LE, true, w, av, aa, a_base, hi_base, aff_mode, mut tmp)?
+    if low is .Int(0) || high is .Int(0) { return truth_int(negated) }
+    if low is .Null || high is .Null { return Val.Null }
+    truth_int(!negated)
+}
+
+priv fn eval_row_set(q: Query, row: RowView, set: Membership, lookup: SetTest, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let w: u64 = set.width.to_u64()
+    let base: u64 = set.probe_first.to_u64()
+    let mark: u64 = tmp.len()
+    match lookup.kind {
+        .RowHold => Val.Null,
+        .DeferredErr(err) => fail err,
+        .RowListCmp(op) => {
+            let res: Val = cmp_row_exprs(q, row, op, w, base, base + w, mut tmp)?
+            tmp.truncate(mark)
+            res
+        }
+        .RowListBetween(negated) => {
+            let av: Vec<Val> = eval_tuple_args(q, row, base, w, mut tmp)?
+            let aa: Vec<Affinity> = tuple_affs(q, base, w)
+            let res: Val = eval_row_between_vals(q, row, w, av.view_of(), aa.view_of(), .Some(base), base + w, base + w * 2, negated, set.between_mode, .Side, mut tmp)?
+            tmp.truncate(mark)
+            res
+        }
+        .RowListIn(negated, rows) => {
+            if rows == 0 { return truth_int(negated) }
+            // SQLite lowers `(p...) IN ((r1...), ...)` via an ephemeral table whose
+            // per-column affinity and collation come from the final RHS tuple,
+            // materializing every RHS tuple before probing.
+            let last_base: u64 = base + rows.to_u64() * w
+            let eff: Vec<Affinity> = []
+            let colls: Vec<Collation> = []
+            for j in 0..w {
+                let pe: ExprId = q.args[base + j]
+                let le: ExprId = q.args[last_base + j]
+                eff.push(in_compare_affinity(q.facts[pe.raw].aff, q.facts[le.raw].aff))
+                colls.push(comparison_coll(q, pe, le))
+            }
+            let lits: [u8] = q.lits.view_of()
+            let rhs_vals: Vec<Val> = []
+            for r in 0..rows.to_u64() {
+                let rb: u64 = base + (1 + r) * w
+                for j in 0..w {
+                    let v: Val = eval_expr(q, row, q.args[rb + j], mut tmp)?
+                    rhs_vals.push(apply_in_affinity(v, eff[j], row.payload, lits, mut tmp))
+                }
+            }
+            let pv: Vec<Val> = []
+            for j in 0..w {
+                let v: Val = eval_expr(q, row, q.args[base + j], mut tmp)?
+                pv.push(apply_in_affinity(v, eff[j], row.payload, lits, mut tmp))
+            }
+            let none_a: Vec<Affinity> = Vec.filled(w, Affinity.None)
+            let buf: Buf = row.buf(q, tmp)
+            let unknown: bool = false
+            for r in 0..rows.to_u64() {
+                let off: u64 = r * w
+                let hit: Val = cmp_row_vals(CMP_EQ, w, pv.view_of(), none_a.view_of(), rhs_vals.view_of()[off..off + w], none_a.view_of(), colls.view_of(), buf)
+                if hit is .Int(1) { tmp.truncate(mark); return truth_int(!negated) }
+                if hit is .Null { unknown = true }
+            }
+            tmp.truncate(mark)
+            if unknown { Val.Null } else { truth_int(negated) }
+        }
+        .RowCase(arms) => {
+            let av: Vec<Val> = eval_tuple_args(q, row, base, w, mut tmp)?
+            let aa: Vec<Affinity> = tuple_affs(q, base, w)
+            for r in 0..arms.to_u64() {
+                let wb: u64 = base + w + r * (w + 1)
+                let hit: Val = cmp_row_vals_vs_exprs(q, row, CMP_EQ, true, w, av.view_of(), aa.view_of(), .Some(base), wb, .Side, mut tmp)?
+                if hit is .Int(1) {
+                    tmp.truncate(mark)
+                    return eval_expr(q, row, q.args[wb + w], mut tmp)?
+                }
+            }
+            tmp.truncate(mark)
+            eval_expr(q, row, q.args[base + w + arms.to_u64() * (w + 1)], mut tmp)?
+        }
+        .RowSubCmp(op, swapped) => {
+            let res: Val = cmp_row_vals_vs_exprs(q, row, op, swapped, w, set.keys.view_of(), set.cols_aff.view_of(), .None, base, .Side, mut tmp)?
+            tmp.truncate(mark)
+            res
+        }
+        .RowSubBetween(negated) => {
+            let res: Val = eval_row_between_vals(q, row, w, set.keys.view_of(), set.cols_aff.view_of(), .None, base, base + w, negated, set.between_mode, .Side, mut tmp)?
+            tmp.truncate(mark)
+            res
+        }
+        .RowSubCase(arms) => {
+            let av: [Val] = set.keys.view_of()
+            let aa: [Affinity] = set.cols_aff.view_of()
+            for r in 0..arms.to_u64() {
+                let wb: u64 = base + r * (w + 1)
+                let hit: Val = cmp_row_vals_vs_exprs(q, row, CMP_EQ, true, w, av, aa, .None, wb, .Side, mut tmp)?
+                if hit is .Int(1) {
+                    tmp.truncate(mark)
+                    return eval_expr(q, row, q.args[wb + w], mut tmp)?
+                }
+            }
+            tmp.truncate(mark)
+            eval_expr(q, row, q.args[base + arms.to_u64() * (w + 1)], mut tmp)?
+        }
+        .RowSubIn(negated) => {
+            let pv: Vec<Val> = eval_tuple_args(q, row, base, w, mut tmp)?
+            let rows: u64 = if w == 0 { 0 } else { set.keys.len() / w }
+            if rows == 0 { tmp.truncate(mark); return truth_int(negated) }
+            let pa: Vec<Affinity> = tuple_affs(q, base, w)
+            let pnull: bool = for j in 0..w { if pv[j] is .Null { break true } } else { false }
+            if !pnull && (set.index.len() > 0 || set.null_rows.len() > 0) {
+                let buf: Buf = row.buf(q, tmp)
+                if set.index.len() > 0 {
+                    let row_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let col_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                    for j in 0..w {
+                        let pm: KeyCoercion = coercion(pa[j], set.cols_aff[j])
+                        set_key(pv[j], pm, set.cols_coll[j], buf, mut col_buf)
+                        row_buf.push_u32_le((col_buf.len() & 0xffff_ffffu64).to_u32())
+                        row_buf.push_bytes(col_buf.view_of())
+                    }
+                    if (try set.index.index_of_slice(row_buf.view_of())) is .Ok(_) {
+                        tmp.truncate(mark)
+                        return truth_int(!negated)
+                    }
+                }
+                if !set.has_null { tmp.truncate(mark); return truth_int(negated) }
+                for nr in set.null_rows {
+                    let off: u64 = nr.to_u64() * w
+                    let hit: Val = cmp_row_vals(CMP_EQ, w, pv.view_of(), pa.view_of(), set.keys.view_of()[off..off + w], set.cols_aff.view_of(), set.cols_coll.view_of(), buf)
+                    if hit is .Null { tmp.truncate(mark); return Val.Null }
+                }
+                tmp.truncate(mark)
+                return truth_int(negated)
+            }
+            let lits: [u8] = q.lits.view_of()
+            let unknown: bool = false
+            for r in 0..rows {
+                let off: u64 = r * w
+                let am: RowAffMode = if set.compound_rhs { .Combined } else { .Side }
+                let hit: Val = cmp_row_vals_aff(CMP_EQ, w, pv.view_of(), pa.view_of(), set.keys.view_of()[off..off + w], set.cols_aff.view_of(), set.cols_coll.view_of(), am, row.payload, lits, mut tmp)
+                if hit is .Int(1) { tmp.truncate(mark); return truth_int(!negated) }
+                if hit is .Null { unknown = true }
+            }
+            tmp.truncate(mark)
+            if unknown { Val.Null } else { truth_int(negated) }
+        }
+        .RowScalar(op, swapped, _) => {
+            let kv: Val = eval_expr(q, row, lookup.probe, mut tmp)?
+            let hit_row: Option<u64> = .None
+            if !(kv is .Null) {
+                let kmark: u64 = tmp.len()
+                let pos: Option<u64> = match kv {
+                    .AggText { off, len } | .JsonText { off, len } => lookup_tmp_bytes(set, off.to_u64(), len.to_u64(), true, kmark, mut tmp),
+                    .AggBlob { off, len } => lookup_tmp_bytes(set, off.to_u64(), len.to_u64(), false, kmark, mut tmp),
+                    _ => {
+                        set_key_append(kv, set.probe_mode, set.coll, Buf { row: row.payload, lits: q.lits.view_of(), agg: b"" }, mut tmp)
+                        (try set.index.index_of_slice(tmp.view_range(kmark, tmp.len()))).ok()
+                    }
+                }
+                tmp.truncate(kmark)
+                if pos is .Some(i) {
+                    let at: u64 = set.index.values_view()[i]
+                    if at >= SET_ERR_BIT { tmp.truncate(mark); fail set.errs[at - SET_ERR_BIT] }
+                    if w > 0 && at < set.payload.len() / w { hit_row = .Some(at) }
+                }
+            }
+            let res: Val = match hit_row {
+                .Some(at) => cmp_row_vals_vs_exprs(q, row, op, swapped, w, set.payload.view_of()[at * w..(at + 1) * w], set.cols_aff.view_of(), .None, base, .Side, mut tmp)?,
+                .None => cmp_row_vals_vs_exprs(q, row, op, swapped, w, [], set.cols_aff.view_of(), .None, base, .Side, mut tmp)?,
+            }
+            tmp.truncate(mark)
+            res
+        }
+        _ => fail Error.Corrupt,
+    }
+}
+
+priv fn eval_row_pair_cmp(op: u8, w: u64, lk: [Val], la: [Affinity], rk: [Val], ra: [Affinity], lits: [u8], aff_mode: RowAffMode) -> Val {
+    let colls: Vec<Collation> = Vec.filled(w, Collation.Binary)
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    cmp_row_vals_aff(op, w, lk, la, rk, ra, colls.view_of(), aff_mode, b"", lits, mut tmp)
+}
+
+priv fn eval_row_pair_in(negated: bool, w: u64, lk: [Val], la: [Affinity], rk: [Val], ra: [Affinity], rc: [Collation], lits: [u8], aff_mode: RowAffMode) -> Val {
+    let rows: u64 = if w == 0 { 0 } else { rk.len / w }
+    if rows == 0 { return truth_int(negated) }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let unknown: bool = false
+    for r in 0..rows {
+        let off: u64 = r * w
+        let hit: Val = cmp_row_vals_aff(CMP_EQ, w, lk, la, rk[off..off + w], ra, rc, aff_mode, b"", lits, mut tmp)
+        if hit is .Int(1) { return truth_int(!negated) }
+        if hit is .Null { unknown = true }
+    }
+    if unknown { Val.Null } else { truth_int(negated) }
+}

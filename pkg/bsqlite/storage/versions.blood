@@ -1,0 +1,702 @@
+namespace bsqlite;
+
+// The private version engine: resident and cold version records, the write
+// barrier, nested levels, seal and the dispatch to the two publishers.
+// Versions.live is the sole authority for page 1 [0..100) while editing.
+
+@derive(Copy)
+priv enum Body { Resident(Option<BodyId>), Spilled(BodyId) }
+@derive(Copy)
+priv struct VersionNode {
+    priv page: PageId, priv owner: LevelId, priv prior: Option<VersionId>,
+    priv next: Option<VersionId>, priv body: Body,
+    priv proven_changed: bool = false,
+}
+@derive(Copy)
+priv enum Version {
+    Live(VersionNode), Free(Option<VersionId>, Option<BodyId>),
+}
+@derive(Copy)
+priv struct VersionStore {
+    priv tail: Option<BlockId>, priv used: u32, priv recycled: Option<VersionId>,
+}
+priv enum LevelName { Root, Named(str), Statement }
+priv struct Level {
+    priv name: LevelName, priv first: Option<VersionId>, priv start: Head, priv schema: Epoch,
+    priv prev_named: u32 = 0, priv name_bucket: u32 = 0,
+}
+@derive(Copy)
+priv struct Superseded { priv page: u32, priv slot: u32, priv incarnation: Epoch }
+@derive(Copy, Eq)
+priv enum Transaction { Auto, Explicit, OuterSavepoint }
+priv struct Versions {
+    priv tx: Transaction, priv live: Option<Head>, priv heads: Directory,
+    priv store: VersionStore, priv levels: Vec<Level>,
+    priv superseded: Vec<Superseded> = [],
+    priv named_marks: u64 = 0,
+    priv named_heads: Vec<u32> = [],
+    priv wrote: bool = false,
+    priv seq: SeqTxCache = SeqTxCache {},
+}
+@derive(Copy, Eq)
+priv enum WriteCause { Existing, Reuse, Extend, FirstPage }
+priv linear struct Permit { priv page: PageId, priv cause: WriteCause, priv revision: Epoch }
+priv linear struct WriteTicket { priv frame: Ticket, priv version: VersionId }
+@derive(Copy)
+priv enum Patch {
+    Replace(u32, [u8]), Shift(u32, u32, u32), Fill(u32, u32, u8),
+    Program([Op], [u8]),
+}
+@derive(Copy)
+priv enum Op {
+    Copy(u32, u32, u32), Shift(u32, u32, u32), Fill(u32, u32, u8),
+}
+priv linear struct Sealed {
+    priv lease: Epoch, priv snapshot: Epoch, priv revision: Epoch,
+    priv from: Head, priv to: Head, priv changed: u64,
+    priv header_only_page1: bool = false,
+}
+@derive(Copy)
+priv struct DirtyScan { pub iter: DirScan, pub last: Option<VersionId> }
+@derive(Copy, Eq)
+priv enum ReleaseAction { Continue, Commit }
+
+@derive(Copy)
+priv struct Recovery { pub original: u32, pub size: u64, pub bytes: u64, pub map: PageLookup }
+
+/// A cold .Versions tile holds 128 records of 32 bytes. Slot 0 is the
+/// tile's link to the previous cold tile, never a version address.
+priv const VS_COLD_SLOTS: u64 = 128
+priv const VS_RECORD: u64 = 32
+priv const VS_SPILLED: u64 = 0x8000_0000_0000_0000
+/// Named marks open at once (transaction:156–175); root and statement levels are separate.
+priv const VS_NAMED_MARKS: u64 = 64
+/// Activate the chained name-hash index once the level stack exceeds this depth.
+priv const VS_NAME_INDEX_MIN: u64 = 16
+/// Power-of-two bucket count for the named-mark index (load factor <= 0.5 at VS_NAMED_MARKS).
+priv const VS_NAME_BUCKETS: u64 = 128
+/// The writer stamp at header offset 96 (journal:374–380).
+priv const VS_WRITER: u32 = 3_055_000
+
+priv fn empty_versions() -> Versions {
+    Versions {
+        tx: .Auto, live: .None, heads: empty_directory(.Heads), levels: [],
+        store: VersionStore { tail: .None, used: 0, recycled: .None },
+    }
+}
+
+// ---- version records ------------------------------------------------------
+
+@inline
+priv fn clear_proven_changed(mut w: Workspace, v: VersionId) {
+    if v.raw != 0 && v.raw <= w.limits.hot_versions.to_u64() && v.raw <= w.nodes.len() {
+        if w.nodes[v.raw - 1] is .Live(node) && node.proven_changed {
+            let cleared = node
+            cleared.proven_changed = false
+            w.nodes[v.raw - 1] = .Live(cleared)
+        }
+    }
+}
+
+@inline
+priv fn set_proven_changed(mut p: Pager, page: PageId, v: VersionId) {
+    if page.raw == 1 || p.edits.levels.len() != 1 { return }
+    if v.raw != 0 && v.raw <= p.work.limits.hot_versions.to_u64() && v.raw <= p.work.nodes.len() {
+        if p.work.nodes[v.raw - 1] is .Live(node) &&
+            node.page.raw == page.raw && node.owner.raw == 0 && node.prior is .None {
+            let next = node
+            next.proven_changed = true
+            p.work.nodes[v.raw - 1] = .Live(next)
+        }
+    }
+}
+
+priv fn resident_node(nodes: [Version], id: VersionId) -> VersionNode fails { Error } {
+    if id.raw == 0 || id.raw > nodes.len { fail Error.Corrupt }
+    let .Live(v) = nodes[id.raw - 1] else { fail Error.Corrupt }
+    v
+}
+
+priv fn vs_hot(w: Workspace, id: VersionId) -> bool fails { Error } {
+    if id.raw == 0 { fail Error.Corrupt }
+    id.raw <= w.limits.hot_versions.to_u64()
+}
+
+/// id = V+1+128·(block−1)+slot; the byte offset of its record in that tile.
+priv fn vs_cold_at(w: Workspace, id: VersionId) -> (BlockId, u64) fails { Error } {
+    let base = w.limits.hot_versions.to_u64() + 1
+    if id.raw < base { fail Error.Corrupt }
+    let k = id.raw - base
+    let block = k / VS_COLD_SLOTS + 1
+    let slot = k % VS_COLD_SLOTS
+    if slot == 0 || block > w.meta.high { fail Error.Corrupt }
+    (BlockId { raw: block }, slot * VS_RECORD)
+}
+
+priv fn vs_cold_id(w: Workspace, block: BlockId, slot: u64) -> VersionId fails { Error } {
+    let v = w.limits.hot_versions.to_u64()
+    if block.raw == 0 || slot == 0 || slot >= VS_COLD_SLOTS { fail Error.Corrupt }
+    if v > std.u64.MAX - VS_COLD_SLOTS || block.raw - 1 > (std.u64.MAX - v - VS_COLD_SLOTS) / VS_COLD_SLOTS {
+        fail Error.ResourceLimit
+    }
+    VersionId { raw: v + 1 + VS_COLD_SLOTS * (block.raw - 1) + slot }
+}
+
+@inline
+priv fn vs_word(id: Option<VersionId>) -> u64 {
+    match id {
+        .Some(v) => v.raw
+        .None => 0
+    }
+}
+
+@inline
+priv fn vs_link(raw: u64) -> Option<VersionId> {
+    if raw == 0 { return .None }
+    .Some(VersionId { raw })
+}
+
+priv fn vs_body_raw(b: BodyId) -> u64 fails { Error } {
+    if b.raw == 0 || b.raw >= VS_SPILLED { fail Error.Corrupt }
+    b.raw
+}
+
+priv fn vs_spare_word(spare: Option<BodyId>) -> u64 fails { Error } {
+    match spare {
+        .Some(b) => vs_body_raw(b)?
+        .None => 0
+    }
+}
+
+/// Bit 63 set: spilled at the low 63 bits. Clear: resident, low bits a
+/// reserved slot or zero. The mutable level is never in a body envelope.
+priv fn vs_body_word(b: Body) -> u64 fails { Error } {
+    match b {
+        .Resident(spare) => vs_spare_word(spare)?
+        .Spilled(x) => vs_body_raw(x)? | VS_SPILLED
+    }
+}
+
+priv fn vs_body_of(word: u64) -> Body fails { Error } {
+    if word >= VS_SPILLED {
+        let raw = word - VS_SPILLED
+        if raw == 0 { fail Error.Corrupt }
+        return .Spilled(BodyId { raw })
+    }
+    if word == 0 { return .Resident(.None) }
+    .Resident(.Some(BodyId { raw: word }))
+}
+
+priv fn vs_cold_get(mut w: Workspace, id: VersionId) -> Version needs { std.sys.Fs } fails { Error } {
+    let (block, at) = vs_cold_at(w, id)?
+    let slot = load_block(mut w, block, .Versions)?
+    let tile = w.meta.bytes[slot.raw].view_of()
+    let page = std.bytes.load_u32_le(tile, at)
+    let owner = std.bytes.load_u32_le(tile, at + 4)
+    let prior = std.bytes.load_u64_le(tile, at + 8)
+    let next = std.bytes.load_u64_le(tile, at + 16)
+    let body = std.bytes.load_u64_le(tile, at + 24)
+    if page == 0 {
+        if owner != 0 || prior != 0 || body >= VS_SPILLED { fail Error.Corrupt }
+        let spare: Option<BodyId> = if body == 0 { .None } else { .Some(BodyId { raw: body }) }
+        return .Free(vs_link(next), spare)
+    }
+    .Live(VersionNode {
+        page: PageId { raw: page }, owner: LevelId { raw: owner },
+        prior: vs_link(prior), next: vs_link(next), body: vs_body_of(body)?,
+    })
+}
+
+priv fn vs_cold_put(mut w: Workspace, id: VersionId, v: Version) needs { std.sys.Fs } fails { Error } {
+    let (block, at) = vs_cold_at(w, id)?
+    let page = 0u32
+    let owner = 0u32
+    let prior = 0u64
+    let next = 0u64
+    let body = 0u64
+    match v {
+        .Live(n) => {
+            if n.page.raw == 0 { fail Error.Corrupt }
+            page = n.page.raw
+            owner = n.owner.raw
+            prior = vs_word(n.prior)
+            next = vs_word(n.next)
+            body = vs_body_word(n.body)?
+        }
+        .Free(link, spare) => {
+            next = vs_word(link)
+            body = vs_spare_word(spare)?
+        }
+    }
+    let slot = load_block(mut w, block, .Versions)?
+    w.meta.bytes[slot.raw].put_u32_le(at, page)
+    w.meta.bytes[slot.raw].put_u32_le(at + 4, owner)
+    w.meta.bytes[slot.raw].put_u64_le(at + 8, prior)
+    w.meta.bytes[slot.raw].put_u64_le(at + 16, next)
+    w.meta.bytes[slot.raw].put_u64_le(at + 24, body)
+    ws_meta_dirty(mut w, slot)?
+}
+
+priv fn vs_read(mut w: Workspace, id: VersionId) -> Version needs { std.sys.Fs } fails { Error } {
+    if vs_hot(w, id)? {
+        if id.raw > w.nodes.len() { fail Error.Corrupt }
+        return w.nodes[id.raw - 1]
+    }
+    vs_cold_get(mut w, id)?
+}
+
+priv fn vs_write(mut w: Workspace, id: VersionId, v: Version) needs { std.sys.Fs } fails { Error } {
+    if vs_hot(w, id)? {
+        if id.raw > w.nodes.len() { fail Error.Corrupt }
+        w.nodes[id.raw - 1] = v
+        return
+    }
+    vs_cold_put(mut w, id, v)?
+}
+
+/// Hot ids are a direct vector index: no codec, tile or Fs call.
+priv fn get_version(mut w: Workspace, id: VersionId) -> VersionNode needs { std.sys.Fs } fails { Error } {
+    if vs_hot(w, id)? { return resident_node(w.nodes.view_of(), id)? }
+    let .Live(v) = vs_cold_get(mut w, id)? else { fail Error.Corrupt }
+    v
+}
+
+priv fn put_version(mut w: Workspace, id: VersionId, v: VersionNode) needs { std.sys.Fs } fails { Error } {
+    let old = get_version(mut w, id)?
+    if old.page != v.page { fail Error.Corrupt }
+    vs_write(mut w, id, .Live(v))?
+}
+
+/// Recycled slots first, then the hot vector up to V, then cold tiles. A
+/// recycled slot hands its spare body slot to the new resident version.
+priv fn add_version(mut w: Workspace, mut store: VersionStore, v: VersionNode) -> VersionId needs { std.sys.Fs } fails { Error } {
+    if v.page.raw == 0 || !(v.body is .Resident) { fail Error.Corrupt }
+    let node = v
+    if store.recycled is .Some(head) {
+        let id = head
+        let .Free(link, spare) = vs_read(mut w, id)? else { fail Error.Corrupt }
+        let own = match node.body {
+            .Resident(x) => x
+            .Spilled(_) => fail Error.Corrupt
+        }
+        if own is .Some && spare is .Some { fail Error.Corrupt }
+        if own is .None { node.body = .Resident(spare) }
+        vs_write(mut w, id, .Live(node))?
+        store.recycled = link
+        return id
+    }
+    if w.nodes.len() < w.limits.hot_versions.to_u64() {
+        w.nodes.push(.Live(node))
+        return VersionId { raw: w.nodes.len() }
+    }
+    let full = match store.tail {
+        .None => true
+        .Some(_) => store.used.to_u64() >= VS_COLD_SLOTS
+    }
+    if full {
+        let prev = vs_tile_word(store.tail)
+        let block = alloc_block(mut w, .Versions)?
+        let slot = load_block(mut w, block, .Versions)?
+        w.meta.bytes[slot.raw].put_u64_le(16, prev)
+        ws_meta_dirty(mut w, slot)?
+        store.tail = .Some(block)
+        store.used = 1
+    }
+    let .Some(block) = store.tail else { fail Error.Corrupt }
+    let id = vs_cold_id(w, block, store.used.to_u64())?
+    vs_write(mut w, id, .Live(node))?
+    store.used += 1
+    id
+}
+
+@inline
+priv fn vs_tile_word(b: Option<BlockId>) -> u64 {
+    match b {
+        .Some(x) => x.raw
+        .None => 0
+    }
+}
+
+@inline
+priv fn body_slot(b: Body) -> Option<BodyId> {
+    match b {
+        .Resident(spare) => spare
+        .Spilled(x) => .Some(x)
+    }
+}
+
+priv fn vs_free(mut w: Workspace, mut store: VersionStore, id: VersionId, spare: Option<BodyId>) needs { std.sys.Fs } fails { Error } {
+    vs_write(mut w, id, .Free(store.recycled, spare))?
+    store.recycled = .Some(id)
+}
+
+priv fn recycle_version(mut w: Workspace, mut store: VersionStore, id: VersionId) needs { std.sys.Fs } fails { Error } {
+    let node = get_version(mut w, id)?
+    vs_free(mut w, mut store, id, body_slot(node.body))?
+}
+
+/// Teardown follows the tile chain, not the version graph, so a damaged
+/// record can never keep a tile alive.
+priv fn vs_drop_tiles(mut w: Workspace, mut store: VersionStore) needs { std.sys.Fs } fails { Error } {
+    let cur = store.tail
+    let seen = 0u64
+    loop {
+        let .Some(block) = cur else { break }
+        if seen >= w.meta.high { fail Error.Corrupt }
+        seen += 1
+        let slot = load_block(mut w, block, .Versions)?
+        let prev = std.bytes.load_u64_le(w.meta.bytes[slot.raw].view_of(), 16)
+        free_block(mut w, block)?
+        cur = if prev == 0 { .None } else { .Some(BlockId { raw: prev }) }
+    }
+    store.tail = .None
+    store.used = 0
+    store.recycled = .None
+}
+
+// ---- frames owned by private versions ---------------------------------------
+
+@inline
+priv fn private_tag(page: PageId, v: VersionId) -> Tag { Tag { page, version: .Private(v) } }
+
+priv fn restamp(mut p: Pager, slot: FrameId) -> Ticket fails { Error } {
+    let stamp = tick(mut p.clock)?
+    let .Some(old) = p.pool.frames[slot.raw] else { fail Error.Corrupt }
+    let f = old
+    f.content = stamp
+    f.layout = .Unchecked
+    f.layout_local = false
+    p.pool.frames[slot.raw] = .Some(f)
+    ticket_for(slot, f)
+}
+
+/// Rename a resident frame in place with a fresh incarnation. The bytes
+/// stay; every older ticket for either tag dies.
+priv fn retag_frame(mut p: Pager, from: Tag, to: Tag) -> bool fails { Error } {
+    let .Some(at) = bucket(p.pool, from) else { return false }
+    if p.pool.buckets[at].frame.raw == NO_FRAME { return false }
+    let h = tag_hash(to)
+    let .Some(chk) = probe(p.pool, to, h) else { fail Error.Corrupt }
+    if p.pool.buckets[chk].frame.raw != NO_FRAME { fail Error.Corrupt }
+    let stamp = tick(mut p.clock)?
+    retag_bucket_hashed(mut p.pool, at, to, h, stamp, true)?
+}
+
+/// Install p.io.fork as the bytes of a fresh private tag.
+priv fn place_fork(mut p: Pager, page: PageId, v: VersionId) -> Ticket needs { std.sys.Fs } fails { Error } {
+    let tag = private_tag(page, v)
+    if p.io.fork.len() != p.pool.geometry.size || resident(p.pool, tag) is .Some { fail Error.Corrupt }
+    let slot = reserve_frame(mut p)?
+    let stamp = tick(mut p.clock)?
+    load_bytes(mut p.pool, slot, tag, stamp, p.io.fork.view_of())?
+}
+
+/// Overwrite a current private frame with p.io.fork.
+priv fn store_fork(mut p: Pager, t: Ticket) -> Ticket fails { Error } {
+    require_current(p.pool, t)?
+    let size = p.pool.geometry.size
+    if p.io.fork.len() != size || !(t.tag.version is .Private) { fail Error.Corrupt }
+    let (slab, base) = slab_address(p.pool.geometry, t.slot)
+    p.pool.slabs[slab.raw].copy_from_slice(base, p.io.fork.view_of(), 0, size)
+    restamp(mut p, t.slot)?
+}
+
+/// The initial bytes of a non-Existing write, staged in p.io.fork.
+/// Reuse keeps the trailer and clears the reusable area; Extend clears
+/// everything except the trailer of a still committed physical address.
+priv fn stage_init(mut p: Pager, page: PageId, cause: WriteCause) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    p.io.fork.clear()
+    match cause {
+        .Existing => fail Error.Corrupt
+        .Reuse => {
+            let t = fetch(mut p, page, .Current, .Seek)?
+            p.io.fork.push_bytes(frame_view(p.pool, t)?)
+            for i in page_header_off(page.raw)..g.usable { p.io.fork.set(i, 0) }
+        }
+        .Extend => {
+            if page.raw.to_u64() <= extent_pages(p.snap.head) && !(p.snap.head.extent is .Virtual) {
+                let t = fetch(mut p, page, .Committed, .Seek)?
+                p.io.fork.push_bytes(frame_view(p.pool, t)?)
+                for i in 0..g.usable { p.io.fork.set(i, 0) }
+            } else {
+                p.io.fork.resize(g.size, 0)
+            }
+        }
+        .FirstPage => {
+            let t = fetch(mut p, page, .Current, .Seek)?
+            p.io.fork.push_bytes(frame_view(p.pool, t)?)
+        }
+    }
+}
+
+// ---- transaction levels -----------------------------------------------------
+
+priv fn top_level(p: Pager) -> LevelId fails { Error } {
+    let n = p.edits.levels.len()
+    if n == 0 { fail Error.Transaction }
+    LevelId { raw: (n - 1).to_u32() }
+}
+
+priv fn vs_genesis(p: Pager) -> bool {
+    (p.snap.base is .Virtual) && (p.snap.head.extent is .Virtual)
+}
+
+priv fn vs_proven(p: Pager) -> bool {
+    match p.proof {
+        .Closed(lease, snap) => lease == p.lease.id && snap == p.snap.id
+        _ => false
+    }
+}
+
+/// ASCII case-folded FNV-1a hash matching `std.text.eq_ignore_ascii_case`.
+priv fn ident_hash(s: str) -> u64 {
+    let h: u64 = std.hash.FNV_BASIS
+    for i in 0..s.len {
+        h = (h ^ std.text.ascii_lower(s.byte(i)).to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+    }
+    h
+}
+
+priv fn level_name_bucket(name: LevelName, mask: u64) -> Option<u64> {
+    if name is .Named(n) { return .Some(ident_hash(n) & mask) }
+    .None
+}
+
+/// Build the descending LIFO bucket chains for all existing named levels.
+/// Index 0 is always the root level, so 0 acts as the empty-chain sentinel.
+priv fn index_named_levels(mut edits: Versions) {
+    let heads: Vec<u32> = Vec.filled(VS_NAME_BUCKETS, 0u32)
+    let mask = VS_NAME_BUCKETS - 1
+    for i in 1..edits.levels.len() {
+        let .Some(b) = level_name_bucket(edits.levels[i].name, mask) else { continue }
+        edits.levels[i].prev_named = heads[b]
+        edits.levels[i].name_bucket = b.to_u32()
+        heads[b] = i.to_u32()
+    }
+    edits.named_heads = move heads
+}
+
+priv fn truncate_levels(mut edits: Versions, target: u64) {
+    let k = edits.levels.len()
+    if k <= target { return }
+    let indexed = edits.named_heads.len() != 0
+    while k > target {
+        k -= 1
+        if edits.levels[k].name is .Named {
+            edits.named_marks -= 1
+            if indexed {
+                let b = edits.levels[k].name_bucket.to_u64()
+                edits.named_heads[b] = edits.levels[k].prev_named
+            }
+        }
+    }
+    edits.levels.truncate(target)
+}
+
+priv fn clear_levels(mut edits: Versions) {
+    edits.levels.clear()
+    edits.named_marks = 0
+    edits.wrote = false
+    if edits.named_heads.len() != 0 { edits.named_heads = [] }
+}
+
+priv fn poison(mut p: Pager) { p.phase = .Poisoned }
+
+/// Transition `p.phase` while keeping `.Poisoned` absorbing so no caller can
+/// clear a poisoned pager back to a live phase.
+priv fn set_phase(mut p: Pager, next: Phase) fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    p.phase = next
+}
+
+/// A read-only connection keeps `Phase.Snapshot` and `edits.live == .None`
+/// while tracking its explicit transaction and savepoint stack in `levels`.
+priv fn in_read_tx(p: Pager) -> bool {
+    !writer_access(p.lease.access) && p.phase is .Snapshot && p.edits.levels.len() != 0 && p.edits.live is .None
+}
+
+/// No file is written on BEGIN. A writer needs the closed proof of this
+/// lease and snapshot, or the checked virtual genesis. A reader opens an
+/// explicit or outer-savepoint snapshot transaction without entering Editing.
+priv fn begin(mut p: Pager, kind: Transaction) fails { Error } {
+    if !(p.phase is .Snapshot) || p.edits.levels.len() != 0 || p.edits.live is .Some { fail Error.Transaction }
+    if p.edits.heads.count != 0 || p.work.nodes.len() != 0 || p.edits.store.tail is .Some ||
+        p.edits.named_marks != 0 || p.edits.named_heads.len() != 0 || p.edits.wrote { fail Error.Corrupt }
+    let start = p.snap.head
+    if !writer_access(p.lease.access) {
+        if kind is .Auto { p.err_primary = ABI_READONLY; fail Error.Transaction }
+        p.edits.levels.push(Level { name: .Root, first: .None, start, schema: p.schema_epoch })
+        p.edits.tx = kind
+        return
+    }
+    if !vs_proven(p) {
+        if !vs_genesis(p) { fail Error.Transaction }
+        p.proof = .Closed(p.lease.id, p.snap.id)
+    }
+    p.edits.levels.push(Level { name: .Root, first: .None, start, schema: p.schema_epoch })
+    p.edits.live = .Some(start)
+    p.edits.tx = kind
+    p.io.proof_run = .None
+    edit_memo_reset(mut p)
+    seq_cache_clear(mut p.edits.seq)
+    set_phase(mut p, .Editing)?
+}
+
+/// A mark saves the live head by value and the schema epoch. O(1)
+/// excluding the name; no page, image or file is touched.
+priv fn push_mark(mut p: Pager, move name: LevelName) -> LevelId fails { Error } {
+    let start: Head = if in_read_tx(p) {
+        if !(name is .Named) { fail Error.Transaction }
+        p.snap.head
+    } else {
+        if !(p.phase is .Editing) { fail Error.Transaction }
+        let .Some(live) = p.edits.live else { fail Error.Corrupt }
+        if name is .Root { fail Error.Transaction }
+        live
+    }
+    let is_named = name is .Named
+    if is_named && p.edits.named_marks >= VS_NAMED_MARKS { fail Error.ResourceLimit }
+    let idx = p.edits.levels.len()
+    if idx == 0 { fail Error.Corrupt }
+    if idx > std.u32.MAX.to_u64() { fail Error.ResourceLimit }
+    if is_named && p.edits.named_heads.len() == 0 && idx >= VS_NAME_INDEX_MIN {
+        index_named_levels(mut p.edits)
+    }
+    let prev_named: u32 = 0
+    let name_bucket: u32 = 0
+    let buckets = p.edits.named_heads.len()
+    if is_named && buckets != 0 {
+        if level_name_bucket(name, buckets - 1) is .Some(b) {
+            prev_named = p.edits.named_heads[b]
+            name_bucket = b.to_u32()
+            p.edits.named_heads[b] = idx.to_u32()
+        }
+    }
+    p.edits.levels.push(Level { name, first: .None, start, schema: p.schema_epoch, prev_named, name_bucket })
+    if is_named { p.edits.named_marks += 1 }
+    LevelId { raw: idx.to_u32() }
+}
+
+/// The latest identifier-equal name wins.
+priv fn mark_named(p: Pager, name: str) -> LevelId fails { Error } {
+    if !(p.phase is .Editing) && !in_read_tx(p) { fail Error.Transaction }
+    if p.edits.named_marks == 0 { fail Error.Transaction }
+    let buckets = p.edits.named_heads.len()
+    if buckets != 0 {
+        let cur = p.edits.named_heads[ident_hash(name) & (buckets - 1)]
+        while cur != 0 {
+            if p.edits.levels[cur].name is .Named(n) {
+                if std.text.eq_ignore_ascii_case(n, name) { return LevelId { raw: cur } }
+            }
+            cur = p.edits.levels[cur].prev_named
+        }
+        fail Error.Transaction
+    }
+    let i = p.edits.levels.len()
+    while i > 0 {
+        i -= 1
+        if p.edits.levels[i].name is .Named(n) {
+            if std.text.eq_ignore_ascii_case(n, name) { return LevelId { raw: i.to_u32() } }
+        }
+    }
+    fail Error.Transaction
+}
+
+priv fn head_of(mut p: Pager, page: PageId) -> Option<VersionId> needs { std.sys.Fs } fails { Error } {
+    if p.edits.heads.count == 0 { return .None }
+    let d = p.edits.heads
+    match lookup_entry(mut p.work, d, page)? {
+        .Some(e) => match e {
+            .Head(v) => .Some(v)
+            _ => fail Error.Corrupt
+        }
+        .None => .None
+    }
+}
+
+priv fn set_head(mut p: Pager, page: PageId, v: Option<VersionId>) needs { std.sys.Fs } fails { Error } {
+    edit_memo_drop(mut p, page.raw)
+    let value: Option<Entry> = match v {
+        .Some(id) => .Some(.Head(id))
+        .None => .None
+    }
+    set_entry(mut p.work, mut p.edits.heads, page, value)?
+}
+
+@inline
+priv fn next_page(g: Geometry, n: u64) -> u64 {
+    if n + 1 == lock_page(g) { return n + 2 }
+    n + 1
+}
+
+/// Page-level minting for the Wave 1b engine. Wave 2's permit_at and
+/// permit_new mint the same right from a checked place or detached grant.
+priv fn permit_page(p: Pager, id: PageId, cause: WriteCause) -> Permit fails { Error } {
+    require_edit(p)?
+    let .Some(live) = p.edits.live else { fail Error.Corrupt }
+    let g = p.pool.geometry
+    let n = extent_pages(live)
+    let _ = page_id(g, id.raw.to_u64(), MAX_DB_PAGES)?
+    let ok = match cause {
+        .Existing => !(live.extent is .Virtual) && id.raw.to_u64() <= n
+        .Reuse => !(live.extent is .Virtual) && id.raw.to_u64() <= n && id.raw != 1
+        .Extend => !(live.extent is .Virtual) && id.raw.to_u64() == next_page(g, n)
+        .FirstPage => (live.extent is .Virtual) && id.raw == 1
+    }
+    if !ok { fail Error.Corrupt }
+    Permit { page: id, cause, revision: p.mutation }
+}
+
+/// The only write barrier. Reuse the current level's version, or link a
+/// new node above the previous head and fork; never overwrite the sole
+/// protected copy of an older private or committed page.
+priv fn writable(mut p: Pager, move permit: Permit) -> WriteTicket needs { std.sys.Fs } fails { Error } {
+    let Permit { page, cause, revision } = move permit
+    require_edit(p)?
+    if revision != p.mutation { fail Error.Corrupt }
+    seq_cache_touch(mut p.edits.seq, page)
+    let level = top_level(p)?
+    let .Some(live) = p.edits.live else { fail Error.Corrupt }
+    errdefer { p.phase = .Poisoned }
+    let head = head_of(mut p, page)?
+    if head is .Some(h) {
+        let v = h
+        let node = get_version(mut p.work, v)?
+        if node.page != page { fail Error.Corrupt }
+        if node.owner == level {
+            if node.proven_changed {
+                let cleared = node
+                cleared.proven_changed = false
+                put_version(mut p.work, v, cleared)?
+            }
+            if !(cause is .Existing) {
+                stage_init(mut p, page, cause)?
+                vs_extend(mut p, page, cause)?
+            }
+            let t = fetch(mut p, page, .Current, .Seek)?
+            if t.tag.version != .Private(v) { fail Error.Corrupt }
+            let ticket = if cause is .Existing { t } else { store_fork(mut p, t)? }
+            p.mutation = tick(mut p.clock)?
+            return WriteTicket { frame: ticket, version: v }
+        }
+    }
+    let first = p.edits.levels[level.raw].first
+    let id = add_version(mut p.work, mut p.edits.store, VersionNode {
+        page, owner: level, prior: head, next: first, body: .Resident(.None),
+    })?
+    let ticket = if cause is .Existing {
+        let src = fetch(mut p, page, .Current, .Seek)?
+        fork_frame(mut p, src, id)?
+    } else {
+        stage_init(mut p, page, cause)?
+        place_fork(mut p, page, id)?
+    }
+    set_head(mut p, page, .Some(id))?
+    p.edits.levels[level.raw].first = .Some(id)
+    vs_extend(mut p, page, cause)?
+    edit_memo_note(mut p, ticket)
+    p.mutation = tick(mut p.clock)?
+    let _ = live
+    WriteTicket { frame: ticket, version: id }
+}

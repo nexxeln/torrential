@@ -1,0 +1,643 @@
+namespace bsqlite;
+
+// Leaf: spool runs, ordered merge, the streaming bottom-up builder, the
+// public pure pack sink and VACUUM MAIN compaction. Every public operation is
+// locked (see HOLES.json). The builder uses the spine's partition and
+// encode_node; the database sinks write only through allocate_page,
+// permit_new / writable and patch_page.
+
+/// The largest image the pure pack sink will produce: 512 MiB.
+priv const MAX_PACK_IMAGE: u64 = 536_870_912
+
+@derive(Copy, Eq)
+priv enum StreamKind { Targets, Input, SecondaryChanges, BuildKeys, VerifyKeys }
+@derive(Copy)
+priv struct RunItem {
+    priv tree: TreeId, priv kind: ChangeKind, priv sequence: u64, priv at: u64, priv len: u64,
+}
+@derive(Copy)
+priv struct SpillRange { priv start: u64, priv len: u64 }
+@derive(Copy)
+priv struct RunStream { priv span: SpillRange, priv runs: u64 }
+@derive(Copy)
+priv struct RunHead { priv id: RunId, priv next: u64, priv end: u64, priv item: Option<RunItem> }
+priv struct Sorter {
+    priv mode: StreamKind, priv data: std.bytes.Bytes, priv items: Vec<RunItem>,
+    priv input: RunStream, priv output: RunStream, priv heads: Vec<RunHead>, priv position: u64,
+    priv bk_buf_at: u64,
+}
+pub struct Spool {
+    pub memory: std.bytes.Bytes, priv span: Option<SpillRange>, pub pos: u64,
+    priv bk_mode: BkSpoolMode, priv bk_buf_at: u64,
+}
+priv struct BuilderLevel {
+    pub height: u32, pub used: u64, pub left: Neighborhood, pub right: Neighborhood,
+}
+
+// ---- leaf-local state (bk_ prefixed) ---------------------------------------
+
+/// Bytes of buffered keys before a sort run spills.
+priv const BK_SORT_MEM: u64 = 65_536
+/// Bytes of buffered spool rows before the arrival-order spool spills.
+priv const BK_SPOOL_MEM: u64 = 65_536
+/// Per-head sequential read-ahead during k-way merge (8 * 16 KiB = 128 KiB).
+priv const BK_HEAD_BUF: u64 = 16_384
+/// Sequential read-ahead for a single sealed sorter or spilled spool stream.
+priv const BK_STREAM_BUF: u64 = 65_536
+/// The merge fan-in.
+priv const BK_HEADS: u64 = 8
+/// A run's count/byte prefix and one record's tree/change/sequence/len prefix.
+priv const BK_RUN_HEAD: u64 = 16
+priv const BK_REC_HEAD: u64 = 24
+
+@derive(Copy, Eq)
+priv enum BkPhase { Input, Chain, Flush, Finish, Root, Done }
+@derive(Copy, Eq)
+priv enum BkWait { Idle, Address, Written }
+
+priv struct Builder {
+    pub root: PageId, pub kind: NodeKind, pub geometry: Geometry,
+    pub levels: Vec<BuilderLevel>, pub pending: Encoded, pub previous: Option<SavedKey>,
+    priv bk_phase: BkPhase, priv bk_wait: BkWait,
+    /// The input cell in flight, its encoded body and its overflow walk.
+    priv bk_rowid: i64, priv bk_payload: std.bytes.Bytes, priv bk_body: std.bytes.Bytes,
+    priv bk_local: u64, priv bk_need: u64, priv bk_done: u64,
+    priv bk_cur: Option<PageId>, priv bk_next: Option<PageId>, priv bk_first: Option<PageId>,
+    /// The level being emitted, the finishing part and part count.
+    priv bk_level: u64, priv bk_part: u64, priv bk_parts: u64,
+    /// The staged streaming page and the divider that follows it.
+    priv bk_job: Neighborhood, priv bk_div: std.bytes.Bytes, priv bk_div_rowid: Option<i64>,
+}
+@derive(Copy)
+priv enum Feed { Cell(i64, [u8]), Finish, Address(PageId), Written }
+@derive(Copy)
+priv enum Demand { More, Allocate(u32), Emit(PageId), Done }
+
+priv fn bk_stream() -> RunStream { RunStream { span: SpillRange { start: 0, len: 0 }, runs: 0 } }
+
+// ---- private spool I/O ------------------------------------------------------
+
+priv fn bk_spool_write(mut w: Workspace, at: u64, src: [u8]) needs { std.sys.Fs } fails { Error } {
+    if at > std.sys.MAX_FILE_LEN || src.len > std.sys.MAX_FILE_LEN - at { fail Error.ResourceLimit }
+    ensure_private(mut w, .Spool)?
+    let file = ws_slot(w, .Spool)
+    ws_put(file, mut w.scratch, .Spool, at, src)?
+}
+
+priv fn bk_spool_read(mut w: Workspace, at: u64, len: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if at > std.sys.MAX_FILE_LEN || len > std.sys.MAX_FILE_LEN - at { fail Error.Io }
+    let file = ws_slot(w, .Spool)
+    ws_get(file, w.scratch, .Spool, at, len, mut out)?
+}
+
+/// How a spilled spool is currently using its `memory` buffer.
+@derive(Copy, Eq)
+priv enum BkSpoolMode { Idle, Write, Read }
+
+/// Bounded sequential read-ahead window covering `[at, at + buf.len())`.
+/// An empty `buf` represents an empty window regardless of `at`.
+priv struct BkReadBuf {
+    priv buf: std.bytes.Bytes, priv at: u64, priv cap: u64,
+}
+
+priv fn bk_read_buf(cap: u64) -> BkReadBuf {
+    BkReadBuf { buf: std.bytes.Bytes.new(), at: 0, cap }
+}
+
+/// Clear `buf`, dropping its heap allocation if it grew past twice `limit`.
+priv fn bk_reset_buf(mut buf: std.bytes.Bytes, limit: u64) {
+    if buf.cap() > limit * 2 { buf = std.bytes.Bytes.new() } else { buf.clear() }
+}
+
+/// Ensure `buf` (holding `[buf_at, buf_at + buf.len())`) contains `[at, at + len)`
+/// within `[0, end]` when `len <= cap`, refilling up to `cap` bytes on a miss.
+/// Returns `at - buf_at`.
+priv fn bk_buf_window(mut w: Workspace, mut buf: std.bytes.Bytes, mut buf_at: u64,
+                 at: u64, len: u64, end: u64, cap: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if at > end || len > end - at || len > cap { fail Error.Corrupt }
+    if len == 0 { return 0 }
+    let have = buf.len()
+    if have > 0 && at >= buf_at && at - buf_at < have {
+        let off = at - buf_at
+        if len <= have - off { return off }
+    }
+    let want = std.num.min(cap, end - at)
+    buf_at = at
+    buf.clear()
+    let ran = try bk_spool_read(mut w, at, want, mut buf)
+    if ran is .Err(e) {
+        buf.clear()
+        fail e
+    }
+    0
+}
+
+/// Copy `[at, at + len)` within `[0, end]` into `out` (cleared first), serving
+/// from `buf` when buffered and bypassing `buf` without growing it when `len > cap`.
+priv fn bk_buf_copy(mut w: Workspace, mut buf: std.bytes.Bytes, mut buf_at: u64,
+               at: u64, len: u64, end: u64, cap: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if at > end || len > end - at { fail Error.Corrupt }
+    out.clear()
+    if len == 0 { return }
+    if len > cap {
+        let ran = try bk_spool_read(mut w, at, len, mut out)
+        if ran is .Err(e) {
+            out.clear()
+            fail e
+        }
+        return
+    }
+    let off = bk_buf_window(mut w, mut buf, mut buf_at, at, len, end, cap)?
+    out.push_bytes(buf.view_range(off, off + len))
+}
+
+// ---- sorter ----------------------------------------------------------------
+
+priv fn sort_new(kind: StreamKind) -> Sorter {
+    Sorter {
+        mode: kind, data: std.bytes.Bytes.new(), items: [], input: bk_stream(),
+        output: bk_stream(), heads: [], position: 0, bk_buf_at: 0,
+    }
+}
+
+priv fn bk_change_code(kind: ChangeKind) -> u32 {
+    match kind {
+        .Add => 1
+        .Remove => 2
+        .Replace => 3
+    }
+}
+
+priv fn bk_change_of(code: u32) -> ChangeKind fails { Error } {
+    if code == 1 { return .Add }
+    if code == 2 { return .Remove }
+    if code == 3 { return .Replace }
+    fail Error.Corrupt
+}
+
+priv fn bk_rank(kind: ChangeKind) -> u64 {
+    match kind {
+        .Remove => 0
+        .Add => 1
+        .Replace => 2
+    }
+}
+
+/// tree, then the tree's full semantic key, then SecondaryChanges removal
+/// before insertion, then sequence.
+priv fn bk_cmp(cat: Catalog, mode: StreamKind, a: RunItem, ka: [u8], b: RunItem, kb: [u8],
+          mut l: Rec, mut r: Rec) -> Ordering fails { Error } {
+    if a.tree.raw < b.tree.raw { return .Less }
+    if a.tree.raw > b.tree.raw { return .Greater }
+    let ti = a.tree.raw.to_u64()
+    if ti >= cat.trees.len() { fail Error.Corrupt }
+    let spec = cat.trees[ti]
+    let terms = spec.order.len().to_u32()
+    let ord = if terms == 0 { std.slice.cmp<u8>(ka, kb) } else { compare_split(spec, ka, kb, terms, mut l, mut r)? }
+    if !(ord is .Equal) { return ord }
+    if mode is .SecondaryChanges {
+        let ra = bk_rank(a.kind)
+        let rb = bk_rank(b.kind)
+        if ra < rb { return .Less }
+        if ra > rb { return .Greater }
+    }
+    if a.sequence < b.sequence { return .Less }
+    if a.sequence > b.sequence { return .Greater }
+    .Equal
+}
+
+priv fn bk_item_cmp(cat: Catalog, mode: StreamKind, data: std.bytes.Bytes, a: RunItem, b: RunItem,
+               mut l: Rec, mut r: Rec) -> Ordering fails { Error } {
+    let ka = data.view_range(a.at, a.at + a.len)
+    let kb = data.view_range(b.at, b.at + b.len)
+    bk_cmp(cat, mode, a, ka, b, kb, mut l, mut r)?
+}
+
+/// Stable bottom-up merge sort of the batch descriptors (keys stay in data).
+priv fn bk_sort_items(mut items: Vec<RunItem>, cat: Catalog, mode: StreamKind, data: std.bytes.Bytes) fails { Error } {
+    let n = items.len()
+    if n < 2 { return }
+    let tmp = Vec.filled(n, items[0])
+    let l: Rec = Rec { types: [], offs: [], body: 0 }
+    let r: Rec = Rec { types: [], offs: [], body: 0 }
+    let width = 1u64
+    while width < n {
+        let lo = 0u64
+        while lo < n {
+            let mid = std.num.min(lo + width, n)
+            let hi = if width >= n - mid { n } else { mid + width }
+            let i = lo
+            let j = mid
+            let k = lo
+            while i < mid && j < hi {
+                let c = bk_item_cmp(cat, mode, data, items[i], items[j], mut l, mut r)?
+                if c is .Greater {
+                    tmp[k] = items[j]
+                    j += 1
+                } else {
+                    tmp[k] = items[i]
+                    i += 1
+                }
+                k += 1
+            }
+            while i < mid { tmp[k] = items[i]; i += 1; k += 1 }
+            while j < hi { tmp[k] = items[j]; j += 1; k += 1 }
+            lo = hi
+        }
+        for x in 0..n { items[x] = tmp[x] }
+        width += width
+    }
+}
+
+/// Append one serialized run record: tree, change, sequence, length, key.
+priv fn bk_put_record(mut out: std.bytes.Bytes, it: RunItem, key: [u8]) {
+    let base = out.len()
+    out.resize(base + BK_REC_HEAD, 0)
+    out.put_u32_le(base, it.tree.raw)
+    out.put_u32_le(base + 4, bk_change_code(it.kind))
+    out.put_u64_le(base + 8, it.sequence)
+    out.put_u64_le(base + 16, it.len)
+    out.push_bytes(key)
+}
+
+/// Sort the buffered batch and append it as one run in the input stream.
+priv fn bk_flush(mut w: Workspace, mut r: Sorter, cat: Catalog) needs { std.sys.Fs } fails { Error } {
+    if r.items.len() == 0 { return }
+    bk_sort_items(mut r.items, cat, r.mode, r.data)?
+    let at0 = if r.input.runs == 0 {
+        w.spool_top
+    } else {
+        if r.input.span.start > std.sys.MAX_FILE_LEN || r.input.span.len > std.sys.MAX_FILE_LEN - r.input.span.start {
+            fail Error.Corrupt
+        }
+        r.input.span.start + r.input.span.len
+    }
+    if r.input.runs != 0 && at0 != w.spool_top { fail Error.Corrupt }
+    let bytes = 0u64
+    for it in r.items {
+        if it.len > std.sys.MAX_FILE_LEN - BK_REC_HEAD || bytes > std.sys.MAX_FILE_LEN - (BK_REC_HEAD + it.len) {
+            fail Error.ResourceLimit
+        }
+        bytes += BK_REC_HEAD + it.len
+    }
+    if bytes > std.sys.MAX_FILE_LEN - BK_RUN_HEAD { fail Error.ResourceLimit }
+    let total = BK_RUN_HEAD + bytes
+    if at0 > std.sys.MAX_FILE_LEN || total > std.sys.MAX_FILE_LEN - at0 { fail Error.ResourceLimit }
+    // One write per run: the count/length prefix, then every record.
+    let buf = std.bytes.Bytes.with_capacity(total)
+    buf.resize(BK_RUN_HEAD, 0)
+    buf.put_u64_le(0, r.items.len())
+    buf.put_u64_le(8, bytes)
+    for it in r.items { bk_put_record(mut buf, it, r.data.view_range(it.at, it.at + it.len)) }
+    bk_spool_write(mut w, at0, buf.view_of())?
+    let at = at0 + total
+    if r.input.runs == 0 { r.input.span = SpillRange { start: at0, len: total } }
+    else { r.input.span.len += total }
+    r.input.runs += 1
+    w.spool_top = at
+    r.items.clear()
+    bk_reset_buf(mut r.data, BK_STREAM_BUF)
+}
+
+/// Read a run header at `at` (within `[at, limit] <= w.spool_top`), unconditionally
+/// clearing `buf` first so alternating merge passes never read stale bytes, and
+/// clamp the buffered window to the run's exact end.
+priv fn bk_load_head_buf(mut w: Workspace, at: u64, limit: u64, cap: u64,
+                    mut buf: std.bytes.Bytes, mut buf_at: u64) -> RunHead needs { std.sys.Fs } fails { Error } {
+    buf.clear()
+    buf_at = 0
+    if at > limit || limit > w.spool_top || limit - at < BK_RUN_HEAD { fail Error.Corrupt }
+    let off = bk_buf_window(mut w, mut buf, mut buf_at, at, BK_RUN_HEAD, limit, cap)?
+    let bytes = std.bytes.load_u64_le(buf.view_range(off, off + BK_RUN_HEAD), 8)
+    let start = at + BK_RUN_HEAD
+    if bytes > limit - start { fail Error.Corrupt }
+    let end = start + bytes
+    if buf_at <= end && buf.len() > end - buf_at { buf.truncate(end - buf_at) }
+    RunHead { id: RunId { raw: at + 1 }, next: start, end, item: .None }
+}
+
+/// Read one serialized run record at `at` within `[at, end]` using the cached
+/// window `[buf_at, buf_at + buf.len())`, copying the key into `key`.
+priv fn bk_read_record(mut w: Workspace, at: u64, end: u64, cap: u64,
+                  mut buf: std.bytes.Bytes, mut buf_at: u64,
+                  mut key: std.bytes.Bytes) -> RunItem needs { std.sys.Fs } fails { Error } {
+    if at > end || end - at < BK_REC_HEAD { fail Error.Corrupt }
+    let off = bk_buf_window(mut w, mut buf, mut buf_at, at, BK_REC_HEAD, end, cap)?
+    let h = buf.view_range(off, off + BK_REC_HEAD)
+    let tree = std.bytes.load_u32_le(h, 0)
+    let change = std.bytes.load_u32_le(h, 4)
+    let seq = std.bytes.load_u64_le(h, 8)
+    let len = std.bytes.load_u64_le(h, 16)
+    if len > end - at - BK_REC_HEAD { fail Error.Corrupt }
+    let kind = bk_change_of(change)?
+    bk_buf_copy(mut w, mut buf, mut buf_at, at + BK_REC_HEAD, len, end, cap, mut key)?
+    RunItem { tree: TreeId { raw: tree }, kind, sequence: seq, at, len }
+}
+
+priv fn bk_advance_head(mut w: Workspace, mut head: RunHead, mut rb: BkReadBuf,
+                   mut key: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if head.next >= head.end {
+        head.item = .None
+        key.clear()
+        return
+    }
+    let item = bk_read_record(mut w, head.next, head.end, rb.cap, mut rb.buf, mut rb.at, mut key)?
+    head.item = .Some(item)
+}
+
+/// Merge adjacent runs with at most BK_HEADS heads per pass until one run
+/// remains. A pass's output (the same records, fewer run headers) never
+/// exceeds the input span, so passes alternate between one second range of
+/// that size above the input and the input's own range: the spool grows by at
+/// most the input once, however many passes run.
+priv fn bk_merge(mut w: Workspace, cat: Catalog, mode: StreamKind, input: RunStream) -> RunStream needs { std.sys.Fs } fails { Error } {
+    let cap = input.span.len
+    let home = input.span.start
+    if home > std.sys.MAX_FILE_LEN || cap > std.sys.MAX_FILE_LEN - home { fail Error.Corrupt }
+    let aux = std.num.max(w.spool_top, home + cap)
+    if cap > std.sys.MAX_FILE_LEN - aux { fail Error.ResourceLimit }
+    if w.spool_top < aux + cap { w.spool_top = aux + cap }
+    let cur = input
+    let dst = aux
+    let l: Rec = Rec { types: [], offs: [], body: 0 }
+    let r: Rec = Rec { types: [], offs: [], body: 0 }
+    let heads: Vec<RunHead> = []
+    let keys: Vec<std.bytes.Bytes> = []
+    let rbufs: Vec<BkReadBuf> = []
+    let out = std.bytes.Bytes.with_capacity(BK_SORT_MEM + 256)
+    while cur.runs > 1 {
+        if cur.span.start > std.sys.MAX_FILE_LEN || cur.span.len > std.sys.MAX_FILE_LEN - cur.span.start {
+            fail Error.Corrupt
+        }
+        let cur_end = cur.span.start + cur.span.len
+        let out_runs = 0u64
+        let pos = cur.span.start
+        let opos = dst
+        let dst_end = dst + cap
+        let left = cur.runs
+        while left > 0 {
+            let take = std.num.min(BK_HEADS, left)
+            heads.clear()
+            let p = pos
+            for i in 0..take {
+                if i == rbufs.len() { rbufs.push(bk_read_buf(BK_HEAD_BUF)) }
+                let h = bk_load_head_buf(mut w, p, cur_end, BK_HEAD_BUF, mut rbufs[i].buf, mut rbufs[i].at)?
+                heads.push(h)
+                if i == keys.len() { keys.push(std.bytes.Bytes.new()) }
+                else { bk_reset_buf(mut keys[i], BK_SORT_MEM) }
+                p = h.end
+            }
+            for i in 0..take { bk_advance_head(mut w, mut heads[i], mut rbufs[i], mut keys[i])? }
+            let run_at = opos
+            bk_reset_buf(mut out, BK_SORT_MEM)
+            out.resize(BK_RUN_HEAD, 0)
+            let at = run_at
+            let done = 0u64
+            let byt = 0u64
+            loop {
+                let best = 0u64
+                let have = false
+                for i in 0..take {
+                    if heads[i].item is .Some(ai) {
+                        if !have {
+                            best = i
+                            have = true
+                        } else {
+                            let .Some(bi) = heads[best].item else { fail Error.Corrupt }
+                            let c = bk_cmp(cat, mode, ai, keys[i].view_of(), bi, keys[best].view_of(), mut l, mut r)?
+                            if c is .Less { best = i }
+                        }
+                    }
+                }
+                if !have { break }
+                let .Some(it) = heads[best].item else { fail Error.Corrupt }
+                bk_put_record(mut out, it, keys[best].view_of())
+                byt += BK_REC_HEAD + it.len
+                done += 1
+                if out.len() >= BK_SORT_MEM {
+                    let n = out.len()
+                    if at > dst_end || n > dst_end - at { fail Error.Corrupt }
+                    bk_spool_write(mut w, at, out.view_of())?
+                    at += n
+                    bk_reset_buf(mut out, BK_SORT_MEM)
+                }
+                heads[best].next += BK_REC_HEAD + it.len
+                heads[best].item = .None
+                if heads[best].next < heads[best].end {
+                    bk_advance_head(mut w, mut heads[best], mut rbufs[best], mut keys[best])?
+                }
+            }
+            if at > dst_end || out.len() > dst_end - at { fail Error.Corrupt }
+            if at == run_at {
+                out.put_u64_le(0, done)
+                out.put_u64_le(8, byt)
+                bk_spool_write(mut w, at, out.view_of())?
+            } else {
+                if out.len() > 0 { bk_spool_write(mut w, at, out.view_of())? }
+                let oh: [u8; 16] = [0u8; 16]
+                std.bytes.store_u64_le_slice(mut oh, 0, done)
+                std.bytes.store_u64_le_slice(mut oh, 8, byt)
+                bk_spool_write(mut w, run_at, oh)?
+            }
+            opos = run_at + BK_RUN_HEAD + byt
+            out_runs += 1
+            pos = p
+            left -= take
+        }
+        cur = RunStream { span: SpillRange { start: dst, len: opos - dst }, runs: out_runs }
+        dst = if dst == aux { home } else { aux }
+    }
+    cur
+}
+
+/// Finish input: sort the tail and merge spilled runs (<= 8 heads per pass) to one stream.
+priv fn sort_seal(mut w: Workspace, mut r: Sorter, cat: Catalog) needs { std.sys.Fs } fails { Error } {
+    if r.input.runs == 0 {
+        // Bounded: sort the batch in memory and serve it from items and data
+        // (output.runs stays 0); the spool is never opened.
+        bk_sort_items(mut r.items, cat, r.mode, r.data)?
+        r.output = bk_stream()
+        r.position = 0
+        r.bk_buf_at = 0
+        return
+    }
+    bk_flush(mut w, mut r, cat)?
+    bk_reset_buf(mut r.data, BK_STREAM_BUF)
+    r.bk_buf_at = 0
+    let one = if r.input.runs == 1 { r.input } else { bk_merge(mut w, cat, r.mode, r.input)? }
+    if one.runs != 1 || one.span.start > std.sys.MAX_FILE_LEN || one.span.len > std.sys.MAX_FILE_LEN - one.span.start {
+        fail Error.Corrupt
+    }
+    let one_end = one.span.start + one.span.len
+    // The sealed stream is one run: read past its prefix and prime r.data for sort_next.
+    let head = bk_load_head_buf(mut w, one.span.start, one_end, BK_STREAM_BUF, mut r.data, mut r.bk_buf_at)?
+    if head.end != one_end { fail Error.Corrupt }
+    r.output = one
+    r.position = head.next
+}
+
+/// Queue one keyed change. Order is by tree, then the tree's full semantic
+/// key (cat.trees[tree]), then sequence. Spills sorted runs to the workspace
+/// spool at the memory budget.
+priv fn sort_add(mut w: Workspace, mut r: Sorter, cat: Catalog, tree: TreeId, kind: ChangeKind, seq: u64, key: [u8]) needs { std.sys.Fs } fails { Error } {
+    if tree.raw.to_u64() >= cat.trees.len() { fail Error.Corrupt }
+    if r.items.len() >= 1 && (r.data.len() >= BK_SORT_MEM || key.len >= BK_SORT_MEM || r.items.len() >= 2048) {
+        bk_flush(mut w, mut r, cat)?
+    }
+    let at = r.data.len()
+    let len = key.len
+    r.data.push_bytes(key)
+    r.items.push(RunItem { tree, kind, sequence: seq, at, len })
+}
+
+/// The next item in order with its key copied into key (cleared first); .None at the end.
+priv fn sort_next(mut w: Workspace, mut r: Sorter, mut key: std.bytes.Bytes) -> Option<RunItem> needs { std.sys.Fs } fails { Error } {
+    if r.output.runs == 0 {
+        key.clear()
+        if r.position >= r.items.len() { return .None }
+        let it = r.items[r.position]
+        if it.at > r.data.len() || it.len > r.data.len() - it.at { fail Error.Corrupt }
+        key.push_bytes(r.data.view_range(it.at, it.at + it.len))
+        r.position += 1
+        return .Some(it)
+    }
+    if r.output.span.start > std.sys.MAX_FILE_LEN || r.output.span.len > std.sys.MAX_FILE_LEN - r.output.span.start {
+        fail Error.Corrupt
+    }
+    let end = r.output.span.start + r.output.span.len
+    if r.position < r.output.span.start { fail Error.Corrupt }
+    if r.position >= end {
+        key.clear()
+        return .None
+    }
+    let item = bk_read_record(mut w, r.position, end, BK_STREAM_BUF, mut r.data, mut r.bk_buf_at, mut key)?
+    r.position += BK_REC_HEAD + item.len
+    .Some(item)
+}
+
+// ---- arrival-order spool ---------------------------------------------------
+
+priv fn spool_new() -> Spool {
+    Spool { memory: std.bytes.Bytes.new(), span: .None, pos: 0, bk_mode: .Idle, bk_buf_at: 0 }
+}
+
+/// Write a spilled spool's buffered rows into the tail of its span, which
+/// spool_row reserved when it buffered them.
+priv fn bk_spool_flush(mut w: Workspace, mut s: Spool) needs { std.sys.Fs } fails { Error } {
+    if !(s.bk_mode is .Write) { return }
+    let len = s.memory.len()
+    if len > 0 {
+        let .Some(sp) = s.span else { fail Error.Corrupt }
+        if sp.start > std.sys.MAX_FILE_LEN || sp.len > std.sys.MAX_FILE_LEN - sp.start || len > sp.len { fail Error.Corrupt }
+        let end = sp.start + sp.len
+        if end > w.spool_top { fail Error.Corrupt }
+        bk_spool_write(mut w, end - len, s.memory.view_of())?
+        bk_reset_buf(mut s.memory, BK_SPOOL_MEM)
+    }
+    s.bk_mode = .Idle
+}
+
+/// Append one row in arrival order (LE64 length + bytes), spilling past the memory budget.
+priv fn spool_row(mut w: Workspace, mut s: Spool, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    if bytes.len > std.sys.MAX_FILE_LEN - 8 { fail Error.ResourceLimit }
+    let need = 8 + bytes.len
+    if s.span is .None {
+        let fits = need <= BK_SPOOL_MEM - std.num.min(BK_SPOOL_MEM, s.memory.len())
+        if fits {
+            s.memory.push_u64_le(bytes.len)
+            s.memory.push_bytes(bytes)
+            return
+        }
+        ensure_private(mut w, .Spool)?
+        let start = w.spool_top
+        let len = s.memory.len()
+        if start > std.sys.MAX_FILE_LEN || len > std.sys.MAX_FILE_LEN - start { fail Error.ResourceLimit }
+        if len > 0 { bk_spool_write(mut w, start, s.memory.view_of())? }
+        s.span = .Some(SpillRange { start, len })
+        w.spool_top = start + len
+        bk_reset_buf(mut s.memory, BK_SPOOL_MEM)
+        s.bk_mode = .Idle
+        s.bk_buf_at = 0
+    } else if s.bk_mode is .Read {
+        bk_reset_buf(mut s.memory, BK_SPOOL_MEM)
+        s.bk_mode = .Idle
+        s.bk_buf_at = 0
+    }
+    let .Some(sp) = s.span else { fail Error.Corrupt }
+    if sp.start > std.sys.MAX_FILE_LEN || sp.len > std.sys.MAX_FILE_LEN - sp.start { fail Error.Corrupt }
+    let at = sp.start + sp.len
+    if at != w.spool_top { fail Error.Corrupt }
+    if need > std.sys.MAX_FILE_LEN - at { fail Error.ResourceLimit }
+    let pending = if s.bk_mode is .Write { s.memory.len() } else { 0 }
+    if need > BK_SPOOL_MEM - std.num.min(BK_SPOOL_MEM, pending) { bk_spool_flush(mut w, mut s)? }
+    if need <= BK_SPOOL_MEM {
+        s.memory.push_u64_le(bytes.len)
+        s.memory.push_bytes(bytes)
+        s.bk_mode = .Write
+    } else {
+        let hdr: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut hdr, 0, bytes.len)
+        bk_spool_write(mut w, at, hdr)?
+        bk_spool_write(mut w, at + 8, bytes)?
+    }
+    // Reserve the row's range now, buffered or not, so another spool's later
+    // appends land above it.
+    s.span = .Some(SpillRange { start: sp.start, len: sp.len + need })
+    w.spool_top = at + need
+}
+
+/// Read the next row into row (cleared first); false at the logical end.
+priv fn spool_next(mut w: Workspace, mut s: Spool, mut row: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    spool_take(mut w, mut s, mut row, std.sys.MAX_FILE_LEN)?
+}
+
+priv fn spool_take(mut w: Workspace, mut s: Spool, mut row: std.bytes.Bytes, cap: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if s.span is .None {
+        let total = s.memory.len()
+        if s.pos > total { fail Error.Corrupt }
+        if s.pos == total {
+            row.clear()
+            return false
+        }
+        if total - s.pos < 8 { fail Error.Corrupt }
+        let hdr = s.memory.view_range(s.pos, s.pos + 8)
+        let len = std.bytes.load_u64_le(hdr, 0)
+        if len > cap || len > total - s.pos - 8 { fail Error.Corrupt }
+        row.clear()
+        row.push_bytes(s.memory.view_range(s.pos + 8, s.pos + 8 + len))
+        s.pos += 8 + len
+        return true
+    }
+    bk_spool_flush(mut w, mut s)?
+    let .Some(sp) = s.span else { fail Error.Corrupt }
+    if sp.start > w.spool_top || sp.len > w.spool_top - sp.start { fail Error.Corrupt }
+    if sp.start > std.sys.MAX_FILE_LEN || sp.len > std.sys.MAX_FILE_LEN - sp.start { fail Error.Corrupt }
+    if s.pos > sp.len { fail Error.Corrupt }
+    if s.pos == sp.len {
+        row.clear()
+        return false
+    }
+    if sp.len - s.pos < 8 { fail Error.Corrupt }
+    if !(s.bk_mode is .Read) {
+        // Size the read window once, to the capacity spool_retained charges.
+        let held = s.memory.cap()
+        if held < BK_STREAM_BUF || held > BK_STREAM_BUF * 2 { s.memory = std.bytes.Bytes.with_capacity(BK_STREAM_BUF) }
+        else { s.memory.clear() }
+        s.bk_buf_at = 0
+        s.bk_mode = .Read
+    }
+    let end = sp.start + sp.len
+    let at = sp.start + s.pos
+    let off = bk_buf_window(mut w, mut s.memory, mut s.bk_buf_at, at, 8, end, BK_STREAM_BUF)?
+    let len = std.bytes.load_u64_le(s.memory.view_range(off, off + 8), 0)
+    if len > cap || len > sp.len - s.pos - 8 { fail Error.Corrupt }
+    bk_buf_copy(mut w, mut s.memory, mut s.bk_buf_at, at + 8, len, end, BK_STREAM_BUF, mut row)?
+    s.pos += 8 + len
+    true
+}
+
+/// The most memory a spool holds from now until it is dropped: a spilled
+/// spool's first read sizes its window to BK_STREAM_BUF.
+priv fn spool_retained(s: Spool) -> u64 {
+    if s.span is .Some { std.num.max(s.memory.cap(), BK_STREAM_BUF) } else { s.memory.cap() }
+}

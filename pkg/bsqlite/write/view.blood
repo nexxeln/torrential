@@ -1,0 +1,358 @@
+namespace bsqlite
+
+/// A view is an addressable DML target, never a table number. Only the
+/// table alternative can reach the physical editor or key projections.
+@derive(Copy, Eq)
+priv enum ChangeTarget { Table(TableId), View(ObjectRef), Virtual(ObjectRef) }
+
+/// Derived under the trigger cache's layout stamp. Just the result shape
+/// for name binding and the compiled fragments; no stored rows or index.
+priv struct ViewSource { priv line: ObjectRef, priv shape: Table, priv fragments: Vec<ReadFragment> }
+
+priv fn view_object(cat: Catalog, index: u64) -> ObjectRef fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    for entry in objects.order {
+        if entry.slot is .View(i) && i.to_u64() == index { return entry.id }
+    }
+    fail Error.Corrupt
+}
+
+priv fn fts_object(cat: Catalog, index: u64) -> ObjectRef fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    for entry in objects.order {
+        if entry.slot is .Virtual(i) && i.to_u64() == index { return entry.id }
+    }
+    fail Error.Corrupt
+}
+
+priv fn fts_slot(cat: Catalog, id: ObjectRef) -> u64 fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    for entry in objects.order {
+        if entry.id == id && entry.slot is .Virtual(i) { return i.to_u64() }
+    }
+    fail Error.Corrupt
+}
+
+priv fn change_object(cat: Catalog, target: ChangeTarget) -> ObjectRef fails { Error } {
+    match target {
+        .Table(t) => table_object(cat, t)?,
+        .View(id) | .Virtual(id) => id,
+    }
+}
+
+priv fn event_target(cat: Catalog, id: ObjectRef) -> ChangeTarget fails { Error } {
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    for entry in objects.order {
+        if entry.id != id { continue }
+        if entry.slot is .Table(t) { return .Table(t) }
+        if entry.slot is .View { return .View(id) }
+        if entry.slot is .Virtual { return .Virtual(id) }
+        fail Error.Corrupt
+    }
+    fail Error.Corrupt
+}
+
+priv fn view_slot(views: [ViewSource], id: ObjectRef) -> u64 fails { Error } {
+    for i in 0..views.len { if views[i].line == id { return i } }
+    fail Error.Corrupt
+}
+
+priv fn view_source(views: [ViewSource], id: ObjectRef) -> view ViewSource from { views } fails { Error } {
+    views[view_slot(views, id)?]
+}
+
+priv fn target_meta(cat: Catalog, views: [ViewSource], target: ChangeTarget) -> view Table from { cat, views } fails { Error } {
+    if target is .View(id) { return views[view_slot(views, id)?].shape }
+    if target is .Virtual(id) { return cat.schema.fts[fts_slot(cat, id)?].shape }
+    let .Table(t) = target else { fail Error.Corrupt }
+    cat.schema.tables[t.raw]
+}
+
+priv fn resolve_target(cat: Catalog, name: str) -> ChangeTarget fails { Error } {
+    if cat.schema.view_index(name) is .Some(i) { return .View(view_object(cat, i)?) }
+    if cat.schema.fts_index(name) is .Some(i) { return .Virtual(fts_object(cat, i)?) }
+    if fts_is_shadow(cat.schema, name) { fail Error.Unsupported }
+    .Table(TableId { raw: ss_table(cat, name)?.to_u32() })
+}
+
+priv fn ensure_view(mut p: Pager, cat: Catalog, name: str, mut cache: TriggerCache) needs { std.sys.Fs } fails { Error } {
+    let .Some(vi) = cat.schema.view_index(name) else { return }
+    let id = view_object(cat, vi)?
+    for prior in cache.views { if prior.line == id { return } }
+    let view_name = cat.schema.views[vi].name
+    let fragments: Vec<ReadFragment> = []
+    let cols = describe_read(mut p, cat.schema, raw_source(view_name, false), [], mut fragments)?
+    let size = view_name.len + 512
+    if cols.len() == 0 || cols.len() > 32_767 { fail Error.Unsupported }
+    for col in cols { charge(mut size, 192 + col.name.len + col.decl.len)? }
+    for frag in fragments {
+        charge(mut size, 2048 + frag.sql.len * 3 + ss_query_bytes(frag.query) + frag.query.exprs.len() * 192)?
+    }
+    charge(mut cache.retained, size)?
+    let shape = Table { name: view_name.clone(), root: 0, sql: "", cols, without_rowid: true, rowid_alias: .None }
+    cache.views.push(ViewSource { line: id, shape, fragments })
+}
+
+/// Resolve only the target's result shape here. The DML compiler below
+/// this boundary remains responsible for syntax, slots and field binding.
+priv fn prepare_target(mut p: Pager, cat: Catalog, sql: [u8], mut cache: TriggerCache) needs { std.sys.Fs } fails { Error } {
+    if cat.schema.views.len() == 0 { return }
+    let d = Ddl { b: sql, at: 0 }
+    let first = d.take()
+    if d.accept("OR") { d.take() }
+    if tok_is(sql, first, "DELETE") { d.expect("FROM")? }
+    else if !tok_is(sql, first, "UPDATE") { d.expect("INTO")? }
+    let name = span_text(sql, object_name(mut d)?)
+    ensure_view(mut p, cat, name, mut cache)?
+}
+
+/// Views do not have locators. Freeze every matching OLD image before
+/// any callback, including duplicates and rows a callback will remove.
+/// Reuse the typed read binder and already compiled view definitions.
+priv fn view_targets(mut p: Pager, cat: Catalog, src: ViewSource, filter: Query, mut rows: Spool, hash_key: std.crypto.SipKey) needs { std.sys.Fs } fails { Error } {
+    reject_indexed_between(writable_ref(src.shape), filter)?
+    let query = raw_source(src.shape.name, false)
+    let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Execute(src.fragments.view_of()), hash_key }
+    let source = relation()
+    let sink = Output.memory()
+    let _ = run_query(mut p, mut query, cat.schema, mut env, Run { destination: .Typed }, mut source, mut sink)?
+    if source.cols.len() != src.shape.cols.len() { fail Error.Corrupt }
+    let tmp = std.bytes.Bytes.new()
+    for tuple in move source.rows {
+        if tuple.vals.len() != src.shape.cols.len() { fail Error.Corrupt }
+        let row = WriteRow { id: 0, vals: move tuple.vals }
+        if !mu_matches(filter, src.shape, row, mut tmp, live_sql(p))? { continue }
+        buffer_record(row.vals.view_of(), mut tmp)?
+        spool_row(mut p.work, mut rows, tmp.view_of())?
+    }
+}
+
+priv fn view_image(t: Table, bytes: [u8]) -> WriteRow fails { Error } {
+    let vals: Vec<OwnedVal> = []
+    decode_owned(bytes, t.cols.len() + 1, mut vals)?
+    if vals.len() != t.cols.len() { fail Error.Corrupt }
+    WriteRow { id: 0, vals }
+}
+
+priv fn modify_view(mut p: Pager, cat: Catalog, id: ObjectRef, m: Mutation, mut e: ExecScratch,
+               mut facts: Evidence, mut state: RuleState, mut work: StatementWork, mut tmp: TreeWork,
+               header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let src = view_source(state.cache.views.view_of(), id)?
+    view_targets(mut p, cat, src, m.query, mut work.targets, state.cache.hash_key)?
+    while spool_take(mut p.work, mut work.targets, mut e.row, MAX_BUFFERED_RECORD)? {
+        let t = view_source(state.cache.views.view_of(), id)?.shape
+        let old = view_image(t, e.row.view_of())?
+        let change: RowChange = if m.targets.len() == 0 { .Delete(move old) } else {
+            let next = mu_update(t, m, old, true, mut e.result, live_sql(p))?
+            record_budget(next.vals.view_of(), 0, [])?
+            .Update(move old, move next)
+        }
+        let event = mutation_event(cat, m, move change)?
+        run_event(mut p, cat, mut facts, mut state, mut work, mut tmp, move event,
+                  m.policy, .None, [], m.returning, header, mut out)?
+    }
+}
+
+/// A view has no storage step, not even for a projected INTEGER PRIMARY
+/// KEY. INSERT presents the supplied types to NEW and NULL for omissions.
+/// UPDATE instead applies the result columns' affinities on assignment.
+priv fn insert_view(mut p: Pager, cat: Catalog, id: ObjectRef, plan: InsertProgram, sql: [u8], src: DmlInput,
+               returning: Option<Query>, mut e: ExecScratch, mut facts: Evidence, mut state: RuleState,
+               mut work: StatementWork, mut tmp: TreeWork, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if plan.upsert is .Some { fail Error.Corrupt }
+    let width = view_source(state.cache.views.view_of(), id)?.shape.cols.len()
+    let input: [u8] = b""
+    let next = Token { kind: TK_END, off: 0, len: 0 }
+    let at = 0u64
+    if plan.input is .Values && src is .Script {
+        if plan.suffix_bytes > sql.len { fail Error.Corrupt }
+        input = sql[0..sql.len - plan.suffix_bytes]
+        next = lex_at(input, tok_after(ss_source(input)))
+    }
+    if plan.input is .Select(q) { mu_source(mut p, cat, q, plan.targets.len(), src, mut e, mut work.targets)? }
+    let vals: Vec<OwnedVal> = []
+    loop {
+        let row = WriteRow { id: 0, vals: Vec.filled(width, OwnedVal.Null) }
+        if !insert_fields(mut p, plan, src, input, mut next, mut at, mut e, mut work.targets, mut row, mut vals)? { break }
+        vals.reverse()
+        for dest in plan.targets {
+            let .Column(ci) = dest else { fail Error.Corrupt }
+            let value = try { vals.pop()? } catch { _ => fail Error.Corrupt }
+            row.vals[ci.raw] = move value
+        }
+        record_budget(row.vals.view_of(), 0, [])?
+        let event = row_event(id, .Insert(move row), [], .None)
+        run_event(mut p, cat, mut facts, mut state, mut work, mut tmp, move event,
+                  plan.policy, .None, [], returning, header, mut out)?
+        let last = if src is .Prepared { at == plan.tuples.fields.len() } else { next.kind == TK_END }
+        if plan.input is .Defaults || (plan.input is .Values && last) { break }
+    }
+}
+
+priv fn virtual_point_rowid(filter: Query) -> Option<Option<i64>> {
+    let .Some(fe) = filter.filter else { return .None }
+    let node = filter.exprs[fe.raw]
+    if node.kind is .CmpCol(cc) {
+        if cc.col == ROWID_COL && cc.op == CMP_EQ {
+            return match cc.lit {
+                .Int(v) => .Some(.Some(v)),
+                .Null => .Some(.None),
+                _ => .None,
+            }
+        }
+        return .None
+    }
+    let .Bin(bn) = node.kind else { return .None }
+    if bn.op != CMP_EQ && bn.op != CMP_IS { return .None }
+    let lhs = filter.exprs[bn.lhs.raw].kind
+    let rhs = filter.exprs[bn.rhs.raw].kind
+    let lit: Option<Val> = if lhs is .Rowid {
+        if rhs is .Lit(v) { .Some(v) } else { .None }
+    } else if rhs is .Rowid {
+        if lhs is .Lit(v) { .Some(v) } else { .None }
+    } else { .None }
+    match lit {
+        .Some(.Int(v)) => .Some(.Some(v)),
+        .Some(.Null) => .Some(.None),
+        _ => .None,
+    }
+}
+
+priv fn virtual_targets(mut p: Pager, cat: Catalog, id: ObjectRef, filter: Query, mut rows: Spool) needs { std.sys.Fs } fails { Error } {
+    let fi = fts_slot(cat, id)?
+    let ft = cat.schema.fts[fi]
+    if ft.content is .External | .Contentless { fail Error.Sql { at: 0 } }
+    if fts_query_has_match(filter) { fail Error.Unsupported }
+    let hci = ft.cols.len()
+    while hci < ft.shape.cols.len() {
+        if query_reads_col(filter, hci.to_u32()) { fail Error.Unsupported }
+        hci += 1
+    }
+    reject_indexed_between(writable_ref(ft.shape), filter)?
+    let sh = fts_open_shadows_cat(cat, ft)?
+    let d = decode_new()
+    let _ = fts_read_config(mut p, sh, mut d)?
+    let scan_spec = match sh.content {
+        .Some(cs) => cs,
+        .None => sh.docsize,
+    }
+    let tmp = std.bytes.Bytes.new()
+    if virtual_point_rowid(filter) is .Some(opt_rid) {
+        if opt_rid is .Some(rid) && fts_rowid_exists(mut p, scan_spec, rid, mut d)? {
+            let key_vals: [OwnedVal; 1] = [.Int(rid)]
+            buffer_record(key_vals, mut tmp)?
+            spool_row(mut p.work, mut rows, tmp.view_of())?
+        }
+        return
+    }
+    let ncols = ft.cols.len()
+    let is_normal = ft.content is .Normal
+    let c = open_cursor(p, scan_spec, .Current, .Asc)
+    let at = first(mut p, scan_spec, mut c)?
+    while at is .Some(pos) {
+        let rid = place_rowid(mut p, scan_spec, c, pos)?
+        let vals: Vec<OwnedVal> = Vec.filled(ft.shape.cols.len(), OwnedVal.Null)
+        if is_normal {
+            let data = payload_at(mut p, scan_spec, c, pos)?
+            load_payload(mut p, .Current, data, mut d.bytes)?
+            let decoded: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
+            decode_owned(d.bytes.view_of(), ncols + 2, mut decoded)?
+            if decoded.len() < ncols + 1 { fail Error.Corrupt }
+            let ci: u64 = 0
+            while ci < ncols {
+                vals[ci] = decoded[ci + 1].clone()
+                ci += 1
+            }
+        }
+        let row = WriteRow { id: rid, vals }
+        tmp.clear()
+        if mu_matches(filter, ft.shape, row, mut tmp, live_sql(p))? {
+            tmp.clear()
+            let key_vals: [OwnedVal; 1] = [.Int(rid)]
+            buffer_record(key_vals, mut tmp)?
+            spool_row(mut p.work, mut rows, tmp.view_of())?
+        }
+        at = advance(mut p, scan_spec, mut c, mut d)?
+    }
+}
+
+priv fn virtual_image(bytes: [u8]) -> WriteRow fails { Error } {
+    let vals: Vec<OwnedVal> = []
+    decode_owned(bytes, 2, mut vals)?
+    if vals.len() != 1 { fail Error.Corrupt }
+    let .Int(rid) = vals[0] else { fail Error.Corrupt }
+    WriteRow { id: rid, vals: [] }
+}
+
+priv fn modify_virtual(mut p: Pager, cat: Catalog, id: ObjectRef, m: Mutation, mut e: ExecScratch,
+                       mut facts: Evidence, mut state: RuleState, mut work: StatementWork, mut tmp: TreeWork,
+                       header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if m.targets.len() != 0 || m.returning is .Some || (m.policy is .Some(pol) && pol != .Abort) {
+        fail Error.Unsupported
+    }
+    let fi = fts_slot(cat, id)?
+    let ft = cat.schema.fts[fi]
+    if ft.content is .External | .Contentless { fail Error.Sql { at: 0 } }
+    let filter_q: Query = if m.deferred {
+        let flags: Vec<bool> = if !m.validated || m.correlated.len() != m.query.subqueries.len() {
+            validate_deferred_query(mut p, cat, ft.shape, m.query)?
+        } else {
+            m.correlated.clone()
+        }
+        for fl in flags { if fl { fail Error.Unsupported } }
+        let cache = init_sub_cache(flags.view_of())
+        let in_filter = filter_mask(m.query)
+        let dummy = WriteRow { id: 0, vals: Vec.filled(ft.shape.cols.len(), OwnedVal.Null) }
+        resolve_dml_subset_with_key(mut p, cat, ft.shape, m.query, dummy, mut cache, true, in_filter.view_of(), state.cache.hash_key)?
+    } else {
+        m.query
+    }
+    virtual_targets(mut p, cat, id, filter_q, mut work.targets)?
+    while spool_take(mut p.work, mut work.targets, mut e.row, MAX_BUFFERED_RECORD)? {
+        let old = virtual_image(e.row.view_of())?
+        let event = mutation_event(cat, m, .Delete(move old))?
+        run_event(mut p, cat, mut facts, mut state, mut work, mut tmp, move event,
+                  m.policy, .None, [], .None, header, mut out)?
+    }
+}
+
+priv fn insert_virtual(mut p: Pager, cat: Catalog, id: ObjectRef, plan: InsertProgram, sql: [u8], src: DmlInput,
+                  returning: Option<Query>, mut e: ExecScratch, mut facts: Evidence, mut state: RuleState,
+                  mut work: StatementWork, mut tmp: TreeWork, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if plan.policy is .Some || plan.upsert is .Some || returning is .Some { fail Error.Unsupported }
+    let fi = fts_slot(cat, id)?
+    let width = cat.schema.fts[fi].shape.cols.len()
+    let input: [u8] = b""
+    let next = Token { kind: TK_END, off: 0, len: 0 }
+    let at = 0u64
+    if plan.input is .Values && src is .Script {
+        if plan.suffix_bytes > sql.len { fail Error.Corrupt }
+        input = sql[0..sql.len - plan.suffix_bytes]
+        next = lex_at(input, tok_after(ss_source(input)))
+    }
+    if plan.input is .Select(q) { mu_source(mut p, cat, q, plan.targets.len(), src, mut e, mut work.targets)? }
+    let vals: Vec<OwnedVal> = []
+    loop {
+        let row = WriteRow { id: 0, vals: Vec.filled(width, OwnedVal.Null) }
+        let automatic = true
+        if !insert_fields(mut p, plan, src, input, mut next, mut at, mut e, mut work.targets, mut row, mut vals)? { break }
+        vals.reverse()
+        let data = 0u64
+        for dest in plan.targets {
+            let value = try { vals.pop()? } catch { _ => fail Error.Corrupt }
+            if dest is .Rowid {
+                if value is .Null { continue }
+                automatic = false
+                mu_assign(mut row, .Rowid, move value, .Integer, .None, true, mut data)?
+            } else if dest is .Column(ci) {
+                row.vals[ci.raw] = move value
+            }
+        }
+        let event = row_event(id, .Insert(move row), [], .None)
+        event.automatic = automatic
+        run_event(mut p, cat, mut facts, mut state, mut work, mut tmp, move event,
+                  plan.policy, .None, [], .None, header, mut out)?
+        let last = if src is .Prepared { at == plan.tuples.fields.len() } else { next.kind == TK_END }
+        if plan.input is .Defaults || (plan.input is .Values && last) { break }
+    }
+}

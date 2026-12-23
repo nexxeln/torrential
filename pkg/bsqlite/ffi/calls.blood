@@ -1,0 +1,1095 @@
+namespace bsqlite
+
+/// Internal FFI-dispatch selector for database-handle calls.
+@derive(Copy)
+priv enum ParentCall { Prepare, Exec, Export }
+/// Internal FFI-dispatch selector for prepared-statement calls.
+@derive(Copy)
+priv enum ChildCall { Step, Reset, Finish }
+
+priv fn run_parent(mut db: Database, handle: u64, call: ParentCall, sql: [u8], mut out: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    if call is .Export { return export_volume(mut db, mut out)? }
+    if call is .Prepare && sql.len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    let text = abi_sql(sql)?
+    if call is .Prepare { return publish_child(handle, mut db, move text)? }
+    let _ = db.exec(text)?
+    0
+}
+
+priv layer FixedClockLayer: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: clock_wall_ns() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// Internal fuzz shim preparing a statement against an open ABI database handle.
+@inline
+pub fn bsqlite.internal.abi_prepare(handle: u64, sql: [u8], mut out_stmt: u64) -> i32 needs { std.sys.Fs } {
+    let none: [u8; 0] = []
+    call_parent_inner(handle, .Prepare, sql, mut none, mut out_stmt)
+}
+
+/// Claim through restore is one critical section. Only a private volume
+/// exports its image; a file database refuses.
+@inline
+priv fn call_parent(handle: u64, call: ParentCall, sql: [u8], mut out: [u8], mut result: u64) -> i32 needs { std.sys.Fs } {
+    call_parent_inner(handle, call, sql, mut out, mut result)
+}
+
+priv fn call_parent_inner(handle: u64, call: ParentCall, sql: [u8], mut out: [u8], mut result: u64) -> i32 needs { std.sys.Fs } {
+    provide { FixedClockLayer } { call_parent_live(handle, call, sql, mut out, mut result) }
+}
+
+priv fn call_parent_live(handle: u64, call: ParentCall, sql: [u8], mut out: [u8], mut result: u64) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    result = 0
+    let c = match claim_db(handle) { .Err(rc) => return rc, .Ok(held) => move held }
+    defer put_db(move c)
+    if db_synthetic_busy(c.data[0].db) || (call is .Export && db_has_active(c.data[0].db)) { return ABI_BUSY }
+    clear_pager_err(mut c.data[0].db.session.pager)
+    if call is .Exec && c.data[0].db.session.pager.real_clock &&
+        c.data[0].db.session.pager.clock_wall_ns is .None && std.os.target_os() != 3u8 {
+        c.data[0].db.session.pager.real_now_ns = .Some(std.time.wall_ns())
+    }
+    defer { if c.data[0].db.session.pager.real_now_ns is .Some { c.data[0].db.session.pager.real_now_ns = .None } }
+    match (try run_parent(mut c.data[0].db, handle, call, sql, mut out)) {
+        .Err(e) => {
+            signal_poison(mut c.data[0].db)
+            let active_busy = e is .Busy && c.data[0].db.session.pager.err_primary == ABI_BUSY
+            let rc = record_pager_err(mut c.data[0].db.session.pager, mut c.data[0].last, mut c.data[0].meta, e)
+            if active_busy { c.data[0].meta.primary = ABI_BUSY; ABI_BUSY } else { rc }
+        }
+        .Ok(n) => {
+            result = n
+            clear_pager_err(mut c.data[0].db.session.pager)
+            clear_diag(mut c.data[0].last, mut c.data[0].meta)
+            ABI_OK
+        }
+    }
+}
+
+/// Finish alone consumes the entry. A failed completion still retires it;
+/// a wrong owner returns the statement intact.
+priv fn run_child(mut c: AbiConnection, mut child: AbiPrepared, call: ChildCall) -> i32 needs { std.sys.Fs } {
+    let was_failed = child.stmt.state is .Failed
+    clear_pager_err(mut c.db.session.pager)
+    if call is .Finish {
+        let finished = try finish_on_owner(mut child.stmt, mut c.db)
+        if finished is .Err(e) { return record_child_err(mut c, mut child, e, was_failed) }
+        clear_pager_err(mut c.db.session.pager)
+        clear_diag(mut c.last, mut c.meta)
+        return ABI_OK
+    }
+    let reply = try {
+        if call is .Step {
+            if !leased_owner(child.stmt, c.db) { fail Error.Usage }
+            if step_owned(mut child.stmt, mut c.db)? is .Row { ABI_ROW } else { ABI_DONE }
+        } else {
+            if !leased_owner(child.stmt, c.db) { fail Error.Usage }
+            if child.stmt.state is .Done && !(c.db.session.pager.phase is .Poisoned) { child.stmt.eager_done = false; child.stmt.state = .Ready }
+            else { reset_on_owner(mut child.stmt, mut c.db)? }
+            ABI_OK
+        }
+    }
+    match reply {
+        .Ok(rc) => {
+            clear_pager_err(mut c.db.session.pager)
+            clear_diag(mut child.last, mut child.meta)
+            clear_diag(mut c.last, mut c.meta)
+            rc
+        }
+        .Err(e) => record_child_err(mut c, mut child, e, was_failed),
+    }
+}
+
+priv fn record_child_err(mut c: AbiConnection, mut child: AbiPrepared, e: Error, was_failed: bool) -> i32 {
+    let meta = if was_failed && c.db.session.pager.err_primary == 0 && c.db.session.pager.err_ext == 0 {
+        child.meta
+    } else {
+        meta_from_err(c.db.session.pager, e)
+    }
+    let active_busy = e is .Busy && meta.primary == ABI_BUSY
+    clear_pager_err(mut c.db.session.pager)
+    child.last = .Error(e)
+    child.meta = meta
+    c.last = .Error(e)
+    c.meta = meta
+    if active_busy { ABI_BUSY } else { abi_code(e) }
+}
+
+/// `statement_owner` without the family word's acquire load. The caller
+/// holds both registry leases: `db` is the parent box that minted `st`, and
+/// it stays open while it has children, so its word is the family tag or,
+/// once poisoned, close-only. Neither refuses a statement the family check
+/// accepts; a statement of another connection fails the tag comparison.
+@inline
+priv fn leased_owner(st: Statement, db: Database) -> bool {
+    let .Some(f) = db.family else { return false }
+    f.tag == st.owner && st.serial != 0 && st.serial <= f.last_serial && f.children > 0
+}
+
+@derive(Copy)
+priv enum ResidentStep { NeedFs, Row, Done }
+
+/// A prepared .Point, .Single, or .Data range-sum aggregate read (when
+/// st.plan.range_sum.root != 0) stepped from resident pages alone, without
+/// std.sys.Fs. Every check the full step makes is settled first; anything
+/// more, or a page that is not resident, answers NeedFs before anything
+/// changes, and the caller runs the full step. Failures answer NeedFs too,
+/// so the full step reports them itself. It requires a leased owner and
+/// calls try_step_resident_in with allow_live_tx false, restricting
+/// execution to .PrivateVolume.
+priv fn try_step_resident(mut db: Database, mut st: Statement) -> ResidentStep {
+    if !leased_owner(st, db) { return .NeedFs }
+    try_step_resident_in(mut db, mut st, false)
+}
+
+/// The resident fast path for .Point, .Single, and .Data range-sum aggregate
+/// plans (when st.plan.range_sum.root != 0). Any gate or page that misses
+/// answers NeedFs before state changes. allow_live_tx permits live-guarded
+/// WAL read transactions, exclusive WAL without a held read lock, and pinned
+/// rollback-journal read snapshots on shared files in addition to
+/// .PrivateVolume.
+priv fn try_step_resident_in(mut db: Database, mut st: Statement, allow_live_tx: bool) -> ResidentStep {
+    if !(st.state is .Ready) || st.plan.writes || st.plan.uses_clock || st.cells.len() != 0 || db.active_serial != 0 { return .NeedFs }
+    if !db.session.pager.fast_paths || db.session.pager.phase is .Poisoned { return .NeedFs }
+    let private = db.session.pager.lease.scope is .PrivateVolume
+    if !private {
+        let pinned = allow_live_tx && !db.session.pager.tx_write_lock &&
+            db.session.pager.files.main is .Some && db.session.pager.files.shm is .Some
+        let live_tx = pinned && in_transaction(db.session.pager) && db.session.pager.lease.guard is .Live
+        let excl = pinned && exclusive_wal(db.session.pager) && !db.session.pager.read_lock_held
+        let rb_tx = allow_live_tx && in_transaction(db.session.pager) && !db.session.pager.tx_write_lock &&
+            db.session.pager.files.main is .Some && pinned_rollback_read(db.session.pager) &&
+            db.session.pager.phase is .Snapshot && db.session.pager.snap.base is .Main &&
+            db.session.pager.live_sql is .None && db.session.pager.real_now_ns is .None
+        if !live_tx && !excl && !rb_tx { return .NeedFs }
+    }
+    // Outside a transaction, ending a step releases locks, which needs the file.
+    if (!allow_live_tx || !in_transaction(db.session.pager)) && (db.session.pager.tx_write_lock || db.session.pager.read_lock_held) {
+        return .NeedFs
+    }
+    // ensure_fresh_session_in would refresh a live pin outside a transaction.
+    let access = db.session.pager.lease.access
+    if !in_transaction(db.session.pager) && (access is .Reader || access is .SharedWriter) &&
+        db.session.pager.lease.guard is .Live { return .NeedFs }
+    if st.plan.stamp != schema_stamp(db.session) || !catalog_current(db.session) || db.session.reading.len() != 0 { return .NeedFs }
+    if st.plan.body is .Point {
+        let width = st.column_count().to_u64()
+        let (got, root) = match st.plan.body {
+            .Point(pt) => (resident_point(mut db.session, pt.view(), st.values.view_of(), width, mut st.cells), pt.view().root),
+            _ => (ResidentStep.NeedFs, 0u32),
+        }
+        if got is .NeedFs { return .NeedFs }
+        let end = resident_end(mut db, mut st, root, got is .Row)
+        if end is .Row { st.state = .Pull }
+        return end
+    }
+    if st.plan.range_sum.root != 0 && st.plan.body is .Data {
+        let cell: OwnedVal = .Null
+        if resident_range_sum(mut db.session, st.plan.range_sum, st.values.view_of(), mut cell) is .NeedFs {
+            return .NeedFs
+        }
+        let end = resident_end(mut db, mut st, st.plan.range_sum.root, true)
+        if end is .Row {
+            st.single = move cell
+            st.state = .SingleRow
+        }
+        return end
+    }
+    let .Single(fast) = st.plan.body else { return .NeedFs }
+    if fast.slot.to_u64() >= st.values.len() { return .NeedFs }
+    let n = binding_bytes(st.values[fast.slot])
+    if n > fast.budget { return .NeedFs }
+    let cell: OwnedVal = .Null
+    let phase: StatementPhase = .SingleRow
+    let row = false
+    let root = 0u32
+    match fast.source {
+        .Once => {
+            let bytes = 0u64
+            if (try charge(mut bytes, 32 + n)) is .Err(_) { return .NeedFs }
+            phase = .BoundRow(fast.slot)
+            row = true
+        }
+        .Point { root: at, table, field } => {
+            let .Some(cat) = db.session.catalog else { return .NeedFs }
+            if !point_root_current(db.session.pager, cat.schema, at, table) { return .NeedFs }
+            root = at
+            if rowid_seek(st.values[fast.slot]) is .Some(k) {
+                // A refused seek leaves no trace: the full retry pays
+                // and remembers its own descent.
+                let mark = seek_mark(db.session.pager)
+                let read: Result<Option<PointAnswer>, Error> = try {
+                    match seek_resident_rowid(mut db.session.pager, at, k)? {
+                        .Some(found) => .Some(point_answer(field, k, found)?),
+                        .None => .None,
+                    }
+                }
+                match move read {
+                    .Ok(.Some(.Row(v))) => {
+                        cell = move v
+                        row = true
+                    }
+                    .Ok(.Some(.Absent)) => (),
+                    _ => {
+                        seek_undo(mut db.session.pager, mark)
+                        return .NeedFs
+                    }
+                }
+            }
+        }
+    }
+    let end = resident_end(mut db, mut st, root, row)
+    if end is .Row {
+        st.single = move cell
+        st.state = phase
+    }
+    end
+}
+
+/// Commit exactly what the full step would: activity, the SQL clock, the
+/// read rules, then the row or the end of this execution. A row leaves the
+/// caller to park the statement on it.
+@inline
+priv fn resident_end(mut db: Database, mut st: Statement, root: u32, row: bool) -> ResidentStep {
+    enter_reader_unchecked(mut db, mut st)
+    if st.plan.page_access { ss_page_access(mut db.session) }
+    stamp_sql_clock_if(mut db.session.pager, st.plan.uses_clock)
+    settle_plan_rules(mut db.session, root)
+    if row { return .Row }
+    leave_activity(mut db, mut st)
+    if db.active_readers == 0 && db.active_writer == 0 && !in_transaction(db.session.pager) {
+        db.session.pager.tx_snap = .None
+    }
+    st.state = .Done
+    .Done
+}
+
+/// start_point from resident pages only. A refusal or failure answers NeedFs
+/// with no cells and no trace of the seek, so the full step repeats it
+/// and reports it exactly.
+@inline
+priv fn resident_point(mut s: Session, plan: FastPoint, values: [OwnedVal], width: u64, mut cells: Vec<OwnedVal>) -> ResidentStep {
+    let .Some(cat) = s.catalog else { return .NeedFs }
+    if plan.slot.to_u64() >= values.len() || !point_root_current(s.pager, cat.schema, plan.root, plan.table) { return .NeedFs }
+    if binding_bytes(values[plan.slot]) > plan.budget { return .NeedFs }
+    let mark = seek_mark(s.pager)
+    let read: Result<ResidentStep, Error> = match plan.key {
+        .Rowid => {
+            let .Some(k) = rowid_seek(values[plan.slot]) else { return .Done }
+            try {
+                match seek_resident_rowid(mut s.pager, plan.root, k)? {
+                    .Some(.Missing) => ResidentStep.Done,
+                    .Some(.Local(payload)) => {
+                        point_cells(plan, payload, k, mut cells)?
+                        ResidentStep.Row
+                    }
+                    _ => ResidentStep.NeedFs,
+                }
+            }
+        }
+        .ClusterTextBin(desc) => match values[plan.slot] {
+            .Null => return .Done,
+            .Text(b) => try {
+                match seek_resident_index_text(mut s.pager, plan.root, b.view_of(), desc)? {
+                    .Some(.Missing) => ResidentStep.Done,
+                    .Some(.Local(payload)) => {
+                        point_cells(plan, payload, 0, mut cells)?
+                        ResidentStep.Row
+                    }
+                    _ => ResidentStep.NeedFs,
+                }
+            },
+            _ => return .NeedFs,
+        },
+    }
+    if read is .Ok(.Done) { return .Done }
+    if read is .Ok(.Row) && cells.len() == width { return .Row }
+    if cells.len() != 0 { cells.clear() }
+    seek_undo(mut s.pager, mark)
+    .NeedFs
+}
+
+/// Complete the second step of a singleton, single-column point hit, or
+/// multi-column `FastPoint` hit on an unpoisoned private volume, in-transaction
+/// live WAL lease, or exclusive WAL lease with no held autocommit locks,
+/// skipping the Fs error frame.
+/// Pack a resident `FastPoint` row directly from its borrowed leaf slice into
+/// caller batch buffers without pushing `OwnedVal` entries into `st.cells`.
+@overflow(wrap)
+@inline
+priv fn point_pack_payload_direct(plan: FastPoint, payload: [u8], rowid: i64,
+                             mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                             mut out_bytes: u32, mut need_bytes: bool) -> bool fails { Error } {
+    out_bytes = 0u32
+    need_bytes = false
+    let w = plan.count
+    if w == 0u64 || w > 8u64 || plan.need > 8u64 || w > tags.len() || w > vals.len() { return false }
+    let byte_cap = if bytes.len() > 0xffff_ffffu64 { 0xffff_ffffu64 } else { bytes.len() }
+    if plan.need == 0u64 {
+        for k in 0..w {
+            match plan.fields[k] {
+                .Rowid => { tags[k] = ABI_INTEGER.to_u8(); vals[k] = rowid.to_u64() }
+                .Stored { slot: _, affinity: _ } => { tags[k] = ABI_NULL.to_u8(); vals[k] = 0u64 }
+            }
+        }
+        return true
+    }
+    let plen = payload.len()
+    if plen == 0u64 || plen > MAX_PAGE_SIZE { return false }
+    let hb = payload[0]
+    if hb < 2u8 || hb >= 0x80u8 { return false }
+    let hlen = hb.to_u64()
+    if hlen > plen { return false }
+    let types = [0u32; 8]
+    let offs = [0u32; 8]
+    let at = 1u64
+    let boff = hlen
+    let fcount = 0u64
+    while at < hlen && fcount < plan.need {
+        let s = payload[at]
+        let (sv, fw) = if s < 0x80u8 {
+            if s == 7u8 || s == 10u8 || s == 11u8 { return false }
+            at += 1u64
+            (s.to_u32(), fast_serial_len(s))
+        } else {
+            if at + 1u64 >= hlen { return false }
+            let s2 = payload[at + 1u64]
+            if s2 >= 0x80u8 { return false }
+            let v = ((s & 0x7fu8).to_u32() << 7u32) | s2.to_u32()
+            if v < 0x80u32 { return false }
+            at += 2u64
+            (v, (v - 12u32).to_u64() >> 1u64)
+        }
+        if fw > plen - boff { return false }
+        types[fcount] = sv
+        offs[fcount] = boff.to_u32()
+        boff += fw
+        fcount += 1u64
+    }
+    if at == hlen && boff != plen { return false }
+    let bp = 0u64
+    let data = 0u64
+    let charged = 0u64
+    for k in 0..w {
+        match plan.fields[k] {
+            .Rowid => {
+                charge(mut charged, 32u64)?
+                tags[k] = ABI_INTEGER.to_u8()
+                vals[k] = rowid.to_u64()
+            }
+            .Stored { slot, affinity } => {
+                if slot >= fcount {
+                    charge(mut charged, 32u64)?
+                    tags[k] = ABI_NULL.to_u8()
+                    vals[k] = 0u64
+                } else {
+                    let st = types[slot]
+                    let off = offs[slot].to_u64()
+                    if st == 0u32 {
+                        charge(mut charged, 32u64)?
+                        tags[k] = ABI_NULL.to_u8()
+                        vals[k] = 0u64
+                    } else if st >= 12u32 {
+                        let fw = (st - 12u32).to_u64() >> 1u64
+                        if fw > MAX_BUFFERED_RECORD - data { fail Error.ResourceLimit }
+                        data += fw
+                        charge(mut charged, 32u64 + fw)?
+                        tags[k] = if (st & 1u32) == 1u32 { ABI_TEXT.to_u8() } else { ABI_BLOB.to_u8() }
+                        if fw == 0u64 {
+                            vals[k] = 0u64
+                        } else if fw >= byte_cap - bp {
+                            if byte_cap == 0u64 { need_bytes = true }
+                            return false
+                        } else {
+                            let end = bp + fw
+                            copy_bytes_exact(mut bytes[bp..end], payload[off..(off + fw)])
+                            bytes[end] = 0u8
+                            vals[k] = (bp << 32u64) | fw
+                            bp = end + 1u64
+                        }
+                    } else {
+                        let fw = (0x0088_6432_10u64 >> (st.to_u64() << 2u64)) & 0xfu64
+                        let v = page_int_inline(payload, off, st.to_u8(), fw)
+                        charge(mut charged, 32u64)?
+                        if affinity is .Real {
+                            tags[k] = ABI_FLOAT.to_u8()
+                            vals[k] = v.to_f64().to_bits()
+                        } else {
+                            tags[k] = ABI_INTEGER.to_u8()
+                            vals[k] = v.to_u64()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out_bytes = bp.to_u32()
+    true
+}
+
+/// Execute a resident `FastPoint` lookup and pack its single row directly into
+/// caller batch buffers. Returns `.NeedFs` with `seek_mark` undone if anything
+/// cannot be served directly (caller then runs `step_child_body`).
+@inline
+priv fn point_pack_can_run(db: Database, st: Statement, w: u64, allow_ac_rb: bool) -> bool {
+    if !(st.state is .Ready) || st.plan.writes || st.plan.uses_clock || st.cells.len() != 0u64 || db.active_serial != 0u64 {
+        return false
+    }
+    if db.session.pager.phase is .Poisoned || w == 0u64 || w > 8u64 { return false }
+    let in_tx = in_transaction(db.session.pager)
+    let private = db.session.pager.lease.scope is .PrivateVolume
+    if !private {
+        let pinned = !db.session.pager.tx_write_lock &&
+            db.session.pager.files.main is .Some && db.session.pager.files.shm is .Some
+        let live_tx = pinned && in_tx && db.session.pager.lease.guard is .Live
+        let excl = pinned && exclusive_wal(db.session.pager) && !db.session.pager.read_lock_held
+        let rb_tx = (in_tx || allow_ac_rb) && !db.session.pager.tx_write_lock &&
+            db.session.pager.files.main is .Some && pinned_rollback_read(db.session.pager) &&
+            db.session.pager.phase is .Snapshot && db.session.pager.snap.base is .Main &&
+            db.session.pager.live_sql is .None && db.session.pager.real_now_ns is .None
+        if !live_tx && !excl && !rb_tx { return false }
+    }
+    if !in_tx && (db.session.pager.tx_write_lock || (db.session.pager.read_lock_held && !allow_ac_rb)) {
+        return false
+    }
+    let access = db.session.pager.lease.access
+    if !in_tx && (access is .Reader || access is .SharedWriter) &&
+        db.session.pager.lease.guard is .Live { return false }
+    st.plan.stamp == schema_stamp(db.session) && catalog_current(db.session) && db.session.reading.len() == 0u64
+}
+
+priv fn step_single_pack_fs(mut db: Database, mut st: Statement, fs: FastSelect,
+                            mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                            mut out_bytes: u32, mut need_bytes: bool) -> ResidentStep needs { std.sys.Fs } {
+    let .Point { root, table, field } = fs.source else { return .NeedFs }
+    let need = match field { .Rowid => 0u64, .Stored { slot, affinity: _ } => if slot < 8u64 { slot + 1u64 } else { return .NeedFs } }
+    let .Some(cat) = db.session.catalog else { return .NeedFs }
+    if st.column_count().to_u64() != 1u64 || fs.slot.to_u64() >= st.values.len() ||
+        !point_root_current(db.session.pager, cat.schema, root, table) || binding_bytes(st.values[fs.slot]) > fs.budget {
+        return .NeedFs
+    }
+    let .Some(k) = rowid_seek(st.values[fs.slot]) else { return resident_end(mut db, mut st, root, false) }
+    let plan = FastPoint { slot: fs.slot, root, table, budget: fs.budget, count: 1u64, need, fields: [field; 8], key: .Rowid }
+    let mark = seek_mark(db.session.pager)
+    let read: Result<ResidentStep, Error> = try {
+        match seek_local_rowid(mut db.session.pager, root, k)? {
+            .Missing => ResidentStep.Done,
+            .Local(payload) => if point_pack_payload_direct(plan, payload, k, mut tags, mut vals, mut bytes, mut out_bytes, mut need_bytes)? {
+                ResidentStep.Row
+            } else { ResidentStep.NeedFs },
+            _ => ResidentStep.NeedFs,
+        }
+    }
+    match read {
+        .Ok(.Done) => resident_end(mut db, mut st, root, false),
+        .Ok(.Row) => { let end = resident_end(mut db, mut st, root, true); if end is .Row { st.state = .SingleRow }; end }
+        _ => { out_bytes = 0u32; seek_undo(mut db.session.pager, mark); .NeedFs }
+    }
+}
+
+@inline
+priv fn try_step_resident_point_pack(mut db: Database, mut st: Statement, w: u64,
+                                mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                                mut out_bytes: u32, mut need_bytes: bool) -> ResidentStep {
+    out_bytes = 0u32
+    need_bytes = false
+    if !point_pack_can_run(db, st, w, false) { return .NeedFs }
+    let .Point(pt) = st.plan.body else { return .NeedFs }
+    let plan = pt.view()
+    if plan.count != w || st.column_count().to_u64() != w { return .NeedFs }
+    let .Some(cat) = db.session.catalog else { return .NeedFs }
+    if plan.slot.to_u64() >= st.values.len() || !point_root_current(db.session.pager, cat.schema, plan.root, plan.table) {
+        return .NeedFs
+    }
+    if binding_bytes(st.values[plan.slot]) > plan.budget { return .NeedFs }
+    let mark = seek_mark(db.session.pager)
+    let read: Result<ResidentStep, Error> = match plan.key {
+        .Rowid => {
+            let .Some(k) = rowid_seek(st.values[plan.slot]) else { return resident_end(mut db, mut st, plan.root, false) }
+            try {
+                match seek_resident_rowid(mut db.session.pager, plan.root, k)? {
+                    .Some(.Missing) => ResidentStep.Done,
+                    .Some(.Local(payload)) => if point_pack_payload_direct(plan, payload, k, mut tags, mut vals, mut bytes, mut out_bytes, mut need_bytes)? {
+                        ResidentStep.Row
+                    } else { ResidentStep.NeedFs },
+                    _ => ResidentStep.NeedFs,
+                }
+            }
+        }
+        .ClusterTextBin(desc) => match st.values[plan.slot] {
+            .Null => return resident_end(mut db, mut st, plan.root, false),
+            .Text(b) => try {
+                match seek_resident_index_text(mut db.session.pager, plan.root, b.view_of(), desc)? {
+                    .Some(.Missing) => ResidentStep.Done,
+                    .Some(.Local(payload)) => if point_pack_payload_direct(plan, payload, 0i64, mut tags, mut vals, mut bytes, mut out_bytes, mut need_bytes)? {
+                        ResidentStep.Row
+                    } else { ResidentStep.NeedFs },
+                    _ => ResidentStep.NeedFs,
+                }
+            },
+            _ => return .NeedFs,
+        },
+    }
+    match read {
+        .Ok(.Done) => resident_end(mut db, mut st, plan.root, false),
+        .Ok(.Row) => {
+            let end = resident_end(mut db, mut st, plan.root, true)
+            if end is .Row { st.state = .Pull }
+            end
+        }
+        _ => {
+            out_bytes = 0u32
+            seek_undo(mut db.session.pager, mark)
+            .NeedFs
+        }
+    }
+}
+
+/// Execute a pinned/private `FastPoint` lookup with disk fetches allowed and pack
+/// its single row directly into caller batch buffers.
+@inline
+priv fn try_step_point_pack_fs(mut db: Database, mut st: Statement, w: u64,
+                          mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                          mut out_bytes: u32, mut need_bytes: bool) -> ResidentStep needs { std.sys.Fs } {
+    try_step_point_pack_fs_inner(mut db, mut st, w, false, mut tags, mut vals, mut bytes, mut out_bytes, mut need_bytes)
+}
+
+@inline
+priv fn try_step_point_pack_fs_rb(mut db: Database, mut st: Statement, w: u64,
+                                  mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                                  mut out_bytes: u32, mut need_bytes: bool) -> ResidentStep needs { std.sys.Fs } {
+    try_step_point_pack_fs_inner(mut db, mut st, w, true, mut tags, mut vals, mut bytes, mut out_bytes, mut need_bytes)
+}
+
+priv fn try_step_point_pack_fs_inner(mut db: Database, mut st: Statement, w: u64, allow_ac_rb: bool,
+                                     mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                                     mut out_bytes: u32, mut need_bytes: bool) -> ResidentStep needs { std.sys.Fs } {
+    out_bytes = 0u32
+    need_bytes = false
+    if !point_pack_can_run(db, st, w, allow_ac_rb) { return .NeedFs }
+    let .Point(pt) = st.plan.body else {
+        if w == 1u64 && st.plan.body is .Single(fs) {
+            return step_single_pack_fs(mut db, mut st, fs, mut tags, mut vals, mut bytes, mut out_bytes, mut need_bytes)
+        }
+        return .NeedFs
+    }
+    let plan = pt.view()
+    if plan.count != w || st.column_count().to_u64() != w { return .NeedFs }
+    let .Some(cat) = db.session.catalog else { return .NeedFs }
+    if plan.slot.to_u64() >= st.values.len() || !point_root_current(db.session.pager, cat.schema, plan.root, plan.table) {
+        return .NeedFs
+    }
+    if binding_bytes(st.values[plan.slot]) > plan.budget { return .NeedFs }
+    let mark = seek_mark(db.session.pager)
+    let read: Result<ResidentStep, Error> = match plan.key {
+        .Rowid => {
+            let .Some(k) = rowid_seek(st.values[plan.slot]) else { return resident_end(mut db, mut st, plan.root, false) }
+            try {
+                match seek_local_rowid(mut db.session.pager, plan.root, k)? {
+                    .Missing => ResidentStep.Done,
+                    .Local(payload) => if point_pack_payload_direct(plan, payload, k, mut tags, mut vals, mut bytes, mut out_bytes, mut need_bytes)? {
+                        ResidentStep.Row
+                    } else { ResidentStep.NeedFs },
+                    _ => ResidentStep.NeedFs,
+                }
+            }
+        }
+        .ClusterTextBin(desc) => match st.values[plan.slot] {
+            .Null => return resident_end(mut db, mut st, plan.root, false),
+            .Text(b) => try {
+                match seek_local_index_text(mut db.session.pager, plan.root, b.view_of(), desc)? {
+                    .Some(.Missing) => ResidentStep.Done,
+                    .Some(.Local(payload)) => if point_pack_payload_direct(plan, payload, 0i64, mut tags, mut vals, mut bytes, mut out_bytes, mut need_bytes)? {
+                        ResidentStep.Row
+                    } else { ResidentStep.NeedFs },
+                    _ => ResidentStep.NeedFs,
+                }
+            },
+            _ => return .NeedFs,
+        },
+    }
+    match read {
+        .Ok(.Done) => resident_end(mut db, mut st, plan.root, false),
+        .Ok(.Row) => {
+            let end = resident_end(mut db, mut st, plan.root, true)
+            if end is .Row { st.state = .Pull }
+            end
+        }
+        _ => {
+            out_bytes = 0u32
+            seek_undo(mut db.session.pager, mark)
+            .NeedFs
+        }
+    }
+}
+
+@inline
+priv fn finish_single_resident(mut db: Database, mut st: Statement) -> bool {
+    let is_point = st.state is .Pull && st.plan.body is .Point
+    if !is_point && !(st.state is .SingleRow | .BoundRow) { return false }
+    if !db.session.pager.fast_paths || db.session.pager.phase is .Poisoned { return false }
+    let in_tx = in_transaction(db.session.pager)
+    let private = db.session.pager.lease.scope is .PrivateVolume
+    let rb_tx = in_tx && !db.session.pager.tx_write_lock && pinned_rollback_read(db.session.pager)
+    if !private && !(in_tx && db.session.pager.lease.guard is .Live) && !exclusive_wal(db.session.pager) && !rb_tx { return false }
+    if !in_tx && (db.session.pager.tx_write_lock || db.session.pager.read_lock_held) { return false }
+    finish_single_retire(mut db, mut st, is_point, in_tx)
+}
+
+@inline(always)
+priv fn finish_single_retire(mut db: Database, mut st: Statement, is_point: bool, in_tx: bool) -> bool {
+    if db.active_readers != 1 || db.active_writer != 0 || db.active_serial != st.serial || st.active_kind != .Reader { return false }
+    if st.plan.writes || st.plan.body is .Command { return false }
+    if is_point {
+        if st.frame.len() != 0 || st.reading.len() != 0 || db.session.frame_owner == st.serial { return false }
+        if st.cells.len() != 0 { st.cells.clear() }
+    } else {
+        if st.cells.len() != 0 { return false }
+        if st.state is .SingleRow { clear_owned_val(mut st.single) }
+    }
+    leave_activity(mut db, mut st)
+    if !in_tx { db.session.pager.tx_snap = .None }
+    if st.clock is .Some { st.clock = .None }
+    st.eager_done = false
+    st.state = .Done
+    true
+}
+
+@inline
+priv fn finish_single_rollback_ac(mut db: Database, mut st: Statement) -> bool needs { std.sys.Fs } {
+    let is_point = st.state is .Pull && st.plan.body is .Point
+    let p = db.session.pager
+    if (!is_point && !(st.state is .SingleRow | .BoundRow)) || !p.fast_paths || p.phase is .Poisoned || p.tx_write_lock || !p.read_lock_held {
+        return false
+    }
+    if st.frame.len() != 0 || st.reading.len() != 0 || db.session.frame_owner == st.serial { return false }
+    if !finish_single_retire(mut db, mut st, is_point, false) { return false }
+    release_rollback_main_lock(mut db.session.pager, false)
+    true
+}
+
+priv fn step_child(handle: u64) -> i32 needs { std.sys.Fs } {
+    provide { FixedClockLayer } { step_child_live(handle) }
+}
+
+@derive(Copy)
+priv enum FastDmlOutcome { Skip, Fallback, Done(i32) }
+
+@derive(Copy)
+priv enum StepGateMode { RangeRow, FastSlow, CheckKeep, CheckBump }
+
+/// Run an in-transaction non-RETURNING, non-clock `FastDml` statement directly
+/// without entering `step_owned` / `step_checked` / `start_on_owner`.
+/// Caller preconditions: `child.stmt.plan.writes` and `in_transaction(c.db.session.pager)`.
+/// Returns `.Fallback` when `fast_dml` ran and returned `.Ok(false)` so
+/// `start_on_owner` skips invoking it a second time.
+priv fn try_step_fast_dml(mut c: AbiConnection, mut child: AbiPrepared) -> FastDmlOutcome needs { std.sys.Fs } {
+    let fast_uses_clock = child.stmt.plan.uses_clock && !(child.stmt.plan.fast is .Some(.UpdateChecked(_)))
+    if fast_uses_clock || (c.db.active_serial | c.db.active_readers.to_u64() | c.db.active_writer) != 0 { return .Skip }
+    if (child.stmt.cells.len() | child.stmt.reading.len() | child.stmt.frame.len()) != 0 ||
+        c.db.session.frame_owner == child.stmt.serial {
+        return .Skip
+    }
+    if c.db.session.pager.phase is .Poisoned ||
+        c.db.session.pager.live_sql is .Some || c.db.session.pager.real_now_ns is .Some {
+        return .Skip
+    }
+    let private = c.db.session.pager.lease.scope is .PrivateVolume
+    let pinned_excl = exclusive_wal(c.db.session.pager) &&
+        c.db.session.pager.files.main is .Some &&
+        c.db.session.pager.files.shm is .Some &&
+        c.db.session.pager.files.wal is .Some
+    if !private && !pinned_excl && !(c.db.session.pager.lease.guard is .Live && c.db.session.pager.tx_write_lock &&
+        c.db.session.pager.files.main is .Some && c.db.session.pager.files.shm is .Some) {
+        return .Skip
+    }
+    if child.stmt.plan.stamp != schema_stamp(c.db.session) || !catalog_current(c.db.session) { return .Skip }
+    let .Some(fast) = child.stmt.plan.fast else { return .Skip }
+    let .Data(program) = child.stmt.plan.body else { return .Skip }
+    let saved_real_clock = c.db.session.pager.real_clock
+    c.db.session.pager.real_clock = false
+    c.db.session.pager.stepped = true
+    if child.stmt.plan.page_access { ss_page_access(mut c.db.session) }
+    clear_pager_err(mut c.db.session.pager)
+    let ran = try fast_dml(mut c.db.session, fast, program.view(), child.stmt.values.view_of())
+    c.db.session.pager.real_clock = saved_real_clock
+    c.db.session.pager.stepped = false
+    match ran {
+        .Ok(false) => {
+            if c.db.session.pager.phase is .Poisoned {
+                release_session_locks(mut c.db.session)
+                signal_poison(mut c.db)
+            }
+            .Fallback
+        }
+        .Ok(true) => {
+            // `fast_dml` runs inside an open transaction and never commits,
+            // changes `files.shm`, grows committed WAL frames, or alters
+            // `lease.guard`; `signal_poison` calls `drop_db_maps` below on poison.
+            if child.stmt.clock is .Some { child.stmt.clock = .None }
+            if c.db.session.pager.phase is .Poisoned {
+                release_session_locks(mut c.db.session)
+                signal_poison(mut c.db)
+                child.stmt.state = .Spent
+                return .Done(record_child_err(mut c, mut child, Error.Io, false))
+            }
+            child.stmt.state = .Done
+            .Done(ABI_DONE)
+        }
+        .Err(e) => {
+            if c.db.shm.len_linear() != 0 || c.db.session.pager.files.shm is .Some || c.db.shm_tried is .Some { sync_shm_map(mut c.db) }
+            if child.stmt.clock is .Some { child.stmt.clock = .None }
+            child.stmt.state = .Failed(e)
+            if c.db.session.pager.phase is .Poisoned {
+                release_session_locks(mut c.db.session)
+                signal_poison(mut c.db)
+            }
+            .Done(record_child_err(mut c, mut child, e, false))
+        }
+    }
+}
+
+priv fn step_child_slow(mut c: AbiConnection, mut child: AbiPrepared, skip_fast_dml: bool) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let was_failed = child.stmt.state is .Failed
+    clear_pager_err(mut c.db.session.pager)
+    if child.stmt.state is .Ready && c.db.session.pager.real_clock && c.db.session.pager.clock_wall_ns is .None &&
+        std.os.target_os() != 3u8 &&
+        (child.stmt.plan.uses_clock || child.stmt.plan.stamp != schema_stamp(c.db.session)) {
+        c.db.session.pager.real_now_ns = .Some(std.time.wall_ns())
+    }
+    let stepped: Result<ResidentStep, Error> = try {
+        if step_owned_in(mut child.stmt, mut c.db, skip_fast_dml)? is .Row { ResidentStep.Row } else { ResidentStep.Done }
+    }
+    if c.db.session.pager.real_now_ns is .Some { c.db.session.pager.real_now_ns = .None }
+    match stepped {
+        .Ok(done) => if done is .Row { ABI_ROW } else { ABI_DONE },
+        .Err(e) => record_child_err(mut c, mut child, e, was_failed),
+    }
+}
+
+@inline
+priv fn try_pop_range_buf(mut child: AbiPrepared) -> bool {
+    let pos = child.stmt.rb_pos
+    if pos >= child.stmt.rb_len || !drain_buf_is_int2(child.stmt.rb_kind) || !(child.stmt.state is .Pull) { return false }
+    let want = child.stmt.rb_gate
+    let ok = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(child.stmt.gate, |word: std.sync.Atomic<u64>| -> bool {
+        std.sync.Atomic.load(word, .Acquire) == want
+    })
+    if !ok { return false }
+    let base = pos.to_u64() << 1
+    if base + 1 >= child.stmt.rb_vals.len() || child.stmt.cells.len() != 2 { return false }
+    let v0 = child.stmt.rb_vals[base]
+    let v1 = child.stmt.rb_vals[base + 1]
+    set_owned_int(mut child.stmt.cells[0], v0)
+    set_owned_int(mut child.stmt.cells[1], v1)
+    child.stmt.rb_pos = pos + 1
+    if !(child.last is .Good) { clear_diag(mut child.last, mut child.meta) }
+    true
+}
+
+@inline
+priv fn step_child_body(mut c: AbiConnection, mut child: AbiPrepared) -> (i32, StepGateMode) needs { std.sys.Fs, std.sys.Clock } {
+    let fast = c.db.session.pager.fast_paths
+    let (status, mode): (i32, StepGateMode) = if child.stmt.state is .Done && fast && !(c.db.session.pager.phase is .Poisoned) {
+        (ABI_DONE, .CheckKeep)
+    } else if !leased_owner(child.stmt, c.db) {
+        clear_pager_err(mut c.db.session.pager)
+        (record_child_err(mut c, mut child, Error.Usage, false), .CheckBump)
+    } else if child.stmt.state is .Pull && !(child.stmt.plan.body is .Point) && try_resume_range(mut c.db, mut child.stmt) {
+        clear_pager_err(mut c.db.session.pager)
+        (ABI_ROW, .RangeRow)
+    } else if finish_single_resident(mut c.db, mut child.stmt) {
+        (ABI_DONE, .FastSlow)
+    } else if ((child.stmt.state is .Pull && child.stmt.plan.body is .Point) || (child.stmt.state is .SingleRow | .BoundRow)) &&
+        !in_transaction(c.db.session.pager) && pinned_rollback_read(c.db.session.pager) &&
+        finish_single_rollback_ac(mut c.db, mut child.stmt) {
+        if c.db.session.pager.phase is .Poisoned {
+            child.stmt.state = .Spent
+            signal_poison(mut c.db)
+            (record_child_err(mut c, mut child, Error.Io, false), .CheckBump)
+        } else {
+            (ABI_DONE, .CheckBump)
+        }
+    } else if child.stmt.state is .Ready && fast {
+        let in_tx = in_transaction(c.db.session.pager)
+        if child.stmt.plan.writes {
+            if in_tx && child.stmt.plan.fast is .Some {
+                match try_step_fast_dml(mut c, mut child) {
+                    .Done(rc) => if rc == ABI_DONE {
+                        clear_pager_err(mut c.db.session.pager)
+                        (ABI_DONE, .FastSlow)
+                    } else { (rc, .CheckBump) },
+                    .Fallback => (step_child_slow(mut c, mut child, true), .CheckBump),
+                    .Skip => (step_child_slow(mut c, mut child, false), .CheckBump),
+                }
+            } else {
+                (step_child_slow(mut c, mut child, false), .CheckBump)
+            }
+        } else if (child.stmt.plan.body is .Single || child.stmt.plan.body is .Point || child.stmt.plan.range_sum.root != 0) &&
+            (c.db.session.pager.lease.scope is .PrivateVolume ||
+                (in_tx && !c.db.session.pager.tx_write_lock &&
+                    (c.db.session.pager.lease.guard is .Live || pinned_rollback_read(c.db.session.pager))) ||
+                exclusive_wal(c.db.session.pager)) {
+            let over_cap = !(c.db.session.pager.lease.scope is .PrivateVolume) &&
+                page_count(c.db.session.pager) > c.db.session.pager.pool.ceiling.to_u64()
+            if over_cap && child.stmt.res_skip != 0u8 {
+                child.stmt.res_skip -= 1u8
+                (step_child_slow(mut c, mut child, false), .CheckBump)
+            } else {
+                match try_step_resident_in(mut c.db, mut child.stmt, true) {
+                    .Row => {
+                        if over_cap { child.stmt.res_miss = 0u8 }
+                        clear_pager_err(mut c.db.session.pager)
+                        (ABI_ROW, .FastSlow)
+                    }
+                    .Done => {
+                        if over_cap { child.stmt.res_miss = 0u8 }
+                        clear_pager_err(mut c.db.session.pager)
+                        (ABI_DONE, .FastSlow)
+                    }
+                    .NeedFs => {
+                        if over_cap {
+                            let m = if child.stmt.res_miss < 8u8 { child.stmt.res_miss + 1u8 } else { 8u8 }
+                            child.stmt.res_miss = m
+                            if m >= 8u8 { child.stmt.res_skip = 127u8 }
+                            else if m >= 4u8 { child.stmt.res_skip = 15u8 }
+                        }
+                        (step_child_slow(mut c, mut child, false), .CheckBump)
+                    }
+                }
+            }
+        } else {
+            (step_child_slow(mut c, mut child, false), .CheckBump)
+        }
+    } else {
+        (step_child_slow(mut c, mut child, false), .CheckBump)
+    }
+    if status == ABI_ROW || status == ABI_DONE {
+        if !(child.last is .Good) { clear_diag(mut child.last, mut child.meta) }
+        if !(c.last is .Good) { clear_diag(mut c.last, mut c.meta) }
+    }
+    (status, mode)
+}
+
+@inline
+priv fn step_child_with_db(mut child: AbiPrepared) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let dt = match std.hot.try_box_ticket(child.parent, DB_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (owner, dbs) = std.hot.box_open(move dt)
+    let saved_gate = dbs[0].gate_val
+    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
+    let (status, mode) = step_child_body(mut dbs[0], mut child)
+    if mode is .RangeRow && child.stmt.rb_len != 0 && drain_buf_is_int2(child.stmt.rb_kind) {
+        let next_gate = db_gate_write(mut dbs[0], 0, true)
+        child.stmt.rb_gate = if (next_gate & GATE_STEP_MASK) == 0 { next_gate } else { 1 }
+    } else if mode is .FastSlow | .RangeRow {
+        if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
+        if (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
+            db_gate_set(dbs[0], saved_gate)
+        } else {
+            let _ = db_gate_write(mut dbs[0], GATE_STEP_SLOW, true)
+        }
+    } else {
+        if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
+        db_gate_sync(mut dbs[0], mode is .CheckBump)
+    }
+    std.hot.box_restore(move owner, move dbs)
+    status
+}
+
+@inline
+priv fn step_child_live(handle: u64) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let ct = match std.hot.try_box_ticket(handle, CHILD_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ct)
+    let status = if stmts[0].stmt.rb_len != 0 && try_pop_range_buf(mut stmts[0]) {
+        ABI_ROW
+    } else {
+        step_child_with_db(mut stmts[0])
+    }
+    std.hot.box_restore(move token, move stmts)
+    status
+}
+
+/// A point hit, projection or singleton parked on its row resets exactly as
+/// reset_on_owner does, without the error frame: nothing to drain, no
+/// unlocked watch to recheck and no autocommit read mark to hand back. A
+/// private volume's watch looks up no names and it holds no lock, so
+/// releasing the transaction locks only drops the snapshot.
+priv fn reset_row_inline(mut c: AbiConnection, mut child: AbiPrepared) -> bool {
+    // A point projection parks on its cells in Pull; it never opens a cursor.
+    let point = child.stmt.state is .Pull && child.stmt.plan.body is .Point
+    if !point && !(child.stmt.state is .SingleRow | .BoundRow) { return false }
+    if !c.db.session.pager.fast_paths { return false }
+    let private = c.db.session.pager.lease.scope is .PrivateVolume
+    if private && (c.db.session.pager.tx_write_lock || c.db.session.pager.read_lock_held) { return false }
+    if c.db.session.pager.phase is .Poisoned || c.db.session.draining.len() != 0 { return false }
+    if (c.db.session.pager.lease.guard is .Watch | .Absent) && !private { return false }
+    // Autocommit locks still held go back on the full path.
+    if !in_transaction(c.db.session.pager) && (c.db.session.pager.read_lock_held || c.db.session.pager.tx_write_lock) { return false }
+    if !leased_owner(child.stmt, c.db) { return false }
+    if child.stmt.state is .SingleRow { clear_owned_val(mut child.stmt.single) }
+    if child.stmt.cells.len() != 0 { child.stmt.cells.clear() }
+    if point { stop_stmt_read(mut c.db.session, mut child.stmt) }
+    leave_activity(mut c.db, mut child.stmt)
+    if child.stmt.clock is .Some { child.stmt.clock = .None }
+    child.stmt.eager_done = false
+    child.stmt.state = .Ready
+    if c.db.active_readers == 0 && c.db.active_writer == 0 && !in_transaction(c.db.session.pager) {
+        c.db.session.pager.tx_snap = .None
+    }
+    true
+}
+
+priv fn reset_child_slow(mut c: AbiConnection, mut child: AbiPrepared) -> i32 needs { std.sys.Fs } {
+    if (child.stmt.state is .Done || (child.stmt.state is .Ready && child.stmt.cells.len() == 0)) &&
+        c.db.session.pager.fast_paths && !(c.db.session.pager.phase is .Poisoned) {
+        if child.stmt.state is .Done { child.stmt.eager_done = false; child.stmt.state = .Ready }
+        ABI_OK
+    } else {
+        run_child(mut c, mut child, .Reset)
+    }
+}
+
+@inline
+priv fn reset_child_with_db(mut child: AbiPrepared) -> i32 needs { std.sys.Fs } {
+    let dt = match std.hot.try_box_ticket(child.parent, DB_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (owner, dbs) = std.hot.box_open(move dt)
+    let saved_gate = dbs[0].gate_val
+    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
+    let inline_row = reset_row_inline(mut dbs[0], mut child)
+    let status = if inline_row { ABI_OK } else { reset_child_slow(mut dbs[0], mut child) }
+    if status == ABI_OK {
+        if !(child.last is .Good) { clear_diag(mut child.last, mut child.meta) }
+        if !(dbs[0].last is .Good) { clear_diag(mut dbs[0].last, mut dbs[0].meta) }
+    }
+    if inline_row {
+        if (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
+            db_gate_set(dbs[0], saved_gate)
+        } else {
+            let _ = db_gate_write(mut dbs[0], GATE_STEP_SLOW, true)
+        }
+    } else {
+        db_gate_sync(mut dbs[0], true)
+    }
+    std.hot.box_restore(move owner, move dbs)
+    status
+}
+
+@inline
+priv fn reset_child(handle: u64) -> i32 needs { std.sys.Fs } {
+    let ct = match std.hot.try_box_ticket(handle, CHILD_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ct)
+    let is_done = stmts[0].stmt.state is .Done
+    let can_fast = (is_done || (stmts[0].stmt.state is .Ready && stmts[0].stmt.cells.len() == 0)) &&
+        std.sync.Shared.with<std.sync.Atomic<u64>, bool>(stmts[0].stmt.gate, |word: std.sync.Atomic<u64>| -> bool {
+            (std.sync.Atomic.load(word, .Acquire) & GATE_RESET_MASK) == 0
+        })
+    let status = if can_fast {
+        if is_done { stmts[0].stmt.eager_done = false; stmts[0].stmt.state = .Ready }
+        if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
+        ABI_OK
+    } else {
+        reset_child_with_db(mut stmts[0])
+    }
+    std.hot.box_restore(move token, move stmts)
+    status
+}
+
+/// An idle statement on a private volume finishes exactly as finish_on_owner
+/// does, without the error frame: there is nothing to reset, and with no
+/// lock held releasing the transaction locks only drops the snapshot.
+priv fn finish_idle_inline(mut c: AbiConnection, st: Statement) -> bool {
+    if !(st.state is .Ready | .Done) || !c.db.session.pager.fast_paths { return false }
+    if !(c.db.session.pager.lease.scope is .PrivateVolume) || c.db.session.pager.phase is .Poisoned { return false }
+    if c.db.session.pager.tx_write_lock || c.db.session.pager.read_lock_held { return false }
+    if c.db.active_readers == 0 && c.db.active_writer == 0 && !in_transaction(c.db.session.pager) { c.db.session.pager.tx_snap = .None }
+    retire_statement(mut c.db.family)
+    if !(c.last is .Good) { clear_diag(mut c.last, mut c.meta) }
+    true
+}
+
+priv fn finish_child(handle: u64) -> i32 needs { std.sys.Fs } {
+    let ct = match std.hot.try_box_ticket(handle, CHILD_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ct)
+    let dt = match std.hot.try_box_ticket(stmts[0].parent, DB_KEY) {
+        .Busy => { std.hot.box_restore(move token, move stmts); return ABI_BUSY }
+        .Invalid => { std.hot.box_restore(move token, move stmts); return ABI_MISUSE }
+        .Claimed(t) => move t,
+    }
+    let (owner, dbs) = std.hot.box_open(move dt)
+    db_gate_acquire(dbs[0])
+    if !leased_owner(stmts[0].stmt, dbs[0].db) {
+        db_gate_sync(mut dbs[0], false)
+        std.hot.box_restore(move owner, move dbs)
+        std.hot.box_restore(move token, move stmts)
+        return ABI_MISUSE
+    }
+    let status = if finish_idle_inline(mut dbs[0], stmts[0].stmt) { ABI_OK }
+        else { run_child(mut dbs[0], mut stmts[0], .Finish) }
+    db_gate_sync(mut dbs[0], true)
+    std.hot.box_restore(move owner, move dbs)
+    for child in move stmts {
+        let AbiPrepared { stmt, .. } = move child
+        release_statement(move stmt)
+    }
+    std.hot.box_retire(move token)
+    status
+}
+
+/// Internal fuzz shim stepping a prepared-statement handle.
+@inline
+pub fn bsqlite.internal.abi_step(handle: u64) -> i32 needs { std.sys.Fs } {
+    step_child(handle)
+}
+
+/// Internal fuzz shim finishing a prepared-statement handle.
+@inline
+pub fn bsqlite.internal.abi_finish(handle: u64) -> i32 needs { std.sys.Fs } {
+    finish_child(handle)
+}
+
+@inline
+priv fn call_child(handle: u64, call: ChildCall) -> i32 needs { std.sys.Fs } {
+    match call {
+        .Step => step_child(handle),
+        .Reset => reset_child(handle),
+        .Finish => finish_child(handle),
+    }
+}
+
+@inline
+pub fn bsqlite.internal.read_diagnostic(handle: u64, mut out: [u8], mut needed: u64) -> i32 {
+    read_diagnostic_inner(handle, mut out, mut needed)
+}
+
+@inline
+priv fn read_diagnostic(handle: u64, mut out: [u8], mut needed: u64) -> i32 {
+    read_diagnostic_inner(handle, mut out, mut needed)
+}
+
+priv fn read_diagnostic_inner(handle: u64, mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    match claim_child(handle) {
+        .Ok(child) => {
+            needed = abi_message(child.data[0].last, mut out)
+            put_child(move child)
+            return ABI_OK
+        }
+        .Err(rc) => { if rc != ABI_MISUSE { return rc } }
+    }
+    let c = match claim_db(handle) { .Err(rc) => return rc, .Ok(held) => move held }
+    needed = abi_message(c.data[0].last, mut out)
+    put_db(move c)
+    ABI_OK
+}

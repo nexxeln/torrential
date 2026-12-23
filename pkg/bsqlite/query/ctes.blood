@@ -1,0 +1,109 @@
+namespace bsqlite
+
+/// A WITH body sees the entire list that declared it, even if its first
+/// reference comes from inside a different WITH. Links skip those inner names.
+@derive(Copy)
+priv struct CteId { priv raw: u64 }
+priv struct CteBody { priv head: CteId, priv sql: str, priv base: Option<u64>, priv columns: Vec<str> }
+priv enum CteState { Pending(CteBody), Described(CteBody), Resolving, Ready }
+priv struct CteBinding { priv name: str, priv next: Option<CteId>, priv table: u64, priv state: CteState, priv used_outer: bool = false }
+
+priv fn declare_ctes(mut q: Query, mut env: Scope) fails { Error } {
+    if q.ctes.len() == 0 { return }
+    if q.ctes.len() > 128 - env.statements { fail Error.ResourceLimit }
+    let head = CteId { raw: env.bindings.len() + q.ctes.len() - 1 }
+    while (try q.ctes.pop()).ok() is .Some(cte) {
+        let CommonTable { name, columns, sql, base, .. } = move cte
+        // Reserve in the declaring query. A child's scratch tables go
+        // away when it returns, but a CTE first used there must survive.
+        let table = env.tables.len()
+        env.tables.push(relation())
+        let next = env.visible
+        env.visible = .Some(CteId { raw: env.bindings.len() })
+        let body = CteBody { head, sql, base, columns }
+        env.bindings.push(CteBinding { name, next, table, state: .Pending(move body) })
+    }
+}
+
+priv fn lookup_cte(env: Scope, name: str) -> Option<CteId> {
+    let at = env.visible
+    while at is .Some(id) {
+        if name_eq(env.bindings[id.raw].name, name) { return .Some(id) }
+        at = env.bindings[id.raw].next
+    }
+    .None
+}
+
+priv fn enter_cte(mut binding: CteBinding) -> CteBody fails { Error } {
+    let state = move binding.state
+    binding.state = .Resolving
+    // Re-entering a definition is a cycle, never a reference to a disk table.
+    match move state {
+        .Pending(body) | .Described(body) => move body,
+        _ => fail Error.Unsupported,
+    }
+}
+
+priv fn materialize_cte(mut p: Pager, s: Schema, mut env: Scope, id: CteId, depth: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let table = env.bindings[id.raw].table
+    if env.bindings[id.raw].state is .Ready {
+        if env.bindings[id.raw].used_outer { env.used_outer = true }
+        return table
+    }
+    let body = enter_cte(mut env.bindings[id.raw])?
+    let caller = env.visible
+    let saved_used: bool = env.used_outer
+    env.visible = .Some(body.head)
+    env.used_outer = false
+    let res = try {
+        let child = child_query(mut env, body.sql, body.base)?
+        let outer_charge: u64 = 0
+        defer { env.retained -= outer_charge }
+        if child.outer is .None && charge_clone_outer(mut env.retained, env.outer, depth)? is .Some((oc, ob)) {
+            child.outer = .Some(move oc)
+            outer_charge = ob
+        }
+        let rel = child_result(mut p, s, mut env, depth, move child)?
+        env.retained -= outer_charge
+        outer_charge = 0
+        name_relation(mut rel, body.columns.view_of(), env.hash_key)?
+        charge(mut env.retained, rel.retained)?
+        rel
+    }
+    let cte_used: bool = env.used_outer
+    env.visible = caller
+    env.used_outer = saved_used || cte_used
+    match move res {
+        .Ok(rel) => {
+            env.tables[table] = move rel
+            env.bindings[id.raw].used_outer = cte_used
+            env.bindings[id.raw].state = .Ready
+            table
+        }
+        .Err(e) => {
+            env.bindings[id.raw].used_outer = false
+            env.bindings[id.raw].state = .Pending(move body)
+            fail e
+        }
+    }
+}
+
+priv fn leave_ctes(mut env: Scope, first: u64, depth: u64) fails { Error } {
+    if first == env.bindings.len() { return }
+    // Unused definitions still have to parse. They need neither a catalog
+    // lookup nor an evaluation. Prepared executions reuse that syntax check.
+    if !(env.pass is .Execute) {
+        let count = env.statements
+        let source: SyntaxSource = if env.view_stack.len() > 0 { .Stored }
+            else if env.pass is .Describe(uses) { .Prepared(uses) }
+            else { .Direct(env.params) }
+        for i in first..env.bindings.len() {
+            if env.bindings[i].state is .Pending(body) {
+                check_read_tree(body.sql, body.base, source, depth, mut count)?
+            }
+        }
+        env.statements = count
+    }
+    env.visible = env.bindings[first].next
+    env.bindings.truncate(first)
+}

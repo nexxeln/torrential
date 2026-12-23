@@ -1,0 +1,974 @@
+/// `bsqlite` pager sidecar adoption, `PageMemo`, and empty-evidence helpers.
+namespace bsqlite;
+
+/// Open newly created sidecars a peer added after this lease was pinned. The
+/// first WAL created by another WAL-mode connection appears while an already
+/// open peer still has no -wal descriptor; refresh adopts it under the index
+/// locks already held for the snapshot.
+priv fn adopt_new_sidecars(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    let how: std.sys.OpenHow = if p.lease.access is .Reader { .Read } else { .ReadWrite }
+    if p.files.wal is .None {
+        let wal = regular_stat(p.files.wal_name)?
+        if wal is .Some(w) {
+            if !has_file_identity(w) { fail Error.Io }
+            p.files.wal = .Some(guard_open_existing(p.files.wal_name, how, w)?)
+        }
+    }
+    // A live pin is WAL presence: a journal named beside it belongs to another owner.
+    if p.lease.guard is .Live { return }
+    if p.files.journal is .None {
+        let journal = regular_stat(p.files.journal_name)?
+        if journal is .Some(j) {
+            if !has_file_identity(j) { fail Error.Io }
+            p.files.journal = .Some(guard_open_existing(p.files.journal_name, how, j)?)
+        }
+    }
+}
+
+/// A log adopted by name must sit beside the very main and index this pin
+/// holds; a renamed database refuses Busy before the reload can poison.
+priv fn check_adoption_names(p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.files.wal is .Some { return }
+    let .Some(main) = p.files.main else { fail Error.Busy }
+    check_name(p.files.path, main)?
+    if p.files.shm is .Some(shm) { check_name(p.files.shm_name, shm)? }
+}
+
+/// Discard the old snapshot, reopen it through open_base under the caller's
+/// index locks and pin, and advance the snapshot/schema epochs.
+priv fn reload_snapshot(mut p: Pager, access: Access) needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    match p.snap.base {
+        .Wal(log) => match log.map {
+            .Indexed(d) => {
+                let gone = d
+                drop_dir(mut p.work, mut gone)?
+            }
+            .Replay(_) => ()
+        },
+        .Recovered(r) => match r.map {
+            .Indexed(d) => {
+                let gone = d
+                drop_dir(mut p.work, mut gone)?
+            }
+            .Replay(_) => ()
+        },
+        _ => ()
+    }
+    p.io.shm.clear()
+    p.io.read.clear()
+    p.io.batch.clear()
+    p.io.fork.clear()
+    p.io.proof_run = .None
+    p.snap.head = virtual_head()
+    p.snap.base = .Virtual
+    p.snap.main_bytes = 0
+    memo_reset_all(mut p)
+    set_phase(mut p, .Opening)?
+    open_base(mut p)?
+    if p.snap.base is .Virtual {
+        let vh = p.snap.head.header
+        p.pool = pool_for(geometry(vh.page_size, vh.reserved)?, p.cache_size, p.lease.access)?
+    }
+    set_phase(mut p, .Snapshot)?
+    p.snap.id = tick(mut p.clock)?
+    p.snap.main_epoch = tick(mut p.clock)?
+    p.schema_epoch = tick(mut p.clock)?
+    if writer_access(access) { p.proof = .Needed }
+}
+
+priv fn sidecars_distinct(main: std.sys.Stat, journal: Option<std.sys.Stat>, wal: Option<std.sys.Stat>, shm: Option<std.sys.Stat>) fails { Error } {
+    if journal is .Some(j) && (!has_file_identity(j) || same_regular_file(j, main)) { fail Error.Io }
+    if wal is .Some(w) && (!has_file_identity(w) || same_regular_file(w, main)) { fail Error.Io }
+    if shm is .Some(s) && (!has_file_identity(s) || same_regular_file(s, main)) { fail Error.Io }
+    if journal is .Some(j) && wal is .Some(w) && same_regular_file(j, w) { fail Error.Io }
+    if journal is .Some(j) && shm is .Some(s) && same_regular_file(j, s) { fail Error.Io }
+    if wal is .Some(w) && shm is .Some(s) && same_regular_file(w, s) { fail Error.Io }
+}
+
+priv struct RollbackReload {
+    priv journal: Option<std.sys.Stat>,
+    priv wal: Option<std.sys.Stat>,
+    priv shm: Option<std.sys.Stat>,
+    priv is_now_wal: bool,
+}
+
+priv enum RollbackProbe { Unchanged, Reload(RollbackReload) }
+
+priv fn probe_rollback_locked(mut p: Pager, main: FileRef, want_exclusive: bool) -> RollbackProbe needs { std.sys.Fs } fails { Error } {
+    let .Some(cur_st) = regular_stat(p.files.path)? else { fail Error.Busy }
+    if !has_file_identity(cur_st) { fail Error.Io }
+    if cur_st.file_id() != .Some(main.id) { fail Error.Busy }
+    let journal = regular_stat(p.files.journal_name)?
+    let has_hdr = false
+    if p.lease.guard is .Private && p.snap.base is .Main && p.files.journal is .None &&
+        p.files.wal is .None && p.files.shm is .None && journal is .None &&
+        cur_st.len == p.snap.main_bytes && cur_st.len >= DB_HEADER_LEN {
+        p.io.proof_run = .None
+        read_slot(main, 0, DB_HEADER_LEN, mut p.io.read)?
+        has_hdr = true
+        let raw_match = p.io.head_raw.len() == DB_HEADER_LEN &&
+            p.io.head_raw_snap == p.snap.id && p.io.head_raw_mut == p.mutation &&
+            p.io.head_raw_len == cur_st.len && p.io.read.view_of() == p.io.head_raw.view_of()
+        let unchanged = if raw_match {
+            true
+        } else {
+            let sampled = decode_head(p.io.read.view_of(), cur_st.len)?
+            if sampled == p.snap.head {
+                p.io.head_raw.clear()
+                p.io.head_raw.push_bytes(p.io.read.view_of())
+                p.io.head_raw_snap = p.snap.id
+                p.io.head_raw_mut = p.mutation
+                p.io.head_raw_len = cur_st.len
+                true
+            } else { false }
+        }
+        if unchanged {
+            if want_exclusive && !(p.main_lock is .Exclusive) { fail Error.Busy }
+            if regular_stat(p.files.wal_name)? is .Some { fail Error.Busy }
+            if regular_stat(p.files.shm_name)? is .Some { fail Error.Busy }
+            return .Unchanged
+        }
+    }
+    let wal = regular_stat(p.files.wal_name)?
+    let shm = regular_stat(p.files.shm_name)?
+    sidecars_distinct(cur_st, journal, wal, shm)?
+    if cur_st.len == 0 && p.snap.main_bytes == 0 && p.snap.base is .Virtual &&
+        p.files.journal is .None && p.files.wal is .None && p.files.shm is .None &&
+        journal is .None && wal is .None && shm is .None {
+        if want_exclusive && !(p.main_lock is .Exclusive) { fail Error.Busy }
+        return .Unchanged
+    }
+    if !has_hdr && cur_st.len >= DB_HEADER_LEN {
+        p.io.proof_run = .None
+        read_slot(main, 0, DB_HEADER_LEN, mut p.io.read)?
+        has_hdr = true
+    }
+    let hot_journal = match journal { .Some(j) => j.len != 0, .None => false }
+    let is_now_wal = !hot_journal && has_hdr && p.io.read.len() >= DB_HEADER_LEN &&
+        p.io.read.view_of()[18] == 2u8 && p.io.read.view_of()[19] == 2u8
+    if !is_now_wal {
+        if want_exclusive && !(p.main_lock is .Exclusive) { fail Error.Busy }
+        if wal is .Some(w) {
+            match p.files.wal {
+                .None => fail Error.Busy,
+                .Some(prev) => if w.file_id() != .Some(prev.id) { fail Error.Busy },
+            }
+        }
+        if shm is .Some { fail Error.Busy }
+    }
+    .Reload(RollbackReload { journal, wal, shm, is_now_wal })
+}
+
+/// Acquire the rollback-mode main lock (or upgrade Shared -> Exclusive) and,
+/// when newly acquired from idle, prove main's identity and check whether a
+/// peer committed, left a hot journal, or switched the database to WAL mode.
+/// Returns true when the snapshot or journal mode was reloaded.
+priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    if !is_rollback_dynamic(p) { return false }
+    let .Some(main) = p.files.main else { return false }
+    if p.main_lock is .Exclusive { return false }
+    if p.main_lock is .Shared {
+        if !want_exclusive { return false }
+        upgrade_rollback_write_lock(mut p)?
+        return false
+    }
+    if in_transaction(p) || p.edits.live is .Some || p.edits.heads.count != 0 { fail Error.Transaction }
+    let deadline = guard_deadline(p)
+    acquire_rollback_from_idle(mut p, main, want_exclusive, deadline)?
+    let probed = try probe_rollback_locked(mut p, main, want_exclusive)
+    let info = match probed {
+        .Ok(.Unchanged) => return false,
+        .Ok(.Reload(r)) => r,
+        .Err(e) => {
+            release_rollback_main_lock(mut p, true)
+            fail e
+        }
+    }
+    let next_access: Access = if info.is_now_wal && writer_access(p.lease.access) { .SharedWriter } else { p.lease.access }
+    let how: std.sys.OpenHow = if next_access is .Reader { .Read } else { .ReadWrite }
+    let new_journal: Option<FileRef> = .None
+    let new_wal: Option<FileRef> = .None
+    let opened = try {
+        if info.journal is .Some(j) { new_journal = .Some(guard_open_existing(p.files.journal_name, how, j)?) }
+        if info.wal is .Some(w) { new_wal = .Some(guard_open_existing(p.files.wal_name, how, w)?) }
+        true
+    }
+    if opened is .Err(e) {
+        close_slot(mut new_journal)
+        close_slot(mut new_wal)
+        release_rollback_main_lock(mut p, true)
+        fail e
+    }
+    let had_shm = p.files.shm is .Some
+    let old_journal = p.files.journal
+    let old_wal = p.files.wal
+    let old_recovered = p.files.recovered
+    p.files.journal = new_journal
+    p.files.wal = new_wal
+    let wal_guard: Guard = .Watch
+    let wal_watch_excl = false
+    if info.is_now_wal {
+        if p.main_lock is .Exclusive {
+            let down = try guard_try_downgrade_main_shared(main.raw)
+            let down_err: Option<Error> = match down {
+                .Ok(true) => .None,
+                .Ok(false) => .Some(Error.Busy),
+                .Err(e) => .Some(e),
+            }
+            if down_err is .Some(e) {
+                close_slot(mut p.files.journal)
+                close_slot(mut p.files.wal)
+                p.files.journal = old_journal
+                p.files.wal = old_wal
+                p.phase = .Poisoned
+                release_rollback_main_lock(mut p, true)
+                fail e
+            }
+            p.main_lock = .Shared
+            p.read_lock_held = true
+        }
+        let old_guard = p.lease.guard
+        let old_access = p.lease.access
+        let old_made_shm = p.files.made_shm
+        let old_shm_rw = p.files.shm_rw
+        let old_main_lock = p.main_lock
+        let old_read_lock = p.read_lock_held
+        let wait = GUARD_WAIT_MIN_NS
+        let cur_shm = info.shm
+        let watch_excl = false
+        let pinned_res: Result<Guard, Error> = try {
+            let got: Guard = .Watch
+            loop {
+                p.lease.guard = .Watch
+                p.lease.access = next_access
+                p.read_lock_held = false
+                p.files.recovered = false
+                if !had_shm {
+                    p.files.made_shm = false
+                    p.files.shm_rw = false
+                }
+                let step: Result<Guard, Error> = try {
+                    if cur_shm is .Some(s) {
+                        guard_shm_stat_distinct(p.files, s)?
+                        p.lease.guard = guard_pin_shm(mut p.files, s, next_access)?
+                    }
+                    attach_index(mut p)?
+                    if next_access is .SharedWriter && !(p.lease.guard is .Live) { fail Error.Busy }
+                    if p.lease.guard is .Watch {
+                        // A reader unable to create the index stays in Watch. Verify no
+                        // index appeared and hold the exclusive main range inside the
+                        // retry loop until reload_snapshot finishes.
+                        if regular_stat(p.files.shm_name)? is .Some { fail Error.Busy }
+                        if !(std.os.target() is .Windows) && !(p.main_lock is .Exclusive) {
+                            if !guard_try_slot(main.raw, .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? {
+                                fail Error.Busy
+                            }
+                            watch_excl = true
+                            match (try regular_stat(p.files.shm_name)) {
+                                .Ok(.None) => (),
+                                .Ok(.Some(_)) => {
+                                    let down_ok = try { guard_try_slot(main.raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? } catch { e => { let _ = e; false } }
+                                    if !down_ok { fail Error.Io }
+                                    watch_excl = false
+                                    fail Error.Busy
+                                }
+                                .Err(e) => {
+                                    let down_ok = try { guard_try_slot(main.raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? } catch { e2 => { let _ = e2; false } }
+                                    if down_ok { watch_excl = false }
+                                    fail e
+                                }
+                            }
+                        }
+                    }
+                    p.lease.guard
+                }
+                match step {
+                    .Ok(g) => { got = g; break }
+                    .Err(.Busy) => {
+                        if !had_shm {
+                            close_slot(mut p.files.shm)
+                            p.files.made_shm = false
+                            p.files.shm_rw = false
+                        }
+                        p.files.recovered = false
+                        p.lease.guard = .Watch
+                        p.read_lock_held = false
+                        if deadline == 0 { fail Error.Busy }
+                        let now = std.perf.now_ns()
+                        if now >= deadline { fail Error.Busy }
+                        let nap = std.num.min(deadline - now, wait)
+                        guard_backoff_sleep(nap)
+                        wait = std.num.min(wait * 2, GUARD_WAIT_MAX_NS)
+                        cur_shm = regular_stat(p.files.shm_name)?
+                        if cur_shm is .Some(next_s) { guard_shm_stat_distinct(p.files, next_s)? }
+                    }
+                    .Err(e) => fail e,
+                }
+            }
+            got
+        }
+        match pinned_res {
+            .Ok(g) => {
+                wal_guard = g
+                wal_watch_excl = watch_excl
+            }
+            .Err(e) => {
+                if !had_shm {
+                    close_slot(mut p.files.shm)
+                    p.files.made_shm = old_made_shm
+                    p.files.shm_rw = old_shm_rw
+                }
+                close_slot(mut p.files.journal)
+                close_slot(mut p.files.wal)
+                p.files.journal = old_journal
+                p.files.wal = old_wal
+                p.files.recovered = old_recovered
+                p.lease.guard = old_guard
+                p.lease.access = old_access
+                p.main_lock = if watch_excl { .Exclusive } else { old_main_lock }
+                p.read_lock_held = if watch_excl { false } else { old_read_lock }
+                release_rollback_main_lock(mut p, watch_excl)
+                fail e
+            }
+        }
+    }
+    close_slot(mut old_journal)
+    close_slot(mut old_wal)
+    let loaded = try {
+        if info.is_now_wal {
+            p.lease.guard = wal_guard
+            p.lease.access = next_access
+            p.main_lock = if wal_watch_excl { .Exclusive } else { .None }
+            p.read_lock_held = p.lease.guard is .Live
+            reload_snapshot(mut p, next_access)?
+            if wal_watch_excl {
+                if !guard_try_slot(main.raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? {
+                    fail Error.Io
+                }
+                p.main_lock = .None
+            }
+            if next_access is .SharedWriter && !(p.lease.guard is .Live) { fail Error.Busy }
+            p.wal_token = match p.lease.guard { .Live(pin) => .Some(pin.published), _ => .None }
+            p.read_lock_held = p.lease.guard is .Live
+        } else {
+            p.lease.guard = .Watch
+            reload_snapshot(mut p, p.lease.access)?
+        }
+        true
+    }
+    if loaded is .Err(e) {
+        p.wal_token = .None
+        p.phase = .Poisoned
+        p.lock_exclusive_mode = false
+        release_tx_locks(mut p)
+        if !had_shm && p.files.shm is .Some {
+            close_slot(mut p.files.shm)
+            p.files.made_shm = false
+            p.files.shm_rw = false
+        }
+        if p.files.main is .Some(m) { let _ = guard_unlock_main(m.raw) }
+        p.main_lock = .None
+        p.read_lock_held = false
+        fail e
+    }
+    true
+}
+
+/// Reload the committed snapshot from the shared WAL index after another
+/// connection publishes, sampling the index through `maps` when it is a live
+/// view of it. Always acquires a transaction/statement read-mark slot first;
+/// an unchanged header keeps that mark until the statement ends.
+priv fn refresh_pager_in(mut p: Pager, maps: [ShmMap]) -> bool needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    if in_transaction(p) || p.edits.live is .Some || p.edits.heads.count != 0 { fail Error.Transaction }
+    let access = p.lease.access
+    if !(access is .Reader || access is .SharedWriter) { return false }
+    if !(p.lease.guard is .Live) { return false }
+    let old_token = p.wal_token
+    // Pin a live read mark at the current header. A missing/torn header makes
+    // this retry and then fail closed Busy; it is never mistaken for unchanged.
+    repin_live_in(mut p, guard_deadline(p), maps)?
+    let new_token = match p.lease.guard {
+        .Live(pin) => pin.published,
+        _ => fail Error.Busy,
+    }
+    match old_token {
+        .Some(tok) => if tok == new_token { return false },
+        .None => ()
+    }
+    check_adoption_names(p)?
+    let loaded = try {
+        adopt_new_sidecars(mut p)?
+        reload_snapshot(mut p, access)?
+        true
+    }
+    if loaded is .Err(e) {
+        p.wal_token = .None
+        p.phase = .Poisoned
+        release_tx_locks(mut p)
+        fail e
+    }
+    p.wal_token = .Some(new_token)
+    true
+}
+
+/// Refresh under GUARD_WAL_WRITE_LOCK before planning a write transaction.
+/// The caller already owns the write lock, so no read-mark slot is held by the
+/// writer; the index header and WAL prefix cannot be reset while it is held.
+priv fn refresh_writer_locked(mut p: Pager) -> bool needs { std.sys.Fs } fails { Error } {
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    refresh_writer_locked_in(mut p, none.view_linear())?
+}
+
+/// `refresh_writer_locked`, sampling the index through `maps` when it is a live view of it.
+priv fn refresh_writer_locked_in(mut p: Pager, maps: [ShmMap]) -> bool needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    if in_transaction(p) || p.edits.live is .Some || p.edits.heads.count != 0 { fail Error.Transaction }
+    if !(p.lease.access is .SharedWriter) { return false }
+    // A write transaction holds only the write lock, not a read mark.
+    release_read_lock(mut p)
+    if p.phase is .Poisoned { fail Error.Io }
+    let old_token = p.wal_token
+    let .Some(cur) = sample_published_mapped(mut p, maps)? else { fail Error.Busy }
+    if old_token is .Some(tok) && tok == cur { return false }
+    if !(p.lease.guard is .Live) { fail Error.Busy }
+    check_adoption_names(p)?
+    let loaded = try {
+        adopt_new_sidecars(mut p)?
+        let backfill = read_shm_u32_in(mut p, GUARD_SHM_BACKFILL, maps)?
+        let attempted = read_shm_u32_in(mut p, GUARD_SHM_ATTEMPTED, maps)?
+        let slot: ReadSlot = if cur.end == 0 { .Zero } else { .Positive(1, cur.end) }
+        p.lease.guard = .Live(LivePin { published: cur, slot, backfill, attempted })
+        p.read_lock_held = false
+        reload_snapshot(mut p, .SharedWriter)?
+        true
+    }
+    if loaded is .Err(e) {
+        p.wal_token = .None
+        p.phase = .Poisoned
+        release_tx_locks(mut p)
+        fail e
+    }
+    p.wal_token = .Some(cur)
+    true
+}
+
+priv fn acquire(path: str, access: Access, scratch: str) -> Pager needs { std.sys.Fs } fails { Error } {
+    acquire_in(path, access, scratch, false)?
+}
+
+priv fn acquire_in(path: str, access: Access, scratch: str, shared_open: bool) -> Pager needs { std.sys.Fs } fails { Error } {
+    let p = opening_pager(path, access, scratch)?
+    errdefer Pager.close(move p)
+    let (guard, held) = pin_files_in(mut p.files, access, shared_open)?
+    p.lease.guard = guard
+    p.main_lock = held
+    if p.lease.guard is .Live { p.read_lock_held = true }
+    finish_open(mut p)?
+    if shared_open && p.lease.access is .Exclusive && p.snap.base is .Wal &&
+        !(p.lease.guard is .Live) && p.main_lock is .Shared {
+        upgrade_rollback_main_only(mut p, 0)?
+    }
+    p
+}
+
+/// Enable per-statement/transaction rollback lock release for a session on POSIX
+/// targets where OFD byte-range upgrades/downgrades are atomic on one descriptor.
+priv fn enable_rollback_dynamic(mut p: Pager) {
+    if p.lease.scope is .Named && rollback_dynamic_supported() {
+        p.rollback_dynamic = true
+        if is_rollback_dynamic(p) && p.main_lock is .Shared {
+            p.read_lock_held = true
+        }
+    }
+}
+
+pub fn Pager.open(path: str) -> Pager needs { std.sys.Fs } fails { Error } {
+    let p = acquire(path, .Reader, "")?
+    // Direct open requires an existing name. A script may explicitly
+    // acquire a virtual snapshot instead.
+    if p.lease.guard is .Absent {
+        Pager.close(move p)
+        fail Error.Io
+    }
+    p
+}
+
+priv fn release_pager(move p: Pager) needs { std.sys.Fs } {
+    release_pager_locks(mut p)
+    close_workspace(move p.work)
+    retire_index(p.files)
+    close_files(move p.files)
+}
+
+pub fn Pager.close(move p: Pager) needs { std.sys.Fs } { release_pager(move p) }
+
+priv fn undo_offset(mut p: Pager, id: PageId) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let .Recovered(r) = p.snap.base else { fail Error.Corrupt }
+    match r.map {
+        .Replay(_) => replay_undo(mut p, id)?
+        .Indexed(d) => match lookup_entry(mut p.work, d, id)? {
+            .Some(.UndoOffset(at)) => .Some(at)
+            .None => .None
+            _ => fail Error.Corrupt
+        }
+    }
+}
+
+priv fn visible_count(p: Pager, at: VisibilityAt) -> u64 {
+    if at is .Committed { extent_pages(p.snap.head) } else { page_count(p) }
+}
+
+priv fn resolve_tag(mut p: Pager, id: PageId, at: VisibilityAt) -> Tag needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Opening || p.phase is .Poisoned || (p.phase is .Editing && p.edits.live is .None) { fail Error.Corrupt }
+    let pg = id.raw.to_u64()
+    let _ = page_id(p.pool.geometry, pg, visible_count(p, at))?
+    if at is .Current && p.edits.heads.count != 0 {
+        let d = p.edits.heads
+        if lookup_entry(mut p.work, d, id)? is .Some(entry) {
+            let .Head(v) = entry else { fail Error.Corrupt }
+            if v.raw == 0 { fail Error.Corrupt }
+            return Tag { page: id, version: .Private(v) }
+        }
+    }
+    if pg > extent_pages(p.snap.head) { fail Error.Corrupt }
+    match p.snap.base {
+        .Virtual => return Tag { page: id, version: .Virtual(p.snap.id) }
+        .Recovered(_) => {
+            if undo_offset(mut p, id)? is .Some(off) { return Tag { page: id, version: .Hot(p.snap.id, off) } }
+        }
+        .Wal(log) => {
+            if log.committed.frames != 0 && committed_frame(mut p, id)? is .Some(f) {
+                if f.raw == 0 || f.raw > log.committed.frames { fail Error.Corrupt }
+                let .Some(gen) = log.generation else { fail Error.Corrupt }
+                return Tag { page: id, version: .Wal(gen.id, f) }
+            }
+        }
+        .Main => ()
+    }
+    if pg > p.snap.main_bytes / p.pool.geometry.size { fail Error.Truncated }
+    Tag { page: id, version: .Main(p.snap.main_epoch) }
+}
+
+priv fn source_of(mut p: Pager, id: PageId, at: VisibilityAt) -> PageSource needs { std.sys.Fs } fails { Error } {
+    match resolve_tag(mut p, id, at)?.version {
+        .Virtual(_) => .Virtual
+        .Main(_) => .Main
+        .Hot(_, off) => .Hot(off)
+        .Wal(_, f) => .Log(f)
+        .Private(v) => .Private(v)
+    }
+}
+
+/// A resident page costs no name check: the read lease is checked at every
+/// physical read (check_read_lease), the names at admission close, before every
+/// publication or sidecar edit, and by watch_lease at each top-level
+/// statement. A poisoned pager still serves nothing.
+priv fn resolve(mut p: Pager, id: PageId, at: VisibilityAt) -> PageSource needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    source_of(mut p, id, at)?
+}
+
+/// The top-level statement and query boundary. A Private, IdleLocked or
+/// Live guard holds its kernel locks on the open descriptors for the whole
+/// lease, so only an unlocked Watch or Absent guard rechecks the names here.
+priv fn watch_lease(p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    match p.lease.guard {
+        .Watch => {
+            // An idle dynamic rollback pager (e.g. empty file or prior hot journal)
+            // re-validates and reloads its sidecars under the lock on entry.
+            if is_rollback_dynamic(p) && p.main_lock is .None { return }
+            check_lease(p)?
+        }
+        .Absent => check_lease(p)?,
+        _ => (),
+    }
+}
+
+@inline
+priv fn tag_for(p: Pager, id: PageId, src: PageSource) -> Tag fails { Error } {
+    let version: VersionKey = match src {
+        .Main => .Main(p.snap.main_epoch)
+        .Virtual => .Virtual(p.snap.id)
+        .Private(v) => .Private(v)
+        .Hot(offset) => .Hot(p.snap.id, offset)
+        .Log(frame) => {
+            let .Wal(log) = p.snap.base else { fail Error.Corrupt }
+            let .Some(gen) = log.generation else { fail Error.Corrupt }
+            VersionKey.Wal(gen.id, frame)
+        }
+    }
+    Tag { page: id, version }
+}
+
+@inline
+priv fn requested(mut p: Pager, id: PageId, source: PageSource) -> Tag fails { Error } {
+    count_request(mut p)?
+    tag_for(p, id, source)?
+}
+
+/// Slow path after a memo miss: resolves once straight to `Tag` and
+/// records committed landings under `gen` when `gen != 0`, or editing
+/// landings when `record_edit` is true.
+priv fn fetch_miss_mode(mut p: Pager, id: PageId, at: VisibilityAt, hint: ReadHint, gen: u64, record_edit: bool) -> Ticket needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail Error.Io }
+    let tag = resolve_tag(mut p, id, at)?
+    count_request(mut p)?
+    let hit = match resident(p.pool, tag) {
+        .Some(h) => {
+            touch_frame(mut p.pool, h.slot, hint)
+            h
+        }
+        .None => fill_resolved(mut p, tag, at, hint)?
+    }
+    if record_edit { edit_memo_note(mut p, hit) }
+    else if gen != 0 { memo_note(mut p, gen, hit) }
+    hit
+}
+
+/// Slow path after a `memo_frame` miss (keeps the 5-arg signature for `exec.blood`).
+priv fn fetch_miss(mut p: Pager, id: PageId, at: VisibilityAt, hint: ReadHint, gen: u64) -> Ticket needs { std.sys.Fs } fails { Error } {
+    fetch_miss_mode(mut p, id, at, hint, gen, false)?
+}
+
+@inline
+priv fn fetch(mut p: Pager, id: PageId, at: VisibilityAt, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
+    let gen = 0u64
+    let record_edit = false
+    if at is .Current {
+        if p.edits.heads.count != 0 {
+            if p.fast_paths && p.phase is .Editing {
+                if edit_memo_fetch(mut p, id.raw, hint)? is .Some(hit) { return hit }
+                record_edit = true
+            }
+        } else {
+            gen = memo_gen(mut p)
+            if memo_fetch(mut p, id.raw, gen, hint)? is .Some(hit) { return hit }
+        }
+    }
+    fetch_miss_mode(mut p, id, at, hint, gen, record_edit)?
+}
+
+// ---- seek memo -------------------------------------------------------------
+
+/// Everything source_of reads for a page with no private version. While two
+/// keys are equal every page resolves to the same committed origin, and a
+/// committed frame's bytes never change, so a remembered landing stays exact.
+/// `base == 0` means no key is cached.
+@derive(Copy)
+priv struct OriginKey {
+    priv snap: Epoch, priv main: Epoch, priv main_bytes: u64, priv extent: u64, priv visible: u64,
+    priv base: u8, priv log: Epoch, priv frames: u32, priv pages: u32, priv shared: bool,
+}
+
+/// A page's frame under one memo generation. The incarnation names exactly
+/// one assignment of the slot: eviction, reuse or a fork retires it.
+@derive(Copy)
+priv struct PageMemo { priv gen: u64, priv page: u32, priv slot: u32, priv incarnation: Epoch }
+
+/// The last leaf a rowid seek landed on, with the key interval every
+/// divider on its path sends to it. Same pages, same descent.
+@derive(Copy)
+priv struct LeafMemo { priv gen: u64, priv root: u32, priv page: u32, priv slot: u32, priv incarnation: Epoch, priv low: i64, priv high: i64 }
+
+priv struct SeekMemo {
+    priv key: OriginKey = OriginKey {
+        snap: Epoch { raw: 0 }, main: Epoch { raw: 0 }, main_bytes: 0, extent: 0, visible: 0,
+        base: 0, log: Epoch { raw: 0 }, frames: 0, pages: 0, shared: false,
+    },
+    // Zero is never current: a slot written under generation zero never hits.
+    // Committed (`memo_gen`) and editing (`edit_gen`) generations are drawn
+    // from this single strictly increasing counter so they never collide.
+    priv gen: u64 = 0,
+    // Current-level page-to-frame generation valid only in `Phase.Editing`
+    // for snapshot `edit_snap`. Every `set_head` clears the affected slot and
+    // rollback/release/extent-change/begin/seal/clear/reset zero `edit_gen`.
+    priv edit_gen: u64 = 0,
+    priv edit_snap: Epoch = Epoch { raw: 0 },
+    priv pages: Vec<PageMemo> = [],
+    priv leaf: LeafMemo = LeafMemo { gen: 0, root: 0, page: 0, slot: 0, incarnation: Epoch { raw: 0 }, low: 0, high: -1 },
+}
+
+/// Direct-mapped page slots for a pool of `ceiling` frames: a power of two
+/// from 16 to 1,024, so a small pool keeps a small memo.
+priv fn memo_slots(ceiling: u32) -> u64 {
+    let n = 16u64
+    while n < ceiling.to_u64() && n < 1024 { n *= 2 }
+    n
+}
+
+@inline
+priv fn next_memo_gen(mut m: SeekMemo) -> u64 {
+    if m.gen == std.u64.MAX { return 0 }
+    m.gen += 1
+    m.gen
+}
+
+/// What a speculative seek may change before its caller refuses the answer.
+@derive(Copy)
+priv struct SeekMark { priv requests: u64, priv leaf: LeafMemo }
+
+@inline
+priv fn seek_mark(p: Pager) -> SeekMark { SeekMark { requests: p.requests, leaf: p.memo.leaf } }
+
+/// Undo a refused seek, so the retry pays and remembers what it reads.
+@inline
+priv fn seek_undo(mut p: Pager, m: SeekMark) {
+    p.requests = m.requests
+    p.memo.leaf = m.leaf
+}
+
+@inline
+priv fn origin_key_eq(a: OriginKey, b: OriginKey) -> bool {
+    a.snap.raw == b.snap.raw && a.main.raw == b.main.raw && a.main_bytes == b.main_bytes &&
+        a.extent == b.extent && a.visible == b.visible && a.base == b.base &&
+        a.log.raw == b.log.raw && a.frames == b.frames && a.pages == b.pages && a.shared == b.shared
+}
+
+@inline
+priv fn origin_key(p: Pager) -> Option<OriginKey> {
+    if p.edits.heads.count != 0 || p.phase is .Opening || p.phase is .Poisoned { return .None }
+    if p.phase is .Editing && p.edits.live is .None { return .None }
+    let key = OriginKey {
+        snap: p.snap.id, main: p.snap.main_epoch, main_bytes: p.snap.main_bytes,
+        extent: extent_pages(p.snap.head), visible: page_count(p),
+        base: 0, log: Epoch { raw: 0 }, frames: 0, pages: 0, shared: false,
+    }
+    match p.snap.base {
+        .Virtual => key.base = 1,
+        .Main => key.base = 2,
+        .Recovered(_) => key.base = 3,
+        .Wal(w) => {
+            key.base = 4
+            if w.generation is .Some(g) { key.log = g.id }
+            key.frames = w.committed.frames
+            key.pages = w.committed.pages
+            key.shared = w.shared is .Some
+        }
+    }
+    .Some(key)
+}
+
+priv fn memo_gen_slow(mut p: Pager) -> u64 {
+    let .Some(key) = origin_key(p) else { return 0 }
+    if p.memo.key.base == 0 || !origin_key_eq(p.memo.key, key) {
+        let g = next_memo_gen(mut p.memo)
+        if g == 0 {
+            p.memo.key.base = 0
+            return 0
+        }
+        p.memo.key = key
+        return g
+    }
+    p.memo.gen
+}
+
+/// The current memo generation, or zero while a private version or an
+/// unsettled phase makes resolution depend on more than the snapshot.
+@inline
+priv fn memo_gen(mut p: Pager) -> u64 {
+    if p.edits.heads.count == 0 && p.phase is .Snapshot && p.edits.live is .None {
+        let k = p.memo.key
+        if k.snap.raw == p.snap.id.raw && k.main.raw == p.snap.main_epoch.raw && k.main_bytes == p.snap.main_bytes {
+            let ext = extent_pages(p.snap.head)
+            if k.extent == ext && k.visible == ext {
+                if k.base == 2 && p.snap.base is .Main { return p.memo.gen }
+                if k.base == 4 && p.snap.base is .Wal(w) {
+                    let log = match w.generation { .Some(g) => g.id.raw, .None => 0 }
+                    if k.log.raw == log && k.frames == w.committed.frames && k.pages == w.committed.pages &&
+                        k.shared == (w.shared is .Some) {
+                        return p.memo.gen
+                    }
+                }
+            }
+        }
+    }
+    memo_gen_slow(mut p)
+}
+
+@inline
+priv fn memo_ticket(pool: BufferPool, slot: u32, page: u32, incarnation: Epoch) -> Option<Ticket> {
+    if slot.to_u64() >= pool.frames.len() { return .None }
+    let .Some(f) = pool.frames[slot] else { return .None }
+    if f.incarnation.raw != incarnation.raw || f.tag.page.raw != page || f.tag.version is .Private { return .None }
+    .Some(ticket_for(FrameId { raw: slot }, f))
+}
+
+@inline
+priv fn memo_frame(p: Pager, page: u32, gen: u64) -> Option<Ticket> {
+    let n = p.memo.pages.len()
+    if gen == 0 || n == 0 { return .None }
+    let m = p.memo.pages[page.to_u64() & (n - 1)]
+    if m.gen != gen || m.page != page { return .None }
+    memo_ticket(p.pool, m.slot, page, m.incarnation)
+}
+
+@inline
+priv fn memo_fetch(mut p: Pager, page: u32, gen: u64, hint: ReadHint) -> Option<Ticket> fails { Error } {
+    let n = p.memo.pages.len()
+    if gen == 0 || n == 0 { return .None }
+    let m = p.memo.pages[page.to_u64() & (n - 1)]
+    if m.gen != gen || m.page != page { return .None }
+    let slot = m.slot.to_u64()
+    if slot >= p.pool.frames.len() { return .None }
+    let .Some(f) = p.pool.frames[slot] else { return .None }
+    if f.incarnation.raw != m.incarnation.raw || f.tag.page.raw != page || f.tag.version is .Private { return .None }
+    count_request(mut p)?
+    if frame_needs_touch(f.heat, hint) { touch_frame_slow(mut p.pool, FrameId { raw: m.slot }, hint) }
+    .Some(ticket_for(FrameId { raw: m.slot }, f))
+}
+
+@inline
+priv fn edit_memo_fetch(mut p: Pager, page: u32, hint: ReadHint) -> Option<Ticket> fails { Error } {
+    let gen = p.memo.edit_gen
+    let n = p.memo.pages.len()
+    if gen == 0 || n == 0 || p.memo.edit_snap.raw != p.snap.id.raw { return .None }
+    let m = p.memo.pages[page.to_u64() & (n - 1)]
+    if m.gen != gen || m.page != page { return .None }
+    let .Some(live) = p.edits.live else { return .None }
+    if page == 0 || page.to_u64() > extent_pages(live) { return .None }
+    let slot = m.slot.to_u64()
+    if slot >= p.pool.frames.len() { return .None }
+    let .Some(f) = p.pool.frames[slot] else { return .None }
+    if f.incarnation.raw != m.incarnation.raw || f.tag.page.raw != page { return .None }
+    count_request(mut p)?
+    if frame_needs_touch(f.heat, hint) { touch_frame_slow(mut p.pool, FrameId { raw: m.slot }, hint) }
+    .Some(ticket_for(FrameId { raw: m.slot }, f))
+}
+
+priv fn ensure_memo_pages(mut p: Pager) {
+    if p.memo.pages.len() == 0 {
+        p.memo.pages = Vec.filled(memo_slots(p.pool.ceiling), PageMemo { gen: 0, page: 0, slot: 0, incarnation: Epoch { raw: 0 } })
+    }
+}
+
+priv fn memo_note(mut p: Pager, gen: u64, t: Ticket) {
+    if gen == 0 || t.tag.version is .Private { return }
+    ensure_memo_pages(mut p)
+    let n = p.memo.pages.len()
+    let page = t.tag.page.raw
+    p.memo.pages[page.to_u64() & (n - 1)] = PageMemo { gen, page, slot: t.slot.raw, incarnation: t.incarnation }
+}
+
+priv fn edit_memo_note(mut p: Pager, t: Ticket) {
+    if !p.fast_paths || !(p.phase is .Editing) || p.edits.live is .None { return }
+    if p.memo.edit_gen == 0 || p.memo.edit_snap.raw != p.snap.id.raw {
+        let g = next_memo_gen(mut p.memo)
+        p.memo.key.base = 0
+        p.memo.edit_gen = g
+        p.memo.edit_snap = p.snap.id
+        if g == 0 { return }
+    }
+    ensure_memo_pages(mut p)
+    let n = p.memo.pages.len()
+    let page = t.tag.page.raw
+    p.memo.pages[page.to_u64() & (n - 1)] = PageMemo { gen: p.memo.edit_gen, page, slot: t.slot.raw, incarnation: t.incarnation }
+}
+
+@inline
+priv fn edit_memo_drop(mut p: Pager, page: u32) {
+    let n = p.memo.pages.len()
+    if n == 0 || p.memo.edit_gen == 0 { return }
+    p.memo.pages[page.to_u64() & (n - 1)].gen = 0
+}
+
+@inline
+priv fn edit_memo_reset(mut p: Pager) { p.memo.edit_gen = 0 }
+
+priv fn memo_reset_all(mut p: Pager) {
+    p.memo.edit_gen = 0
+    p.memo.key.base = 0
+    if p.memo.pages.len() != 0 { p.memo.pages = [] }
+}
+
+priv fn memo_after_resize(mut p: Pager, shrank: bool) {
+    p.memo.edit_gen = 0
+    if shrank {
+        p.memo.key.base = 0
+        if p.memo.pages.len() > memo_slots(p.pool.ceiling) { p.memo.pages = [] }
+    }
+}
+
+priv fn note_leaf(mut p: Pager, gen: u64, root: u32, t: Ticket, bounds: RowRange) {
+    if gen == 0 || t.tag.version is .Private { return }
+    p.memo.leaf = LeafMemo { gen, root, page: t.tag.page.raw, slot: t.slot.raw, incarnation: t.incarnation, low: bounds.lo, high: bounds.hi }
+}
+
+@inline
+priv fn leaf_memo(p: Pager, gen: u64, root: u32, target: i64) -> Option<Ticket> {
+    let m = p.memo.leaf
+    if gen == 0 || m.gen != gen || m.root != root || target < m.low || target > m.high { return .None }
+    memo_ticket(p.pool, m.slot, m.page, m.incarnation)
+}
+
+@inline
+priv fn page_view(p: Pager, hit: Ticket) -> [u8] from { p } fails { Error } {
+    if p.phase is .Opening || p.phase is .Poisoned { fail Error.Corrupt }
+    frame_view(p.pool, hit)?
+}
+
+priv fn page_into(mut p: Pager, pgno: u32, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    scan_into(mut p, PageId { raw: pgno }, mut out)?
+    if pgno == 1 && p.edits.live is .Some(head) { encode_head(head, mut out)? }
+    usable(p)
+}
+
+/// A page-count budget is accepted only before the first request.
+priv fn limit_frames(mut p: Pager, count: u64) fails { Error } {
+    if !(p.phase is .Snapshot) || p.requests != 0 || p.pool.frames.len() != 0 { fail Error.Transaction }
+    if count < 4 || count > 32768 { fail Error.ResourceLimit }
+    let g = p.pool.geometry
+    p.pool = pool_new(g, count * g.size)?
+    memo_reset_all(mut p)
+}
+
+/// Admission certifies these two cardinalities before releasing the claim
+/// vectors. The certificate is valid only for this exact, unedited snapshot.
+/// A terminal lock page may occupy a group by itself, but owns no bit.
+priv fn proof_totals(p: Pager) -> (u64, u64) {
+    if p.snap.head.extent is .Virtual { return (0, 0) }
+    let n = extent_pages(p.snap.head)
+    let gap = lock_page(p.pool.geometry)
+    let claims = if n >= gap { n - 1 } else { n }
+    let last = if n == gap { n - 1 } else { n }
+    (claims, std.num.min((last + 32767) / 32768, p.work.limits.claim_blocks.to_u64()))
+}
+
+/// Sole proof completion seam. Check the observed edge count and actual
+/// hot block allocation; neither SQL nor the probe retains the bitset.
+priv fn close_admission(mut p: Pager, mut a: Admission) needs { std.sys.Fs } fails { Error } {
+    if !proof_ready(p) { fail Error.Corrupt }
+    let (claims, blocks) = proof_totals(p)
+    if a.claims.count != claims || p.work.bits.blocks.len() != blocks { fail Error.Corrupt }
+    p.io.proof_run = .None
+    finish_claims(mut p.work, mut a.claims)?
+    check_lease(p)?
+    p.proof = .Closed(p.lease.id, p.snap.id)
+    p.observed.closed += 1
+    p.observed.claims += claims
+}
+
+priv fn admission_counts(p: Pager) -> (u64, u64, u64, u64) fails { Error } {
+    let .Closed(lease, snap) = p.proof else { fail Error.Corrupt }
+    if lease != p.lease.id || snap != p.snap.id || !(p.phase is .Snapshot) { fail Error.Corrupt }
+    let (claims, blocks) = proof_totals(p)
+    let leaves = 0u64
+    for i in 0..p.pool.frames.len() {
+        if p.pool.frames[i] is .Some(f) {
+            let page = page_view(p, ticket_for(std.arena.Ordinal.of(i), f))?
+            let kind = page[page_header_off(f.tag.page.raw)]
+            if kind == PAGE_LEAF_TABLE || kind == PAGE_LEAF_INDEX { leaves += 1 }
+        }
+    }
+    let windows = (p.pool.frames.len() * p.pool.geometry.size + WINDOW_BYTES - 1) / WINDOW_BYTES
+    (windows, leaves, blocks, claims)
+}
+
+priv fn empty_evidence() -> Evidence {
+    Evidence { coverage: [], committed: [], current: .Same }
+}

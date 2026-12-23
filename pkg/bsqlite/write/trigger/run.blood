@@ -1,0 +1,566 @@
+namespace bsqlite
+
+priv const TRIG_DIRECT_ROW_LIMIT: u64 = 1_048_576
+priv const TRIG_DIRECT_CELL_LIMIT: u64 = 65_536
+
+/// A suspended trigger command owns detached rows (INSERT) or detached
+/// primary keys (UPDATE, DELETE), or whole OLD images for a view. Child
+/// edits can spill but must release that suffix before this command advances.
+priv struct TriggerCursor { priv rows: Spool, priv floor: u64, priv retained: u64 }
+priv enum TriggerStepFlow { Complete, Submit(EventFrame, Option<ConflictPolicy>), Raise(RaiseAction) }
+
+@inline
+priv fn row_target_bytes(row: WriteRow, target: Target) -> u64 {
+    match target {
+        .Rowid => 0,
+        .Column(ci) => binding_bytes(row.vals[ci.raw]),
+    }
+}
+
+@inline
+priv fn trigger_read_bytes(event: EventFrame, read: RegisterRead) -> u64 fails { Error } {
+    if read.side is .Old {
+        let .Some(row) = event.old else { fail Error.Corrupt }
+        return row_target_bytes(row, read.target)
+    }
+    if !(read.side is .New) { fail Error.Corrupt }
+    let .Some(row) = event.new else { fail Error.Corrupt }
+    row_target_bytes(row, read.target)
+}
+
+@inline
+priv fn trigger_read_value(owner: Table, event: EventFrame, read: RegisterRead) -> OwnedVal fails { Error } {
+    if read.side is .Old {
+        let .Some(row) = event.old else { fail Error.Corrupt }
+        return parent_value(owner, row, read.target)
+    }
+    if !(read.side is .New) { fail Error.Corrupt }
+    let .Some(row) = event.new else { fail Error.Corrupt }
+    parent_value(owner, row, read.target)
+}
+
+priv fn trigger_values(owner: Table, event: EventFrame, reads: [RegisterRead]) -> Vec<OwnedVal> fails { Error } {
+    let values: Vec<OwnedVal> = Vec.with_capacity(reads.len)
+    let bytes = 0u64
+    for read in reads {
+        let value = trigger_read_value(owner, event, read)?
+        charge(mut bytes, 64 + binding_bytes(value))?
+        values.push(move value)
+    }
+    values
+}
+
+priv fn trigger_table_defaults(t: Table, now_ns: i64) -> Vec<OwnedVal> fails { Error } {
+    let all_null = for col in t.cols {
+        if !(col.dflt is .None | .Null) { break false }
+    } else { true }
+    if all_null { return Vec.filled(t.cols.len(), OwnedVal.Null) }
+    ss_defaults_at(t, now_ns)?
+}
+
+priv fn trigger_single_values_kind(step: TriggerStep) -> u8 {
+    // Returns 0 = ineligible, 1 = bare registers/literals/bools, 2 = non-volatile scalar exprs.
+    if step.fragments.len() != 0 || step.targets.len() != step.width { return 0 }
+    if step.width > 1024 { return 0 }
+    let q = step.arena
+    if q.sources.len() != 0 || q.ctes.len() != 0 || q.arms.len() != 0 || q.subqueries.len() != 0 ||
+        q.sets.len() != 0 || q.bounds.len() != 0 || q.agg_args.len() != 0 || has_win_syntax(q) || q.group_by.len() != 0 ||
+        q.order.len() != 0 || q.filter is .Some || q.having is .Some || q.distinct ||
+        q.limit is .Some || q.offset != 0 || q.bad_limit is .Some || q.value_rows.len() != 1 {
+        return 0
+    }
+    if q.value_rows[0].len() != step.width { return 0 }
+    let simple = for e in q.value_rows[0] {
+        match q.exprs[e.raw].kind {
+            .Extension | .Lit | .Truth => (),
+            _ => { break false },
+        }
+    } else { true }
+    if simple { return 1 }
+    for node in q.exprs {
+        match node.kind {
+            .Name | .Star | .Agg | .Col | .Rowid | .SetTest | .CmpCol => return 0,
+            .Call(c) => match c.func {
+                .Core(f) => match f {
+                    .Random | .RandomBlob => return 0,
+                    _ => (),
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    2
+}
+
+@inline
+priv fn trigger_spool_cap_upper(width: u64, payload: u64) -> u64 {
+    // One buffered SQLite record fits in <= 9 + 17*width + payload bytes (9-byte
+    // header varint plus up to 9-byte serial varint and 8-byte scalar body per cell).
+    // spool_row writes an 8-byte length prefix then the record into a fresh Bytes
+    // buffer. Bytes.grow(8) allocates len=64 with backing cap=120 via buf_class_span
+    // (+8 BUF_GUARD_BYTES, or cap=64 under BLOOD_RT_GUARD=1); for want in 65..=128,
+    // Bytes.grow(want) requests 128 > 120 and BirOp.BufGrowU8 computes
+    // max(128, 120 * 2) = 240 (spool_retained = 240). For want >= 129, next_cap is
+    // 64 * 2^m >= 256 > 240 with next_cap < 2 * want. max(256, 4 * want) strictly
+    // bounds spool_retained for all want >= 1 (plain and BLOOD_RT_GUARD=1). Callers
+    // cap width <= 1024 and payload <= MAX_BUFFERED_RECORD, so want <= 67_126_289
+    // and cap <= 268_505_156 (no u64 overflow).
+    let want = 17 + width * 17 + payload
+    let cap = want * 4
+    if cap < 256 { 256 } else { cap }
+}
+
+@inline
+priv fn trigger_target_has_trigger(cat: Catalog, target: ObjectRef) -> bool {
+    let .Some(objects) = cat.objects else { return true }
+    for rule in objects.triggers {
+        if rule.target == target { return true }
+    }
+    false
+}
+
+priv fn try_direct_trigger_insert(mut p: Pager, cat: Catalog, owner: Table, event: EventFrame,
+                             step: TriggerStep, caller: ObjectRef, effective_mode: Option<ConflictPolicy>,
+                             stack_bytes: u64) -> Option<EventFrame> fails { Error } {
+    let .Some(.Table(ti)) = step.target else { return .None }
+    // The bypassed cursor.retained is not charged to stack.budget.bytes while the
+    // child INSERT runs. Restrict the direct path to leaf targets that cannot raise
+    // stack.budget.bytes or push child events/spools: non-REPLACE mode (no NOT NULL
+    // DEFAULT expansion or conflict-victim DELETE; DDL accepts only ON CONFLICT
+    // ABORT), no generated columns (no post-rowid frame growth), and no triggers on
+    // target (INSERT never collects FK cascade actions).
+    if effective_mode == .Some(.Replace) { return .None }
+    let kind = trigger_single_values_kind(step)
+    if kind == 0 { return .None }
+    if stack_bytes > MAX_RETAINED { return .None }
+    let headroom = MAX_RETAINED - stack_bytes
+    if trigger_spool_cap_upper(step.width, 0) > headroom { return .None }
+    let t = cat.schema.tables[ti.raw]
+    if t.generated_order.len() != 0 { return .None }
+    let .Some(target) = (try table_object(cat, ti)).ok() else { return .None }
+    if trigger_target_has_trigger(cat, target) { return .None }
+    let q = step.arena
+    let exprs = q.value_rows[0]
+    let automatic = !t.without_rowid
+    let data = 0u64
+    let spool_need = 0u64
+    let row = WriteRow { id: 0, vals: [] }
+    if kind == 1 {
+        let read_bytes = 0u64
+        for read in step.reads {
+            charge(mut read_bytes, 64 + trigger_read_bytes(event, read)?)?
+        }
+        if q.operands.len() != 0 {
+            if read_bytes > MAX_BUFFERED_RECORD || q.lits.len() > MAX_BUFFERED_RECORD - read_bytes {
+                return .None
+            }
+            for i in 0..q.operands.len() {
+                let site = q.operands[i]
+                if site.slot.raw.to_u64() >= step.reads.len() || site.node.raw.to_u64() >= q.exprs.len() {
+                    return .None
+                }
+                if !(q.exprs[site.node.raw].kind is .Extension(id) && id.to_u64() == i) {
+                    return .None
+                }
+            }
+        }
+        let lit_buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
+        let raw_data = 0u64
+        for k in 0..step.width {
+            let vb: u64 = match q.exprs[exprs[k].raw].kind {
+                .Extension(site) => {
+                    if site.to_u64() >= q.operands.len() { fail Error.Corrupt }
+                    let slot = q.operands[site].slot.raw.to_u64()
+                    if slot >= step.reads.len() { fail Error.Corrupt }
+                    trigger_read_bytes(event, step.reads[slot])?
+                }
+                .Lit(v) => val_bytes(v, lit_buf).len,
+                .Truth(_) => 0,
+                _ => fail Error.Corrupt,
+            }
+            if vb > TRIG_DIRECT_CELL_LIMIT || raw_data > TRIG_DIRECT_ROW_LIMIT - vb { return .None }
+            raw_data += vb
+        }
+        spool_need = trigger_spool_cap_upper(step.width, raw_data)
+        if spool_need > headroom { return .None }
+        stamp_sql_clock(mut p)
+        row.vals = trigger_table_defaults(t, p.sql.now_ns)?
+        for k in 0..step.width {
+            let e = exprs[k]
+            let value: OwnedVal = match q.exprs[e.raw].kind {
+                .Extension(site) => {
+                    let slot = q.operands[site].slot.raw.to_u64()
+                    let v = trigger_read_value(owner, event, step.reads[slot])?
+                    if v is .Real(f) && std.f64.is_nan(f) { .Null } else { move v }
+                }
+                .Lit(v) => {
+                    if v is .Real(f) && std.f64.is_nan(f) { .Null } else { owned_of(v, lit_buf) }
+                }
+                .Truth(b) => .Int(if b { 1 } else { 0 }),
+                _ => fail Error.Corrupt,
+            }
+            let field = step.targets[k]
+            if field is .Rowid {
+                if value is .Null { continue }
+                automatic = false
+            }
+            let aff = assignment_affinity(t, field)
+            mu_assign(mut row, field, move value, aff, t.rowid_alias, true, mut data)?
+        }
+    } else {
+        let values = trigger_values(owner, event, step.reads.view_of())?
+        let bq = q.clone()
+        resolve_operands(mut bq, values.view_of())?
+        stamp_sql_clock(mut p)
+        let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
+        bind_query(mut bq, tab)?
+        let rview = RowView { table: tab, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], sql: live_sql(p) }
+        let tmp = std.bytes.Bytes.new()
+        let vals: Vec<OwnedVal> = Vec.with_capacity(step.width)
+        let eval_data = 0u64
+        for k in 0..step.width {
+            let v = eval_expr(bq, rview, bq.value_rows[0][k], mut tmp)?
+            let buf = Buf { row: b"", lits: bq.lits.view_of(), agg: tmp.view_of() }
+            let vb = val_bytes(v, buf).len
+            if vb > MAX_BUFFERED_RECORD - eval_data { fail Error.ResourceLimit }
+            eval_data += vb
+            vals.push(owned_of(v, buf))
+        }
+        if eval_data > TRIG_DIRECT_ROW_LIMIT { record_budget(vals.view_of(), 0, [])? }
+        spool_need = trigger_spool_cap_upper(step.width, eval_data)
+        if spool_need > headroom { return .None }
+        row.vals = trigger_table_defaults(t, p.sql.now_ns)?
+        vals.reverse()
+        for field in step.targets {
+            let .Some(value) = (try vals.pop()).ok() else { fail Error.Corrupt }
+            if field is .Rowid {
+                if value is .Null { continue }
+                automatic = false
+            }
+            let aff = assignment_affinity(t, field)
+            mu_assign(mut row, field, move value, aff, t.rowid_alias, true, mut data)?
+        }
+    }
+    if automatic {
+        row.id = -1
+        if t.rowid_alias is .Some(ci) { row.vals[ci] = .Int(-1) }
+    }
+    let out = row_event(target, .Insert(move row), [], .Some(caller))
+    out.automatic = automatic
+    if frame_size(out) > headroom - spool_need { return .None }
+    .Some(move out)
+}
+
+priv fn trigger_resolve_subqueries(mut p: Pager, cat: Catalog, owner: Table, event: EventFrame,
+                                   mut q: Query, hash_key: std.crypto.SipKey) needs { std.sys.Fs } fails { Error } {
+    for si in 0..q.subqueries.len() {
+        let sub = q.subqueries[si]
+        if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
+        if sub_only_in_empty_row_in(q, sub.target) {
+            q.exprs[sub.target.raw].kind = ExprKind.Lit(Val.Null)
+            q.exprs[sub.target.raw].hint |= EXPR_HINT_EMPTY_IN_SUB
+            continue
+        }
+        let (side, used_cols) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, event.verb)?
+        let outer_row: Option<WriteRow> = if side == 1u8 { event.new } else if side == 2u8 { event.old } else { .None }
+        let outer = trigger_outer_scope(owner, side, outer_row, used_cols.view_of())?
+        let can_defer = sub_in_row_test(q, sub.target)
+        let tmpl: Option<Query> = .None
+        let entry = deferred_plain_entry_cached(mut p, cat, sub, outer, sub.kind, can_defer, hash_key, mut tmpl)?
+        apply_entry(mut q, sub.target, sub.probe, sub.kind, entry)?
+    }
+    for set in mut q.sets { set.hash_key = hash_key }
+}
+
+priv fn trigger_guard(mut p: Pager, cat: Catalog, hash_key: std.crypto.SipKey,
+                      terms: BoundTerms, owner: Table, event: EventFrame, sql: SqlState) -> bool needs { std.sys.Fs } fails { Error } {
+    let values = trigger_values(owner, event, terms.reads.view_of())?
+    let q = terms.arena.clone()
+    resolve_operands(mut q, values.view_of())?
+    let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
+    if q.subqueries.len() != 0 {
+        trigger_resolve_subqueries(mut p, cat, owner, event, mut q, hash_key)?
+        bind_query(mut q, tab)?
+    }
+    let row = RowView { table: tab, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], sql }
+    let tmp = std.bytes.Bytes.new()
+    predicate(q, row, terms.roots[0], mut tmp)? is .True
+}
+
+priv fn trigger_raise(step: TriggerStep, values: [OwnedVal], sql: SqlState) -> TriggerFlow fails { Error } {
+    let .Some(spec) = step.action else { fail Error.Corrupt }
+    let q = step.arena.clone()
+    resolve_operands(mut q, values)?
+    let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
+    let row = RowView { table: tab, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], sql }
+    let tmp = std.bytes.Bytes.new()
+    if q.filter is .Some(e) && !(predicate(q, row, e, mut tmp)? is .True) { return .Continue }
+    tmp.clear()
+    if spec.guard is .Some(guard) && !(predicate(q, row, guard.condition, mut tmp)? is .True) {
+        // A trigger discards SELECT results, but a chosen ELSE can still fail.
+        if guard.otherwise is .Some(expr) {
+            tmp.clear()
+            let _ = eval_expr(q, row, expr, mut tmp)?
+        }
+        return .Continue
+    }
+    if spec.kind is .Ignore { return .Raise(.Ignore) }
+    let .Some(e) = spec.message else { fail Error.Corrupt }
+    tmp.clear()
+    let v = eval_expr(q, row, e, mut tmp)?
+    let buf = Buf { row: b"", lits: q.lits.view_of(), agg: tmp.view_of() }
+    let raw = owned_of(v, buf)
+    let value = coerce(move raw, .Text)
+    let message = match value {
+        .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+        .Blob(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+        _ => "",
+    }
+    if spec.kind is .Rollback { return .Raise(.Rollback(move message)) }
+    if spec.kind is .Fail { return .Raise(.Fail(move message)) }
+    .Raise(.Abort(move message))
+}
+
+priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Table, event: EventFrame,
+                step: TriggerStep, values: [OwnedVal],
+                facts: Evidence, mut budget: CallBudget) -> TriggerCursor needs { std.sys.Fs } fails { Error } {
+    let floor = p.work.spool_top
+    let e = exec_scratch()
+    e.hash_key = cache.hash_key
+    let rows = spool_new()
+    if step.verb == .Insert || step.verb == .Select {
+        let input = DmlInput.Prepared(values, step.fragments.view_of())
+        mu_source(mut p, cat, step.arena, step.width, input, mut e, mut rows)?
+    } else {
+        let .Some(dest) = step.target else { fail Error.Corrupt }
+        let q = step.arena.clone()
+        let dest_t = target_meta(cat, cache.views.view_of(), dest)?
+        if q.subqueries.len() != 0 {
+            resolve_operands(mut q, values)?
+            trigger_resolve_subqueries(mut p, cat, owner, event, mut q, cache.hash_key)?
+            bind_write_resolved(mut q, dest_t)?
+        } else {
+            specialize_write(mut q, dest_t, values)?
+        }
+        match dest {
+            .View(id) => view_targets(mut p, cat, view_source(cache.views.view_of(), id)?, q, mut rows, cache.hash_key)?,
+            .Virtual(id) => virtual_targets(mut p, cat, id, q, mut rows)?,
+            .Table(ti) => {
+                let w = statement_work()
+                let _ = mu_select(mut p, cat, ti, q, facts, mut e, mut w)?
+                rows = move w.targets
+            }
+        }
+    }
+    let retained = spool_retained(rows)
+    charge(mut budget.bytes, retained)?
+    TriggerCursor { rows, floor, retained }
+}
+
+priv fn trigger_insert(t: Table, now_ns: i64, step: TriggerStep, bytes: [u8], target: ObjectRef,
+                  caller: ObjectRef) -> EventFrame fails { Error } {
+    let row = WriteRow { id: 0, vals: trigger_table_defaults(t, now_ns)? }
+    let automatic = !t.without_rowid
+    let vals: Vec<OwnedVal> = Vec.with_capacity(step.width)
+    decode_owned(bytes, step.width + 1, mut vals)?
+    if vals.len() != step.width { fail Error.Corrupt }
+    vals.reverse()
+    let data = 0u64
+    for field in step.targets {
+        let .Some(value) = (try vals.pop()).ok() else { fail Error.Corrupt }
+        if field is .Rowid {
+            if value is .Null { continue }
+            automatic = false
+        }
+        let aff = if step.target is .Some(.View | .Virtual) { Affinity.None } else { assignment_affinity(t, field) }
+        mu_assign(mut row, field, move value, aff, t.rowid_alias, true, mut data)?
+    }
+    if automatic {
+        row.id = -1
+        if t.rowid_alias is .Some(ci) { row.vals[ci] = .Int(-1) }
+    }
+    if t.generated_order.len() != 0 {
+        let gtmp = std.bytes.Bytes.new()
+        compute_generated_row(t, mut row, mut gtmp, SqlState {})?
+    }
+    if step.target is .Some(.View) { record_budget(row.vals.view_of(), 0, [])? }
+    let event = row_event(target, .Insert(move row), [], .Some(caller))
+    event.automatic = automatic
+    event
+}
+
+priv fn command_row(mut p: Pager, cat: Catalog, cache: TriggerCache, step: TriggerStep, values: [OwnedVal], caller: ObjectRef,
+               mut cursor: TriggerCursor) -> Option<EventFrame> needs { std.sys.Fs } fails { Error } {
+    if step.verb == .Select { return .None }
+    let .Some(dest) = step.target else { fail Error.Corrupt }
+    let t = target_meta(cat, cache.views.view_of(), dest)?
+    let target = change_object(cat, dest)?
+    if step.verb == .Insert {
+        let row_buf = std.bytes.Bytes.new()
+        while spool_take(mut p.work, mut cursor.rows, mut row_buf, MAX_BUFFERED_RECORD)? {
+            return .Some(trigger_insert(t, p.sql.now_ns, step, row_buf.view_of(), target, caller)?)
+        }
+        return .None
+    }
+    let e = exec_scratch()
+    e.hash_key = cache.hash_key
+    while spool_take(mut p.work, mut cursor.rows, mut e.row, MAX_BUFFERED_RECORD)? {
+        let old = if dest is .Table(ti) {
+            let primary = cat.trees[cat.tables[ti.raw].primary.raw]
+            let key = mu_key(primary, e.row.view_of())?
+            if !mu_find(mut p, primary, key, mut e.decode)? { continue }
+            let id = if key is .Rowid(n) { n } else { 0i64 }
+            let defaults = trigger_table_defaults(t, p.sql.now_ns)?
+            mu_decode(primary, t, defaults.view_of(), id, mut e.decode)?
+        } else if dest is .Virtual(_) { virtual_image(e.row.view_of())? }
+        else { view_image(t, e.row.view_of())? }
+        let change: RowChange = if step.verb == .Delete { .Delete(move old) } else {
+            let q = step.arena.clone()
+            specialize_write(mut q, t, values)?
+            let next = assign_terms(t, q, step.targets.view_of(), old, true, mut e.result, live_sql(p))?
+            if dest is .View { record_budget(next.vals.view_of(), 0, [])? }
+            .Update(move old, move next)
+        }
+        let event = row_event(target, move change, step.targets.clone(), .Some(caller))
+        event.mentioned = step.mentioned.clone()
+        return .Some(move event)
+    }
+    .None
+}
+
+priv fn finish_trigger_command(mut p: Pager, verb: TriggerVerb, mut stack: TriggerStack,
+                          mut frame: EventResume, mut work: StatementWork) {
+    if verb != .Select && stack.command_rows.len() != 0 {
+        let done_rows = stack.command_rows[stack.command_rows.len() - 1]
+        if done_rows > 0 { record_nested_changes(mut p, mut work, done_rows.to_u64()) }
+        if p.live_sql is .Some(live) {
+            let st = live
+            st.changes = done_rows
+            p.live_sql = .Some(st)
+        }
+    }
+    frame.command += 1
+    if stack.command_rows.len() != 0 { stack.command_rows[stack.command_rows.len() - 1] = 0 }
+}
+
+priv fn leave_trigger(mut p: Pager, mut stack: TriggerStack, mut frame: EventResume) fails { Error } {
+    let id = try { stack.active.pop()? } catch { _ => fail Error.Corrupt }
+    let _ = try { stack.command_rows.pop()? } catch { _ => fail Error.Corrupt }
+    if frame.firing != .Some(id) { fail Error.Corrupt }
+    frame.firing = .None
+    frame.single_done = false
+    if frame.trigger_outer_sql is .Some(outer) {
+        if p.live_sql is .Some(live) {
+            let st = live
+            st.changes = outer.changes
+            st.last_insert_rowid = outer.last_insert_rowid
+            p.live_sql = .Some(st)
+        }
+        frame.trigger_outer_sql = .None
+    }
+}
+
+/// Peer order is newest-first. With recursion disabled it is the same
+/// program on the active path which is suppressed, not all nested calls.
+priv fn run_triggers(mut p: Pager, cat: Catalog, state: RuleState, facts: Evidence, mut frame: EventResume,
+                at: FireAt, mut stack: TriggerStack, mut work: StatementWork) -> TriggerStepFlow needs { std.sys.Fs } fails { Error } {
+    if frame.event.silent { return .Complete }
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    let ntrig = objects.triggers.len()
+    if ntrig == 0 { return .Complete }
+    if frame.firing is .None {
+        let any = for probe in frame.peer..ntrig {
+            let rule = objects.triggers[ntrig - (probe + 1)]
+            if rule.timing == at && fires_for(rule, frame.event.target, frame.event.verb, frame.event.mentioned.view_of()) {
+                frame.peer = probe
+                break true
+            }
+        } else { false }
+        if !any {
+            frame.peer = ntrig
+            return .Complete
+        }
+    }
+    let dest = event_target(cat, frame.event.target)?
+    let owner = target_meta(cat, state.cache.views.view_of(), dest)?
+    loop {
+        if frame.firing is .None {
+            if frame.peer >= ntrig { return .Complete }
+            frame.peer += 1
+            let rule = objects.triggers[ntrig - frame.peer]
+            if rule.timing != at || !fires_for(rule, frame.event.target, frame.event.verb, frame.event.mentioned.view_of()) { continue }
+            // A matching BEFORE program consumes the typed NEW image.
+            // Check it even before WHEN or recursion suppression. The
+            // eventual write still checks again after callbacks/defaults.
+            if at == .Before && frame.event.new is .Some(row) {
+                let .Table(t) = dest else { fail Error.Corrupt }
+                strict_row(mut p, cat.tables[t.raw], row)?
+            }
+            if !state.recursive {
+                let active = for other in stack.active { if other == rule.line { break true } } else { false }
+                if active { continue }
+            }
+            if stack.budget.frames > 1000 { fail Error.Sql { at: 0 } }
+            let unit = trigger_unit(state.cache, rule.line)?
+            if unit.condition is .Some(guard) && !trigger_guard(mut p, cat, state.cache.hash_key, guard, owner, frame.event, live_sql(p))? { continue }
+            frame.trigger_outer_sql = .Some(live_sql(p))
+            stack.active.push(rule.line)
+            stack.command_rows.push(0)
+            frame.firing = .Some(rule.line)
+            frame.command = 0
+            frame.single_done = false
+            frame.called = true
+        }
+        let .Some(id) = frame.firing else { fail Error.Corrupt }
+        let unit = trigger_unit(state.cache, id)?
+        if frame.command.to_u64() >= unit.steps.len() {
+            leave_trigger(mut p, mut stack, mut frame)?
+            continue
+        }
+        let step = unit.steps[frame.command]
+        if frame.single_done {
+            frame.single_done = false
+            finish_trigger_command(mut p, step.verb, mut stack, mut frame, mut work)
+            continue
+        }
+        if frame.cursor is .None && step.verb == .Insert && p.fast_paths && !(p.lease.guard is .Absent | .Watch) {
+            let effective_mode = trigger_mode(frame.mode, step.mode)
+            if try_direct_trigger_insert(mut p, cat, owner, frame.event, step, id, effective_mode, stack.budget.bytes)? is .Some(event) {
+                frame.single_done = true
+                return .Submit(move event, effective_mode)
+            }
+        }
+        let need_values = frame.cursor is .None || step.verb == .Update
+        let values: Vec<OwnedVal> = if need_values {
+            trigger_values(owner, frame.event, step.reads.view_of())?
+        } else { [] }
+        if step.verb == .Raise {
+            let result = trigger_raise(step, values.view_of(), live_sql(p))?
+            if result is .Raise(action) {
+                if !(action is .Ignore) { p.err_ext = EXT_CONSTRAINT_TRIGGER }
+                leave_trigger(mut p, mut stack, mut frame)?
+                return .Raise(move action)
+            }
+            frame.command += 1
+            if stack.command_rows.len() != 0 { stack.command_rows[stack.command_rows.len() - 1] = 0 }
+            continue
+        }
+        let current = move frame.cursor
+        frame.cursor = .None
+        let cursor = match move current {
+            .Some(existing) => move existing,
+            .None => open_command(mut p, cat, state.cache, owner, frame.event, step, values.view_of(), facts, mut stack.budget)?,
+        }
+        let child = command_row(mut p, cat, state.cache, step, values.view_of(), id, mut cursor)?
+        if child is .Some(event) {
+            frame.cursor = .Some(move cursor)
+            let policy = if step.target is .Some(.Virtual(_)) { step.mode } else { trigger_mode(frame.mode, step.mode) }
+            return .Submit(move event, policy)
+        }
+        if cursor.floor > p.work.spool_top { fail Error.Corrupt }
+        rewind_spool(mut p.work, cursor.floor)
+        stack.budget.bytes -= cursor.retained
+        finish_trigger_command(mut p, step.verb, mut stack, mut frame, mut work)
+    }
+}

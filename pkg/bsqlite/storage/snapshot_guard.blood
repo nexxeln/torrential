@@ -1,0 +1,853 @@
+namespace bsqlite;
+
+/// SQLite advisory byte-range lock offsets (os_unix.c / os_win.c): the main
+/// database's PENDING_BYTE..SHARED_LAST span and the -shm lock bytes.
+priv const GUARD_LOCK_START: u64 = 0x4000_0000
+priv const GUARD_LOCK_LEN: u64 = 512
+
+/// Only Linux and macOS can coordinate writers through SQLite's shared WAL index.
+priv fn shared_wal_supported() -> bool {
+    std.os.target() is .Linux | .MacOs
+}
+
+/// The 32 KiB WAL shared-memory index: two 48-byte header copies, nBackfill,
+/// five read marks, the eight lock bytes and nBackfillAttempted (prefix 136).
+priv const GUARD_SHM_REGION: u64 = 32_768
+priv const GUARD_SHM_MARKS: u64 = 100
+priv const GUARD_SHM_READERS: u64 = 5
+priv const GUARD_WAL_WRITE_LOCK: u64 = GUARD_SHM_MARKS + 4 * GUARD_SHM_READERS
+priv const GUARD_WAL_CKPT_LOCK: u64 = GUARD_WAL_WRITE_LOCK + 1
+priv const GUARD_WAL_RECOVER_LOCK: u64 = GUARD_WAL_WRITE_LOCK + 2
+priv const GUARD_WAL_READ_LOCK: u64 = GUARD_WAL_RECOVER_LOCK + 1
+priv const GUARD_SQLITE_SHM_DMS: u64 = GUARD_WAL_READ_LOCK + GUARD_SHM_READERS
+priv const GUARD_SHM_BACKFILL: u64 = GUARD_SHM_MARKS - 4
+priv const GUARD_SHM_ATTEMPTED: u64 = GUARD_SQLITE_SHM_DMS
+priv const GUARD_SHM_PREFIX: u64 = GUARD_SQLITE_SHM_DMS + 8
+priv const GUARD_MARK_UNUSED: u32 = 0xffff_ffff
+
+/// Adopt the main and sidecar slots into f as they are acquired. The caller
+/// always closes f, including any partially populated error path.
+priv fn pin_files_in(mut f: Files, access: Access, shared_open: bool) -> (Guard, MainLock) needs { std.sys.Fs } fails { Error } {
+    let path = f.path
+    let main_st: Option<std.sys.Stat> = regular_stat(path)?
+    if main_st is .None {
+        return (guard_pin_absent(mut f, path, access)?, .None)
+    }
+    let .Some(pre) = main_st else { fail Error.Io }
+    let how: std.sys.OpenHow = if access is .Reader { .Read } else { .ReadWrite }
+    let main = guard_open_main(path, access, pre)?
+    f.main = .Some(main)
+    let lock_exclusive: bool = (access is .Exclusive) && !shared_open
+    match guard_try_main_lock(main.raw, lock_exclusive)? {
+        .Acquired => (),
+        .Busy => fail Error.Busy,
+        .Lost => fail Error.Io,
+    }
+    let held: MainLock = if lock_exclusive { .Exclusive } else { .Shared }
+    let post = guard_verify_slot(main.raw, path)?
+    if !same_regular_file(post, pre) { fail Error.Busy }
+    let journal = regular_stat(f.journal_name)?
+    let wal = regular_stat(f.wal_name)?
+    let shm = regular_stat(f.shm_name)?
+    // An exclusive writer never opens an index it could not invalidate in
+    // place, so that refusal comes before any judgment of the file's identity.
+    // A shared writer or reader recovers any unowned crashed index from the
+    // WAL under the exclusive DMS lock.
+    if access is .Exclusive && shm is .Some(s) &&
+        (s.len != 0 && s.len % GUARD_SHM_REGION != 0) { fail Error.Busy }
+    sidecars_distinct(pre, journal, wal, shm)?
+    if journal is .Some(j) { f.journal = .Some(guard_open_existing(f.journal_name, how, j)?) }
+    if wal is .Some(w) { f.wal = .Some(guard_open_existing(f.wal_name, how, w)?) }
+    if shm is .Some(s) {
+        if access is .Exclusive && !lock_exclusive {
+            match guard_try_upgrade_main_exclusive(main.raw)? {
+                .Upgraded => { held = .Exclusive }
+                .Busy => fail Error.Busy,
+                .Lost => fail Error.Io,
+            }
+        }
+        return (guard_pin_shm(mut f, s, access)?, held)
+    }
+    (.Watch, held)
+}
+
+/// Called under the main lock, after the size sample, before any WAL scan.
+priv fn settle_guard(mut p: Pager, h: DbHeader, wal_bytes: u64) needs { std.sys.Fs } fails { Error } {
+    if !(p.lease.guard is .Watch) { return }
+    if h.write_version == 1 && h.read_version == 1 && wal_bytes == 0 {
+        // Under SHARED on main a rollback database cannot switch modes, and
+        // there is no overlay to scan: this pin owns the whole file.
+        p.lease.guard = .Private
+        return
+    }
+    if std.os.target() is .Windows { return }
+    // Already holding the exclusive main lock proves sole ownership; calling
+    // guard_main_alone would silently downgrade RangeExclusive to RangeShared.
+    if p.main_lock is .Exclusive { return }
+    let .Some(main) = p.files.main else { fail Error.Io }
+    // A shared main owner may be using a missing or differently named index.
+    // Only a standalone WAL can be scanned without a read mark: briefly
+    // upgrade the shared main range to exclusive (proving no other owner) and
+    // downgrade it again without an unlocked window.
+    if !guard_main_alone(main.raw)? { fail Error.Busy }
+}
+
+@derive(Copy, Eq)
+priv enum IndexRights { ReadOnly, ReadWrite }
+
+@inline
+pub fn bsqlite.internal.inspect_index(bytes: [u8]) -> Published fails { Error } {
+    inspect_index_inner(bytes)?
+}
+
+@inline
+priv fn inspect_index(bytes: [u8]) -> Published fails { Error } {
+    inspect_index_inner(bytes)?
+}
+
+priv fn inspect_index_inner(bytes: [u8]) -> Published fails { Error } {
+    if bytes.len < GUARD_SHM_PREFIX { fail Error.Busy }
+    // Read copy 2 before copy 1 (reverse of publication order) so a torn
+    // header update is always detected as a mismatch. Both copies must be
+    // initialized and identical, and the native checksum covers the first
+    // 40 bytes (never the two checksum words).
+    let copy2 = bytes[48..96]
+    let copy1 = bytes[0..48]
+    if !copy2.eq(copy1) || bytes[12] != 1 || bytes[13] > 1 { fail Error.Busy }
+    if le32(bytes, 0)? != WAL_VERSION { fail Error.Busy }
+    let (x, y) = wal_cksum(bytes[0..40], 0, 0, false)
+    if x != le32(bytes, 40)? || y != le32(bytes, 44)? { fail Error.Busy }
+    let frame: u32 = le32(bytes, 16)?
+    let pages: u32 = le32(bytes, 20)?
+    let raw_size: u64 = le16(bytes, 14)?.to_u64()
+    let size: u64 = if raw_size == 1 { MAX_PAGE_SIZE } else { raw_size }
+    let backfill: u32 = le32(bytes, GUARD_SHM_BACKFILL)?
+    let attempted = le32(bytes, GUARD_SHM_ATTEMPTED)?
+    if backfill > attempted || attempted > frame { fail Error.Busy }
+    // Recovery can leave szPage and nPage zero; a restart may instead retain
+    // the preceding transaction's page size and count.
+    if frame == GUARD_MARK_UNUSED || pages == 0xffff_ffff || (frame != 0 && pages == 0) ||
+        ((frame != 0 || size != 0) && !page_size_valid(size)) ||
+        le32(bytes, GUARD_SHM_MARKS)? != 0 { fail Error.Busy }
+    for i in 1..GUARD_SHM_READERS {
+        let mark: u32 = le32(bytes, GUARD_SHM_MARKS + i * 4)?
+        if mark != GUARD_MARK_UNUSED && mark > frame { fail Error.Busy }
+    }
+    Published {
+        change: le32(bytes, 8)?, end: frame, pages, size,
+        big: bytes[13] == 1,
+        salt1: be32(bytes, 32)?, salt2: be32(bytes, 36)?,
+        sum1: le32(bytes, 24)?, sum2: le32(bytes, 28)?,
+    }
+}
+
+priv fn pin_live(fd: std.os.Fd, rights: IndexRights) -> LivePin needs { std.sys.Fs } fails { Error } {
+    let before = std.bytes.Bytes.new()
+    let after = std.bytes.Bytes.new()
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    match guard_pin_live_keep(fd, rights, .None, none.view_linear(), mut before, mut after)? {
+        .Pinned(pin) => pin,
+        .Lost => fail Error.Io,
+    }
+}
+
+/// Pin a live read mark while preserving an already-held physical slot lock
+/// (if any). On retry only a provisional slot acquired by this attempt is
+/// released; the caller's old slot lock stays intact until repin succeeds.
+/// Answers `.Lost` without retrying when abandoning a provisional or upgraded
+/// slot fails, leaving its lock held. `maps` holds at most one live view of
+/// this very index (see [[ShmMap]]).
+priv fn guard_pin_live_keep(fd: std.os.Fd, rights: IndexRights, keep: Option<u32>, maps: [ShmMap], mut before: std.bytes.Bytes, mut after: std.bytes.Bytes) -> SlotPin needs { std.sys.Fs } fails { Error } {
+    let writable: bool = rights is .ReadWrite
+    // A commit can separate the two header copies at any read. Retry only the
+    // sampling window, never a query.
+    for _ in 0..16 {
+        let sampled = try { guard_pin_sample(fd, writable, maps, mut before, mut after, keep)? }
+        match sampled {
+            .Ok(.Pinned(pin)) => return .Pinned(pin),
+            .Ok(.Lost) => return .Lost,
+            .Err(e) => if !(e is .Busy) { fail e },
+        }
+    }
+    fail Error.Busy
+}
+
+priv fn validate_pin(pin: LivePin, log: Rolling) fails { Error } {
+    let pub = pin.published
+    if pub.end == GUARD_MARK_UNUSED || pub.pages == GUARD_MARK_UNUSED { fail Error.Busy }
+    if pin.backfill > pin.attempted || pin.attempted > pub.end { fail Error.Busy }
+    if log.checked != pub.end || log.committed.frames != pub.end { fail Error.Busy }
+    match pin.slot {
+        .Zero => {
+            if pub.end != 0 { fail Error.Busy }
+            return
+        }
+        .Positive(slot, mark) => {
+            if slot == 0 || slot >= GUARD_SHM_READERS.to_u32() { fail Error.Busy }
+            if mark == 0 || mark < pin.backfill || mark > pub.end { fail Error.Busy }
+        }
+    }
+    // An older shared mark protects checkpoint progress. The actual snapshot
+    // must still end on the exact published frame, never a valid later tail.
+    let h = log.header
+    if h.page_size != pub.size || h.big_endian != pub.big ||
+        h.salt1 != pub.salt1 || h.salt2 != pub.salt2 || pub.pages == 0 ||
+        log.committed.pages != pub.pages || log.sum != log.committed.sum ||
+        log.sum.a != pub.sum1 || log.sum.b != pub.sum2 { fail Error.Busy }
+}
+
+/// Whether both header copies of the held index already read zero.
+priv fn idle_headers_zero(mut p: Pager) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(shm) = p.files.shm else { return false }
+    let fd = std.os.from_raw(shm.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    p.io.index.clear()
+    match (try guard_append_fd(fd, 0, 96, mut p.io.index)) {
+        .Ok(_) => (),
+        .Err(.Busy) => return false,
+        .Err(e) => fail e,
+    }
+    let at = 0u64
+    while at < 96 {
+        if le32(p.io.index.view_of(), at)? != 0 { return false }
+        at += 4
+    }
+    true
+}
+
+priv fn invalidate_idle(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    let _ = zero_idle_index(mut p, .None)?
+}
+
+/// Answers the held index length; `zeroed` is the length at which this
+/// hold's last append left both copies zero (IdleAppend).
+priv fn zero_idle_index(mut p: Pager, zeroed: Option<u64>) -> u64 needs { std.sys.Fs } fails { Error } {
+    if !(p.lease.guard is .IdleLocked) { fail Error.Busy }
+    if !(p.lease.access is .Exclusive) { fail Error.Busy }
+    let .Some(shm) = p.files.shm else { fail Error.Busy }
+    // Cleared or not, the held index must still be one whole-region file: a
+    // zero prefix of a truncated one is no index.
+    let held: std.sys.Stat = match fd_io(shm.raw, |fd: std.os.Fd| -> Result<std.sys.Stat, std.sys.IoError> {
+        try std.sys.Fs.stat_fd(fd)
+    }) {
+        .Ok(st) => st,
+        .Err(_) => fail Error.Io,
+    }
+    if held.file_id() != .Some(shm.id) || held.len == 0 || held.len % GUARD_SHM_REGION != 0 { fail Error.Busy }
+    // A commit after the first finds both copies already zero: no read when
+    // this hold left them so at this length, otherwise one read, no write.
+    if zeroed is .Some(len) && len == held.len { return held.len }
+    if idle_headers_zero(mut p)? { return held.len }
+    // A descriptor-pinned lease clears the index it holds, as stock SQLite
+    // does; any other proves the names first.
+    if !descriptor_pinned_wal(p) {
+        guard_verify_names(p.files)?
+        let got = guard_verify_slot(shm.raw, p.files.shm_name)?
+        if got.file_id() != .Some(shm.id) || got.len == 0 || got.len % GUARD_SHM_REGION != 0 { fail Error.Busy }
+    }
+    // Copy 1 at offset 48 goes first, then copy 0 at offset 0; nBackfill, the
+    // marks and the locks stay. Reuse the index buffer idle_headers_zero sized.
+    p.io.index.clear()
+    p.io.index.resize(48, 0)
+    let fd = std.os.from_raw(shm.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    guard_write_exact(fd, 48, p.io.index.view_of())?
+    guard_write_exact(fd, 0, p.io.index.view_of())?
+    held.len
+}
+
+/// Recheck the entire sampled namespace under the index locks before a
+/// mark write or idle invalidation. A different sidecar needs a fresh pin.
+priv fn guard_verify_names_mode(f: Files, allow_new_wal: bool) needs { std.sys.Fs } fails { Error } {
+    let .Some(main) = f.main else { fail Error.Busy }
+    check_name(f.path, main)?
+    if !allow_new_wal || f.wal is .Some { check_slot(f.wal_name, f.wal)? }
+    check_slot(f.journal_name, f.journal)?
+}
+
+priv fn guard_verify_names(f: Files) needs { std.sys.Fs } fails { Error } {
+    guard_verify_names_mode(f, false)?
+}
+
+priv fn guard_lock_error(err: std.sys.IoError) -> Error {
+    let eopnotsupp: i32 = if std.os.target() is .MacOs { 102 } else { std.os.ENOTSUP }
+    match err.kind {
+        .Denied | .WouldBlock => Error.Busy,
+        .Other { code } => {
+            if code == std.os.EBUSY {
+                Error.Busy
+            } else if code == std.os.ENOSYS || code == std.os.ENOTSUP || code == eopnotsupp {
+                Error.Unsupported
+            } else {
+                Error.Io
+            }
+        }
+        _ => Error.Io,
+    }
+}
+
+/// Only contention is retryable; an unsupported GETLK is not evidence that a
+/// live SQLite owner initialized the index.
+priv fn guard_try_lock(fd: std.os.Fd, mode: std.os.FlockMode) -> bool needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.lock(fd, mode)? } catch {
+        e => {
+            let err: Error = guard_lock_error(e)
+            if err is .Busy { return false }
+            fail err
+        }
+    }
+    true
+}
+
+priv fn guard_try_slot(raw: i32, mode: std.os.FlockMode) -> bool needs { std.sys.Fs } fails { Error } {
+    match fd_io(raw, |fd: std.os.Fd| -> Result<bool, Error> {
+        try guard_try_lock(fd, mode)
+    }) {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn guard_verify_slot(raw: i32, name: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    match fd_io(raw, |fd: std.os.Fd| -> Result<std.sys.Stat, Error> {
+        try verify_locked_path(name, fd)
+    }) {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+/// A reader opens the main file read-write when the filesystem allows it so
+/// its shared main lock can be upgraded to exclusive for the alone probe; a
+/// read-only file or filesystem falls back to a read descriptor.
+priv fn guard_open_main(name: str, access: Access, pre: std.sys.Stat) -> FileRef needs { std.sys.Fs } fails { Error } {
+    if !(access is .Reader) { return guard_open_existing(name, .ReadWrite, pre)? }
+    let writable: Option<FileRef> = try { .Some(guard_open_existing(name, .ReadWrite, pre)?) } catch {
+        Error.Io => .None,
+        e => fail e,
+    }
+    if writable is .Some(held) { return held }
+    guard_open_existing(name, .Read, pre)?
+}
+
+/// Open a sampled name, prove the pre-open, pinned and post-open identities
+/// agree, then adopt the descriptor exactly once.
+priv fn guard_open_existing(name: str, how: std.sys.OpenHow, pre: std.sys.Stat) -> FileRef needs { std.sys.Fs } fails { Error } {
+    if !has_file_identity(pre) { fail Error.Io }
+    let fd: std.os.Fd = try { std.sys.Fs.open(name, how)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail Error.Busy }
+            fail Error.Io
+        }
+    }
+    errdefer std.sys.close_quiet(move fd)
+    let got: std.sys.Stat = verify_locked_path(name, fd)?
+    if !same_regular_file(got, pre) { fail Error.Busy }
+    let .Some(id) = got.file_id() else { fail Error.Io }
+    FileRef { id, raw: adopt_fd(move fd), reader: -1 }
+}
+
+@derive(Copy, Eq)
+priv enum MainLockTry { Acquired, Busy, Lost }
+
+/// Darwin interlocks flock and OFD byte ranges in one vnode table, so the main
+/// range alone blocks foreign whole-file owners there without self-conflicting.
+/// Every other target still needs the whole-file ask.
+priv fn guard_try_main_lock(raw: i32, exclusive: bool) -> MainLockTry needs { std.sys.Fs } fails { Error } {
+    let range: std.os.FlockMode = if exclusive {
+        .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN }
+    } else {
+        .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN }
+    }
+    if !guard_try_slot(raw, range)? { return .Busy }
+    if !(std.os.target() is .MacOs) {
+        let whole: std.os.FlockMode = if exclusive { .ExclusiveNonBlocking } else { .SharedNonBlocking }
+        let ok = try { guard_try_slot(raw, whole)? } catch {
+            e => {
+                if !guard_unlock_try(raw, GUARD_LOCK_START, GUARD_LOCK_LEN) { return .Lost }
+                fail e
+            }
+        }
+        if !ok {
+            if !guard_unlock_try(raw, GUARD_LOCK_START, GUARD_LOCK_LEN) { return .Lost }
+            return .Busy
+        }
+    }
+    .Acquired
+}
+
+@derive(Copy, Eq)
+priv enum MainUpgrade { Upgraded, Busy, Lost }
+
+priv fn guard_try_upgrade_main_exclusive(raw: i32) -> MainUpgrade needs { std.sys.Fs } fails { Error } {
+    if !guard_try_slot(raw, .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? { return .Busy }
+    if !(std.os.target() is .MacOs) {
+        let ok = try { guard_try_slot(raw, .ExclusiveNonBlocking)? } catch {
+            e => {
+                if !guard_restore_main_shared_raw(raw) { return .Lost }
+                fail e
+            }
+        }
+        if !ok {
+            if !guard_restore_main_shared_raw(raw) { return .Lost }
+            return .Busy
+        }
+    }
+    .Upgraded
+}
+
+priv fn guard_try_downgrade_main_shared(raw: i32) -> bool needs { std.sys.Fs } fails { Error } {
+    if !(std.os.target() is .MacOs) {
+        if !guard_try_slot(raw, .SharedNonBlocking)? { return false }
+    }
+    guard_try_slot(raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+}
+
+priv fn guard_unlock_main(raw: i32) -> bool needs { std.sys.Fs } {
+    let ok = true
+    if !(std.os.target() is .MacOs) {
+        let whole_ok = try { guard_try_slot(raw, .Unlock)? } catch { e => { let _ = e; false } }
+        if !whole_ok { ok = false }
+    }
+    if !guard_unlock_try(raw, GUARD_LOCK_START, GUARD_LOCK_LEN) { ok = false }
+    ok
+}
+
+/// A missing database never gains a descriptor: only a real commit or a real
+/// persistent mode change may create it. Sidecar precedence is SHM, journal, WAL.
+priv fn guard_pin_absent(mut f: Files, path: str, access: Access) -> Guard needs { std.sys.Fs } fails { Error } {
+    if access is .SharedWriter { fail Error.Busy }
+    if regular_stat(f.shm_name)? is .Some { fail Error.Busy }
+    let journal = regular_stat(f.journal_name)?
+    let wal = regular_stat(f.wal_name)?
+    // A creator appearing during the sidecar checks owns those bytes.
+    if regular_stat(path)? is .Some { fail Error.Busy }
+    if journal is .Some(j) && j.len != 0 { fail Error.Unsupported }
+    if wal is .Some(w) && w.len != 0 { fail Error.Corrupt }
+    if journal is .Some(j) && !has_file_identity(j) { fail Error.Io }
+    if wal is .Some(w) && !has_file_identity(w) { fail Error.Io }
+    if journal is .Some(j) && wal is .Some(w) && same_regular_file(j, w) { fail Error.Io }
+    let how: std.sys.OpenHow = if access is .Reader { .Read } else { .ReadWrite }
+    if journal is .Some(j) { f.journal = .Some(guard_open_existing(f.journal_name, how, j)?) }
+    if wal is .Some(w) { f.wal = .Some(guard_open_existing(f.wal_name, how, w)?) }
+    .Absent
+}
+
+/// Adopt the index slot and prove whether an owner already keeps it live.
+/// Claim an offline index while holding both GUARD_WAL_RECOVER_LOCK and an
+/// exclusive DMS. Takes the write/recover span, verifies the pinned file
+/// identity and leaves both locks held for attach_recover_shm; any failure
+/// unlocks everything acquired here (including the recover lock).
+priv fn guard_unlock_with_dms(raw: i32, start: u64, len: u64) needs { std.sys.Fs } {
+    guard_unlock_raw(raw, start, len)
+    guard_unlock_raw(raw, GUARD_SQLITE_SHM_DMS, 1)
+}
+
+priv fn guard_take_write_span(raw: i32, span: u64) needs { std.sys.Fs } fails { Error } {
+    errdefer guard_unlock_with_dms(raw, GUARD_WAL_RECOVER_LOCK, 1)
+    if !guard_try_slot(raw, .RangeExclusive { start: GUARD_WAL_WRITE_LOCK, len: span })? { fail Error.Busy }
+}
+
+priv fn guard_claim_offline_index(raw: i32, name: str, pre: std.sys.Stat, span: u64) -> Guard needs { std.sys.Fs } fails { Error } {
+    guard_take_write_span(raw, span)?
+    errdefer guard_unlock_with_dms(raw, GUARD_WAL_WRITE_LOCK, span)
+    let verified = guard_verify_slot(raw, name)?
+    if !same_regular_file(verified, pre) || verified.len != pre.len { fail Error.Busy }
+    .IdleLocked
+}
+
+/// Enter first-owner recovery while holding GUARD_WAL_RECOVER_LOCK and an
+/// exclusive DMS. Takes the write/recover span and proves main is alone;
+/// failures release all locks, success hands them to attach_recover_shm.
+priv fn guard_attach_first_index(mut p: Pager, shm: FileRef, main: FileRef, size: u64, span: u64) needs { std.sys.Fs } fails { Error } {
+    guard_take_write_span(shm.raw, span)?
+    p.shm_needs_sole_owner = .Some(shm.id)
+    guard_prove_main_alone(shm, main, span)?
+    attach_recover_shm(mut p, shm, size, true)?
+}
+
+/// Prove no other owner holds a shared lock on main while already holding the
+/// index write span and exclusive DMS. Failures release both index locks.
+priv fn guard_prove_main_alone(shm: FileRef, main: FileRef, span: u64) needs { std.sys.Fs } fails { Error } {
+    // A live SQLite connection holds the DMS whenever it holds main, so a
+    // shared main owner without it may be using a missing or differently
+    // named index: never build a second one beside it.
+    errdefer guard_unlock_with_dms(shm.raw, GUARD_WAL_WRITE_LOCK, span)
+    if !guard_main_alone(main.raw)? { fail Error.Busy }
+}
+
+/// Fail closed if an index candidate shares a device/inode identity with any
+/// already-open database, WAL or rollback journal descriptor.
+priv fn guard_shm_distinct(f: Files, id: std.sys.FileId) fails { Error } {
+    if f.main is .Some(m) && m.id == id { fail Error.Io }
+    if f.wal is .Some(w) && w.id == id { fail Error.Io }
+    if f.journal is .Some(j) && j.id == id { fail Error.Io }
+}
+
+priv fn guard_shm_stat_distinct(f: Files, st: std.sys.Stat) fails { Error } {
+    let .Some(id) = st.file_id() else { fail Error.Io }
+    if !(st.kind is .File) { fail Error.Io }
+    guard_shm_distinct(f, id)?
+}
+
+/// An idle index holds an exclusive offline lock through the DMS and is never
+/// trusted as a source; a live index joins the shared DMS and pins a real read
+/// mark. Serializing first-owner detection and join under WAL_RECOVER_LOCK
+/// keeps provisional openers from mutually validating a crashed index.
+priv fn guard_pin_shm(mut f: Files, pre: std.sys.Stat, access: Access) -> Guard needs { std.sys.Fs } fails { Error } {
+    if std.os.target() is .Windows && !(access is .Exclusive) { fail Error.Busy }
+    if access is .Exclusive && pre.len != 0 && pre.len % GUARD_SHM_REGION != 0 { fail Error.Busy }
+    guard_shm_stat_distinct(f, pre)?
+    let (shm, writable) = guard_open_shm(f.shm_name, pre, access)?
+    f.shm = .Some(shm)
+    f.shm_rw = writable
+    let raw = shm.raw
+    let span: u64 = GUARD_SQLITE_SHM_DMS - GUARD_WAL_WRITE_LOCK
+    if access is .Exclusive {
+        // Never advertise a live participant from a new DMS owner, and never
+        // write the index while a real owner has it live.
+        if !guard_try_slot(raw, .RangeExclusive { start: GUARD_WAL_WRITE_LOCK, len: span + 1 })? { fail Error.Busy }
+        let got = guard_verify_slot(raw, f.shm_name)?
+        if !same_regular_file(got, pre) { fail Error.Busy }
+        if got.len != pre.len { fail Error.Busy }
+        return .IdleLocked
+    }
+    // An O_RDONLY shm cannot be serialized through WAL_RECOVER_LOCK or
+    // recovered/rebuilt. Fail closed rather than trust stale crashed shared
+    // memory or allow two provisional read-only openers to validate each other.
+    if !writable { fail Error.Busy }
+    match guard_join_shm_dms(f, raw, .Stat(pre))? {
+        .FirstOwner => guard_claim_offline_index(raw, f.shm_name, pre, span)?,
+        .Live(pin) => .Live(pin),
+    }
+}
+
+@derive(Copy)
+priv enum ShmIdentity {
+    Stat(std.sys.Stat),
+    FileId(std.sys.FileId),
+}
+
+@derive(Copy)
+priv enum ShmJoin {
+    /// Caller owns `GUARD_WAL_RECOVER_LOCK` and exclusive `GUARD_SQLITE_SHM_DMS`.
+    FirstOwner,
+    /// Joined shared `GUARD_SQLITE_SHM_DMS`, released `GUARD_WAL_RECOVER_LOCK`,
+    /// and pinned a live read mark.
+    Live(LivePin),
+}
+
+/// Serialize first-owner detection and live join under `WAL_RECOVER_LOCK` so
+/// provisional openers never mutually validate a crashed index.
+priv fn guard_join_shm_dms(f: Files, raw: i32, expected: ShmIdentity) -> ShmJoin needs { std.sys.Fs } fails { Error } {
+    if !guard_try_slot(raw, .RangeExclusive { start: GUARD_WAL_RECOVER_LOCK, len: 1 })? {
+        fail Error.Busy
+    }
+    let recover_held = true
+    defer { if recover_held { guard_unlock_raw(raw, GUARD_WAL_RECOVER_LOCK, 1) } }
+    if guard_try_slot(raw, .RangeExclusive { start: GUARD_SQLITE_SHM_DMS, len: 1 })? {
+        recover_held = false
+        return .FirstOwner
+    }
+    if !guard_try_slot(raw, .RangeShared { start: GUARD_SQLITE_SHM_DMS, len: 1 })? {
+        fail Error.Busy
+    }
+    // Once shared DMS is held, upgrade our own OFD lock: success proves the
+    // exclusive owner vanished (recover the crash remnant); Busy proves a live
+    // shared owner. WAL_RECOVER_LOCK excludes every provisional opener, so the
+    // only possible competing shared holder is a live already-recovered owner.
+    if guard_try_slot(raw, .RangeExclusive { start: GUARD_SQLITE_SHM_DMS, len: 1 })? {
+        recover_held = false
+        return .FirstOwner
+    }
+    guard_unlock_raw(raw, GUARD_WAL_RECOVER_LOCK, 1)
+    recover_held = false
+    let got = guard_verify_slot(raw, f.shm_name)?
+    match expected {
+        .Stat(pre) => if !same_regular_file(got, pre) { fail Error.Busy },
+        .FileId(id) => if got.file_id() != .Some(id) { fail Error.Busy },
+    }
+    if got.len == 0 || got.len % GUARD_SHM_REGION != 0 { fail Error.Busy }
+    guard_verify_names(f)?
+    let pin = match fd_io(raw, |fd: std.os.Fd| -> Result<LivePin, Error> {
+        try pin_live(fd, .ReadWrite)
+    }) {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+    .Live(pin)
+}
+
+/// Open the WAL index for read-write access (falling back to a read-only
+/// probe handle so `guard_pin_shm` can fail closed with `Busy`). Identity
+/// changes are `Busy` and never trigger the narrower retry.
+priv fn guard_open_shm(name: str, pre: std.sys.Stat, access: Access) -> (FileRef, bool) needs { std.sys.Fs } fails { Error } {
+    if access is .Exclusive || access is .SharedWriter {
+        let held = guard_open_existing(name, .ReadWrite, pre)?
+        return (held, true)
+    }
+    let rw: Option<FileRef> = try {
+        .Some(guard_open_existing(name, .ReadWrite, pre)?)
+    } catch {
+        Error.Busy => fail Error.Busy,
+        Error.Io => .None,
+        e => fail e,
+    }
+    if rw is .Some(held) { return (held, true) }
+    let ro: FileRef = try { guard_open_existing(name, .Read, pre)? } catch { e => fail Error.Busy }
+    (ro, false)
+}
+
+priv const GUARD_EINTR_LIMIT: u64 = 128
+
+priv fn guard_is_eintr(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Write all of `src` at `offset` on an fd-backed index, looping across short
+/// writes and retrying `EINTR` (for layers such as `SimFs` that surface it
+/// directly; `SystemFs` retries `EINTR` internally).
+priv fn guard_write_exact(fd: std.os.Fd, offset: u64, src: [u8]) needs { std.sys.Fs } fails { Error } {
+    if offset > std.sys.MAX_FILE_LEN || src.len > std.sys.MAX_FILE_LEN - offset { fail Error.ResourceLimit }
+    let done = 0u64
+    let retries = 0u64
+    while done < src.len {
+        let rest = src[done..src.len]
+        let step: Result<u64, std.sys.IoError> = try std.sys.write_at_non_append_fd(fd, offset + done, rest)
+        match step {
+            .Ok(n) => {
+                if n == 0 || n > rest.len { fail Error.Io }
+                done += n
+                retries = 0
+            }
+            .Err(e) => {
+                if guard_is_eintr(e) && retries < GUARD_EINTR_LIMIT {
+                    retries += 1
+                } else {
+                    fail Error.Io
+                }
+            }
+        }
+    }
+}
+
+priv fn guard_write_u32(fd: std.os.Fd, at: u64, value: u32) needs { std.sys.Fs } fails { Error } {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_le(value)
+    guard_write_exact(fd, at, b.view_of())?
+}
+
+/// Best-effort restoration of a read-mark slot while the caller still holds
+/// its exclusive range lock, so a partial write never leaves a torn word.
+priv fn guard_restore_mark(fd: std.os.Fd, slot: u64, value: u32) needs { std.sys.Fs } {
+    let _ = (try { guard_write_u32(fd, GUARD_SHM_MARKS + slot * 4, value)?; true }).ok()
+}
+
+/// Read a shared-memory extent; a short index is contention, not a torn file.
+priv fn guard_read_fd(fd: std.os.Fd, at: u64, n: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    dst.clear()
+    guard_append_fd(fd, at, n, mut dst)?
+}
+
+@derive(Copy)
+priv struct GuardIndex {
+    priv published: Published,
+    priv backfill: u32,
+}
+
+/// Append exactly `n` index bytes at `at` to `dst`; a short index is contention,
+/// while `EINTR` is retried and genuine read errors propagate as `Error.Io`.
+priv fn guard_append_fd(fd: std.os.Fd, at: u64, n: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if at > std.sys.MAX_FILE_LEN || n > std.sys.MAX_FILE_LEN - at { fail Error.ResourceLimit }
+    let base = dst.len()
+    let retries = 0u64
+    while dst.len() - base < n {
+        let done = dst.len() - base
+        let step: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, at + done, n - done, mut dst)
+        match step {
+            .Ok(got) => {
+                if got == 0 { fail Error.Busy }
+                if got > n - done || dst.len() - base - done != got { fail Error.Io }
+                retries = 0
+            }
+            .Err(e) => {
+                if guard_is_eintr(e) && retries < GUARD_EINTR_LIMIT {
+                    if dst.len() > base + done { dst.resize(base + done, 0) }
+                    retries += 1
+                } else {
+                    fail Error.Io
+                }
+            }
+        }
+    }
+}
+
+/// Write the index words `[from, to)` from a live map into
+/// `out[from_off..from_off + (to - from))`, one acquire load per aligned word in
+/// ascending order; pairs of words use one little-endian `u64` store.
+@inline(always)
+priv fn guard_copy_map(maps: [ShmMap], from: u64, to: u64, mut out: [u8], from_off: u64) requires maps.len != 0 && from % 4 == 0 && from_off % 8 == 0 && from <= to && (to - from) % 4 == 0 {
+    let span = to - from
+    let end = from_off + span
+    let at = from
+    let off = from_off
+    while off + 8 <= end {
+        let lo = maps[0].load_u32_le(at).to_u64()
+        let hi = maps[0].load_u32_le(at + 4).to_u64()
+        std.bytes.store_u64_le_slice(mut out, off, lo | (hi << 32))
+        at += 8
+        off += 8
+    }
+    if off < end {
+        std.bytes.store_u32_le_slice(mut out, off, maps[0].load_u32_le(at))
+    }
+}
+
+/// Whether a 4-byte word at `at` lies inside a `len`-byte map, without overflow.
+priv fn word_fits(at: u64, len: u64) -> bool { at <= len && 4u64 <= len - at }
+
+/// The index word at `at`: one acquire load from a live map, else one read.
+priv fn guard_word(fd: std.os.Fd, maps: [ShmMap], at: u64, mut scratch: std.bytes.Bytes) -> u32 needs { std.sys.Fs } fails { Error } {
+    if maps.len != 0 && word_fits(at, maps[0].len()) { return maps[0].load_u32_le(at) }
+    guard_read_fd(fd, at, 4, mut scratch)?
+    le32(scratch.view_of(), 0)?
+}
+
+priv fn guard_read_index(fd: std.os.Fd, maps: [ShmMap], mut bytes: std.bytes.Bytes) -> GuardIndex needs { std.sys.Fs } fails { Error } {
+    // SQLite's published copies are two separate 48-byte reads: offset 0 then
+    // offset 48. Any mismatch is a torn header and must fail as Busy.
+    if maps.len != 0 {
+        // Size the scratch once; a reused buffer keeps its prefix initialized.
+        // No caller reads `bytes` after an error, so a Busy return need not restore it.
+        bytes.resize(GUARD_SHM_PREFIX, 0)
+        let out = bytes.slice_mut(0, GUARD_SHM_PREFIX)
+        guard_copy_map(maps, 0, 96, mut out, 0)
+        let copies_match = out[0..48].eq(out[48..96])
+        if !copies_match { fail Error.Busy }
+        guard_copy_map(maps, 96, GUARD_SHM_PREFIX, mut out, 96)
+    } else {
+        bytes.clear()
+        guard_append_fd(fd, 0, 48, mut bytes)?
+        guard_append_fd(fd, 48, 48, mut bytes)?
+        if !bytes.view_range(0, 48).eq(bytes.view_range(48, 96)) { fail Error.Busy }
+        guard_append_fd(fd, 96, GUARD_SHM_PREFIX - 96, mut bytes)?
+    }
+    let published = inspect_index(bytes.view_of())?
+    GuardIndex { published, backfill: le32(bytes.view_of(), GUARD_SHM_BACKFILL)? }
+}
+
+@derive(Copy)
+priv struct GuardMark {
+    priv slot: u64,
+    priv frame: u32,
+}
+
+@derive(Copy)
+priv enum SlotTake { Taken(GuardMark), Miss, Lost }
+
+@derive(Copy)
+priv enum SlotPin { Pinned(LivePin), Lost }
+
+/// Restore a slot lock after abandoning a failed claim: an upgraded old slot
+/// goes back to a shared lock; a newly claimed slot is unlocked completely.
+/// Answers false when the downgrade or unlock fails, leaving the lock held.
+priv fn guard_abandon_slot(fd: std.os.Fd, slot: u64, keep: Option<u32>) -> bool needs { std.sys.Fs } {
+    if keep is .Some(kept) && kept.to_u64() == slot {
+        let restored: Result<bool, Error> = try guard_try_lock(fd, .RangeShared { start: GUARD_WAL_READ_LOCK + slot, len: 1 })
+        match restored {
+            .Ok(ok) => ok,
+            .Err(_) => false,
+        }
+    } else {
+        let unlocked: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + slot, len: 1 })
+        match unlocked {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+}
+
+/// Prefer an exact shared mark. A writable reader claims a free slot under its
+/// exclusive lock, rechecks the header, writes the mark and downgrades without
+/// an unlocked interval. With every positive slot held, share the newest
+/// suitable older mark (a stricter backfill limit, not a lower snapshot end).
+priv fn guard_take_slot(fd: std.os.Fd, maps: [ShmMap], b: [u8], frame: u32, writable: bool, keep: Option<u32>) -> SlotTake needs { std.sys.Fs } fails { Error } {
+    let first: u64 = if frame == 0 { 0 } else { 1 }
+    let limit: u64 = if frame == 0 { 1 } else { GUARD_SHM_READERS }
+    for i in first..limit {
+        let n: u32 = le32(b, GUARD_SHM_MARKS + i * 4)?
+        if n == frame && guard_try_lock(fd, .RangeShared { start: GUARD_WAL_READ_LOCK + i, len: 1 })? {
+            return .Taken(GuardMark { slot: i, frame })
+        }
+    }
+    if frame == 0 || !writable { return .Miss }
+    for i in 1..GUARD_SHM_READERS {
+        let start: u64 = GUARD_WAL_READ_LOCK + i
+        if !guard_try_lock(fd, .RangeExclusive { start, len: 1 })? { continue }
+        // A restart may have raced the first read. Never install a mark from a
+        // different generation; the exclusive slot now bars reset.
+        let current = std.bytes.Bytes.new()
+        let read = try { guard_read_index(fd, maps, mut current)? }
+        if read is .Err(e) {
+            if !guard_abandon_slot(fd, i, keep) { return .Lost }
+            fail e
+        }
+        let .Ok(end) = read else {
+            if !guard_abandon_slot(fd, i, keep) { return .Lost }
+            fail Error.Busy
+        }
+        if end.published.end != frame || !b[0..48].eq(current.view_range(0, 48)) {
+            if !guard_abandon_slot(fd, i, keep) { return .Lost }
+            return .Miss
+        }
+        let prev_mark = le32(current.view_of(), GUARD_SHM_MARKS + i * 4)?
+        let restore: u32 = if keep is .Some(kept) && kept.to_u64() == i && prev_mark <= end.published.end {
+            prev_mark
+        } else {
+            GUARD_MARK_UNUSED
+        }
+        let wrote = try { guard_write_u32(fd, GUARD_SHM_MARKS + i * 4, end.published.end)?; true }
+        if wrote is .Err(e) {
+            guard_restore_mark(fd, i, restore)
+            if !guard_abandon_slot(fd, i, keep) { return .Lost }
+            fail e
+        }
+        let down: Result<bool, Error> = try guard_try_lock(fd, .RangeShared { start, len: 1 })
+        match down {
+            .Ok(true) => (),
+            .Ok(false) => {
+                guard_restore_mark(fd, i, restore)
+                if !guard_abandon_slot(fd, i, keep) { return .Lost }
+                fail Error.Busy
+            }
+            .Err(e) => {
+                guard_restore_mark(fd, i, restore)
+                if !guard_abandon_slot(fd, i, keep) { return .Lost }
+                fail e
+            }
+        }
+        return .Taken(GuardMark { slot: i, frame })
+    }
+    // An exclusive claimant may still be holding the newest sampled
+    // older slot. Try each eligible mark in descending order, not just
+    // the first candidate. Sampling will recheck the selected word.
+    let tried = 0u64
+    for _ in 1..GUARD_SHM_READERS {
+        let best = GuardMark { slot: 0, frame: 0 }
+        for i in 1..GUARD_SHM_READERS {
+            if tried & (1u64 << i) != 0 { continue }
+            let n = le32(b, GUARD_SHM_MARKS + i * 4)?
+            if n < frame && n > best.frame { best = GuardMark { slot: i, frame: n } }
+        }
+        if best.slot == 0 { return .Miss }
+        if guard_try_lock(fd, .RangeShared { start: GUARD_WAL_READ_LOCK + best.slot, len: 1 })? {
+            return .Taken(best)
+        }
+        tried |= 1u64 << best.slot
+    }
+    .Miss
+}

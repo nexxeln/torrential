@@ -1,0 +1,1161 @@
+namespace bsqlite;
+
+@derive(Copy, Eq)
+priv enum MetaKind { Radix, Bits, Versions, Recycled }
+@derive(Copy, Eq)
+priv enum Residency { Clean, Modified }
+@derive(Copy)
+priv struct MetaTag { priv id: BlockId, priv kind: MetaKind, priv state: Residency, priv use_at: Epoch }
+priv struct MetaCache {
+    priv bytes: Vec<std.bytes.Bytes>, priv tags: Vec<Option<MetaTag>>,
+    priv buckets: Vec<Option<MetaSlotId>>, priv high: u64, priv free: Option<BlockId>,
+}
+@derive(Copy)
+priv struct PrivateFile {
+    priv id: std.sys.FileId, priv read: i32, priv write: i32,
+}
+@derive(Copy, Eq)
+priv enum ScratchRole { Metadata, Bodies, Spool }
+/// Memory: a private volume's scratch stays in this process, one buffer per role.
+priv enum ScratchPolicy { ReadOnly, Directory(str), Memory }
+@derive(Copy)
+priv struct WorkLimits {
+    priv flat_keys: u32, priv hot_versions: u32, priv claim_blocks: u32, priv meta_tiles: u32,
+}
+/// Private I/O counters: body and metadata-tile records actually read or
+/// written. Committed-file reads are counted by Pager.bytes_read instead.
+@derive(Copy, Eq)
+priv struct PrivateIo { priv body_reads: u64, priv body_writes: u64, priv tile_reads: u64, priv tile_writes: u64 }
+priv struct Workspace {
+    priv policy: ScratchPolicy, priv limits: WorkLimits, priv io: PrivateIo,
+    priv meta: MetaCache, priv transfer: std.bytes.Bytes,
+    priv meta_file: Option<PrivateFile>, priv bodies: Option<PrivateFile>,
+    priv spool_file: Option<PrivateFile>, priv spool_top: u64, priv body_high: u64,
+    priv heads: FlatTable, priv source: FlatTable, priv nodes: Vec<Version>, priv bits: ClaimBank,
+    /// The Memory policy's role buffers, indexed by ws_role once ensured.
+    priv scratch: Vec<std.bytes.Bytes> = [],
+}
+@derive(Copy, Eq)
+priv enum DirectoryKind { Heads, Frames, UndoOffsets }
+@derive(Copy)
+priv enum Entry { Head(VersionId), Frame(WalFrame), UndoOffset(u64) }
+@derive(Copy)
+priv enum DirMode { Flat, Tiled(BlockId) }
+@derive(Copy)
+priv struct Directory { priv kind: DirectoryKind, priv mode: DirMode, priv count: u64 }
+@derive(Copy)
+priv struct FlatSlot { priv key: Option<PageId>, priv code: u64 }
+priv struct FlatTable { priv slots: Vec<FlatSlot>, priv ordered: Vec<PageId> }
+@derive(Copy)
+priv struct RadixScan {
+    pub stack: [Option<BlockId>; 4], pub next: [u32; 4], pub level: u32, pub prefix: u32,
+}
+@derive(Copy)
+priv enum DirScan { Flat(u32), Tiled(RadixScan) }
+@derive(Copy)
+priv enum PageLookup { Indexed(Directory), Replay(u64) }
+@derive(Copy)
+priv enum ClaimPart { Empty, Hot(ClaimSlotId), Cold(BlockId) }
+priv struct ClaimBank { priv chunks: Vec<ClaimPart>, priv blocks: Vec<[u64; 512]> }
+@derive(Copy)
+priv struct Claims { priv count: u64 }
+
+// ---------------------------------------------------------------------------
+// Bounded metadata and private storage
+//
+// Spill uses one lazily opened, verified, unlinked descriptor pair per
+// role. No tile view survives another workspace call.
+// ---------------------------------------------------------------------------
+
+/// The 32-byte envelope: LE32 kind at 0, LE32 size at 4, LE64 physical id at 8,
+/// LE64 identity at 16, LE32 checksum pair at 24/28 over the first 24 bytes
+/// continued over the exact payload.
+priv const WS_META_HEAD: u64 = 32
+/// One resident metadata tile: a 4096-byte payload behind the envelope.
+priv const WS_META_TILE: u64 = 4096
+/// A whole metadata record: envelope plus tile.
+priv const WS_META_RECORD: u64 = WS_META_HEAD + WS_META_TILE
+/// Page bodies carry kind 6 (`MetaKind` occupies 1..4).
+priv const WS_BODY_KIND: u32 = 6
+/// A radix tile holds 512 little-endian 64-bit words; the top tile uses its first 32.
+priv const WS_TILE_WORDS: u64 = WS_META_TILE / 8
+priv const WS_TOP_WORDS: u32 = 32
+/// `WalFrame` is one-based and never the protocol's 0xffff_ffff sentinel.
+priv const WS_FRAME_MAX: u64 = FRAME_LIMIT.to_u64()
+/// Every direct claim group in the 32-bit page domain: 2^32 / 2^15.
+priv const WS_CLAIM_GROUPS: u64 = 131_072
+/// The most direct `[u64; 512]` bit blocks one proof may hold.
+priv const WS_CLAIM_DIRECT: u64 = 512
+/// The smallest flat table: 16 open-addressed slots at half load.
+priv const WS_FIRST_SLOTS: u64 = 16
+/// Scratch files are created with owner-only permission bits (0o600).
+priv const WS_SCRATCH_MODE: u32 = 384
+
+/// Opens the private file `role` needs and adopts it exactly once. The name is
+/// removed before the first data write, so no durable scratch name survives.
+priv fn ensure_private(mut w: Workspace, role: ScratchRole) needs { std.sys.Fs } fails { Error } {
+    if w.policy is .Memory {
+        while w.scratch.len() < 3 { w.scratch.push(std.bytes.Bytes.new()) }
+        return
+    }
+    if ws_slot(w, role) is .Some { return }
+    let made = ws_open_role(w, role)?
+    match role {
+        .Metadata => { w.meta_file = .Some(made) }
+        .Bodies => { w.bodies = .Some(made) }
+        .Spool => { w.spool_file = .Some(made) }
+    }
+}
+
+/// Releases every private descriptor the workspace still owns, reader first.
+priv fn close_workspace(move w: Workspace) needs { std.sys.Fs } {
+    ws_close_slot(mut w.spool_file)
+    ws_close_slot(mut w.bodies)
+    ws_close_slot(mut w.meta_file)
+}
+
+/// Fresh and recycled slots start dirty. No write/read round trip to
+/// establish a zero tile; only a modified victim needs backing storage.
+priv fn alloc_block(mut w: Workspace, kind: MetaKind) -> BlockId needs { std.sys.Fs } fails { Error } {
+    if kind is .Recycled { fail Error.Corrupt }
+    if w.policy is .ReadOnly { fail Error.ResourceLimit }
+    if w.meta.free is .Some(head) {
+        let slot = ws_meta_slot(mut w, head)?
+        let .Some(tag) = w.meta.tags[slot.raw] else { fail Error.Corrupt }
+        if !(tag.kind is .Recycled) { fail Error.Corrupt }
+        let link = std.bytes.load_u64_le(w.meta.bytes[slot.raw].view_of(), 0)
+        if link == head.raw || link > w.meta.high { fail Error.Corrupt }
+        ws_reset(mut w, slot, head, kind)?
+        w.meta.free = if link == 0 { .None } else { .Some(BlockId { raw: link }) }
+        return head
+    }
+    if w.meta.high >= std.sys.MAX_FILE_LEN / WS_META_RECORD { fail Error.ResourceLimit }
+    let id = BlockId { raw: w.meta.high + 1 }
+    let slot = ws_meta_reserve(mut w)?
+    ws_reset(mut w, slot, id, kind)?
+    ws_meta_link(mut w, slot, id)?
+    w.meta.high = id.raw
+    id
+}
+
+/// A verified fault stays clean on reads. Mutators mark the slot before
+/// releasing it; no tile borrow may survive the next workspace operation.
+priv fn load_block(mut w: Workspace, id: BlockId, kind: MetaKind) -> MetaSlotId needs { std.sys.Fs } fails { Error } {
+    if kind is .Recycled { fail Error.Corrupt }
+    let slot = ws_meta_slot(mut w, id)?
+    let .Some(tag) = w.meta.tags[slot.raw] else { fail Error.Corrupt }
+    if tag.kind != kind { fail Error.Corrupt }
+    slot
+}
+
+priv fn free_block(mut w: Workspace, id: BlockId) needs { std.sys.Fs } fails { Error } {
+    let slot = ws_meta_slot(mut w, id)?
+    let .Some(tag) = w.meta.tags[slot.raw] else { fail Error.Corrupt }
+    if tag.kind is .Recycled { fail Error.Corrupt }
+    ws_reset(mut w, slot, id, .Recycled)?
+    if w.meta.free is .Some(prior) {
+        w.meta.bytes[slot.raw].put_u64_le(0, prior.raw)
+    }
+    w.meta.free = .Some(id)
+}
+
+priv fn flat_get(t: FlatTable, key: PageId) -> Option<u64> {
+    let .Some(i) = ws_flat_index(t.slots, key) else { return .None }
+    .Some(t.slots[i].code)
+}
+
+/// A hit in the flat representation is one table lookup; a tiled one walks four
+/// radix digits, faulting at most one tile per level.
+priv fn lookup_entry(mut w: Workspace, d: Directory, key: PageId) -> Option<Entry> needs { std.sys.Fs } fails { Error } {
+    if key.raw == 0 || key.raw.to_u64() > MAX_DB_PAGES { fail Error.Corrupt }
+    let mode = d.mode
+    match mode {
+        .Flat => {
+            match ws_flat_get(w, d.kind, key) {
+                .Some(code) => .Some(ws_decode(d.kind, code)?)
+                .None => .None
+            }
+        }
+        .Tiled(root) => {
+            match ws_radix_lookup(mut w, root, key)? {
+                .Some(code) => .Some(ws_decode(d.kind, code)?)
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Inserts, updates or deletes one key. A new distinct key past the flat cap
+/// converts the directory once; an overwrite at the cap stays flat, and a
+/// read-only workspace reports `ResourceLimit` without touching the map.
+priv fn set_entry(mut w: Workspace, mut d: Directory, key: PageId, value: Option<Entry>) needs { std.sys.Fs } fails { Error } {
+    if key.raw == 0 || key.raw.to_u64() > MAX_DB_PAGES { fail Error.Corrupt }
+    let code = match value {
+        .Some(entry) => ws_encode(d.kind, entry)?
+        .None => 0
+    }
+    let mode = d.mode
+    match mode {
+        .Flat => ws_flat_store(mut w, mut d, key, code)?
+        .Tiled(root) => ws_tiled_store(mut w, mut d, root, key, code)?
+    }
+}
+
+/// Flat directories gather keys once after a key-set change. A tiled
+/// directory is already ordered and has no resident key list.
+priv fn order_dir(mut w: Workspace, d: Directory) fails { Error } {
+    if d.mode is .Tiled { return }
+    if d.kind is .Heads { ws_order_gather(mut w.heads, d.count)? }
+    else { ws_order_gather(mut w.source, d.count)? }
+}
+
+priv fn radix_start(root: BlockId) -> RadixScan {
+    RadixScan { stack: [.Some(root), .None, .None, .None], next: [0, 0, 0, 0], level: 0, prefix: 0 }
+}
+
+priv fn scan_dir(d: Directory) -> DirScan {
+    match d.mode {
+        .Flat => .Flat(0)
+        .Tiled(root) => .Tiled(radix_start(root))
+    }
+}
+
+/// Yields the next key in strictly increasing order, repeatably, advancing the
+/// caller's cursor in place.
+priv fn next_entry(mut w: Workspace, d: Directory, mut scan: DirScan) -> Option<(PageId, Entry)> needs { std.sys.Fs } fails { Error } {
+    let start = scan
+    match start {
+        .Flat(pos) => {
+            let step: (Option<(PageId, Entry)>, u32) = ws_next_flat(mut w, d, pos)?
+            scan = .Flat(step.1)
+            step.0
+        }
+        .Tiled(radix) => {
+            let step: (Option<(PageId, Entry)>, RadixScan) = ws_next_tiled(mut w, d, radix)?
+            scan = .Tiled(step.1)
+            step.0
+        }
+    }
+}
+
+/// Yields the next entry in arbitrary order (no gather/sort on flat directories),
+/// advancing the caller's cursor in place.
+priv fn next_entry_raw(mut w: Workspace, d: Directory, mut scan: DirScan) -> Option<(PageId, Entry)> needs { std.sys.Fs } fails { Error } {
+    let start = scan
+    match start {
+        .Flat(pos) => {
+            let slots = if d.kind is .Heads { w.heads.slots.view_of() } else { w.source.slots.view_of() }
+            let i = pos.to_u64()
+            while i < slots.len {
+                let s = slots[i]
+                i += 1
+                if s.key is .Some(k) {
+                    scan = .Flat(i.to_u32())
+                    return .Some((k, ws_decode(d.kind, s.code)?))
+                }
+            }
+            scan = .Flat(i.to_u32())
+            .None
+        }
+        .Tiled(radix) => {
+            let step: (Option<(PageId, Entry)>, RadixScan) = ws_next_tiled(mut w, d, radix)?
+            scan = .Tiled(step.1)
+            step.0
+        }
+    }
+}
+
+/// Drops a whole directory: every tile bottom-up, then both backings, and the
+/// descriptor returns to the empty flat shape.
+priv fn drop_dir(mut w: Workspace, mut d: Directory) needs { std.sys.Fs } fails { Error } {
+    let mode = d.mode
+    match mode {
+        .Flat => {
+            // Each commit drops its heads: they keep their slots for the next.
+            if d.kind is .Heads { ws_flat_reset(mut w.heads) } else { ws_flat_clear(mut w, d.kind) }
+        }
+        .Tiled(root) => {
+            ws_radix_free(mut w, root)?
+            ws_flat_clear(mut w, d.kind)
+        }
+    }
+    d.mode = .Flat
+    d.count = 0
+}
+
+/// Claims one incoming edge: `b = page-1`, group `b>>15`, word `(b>>6)&511`,
+/// bit `b&63`. A second incoming edge is `Corrupt`; only the first increments
+/// the count. The first 512 groups stay in place as resident bit blocks.
+priv fn claim(mut w: Workspace, mut c: Claims, page: PageId) needs { std.sys.Fs } fails { Error } {
+    if !claim_first(mut w, mut c, page)? { fail Error.Corrupt }
+}
+
+/// Claims `page` only when its bit is absent, returning true when it was new
+/// and false for a duplicate without changing any bit or the count. Callers
+/// that count distinct pages over repeats use this; admission uses [[claim]].
+priv fn claim_first(mut w: Workspace, mut c: Claims, page: PageId) -> bool needs { std.sys.Fs } fails { Error } {
+    if page.raw == 0 || page.raw.to_u64() > MAX_DB_PAGES { fail Error.Corrupt }
+    let b = page.raw.to_u64() - 1
+    let group = b >> 15
+    if group >= WS_CLAIM_GROUPS { fail Error.Corrupt }
+    let word = (b >> 6) & 511
+    let mask = 1u64 << (b & 63)
+    if w.bits.chunks.len() <= group {
+        w.bits.chunks.reserve(group + 1 - w.bits.chunks.len())
+        while w.bits.chunks.len() <= group { w.bits.chunks.push(.Empty) }
+    }
+    let part = w.bits.chunks[group]
+    match part {
+        .Hot(slot) => ws_claim_block(mut w, mut c, slot, word, mask),
+        .Cold(id) => ws_claim_tile(mut w, mut c, id, word, mask)?,
+        .Empty => {
+            if w.bits.blocks.len() < w.limits.claim_blocks.to_u64() {
+                if w.bits.blocks.len() >= WS_CLAIM_DIRECT { fail Error.ResourceLimit }
+                let slot = ClaimSlotId { raw: w.bits.blocks.len().to_u32() }
+                w.bits.blocks.push([0u64; 512])
+                w.bits.chunks[group] = .Hot(slot)
+                ws_claim_block(mut w, mut c, slot, word, mask)
+            } else {
+                let id = alloc_block(mut w, .Bits)?
+                w.bits.chunks[group] = .Cold(id)
+                ws_claim_tile(mut w, mut c, id, word, mask)?
+            }
+        }
+    }
+}
+
+/// Releases both claim vectors, recycles every cold block and resets the
+/// descriptor. The proof's edge count is certified by its caller first.
+priv fn finish_claims(mut w: Workspace, mut c: Claims) needs { std.sys.Fs } fails { Error } {
+    for i in 0..w.bits.chunks.len() {
+        if w.bits.chunks[i] is .Cold(id) {
+            let block = id
+            free_block(mut w, block)?
+            w.bits.chunks[i] = .Empty
+        }
+    }
+    w.bits = ClaimBank { chunks: [], blocks: [] }
+    c.count = 0
+}
+
+/// Writes one page body at a fixed `(BodyId-1)*(32+len)` slot: envelope, then the
+/// exact payload. A spare body is overwritten in place and never grows the high
+/// water mark; a new body's locator moves only after every byte landed.
+priv fn spill_body(mut w: Workspace, spare: Option<BodyId>, id: PageId, page: [u8]) -> BodyId needs { std.sys.Fs } fails { Error } {
+    if id.raw == 0 { fail Error.Corrupt }
+    let size = page.len
+    if !page_size_valid(size) || id.raw.to_u64() > MAX_DB_PAGES { fail Error.Corrupt }
+    ensure_private(mut w, .Bodies)?
+    let body = match spare {
+        .Some(kept) => {
+            if kept.raw == 0 || kept.raw > w.body_high { fail Error.Corrupt }
+            kept
+        }
+        .None => {
+            if w.body_high >= std.sys.MAX_FILE_LEN / (size + WS_META_HEAD) { fail Error.ResourceLimit }
+            BodyId { raw: w.body_high + 1 }
+        }
+    }
+    let stride = size + WS_META_HEAD
+    if body.raw > std.sys.MAX_FILE_LEN / stride { fail Error.ResourceLimit }
+    let at = (body.raw - 1) * stride
+    ws_seal(WS_BODY_KIND, body.raw, id.raw.to_u64(), page, mut w.transfer)?
+    let file = ws_slot(w, .Bodies)
+    ws_put(file, mut w.scratch, .Bodies, at, w.transfer.view_of())?
+    w.io.body_writes += 1
+    if spare is .None { w.body_high = body.raw }
+    body
+}
+
+/// Transaction teardown: forgets every spilled body and gives the unlinked
+/// spill file's (or memory buffer's) bytes back. Truncation only reclaims
+/// space; a failure leaves stale records no locator can reach, so it never
+/// fails the commit or rollback that tears the transaction down.
+priv fn reset_bodies(mut w: Workspace) needs { std.sys.Fs } {
+    if w.body_high != 0 {
+        if w.scratch.len() != 0 {
+            w.scratch[ws_role(.Bodies)] = std.bytes.Bytes.new()
+        } else if w.bodies is .Some(file) {
+            let _ = fd_io(file.write, |fd: std.os.Fd| -> Result<(), std.sys.IoError> {
+                try std.sys.Fs.truncate(fd, 0)
+            })
+        }
+    }
+    w.body_high = 0
+}
+
+/// Rewinds the spool watermark to `floor`, trimming an oversized in-memory
+/// spool buffer back to empty once the outermost consumer finishes with it.
+priv fn rewind_spool(mut w: Workspace, floor: u64) {
+    w.spool_top = floor
+    if floor == 0 && w.scratch.len() != 0 {
+        let i = ws_role(.Spool)
+        if w.scratch[i].cap() > SS_KEEP_BYTES { w.scratch[i] = std.bytes.Bytes.new() }
+        w.scratch[i].clear()
+    }
+}
+
+/// Reads one body back, proving kind, size, both identities and both checksums
+/// before a byte reaches `dst`. Any disagreement is `Io`, never a zero page.
+priv fn read_body(mut w: Workspace, body: BodyId, id: PageId, size: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if id.raw == 0 || body.raw == 0 || body.raw > w.body_high { fail Error.Io }
+    if !page_size_valid(size) || id.raw.to_u64() > MAX_DB_PAGES { fail Error.Io }
+    let file = ws_slot(w, .Bodies)
+    let stride = size + WS_META_HEAD
+    if body.raw > std.sys.MAX_FILE_LEN / stride { fail Error.Io }
+    let at = (body.raw - 1) * stride
+    w.io.body_reads += 1
+    ws_get(file, w.scratch, .Bodies, at, stride, mut w.transfer)?
+    ws_verify(w.transfer.view_of(), WS_BODY_KIND, size, body.raw, id.raw.to_u64())?
+    dst.clear()
+    dst.push_bytes(w.transfer.view_range(WS_META_HEAD, stride))
+}
+
+// ---- private scratch descriptors ------------------------------------------
+
+priv fn ws_slot(w: Workspace, role: ScratchRole) -> Option<PrivateFile> {
+    match role {
+        .Metadata => w.meta_file
+        .Bodies => w.bodies
+        .Spool => w.spool_file
+    }
+}
+
+priv fn ws_need(w: Workspace, role: ScratchRole) -> PrivateFile fails { Error } {
+    match ws_slot(w, role) {
+        .Some(file) => file
+        .None => fail Error.Io
+    }
+}
+
+@inline
+priv fn ws_role(role: ScratchRole) -> u64 {
+    match role {
+        .Metadata => 0
+        .Bodies => 1
+        .Spool => 2
+    }
+}
+
+/// Writes `src` at `at` in a role's scratch: its Memory buffer once
+/// ensured, else its unlinked file.
+priv fn ws_put(file: Option<PrivateFile>, mut mem: Vec<std.bytes.Bytes>, role: ScratchRole, at: u64, src: [u8]) needs { std.sys.Fs } fails { Error } {
+    if mem.len() == 0 {
+        let .Some(f) = file else { fail Error.Io }
+        ws_write(f, at, src)?
+        return
+    }
+    let i = ws_role(role)
+    if mem[i].len() < at + src.len { mem[i].resize(at + src.len, 0) }
+    mem[i].copy_from_slice(at, src, 0, src.len)
+}
+
+/// Replaces `dst` with exactly `len` bytes at `at` of a role's scratch.
+priv fn ws_get(file: Option<PrivateFile>, mem: Vec<std.bytes.Bytes>, role: ScratchRole, at: u64, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if mem.len() == 0 {
+        let .Some(f) = file else { fail Error.Io }
+        ws_read(f, at, len, mut dst)?
+        return
+    }
+    let held = mem[ws_role(role)].view_of()
+    if at > held.len || len > held.len - at { fail Error.Io }
+    dst.clear()
+    dst.push_bytes(held[at..at + len])
+}
+
+priv fn ws_close_slot(mut slot: Option<PrivateFile>) needs { std.sys.Fs } {
+    let prior = slot
+    slot = .None
+    if prior is .Some(held) {
+        let file = held
+        close_fd(mut file.read)
+        close_fd(mut file.write)
+    }
+}
+
+priv fn ws_leaf(role: ScratchRole) -> str {
+    match role {
+        .Metadata => "bsqlite-meta"
+        .Bodies => "bsqlite-body"
+        .Spool => "bsqlite-spool"
+    }
+}
+
+priv fn ws_open_role(w: Workspace, role: ScratchRole) -> PrivateFile needs { std.sys.Fs } fails { Error } {
+    let .Directory(dir) = w.policy else { fail Error.Unsupported }
+    ws_unlinked(dir, ws_leaf(role))?
+}
+
+/// Never clean up a substituted name, including on an open failure.
+priv fn ws_unlink(name: str, id: std.sys.FileId) needs { std.sys.Fs } fails { Error } {
+    let .Some(st) = regular_stat(name)? else { fail Error.Io }
+    if st.file_id() != .Some(id) { fail Error.Io }
+    try { std.sys.Fs.remove(name)? } catch { _ => fail Error.Io }
+}
+
+priv fn ws_unlinked(dir: str, leaf: str) -> PrivateFile needs { std.sys.Fs } fails { Error } {
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    for attempt in 0..64 {
+        let name = std.os.temp_name(dir, leaf, pid, seed.wrapping_add(attempt))
+        let wfd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, WS_SCRATCH_MODE)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists { continue }
+                fail Error.Io
+            }
+        }
+        errdefer std.sys.close_quiet(move wfd)
+        let created: std.sys.Stat = try {
+            verify_locked_path(name, wfd)?
+        } catch {
+            e => {
+                let made = try { std.sys.Fs.stat_fd(wfd)? } catch { _ => fail e }
+                if made.file_id() is .Some(held_id) { let _ = (try ws_unlink(name, held_id)).ok() }
+                fail e
+            }
+        }
+        let .Some(id) = created.file_id() else { fail Error.Io }
+        let rfd = try { std.sys.Fs.open(name, .Read)? } catch {
+            _ => { ws_unlink(name, id)?; fail Error.Io }
+        }
+        errdefer std.sys.close_quiet(move rfd)
+        let reader = try { verify_locked_path(name, rfd)? } catch {
+            e => { ws_unlink(name, id)?; fail e }
+        }
+        if !same_regular_file(created, reader) {
+            let _ = (try ws_unlink(name, id)).ok()
+            fail Error.Io
+        }
+        ws_unlink(name, id)?
+        return PrivateFile { id, read: adopt_fd(move rfd), write: adopt_fd(move wfd) }
+    }
+    fail Error.Io
+}
+
+priv fn ws_read(file: PrivateFile, at: u64, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if file.read < 0 { fail Error.Io }
+    match fd_io(file.read, |fd: std.os.Fd| -> Result<(), Error> {
+        try read_exact(fd, at, len, mut dst)
+    }) {
+        .Ok(_) => ()
+        .Err(_) => fail Error.Io
+    }
+}
+
+priv fn ws_write(file: PrivateFile, at: u64, src: [u8]) needs { std.sys.Fs } fails { Error } {
+    if file.write < 0 { fail Error.Io }
+    match fd_io(file.write, |fd: std.os.Fd| -> Result<(), Error> {
+        try write_exact(fd, at, src)
+    }) {
+        .Ok(_) => ()
+        .Err(_) => fail Error.Io
+    }
+}
+
+// ---- the 32-byte private envelope ------------------------------------------
+
+@inline
+priv fn ws_kind_code(kind: MetaKind) -> u32 {
+    match kind {
+        .Radix => 1
+        .Bits => 2
+        .Versions => 3
+        .Recycled => 4
+    }
+}
+
+/// Stage a complete envelope and payload in the workspace transfer buffer,
+/// written whole by ws_put. A partial private write cannot publish a locator.
+priv fn ws_seal(kind: u32, physical: u64, identity: u64, page: [u8], mut raw: std.bytes.Bytes) fails { Error } {
+    if page.len > MAX_PAGE_SIZE { fail Error.Corrupt }
+    raw.clear()
+    raw.resize(WS_META_HEAD, 0)
+    raw.put_u32_le(0, kind)
+    raw.put_u32_le(4, page.len.to_u32())
+    raw.put_u64_le(8, physical)
+    raw.put_u64_le(16, identity)
+    let seed = wal_cksum(raw.view_range(0, 24), 0, 0, false)
+    let sums = wal_cksum(page, seed.0, seed.1, false)
+    raw.put_u32_le(24, sums.0)
+    raw.put_u32_le(28, sums.1)
+    raw.push_bytes(page)
+}
+
+priv fn ws_verify(raw: [u8], kind: u32, size: u64, physical: u64, identity: u64) fails { Error } {
+    if size > std.u32.MAX.to_u64() { fail Error.Io }
+    let total = size + WS_META_HEAD
+    if total > std.sys.MAX_FILE_LEN || raw.len != total { fail Error.Io }
+    if std.bytes.load_u32_le(raw, 0) != kind { fail Error.Io }
+    if std.bytes.load_u32_le(raw, 4).to_u64() != size { fail Error.Io }
+    if std.bytes.load_u64_le(raw, 8) != physical { fail Error.Io }
+    if std.bytes.load_u64_le(raw, 16) != identity { fail Error.Io }
+    let seed = wal_cksum(raw[0..24], 0, 0, false)
+    let sums = wal_cksum(raw[WS_META_HEAD..total], seed.0, seed.1, false)
+    if sums.0 != std.bytes.load_u32_le(raw, 24) || sums.1 != std.bytes.load_u32_le(raw, 28) { fail Error.Io }
+}
+
+// ---- metadata tiles --------------------------------------------------------
+
+priv fn ws_meta_offset(id: BlockId) -> u64 fails { Error } {
+    if id.raw == 0 { fail Error.Corrupt }
+    if id.raw > std.sys.MAX_FILE_LEN / WS_META_RECORD { fail Error.ResourceLimit }
+    (id.raw - 1) * WS_META_RECORD
+}
+
+@inline
+priv fn ws_meta_home(id: BlockId) -> u64 {
+    id.raw.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+}
+
+priv fn ws_meta_find(w: Workspace, id: BlockId) -> Option<MetaSlotId> {
+    let n = w.meta.buckets.len()
+    if n == 0 { return .None }
+    let mask = n - 1
+    let i = ws_meta_home(id) & mask
+    for probe in 0..n {
+        let .Some(slot) = w.meta.buckets[i] else { return .None }
+        let .Some(tag) = w.meta.tags[slot.raw] else { return .None }
+        if tag.id == id { return .Some(slot) }
+        i = (i + 1) & mask
+    }
+    .None
+}
+
+/// Insertion order is enough for bounded replacement. Hits, in particular
+/// scans of several words of one tile, never scan the tag array for an age.
+priv fn ws_stamp(w: Workspace) -> Epoch fails { Error } {
+    let clock = Epoch { raw: 0 }
+    for slot in w.meta.tags {
+        if slot is .Some(tag) && tag.use_at.raw > clock.raw { clock = tag.use_at }
+    }
+    tick(mut clock)?
+}
+
+priv fn ws_reset(mut w: Workspace, slot: MetaSlotId, id: BlockId, kind: MetaKind) fails { Error } {
+    let stamp = ws_stamp(w)?
+    w.meta.bytes[slot.raw].clear()
+    w.meta.bytes[slot.raw].resize(WS_META_TILE, 0)
+    w.meta.tags[slot.raw] = .Some(MetaTag { id, kind, state: .Modified, use_at: stamp })
+}
+
+priv fn ws_meta_link(mut w: Workspace, slot: MetaSlotId, id: BlockId) fails { Error } {
+    // The cache cap is fixed before first use. Reserve the hash directory
+    // lazily, not 512 tile payloads. Each physical slot has exactly one link.
+    if w.meta.buckets.len() == 0 {
+        let n = WS_FIRST_SLOTS
+        while n < 2 * w.limits.meta_tiles.to_u64() { n *= 2 }
+        let empty: Option<MetaSlotId> = .None
+        w.meta.buckets = Vec.filled(n, empty)
+    }
+    let n = w.meta.buckets.len()
+    let mask = n - 1
+    let i = ws_meta_home(id) & mask
+    for _ in 0..n {
+        if w.meta.buckets[i] is .None {
+            w.meta.buckets[i] = .Some(slot)
+            return
+        }
+        i = (i + 1) & mask
+    }
+    fail Error.Corrupt
+}
+
+priv fn ws_meta_unlink(mut w: Workspace, id: BlockId) {
+    let n = w.meta.buckets.len()
+    if n == 0 { return }
+    let mask = n - 1
+    let i = ws_meta_home(id) & mask
+    let at = 0u64
+    let found = for probe in 0..n {
+        let .Some(slot) = w.meta.buckets[i] else { return }
+        let .Some(tag) = w.meta.tags[slot.raw] else { return }
+        if tag.id == id {
+            at = i
+            break true
+        }
+        i = (i + 1) & mask
+    } else { false }
+    if !found { return }
+    let hole = at
+    let j = (hole + 1) & mask
+    for step in 0..n {
+        let .Some(slot) = w.meta.buckets[j] else { break }
+        let .Some(tag) = w.meta.tags[slot.raw] else { break }
+        let home = ws_meta_home(tag.id) & mask
+        if (hole.wrapping_sub(home) & mask) < (j.wrapping_sub(home) & mask) {
+            w.meta.buckets[hole] = .Some(slot)
+            hole = j
+        }
+        j = (j + 1) & mask
+    }
+    w.meta.buckets[hole] = .None
+}
+
+priv fn ws_meta_dirty(mut w: Workspace, slot: MetaSlotId) fails { Error } {
+    let .Some(tag) = w.meta.tags[slot.raw] else { fail Error.Corrupt }
+    let next = tag
+    next.state = .Modified
+    w.meta.tags[slot.raw] = .Some(next)
+}
+
+priv fn ws_meta_flush(mut w: Workspace, slot: MetaSlotId, tag: MetaTag) needs { std.sys.Fs } fails { Error } {
+    if tag.state is .Clean { return }
+    ensure_private(mut w, .Metadata)?
+    let at = ws_meta_offset(tag.id)?
+    ws_seal(ws_kind_code(tag.kind), tag.id.raw, tag.id.raw, w.meta.bytes[slot.raw].view_of(), mut w.transfer)?
+    let file = ws_slot(w, .Metadata)
+    ws_put(file, mut w.scratch, .Metadata, at, w.transfer.view_of())?
+    w.io.tile_writes += 1
+}
+
+priv fn ws_meta_reserve(mut w: Workspace) -> MetaSlotId needs { std.sys.Fs } fails { Error } {
+    let cap = w.limits.meta_tiles.to_u64()
+    if cap == 0 || cap > WS_TILE_WORDS { fail Error.ResourceLimit }
+    let live = w.meta.bytes.len()
+    if live < cap {
+        w.meta.bytes.push(std.bytes.Bytes.new())
+        w.meta.tags.push(.None)
+        return MetaSlotId { raw: live.to_u32() }
+    }
+    let low = std.u64.MAX
+    let victim = MetaSlotId { raw: 0 }
+    for i in 0..live {
+        let slot = MetaSlotId { raw: i.to_u32() }
+        let .Some(tag) = w.meta.tags[i] else { return slot }
+        if tag.use_at.raw <= low {
+            low = tag.use_at.raw
+            victim = slot
+        }
+    }
+    let .Some(tag) = w.meta.tags[victim.raw] else { fail Error.Corrupt }
+    ws_meta_flush(mut w, victim, tag)?
+    ws_meta_unlink(mut w, tag.id)
+    w.meta.tags[victim.raw] = .None
+    victim
+}
+
+priv fn ws_meta_slot(mut w: Workspace, id: BlockId) -> MetaSlotId needs { std.sys.Fs } fails { Error } {
+    if id.raw == 0 || id.raw > w.meta.high { fail Error.Corrupt }
+    if ws_meta_find(w, id) is .Some(slot) { return slot }
+    if w.scratch.len() == 0 && ws_slot(w, .Metadata) is .None { fail Error.Io }
+    let slot = ws_meta_reserve(mut w)?
+    w.io.tile_reads += 1
+    let file = ws_slot(w, .Metadata)
+    ws_get(file, w.scratch, .Metadata, ws_meta_offset(id)?, WS_META_RECORD, mut w.transfer)?
+    let code = std.bytes.load_u32_le(w.transfer.view_of(), 0)
+    let kind: MetaKind = match code {
+        1 => .Radix, 2 => .Bits, 3 => .Versions, 4 => .Recycled,
+        _ => fail Error.Io,
+    }
+    ws_verify(w.transfer.view_of(), code, WS_META_TILE, id.raw, id.raw)?
+    let stamp = ws_stamp(w)?
+    w.meta.bytes[slot.raw].clear()
+    w.meta.bytes[slot.raw].push_bytes(w.transfer.view_range(WS_META_HEAD, WS_META_RECORD))
+    w.meta.tags[slot.raw] = .Some(MetaTag { id, kind, state: .Clean, use_at: stamp })
+    ws_meta_link(mut w, slot, id)?
+    slot
+}
+
+// ---- directory codec -------------------------------------------------------
+
+/// `DirectoryKind` alone selects the value codec. Version ids keep all 64 bits,
+/// frames stay inside the protocol range, and no code is ever zero.
+priv fn ws_encode(kind: DirectoryKind, entry: Entry) -> u64 fails { Error } {
+    match kind {
+        .Heads => match entry {
+            .Head(v) => {
+                if v.raw == 0 { fail Error.Corrupt }
+                v.raw
+            }
+            .Frame(_) => fail Error.Corrupt
+            .UndoOffset(_) => fail Error.Corrupt
+        }
+        .Frames => match entry {
+            .Frame(f) => {
+                if f.raw == 0 || f.raw.to_u64() > WS_FRAME_MAX { fail Error.Corrupt }
+                f.raw.to_u64()
+            }
+            .Head(_) => fail Error.Corrupt
+            .UndoOffset(_) => fail Error.Corrupt
+        }
+        .UndoOffsets => match entry {
+            .UndoOffset(at) => {
+                if at == 0 || at > std.sys.MAX_FILE_LEN { fail Error.Corrupt }
+                at
+            }
+            .Head(_) => fail Error.Corrupt
+            .Frame(_) => fail Error.Corrupt
+        }
+    }
+}
+
+priv fn ws_decode(kind: DirectoryKind, code: u64) -> Entry fails { Error } {
+    if code == 0 { fail Error.Corrupt }
+    match kind {
+        .Heads => .Head(VersionId { raw: code })
+        .Frames => {
+            if code > WS_FRAME_MAX { fail Error.Corrupt }
+            .Frame(WalFrame { raw: code.to_u32() })
+        }
+        .UndoOffsets => {
+            if code > std.sys.MAX_FILE_LEN { fail Error.Corrupt }
+            .UndoOffset(code)
+        }
+    }
+}
+
+// ---- the bounded flat table ------------------------------------------------
+
+@inline
+priv fn ws_flat_home(key: PageId) -> u64 {
+    key.raw.wrapping_mul(2654435761).to_u64()
+}
+
+priv fn ws_flat_index(v: Vec<FlatSlot>, key: PageId) -> Option<u64> {
+    let n = v.len()
+    if n == 0 { return .None }
+    let mask = n - 1
+    let i = ws_flat_home(key) & mask
+    for probe in 0..n {
+        match v[i].key {
+            .None => return .None
+            .Some(k) => {
+                if k == key { return .Some(i) }
+            }
+        }
+        i = (i + 1) & mask
+    }
+    .None
+}
+
+priv fn ws_flat_place(mut v: Vec<FlatSlot>, key: PageId, code: u64) fails { Error } {
+    let n = v.len()
+    if n == 0 { fail Error.Corrupt }
+    let mask = n - 1
+    let i = ws_flat_home(key) & mask
+    for probe in 0..n {
+        if v[i].key is .None {
+            v[i] = FlatSlot { key: .Some(key), code }
+            return
+        }
+        i = (i + 1) & mask
+    }
+    fail Error.Corrupt
+}
+
+priv fn ws_flat_grow(mut t: FlatTable) fails { Error } {
+    let want = if t.slots.len() == 0 { WS_FIRST_SLOTS } else { t.slots.len() * 2 }
+    if want <= t.slots.len() { fail Error.ResourceLimit }
+    let fresh = Vec.filled(want, FlatSlot { key: .None, code: 0 })
+    for i in 0..t.slots.len() {
+        let old = t.slots[i]
+        match old.key {
+            .Some(k) => ws_flat_place(mut fresh, k, old.code)?
+            .None => ()
+        }
+    }
+    t.slots = fresh
+    t.ordered.clear()
+}
+
+/// Backward-shift deletion: move a key only when its probe crosses the hole.
+priv fn ws_flat_remove(mut v: Vec<FlatSlot>, at: u64) {
+    let mask = v.len() - 1
+    let hole = at
+    let j = (hole + 1) & mask
+    for _ in 0..v.len() {
+        let .Some(k) = v[j].key else { break }
+        let home = ws_flat_home(k) & mask
+        if (hole.wrapping_sub(home) & mask) < (j.wrapping_sub(home) & mask) {
+            v[hole] = v[j]
+            hole = j
+        }
+        j = (j + 1) & mask
+    }
+    v[hole] = FlatSlot { key: .None, code: 0 }
+}
+
+priv fn ws_flat_get(w: Workspace, kind: DirectoryKind, key: PageId) -> Option<u64> {
+    if kind is .Heads { return flat_get(w.heads, key) }
+    flat_get(w.source, key)
+}
+
+/// Release a flat table: a promoted directory keeps no key mirror.
+priv fn ws_flat_clear(mut w: Workspace, kind: DirectoryKind) {
+    let empty = FlatTable { slots: [], ordered: [] }
+    if kind is .Heads { w.heads = move empty }
+    else { w.source = move empty }
+}
+
+priv const WS_KEPT_SLOTS: u64 = 256
+
+/// Empty a dropped heads table in place: a commit's few keys keep their
+/// slots for the next transaction, while a table grown past WS_KEPT_SLOTS is
+/// released.
+priv fn ws_flat_reset(mut t: FlatTable) {
+    if t.slots.len() > WS_KEPT_SLOTS {
+        t = FlatTable { slots: [], ordered: [] }
+        return
+    }
+    for slot in mut t.slots { slot = FlatSlot { key: .None, code: 0 } }
+    t.ordered.clear()
+}
+
+priv fn ws_order_gather(mut t: FlatTable, count: u64) fails { Error } {
+    if t.ordered.len() == count { return }
+    t.ordered.clear()
+    for slot in t.slots {
+        if slot.key is .Some(k) { t.ordered.push(k) }
+    }
+    if t.ordered.len() != count { fail Error.Corrupt }
+    t.ordered.sort()
+}
+
+@derive(Copy, Eq)
+priv enum FlatChange { Applied, Promote }
+
+priv fn ws_flat_change(mut t: FlatTable, mut d: Directory, key: PageId, code: u64, limit: u64) -> FlatChange fails { Error } {
+    if ws_flat_index(t.slots, key) is .Some(i) {
+        if code != 0 {
+            t.slots[i].code = code
+            return .Applied
+        }
+        ws_flat_remove(mut t.slots, i)
+        d.count -= 1
+    } else {
+        if code == 0 { return .Applied }
+        if d.count >= limit { return .Promote }
+        if (d.count + 1) * 2 > t.slots.len() { ws_flat_grow(mut t)? }
+        ws_flat_place(mut t.slots, key, code)?
+        d.count += 1
+    }
+    t.ordered.clear()
+    .Applied
+}
+
+priv fn ws_flat_store(mut w: Workspace, mut d: Directory, key: PageId, code: u64) needs { std.sys.Fs } fails { Error } {
+    let limit = w.limits.flat_keys.to_u64()
+    let change = if d.kind is .Heads { ws_flat_change(mut w.heads, mut d, key, code, limit)? }
+        else { ws_flat_change(mut w.source, mut d, key, code, limit)? }
+    if change is .Applied { return }
+    if w.policy is .ReadOnly { fail Error.ResourceLimit }
+    // Leave the flat authority intact until every insertion has succeeded.
+    let root = alloc_block(mut w, .Radix)?
+    try { ws_tree_fill(mut w, root, d, key, code)? } catch {
+        e => { ws_radix_free(mut w, root)?; fail e }
+    }
+    ws_flat_clear(mut w, d.kind)
+    d.mode = .Tiled(root)
+    d.count += 1
+}
+
+priv fn ws_tree_fill(mut w: Workspace, root: BlockId, d: Directory, key: PageId, code: u64) needs { std.sys.Fs } fails { Error } {
+    let n = if d.kind is .Heads { w.heads.slots.len() } else { w.source.slots.len() }
+    let inserted = 0u64
+    for i in 0..n {
+        // Copy one coordinate, not a second table, before possible eviction.
+        let slot = if d.kind is .Heads { w.heads.slots[i] } else { w.source.slots[i] }
+        let .Some(k) = slot.key else { continue }
+        if !ws_radix_insert(mut w, root, k, slot.code)? { fail Error.Corrupt }
+        inserted += 1
+    }
+    if inserted != d.count || !ws_radix_insert(mut w, root, key, code)? { fail Error.Corrupt }
+}
+
+priv fn ws_tiled_store(mut w: Workspace, mut d: Directory, root: BlockId, key: PageId, code: u64) needs { std.sys.Fs } fails { Error } {
+    if code != 0 {
+        if ws_radix_insert(mut w, root, key, code)? { d.count += 1 }
+    } else if ws_radix_remove(mut w, root, key)? {
+        d.count -= 1
+        if d.count == 0 {
+            free_block(mut w, root)?
+            d.mode = .Flat
+        }
+    }
+}
+
+priv fn ws_next_flat(mut w: Workspace, d: Directory, pos: u32) -> (Option<(PageId, Entry)>, u32) fails { Error } {
+    if !(d.mode is .Flat) { fail Error.Corrupt }
+    if pos.to_u64() >= d.count { return (.None, pos) }
+    if pos == 0 { order_dir(mut w, d)? }
+    let ordered = if d.kind is .Heads { w.heads.ordered.view_of() } else { w.source.ordered.view_of() }
+    if ordered.len != d.count { fail Error.Corrupt }
+    let key = ordered[pos]
+    let .Some(code) = ws_flat_get(w, d.kind, key) else { fail Error.Corrupt }
+    (.Some((key, ws_decode(d.kind, code)?)), pos + 1)
+}
+
+// ---- tiled direct radix ----------------------------------------------------
+
+@inline
+priv fn ws_width(level: u32) -> u32 {
+    if level == 0 { return WS_TOP_WORDS }
+    512
+}
+
+@inline
+priv fn ws_shift(level: u32) -> u32 {
+    27 - 9 * level
+}
+
+/// Digits of the exact page number: 5 bits, then three groups of 9.
+@inline
+priv fn ws_digit(key: PageId, level: u32) -> u32 {
+    (key.raw >> ws_shift(level)) & (ws_width(level) - 1)
+}
+
+@inline
+priv fn ws_prefix_mask(level: u32) -> u32 {
+    let bits = ws_width(level) - 1
+    ~(bits << ws_shift(level))
+}
+
+priv fn ws_tile_word(mut w: Workspace, id: BlockId, at: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if at >= WS_TILE_WORDS { fail Error.Corrupt }
+    let slot = load_block(mut w, id, .Radix)?
+    std.bytes.load_u64_le(w.meta.bytes[slot.raw].view_of(), at * 8)
+}
+
+priv fn ws_tile_put(mut w: Workspace, id: BlockId, at: u64, value: u64) needs { std.sys.Fs } fails { Error } {
+    if at >= WS_TILE_WORDS { fail Error.Corrupt }
+    let slot = load_block(mut w, id, .Radix)?
+    w.meta.bytes[slot.raw].put_u64_le(at * 8, value)
+    ws_meta_dirty(mut w, slot)?
+}
+
+priv fn ws_radix_lookup(mut w: Workspace, root: BlockId, key: PageId) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let node = root
+    for level in 0..3 {
+        let word = ws_tile_word(mut w, node, ws_digit(key, level.to_u32()).to_u64())?
+        if word == 0 { return .None }
+        node = BlockId { raw: word }
+    }
+    let code = ws_tile_word(mut w, node, ws_digit(key, 3).to_u64())?
+    if code == 0 { return .None }
+    .Some(code)
+}
+
+priv fn ws_radix_insert(mut w: Workspace, root: BlockId, key: PageId, code: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let node = root
+    for level in 0..3 {
+        let at = ws_digit(key, level.to_u32()).to_u64()
+        let word = ws_tile_word(mut w, node, at)?
+        if word == 0 {
+            let child = alloc_block(mut w, .Radix)?
+            ws_tile_put(mut w, node, at, child.raw)?
+            node = child
+        } else {
+            node = BlockId { raw: word }
+        }
+    }
+    let at = ws_digit(key, 3).to_u64()
+    let old = ws_tile_word(mut w, node, at)?
+    ws_tile_put(mut w, node, at, code)?
+    old == 0
+}
+
+priv fn ws_radix_remove(mut w: Workspace, root: BlockId, key: PageId) -> bool needs { std.sys.Fs } fails { Error } {
+    let path: [Option<BlockId>; 4] = [.None, .None, .None, .None]
+    let step: [u32; 4] = [0, 0, 0, 0]
+    path[0] = .Some(root)
+    step[0] = ws_digit(key, 0)
+    let level = 0u64
+    let node = root
+    while level < 3 {
+        let word = ws_tile_word(mut w, node, step[level].to_u64())?
+        if word == 0 { return false }
+        node = BlockId { raw: word }
+        level += 1
+        path[level] = .Some(node)
+        step[level] = ws_digit(key, level.to_u32())
+    }
+    let at = step[3].to_u64()
+    if ws_tile_word(mut w, node, at)? == 0 { return false }
+    ws_tile_put(mut w, node, at, 0)?
+    let up = 3u64
+    while up > 0 {
+        let .Some(tile) = path[up] else { fail Error.Corrupt }
+        if ws_next_word(mut w, tile, 0, ws_width(up.to_u32()))? is .Some { break }
+        free_block(mut w, tile)?
+        let .Some(parent) = path[up - 1] else { fail Error.Corrupt }
+        ws_tile_put(mut w, parent, step[up - 1].to_u64(), 0)?
+        up -= 1
+    }
+    true
+}
+
+/// One search within one tile. Return only the coordinates that survive a
+/// child fault. Numeric digit order is already page order.
+priv fn ws_next_word(mut w: Workspace, id: BlockId, start: u32, width: u32) -> Option<(u32, u64)> needs { std.sys.Fs } fails { Error } {
+    let slot = load_block(mut w, id, .Radix)?
+    let tile = w.meta.bytes[slot.raw].view_of()
+    for i in start.to_u64()..width.to_u64() {
+        let word = std.bytes.load_u64_le(tile, i * 8)
+        if word != 0 { return .Some((i.to_u32(), word)) }
+    }
+    .None
+}
+
+priv fn ws_radix_free(mut w: Workspace, root: BlockId) needs { std.sys.Fs } fails { Error } {
+    let s = radix_start(root)
+    loop {
+        let d = s.level
+        let .Some(id) = s.stack[d] else { fail Error.Corrupt }
+        if d < 3 {
+            if ws_next_word(mut w, id, s.next[d], ws_width(d))? is .Some((i, child)) {
+                s.next[d] = i + 1
+                s.level += 1
+                s.stack[s.level] = .Some(BlockId { raw: child })
+                s.next[s.level] = 0
+                continue
+            }
+        }
+        free_block(mut w, id)?
+        if d == 0 { return }
+        s.level -= 1
+    }
+}
+
+priv fn ws_next_tiled(mut w: Workspace, d: Directory, start: RadixScan) -> (Option<(PageId, Entry)>, RadixScan) needs { std.sys.Fs } fails { Error } {
+    let .Tiled(root) = d.mode else { fail Error.Corrupt }
+    let s = start
+    if s.level > 3 || s.stack[0] != .Some(root) { fail Error.Corrupt }
+    loop {
+        let level = s.level
+        let .Some(tile) = s.stack[level] else { fail Error.Corrupt }
+        let .Some((i, word)) = ws_next_word(mut w, tile, s.next[level], ws_width(level))? else {
+            if level == 0 { return (.None, s) }
+            s.level -= 1
+            s.prefix &= ws_prefix_mask(s.level)
+            continue
+        }
+        s.next[level] = i + 1
+        if level == 3 {
+            let key = PageId { raw: s.prefix | i }
+            if key.raw == 0 || key.raw.to_u64() > MAX_DB_PAGES { fail Error.Corrupt }
+            return (.Some((key, ws_decode(d.kind, word)?)), s)
+        }
+        s.level += 1
+        s.prefix |= i << ws_shift(level)
+        s.stack[s.level] = .Some(BlockId { raw: word })
+        s.next[s.level] = 0
+    }
+}
+
+priv fn ws_claim_block(mut w: Workspace, mut c: Claims, slot: ClaimSlotId, word: u64, mask: u64) -> bool {
+    let current = w.bits.blocks[slot.raw][word]
+    if current & mask != 0 { return false }
+    w.bits.blocks[slot.raw][word] = current | mask
+    c.count += 1
+    true
+}
+
+priv fn ws_claim_tile(mut w: Workspace, mut c: Claims, id: BlockId, word: u64, mask: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let slot = load_block(mut w, id, .Bits)?
+    let at = word * 8
+    let current = std.bytes.load_u64_le(w.meta.bytes[slot.raw].view_of(), at)
+    if current & mask != 0 { return false }
+    w.meta.bytes[slot.raw].put_u64_le(at, current | mask)
+    ws_meta_dirty(mut w, slot)?
+    c.count += 1
+    true
+}

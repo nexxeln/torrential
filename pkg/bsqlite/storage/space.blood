@@ -1,0 +1,329 @@
+namespace bsqlite;
+
+// Transactional space: freelist grants and frees, overflow chains, and the
+// physical trailer rule. Every page write goes through writable; a granted
+// page is initialized by its WriteCause there (Reuse keeps the destination's
+// [U, S) trailer and zeroes the reusable area; Extend zeroes a genuinely new
+// address). Freelist head and count live only in the live header and are
+// encoded at seal.
+
+@derive(Copy)
+priv enum PageUse { Root(TreeId), Node(TreeId), Overflow(TreeId), FreeTrunk }
+priv linear struct Detached { priv page: PageId, priv use_as: PageUse }
+priv linear struct Chain { priv first: PageId, priv bytes: u64 }
+
+priv fn detached_page(d: Detached) -> PageId { d.page }
+priv fn chain_first(c: Chain) -> PageId { c.first }
+priv fn chain_bytes(c: Chain) -> u64 { c.bytes }
+
+/// Leaves a trunk may hold on input, and the stricter SQLite-compatible output cap.
+priv fn trunk_capacity(g: Geometry) -> u64 { g.usable / 4 - 2 }
+priv fn trunk_fill_limit(g: Geometry) -> u64 { g.usable / 4 - 8 }
+
+/// A big-endian 32-bit word on the stack: freelist and chain edits never
+/// allocate.
+priv fn sp_be32(v: u32) -> [u8; 4] {
+    [((v >> 24) & 0xff).to_u8(), ((v >> 16) & 0xff).to_u8(), ((v >> 8) & 0xff).to_u8(), (v & 0xff).to_u8()]
+}
+
+priv fn sp_write(mut p: Pager, id: PageId, cause: WriteCause, patch: Patch) needs { std.sys.Fs } fails { Error } {
+    let permit = permit_page(p, id, cause)?
+    let w = writable(mut p, move permit)?
+    patch_page(mut p, move w, patch)?
+}
+
+/// Before the first physical write a virtual database turns its internal page 1
+/// into a real dirty header and schema root (WriteCause.FirstPage); no-op after.
+priv fn materialize_first(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    let .Some(live) = p.edits.live else { fail Error.Corrupt }
+    if !(live.extent is .Virtual) { return }
+    let one = page_id(p.pool.geometry, 1, MAX_DB_PAGES)?
+    sp_write(mut p, one, .FirstPage, .Fill(DB_HEADER_LEN.to_u32(), 0, 0))?
+}
+
+/// A free-page reference: inside the live extent, never page 1 nor the lock page.
+priv fn sp_ref(p: Pager, raw: u32) -> PageId fails { Error } {
+    let g = p.pool.geometry
+    let n = page_count(p)
+    if raw < 2 || raw.to_u64() > n || raw.to_u64() == lock_page(g) { fail Error.Corrupt }
+    page_id(g, raw.to_u64(), n)?
+}
+
+priv fn sp_counts(mut p: Pager, trunk: u32, pages: u32) fails { Error } {
+    let h = header(p)
+    h.freelist_trunk = trunk
+    h.freelist_pages = pages
+    edit_header(mut p, h)?
+}
+
+/// (next trunk, leaf count) of one trunk.
+priv fn sp_trunk_words(p: Pager, t: Ticket) -> (u32, u64) fails { Error } {
+    let page = page_view(p, t)?
+    (be32(page, 0)?, be32(page, 4)?.to_u64())
+}
+
+priv fn sp_trunk_leaf(p: Pager, t: Ticket, k: u64) -> u32 fails { Error } {
+    be32(page_view(p, t)?, 8 + 4 * k)?
+}
+
+/// A right to a page the operation itself proved free of every other link.
+priv fn sp_detach(page: PageId, use_as: PageUse) -> Detached { Detached { page, use_as } }
+
+/// Grant one page: the head trunk's last leaf, else the empty head trunk itself,
+/// else the next address past the extent (skipping the lock page). The count
+/// drops once per grant. The page is initialized before it is returned.
+priv fn allocate_page(mut p: Pager, use_as: PageUse) -> Detached needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    errdefer { p.phase = .Poisoned }
+    materialize_first(mut p)?
+    let h = header(p)
+    let g = p.pool.geometry
+    if h.freelist_trunk != 0 {
+        let trunk = sp_ref(p, h.freelist_trunk)?
+        let t = fetch(mut p, trunk, .Current, .Seek)?
+        let (next, k) = sp_trunk_words(p, t)?
+        if k > trunk_capacity(g) { fail Error.Corrupt }
+        if k > 0 {
+            let leaf = sp_ref(p, sp_trunk_leaf(p, t, k - 1)?)?
+            if leaf == trunk || h.freelist_pages < 2 { fail Error.Corrupt }
+            let count = sp_be32((k - 1).to_u32())
+            sp_write(mut p, trunk, .Existing, .Replace(4, count[0..4]))?
+            sp_counts(mut p, h.freelist_trunk, h.freelist_pages - 1)?
+            sp_write(mut p, leaf, .Reuse, .Fill(0, 0, 0))?
+            return Detached { page: leaf, use_as }
+        }
+        if h.freelist_pages < 1 { fail Error.Corrupt }
+        if next != 0 { let _ = sp_ref(p, next)? }
+        if next == trunk.raw { fail Error.Corrupt }
+        sp_counts(mut p, next, h.freelist_pages - 1)?
+        sp_write(mut p, trunk, .Reuse, .Fill(0, 0, 0))?
+        return Detached { page: trunk, use_as }
+    }
+    if h.freelist_pages != 0 { fail Error.Corrupt }
+    let id = page_id(g, next_page(g, page_count(p)), MAX_DB_PAGES)?
+    sp_write(mut p, id, .Extend, .Fill(0, 0, 0))?
+    Detached { page: id, use_as }
+}
+
+/// The write right for a granted page; the grant itself stays outstanding.
+priv fn permit_new(p: Pager, grant: Detached) -> Permit fails { Error } {
+    permit_page(p, grant.page, .Existing)?
+}
+
+/// Prove a current link is being removed: the page is a non-root node of the tree.
+priv fn take_edge(mut p: Pager, spec: TreeSpec, pos: Place, page: PageId) -> Detached fails { Error } {
+    require_edit(p)?
+    if pos.revision != p.mutation || page == spec.root || page.raw == 1 || page == pos.page { fail Error.Corrupt }
+    let _ = sp_ref(p, page.raw)?
+    Detached { page, use_as: .Node(spec.id) }
+}
+
+/// Postcondition after the parent link is installed; no I/O.
+priv fn attach_page(mut p: Pager, move page: Detached, parent: PageId, slot: u32) fails { Error } {
+    let Detached { page: id, use_as } = move page
+    let _ = use_as
+    let _ = slot
+    if id == parent || id.raw == 1 {
+        p.phase = .Poisoned
+        fail Error.Corrupt
+    }
+}
+
+/// Return one page to the freelist: append a leaf to the head trunk while it is
+/// below the output cap, else make the page a fresh empty head trunk.
+priv fn free_page(mut p: Pager, move page: Detached) needs { std.sys.Fs } fails { Error } {
+    let Detached { page: id, use_as } = move page
+    let _ = use_as
+    errdefer { p.phase = .Poisoned }
+    require_edit(p)?
+    let _ = sp_ref(p, id.raw)?
+    let h = header(p)
+    let g = p.pool.geometry
+    if h.freelist_pages == std.u32.MAX { fail Error.Corrupt }
+    if h.freelist_trunk != 0 {
+        let trunk = sp_ref(p, h.freelist_trunk)?
+        if trunk == id { fail Error.Corrupt }
+        let t = fetch(mut p, trunk, .Current, .Seek)?
+        let (_, k) = sp_trunk_words(p, t)?
+        if k > trunk_capacity(g) { fail Error.Corrupt }
+        if k < trunk_fill_limit(g) {
+            let leaf = sp_be32(id.raw)
+            let count = sp_be32((k + 1).to_u32())
+            sp_write(mut p, trunk, .Existing, .Replace((8 + 4 * k).to_u32(), leaf[0..4]))?
+            sp_write(mut p, trunk, .Existing, .Replace(4, count[0..4]))?
+            sp_counts(mut p, h.freelist_trunk, h.freelist_pages + 1)?
+            return
+        }
+    } else if h.freelist_pages != 0 { fail Error.Corrupt }
+    let link = sp_be32(h.freelist_trunk)
+    let head: [u8; 8] = [link[0], link[1], link[2], link[3], 0u8, 0u8, 0u8, 0u8]
+    sp_write(mut p, id, .Existing, .Replace(0, head[0..8]))?
+    sp_counts(mut p, id.raw, h.freelist_pages + 1)?
+}
+
+priv const FREELIST_RESERVE_CAP: u64 = 4096
+
+priv fn sp_record_free(mut out: Vec<u32>, mut seen: std.SecureMap<u32, bool>, raw: u32) fails { Error } {
+    seen.insert(raw, true)
+    if seen.len() == out.len() { fail Error.Corrupt }
+    out.push(raw)
+}
+
+/// Every page on the live freelist, trunks first in chain order, each followed by its leaves.
+/// Checks counts, bounds, duplicates by order of visit and the terminal link.
+priv fn freelist_pages(mut p: Pager) -> Vec<u32> needs { std.sys.Fs } fails { Error } {
+    let h = header(p)
+    let g = p.pool.geometry
+    let expected = h.freelist_pages.to_u64()
+    let raw = h.freelist_trunk
+    if raw == 0 {
+        if expected != 0 { fail Error.Corrupt }
+        return []
+    }
+    let pages = page_count(p)
+    let max_free = if pages > 1 { pages - 1 } else { 0u64 }
+    if expected == 0 || expected > max_free { fail Error.Corrupt }
+    let cap = std.num.min(expected, FREELIST_RESERVE_CAP)
+    let out: Vec<u32> = Vec.with_capacity(cap)
+    let seen: std.SecureMap<u32, bool> = std.SecureMap.with_key_and_capacity<u32, bool>(p.hash_key, cap)
+    while raw != 0 {
+        if out.len() >= expected { fail Error.Corrupt }
+        let trunk = sp_ref(p, raw)?
+        let t = fetch(mut p, trunk, .Current, .Seek)?
+        let (next, k) = sp_trunk_words(p, t)?
+        if k > trunk_capacity(g) || k > expected - out.len() - 1 { fail Error.Corrupt }
+        sp_record_free(mut out, mut seen, raw)?
+        for i in 0..k {
+            let leaf = sp_trunk_leaf(p, t, i)?
+            let _ = sp_ref(p, leaf)?
+            sp_record_free(mut out, mut seen, leaf)?
+        }
+        raw = next
+    }
+    if out.len() != expected { fail Error.Corrupt }
+    out
+}
+
+// ---- overflow chains -----------------------------------------------------------
+
+/// Overflow bytes one page carries: the usable size less its BE32 next link.
+priv fn overflow_capacity(g: Geometry) -> u64 { g.usable - 4 }
+
+/// Write bytes as a fresh chain of exactly ceil(len / (U - 4)) pages with a final zero link.
+priv fn write_chain(mut p: Pager, spec: TreeSpec, bytes: [u8]) -> Chain needs { std.sys.Fs } fails { Error } {
+    errdefer { p.phase = .Poisoned }
+    let g = p.pool.geometry
+    let cap = overflow_capacity(g)
+    if bytes.len == 0 || bytes.len > 2_147_483_647 { fail Error.Corrupt }
+    let count = (bytes.len + cap - 1) / cap
+    let first = sp_grant(mut p, .Overflow(spec.id))?
+    let cur = first
+    for i in 0..count {
+        let from = i * cap
+        let take = std.num.min(cap, bytes.len - from)
+        sp_write(mut p, cur, .Existing, .Replace(4, bytes[from..from + take]))?
+        if i + 1 < count {
+            let next = sp_grant(mut p, .Overflow(spec.id))?
+            let link = sp_be32(next.raw)
+            sp_write(mut p, cur, .Existing, .Replace(0, link[0..4]))?
+            cur = next
+        }
+    }
+    Chain { first, bytes: bytes.len }
+}
+
+/// Allocate one page whose only edge is staged by this operation (a chain link).
+priv fn sp_grant(mut p: Pager, use_as: PageUse) -> PageId needs { std.sys.Fs } fails { Error } {
+    let d = allocate_page(mut p, use_as)?
+    let Detached { page, use_as: _ } = move d
+    page
+}
+
+/// The chain of a cell's payload, taken once as a right.
+priv fn take_chain(mut p: Pager, spec: TreeSpec, pos: Place, data: Payload) -> Option<Chain> fails { Error } {
+    require_edit(p)?
+    if pos.page != data.page { fail Error.Corrupt }
+    let local = data.local.to_u64()
+    match data.first {
+        .None => {
+            if local != data.total { fail Error.Corrupt }
+            .None
+        }
+        .Some(first) => {
+            if local >= data.total || pos.revision != p.mutation || first == pos.page || first == spec.root {
+                fail Error.Corrupt
+            }
+            let _ = sp_ref(p, first.raw)?
+            .Some(Chain { first, bytes: data.total - local })
+        }
+    }
+}
+
+priv const CHAIN_INLINE_CAP: u64 = 16
+
+/// Read and validate one overflow page's link; returns `.None` on the terminal page.
+priv fn sp_chain_next(mut p: Pager, cur: PageId, last: bool) -> Option<PageId> needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, cur, .Current, .Seek)?
+    let (raw, _) = sp_trunk_words(p, t)?
+    if last != (raw == 0) { fail Error.Corrupt }
+    if last { .None } else { .Some(sp_ref(p, raw)?) }
+}
+
+/// Free a chain: validate every link, the exact byte budget, the terminal zero
+/// link, and absence of cycles before freeing any page.
+priv fn free_chain(mut p: Pager, move chain: Chain) needs { std.sys.Fs } fails { Error } {
+    let Chain { first, bytes } = move chain
+    errdefer { p.phase = .Poisoned }
+    require_edit(p)?
+    let cap = overflow_capacity(p.pool.geometry)
+    if bytes == 0 { fail Error.Corrupt }
+    let count = (bytes - 1) / cap + 1
+    let pages = page_count(p)
+    let max_free = if pages > 1 { pages - 1 } else { 0u64 }
+    if count > max_free { fail Error.Corrupt }
+    let cur = sp_ref(p, first.raw)?
+    if count <= CHAIN_INLINE_CAP {
+        let small = [cur; 16]
+        for i in 0..count {
+            for j in 0..i {
+                if small[j].raw == cur.raw { fail Error.Corrupt }
+            }
+            small[i] = cur
+            if sp_chain_next(mut p, cur, i + 1 == count)? is .Some(next) { cur = next }
+        }
+        for i in 0..count {
+            free_page(mut p, Detached { page: small[i], use_as: .FreeTrunk })?
+        }
+        return
+    }
+    let reserve = std.num.min(count, FREELIST_RESERVE_CAP)
+    let ids: Vec<u32> = Vec.with_capacity(reserve)
+    let seen: std.SecureMap<u32, bool> = std.SecureMap.with_key_and_capacity<u32, bool>(p.hash_key, reserve)
+    for i in 0..count {
+        sp_record_free(mut ids, mut seen, cur.raw)?
+        if sp_chain_next(mut p, cur, i + 1 == count)? is .Some(next) { cur = next }
+    }
+    for raw in ids {
+        free_page(mut p, Detached { page: PageId { raw }, use_as: .FreeTrunk })?
+    }
+}
+
+/// Postcondition after the owning cell is installed; no I/O.
+priv fn finish_chain(mut p: Pager, move chain: Chain, owner: PageId, link: u32) fails { Error } {
+    let Chain { first, bytes } = move chain
+    let _ = link
+    if first == owner || bytes == 0 {
+        p.phase = .Poisoned
+        fail Error.Corrupt
+    }
+}
+
+priv fn abort_detached(mut p: Pager, move page: Detached) {
+    let Detached { page: _, use_as: _ } = move page
+    p.phase = .Poisoned
+}
+
+priv fn abort_chain(mut p: Pager, move chain: Chain) {
+    let Chain { first: _, bytes: _ } = move chain
+    p.phase = .Poisoned
+}

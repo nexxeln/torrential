@@ -1,0 +1,142 @@
+namespace bsqlite
+
+priv fn quoted_name(name: str) -> str {
+    let escaped = std.text.replace(name, "\"", "\"\"")
+    "\"$escaped\""
+}
+
+/// Deferred views and triggers can be created before their sources, but
+/// not carried through DROP COLUMN or RENAME with invalid dependencies.
+/// Describe and trigger binding have no executor side effects.
+priv fn check_dependents(mut p: Pager, cat: Catalog, hash_key: std.crypto.SipKey) needs { std.sys.Fs } fails { Error } {
+    for v in cat.schema.views {
+        let q = parse_select("SELECT * FROM ${quoted_name(v.name)}")?
+        let fragments: Vec<ReadFragment> = []
+        let _ = describe_read(mut p, cat.schema, q, [], mut fragments)?
+    }
+    let .Some(objects) = cat.objects else { fail Error.Corrupt }
+    if objects.triggers.len() != 0 {
+        let cache = trigger_cache_with_key(hash_key)
+        for rule in objects.triggers {
+            ensure_view(mut p, cat, rule.owner, mut cache)?
+            bind_trigger(mut p, cat, rule, mut cache)?
+        }
+    }
+}
+
+/// Rebind *before* editing the first cell. The input catalog and its roots
+/// were admitted; a syntax/binding error in the hypothetical definitions
+/// rejects the request, it does not diagnose a damaged on-disk schema.
+priv fn project_alter(mut p: Pager, before: Catalog, edits: [LineEdit], rule: AlterRule, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
+    if rule.dependencies { check_dependents(mut p, before, hash_key)? }
+    let lines = catalog_lines(before)?
+    let rows: Vec<Vec<OwnedVal>> = []
+    let ids: Vec<i64> = []
+    let next = 0u64
+    for line in lines {
+        ids.push(line.id.rowid)
+        if next < edits.len && edits[next] is .Replace(id, entry) && line.id == id {
+            if entry.id != id || entry.kind != line.kind || entry.root != line.root { fail Error.Corrupt }
+            rows.push(line_values(entry))
+            next += 1
+        } else { rows.push(line_values(line)) }
+    }
+    if next != edits.len { fail Error.Corrupt }
+    let after = try { physical_catalog_with_key(p, rows.view_of(), ids.view_of(), hash_key)? } catch {
+        e => {
+            if e is .Corrupt { fail Error.Sql { at: 0 } }
+            if e is .NotFound && rule.drop_column { fail Error.Sql { at: 0 } }
+            fail e
+        }
+    }
+    if rule.dependencies { check_dependents(mut p, after, hash_key)? }
+    if rule.renamed {
+        let mapping: Vec<ColumnId> = []
+        for i in 0..before.schema.tables[rule.table.raw].cols.len() { mapping.push(ColumnId { raw: i.to_u32() }) }
+        same_layout(before, after, rule.table, mapping.view_of())?
+    }
+    after
+}
+
+/// The logical column numbers in surviving indexes can change on DROP.
+/// Their physical bytes may stay only if every term, direction, collation
+/// and locator still describes the same value. This also checks the PK.
+priv fn same_layout(before: Catalog, after: Catalog, table: TableId, mapping: [ColumnId]) fails { Error } {
+    if before.trees.len() != after.trees.len() { fail Error.Corrupt }
+    let rules = after.tables[table.raw]
+    if mapping.len != after.schema.tables[table.raw].cols.len() { fail Error.Corrupt }
+    let n = before.schema.tables[table.raw].cols.len()
+    for i in 0..mapping.len {
+        if mapping[i].raw.to_u64() >= n || (i > 0 && mapping[i - 1].raw >= mapping[i].raw) { fail Error.Corrupt }
+    }
+    for k in 0..rules.secondaries.len() + 1 {
+        let id = if k == 0 { rules.primary } else { rules.secondaries[k - 1] }
+        let a = before.trees[id.raw]
+        let b = after.trees[id.raw]
+        if a.kind != b.kind || a.root != b.root || a.order.len() != b.order.len() || a.unique != b.unique {
+            fail Error.Sql { at: 0 }
+        }
+        if k != 0 && a.slots.len() != b.slots.len() { fail Error.Sql { at: 0 } }
+        for j in 0..b.order.len() {
+            let x = a.order[j]
+            let y = b.order[j]
+            if x.field != y.field || x.direction != y.direction || x.coll != y.coll { fail Error.Sql { at: 0 } }
+            let field: Field = if b.slots[y.field] is .Column(col) { .Column(mapping[col.raw]) } else { b.slots[y.field] }
+            if a.slots[x.field] != field { fail Error.Sql { at: 0 } }
+        }
+    }
+}
+
+priv fn validate_existing(mut p: Pager, before: Catalog, after: Catalog, table: TableId) needs { std.sys.Fs } fails { Error } {
+    let t = after.schema.tables[table.raw]
+    let rules = after.tables[table.raw]
+    let primary = after.trees[rules.primary.raw]
+    let adding = t.cols.len() > before.schema.tables[table.raw].cols.len()
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let d = decode_new()
+    let c = open_cursor(p, primary, .Current, .Asc)
+    let at = first(mut p, primary, mut c)?
+    while at is .Some(pos) {
+        // ADD appends one non-key slot. Decode the short physical row
+        // with the new defaults, just as an ordinary read will see it.
+        let row = mu_at(mut p, primary, t, defaults.view_of(), c, pos, mut d)?
+        let rej = try { mu_accepts(mut p, t, rules, row, live_sql(p))? } catch {
+            e => { if !(e is .Constraint) { fail e }; if p.err_ext != 0 { p.err_ext } else { EXT_CONSTRAINT_DATATYPE } }
+        }
+        if rej != 0 {
+            if adding { p.err_ext = 0; fail Error.Sql { at: 0 } }
+            fail_constraint(mut p, rej)?
+        }
+        at = advance(mut p, primary, mut c, mut d)?
+    }
+}
+
+priv fn alter_rows(mut p: Pager, before: Catalog, after: Catalog, how: RowRewrite, mut work: StatementWork, mut tmp: TreeWork, hash_key: std.crypto.SipKey) needs { std.sys.Fs } fails { Error } {
+    match how {
+        .Metadata => (),
+        .Validate(table) => validate_existing(mut p, before, after, table)?,
+        .Rebuild(table, mapping) => {
+            same_layout(before, after, table, mapping.view_of())?
+            let source = before.trees[before.tables[table.raw].primary.raw]
+            let destination = after.trees[after.tables[table.raw].primary.raw]
+            let t = before.schema.tables[table.raw]
+            let next = after.schema.tables[table.raw]
+            let e = exec_scratch()
+            e.hash_key = hash_key
+            // Mutating a page can move a promoted record or split its
+            // ancestors. Finish the cursor and freeze all keys first.
+            mu_primary(mut p, before, table, empty_query(), .None, mut e, mut work)?
+            while spool_next(mut p.work, mut work.targets, mut e.row)? {
+                let key = mu_key(source, e.row.view_of())?
+                let old = mu_load(mut p, source, t, key, mut e.decode)?
+                let row = WriteRow { id: old.id, vals: [] }
+                for col in mapping { row.vals.push(old.vals[col.raw].clone()) }
+                let rej = mu_accepts(mut p, next, after.tables[table.raw], row, live_sql(p))?
+                if rej != 0 { fail_constraint(mut p, rej)? }
+                record_budget(row.vals.view_of(), row.id, destination.slots.view_of())?
+                put_record(row.vals.view_of(), row.id, destination.slots.view_of(), mut e.result)?
+                change_cell(mut p, destination, .Replace(key, e.result.view_of()), mut tmp)?
+            }
+        }
+    }
+}

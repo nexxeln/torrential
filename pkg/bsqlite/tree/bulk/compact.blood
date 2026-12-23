@@ -1,0 +1,662 @@
+/// `VACUUM MAIN` compaction (`compact_main`), address frontier (`BkSpace`),
+/// sequential read window (`BkWin`), and direct leaf-packing helpers for `bulk.blood`.
+namespace bsqlite;
+
+// ---- VACUUM MAIN -----------------------------------------------------------
+
+/// The compact address frontier: the next destination, the old committed
+/// extent and the highest address taken. Each emitted page is written with
+/// Overwrite (preserving page-1 headers and reserved trailers); a genuine
+/// extension is claimed in address order with Extend first.
+@derive(Copy)
+priv struct BkSpace { priv next: u64, priv old: u64, priv high: u64 }
+
+priv fn bk_claim(mut p: Pager, mut s: BkSpace) -> PageId needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let at = s.next
+    let id = page_id(g, at, MAX_DB_PAGES)?
+    s.next = next_page(g, at)
+    if at > s.high { s.high = at }
+    if at > s.old {
+        let permit = permit_page(p, id, .Extend)?
+        let w = writable(mut p, move permit)?
+        patch_page(mut p, move w, .Fill(0, 0, 0))?
+    }
+    id
+}
+
+/// One committed source tree read in order. Private destination writes leave
+/// the committed snapshot intact, so the cursor stays valid while p.snap.id
+/// and p.schema_epoch match, reseeding only if either changes.
+priv struct BkSource {
+    priv cursor: Cursor, priv snap: Epoch, priv started: bool, priv rowid: i64, priv key: std.bytes.Bytes,
+    priv leaf: Option<Node>, priv ticket: Option<Ticket> = .None, priv slot: u32,
+}
+
+/// One pulled row: a local payload span [lo, hi) of either the still-resident
+/// committed frame in `s.ticket` or the detached copy in `Decode.aux`, or bytes
+/// the caller's row buffer owns (overflow and index records). Consumed before
+/// any pool mutation or subsequent pull.
+@derive(Copy)
+priv enum BkRow { Local(i64, u64, u64), Owned(i64) }
+
+/// Consume one cell of the current committed leaf, borrowing the pooled frame
+/// when `s.ticket` is set (already revalidated by `bk_pull`) and detaching to
+/// `d.aux` only after eviction.
+priv fn bk_table_row(mut p: Pager, mut s: BkSource, n: Node, d: Decode, mut out: std.bytes.Bytes) -> BkRow needs { std.sys.Fs } fails { Error } {
+    let .Some(pos) = s.cursor.here else { fail Error.Corrupt }
+    let (id, data) = {
+        let page = if s.ticket is .Some(tk) { page_view(p, tk)? } else { d.aux.view_of() }
+        let (cell, payload) = tr_cell_at(page, pos.page, p.pool.geometry, n, s.slot)?
+        let .Some(data) = payload else { fail Error.Corrupt }
+        let .Some(id) = cell.rowid else { fail Error.Corrupt }
+        if data.first is .None {
+            let start = data.off.to_u64()
+            if start > page.len || data.total > page.len - start { fail Error.Corrupt }
+            s.rowid = id
+            s.slot += 1
+            return .Local(id, start, start + data.total)
+        }
+        (id, data)
+    }
+    s.rowid = id
+    s.slot += 1
+    load_payload(mut p, .Committed, data, mut out)?
+    .Owned(id)
+}
+
+priv fn bk_pull(mut p: Pager, spec: TreeSpec, mut s: BkSource, mut d: Decode, mut out: std.bytes.Bytes) -> Option<BkRow> needs { std.sys.Fs } fails { Error } {
+    if s.leaf is .Some(n) && s.slot < n.count {
+        if s.ticket is .Some(tk) && (try require_current(p.pool, tk)) is .Err {
+            if s.snap != p.snap.id || s.cursor.schema != p.schema_epoch {
+                s.leaf = .None
+                s.ticket = .None
+            } else {
+                // Evicted while emitting destination pages: re-fetch once and detach
+                // into d.aux so a tiny pool cannot thrash on the rest of this leaf.
+                let .Some(pos) = s.cursor.here else { fail Error.Corrupt }
+                let fresh = fetch(mut p, pos.page, .Committed, .Scan)?
+                d.aux.clear()
+                d.aux.push_bytes(page_view(p, fresh)?)
+                s.ticket = .None
+            }
+        }
+        if s.leaf is .Some(cur) { return .Some(bk_table_row(mut p, mut s, cur, d, mut out)?) }
+    }
+    s.leaf = .None
+    s.ticket = .None
+    let table = node_table_tree(spec.kind)
+    let at: Option<Place> = if !s.started {
+        s.started = true
+        first(mut p, spec, mut s.cursor)?
+    } else if s.snap == p.snap.id && s.cursor.schema == p.schema_epoch && s.cursor.at is .Committed {
+        s.cursor.revision = p.mutation
+        advance(mut p, spec, mut s.cursor, mut d)?
+    } else {
+        s.cursor = open_cursor(p, spec, .Committed, .Asc)
+        s.snap = p.snap.id
+        let terms = spec.order.len().to_u32()
+        let key: Key = if table { .Rowid(s.rowid) } else { .Record(s.key.view_of(), terms) }
+        seek(mut p, spec, mut s.cursor, key, .Upper, mut d)?
+    }
+    let .Some(pos) = at else { return .None }
+    if table {
+        let t = fetch(mut p, pos.page, .Committed, .Scan)?
+        let n = tr_head(page_view(p, t)?, pos.page, p.pool.geometry, spec)?
+        if !(n.kind is .TableLeaf) || pos.slot.raw >= n.count { fail Error.Corrupt }
+        s.leaf = .Some(n)
+        s.ticket = .Some(t)
+        s.slot = pos.slot.raw
+        // Park the cursor at the end. After the leaf drains, advance or
+        // reseek from the last consumed rowid if a write intervened.
+        let last = tr_last(s.cursor)?
+        s.cursor.path[last].child = n.count - 1
+        let _ = tr_set(mut s.cursor, p, pos.page, n.count - 1, 0)
+        return .Some(bk_table_row(mut p, mut s, n, d, mut out)?)
+    }
+    let data = payload_at(mut p, spec, s.cursor, pos)?
+    load_payload(mut p, .Committed, data, mut out)?
+    s.key.clear()
+    s.key.push_bytes(out.view_of())
+    .Some(.Owned(s.rowid))
+}
+
+priv fn bk_feed_row(mut b: Builder, p: Pager, s: BkSource, d: Decode, row: std.bytes.Bytes, got: BkRow) -> Demand fails { Error } {
+    match got {
+        .Local(id, lo, hi) => {
+            let page = if s.ticket is .Some(tk) { page_view(p, tk)? } else { d.aux.view_of() }
+            feed(mut b, Feed.Cell(id, page[lo..hi]))?
+        }
+        .Owned(id) => feed(mut b, Feed.Cell(id, row.view_of()))?
+    }
+}
+
+priv const BK_WIN_BYTES: u64 = 1_048_576
+priv const BK_MAX_DEPTH: u64 = 64
+
+/// Bounded sequential read window over a named `.Main` file during VACUUM.
+/// Avoids populating the buffer pool with source tail pages that are read once
+/// and immediately truncated after commit.
+priv struct BkWin {
+    priv enabled: bool,
+    priv buf: std.bytes.Bytes,
+    priv start: u64,
+    priv count: u64,
+    priv last_miss: u64,
+    priv main_pages: u64,
+    priv cap_pages: u64,
+    priv size: u64,
+}
+
+@derive(Copy)
+priv enum BkPage { Pool(Ticket), Win(u64) }
+
+@derive(Copy)
+priv struct BkBranch { priv page: u32, priv next: u32, priv count: u32, priv first: u32, priv content: u32, priv right: u32 }
+
+@derive(Copy)
+priv enum BkLeafStep { Done, Flush, Overflow(i64, u64, u64, u32) }
+
+priv fn bk_win_new(p: Pager, old: u64) -> BkWin {
+    let size = p.pool.geometry.size
+    let enabled = p.snap.base is .Main && p.lease.scope is .Named &&
+        p.files.main is .Some && p.pool.ceiling.to_u64() > 16 && old >= 2
+    let main_pages = if enabled { std.num.min(old, p.snap.main_bytes / size) } else { 0 }
+    let cap_pages = if enabled && main_pages >= 2 {
+        std.num.max(1, std.num.min(BK_WIN_BYTES / size, main_pages))
+    } else { 0 }
+    BkWin {
+        enabled: enabled && cap_pages >= 2,
+        buf: std.bytes.Bytes.new(),
+        start: 0, count: 0, last_miss: 0, main_pages, cap_pages, size,
+    }
+}
+
+/// Read one committed page: pool hit, then active sequential window, refilling
+/// the window only on contiguous misses so isolated interior jumps stay 1-page.
+priv fn bk_win_fetch(mut p: Pager, id: PageId, mut win: BkWin) -> BkPage needs { std.sys.Fs } fails { Error } {
+    let pg = id.raw.to_u64()
+    if win.enabled && pg <= win.main_pages {
+        if resident(p.pool, Tag { page: id, version: .Main(p.snap.main_epoch) }) is .Some(t) {
+            return .Pool(t)
+        }
+        if pg >= win.start && pg < win.start + win.count {
+            return .Win((pg - win.start) * win.size)
+        }
+        let seq = (win.count != 0 && pg == win.start + win.count) ||
+            (win.last_miss != 0 && pg == win.last_miss + 1)
+        if seq {
+            let lock = lock_page(p.pool.geometry)
+            let end = std.num.min(pg + win.cap_pages, win.main_pages + 1)
+            if pg < lock && end > lock { end = lock }
+            let span = end - pg
+            if span >= 2 {
+                let len = span * win.size
+                if len > std.u64.MAX - p.bytes_read { fail Error.ResourceLimit }
+                let .Some(main) = p.files.main else { fail Error.Io }
+                read_slot(main, (pg - 1) * win.size, len, mut win.buf)?
+                check_read_lease(p)?
+                p.bytes_read += len
+                win.start = pg
+                win.count = span
+                win.last_miss = 0
+                return .Win(0)
+            }
+        }
+        win.last_miss = pg
+    }
+    .Pool(fetch(mut p, id, .Committed, .Scan)?)
+}
+
+/// Bulk-warm committed preimages `1..=want` into the pool before `seal` and
+/// `arm_undo`, skipping if they would push live frames past the pool ceiling.
+/// Without this, `seal` fetches each overwritten page's committed preimage
+/// individually in reverse dirty-list order.
+priv fn bk_warm_main(mut p: Pager, want: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if !(p.snap.base is .Main) || !(p.lease.scope is .Named) || want < 4 { return }
+    let .Some(main) = p.files.main else { return }
+    let g = p.pool.geometry
+    let size = g.size
+    let limit = std.num.min(want, std.num.min(extent_pages(p.snap.head), p.snap.main_bytes / size))
+    if limit < 4 { return }
+    let used = p.pool.frames.len() - p.pool.free
+    if used + limit + 8 > p.pool.ceiling.to_u64() { return }
+    let chunk = std.num.max(1, BK_WIN_BYTES / size)
+    let lock = lock_page(g)
+    let epoch = p.snap.main_epoch
+    let pg = 1u64
+    while pg <= limit {
+        if pg == lock { pg += 1; continue }
+        if resident(p.pool, Tag { page: PageId { raw: pg.to_u32() }, version: .Main(epoch) }) is .Some {
+            pg += 1
+            continue
+        }
+        let end = pg + 1
+        let stop = std.num.min(limit + 1, pg + chunk)
+        while end < stop && end != lock {
+            if resident(p.pool, Tag { page: PageId { raw: end.to_u32() }, version: .Main(epoch) }) is .Some { break }
+            end += 1
+        }
+        let span = end - pg
+        let len = span * size
+        if len > std.u64.MAX - p.bytes_read { fail Error.ResourceLimit }
+        read_slot(main, (pg - 1) * size, len, mut buf)?
+        check_read_lease(p)?
+        p.bytes_read += len
+        for k in 0..span {
+            let slot = reserve_frame(mut p)?
+            let stamp = tick(mut p.clock)?
+            let tag = Tag { page: PageId { raw: (pg + k).to_u32() }, version: .Main(epoch) }
+            let _ = load_bytes(mut p.pool, slot, tag, stamp, buf.view_range(k * size, (k + 1) * size))?
+        }
+        pg = end
+    }
+}
+
+priv fn bk_drain(mut p: Pager, mut b: Builder, mut space: BkSpace, first: Demand) needs { std.sys.Fs } fails { Error } {
+    let d = first
+    loop {
+        d = match d {
+            .More | .Done => return
+            .Allocate(_) => feed(mut b, .Address(bk_claim(mut p, mut space)?))?
+            .Emit(id) => {
+                overwrite_usable(mut p, id, pending_page(b))?
+                feed(mut b, .Written)?
+            }
+        }
+    }
+}
+
+@inline
+priv fn bk_leaf_put(mut cur: std.bytes.Bytes, count: u64, top: u64, src: [u8], off: u64, raw_len: u64, cell_sz: u64) {
+    cur.copy_from_slice(top, src, off, raw_len)
+    let k = raw_len
+    while k < cell_sz { cur.set(top + k, 0); k += 1 }
+    cur.put_u16_be(8 + 2 * count, top.to_u16())
+}
+
+priv fn bk_leaf_finish(mut cur: std.bytes.Bytes, count: u64, top: u64) {
+    cur.set(0, PAGE_LEAF_TABLE)
+    cur.put_u16_le(1, 0)
+    cur.put_u16_be(3, count.to_u16())
+    cur.put_u16_be(5, (if top == 65536 { 0u64 } else { top }).to_u16())
+    cur.set(7, 0)
+    let z = 8 + 2 * count
+    while z + 8 <= top { cur.put_u64_le(z, 0); z += 8 }
+    while z < top { cur.set(z, 0); z += 1 }
+}
+
+priv fn bk_emit_leaf(mut p: Pager, mut space: BkSpace, mut b: Builder, mut cur: std.bytes.Bytes,
+    u: u64, count: u64, top: u64, last: i64, branch_cap: u64) needs { std.sys.Fs } fails { Error } {
+    bk_leaf_finish(mut cur, count, top)
+    let leaf_id = bk_claim(mut p, mut space)?
+    overwrite_usable(mut p, leaf_id, cur.view_range(0, u))?
+    b.bk_div.clear()
+    put_varint(mut b.bk_div, last.to_u64())
+    bk_add(mut b.levels[0], .TableBranch, b.bk_div.view_of(), .Some(leaf_id), .Some(last))?
+    if b.levels[0].used > 2 * branch_cap {
+        b.bk_phase = .Flush
+        let step = bk_step(mut b)?
+        bk_drain(mut p, mut b, mut space, step)?
+    }
+}
+
+/// Stream one committed rowid-table tree (root >= 2) directly into packed
+/// `TableLeaf` pages, copying local cells once without `Neighborhood` staging
+/// or re-encoding, and reusing `Builder` only for the `TableBranch` levels.
+priv fn bk_rebuild_table(mut p: Pager, spec: TreeSpec, mut space: BkSpace, mut win: BkWin) -> u64 needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let size = g.size
+    let u = g.usable
+    let max_local = u - 35
+    let branch_cap = node_capacity(.TableBranch, u, .Child)?
+    let old = space.old
+    let root = bk_claim(mut p, mut space)?
+    let b = builder(root, .Table, g)
+    b.kind = .TableBranch
+    let cur = std.bytes.Bytes.zeroed(u)
+    let cur_count = 0u64
+    let cur_top = u
+    let cur_last = 0i64
+    let emitted = 0u64
+    let has_prev = false
+    let prev_rowid = 0i64
+    let row = std.bytes.Bytes.new()
+    let ov_buf = std.bytes.Bytes.new()
+    let stack: Vec<BkBranch> = []
+    let visited = 0u64
+    let next_pg: Option<PageId> = .Some(spec.root)
+    loop {
+        if next_pg is .Some(pg_id) {
+            next_pg = .None
+            if visited >= old { fail Error.Corrupt }
+            visited += 1
+            let loc = bk_win_fetch(mut p, pg_id, mut win)?
+            let n = {
+                let page: [u8] = match loc {
+                    .Pool(tk) => slot_bytes(p.pool, tk.slot)
+                    .Win(off) => win.buf.view_range(off, off + size)
+                }
+                tr_head(page, pg_id, g, spec)?
+            }
+            if n.kind is .TableBranch {
+                let .Some(right) = n.right else { fail Error.Corrupt }
+                if stack.len() >= BK_MAX_DEPTH { fail Error.Corrupt }
+                stack.push(BkBranch {
+                    page: pg_id.raw, next: 0, count: n.count,
+                    first: n.first, content: n.content, right: right.raw,
+                })
+                continue
+            }
+            if !(n.kind is .TableLeaf) { fail Error.Corrupt }
+            let slot = 0u32
+            let first = n.first.to_u64()
+            let content = n.content.to_u64()
+            let ncount = n.count
+            let leaf_loc = loc
+            while slot < ncount {
+                let step: BkLeafStep = {
+                    let raw_page: [u8] = match leaf_loc {
+                        .Pool(tk) => slot_bytes(p.pool, tk.slot)
+                        .Win(off) => win.buf.view_range(off, off + size)
+                    }
+                    let page = raw_page[0..u]
+                    let out: BkLeafStep = .Done
+                    while slot < ncount {
+                        let ptr = first + 2 * slot.to_u64()
+                        let off = (page[ptr].to_u64() << 8) | page[ptr + 1].to_u64()
+                        if off < content || off >= u { fail Error.Corrupt }
+                        let (total, at) = varint(page, off)?
+                        if total == 0 || total > 2_147_483_647 { fail Error.Corrupt }
+                        let (key_u, body) = varint(page, at)?
+                        let rowid = key_u.to_i64()
+                        if has_prev && rowid <= prev_rowid { fail Error.Corrupt }
+                        if total <= max_local {
+                            if total > u - body { fail Error.Corrupt }
+                            let raw_len = (body + total) - off
+                            let cell_sz = if raw_len < 4 { 4u64 } else { raw_len }
+                            if 8 + (cur_count + 1) * 2 + cell_sz > cur_top {
+                                if cur_count == 0 { fail Error.Corrupt }
+                                out = .Flush
+                                break
+                            }
+                            cur_top -= cell_sz
+                            bk_leaf_put(mut cur, cur_count, cur_top, page, off, raw_len, cell_sz)
+                            cur_count += 1
+                            cur_last = rowid
+                            has_prev = true
+                            prev_rowid = rowid
+                            slot += 1
+                        } else {
+                            let local = local_payload_size(.Table, total, u)
+                            if local >= total || local + 4 > u - body { fail Error.Corrupt }
+                            let first_ov = node_page_ref(g, pg_id, be32(page, body + local)?)?
+                            out = .Overflow(rowid, body, total, first_ov.raw)
+                            break
+                        }
+                    }
+                    out
+                }
+                match step {
+                    .Done => break
+                    .Flush => {
+                        bk_emit_leaf(mut p, mut space, mut b, mut cur, u, cur_count, cur_top, cur_last, branch_cap)?
+                        emitted += 1
+                        cur_count = 0
+                        cur_top = u
+                        if leaf_loc is .Pool { leaf_loc = bk_win_fetch(mut p, pg_id, mut win)? }
+                    }
+                    .Overflow(rowid, body, total, first_ov) => {
+                        let local = local_payload_size(.Table, total, u)
+                        let data = Payload {
+                            page: pg_id, off: body.to_u32(), total, local: local.to_u32(),
+                            first: .Some(PageId { raw: first_ov }),
+                        }
+                        load_payload(mut p, .Committed, data, mut row)?
+                        let cap = u - 4
+                        let tail = row.len() - local
+                        let need = (tail + cap - 1) / cap
+                        let first_new = bk_claim(mut p, mut space)?
+                        let ov_cur = first_new
+                        for i in 0..need {
+                            let from = local + i * cap
+                            let take = std.num.min(cap, row.len() - from)
+                            let ov_next: Option<PageId> = if i + 1 < need { .Some(bk_claim(mut p, mut space)?) } else { .None }
+                            let link: u32 = match ov_next { .Some(nx) => nx.raw, .None => 0 }
+                            ov_buf.clear()
+                            ov_buf.resize(u, 0)
+                            ov_buf.put_u32_be(0, link)
+                            ov_buf.copy_from_slice(4, row.view_of(), from, take)
+                            overwrite_usable(mut p, ov_cur, ov_buf.view_of())?
+                            if ov_next is .Some(nx) { ov_cur = nx }
+                        }
+                        cell_body(.TableLeaf, .Some(rowid), row.view_of(), .Some(first_new), u, mut ov_buf)?
+                        if row.cap() > 65_536 { row = std.bytes.Bytes.new() }
+                        let raw_len = ov_buf.len()
+                        let cell_sz = if raw_len < 4 { 4u64 } else { raw_len }
+                        if cur_count > 0 && 8 + (cur_count + 1) * 2 + cell_sz > cur_top {
+                            bk_emit_leaf(mut p, mut space, mut b, mut cur, u, cur_count, cur_top, cur_last, branch_cap)?
+                            emitted += 1
+                            cur_count = 0
+                            cur_top = u
+                        }
+                        if 8 + (cur_count + 1) * 2 + cell_sz > cur_top { fail Error.Corrupt }
+                        cur_top -= cell_sz
+                        bk_leaf_put(mut cur, cur_count, cur_top, ov_buf.view_of(), 0, raw_len, cell_sz)
+                        cur_count += 1
+                        cur_last = rowid
+                        has_prev = true
+                        prev_rowid = rowid
+                        slot += 1
+                        if leaf_loc is .Pool && slot < ncount { leaf_loc = bk_win_fetch(mut p, pg_id, mut win)? }
+                    }
+                }
+            }
+        }
+        if stack.len() == 0 { break }
+        let top_i = stack.len() - 1
+        let f = stack[top_i]
+        if f.next < f.count {
+            let b_id = PageId { raw: f.page }
+            let loc = bk_win_fetch(mut p, b_id, mut win)?
+            let child = {
+                let page: [u8] = match loc {
+                    .Pool(tk) => slot_bytes(p.pool, tk.slot)
+                    .Win(off) => win.buf.view_range(off, off + size)
+                }
+                let ptr = f.first.to_u64() + 2 * f.next.to_u64()
+                let off = (page[ptr].to_u64() << 8) | page[ptr + 1].to_u64()
+                if off < f.content.to_u64() || off + 4 > u { fail Error.Corrupt }
+                let cid = node_page_ref(g, b_id, be32(page, off)?)?
+                page_id(g, cid.raw.to_u64(), old)?
+            }
+            stack[top_i].next += 1
+            next_pg = .Some(child)
+        } else {
+            let right_id = page_id(g, f.right.to_u64(), old)?
+            let _ = (try stack.pop()).ok()
+            next_pg = .Some(right_id)
+        }
+    }
+    if emitted == 0 {
+        bk_leaf_finish(mut cur, cur_count, cur_top)
+        overwrite_usable(mut p, root, cur.view_range(0, u))?
+        return root.raw.to_u64()
+    }
+    if cur_count == 0 { fail Error.Corrupt }
+    bk_leaf_finish(mut cur, cur_count, cur_top)
+    let last_id = bk_claim(mut p, mut space)?
+    overwrite_usable(mut p, last_id, cur.view_range(0, u))?
+    b.levels[0].left.right = .Some(last_id)
+    let done = feed(mut b, .Finish)?
+    bk_drain(mut p, mut b, mut space, done)?
+    root.raw.to_u64()
+}
+
+/// Stream one committed tree into a fresh root at the frontier.
+priv fn bk_rebuild(mut p: Pager, spec: TreeSpec, mut space: BkSpace) -> u64 needs { std.sys.Fs } fails { Error } {
+    let root = bk_claim(mut p, mut space)?
+    let src = BkSource { cursor: open_cursor(p, spec, .Committed, .Asc), snap: p.snap.id, started: false, rowid: 0, leaf: .None, ticket: .None, slot: 0, key: std.bytes.Bytes.new() }
+    let d = decode_new()
+    let row = std.bytes.Bytes.new()
+    let b = builder(root, bk_payload_kind(spec), p.pool.geometry)
+    let demand: Demand = .More
+    loop {
+        demand = match demand {
+            .More => match bk_pull(mut p, spec, mut src, mut d, mut row)? {
+                .Some(r) => bk_feed_row(mut b, p, src, d, row, r)?
+                .None => feed(mut b, .Finish)?
+            }
+            .Allocate(_) => feed(mut b, .Address(bk_claim(mut p, mut space)?))?
+            .Emit(id) => {
+                overwrite_usable(mut p, id, pending_page(b))?
+                feed(mut b, .Written)?
+            }
+            .Done => return root.raw.to_u64()
+        }
+    }
+}
+
+/// The sqlite_schema rows (rowid, values) of the committed catalog: bounded
+/// by the schema itself.
+priv fn bk_schema_rows(mut p: Pager, spec: TreeSpec, mut ids: Vec<i64>, mut rows: Vec<Vec<OwnedVal>>) needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Committed, .Asc)
+    let d = decode_new()
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(pos) {
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, .Committed, data, mut d.bytes)?
+        ids.push(place_rowid(mut p, spec, c, pos)?)
+        rec_fill(d.bytes.view_of(), 5, mut d.left)?
+        let vals: Vec<OwnedVal> = []
+        for i in 0..5u64 {
+            let bytes = d.bytes.view_of()
+            let v: OwnedVal = match rec_val(bytes, d.left, i)? {
+                .Null => OwnedVal.Null
+                .Int(x) => OwnedVal.Int(x)
+                .Real(x) => OwnedVal.Real(x)
+                .Text { off, len } => OwnedVal.Text(bytes[off.to_u64()..off.to_u64() + len.to_u64()].to_vec())
+                .Blob { off, len } => OwnedVal.Blob(bytes[off.to_u64()..off.to_u64() + len.to_u64()].to_vec())
+                _ => fail Error.Corrupt
+            }
+            vals.push(v)
+        }
+        rows.push(vals)
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+}
+
+/// The relocated rootpage of a schema row: every positive root must be one of
+/// the catalog's trees.
+priv fn bk_relocate(old: i64, cat: Catalog, roots: [u64]) -> i64 fails { Error } {
+    if old == 0 { return 0 }
+    if old < 0 { fail Error.Corrupt }
+    for ti in 1..cat.trees.len() {
+        if cat.trees[ti].root.raw.to_u64() == old.to_u64() { return roots[ti].to_i64() }
+    }
+    fail Error.Unsupported
+}
+
+priv fn bk_compact(mut p: Pager, cat: Catalog, settings: Settings) needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<i64> = []
+    let rows: Vec<Vec<OwnedVal>> = []
+    bk_schema_rows(mut p, cat.trees[0], mut ids, mut rows)?
+    begin(mut p, .Explicit)?
+    // A virtual (never written) database gets its real page 1 first.
+    materialize_first(mut p)?
+    let old = page_count(p)
+    let space = BkSpace { next: 2, old, high: 1 }
+    let win = bk_win_new(p, old)
+    errdefer { p.io.batch = std.bytes.Bytes.new() }
+    let roots: Vec<u64> = [1]
+    for ti in 1..cat.trees.len() {
+        let spec = cat.trees[ti]
+        let next_root = if node_table_tree(spec.kind) && spec.root.raw >= 2 {
+            bk_rebuild_table(mut p, spec, mut space, mut win)?
+        } else {
+            bk_rebuild(mut p, spec, mut space)?
+        }
+        roots.push(next_root)
+    }
+    let b = builder(pg_of(1)?, .Table, p.pool.geometry)
+    let row = std.bytes.Bytes.new()
+    let j = 0u64
+    let input: Feed = .Finish
+    loop {
+        if j < rows.len() && input is .Finish {
+            match rows[j][3] {
+                .Int(old) => { rows[j][3] = OwnedVal.Int(bk_relocate(old, cat, roots.view_of())?) }
+                .Null => ()
+                _ => fail Error.Corrupt
+            }
+            put_record(rows[j].view_of(), ids[j], [], mut row)?
+            input = .Cell(ids[j], row.view_of())
+            j += 1
+        }
+        match feed(mut b, input)? {
+            .More => input = .Finish
+            .Allocate(_) => input = .Address(bk_claim(mut p, mut space)?)
+            .Emit(id) => {
+                overwrite_usable(mut p, id, pending_page(b))?
+                input = .Written
+            }
+            .Done => break
+        }
+    }
+    set_extent(mut p, space.high)?
+    let h = header(p)
+    h.freelist_trunk = 0
+    h.freelist_pages = 0
+    h.schema_cookie = h.schema_cookie.wrapping_add(1)
+    edit_header(mut p, h)?
+    if win.enabled {
+        let q = UJ_SECTOR_BYTES / p.pool.geometry.size
+        let aligned = ((space.high + q - 1) / q) * q
+        bk_warm_main(mut p, std.num.min(old, aligned), mut win.buf)?
+        win.buf.clear()
+        if !(p.snap.base is .Wal) && p.lease.scope is .Named && p.io.batch.cap() < win.buf.cap() {
+            p.io.batch = move win.buf
+        }
+    }
+    let quiet = settings
+    quiet.threshold = 0
+    match seal(mut p)? {
+        .Some(batch) => publish(mut p, move batch, quiet)?
+        .None => fail Error.Corrupt
+    }
+    p.io.batch = std.bytes.Bytes.new()
+    if p.snap.base is .Wal {
+        // The compacted database is already durably published; a contended or
+        // failed post-commit checkpoint must never turn VACUUM into an error.
+        let _ = try { let _ = checkpoint(mut p, .Truncate)?; true } catch { e => { let _ = e; false } }
+    }
+}
+
+priv fn pg_of(n: u32) -> PageId fails { Error } {
+    if n == 0 { fail Error.Corrupt }
+    PageId { raw: n }
+}
+
+/// VACUUM MAIN, exclusive and outside a transaction: rebuild every tree from
+/// Committed into a fresh compact address space (lock page skipped), Overwrite
+/// for each emitted page, relocate roots with their catalog rows, empty the
+/// freelist, bump the schema cookie once, publish, and in WAL mode
+/// checkpoint(.Truncate) once. Rollback mode never checkpoints.
+priv fn compact_main(mut p: Pager, cat: Catalog, settings: Settings, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let _ = tmp
+    let _ = work.affected
+    let can_write = p.lease.access is .Exclusive || (p.lease.access is .SharedWriter && p.tx_write_lock)
+    if in_transaction(p) || !(p.phase is .Snapshot) || !can_write { fail Error.Transaction }
+    if cat.trees.len() == 0 || !(cat.trees[0].kind is .Schema) || cat.trees[0].root.raw != 1 { fail Error.Corrupt }
+    // Catalog ids are valid only at the epoch they were read.
+    if cat.epoch != p.schema_epoch { fail Error.Corrupt }
+    check_lease(p)?
+    let ran = try bk_compact(mut p, cat, settings)
+    match ran {
+        .Ok(_) => ()
+        .Err(e) => {
+            if in_transaction(p) && !(p.phase is .Poisoned) { let _ = (try abort(mut p)).ok() }
+            fail e
+        }
+    }
+}

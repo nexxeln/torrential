@@ -1,0 +1,404 @@
+namespace bsqlite
+
+/// No descriptor that can reach the caller enters the query engine. A batch
+/// owns its TSV until the last statement and snapshot check both succeed.
+struct Output {
+    destination: Destination = .Tsv,
+    cells: Vec<OwnedVal> = [],
+    returning: Spool = spool_new(),
+    buf: std.bytes.Bytes,
+    scratch: str = "",
+    spill: Option<Spill> = .None,
+    // File offset corresponding to buf[0]. The buffer contains:
+    // [0..sent) already on disk, [sent..sealed) ready to write,
+    // [sealed..len) the growing block.
+    spilled: u64 = 0,
+    sent: u64 = 0,
+    sealed: u64 = 0,
+    last_size: u64 = 0,
+    repeats: Vec<RepeatSpan> = [],
+}
+
+@derive(Copy)
+struct Spill {
+    reader: i32,
+    writer: i32,
+}
+
+/// Compare adjacent blocks at the same granularity as the first spill.
+priv const FLUSH_AT: u64 = 65_536
+
+/// Coalesce distinct blocks for disk I/O. Replay reuses this same allocation.
+priv const SPILL_BATCH: u64 = 16 * FLUSH_AT
+
+fn Output.memory() -> Output {
+    Output { buf: std.bytes.Bytes.new() }
+}
+
+/// A script's answer: memory until it passes FLUSH_AT, then an unlinked file under
+/// `scratch` (`""`: memory only, bounded by MAX_RETAINED). Nothing touches `scratch`
+/// before the first spill.
+fn Output.staged(scratch: str) -> Output {
+    Output { buf: std.bytes.Bytes.with_capacity(4096), scratch: scratch.clone() }
+}
+
+// CreateNew is write-only. Open a verified sibling for playback, then
+// unlink before writing any result. A crash cannot leave query data behind.
+fn Spill.open(dir: str) -> Spill needs { std.sys.Fs } fails { Error } {
+    let (pid, seed) = std.sys.Fs.temp_seed("bsqlite")
+    for i in 0..64 {
+        let name = std.os.temp_name(dir, "bsqlite", pid, seed.wrapping_add(i))
+        let w = try {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 384)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists { continue }
+                fail Error.Io
+            }
+        }
+        errdefer std.sys.close_quiet(move w)
+        let created = try {
+            verify_locked_path(name, w)?
+        } catch {
+            e => {
+                let made = try { std.sys.Fs.stat_fd(w)? } catch { _ => fail e }
+                cleanup_created_file(name, .Some(made))
+                fail e
+            }
+        }
+        let r = try { std.sys.Fs.open(name, .Read)? } catch {
+            _ => {
+                cleanup_created_file(name, .Some(created))
+                fail Error.Io
+            }
+        }
+        errdefer std.sys.close_quiet(move r)
+        let reader = try {
+            verify_locked_path(name, r)?
+        } catch {
+            e => {
+                cleanup_created_file(name, .Some(created))
+                fail e
+            }
+        }
+        if !same_regular_file(created, reader) {
+            cleanup_created_file(name, .Some(created))
+            fail Error.Io
+        }
+        try { std.sys.Fs.remove(name)? } catch { e => fail Error.Io }
+        return Spill { reader: std.os.into_raw(move r), writer: std.os.into_raw(move w) }
+    }
+    fail Error.Io
+}
+
+/// Close a private spill once; clearing the slot makes a sibling release a no-op.
+fn Output.release(mut out: Output) needs { std.sys.Fs } {
+    let .Some(file) = out.spill else { return }
+    out.spill = .None
+    std.sys.close_quiet(std.os.from_raw(file.writer))
+    std.sys.close_quiet(std.os.from_raw(file.reader))
+}
+
+priv fn write_sink(sink: i32, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(sink)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { std.sys.Fs.write_all(fd, bytes)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .BrokenPipe { fail Error.BrokenPipe }
+            fail Error.Io
+        }
+    }
+}
+
+// Repeat spans refer to offsets in the private spill stream. Only adjacent,
+// exactly equal blocks qualify. Bound the directory independently of stream
+// length: once full, subsequent distinct runs just spill as usual.
+@derive(Copy)
+priv struct RepeatSpan {
+    priv start: u64,
+    priv len: u64,
+    priv extra: u64,
+}
+
+/// One step of a spill replay: the bytes read at this stream offset and how
+/// many times they recur adjacently, so a repeat span stands for its copies.
+@derive(Copy)
+priv struct ReplayStep { priv len: u64, priv copies: u64 }
+
+@inline
+fn Output.block_size(out: Output) -> u64 { out.buf.len() - out.sealed }
+
+/// The only statement of how a spill stream is walked: consecutive equal
+/// blocks collapse into one read with more copies.
+priv fn Output.replay_step(out: Output, size: u64, at: u64, k: u64) -> ReplayStep {
+    let n = std.num.min(size - at, SPILL_BATCH)
+    if k < out.repeats.len() {
+        let r = out.repeats[k]
+        if r.start == at { return ReplayStep { len: r.len, copies: 1 + r.extra } }
+        return ReplayStep { len: std.num.min(n, r.start - at), copies: 1 }
+    }
+    ReplayStep { len: n, copies: 1 }
+}
+
+/// Surface scratch failures before a later statement can commit. Keep
+/// the bytes in place so adjacent blocks still compare across statements.
+fn Output.flush_ready(mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if out.sent == out.sealed { return }
+    let .Some(file) = out.spill else { fail Error.Io }
+    write_sink(file.writer, out.buf.view_range(out.sent, out.sealed))?
+    out.sent = out.sealed
+}
+
+priv fn Output.drain(mut out: Output) needs { std.sys.Fs } fails { Error } {
+    out.flush_ready()?
+    out.spilled += out.sealed
+    out.buf.consume(out.sealed)
+    out.sent = 0
+    out.sealed = 0
+    out.last_size = 0
+}
+
+priv fn Output.seal_block(mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let n = out.block_size()
+    if n == 0 { return }
+    let end = out.sealed
+    if n == out.last_size && out.buf.view_range(end, end + n).eq(out.buf.view_range(end - n, end)) {
+        let start = out.spilled + end - n
+        let k = out.repeats.len()
+        if k > 0 && out.repeats[k - 1].start == start {
+            out.repeats[k - 1].extra = out.repeats[k - 1].extra + 1
+            out.buf.truncate(end)
+            return
+        }
+        if k < 128 {
+            out.repeats.push(RepeatSpan { start, len: n, extra: 1 })
+            out.buf.truncate(end)
+            return
+        }
+    }
+    // Retire only the prefix before this block, so the next block
+    // always has its predecessor in the same allocation.
+    if out.buf.len() > SPILL_BATCH - FLUSH_AT { out.drain()? }
+    out.last_size = n
+    out.sealed = out.buf.len()
+}
+
+priv fn Output.open_spill(mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if out.spill is .Some { return }
+    out.spill = .Some(Spill.open(out.scratch)?)
+    if out.buf.len() < SPILL_BATCH { out.buf.reserve(SPILL_BATCH - out.buf.len()) }
+}
+
+fn Output.ensure_room(mut out: Output, len: u64) needs { std.sys.Fs } fails { Error } {
+    if out.block_size() + len <= FLUSH_AT { return }
+    if out.scratch.len() == 0 {
+        if out.buf.len() + len > MAX_RETAINED { fail Error.ResourceLimit }
+        return
+    }
+    out.open_spill()?
+    out.seal_block()?
+}
+
+// A number's formatters append straight into `out.buf` (at most 32 bytes). Settle it
+// afterwards against its exact length: a number that ends within FLUSH_AT stays in place,
+// so an answer of at most FLUSH_AT bytes never spills. One that crosses the boundary is
+// lifted out and re-appended through `put_bytes`, which seals the block first. The
+// memory-only path charges actual bytes.
+@inline
+fn Output.settle_number(mut out: Output, start: u64) needs { std.sys.Fs } fails { Error } {
+    if out.destination is .Discard { out.buf.truncate(start); return }
+    if out.block_size() <= FLUSH_AT || out.scratch.len() == 0 { return }
+    let digits = std.bytes.Bytes.with_capacity(32)
+    digits.push_bytes(out.buf.view_range(start, out.buf.len()))
+    out.buf.truncate(start)
+    put_bytes(mut out, digits.view_of())?
+}
+
+priv fn put_bytes(mut out: Output, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    if out.destination is .Discard { return }
+    out.ensure_room(bytes.len())?
+    if bytes.len() >= FLUSH_AT && out.spill is .Some(file) {
+        out.drain()?
+        write_sink(file.writer, bytes)?
+        out.spilled += bytes.len()
+    } else {
+        out.buf.push_bytes(bytes)
+    }
+}
+
+/// Append a staged statement's logical bytes in order, expanding any
+/// repeated spill blocks, then release the source's scratch descriptors.
+priv fn append_from(mut dst: Output, mut src: Output) needs { std.sys.Fs } fails { Error } {
+    defer src.release()
+    if src.spill is .None {
+        if src.buf.len() > 0 { put_bytes(mut dst, src.buf.view_of())? }
+        return
+    }
+    src.drain()?
+    let .Some(file) = src.spill else { fail Error.Corrupt }
+    let reader = std.os.from_raw(file.reader)
+    defer { let _ = std.os.into_raw(move reader) }
+    let size = src.spilled
+    let at: u64 = 0
+    let k: u64 = 0
+    let block = std.bytes.Bytes.new()
+    while at < size {
+        let step = src.replay_step(size, at, k)
+        read_exact(reader, at, step.len, mut block)?
+        for _ in 0..step.copies { put_bytes(mut dst, block.view_of())? }
+        if step.copies > 1 { k += 1 }
+        at += step.len
+    }
+    if src.buf.len() > 0 { put_bytes(mut dst, src.buf.view_of())? }
+}
+
+/// Logical bytes a staged statement will append: its spilled stream with
+/// every adjacent repeat expanded, plus the unsealed tail still in memory.
+priv fn staged_bytes(src: Output) -> u64 {
+    let total: u64 = src.spilled
+    for r in src.repeats { total += r.len * r.extra }
+    total + src.buf.len()
+}
+
+/// Prove, before the statement commits, that `append_from` cannot refuse.
+/// A memory `Output` fails here while the statement still owns its mark, so
+/// no row persists and no byte reaches the caller. A spilled one opens its
+/// private file now, so no spill-open failure lands after commit either.
+priv fn reserve_append(mut dst: Output, src: Output) needs { std.sys.Fs } fails { Error } {
+    let staged = staged_bytes(src)
+    if staged == 0 { return }
+    if dst.scratch.len() == 0 {
+        let room: u64 = MAX_RETAINED - std.num.min(dst.buf.len(), MAX_RETAINED)
+        if staged > room { fail Error.ResourceLimit }
+        return
+    }
+    if dst.spill is .Some { return }
+    let over_flush: bool = src.spill is .Some || dst.buf.len() > FLUSH_AT || staged > FLUSH_AT - dst.buf.len()
+    if over_flush { dst.open_spill()? }
+}
+
+priv fn put_byte(mut out: Output, b: u8) needs { std.sys.Fs } fails { Error } {
+    if out.destination is .Discard { return }
+    if out.block_size() >= FLUSH_AT { out.ensure_room(1)? }
+    out.buf.push_byte(b)
+}
+
+/// Expand an exact repeat by doubling `out.buf` only up to the replay buffer's limit,
+/// so a long run costs one write per batch, not per block. Answers how many copies one
+/// write carries and the block length.
+priv fn Output.prepare_run(mut out: Output, copies: u64) -> (u64, u64) {
+    let n = out.buf.len()
+    if copies == 1 { return (1, n) }
+    let run = std.num.min(copies, SPILL_BATCH / n)
+    let bytes = run * n
+    out.buf.resize(bytes, 0)
+    let filled = n
+    while filled < bytes {
+        let take = std.num.min(filled, bytes - filled)
+        out.buf.copy_within(filled, 0, take)
+        filled += take
+    }
+    (run, n)
+}
+
+priv fn Output.write_run(mut out: Output, fd: i32, copies: u64) needs { std.sys.Fs } fails { Error } {
+    let (run, n) = out.prepare_run(copies)
+    let left = copies
+    while left > 0 {
+        let take = std.num.min(left, run)
+        write_sink(fd, out.buf.view_range(0, take * n))?
+        left -= take
+    }
+}
+
+priv fn Output.write_run_stdio(mut out: Output, copies: u64) needs { std.sys.Stdio } fails { Error } {
+    let (run, n) = out.prepare_run(copies)
+    let left = copies
+    while left > 0 {
+        let take = std.num.min(left, run)
+        write_stdio(out.buf.view_range(0, take * n))?
+        left -= take
+    }
+}
+
+/// Standard output as a sink: a hung-up reader is `BrokenPipe`, any other failure `Io`.
+priv fn write_stdio(bytes: [u8]) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(bytes)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .BrokenPipe { fail Error.BrokenPipe }
+            fail Error.Io
+        }
+    }
+}
+
+/// Where playback stands in a sealed spill stream: its size, the next offset, and the
+/// next repeat span.
+@derive(Copy)
+priv struct SpillCursor { priv size: u64, priv at: u64 = 0, priv k: u64 = 0 }
+
+/// Prepare a spilled answer for playback. Drain while the spill still owns both ends (a
+/// failure there leaves them to `release`), keep just the unsealed tail (at most FLUSH_AT
+/// bytes), then surface a delayed close failure and reject a short spill before the first
+/// byte escapes. From here on the caller owns `file.reader`; a failure here closes it.
+priv fn Output.seal_spill(mut out: Output, file: Spill) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    out.drain()?
+    let tail = std.bytes.Bytes.with_capacity(out.buf.len())
+    tail.push_bytes(out.buf.view_of())
+    out.spill = .None
+    errdefer std.sys.close_quiet(std.os.from_raw(file.reader))
+    try { std.sys.Fs.close(std.os.from_raw(file.writer))? } catch { e => fail Error.Io }
+    let reader = std.os.from_raw(file.reader)
+    defer { let _ = std.os.into_raw(move reader) }
+    let st = try { std.sys.Fs.stat_fd(reader)? } catch { e => fail Error.Io }
+    if !(st.kind is .File) || st.len != out.spilled { fail Error.Io }
+    tail
+}
+
+/// Read the next run of a sealed spill into `out.buf`: how many adjacent copies to write,
+/// `0` once the stream is done. The one playback walk both `publish` forms share.
+priv fn Output.next_run(mut out: Output, reader: std.os.Fd, mut cur: SpillCursor) -> u64 needs { std.sys.Fs } fails { Error } {
+    if cur.at >= cur.size { return 0 }
+    let step = out.replay_step(cur.size, cur.at, cur.k)
+    read_exact(reader, cur.at, step.len, mut out.buf)?
+    if step.copies > 1 { cur.k += 1 }
+    cur.at += step.len
+    step.copies
+}
+
+/// The sole hand-off to a borrowed descriptor. Keep the pager pinned
+/// through playback. Nothing after this point can fail SQL execution.
+fn Output.publish(mut out: Output, fd: i32) needs { std.sys.Fs } fails { Error } {
+    if out.spill is .Some(file) {
+        let tail = out.seal_spill(file)?
+        let reader = std.os.from_raw(file.reader)
+        defer std.sys.close_quiet(move reader)
+        let cur = SpillCursor { size: out.spilled }
+        let copies = out.next_run(reader, mut cur)?
+        while copies > 0 {
+            out.write_run(fd, copies)?
+            copies = out.next_run(reader, mut cur)?
+        }
+        if tail.len() > 0 { write_sink(fd, tail.view_of())? }
+        return
+    }
+    if out.buf.len() > 0 { write_sink(fd, out.buf.view_of())? }
+}
+
+/// `publish` to standard output instead of a borrowed descriptor, with the same playback.
+/// An answer that never spilled goes from memory to `std.sys.Stdio` with no disk write.
+fn Output.publish_stdio(mut out: Output) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if out.spill is .Some(file) {
+        let tail = out.seal_spill(file)?
+        let reader = std.os.from_raw(file.reader)
+        defer std.sys.close_quiet(move reader)
+        let cur = SpillCursor { size: out.spilled }
+        let copies = out.next_run(reader, mut cur)?
+        while copies > 0 {
+            out.write_run_stdio(copies)?
+            copies = out.next_run(reader, mut cur)?
+        }
+        if tail.len() > 0 { write_stdio(tail.view_of())? }
+        return
+    }
+    if out.buf.len() > 0 { write_stdio(out.buf.view_of())? }
+}

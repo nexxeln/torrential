@@ -1,0 +1,596 @@
+namespace bsqlite;
+
+// Leaf: adoption, generation and frame batches, checkpoint and mode
+// transitions. Every operation below is a locked contract; see HOLES.json.
+//
+// The log is never materialized: this leaf reads the payload it installs and
+// the frame headers it must validate, and appends whole strides at the
+// committed frontier only. Both paths reach the disk through the pager's
+// locked seam (fd_io / write_exact / read_slot / slot_len) and the spine's
+// stable / sync_parent, so no descriptor is re-derived here.
+
+@derive(Copy, Eq)
+priv enum LogUse { Append, Keep, Retire }
+@derive(Copy)
+priv struct CheckpointResult { pub log: i64, pub installed: i64 }
+
+/// Whole strides staged per WAL write: bounded, independent of the batch.
+priv const WW_BATCH_FRAMES: u64 = 64
+/// Salt mixer for a generation with no known prior header. A deterministic
+/// seed is allowed because the truncation barrier, not the salt, is what makes
+/// a repeated generation safe.
+priv const WW_SALT_MIX: u64 = 0x9E37_79B9_7F4A_7C15
+
+// ---- coordinates, names and byte spans -------------------------------------
+
+priv fn ww_log(p: Pager) -> WalState fails { Error } {
+    let .Wal(log) = p.snap.base else { fail Error.Corrupt }
+    log
+}
+
+priv fn ww_wal_path(p: Pager) -> str { "${p.files.path}-wal" }
+
+priv fn ww_mix(seed: u64) -> u32 {
+    ((seed ^ (seed >> 32)).wrapping_mul(WW_SALT_MIX) & 0xffff_ffff).to_u32()
+}
+
+/// The physical end of the committed prefix: one header plus whole strides.
+priv fn ww_committed_end(log: WalState) -> u64 fails { Error } {
+    if log.committed.frames == 0 { return WAL_HEADER_LEN }
+    let .Some(gen) = log.generation else { fail Error.Corrupt }
+    let stride = wal_stride(gen.header)?
+    let frames = log.committed.frames.to_u64()
+    if frames > (std.sys.MAX_FILE_LEN - WAL_HEADER_LEN) / stride { fail Error.ResourceLimit }
+    WAL_HEADER_LEN + frames * stride
+}
+
+// ---- the pager's locked descriptor seam ------------------------------------
+
+priv fn ww_write_raw(raw: i32, at: u64, src: [u8]) needs { std.sys.Fs } fails { Error } {
+    if raw < 0 { fail Error.Io }
+    match fd_io(raw, |fd: std.os.Fd| -> Result<(), Error> {
+        try write_exact(fd, at, src)
+    }) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn ww_truncate_fd(fd: std.os.Fd, len: u64) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.truncate(fd, len)? } catch { e => fail Error.Io }
+}
+
+priv fn ww_truncate_raw(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } {
+    if raw < 0 { fail Error.Io }
+    match fd_io(raw, |fd: std.os.Fd| -> Result<(), Error> {
+        try ww_truncate_fd(fd, len)
+    }) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// One durable drain of one descriptor: the spine's sole stability seam.
+priv fn ww_stable(raw: i32) needs { std.sys.Fs } fails { Error } {
+    if raw < 0 { fail Error.Io }
+    match fd_io(raw, |fd: std.os.Fd| -> Result<(), Error> {
+        try stable(fd)
+    }) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn ww_write(p: Pager, at: u64, src: [u8]) needs { std.sys.Fs } fails { Error } {
+    let .Some(wal) = p.files.wal else { fail Error.Io }
+    ww_write_raw(wal.raw, at, src)?
+}
+
+priv fn ww_cut(p: Pager, len: u64) needs { std.sys.Fs } fails { Error } {
+    let .Some(wal) = p.files.wal else { fail Error.Io }
+    ww_truncate_raw(wal.raw, len)?
+}
+
+priv fn ww_stable_main(p: Pager) needs { std.sys.Fs } fails { Error } {
+    let .Some(main) = p.files.main else { fail Error.Io }
+    ww_stable(main.raw)?
+}
+
+priv fn ww_stable_wal(p: Pager) needs { std.sys.Fs } fails { Error } {
+    let .Some(wal) = p.files.wal else { fail Error.Io }
+    ww_stable(wal.raw)?
+}
+
+priv fn ww_ordered(fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.sync(fd, .Ordered)? } catch { e => fail Error.Io }
+}
+
+/// The commit drain. PRAGMA fullfsync defaults to OFF: drains with an ordered
+/// flush (fdatasync on Linux, F_BARRIERFSYNC or fsync fallback on Darwin),
+/// returning false so checkpoints still call ww_stable_wal before writing main.
+/// ON uses ww_stable_wal (fsync on Linux, F_FULLFSYNC on Darwin) and returns true.
+priv fn ww_commit_drain(p: Pager, fullfsync: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if fullfsync {
+        ww_stable_wal(p)?
+        return true
+    }
+    let .Some(wal) = p.files.wal else { fail Error.Io }
+    match fd_io(wal.raw, |fd: std.os.Fd| -> Result<(), Error> {
+        try ww_ordered(fd)
+    }) {
+        .Ok(_) => false
+        .Err(e) => fail e
+    }
+}
+
+priv fn ww_resize_main(p: Pager, len: u64) needs { std.sys.Fs } fails { Error } {
+    let .Some(main) = p.files.main else { fail Error.Io }
+    ww_truncate_raw(main.raw, len)?
+}
+
+// ---- the private frame directory -------------------------------------------
+
+priv fn ww_drop_dir(mut p: Pager, d: Directory) needs { std.sys.Fs } fails { Error } {
+    let gone = d
+    drop_dir(mut p.work, mut gone)?
+}
+
+priv fn ww_drop_map(mut p: Pager, map: PageLookup) needs { std.sys.Fs } fails { Error } {
+    match map {
+        .Indexed(d) => ww_drop_dir(mut p, d)?
+        .Replay(_) => ()
+    }
+}
+
+// ---- adoption --------------------------------------------------------------
+
+/// Take over an inherited log for use: drains and trims per the WAL order table.
+priv fn adopt(mut p: Pager, use_log: LogUse) needs { std.sys.Fs } fails { Error } {
+    let base = ww_log(p)?
+    // An adopted log changes no files here, and every caller checks its lease
+    // before it writes (publish, checkpoint_run, or the checkpoint's own
+    // verify_writer_names); a handoff or retirement proves every name.
+    if (base.handoff is .Inherited && !descriptor_pinned_wal(p)) || use_log is .Retire { check_lease_names(p)? }
+    if base.handoff is .Inherited {
+        // A foreign checkpointer may have left other pages volatile, so main
+        // is drained before an inherited log's commits are built upon. An
+        // empty log has nothing whose order main must precede (stock SQLite).
+        if base.committed.frames != 0 { ww_stable_main(p)? }
+        let end = 0u64
+        if base.committed.frames != 0 { end = ww_committed_end(base)? }
+        if p.files.wal is .Some {
+            let have = slot_len(p.files.wal)?
+            if base.committed.frames != 0 {
+                // Never append at physical EOF by inference: the prefix must cover
+                // every committed stride, and a torn suffix is trimmed to that end.
+                if have < end { fail Error.Truncated }
+                if have > end { ww_cut(p, end)? }
+            }
+            // The prefix is drained even at exact EOF.
+            ww_stable_wal(p)?
+        } else if use_log is .Append {
+            // Bind the missing name before the parent drain. Checkpoints
+            // still drain absence and must never create a log.
+            p.files.wal = .Some(create_exclusive_file(ww_wal_path(p), false)?)
+        }
+        // Drain the parent directory whenever this adoption holds a WAL name
+        // for Append or Keep: stat cannot prove directory-entry durability for
+        // an existing file (such as a 0-byte remnant left after an earlier
+        // sync_parent EIO), and Keep flips handoff to Adopted. Retire unlinks
+        // the file and drains the parent in ww_retire_log.
+        if !(use_log is .Retire) {
+            if p.files.wal is .Some { sync_parent(ww_wal_path(p))? }
+            let adopted = base
+            adopted.handoff = .Adopted
+            // The drain covers the committed prefix on this handle and generation.
+            match adopted.generation {
+                .Some(gen) => { adopted.stable = .Through(gen.id, adopted.committed.frames) }
+                .None => { adopted.stable = .Empty }
+            }
+            p.snap.base = .Wal(adopted)
+        }
+    }
+    if use_log is .Retire { ww_retire_log(mut p)? }
+}
+
+/// Verified unlink of the adopted name and any idle index, then one parent
+/// drain; the log's evidence is gone and the snapshot resumes as an ordinary
+/// main-file base under a private guard (no index outlives WAL mode).
+priv fn ww_retire_log(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    let name = ww_wal_path(p)
+    let index = "${p.files.path}-shm"
+    let held = p.files.wal
+    let shm = p.files.shm
+    if shm is .Some && !(p.lease.guard is .IdleLocked) { fail Error.Busy }
+    // Both names are verified before anything moves; from the first unlink on,
+    // a failure leaves names and slots disagreeing, so the pager is close-only.
+    if held is .Some(wal) { check_name(name, wal)? }
+    if shm is .Some(f) { check_name(index, f)? }
+    errdefer { p.phase = .Poisoned }
+    if held is .Some { try { std.sys.Fs.remove(name)? } catch { e => fail Error.Io } }
+    if shm is .Some { try { std.sys.Fs.remove(index)? } catch { e => fail Error.Io } }
+    if held is .Some || shm is .Some { sync_parent(name)? }
+    close_slot(mut p.files.wal)
+    if shm is .Some {
+        close_slot(mut p.files.shm)
+        p.lease.guard = .Private
+        p.idle_append = .None
+    }
+    p.snap.base = .Main
+    p.snap.main_epoch = tick(mut p.clock)?
+    p.snap.main_bytes = slot_len(p.files.main)?
+}
+
+/// Main changed under this connection: its own backfill, or a peer's that a
+/// retired log projection now exposes. A new main epoch retires every frame
+/// read from main before it.
+priv fn ww_main_moved(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    p.snap.main_bytes = slot_len(p.files.main)?
+    p.snap.main_epoch = tick(mut p.clock)?
+}
+
+/// An idle stock index held under the exclusive lock must not advertise a
+/// stale header once this writer publishes or checkpoints (INTERFACE 1048,
+/// P11): both 48-byte copies are zeroed so stock rebuilds from the log.
+priv fn ww_invalidate_idle(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.lease.guard is .IdleLocked { invalidate_idle(mut p)? }
+}
+
+// ---- generation ------------------------------------------------------------
+
+/// Start or restart a generation: truncation barrier, new header, drain.
+priv fn begin_generation(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    let _ = begin_generation_until(mut p, guard_deadline(p), true)?
+}
+
+priv fn begin_generation_until(mut p: Pager, deadline: u64, drain_header: bool) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let log = ww_log(p)?
+    check_lease(p)?
+    let size = p.pool.geometry.size
+    if !page_size_valid(size) || size > 0xffff_ffff { fail Error.Corrupt }
+    let index: Option<u64> = if p.lease.guard is .IdleLocked {
+        .Some(zero_idle_index(mut p, .None)?)
+    } else {
+        .None
+    }
+    if p.lease.access is .SharedWriter {
+        acquire_shm_lock_until(mut p, GUARD_WAL_READ_LOCK + 1, GUARD_SHM_READERS - 1, deadline)?
+        defer release_shm_lock(mut p, GUARD_WAL_READ_LOCK + 1, GUARD_SHM_READERS - 1)
+        reset_index_for_generation(mut p)?
+        validate_shm_frontier(mut p, 0, 0, 0)?
+    }
+    let old = log.generation
+    // Sequence and first salt wrap from a known header; a fresh log seeds them,
+    // and a missing prior log seeds the first generation too.
+    let big = match old {
+        .Some(gen) => gen.header.big_endian
+        .None => false
+    }
+    let seq = match old {
+        .Some(gen) => gen.header.checkpoint_seq.wrapping_add(1)
+        .None => 1u32
+    }
+    let (_, seed) = std.sys.Fs.temp_seed("bsqlite-wal")
+    let salt1 = match old {
+        .Some(gen) => gen.header.salt1.wrapping_add(1)
+        .None => ww_mix(seed ^ 0x2545_f491)
+    }
+    let salt2 = ww_mix(seed.wrapping_add(seq.to_u64()).wrapping_add(0x5bd1_e995))
+    let magic = if big { WAL_MAGIC_BIG } else { WAL_MAGIC_NATIVE }
+    let raw = std.bytes.Bytes.zeroed(WAL_HEADER_LEN)
+    raw.put_u32_le(0, magic.swap_bytes())
+    raw.put_u32_le(4, WAL_VERSION.swap_bytes())
+    raw.put_u32_le(8, size.to_u32().swap_bytes())
+    raw.put_u32_le(12, seq.swap_bytes())
+    raw.put_u32_le(16, salt1.swap_bytes())
+    raw.put_u32_le(20, salt2.swap_bytes())
+    let sums = wal_cksum(raw.view_range(0, 24), 0, 0, big)
+    raw.put_u32_le(24, sums.0.swap_bytes())
+    raw.put_u32_le(28, sums.1.swap_bytes())
+    let hdr = WalHeader {
+        page_size: size, checkpoint_seq: seq, salt1, salt2,
+        cksum1: sums.0, cksum2: sums.1, big_endian: big,
+    }
+    let created_wal = false
+    let need_parent_sync = false
+    if p.files.wal is .None {
+        p.files.wal = .Some(create_exclusive_file(ww_wal_path(p), false)?)
+        created_wal = true
+        need_parent_sync = true
+    } else if log.handoff is .Inherited {
+        need_parent_sync = true
+    }
+    if need_parent_sync && !drain_header {
+        if (try sync_parent(ww_wal_path(p))) is .Err(e) { ww_revert_created_wal(mut p, log, created_wal); fail e }
+    }
+    let wrote = try {
+        // Only the adopted handle proves a stable zero: either an exclusive
+        // creation (verified empty by create_exclusive_file), or a drained
+        // empty inode. Never infer it just from stat.
+        if !created_wal {
+            let have = slot_len(p.files.wal)?
+            if have != 0 {
+                ww_cut(p, 0)?
+                ww_stable_wal(p)?
+            } else if !(log.handoff is .Adopted && log.stable is .Empty) {
+                ww_stable_wal(p)?
+            }
+        }
+        ww_write(p, 0, raw.view_of())?
+        // Drain the header before the parent directory so the new directory
+        // entry and 32-byte header flush in one journal commit while both are
+        // still durable before any frame is written.
+        if drain_header { ww_stable_wal(p)? }
+        if need_parent_sync && drain_header { sync_parent(ww_wal_path(p))? }
+        true
+    }
+    if wrote is .Err(e) { ww_revert_created_wal(mut p, log, created_wal); fail e }
+    ww_drop_map(mut p, log.map)?
+    let next = log
+    next.generation = .Some(Generation { id: tick(mut p.clock)?, header: hdr })
+    next.committed = Frontier { frames: 0, pages: 0, sum: Pair { a: 0, b: 0 } }
+    next.map = .Indexed(empty_directory(.Frames))
+    next.shared = .None
+    next.handoff = .Adopted
+    next.stable = if drain_header { .Empty } else { .Unknown }
+    next.installed = .Unknown
+    next.restart = .Continuing
+    p.snap.base = .Wal(next)
+    index
+}
+
+// ---- frames ----------------------------------------------------------------
+
+/// Append one complete frame to dst, continuing the checksum from prior.
+priv fn append_frame(mut dst: std.bytes.Bytes, g: Generation, prior: Pair, id: PageId, pages: u32, data: [u8]) -> Pair fails { Error } {
+    let h = g.header
+    let size = h.page_size
+    if id.raw == 0 || id.raw > FRAME_LIMIT || pages > FRAME_LIMIT { fail Error.Corrupt }
+    if !page_size_valid(size) || data.len != size { fail Error.Corrupt }
+    if id.raw.to_u64() == lock_page(Geometry { size, usable: size }) { fail Error.Corrupt }
+    dst.reserve(WAL_FRAME_HEADER_LEN + size)
+    let id_be = id.raw.swap_bytes()
+    let pages_be = pages.swap_bytes()
+    dst.push_u32_le(id_be)
+    dst.push_u32_le(pages_be)
+    dst.push_u32_le(h.salt1.swap_bytes())
+    dst.push_u32_le(h.salt2.swap_bytes())
+    // Header words [0..8) then the whole page, in the generation's word order;
+    // the stored pair is big-endian either way.
+    let w0 = if h.big_endian { id.raw } else { id_be }
+    let w1 = if h.big_endian { pages } else { pages_be }
+    let h1 = prior.a.wrapping_add(w0).wrapping_add(prior.b)
+    let h2 = prior.b.wrapping_add(w1).wrapping_add(h1)
+    let all = wal_cksum(data, h1, h2, h.big_endian)
+    let sum = Pair { a: all.0, b: all.1 }
+    dst.push_u32_le(sum.a.swap_bytes())
+    dst.push_u32_le(sum.b.swap_bytes())
+    dst.push_bytes(data)
+    sum
+}
+
+/// Append the sealed batch at the committed frontier and meet the sync
+/// policy. On success the WAL base holds the new frontier and map.
+priv fn append_log(mut p: Pager, batch: Sealed, config: Settings) -> Frontier needs { std.sys.Fs } fails { Error } {
+    let sync = config.sync
+    check_batch(p, batch)?
+    let size = p.pool.geometry.size
+    if !page_size_valid(size) { fail Error.Corrupt }
+    let changed = batch.changed
+    let total = extent_pages(batch.to)
+    if changed == 0 || changed > FRAME_LIMIT.to_u64() { fail Error.Corrupt }
+    if total == 0 || total > MAX_DB_PAGES || total > FRAME_LIMIT.to_u64() { fail Error.Corrupt }
+    let deadline = guard_deadline(p)
+    let acquired = false
+    if p.lease.access is .SharedWriter && !p.tx_write_lock {
+        acquire_wal_write_lock_until(mut p, deadline)?
+        acquired = true
+    }
+    defer { if acquired { release_wal_write_lock(mut p) } }
+    let pre = ww_log(p)?
+    let shared: bool = p.lease.access is .SharedWriter
+    // Validate the live index frontier under the write lock before adopt or
+    // generation may write or truncate any WAL bytes.
+    let prev_pub: Option<Published> = if shared {
+        let start_check = pre.committed.frames
+        let salt1: u32 = if start_check > 0 {
+            match pre.generation {
+                .Some(pregen) => pregen.header.salt1,
+                .None => fail Error.Corrupt,
+            }
+        } else { 0u32 }
+        let salt2: u32 = if start_check > 0 {
+            match pre.generation {
+                .Some(pregen) => pregen.header.salt2,
+                .None => fail Error.Corrupt,
+            }
+        } else { 0u32 }
+        .Some(validate_shm_frontier_pub(mut p, start_check, salt1, salt2)?)
+    } else {
+        .None
+    }
+    // FULL and EXTRA run the trailing commit drain after writing the frames,
+    // so defer the header flush to that drain; NORMAL/OFF keep draining it here.
+    let drain_header = !(sync is .Full | .Extra)
+    if pre.handoff is .Inherited {
+        // When draining a brand-new generation header, let begin_generation_until
+        // create the log so header sync and parent dir sync share one journal flush.
+        let use_log: LogUse = if drain_header && p.files.wal is .None && pre.committed.frames == 0 {
+            .Keep
+        } else {
+            .Append
+        }
+        adopt(mut p, use_log)?
+    }
+    let opened = ww_log(p)?
+    // An inherited zero, header-only or uncommitted log is reset like a fresh
+    // one: the first committed frame always opens a new generation.
+    let cold = opened.restart is .NextAppend || opened.generation is .None || opened.committed.frames == 0
+    // This hold's last append ended at this very frontier: the log ends there
+    // and the index it held is zero at that length (IdleAppend).
+    let zeroed: Option<u64> = .None
+    if !cold && p.idle_append is .Some(held) && opened.generation is .Some(g) &&
+        held.gen == g.id && held.frames == opened.committed.frames { zeroed = .Some(held.index) }
+    p.idle_append = .None
+    let index: Option<u64> = if cold {
+        begin_generation_until(mut p, deadline, drain_header)?
+    } else if p.lease.guard is .IdleLocked {
+        .Some(zero_idle_index(mut p, zeroed)?)
+    } else {
+        .None
+    }
+    if p.phase is .Poisoned { fail Error.Io }
+    let log = ww_log(p)?
+    let .Some(gen) = log.generation else { fail Error.Corrupt }
+    let stride = wal_stride(gen.header)?
+    if stride != WAL_FRAME_HEADER_LEN + size { fail Error.Corrupt }
+    let start = log.committed.frames.to_u64()
+    if start + changed > MAX_WAL_PAGES { fail Error.ResourceLimit }
+    let end = WAL_HEADER_LEN + (start + changed) * stride
+    if end > std.sys.MAX_FILE_LEN { fail Error.ResourceLimit }
+    // The chain continues from the last COMMITTING frame and its checksum, never
+    // from a checked uncommitted suffix: P08 overwrites that suffix instead.
+    let prior = if start == 0 { Pair { a: gen.header.cksum1, b: gen.header.cksum2 } } else { log.committed.sum }
+    let indexed = match log.map {
+        .Indexed(_) => true
+        .Replay(_) => false
+    }
+    let dir = match log.map {
+        .Indexed(d) => d
+        .Replay(_) => empty_directory(.Frames)
+    }
+    let off = WAL_HEADER_LEN + start * stride
+    let frames = start
+    let staged = 0u64
+    let written = 0u64
+    let last = prior
+    // The staging buffer and page list live on the pager between commits: no
+    // allocation per commit once they have grown. A failure simply drops them.
+    let buf = std.mem.replace(mut p.io.wal_buf, std.bytes.Bytes.new())
+    buf.clear()
+    buf.reserve(std.num.min(changed, WW_BATCH_FRAMES) * stride)
+    let frame_pages: Vec<u32> = if shared {
+        let fp = std.mem.replace(mut p.io.frame_pages, [])
+        fp.clear()
+        fp.reserve(changed)
+        fp
+    } else {
+        []
+    }
+    let it = dirty_scan(p, batch)?
+    loop {
+        let .Some(page) = next_dirty(mut p, batch, mut it)? else { break }
+        let t = fetch(mut p, page, .Current, .Seek)?
+        // Nothing can evict the just-fetched frame before this borrow.
+        let bytes = slot_bytes(p.pool, t.slot)
+        if bytes.len != size { fail Error.Corrupt }
+        // Only the last frame names the commit size (walFrames); the rest are 0.
+        let carry = if frames + 1 == start + changed { total.to_u32() } else { 0 }
+        last = append_frame(mut buf, gen, last, page, carry, bytes)?
+        if shared { frame_pages.push(page.raw) }
+        frames += 1
+        staged += 1
+        // A hit, not a new key, when a page was already committed.
+        if indexed { set_entry(mut p.work, mut dir, page, .Some(.Frame(WalFrame { raw: frames.to_u32() })))? }
+        if staged == WW_BATCH_FRAMES {
+            ww_write(p, off + written * stride, buf.view_of())?
+            written += staged
+            staged = 0
+            buf.clear()
+        }
+    }
+    if frames != start + changed { fail Error.Corrupt }
+    if buf.len() != 0 {
+        ww_write(p, off + written * stride, buf.view_of())?
+        written += staged
+        buf.clear()
+    }
+    let _ = std.mem.replace(mut p.io.wal_buf, move buf)
+    if written != changed { fail Error.Corrupt }
+    // Inherited logs are trimmed in adopt and new generations truncate to zero;
+    // only the first warm commit of a newly entered IdleLocked hold needs to
+    // trim a tail left past the adopted frontier while shared.
+    if !cold && p.lease.guard is .IdleLocked && zeroed is .None {
+        let have = slot_len(p.files.wal)?
+        if have > end { ww_cut(p, end)? }
+    }
+    // One commit drain after the last frame. Under FULL/EXTRA, a fresh
+    // generation's header rides on this drain too.
+    // synchronous=OFF skips the drain like NORMAL; a later checkpoint still
+    // drains the log before main changes.
+    let drained = false
+    if !(sync is .Normal | .Off) {
+        drained = ww_commit_drain(p, config.fullfsync)?
+    }
+    let committed = Frontier { frames: frames.to_u32(), pages: total.to_u32(), sum: last }
+    // Replay keeps an upper bound on distinct keys for reachable_pages.
+    let prior_keys = match log.map {
+        .Indexed(_) => 0u64
+        .Replay(k) => k
+    }
+    let map: PageLookup = if indexed { .Indexed(dir) } else { .Replay(std.num.min(prior_keys + changed, total)) }
+    let next = log
+    next.committed = committed
+    next.map = map
+    next.shared = .None
+    next.handoff = .Adopted
+    next.restart = .Continuing
+    next.stable = if drained { .Through(gen.id, committed.frames) } else { .Unknown }
+    if shared {
+        let prev_hint: Option<Published> = if cold { .None } else { prev_pub }
+        let mapped = publish_index_frames_after(mut p, start.to_u32(), gen, committed, frame_pages.view_of(), prev_hint)?
+        // Under the caller's write lock, the writer keeps the writer-locked pin
+        // of the header it just wrote (refresh_writer_locked's state), instead of
+        // taking a read mark only to hand it back at the statement boundary.
+        let kept = false
+        if mapped is .Some(live) && !acquired && !p.read_lock_held && p.lease.guard is .Live {
+            p.lease.guard = .Live(live)
+            p.wal_token = .Some(live.published)
+            kept = true
+        }
+        // The commit is visible in the WAL index once the header copies are
+        // published, and durable once the log is synced. A local re-pin is best
+        // effort for transient Busy or non-poisoning errors, but a fault that
+        // poisoned the pager (such as a stranded slot lock) must propagate so
+        // no successor is installed and the connection stays close-only.
+        let refreshed = if kept { true } else {
+            try { repin_live_until(mut p, deadline)?; true } catch {
+                e => {
+                    if p.phase is .Poisoned { fail e }
+                    false
+                }
+            }
+        }
+        if p.phase is .Poisoned { fail Error.Io }
+        if refreshed {
+            match p.lease.guard {
+                .Live(pin) => { p.wal_token = .Some(pin.published) }
+                _ => { p.wal_token = .None }
+            }
+        } else {
+            // Post-commit best effort: the commit is already published, so
+            // discard sampling errors rather than aborting or poisoning.
+            match (try sample_published(mut p)) {
+                .Ok(.Some(pub)) => { p.wal_token = .Some(pub) }
+                .Ok(.None) => ()
+                .Err(_) => ()
+            }
+        }
+    }
+    if shared { let _ = std.mem.replace(mut p.io.frame_pages, move frame_pages) }
+    p.snap.base = .Wal(next)
+    if index is .Some(len) { p.idle_append = .Some(IdleAppend { gen: gen.id, frames: committed.frames, index: len }) }
+    committed
+}
+
+// ---- checkpoint ------------------------------------------------------------
+
+/// Install one committed frame's page into main at its own address.
+priv fn ww_copy_frame(wal: FileRef, main: i32, g: Geometry, page: PageId, f: WalFrame, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let at = frame_offset(g, f)?
+    if at > std.sys.MAX_FILE_LEN - WAL_FRAME_HEADER_LEN - g.size { fail Error.ResourceLimit }
+    read_slot(wal, at + WAL_FRAME_HEADER_LEN, g.size, mut buf)?
+    if buf.len() != g.size { fail Error.Truncated }
+    let off = (page.raw.to_u64() - 1) * g.size
+    ww_write_raw(main, off, buf.view_of())?
+}

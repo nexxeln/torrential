@@ -1,0 +1,1287 @@
+/// Post-`HAVING`, pre-projection SQLite window function evaluator.
+namespace bsqlite
+
+priv const SIGN_BIT_U64: u64 = 1u64 << 63
+
+@derive(Copy)
+priv struct WinRow {
+    p_off: u32,
+    p_len: u32,
+    r_off: u32,
+    r_len: u32,
+    v_off: u32,
+    v_len: u32,
+    a_off: u32,
+    a_len: u32,
+    rowid: i64,
+    ord: u64,
+    missing: bool,
+}
+
+/// Flat-arena staging buffer holding rows emitted after `WHERE`/`GROUP BY`/`HAVING`
+/// until every `OVER` expression in the `SELECT` has been evaluated.
+priv struct WinBuf {
+    rows: Vec<WinRow> = [],
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    types: Vec<u64> = [],
+    offs: Vec<u64> = [],
+    vals: Vec<Val> = [],
+    aggs: Vec<Val> = [],
+    retained: u64 = 0,
+    peak: u64 = 0,
+    hash_key: std.crypto.SipKey,
+}
+
+@derive(Copy)
+priv enum RangeOff {
+    None,
+    Int(i64),
+    Real(f64),
+}
+
+@derive(Copy)
+priv enum RangeOp { Ge, Gt, Le, Lt }
+
+@inline(always)
+priv fn check_u32_add(cur: u64, add: u64) fails { Error } {
+    let lim: u64 = std.u32.MAX.to_u64()
+    if cur > lim || add > lim - cur { fail Error.ResourceLimit }
+}
+
+@inline(always)
+priv fn owned_data_len(v: OwnedVal) -> u64 {
+    match v {
+        .Text(s) => s.len(),
+        .Blob(b) => b.len(),
+        _ => 0u64,
+    }
+}
+
+@inline
+priv fn charge_tracked(mut retained: u64, mut bucket: u64, n: u64) fails { Error } {
+    charge(mut retained, n)?
+    bucket += n
+}
+
+priv fn win_rebase_val(v: Val, buf: Buf, base: u64, mut bytes: std.bytes.Bytes, mut retained: u64) -> Val fails { Error } {
+    match v {
+        .Null | .Int | .Real | .LitText | .LitBlob => v,
+        .Text | .AggText | .JsonText => {
+            let s: [u8] = val_bytes(v, buf)
+            charge(mut retained, s.len)?
+            check_u32_add(bytes.len(), s.len)?
+            let start: u64 = bytes.len()
+            bytes.push_bytes(s)
+            Val.Text { off: (start - base).to_u32(), len: s.len.to_u32() }
+        },
+        .Blob | .AggBlob => {
+            let s: [u8] = val_bytes(v, buf)
+            charge(mut retained, s.len)?
+            check_u32_add(bytes.len(), s.len)?
+            let start: u64 = bytes.len()
+            bytes.push_bytes(s)
+            Val.Blob { off: (start - base).to_u32(), len: s.len.to_u32() }
+        },
+    }
+}
+
+/// Capture one post-filter (or post-`HAVING` group) row into `win`'s flat arenas.
+/// Rebased `values` and `aggs` bytes are appended into the row's own `payload` slice
+/// so reconstructed `RowView`s never alias `tmp`.
+priv fn win_push_row(row: RowView, row_buf: Buf, ordinal: u64, mut win: WinBuf) fails { Error } {
+    check_u32_add(win.rows.len(), 1)?
+    let p_off: u64 = win.bytes.len()
+    let r_off: u64 = win.types.len()
+    let r_len: u64 = 0
+    let v_off: u64 = win.vals.len()
+    let v_len: u64 = row.values.len
+    let a_off: u64 = win.aggs.len()
+    let a_len: u64 = row.aggs.len
+
+    if v_len == 0 {
+        let pn: u64 = row.payload.len
+        let rn: u64 = row.types.len
+        if pn > MAX_RETAINED { fail Error.ResourceLimit }
+        if rn > MAX_RETAINED / 16 { fail Error.ResourceLimit }
+        charge(mut win.retained, 64 + pn + rn * 16)?
+        check_u32_add(p_off, pn)?
+        check_u32_add(r_off, rn)?
+        win.bytes.push_bytes(row.payload)
+        for k in 0..rn {
+            win.types.push(row.types[k])
+            win.offs.push(row.offsets[k])
+        }
+        r_len = rn
+    } else {
+        if v_len > MAX_RETAINED / 24 { fail Error.ResourceLimit }
+        charge(mut win.retained, 64 + v_len * 24)?
+        check_u32_add(v_off, v_len)?
+        for k in 0..v_len {
+            let rv: Val = win_rebase_val(row.values[k], row_buf, p_off, mut win.bytes, mut win.retained)?
+            win.vals.push(rv)
+        }
+    }
+    if a_len > 0 {
+        if a_len > MAX_RETAINED / 24 { fail Error.ResourceLimit }
+        charge(mut win.retained, a_len * 24)?
+        check_u32_add(a_off, a_len)?
+        for k in 0..a_len {
+            let av: Val = win_rebase_val(row.aggs[k], row_buf, p_off, mut win.bytes, mut win.retained)?
+            win.aggs.push(av)
+        }
+    }
+    let p_len: u64 = win.bytes.len() - p_off
+    if p_len > std.u32.MAX.to_u64() { fail Error.ResourceLimit }
+    win.rows.push(WinRow {
+        p_off: p_off.to_u32(),
+        p_len: p_len.to_u32(),
+        r_off: r_off.to_u32(),
+        r_len: r_len.to_u32(),
+        v_off: v_off.to_u32(),
+        v_len: v_len.to_u32(),
+        a_off: a_off.to_u32(),
+        a_len: a_len.to_u32(),
+        rowid: row.rowid,
+        ord: ordinal,
+        missing: row.missing,
+    })
+    if win.rows.len() > win.peak { win.peak = win.rows.len() }
+}
+
+@inline(always)
+priv fn win_row_view(q: Query, t: TableRef, win: WinBuf, ri: u64) -> RowView {
+    let r: WinRow = win.rows[ri]
+    let po: u64 = r.p_off.to_u64()
+    let ro: u64 = r.r_off.to_u64()
+    let vo: u64 = r.v_off.to_u64()
+    let ao: u64 = r.a_off.to_u64()
+    RowView {
+        table: t,
+        payload: win.bytes.view_range(po, po + r.p_len.to_u64()),
+        types: win.types.view_of()[ro..(ro + r.r_len.to_u64())],
+        offsets: win.offs.view_of()[ro..(ro + r.r_len.to_u64())],
+        rowid: r.rowid,
+        values: win.vals.view_of()[vo..(vo + r.v_len.to_u64())],
+        aggs: win.aggs.view_of()[ao..(ao + r.a_len.to_u64())],
+        missing: r.missing,
+        sql: q.sql,
+    }
+}
+
+@inline
+priv fn eval_owned_at(q: Query, t: TableRef, win: WinBuf, ri: u64, e: ExprId, mut tmp: std.bytes.Bytes) -> OwnedVal fails { Error } {
+    match q.exprs[e.raw].kind {
+        .Rowid => {
+            let r: WinRow = win.rows[ri]
+            if r.missing { OwnedVal.Null } else { OwnedVal.Int(r.rowid) }
+        },
+        .Lit(lv) => match lv {
+            .Null => OwnedVal.Null,
+            .Int(i) => OwnedVal.Int(i),
+            .Real(f) => OwnedVal.Real(f),
+            _ => owned_of(lv, Buf { row: b"", lits: q.lits.view_of(), agg: b"" }),
+        },
+        .Col(ci) => {
+            if ci == ROWID_COL || is_rowid_col(t, ci) {
+                let r: WinRow = win.rows[ri]
+                if r.missing { OwnedVal.Null } else { OwnedVal.Int(r.rowid) }
+            } else {
+                tmp.clear()
+                let row: RowView = win_row_view(q, t, win, ri)
+                let v: Val = read_col(q, row, ci, mut tmp)?
+                match v {
+                    .Null => OwnedVal.Null,
+                    .Int(i) => OwnedVal.Int(i),
+                    .Real(f) => OwnedVal.Real(f),
+                    _ => owned_of(v, row.buf(q, tmp)),
+                }
+            }
+        },
+        _ => {
+            tmp.clear()
+            let row: RowView = win_row_view(q, t, win, ri)
+            let v: Val = eval_expr(q, row, e, mut tmp)?
+            match v {
+                .Null => OwnedVal.Null,
+                .Int(i) => OwnedVal.Int(i),
+                .Real(f) => OwnedVal.Real(f),
+                _ => owned_of(v, row.buf(q, tmp)),
+            }
+        },
+    }
+}
+
+@inline(always)
+priv fn store_out(mut out: Vec<OwnedVal>, idx: u64, move val: OwnedVal, mut retained: u64) fails { Error } {
+    let nbytes: u64 = owned_data_len(val)
+    if nbytes > 0 { charge(mut retained, nbytes)? }
+    out[idx] = move val
+}
+
+priv fn win_step_agg(
+    q: Query, t: TableRef, win: WinBuf, ri: u64, spec: AggArg,
+    mut state: AggState, mut aux: AggAux, mut retained: u64, mut aux_ret: u64, mut tmp: std.bytes.Bytes,
+) fails { Error } {
+    tmp.clear()
+    let row: RowView = win_row_view(q, t, win, ri)
+    if spec.filter is .Some(fe) && !(predicate(q, row, fe, mut tmp)? is .True) { return }
+    let sep: Val = if spec.separator is .Some(se) { eval_leaf(q, row, se, mut tmp)? } else { Val.Null }
+    let v: Val = if spec.arg is .Some(ae) { eval_leaf(q, row, ae, mut tmp)? } else { Val.Int(1) }
+    let coll: Collation = if spec.arg is .Some(ae) { expr_coll(q, ae) } else { .Binary }
+    let before: u64 = retained
+    let _ = add_agg(spec, v, sep, row.buf(q, tmp), coll, mut state, mut aux, mut retained)?
+    if retained >= before { aux_ret += retained - before } else { aux_ret -= before - retained }
+}
+
+/// True when row `ri` passes `spec.filter` and sets `AggState.real` (non-integer numeric/text/blob)
+/// for a sliding `sum()` window frame whose SQLite VDBE cursor sweeps past `ri` before `lo`.
+priv fn row_triggers_sticky_real(
+    q: Query, t: TableRef, win: WinBuf, ri: u64, spec: AggArg, mut tmp: std.bytes.Bytes,
+) -> bool fails { Error } {
+    tmp.clear()
+    let row: RowView = win_row_view(q, t, win, ri)
+    if spec.filter is .Some(fe) && !(predicate(q, row, fe, mut tmp)? is .True) { return false }
+    let .Some(ae) = spec.arg else { return false }
+    let v: Val = eval_leaf(q, row, ae, mut tmp)?
+    if v is .Null { return false }
+    let st: AggState = AggState {}
+    add_number(mut st, v, row.buf(q, tmp))
+    st.real
+}
+
+priv fn win_finish_agg(state: AggState, func: Aggregate, aux: AggAux, mut tmp: std.bytes.Bytes) -> OwnedVal fails { Error } {
+    tmp.clear()
+    let v: Val = group_result(state, func, aux, mut tmp)?
+    owned_of(v, Buf { row: b"", lits: b"", agg: tmp.view_of() })
+}
+
+/// Evaluate row `ri` once for the incremental integer/count sliding-window path.
+/// Marks `slide_kind[j]` as `1` (filtered-out or NULL) or `2` (active), and returns
+/// `false` when a non-integer numeric/text/blob value requires the exact fallback loop.
+priv fn slide_load_row(
+    q: Query, t: TableRef, win: WinBuf, ri: u64, spec: AggArg, j: u64,
+    mut slide_kind: Vec<u8>, mut slide_val: Vec<i64>, mut tmp: std.bytes.Bytes,
+) -> bool fails { Error } {
+    if slide_kind[j] != 0u8 { return true }
+    tmp.clear()
+    let row: RowView = win_row_view(q, t, win, ri)
+    if spec.filter is .Some(fe) && !(predicate(q, row, fe, mut tmp)? is .True) {
+        slide_kind[j] = 1u8
+        return true
+    }
+    let v: Val = if spec.arg is .Some(ae) { eval_leaf(q, row, ae, mut tmp)? } else { Val.Int(1) }
+    if v is .Null {
+        slide_kind[j] = 1u8
+        return true
+    }
+    if spec.func is .Count {
+        slide_kind[j] = 2u8
+        return true
+    }
+    if v is .Int(iv) {
+        slide_kind[j] = 2u8
+        slide_val[j] = iv
+        return true
+    }
+    false
+}
+
+@inline
+priv fn expr_is_pure_leaf(q: Query, e: ExprId) -> bool {
+    q.exprs[e.raw].kind is .Lit | .Truth | .Rowid
+}
+
+/// Evaluate window function arguments across every row `0..n` when the main loop would
+/// otherwise skip unpicked, filtered-out, out-of-frame, or non-first rows (matching SQLite,
+/// which evaluates every window argument when loading its window sorter/buffer).
+priv fn probe_window_args(
+    q: Query, t: TableRef, win: WinBuf, w: WinExpr, perm: [u32],
+    whole_part: bool, running_prefix: bool, mut tmp: std.bytes.Bytes,
+) fails { Error } {
+    let e0: Option<ExprId> = .None
+    let e1: Option<ExprId> = .None
+    let e2: Option<ExprId> = .None
+    match w.func {
+        .Ntile => { e0 = w.arg0 },
+        .FirstValue | .LastValue => { e0 = w.arg0 },
+        .NthValue => { e0 = w.arg0; e1 = w.arg1 },
+        .Agg => {
+            if (whole_part || running_prefix) && w.agg.filter is .None { return }
+            e0 = w.agg.arg
+            e1 = w.agg.separator
+            e2 = w.agg.filter
+        },
+        _ => return,
+    }
+    let c0: bool = if e0 is .Some(e) { !expr_is_pure_leaf(q, e) } else { false }
+    let c1: bool = if e1 is .Some(e) { !expr_is_pure_leaf(q, e) } else { false }
+    let c2: bool = if e2 is .Some(e) { !expr_is_pure_leaf(q, e) } else { false }
+    if !c0 && !c1 && !c2 { return }
+    for pos in 0..perm.len {
+        let row: RowView = win_row_view(q, t, win, perm[pos].to_u64())
+        if c2 {
+            if e2 is .Some(e) { tmp.clear(); let _ = eval_leaf(q, row, e, mut tmp)? }
+        }
+        if c0 {
+            if e0 is .Some(e) { tmp.clear(); let _ = eval_leaf(q, row, e, mut tmp)? }
+        }
+        if c1 {
+            if e1 is .Some(e) { tmp.clear(); let _ = eval_leaf(q, row, e, mut tmp)? }
+        }
+    }
+}
+
+priv fn eval_partition(
+    q: Query, t: TableRef, win: WinBuf, w: WinExpr, wi: u64, nw: u64,
+    frame: WinFrame, whole_part: bool, running_prefix: bool,
+    start_off: RangeOff, end_off: RangeOff,
+    perm: [u32], ps: u64, pe: u64, okeys: [OwnedVal], no: u64,
+    ord_keys: [OrderKey], ocolls: [Collation],
+    mut row_grp: Vec<u32>, mut grp_starts: Vec<u32>, mut peer_ret: u64,
+    mut out: Vec<OwnedVal>, mut retained: u64, mut tmp: std.bytes.Bytes,
+) fails { Error } {
+    let m: u64 = pe - ps
+    if m == 0 { return }
+    let at: u64 = w.at.to_u64()
+
+    // Fast path for `row_number()` (no peer groups needed).
+    if w.func is .RowNumber {
+        for pos in 0..m {
+            let ri: u64 = perm[ps + pos].to_u64()
+            out[ri * nw + wi] = OwnedVal.Int((pos + 1).to_i64())
+        }
+        return
+    }
+
+    // Fast path for whole-partition unexcluded `COUNT(*)`.
+    if w.func is .Agg && whole_part && w.agg.func is .Count && w.agg.arg is .None && w.agg.filter is .None {
+        for pos in 0..m {
+            let ri: u64 = perm[ps + pos].to_u64()
+            out[ri * nw + wi] = OwnedVal.Int(m.to_i64())
+        }
+        return
+    }
+
+    // Compute peer groups when ordering is present (when `no == 0`, all rows form one peer group).
+    row_grp.clear()
+    grp_starts.clear()
+    let need_peers: bool = match w.func {
+        .Rank | .DenseRank | .PercentRank | .CumeDist => true,
+        .Agg | .FirstValue | .LastValue | .NthValue => {
+            !whole_part && (no > 0) && (
+                (frame.unit is .Range | .Groups) || (frame.exclude is .Group | .Ties)
+            )
+        },
+        _ => false,
+    }
+    if need_peers && no > 0 {
+        if m > MAX_RETAINED / 8 { fail Error.ResourceLimit }
+        let want_peer: u64 = (m + m + 1) * 4
+        if want_peer > peer_ret {
+            charge_tracked(mut retained, mut peer_ret, want_peer - peer_ret)?
+        }
+        row_grp.reserve(m)
+        grp_starts.push(0u32)
+        row_grp.push(0u32)
+        let cur_g: u32 = 0u32
+        for pos in 1..m {
+            let pa: u64 = perm[ps + pos - 1].to_u64() * no
+            let pb: u64 = perm[ps + pos].to_u64() * no
+            let same: bool = for k in 0..no {
+                let ok: OrderKey = ord_keys[k]
+                if !(compare_owned_term(ok.nulls, ok.desc, ocolls[k], okeys[pa + k], okeys[pb + k]) is .Equal) {
+                    break false
+                }
+            } else { true }
+            if !same {
+                cur_g += 1u32
+                grp_starts.push(pos.to_u32())
+            }
+            row_grp.push(cur_g)
+        }
+        grp_starts.push(m.to_u32())
+    }
+
+    match w.func {
+        .RowNumber => (),
+        .Rank => {
+            for pos in 0..m {
+                let lo: u64 = if grp_starts.len() > 1 { grp_starts[row_grp[pos].to_u64()].to_u64() } else { 0 }
+                out[perm[ps + pos].to_u64() * nw + wi] = OwnedVal.Int((lo + 1).to_i64())
+            }
+        },
+        .DenseRank => {
+            for pos in 0..m {
+                let g: u64 = if row_grp.len() > 0 { row_grp[pos].to_u64() } else { 0 }
+                out[perm[ps + pos].to_u64() * nw + wi] = OwnedVal.Int((g + 1).to_i64())
+            }
+        },
+        .PercentRank => {
+            for pos in 0..m {
+                let lo: u64 = if grp_starts.len() > 1 { grp_starts[row_grp[pos].to_u64()].to_u64() } else { 0 }
+                let val: f64 = if m <= 1 { 0.0 } else { lo.to_f64() / (m - 1).to_f64() }
+                out[perm[ps + pos].to_u64() * nw + wi] = OwnedVal.Real(val)
+            }
+        },
+        .CumeDist => {
+            for pos in 0..m {
+                let hi: u64 = if grp_starts.len() > 1 { grp_starts[row_grp[pos].to_u64() + 1].to_u64() } else { m }
+                out[perm[ps + pos].to_u64() * nw + wi] = OwnedVal.Real(hi.to_f64() / m.to_f64())
+            }
+        },
+        .Ntile => {
+            let .Some(ae) = w.arg0 else { fail Error.Corrupt }
+            tmp.clear()
+            let r0: RowView = win_row_view(q, t, win, perm[ps].to_u64())
+            let nv: Val = eval_leaf(q, r0, ae, mut tmp)?
+            if nv is .Null { fail Error.Sql { at } }
+            let k: i64 = integer_value(nv, r0.buf(q, tmp))
+            if k <= 0 { fail Error.Sql { at } }
+            let ku: u64 = k.to_u64()
+            if ku >= m {
+                for pos in 0..m {
+                    out[perm[ps + pos].to_u64() * nw + wi] = OwnedVal.Int((pos + 1).to_i64())
+                }
+            } else {
+                let q_sz: u64 = m / ku
+                let rem: u64 = m % ku
+                let cut: u64 = rem * (q_sz + 1)
+                for pos in 0..m {
+                    let b: u64 = if pos < cut { pos / (q_sz + 1) + 1 } else { rem + (pos - cut) / q_sz + 1 }
+                    out[perm[ps + pos].to_u64() * nw + wi] = OwnedVal.Int(b.to_i64())
+                }
+            }
+        },
+        .Lag | .Lead => {
+            let is_lead: bool = w.func is .Lead
+            let .Some(ae) = w.arg0 else { fail Error.Corrupt }
+            if m > MAX_RETAINED / 32 { fail Error.ResourceLimit }
+            let vals_ret: u64 = 0
+            charge_tracked(mut retained, mut vals_ret, m * 32)?
+            let vals: Vec<OwnedVal> = Vec.with_capacity(m)
+            for pos in 0..m {
+                let ov: OwnedVal = eval_owned_at(q, t, win, perm[ps + pos].to_u64(), ae, mut tmp)?
+                charge_tracked(mut retained, mut vals_ret, owned_data_len(ov))?
+                vals.push(move ov)
+            }
+            for pos in 0..m {
+                let ri: u64 = perm[ps + pos].to_u64()
+                let off_opt: Option<i64> = if w.arg1 is .Some(oe) {
+                    tmp.clear()
+                    let row: RowView = win_row_view(q, t, win, ri)
+                    let ov: Val = eval_leaf(q, row, oe, mut tmp)?
+                    parse_lag_offset(ov, row.buf(q, tmp))
+                } else {
+                    .Some(1i64)
+                }
+                let dflt: OwnedVal = if w.arg2 is .Some(de) {
+                    eval_owned_at(q, t, win, ri, de, mut tmp)?
+                } else {
+                    OwnedVal.Null
+                }
+                let res: OwnedVal = if off_opt is .Some(off) {
+                    if lag_target(pos, m, off, is_lead) is .Some(ti) {
+                        vals[ti].clone()
+                    } else {
+                        move dflt
+                    }
+                } else {
+                    move dflt
+                }
+                store_out(mut out, ri * nw + wi, move res, mut retained)?
+            }
+            retained -= vals_ret
+        },
+        .Agg => {
+            let hash_key: std.crypto.SipKey = win.hash_key
+            let aspec: AggArg = w.agg
+            if whole_part {
+                let st: AggState = AggState {}
+                let aux: AggAux = AggAux { hash_key }
+                let aux_ret: u64 = 0
+                for pos in 0..m {
+                    win_step_agg(q, t, win, perm[ps + pos].to_u64(), aspec, mut st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                }
+                let res: OwnedVal = win_finish_agg(st, aspec.func, aux, mut tmp)?
+                if aux_ret > 0 {
+                    aux = AggAux { hash_key }
+                    retained -= aux_ret
+                }
+                for pos in 0..m {
+                    let ri: u64 = perm[ps + pos].to_u64()
+                    store_out(mut out, ri * nw + wi, res.clone(), mut retained)?
+                }
+                return
+            }
+            if running_prefix {
+                let st: AggState = AggState {}
+                let aux: AggAux = AggAux { hash_key }
+                if frame.unit is .Rows && !aspec.distinct && aspec.filter is .None &&
+                   aspec.separator is .None && (aspec.func is .Count | .Sum | .Total | .Avg) {
+                    let arg_opt: Option<ExprId> = aspec.arg
+                    let coll: Collation = if arg_opt is .Some(ae) { expr_coll(q, ae) } else { .Binary }
+                    let is_count: bool = aspec.func is .Count
+                    let arg_col: Option<u32> = .None
+                    let arg_rowid: bool = false
+                    let arg_lit: Val = Val.Null
+                    let arg_is_lit: bool = false
+                    if arg_opt is .Some(ae) {
+                        match q.exprs[ae.raw].kind {
+                            .Col(ci) => arg_col = .Some(ci),
+                            .Rowid => arg_rowid = true,
+                            .Lit(lv) => { arg_lit = lv; arg_is_lit = true },
+                            _ => (),
+                        }
+                    }
+                    let col_rowid: bool = if arg_col is .Some(ci) { ci == ROWID_COL || is_rowid_col(t, ci) } else { false }
+                    let simple_direct: bool = col_rowid || arg_rowid
+                    for pos in 0..m {
+                        let ri: u64 = perm[ps + pos].to_u64()
+                        tmp.clear()
+                        let v: Val = if arg_opt is .None {
+                            Val.Int(1)
+                        } else if arg_is_lit {
+                            arg_lit
+                        } else if simple_direct {
+                            let r: WinRow = win.rows[ri]
+                            if r.missing { Val.Null } else { Val.Int(r.rowid) }
+                        } else {
+                            let row: RowView = win_row_view(q, t, win, ri)
+                            if arg_col is .Some(ci) { read_col(q, row, ci, mut tmp)? }
+                            else if arg_opt is .Some(ae) { eval_expr(q, row, ae, mut tmp)? }
+                            else { Val.Int(1) }
+                        }
+                        if is_count {
+                            if !(v is .Null) { st.count += 1 }
+                        } else if !(v is .Null) {
+                            if v is .Int(iv) && !st.real {
+                                if add_i(st.isum, iv) is .Some(next) {
+                                    st.isum = next
+                                    st.count += 1
+                                } else {
+                                    let row: RowView = win_row_view(q, t, win, ri)
+                                    let _ = add_agg(aspec, v, Val.Null, row.buf(q, tmp), coll, mut st, mut aux, mut retained)?
+                                }
+                            } else {
+                                let bb: Buf = if simple_direct || arg_is_lit || arg_opt is .None {
+                                    Buf { row: b"", lits: q.lits.view_of(), agg: tmp.view_of() }
+                                } else {
+                                    let row: RowView = win_row_view(q, t, win, ri)
+                                    row.buf(q, tmp)
+                                }
+                                let _ = add_agg(aspec, v, Val.Null, bb, coll, mut st, mut aux, mut retained)?
+                            }
+                        }
+                        let res: OwnedVal = if is_count {
+                            OwnedVal.Int(st.count.to_i64())
+                        } else if st.count == 0 {
+                            if aspec.func is .Total { OwnedVal.Real(0.0) } else { OwnedVal.Null }
+                        } else if aspec.func is .Sum && !st.real {
+                            if st.overflow { fail Error.IntegerOverflow }
+                            OwnedVal.Int(st.isum)
+                        } else {
+                            let rv: Val = scalar_group_result(st, aspec.func)?
+                            match rv {
+                                .Null => OwnedVal.Null,
+                                .Int(i) => OwnedVal.Int(i),
+                                .Real(f) => OwnedVal.Real(f),
+                                _ => owned_of(rv, Buf { row: b"", lits: b"", agg: b"" }),
+                            }
+                        }
+                        if res is .Null | .Int | .Real {
+                            out[ri * nw + wi] = move res
+                        } else {
+                            store_out(mut out, ri * nw + wi, move res, mut retained)?
+                        }
+                    }
+                    return
+                }
+                let aux_ret: u64 = 0
+                if frame.unit is .Rows {
+                    for pos in 0..m {
+                        let ri: u64 = perm[ps + pos].to_u64()
+                        win_step_agg(q, t, win, ri, aspec, mut st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                        let res: OwnedVal = win_finish_agg(st, aspec.func, aux, mut tmp)?
+                        store_out(mut out, ri * nw + wi, move res, mut retained)?
+                    }
+                } else if grp_starts.len() > 1 {
+                    let ng: u64 = grp_starts.len() - 1
+                    for g in 0..ng {
+                        let gs: u64 = grp_starts[g].to_u64()
+                        let ge: u64 = grp_starts[g + 1].to_u64()
+                        for pos in gs..ge {
+                            win_step_agg(q, t, win, perm[ps + pos].to_u64(), aspec, mut st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                        }
+                        let res: OwnedVal = win_finish_agg(st, aspec.func, aux, mut tmp)?
+                        for pos in gs..ge {
+                            store_out(mut out, perm[ps + pos].to_u64() * nw + wi, res.clone(), mut retained)?
+                        }
+                    }
+                } else {
+                    for pos in 0..m {
+                        win_step_agg(q, t, win, perm[ps + pos].to_u64(), aspec, mut st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                    }
+                    let res: OwnedVal = win_finish_agg(st, aspec.func, aux, mut tmp)?
+                    if aux_ret > 0 {
+                        aux = AggAux { hash_key }
+                        retained -= aux_ret
+                        aux_ret = 0
+                    }
+                    for pos in 0..m {
+                        store_out(mut out, perm[ps + pos].to_u64() * nw + wi, res.clone(), mut retained)?
+                    }
+                }
+                retained -= aux_ret
+                return
+            }
+            let use_range_off: bool = (frame.unit is .Range) && grp_starts.len() > 1 && no == 1 &&
+                ((frame.start.kind is .Preceding | .Following) || (frame.end.kind is .Preceding | .Following))
+            let desc0: bool = if no == 1 { ord_keys[0].desc } else { false }
+            let nulls0: NullPlacement = if no == 1 { ord_keys[0].nulls } else { .Native }
+            let coll0: Collation = if no == 1 { ocolls[0] } else { .Binary }
+            let sg: u64 = 0
+            let eg: u64 = 0
+            let last_cg: u64 = std.u64.MAX
+            let aux: AggAux = AggAux { hash_key }
+            let aux_ret: u64 = 0
+            // Explicit EXCLUDE NO OTHERS disables SQLite's sumInverse path (recomputes each frame).
+            let can_slide: bool = !aspec.distinct &&
+                ((frame.exclude is .Omitted) || ((frame.exclude is .NoOthers) && !(aspec.func is .Sum))) &&
+                (aspec.func is .Count | .Sum | .Total | .Avg) && m >= 2
+            let need_val: bool = can_slide && !(aspec.func is .Count)
+            let slide_kind: Vec<u8> = []
+            let slide_val: Vec<i64> = []
+            let slide_ret: u64 = 0
+            let fast_ok: bool = false
+            if can_slide {
+                let fits_mul: bool = if need_val { m <= MAX_RETAINED / 9 } else { m <= MAX_RETAINED }
+                if fits_mul {
+                    let slide_need: u64 = if need_val { m + m * 8 } else { m }
+                    if retained <= MAX_RETAINED && slide_need <= MAX_RETAINED - retained {
+                        charge_tracked(mut retained, mut slide_ret, slide_need)?
+                        slide_kind = Vec.filled(m, 0u8)
+                        if need_val { slide_val = Vec.filled(m, 0i64) }
+                        fast_ok = true
+                    }
+                }
+            }
+            let cur_lo: u64 = 0
+            let cur_hi: u64 = 0
+            let cnt: u64 = 0
+            let sum_i: i64 = 0
+            // Match SQLite's sticky SumCtx.approx per partition (only when EXCLUDE is omitted;
+            // explicit EXCLUDE NO OTHERS recomputes each frame in SQLite 3.54.0).
+            let track_sticky_real: bool = !aspec.distinct && (frame.exclude is .Omitted) && (aspec.func is .Sum)
+            let sticky_real: bool = false
+            let swept_hi: u64 = 0
+            let reuse_peer: bool = (frame.unit is .Range | .Groups) && (frame.exclude is .Omitted | .NoOthers) && grp_starts.len() > 1
+            let prev_res_g: u64 = std.u64.MAX
+            let prev_res: OwnedVal = OwnedVal.Null
+            let prev_res_ret: u64 = 0
+            let mono_prefix: bool = frame.start.kind is .UnboundedPreceding && (frame.exclude is .Omitted | .NoOthers)
+            let pf_hi: u64 = 0
+            let pf_last_hi: u64 = std.u64.MAX
+            let pf_last_res: OwnedVal = OwnedVal.Null
+            let pf_st: AggState = AggState {}
+            let ng: u64 = if grp_starts.len() > 1 { grp_starts.len() - 1 } else { 1 }
+            let gs_v: [u32] = grp_starts.view_of()
+            for pos in 0..m {
+                let g: u64 = if row_grp.len() > 0 { row_grp[pos].to_u64() } else { 0 }
+                let peer_lo: u64 = if gs_v.len > 1 { gs_v[g].to_u64() } else { 0 }
+                let peer_hi: u64 = if gs_v.len > 1 { gs_v[g + 1].to_u64() } else { m }
+                if reuse_peer && g == prev_res_g {
+                    let out_idx: u64 = perm[ps + pos].to_u64() * nw + wi
+                    if pos + 1 < peer_hi {
+                        store_out(mut out, out_idx, prev_res.clone(), mut retained)?
+                    } else {
+                        let moved: OwnedVal = std.mem.replace(mut prev_res, OwnedVal.Null)
+                        retained -= prev_res_ret
+                        prev_res_ret = 0
+                        prev_res_g = std.u64.MAX
+                        store_out(mut out, out_idx, move moved, mut retained)?
+                    }
+                    continue
+                }
+                let (lo, hi): (u64, u64) = if use_range_off {
+                    if g != last_cg {
+                        range_advance_groups(frame, start_off, end_off, g, ng, gs_v, okeys, ps, perm, desc0, nulls0, coll0, mut sg, mut eg)
+                        last_cg = g
+                    }
+                    if sg < eg { (gs_v[sg].to_u64(), gs_v[eg].to_u64()) } else { (0, 0) }
+                } else {
+                    frame_bounds_non_range_off(frame, start_off, end_off, m, pos, g, ng, peer_lo, peer_hi, gs_v)
+                }
+                if track_sticky_real && !sticky_real && lo < hi {
+                    while swept_hi < lo {
+                        if row_triggers_sticky_real(q, t, win, perm[ps + swept_hi].to_u64(), aspec, mut tmp)? {
+                            sticky_real = true
+                            break
+                        }
+                        swept_hi += 1
+                    }
+                    if sticky_real && fast_ok {
+                        fast_ok = false
+                        slide_kind = []
+                        slide_val = []
+                        retained -= slide_ret
+                        slide_ret = 0
+                    }
+                    if hi > swept_hi { swept_hi = hi }
+                }
+                let res: OwnedVal = OwnedVal.Null
+                if fast_ok {
+                    if lo >= hi {
+                        let v: Val = scalar_group_result(AggState {}, aspec.func)?
+                        res = owned_of(v, Buf { row: b"", lits: b"", agg: b"" })
+                    } else {
+                        if lo >= cur_hi {
+                            cur_lo = lo
+                            cur_hi = lo
+                            cnt = 0
+                            sum_i = 0
+                        } else if lo < cur_lo || hi < cur_hi {
+                            fast_ok = false
+                        } else {
+                            while cur_lo < lo {
+                                if slide_kind[cur_lo] == 2u8 {
+                                    cnt -= 1
+                                    if need_val {
+                                        if sub_i(sum_i, slide_val[cur_lo]) is .Some(next) {
+                                            sum_i = next
+                                        } else {
+                                            fast_ok = false
+                                            break
+                                        }
+                                    }
+                                }
+                                cur_lo += 1
+                            }
+                        }
+                        while fast_ok && cur_hi < hi {
+                            if slide_kind[cur_hi] == 0u8 {
+                                if !slide_load_row(q, t, win, perm[ps + cur_hi].to_u64(), aspec, cur_hi, mut slide_kind, mut slide_val, mut tmp)? {
+                                    fast_ok = false
+                                    break
+                                }
+                            }
+                            if slide_kind[cur_hi] == 2u8 {
+                                cnt += 1
+                                if need_val {
+                                    if add_i(sum_i, slide_val[cur_hi]) is .Some(next) {
+                                        sum_i = next
+                                    } else {
+                                        fast_ok = false
+                                        break
+                                    }
+                                }
+                            }
+                            cur_hi += 1
+                        }
+                        if fast_ok {
+                            let v: Val = scalar_group_result(AggState { count: cnt, isum: sum_i }, aspec.func)?
+                            res = owned_of(v, Buf { row: b"", lits: b"", agg: b"" })
+                        } else {
+                            slide_kind = []
+                            slide_val = []
+                            retained -= slide_ret
+                            slide_ret = 0
+                        }
+                    }
+                }
+                if !fast_ok {
+                    if mono_prefix && lo == 0 && hi >= pf_hi {
+                        if sticky_real { pf_st.real = true }
+                        while pf_hi < hi {
+                            win_step_agg(q, t, win, perm[ps + pf_hi].to_u64(), aspec, mut pf_st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                            pf_hi += 1
+                        }
+                        if hi == pf_last_hi {
+                            res = pf_last_res.clone()
+                        } else {
+                            pf_last_res = OwnedVal.Null
+                            let v: OwnedVal = win_finish_agg(pf_st, aspec.func, aux, mut tmp)?
+                            if !(v is .Text | .Blob) {
+                                pf_last_res = v.clone()
+                                pf_last_hi = hi
+                            } else {
+                                pf_last_hi = std.u64.MAX
+                            }
+                            res = move v
+                        }
+                        if track_sticky_real && pf_st.real { sticky_real = true }
+                    } else {
+                        pf_st = AggState {}
+                        pf_hi = 0
+                        pf_last_hi = std.u64.MAX
+                        pf_last_res = OwnedVal.Null
+                        let st: AggState = AggState {}
+                        if sticky_real { st.real = true }
+                        if aux_ret > 0 {
+                            aux = AggAux { hash_key }
+                            retained -= aux_ret
+                            aux_ret = 0
+                        } else {
+                            aux.texts.clear()
+                            aux.bests.clear()
+                        }
+                        for j in lo..hi {
+                            if !frame_excluded(frame.exclude, pos, peer_lo, peer_hi, j) {
+                                win_step_agg(q, t, win, perm[ps + j].to_u64(), aspec, mut st, mut aux, mut retained, mut aux_ret, mut tmp)?
+                            }
+                        }
+                        res = win_finish_agg(st, aspec.func, aux, mut tmp)?
+                        if track_sticky_real && st.real { sticky_real = true }
+                        if aux_ret > 0 {
+                            aux = AggAux { hash_key }
+                            retained -= aux_ret
+                            aux_ret = 0
+                        }
+                    }
+                }
+                if reuse_peer && pos + 1 < peer_hi {
+                    let pr_bytes: u64 = owned_data_len(res)
+                    if pr_bytes > 0 { charge_tracked(mut retained, mut prev_res_ret, pr_bytes)? }
+                    prev_res = res.clone()
+                    prev_res_g = g
+                }
+                store_out(mut out, perm[ps + pos].to_u64() * nw + wi, move res, mut retained)?
+            }
+            retained -= aux_ret + slide_ret + prev_res_ret
+        },
+        .FirstValue | .LastValue | .NthValue => {
+            let .Some(ae) = w.arg0 else { fail Error.Corrupt }
+            let use_range_off: bool = (frame.unit is .Range) && grp_starts.len() > 1 && no == 1 &&
+                ((frame.start.kind is .Preceding | .Following) || (frame.end.kind is .Preceding | .Following))
+            let desc0: bool = if no == 1 { ord_keys[0].desc } else { false }
+            let nulls0: NullPlacement = if no == 1 { ord_keys[0].nulls } else { .Native }
+            let coll0: Collation = if no == 1 { ocolls[0] } else { .Binary }
+            let sg: u64 = 0
+            let eg: u64 = 0
+            let last_cg: u64 = std.u64.MAX
+            let ng: u64 = if grp_starts.len() > 1 { grp_starts.len() - 1 } else { 1 }
+            let gs_v: [u32] = grp_starts.view_of()
+            for pos in 0..m {
+                let g: u64 = if row_grp.len() > 0 { row_grp[pos].to_u64() } else { 0 }
+                let peer_lo: u64 = if gs_v.len > 1 { gs_v[g].to_u64() } else { 0 }
+                let peer_hi: u64 = if gs_v.len > 1 { gs_v[g + 1].to_u64() } else { m }
+                let (lo, hi): (u64, u64) = if use_range_off {
+                    if g != last_cg {
+                        range_advance_groups(frame, start_off, end_off, g, ng, gs_v, okeys, ps, perm, desc0, nulls0, coll0, mut sg, mut eg)
+                        last_cg = g
+                    }
+                    if sg < eg { (gs_v[sg].to_u64(), gs_v[eg].to_u64()) } else { (0, 0) }
+                } else {
+                    frame_bounds_non_range_off(frame, start_off, end_off, m, pos, g, ng, peer_lo, peer_hi, gs_v)
+                }
+                let picked: Option<u64> = match w.func {
+                    .FirstValue => first_non_excluded(lo, hi, frame.exclude, pos, peer_lo, peer_hi),
+                    .LastValue => last_non_excluded(lo, hi, frame.exclude, pos, peer_lo, peer_hi),
+                    .NthValue => {
+                        let .Some(ne) = w.arg1 else { fail Error.Corrupt }
+                        tmp.clear()
+                        let row: RowView = win_row_view(q, t, win, perm[ps + pos].to_u64())
+                        let nv: Val = eval_leaf(q, row, ne, mut tmp)?
+                        let want: i64 = parse_win_pos_int(nv, row.buf(q, tmp), at)?
+                        nth_non_excluded(lo, hi, frame.exclude, pos, peer_lo, peer_hi, (want - 1).to_u64())
+                    },
+                    _ => .None,
+                }
+                let res: OwnedVal = if picked is .Some(pj) {
+                    eval_owned_at(q, t, win, perm[ps + pj].to_u64(), ae, mut tmp)?
+                } else {
+                    OwnedVal.Null
+                }
+                store_out(mut out, perm[ps + pos].to_u64() * nw + wi, move res, mut retained)?
+            }
+        },
+    }
+}
+
+/// Stably sort `perm` by ascending `exprs` (used to feed `GROUP BY` groups into the window
+/// pipeline in SQLite's grouped order without locking the final output order to `GROUP BY`).
+priv fn sort_perm_by_exprs(
+    q: Query, t: TableRef, win: WinBuf, exprs: [ExprId],
+    mut perm: Vec<u32>, mut retained: u64, mut tmp: std.bytes.Bytes,
+) fails { Error } {
+    let n: u64 = perm.len()
+    let ne: u64 = exprs.len
+    if n < 2 || ne == 0 { return }
+    if n > MAX_RETAINED / 32 || ne > MAX_RETAINED / (n * 32) { fail Error.ResourceLimit }
+    let key_ret: u64 = 0
+    charge_tracked(mut retained, mut key_ret, n * ne * 32)?
+    let colls: Vec<Collation> = Vec.with_capacity(ne)
+    for k in 0..ne { colls.push(expr_coll(q, exprs[k])) }
+    let keys: Vec<OwnedVal> = Vec.with_capacity(n * ne)
+    for ri in 0..n {
+        for k in 0..ne {
+            let ov: OwnedVal = eval_owned_at(q, t, win, ri, exprs[k], mut tmp)?
+            charge_tracked(mut retained, mut key_ret, owned_data_len(ov))?
+            keys.push(move ov)
+        }
+    }
+    let kv: [OwnedVal] = keys.view_of()
+    let cv: [Collation] = colls.view_of()
+    perm.sort_by(|a: u32, b: u32| -> Ordering {
+        let ia: u64 = a.to_u64()
+        let ib: u64 = b.to_u64()
+        for k in 0..ne {
+            let c: Ordering = compare_owned_term(.First, false, cv[k], kv[ia * ne + k], kv[ib * ne + k])
+            if !(c is .Equal) { return c }
+        }
+        ia.cmp(ib)
+    })
+    retained -= key_ret
+}
+
+/// Reusable partition/order key buffers shared across consecutive matching windows.
+priv struct WinSortCache {
+    priv valid: bool = false,
+    priv prev_wi: u64 = 0,
+    priv pcolls: Vec<Collation> = [],
+    priv ocolls: Vec<Collation> = [],
+    priv pkeys: Vec<OwnedVal> = [],
+    priv okeys: Vec<OwnedVal> = [],
+    priv key_ret: u64 = 0,
+}
+
+priv fn win_sort_cache_clear(mut sc: WinSortCache, mut retained: u64) {
+    if sc.key_ret > 0 {
+        retained -= sc.key_ret
+        sc.key_ret = 0
+    }
+    sc.valid = false
+    sc.prev_wi = 0
+    sc.pcolls = []
+    sc.ocolls = []
+    sc.pkeys = []
+    sc.okeys = []
+}
+
+priv fn win_lit_same(lits: [u8], a: Val, b: Val) -> bool {
+    let buf: Buf = Buf { row: b"", lits, agg: b"" }
+    match a {
+        .Null => b is .Null,
+        .Int(x) => match b { .Int(y) => x == y, _ => false },
+        .Real(x) => match b { .Real(y) => std.f64.to_bits(x) == std.f64.to_bits(y), _ => false },
+        .LitText => match b { .LitText => std.bytes.eq(val_bytes(a, buf), val_bytes(b, buf)), _ => false },
+        .LitBlob => match b { .LitBlob => std.bytes.eq(val_bytes(a, buf), val_bytes(b, buf)), _ => false },
+        _ => false,
+    }
+}
+
+priv fn win_expr_same_pure(q: Query, a: ExprId, b: ExprId) -> bool {
+    if a.raw.to_u64() >= q.exprs.len() || b.raw.to_u64() >= q.exprs.len() { return false }
+    if expr_coll(q, a) != expr_coll(q, b) { return false }
+    let na: ExprNode = q.exprs[a.raw]
+    let nb: ExprNode = q.exprs[b.raw]
+    let bad_hint: u8 = EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN | EXPR_HINT_EMPTY_IN_SUB
+    if na.from_outer || nb.from_outer || (na.hint & bad_hint) != 0 || (nb.hint & bad_hint) != 0 ||
+        find_sub_by_target(q, a) is .Some || find_sub_by_target(q, b) is .Some {
+        return false
+    }
+    match na.kind {
+        .Col(ca) => match nb.kind { .Col(cb) => ca == cb, _ => false },
+        .Rowid => nb.kind is .Rowid,
+        .Truth(ta) => match nb.kind { .Truth(tb) => ta == tb, _ => false },
+        .Lit(va) => match nb.kind { .Lit(vb) => win_lit_same(q.lits.view_of(), va, vb), _ => false },
+        _ => false,
+    }
+}
+
+priv fn win_spec_same_order(q: Query, wi_a: u64, wi_b: u64) -> bool {
+    let sa: WinSpec = q.windows[wi_a].spec
+    let sb: WinSpec = q.windows[wi_b].spec
+    let np: u64 = sa.part_count.to_u64()
+    let no: u64 = sa.ord_count.to_u64()
+    if np != sb.part_count.to_u64() || no != sb.ord_count.to_u64() { return false }
+    let pa: u64 = sa.part_first.to_u64()
+    let pb: u64 = sb.part_first.to_u64()
+    for k in 0..np {
+        if !win_expr_same_pure(q, q.win_parts[pa + k], q.win_parts[pb + k]) { return false }
+    }
+    let oa: u64 = sa.ord_first.to_u64()
+    let ob: u64 = sb.ord_first.to_u64()
+    for k in 0..no {
+        let ka: OrderKey = q.win_orders[oa + k]
+        let kb: OrderKey = q.win_orders[ob + k]
+        if ka.desc != kb.desc || ka.nulls != kb.nulls || !win_expr_same_pure(q, ka.expr, kb.expr) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn eval_one_window(
+    q: Query, t: TableRef, win: WinBuf, wi: u64, nw: u64, keep_for_next: bool,
+    mut perm: Vec<u32>, mut sc: WinSortCache, mut out: Vec<OwnedVal>, mut retained: u64, mut tmp: std.bytes.Bytes,
+) fails { Error } {
+    let n: u64 = win.rows.len()
+    let w: WinExpr = q.windows[wi]
+    let spec: WinSpec = w.spec
+    let np: u64 = spec.part_count.to_u64()
+    let no: u64 = spec.ord_count.to_u64()
+    let at: u64 = w.at.to_u64()
+    let frame: WinFrame = match spec.frame {
+        .Some(f) => f,
+        .None => WinFrame {
+            unit: .Range,
+            start: WinBound { kind: .UnboundedPreceding },
+            end: WinBound { kind: if no > 0 { .CurrentRow } else { .UnboundedFollowing } },
+        },
+    }
+    let whole_part: bool = frame.start.kind is .UnboundedPreceding &&
+        frame.end.kind is .UnboundedFollowing && (frame.exclude is .Omitted | .NoOthers)
+    let running_prefix: bool = !whole_part && frame.start.kind is .UnboundedPreceding &&
+        frame.end.kind is .CurrentRow && (frame.exclude is .Omitted | .NoOthers)
+
+    probe_window_args(q, t, win, w, perm.view_of(), whole_part, running_prefix, mut tmp)?
+
+    let uses_frame: bool = w.func is .Agg | .FirstValue | .LastValue | .NthValue
+    let start_off: RangeOff = if uses_frame { eval_frame_offset(q, t, frame.unit, frame.start, at, mut tmp)? } else { .None }
+    let end_off: RangeOff = if uses_frame { eval_frame_offset(q, t, frame.unit, frame.end, at, mut tmp)? } else { .None }
+
+    let row_grp: Vec<u32> = []
+    let grp_starts: Vec<u32> = []
+    let peer_ret: u64 = 0
+    if np == 0 && no == 0 {
+        win_sort_cache_clear(mut sc, mut retained)
+        eval_partition(
+            q, t, win, w, wi, nw, frame, whole_part, running_prefix, start_off, end_off,
+            perm.view_of(), 0, n, [], 0, [], [],
+            mut row_grp, mut grp_starts, mut peer_ret, mut out, mut retained, mut tmp,
+        )?
+        retained -= peer_ret
+        return
+    }
+
+    let reused: bool = sc.valid && win_spec_same_order(q, sc.prev_wi, wi)
+    if !reused {
+        win_sort_cache_clear(mut sc, mut retained)
+        sc.pcolls = Vec.with_capacity(np)
+        for k in 0..np { sc.pcolls.push(expr_coll(q, q.win_parts[spec.part_first.to_u64() + k])) }
+        sc.ocolls = Vec.with_capacity(no)
+        for k in 0..no { sc.ocolls.push(expr_coll(q, q.win_orders[spec.ord_first.to_u64() + k].expr)) }
+
+        if np > 0 {
+            if n > MAX_RETAINED / 32 || np > MAX_RETAINED / (n * 32) { fail Error.ResourceLimit }
+            charge_tracked(mut retained, mut sc.key_ret, n * np * 32)?
+            sc.pkeys.reserve(n * np)
+            for ri in 0..n {
+                for k in 0..np {
+                    let ov: OwnedVal = eval_owned_at(q, t, win, ri, q.win_parts[spec.part_first.to_u64() + k], mut tmp)?
+                    let nk: u64 = owned_data_len(ov)
+                    if nk > 0 { charge_tracked(mut retained, mut sc.key_ret, nk)? }
+                    sc.pkeys.push(move ov)
+                }
+            }
+        }
+        if no > 0 {
+            if n > MAX_RETAINED / 32 || no > MAX_RETAINED / (n * 32) { fail Error.ResourceLimit }
+            charge_tracked(mut retained, mut sc.key_ret, n * no * 32)?
+            sc.okeys.reserve(n * no)
+            if no == 1 {
+                let oe: ExprId = q.win_orders[spec.ord_first.to_u64()].expr
+                for ri in 0..n {
+                    let ov: OwnedVal = eval_owned_at(q, t, win, ri, oe, mut tmp)?
+                    let nk: u64 = owned_data_len(ov)
+                    if nk > 0 { charge_tracked(mut retained, mut sc.key_ret, nk)? }
+                    sc.okeys.push(move ov)
+                }
+            } else {
+                for ri in 0..n {
+                    for k in 0..no {
+                        let ov: OwnedVal = eval_owned_at(q, t, win, ri, q.win_orders[spec.ord_first.to_u64() + k].expr, mut tmp)?
+                        let nk: u64 = owned_data_len(ov)
+                        if nk > 0 { charge_tracked(mut retained, mut sc.key_ret, nk)? }
+                        sc.okeys.push(move ov)
+                    }
+                }
+            }
+        }
+
+        if n > 1 {
+            let ord_slice: [OrderKey] = q.win_orders.view_of()[spec.ord_first.to_u64()..(spec.ord_first.to_u64() + no)]
+            let pk_v: [OwnedVal] = sc.pkeys.view_of()
+            let ok_v: [OwnedVal] = sc.okeys.view_of()
+            let pc_v: [Collation] = sc.pcolls.view_of()
+            let oc_v: [Collation] = sc.ocolls.view_of()
+            // True when adjacent rows are already ordered; a stable sort is then a no-op.
+            let already_sorted: bool = true
+            let check_pos: u64 = 1
+            while check_pos < n && already_sorted {
+                let ia: u64 = perm[check_pos - 1].to_u64()
+                let ib: u64 = perm[check_pos].to_u64()
+                let decided: bool = false
+                let k: u64 = 0
+                while k < np && !decided {
+                    let c: Ordering = compare_owned_term(.First, false, pc_v[k], pk_v[ia * np + k], pk_v[ib * np + k])
+                    if !(c is .Equal) {
+                        if c is .Greater { already_sorted = false }
+                        decided = true
+                    }
+                    k += 1
+                }
+                k = 0
+                while k < no && !decided {
+                    let ok: OrderKey = ord_slice[k]
+                    let xv: OwnedVal = ok_v[ia * no + k]
+                    let yv: OwnedVal = ok_v[ib * no + k]
+                    let c: Ordering = if xv is .Int(xi) && yv is .Int(yi) {
+                        if ok.desc { yi.cmp(xi) } else { xi.cmp(yi) }
+                    } else {
+                        compare_owned_term(ok.nulls, ok.desc, oc_v[k], xv, yv)
+                    }
+                    if !(c is .Equal) {
+                        if c is .Greater { already_sorted = false }
+                        decided = true
+                    }
+                    k += 1
+                }
+                check_pos += 1
+            }
+            if !already_sorted {
+                charge(mut retained, n * 4)?
+                let prev_pos: Vec<u32> = Vec.filled(n, 0u32)
+                for pos in 0..n { prev_pos[perm[pos].to_u64()] = pos.to_u32() }
+                let pp_v: [u32] = prev_pos.view_of()
+                perm.sort_by(|a: u32, b: u32| -> Ordering {
+                    let ia: u64 = a.to_u64()
+                    let ib: u64 = b.to_u64()
+                    for k in 0..np {
+                        let c: Ordering = compare_owned_term(.First, false, pc_v[k], pk_v[ia * np + k], pk_v[ib * np + k])
+                        if !(c is .Equal) { return c }
+                    }
+                    for k in 0..no {
+                        let ok: OrderKey = ord_slice[k]
+                        let c: Ordering = compare_owned_term(ok.nulls, ok.desc, oc_v[k], ok_v[ia * no + k], ok_v[ib * no + k])
+                        if !(c is .Equal) { return c }
+                    }
+                    pp_v[ia].cmp(pp_v[ib])
+                })
+                retained -= n * 4
+            }
+        }
+    }
+
+    {
+        let ord_slice: [OrderKey] = q.win_orders.view_of()[spec.ord_first.to_u64()..(spec.ord_first.to_u64() + no)]
+        let pk_v: [OwnedVal] = sc.pkeys.view_of()
+        let ok_v: [OwnedVal] = sc.okeys.view_of()
+        let pc_v: [Collation] = sc.pcolls.view_of()
+        let oc_v: [Collation] = sc.ocolls.view_of()
+        if np == 0 {
+            eval_partition(
+                q, t, win, w, wi, nw, frame, whole_part, running_prefix, start_off, end_off,
+                perm.view_of(), 0, n, ok_v, no, ord_slice, oc_v,
+                mut row_grp, mut grp_starts, mut peer_ret, mut out, mut retained, mut tmp,
+            )?
+        } else {
+            let ps: u64 = 0
+            while ps < n {
+                let pe: u64 = ps + 1
+                let base_a: u64 = perm[ps].to_u64() * np
+                while pe < n {
+                    let base_b: u64 = perm[pe].to_u64() * np
+                    let same: bool = for k in 0..np {
+                        if !(compare_owned_term(.First, false, pc_v[k], pk_v[base_a + k], pk_v[base_b + k]) is .Equal) {
+                            break false
+                        }
+                    } else { true }
+                    if !same { break }
+                    pe += 1
+                }
+                eval_partition(
+                    q, t, win, w, wi, nw, frame, whole_part, running_prefix, start_off, end_off,
+                    perm.view_of(), ps, pe, ok_v, no, ord_slice, oc_v,
+                    mut row_grp, mut grp_starts, mut peer_ret, mut out, mut retained, mut tmp,
+                )?
+                ps = pe
+            }
+        }
+    }
+    retained -= peer_ret
+    if keep_for_next {
+        sc.valid = true
+        sc.prev_wi = wi
+    } else {
+        win_sort_cache_clear(mut sc, mut retained)
+    }
+}
+
+/// Evaluate every window function over the staged rows in SQLite's right-to-left pipeline
+/// order, then emit each row with its computed `wins` slice into `project` (which runs
+/// `DISTINCT` and outer `ORDER BY` heap pruning). Every live allocation shares
+/// `results.retained` against `MAX_RETAINED`.
+priv fn finish_windows(q: Query, t: TableRef, mut tmp: std.bytes.Bytes, mut results: Results) fails { Error } {
+    let hash_key: std.crypto.SipKey = results.win.hash_key
+    let win: WinBuf = std.mem.replace(mut results.win, WinBuf { hash_key })
+    let n: u64 = win.rows.len()
+    let nw: u64 = q.windows.len()
+    if n == 0 || nw == 0 { return }
+    if n > MAX_RETAINED / 32 || nw > MAX_RETAINED / (n * 32) { fail Error.ResourceLimit }
+    let retained: u64 = results.retained
+    let fixed_ret: u64 = 0
+    charge_tracked(mut retained, mut fixed_ret, win.retained)?
+    charge_tracked(mut retained, mut fixed_ret, n * 4)?
+    charge_tracked(mut retained, mut fixed_ret, n * nw * 32)?
+    let out: Vec<OwnedVal> = Vec.filled(n * nw, OwnedVal.Null)
+    let perm: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { perm.push(i.to_u32()) }
+    if q.group_by.len() > 0 && n > 1 {
+        sort_perm_by_exprs(q, t, win, q.group_by.view_of(), mut perm, mut retained, mut tmp)?
+    }
+    let sc: WinSortCache = WinSortCache {}
+    for step in 0..nw {
+        let wi: u64 = nw - 1 - step
+        let keep_for_next: bool = step + 1 < nw && win_spec_same_order(q, wi, wi - 1)
+        eval_one_window(q, t, win, wi, nw, keep_for_next, mut perm, mut sc, mut out, mut retained, mut tmp)?
+    }
+    results.retained = retained
+    let emit_start: u64 = 0
+    let emit_end: u64 = n
+    if q.order.len() == 0 && !q.distinct && !q.defer_key_err {
+        emit_start = std.num.min(q.offset, n)
+        if q.limit is .Some(lim) {
+            emit_end = emit_start + std.num.min(lim, n - emit_start)
+        }
+        results.skipped += emit_start
+        for pos in 0..emit_start {
+            let base: u64 = perm[pos].to_u64() * nw
+            for wi in 0..nw {
+                let ov: OwnedVal = std.mem.replace(mut out[base + wi], OwnedVal.Null)
+                results.retained -= owned_data_len(ov)
+            }
+        }
+        for pos in emit_end..n {
+            let base: u64 = perm[pos].to_u64() * nw
+            for wi in 0..nw {
+                let ov: OwnedVal = std.mem.replace(mut out[base + wi], OwnedVal.Null)
+                results.retained -= owned_data_len(ov)
+            }
+        }
+    }
+    let wsyms: Vec<Val> = Vec.with_capacity(nw)
+    for pos in emit_start..emit_end {
+        let ri: u64 = perm[pos].to_u64()
+        tmp.clear()
+        wsyms.clear()
+        let base: u64 = ri * nw
+        for wi in 0..nw {
+            let ov: OwnedVal = std.mem.replace(mut out[base + wi], OwnedVal.Null)
+            let nb: u64 = owned_data_len(ov)
+            let wv: Val = match ov {
+                .Null => Val.Null,
+                .Int(i) => Val.Int(i),
+                .Real(f) => Val.Real(f),
+                _ => lend_owned(ov, .Computed, mut tmp)?,
+            }
+            wsyms.push(wv)
+            results.retained -= nb
+        }
+        let row: RowView = win_row_view(q, t, win, ri)
+        row.wins = .Some(wsyms.view_of())
+        project(q, row, pos, mut tmp, mut results)?
+    }
+    results.retained -= fixed_ret
+    if win.peak > results.peak { results.peak = win.peak }
+}
