@@ -409,3 +409,7 @@ test "a long series scrolls with the cursor and keeps the season in the margin" 
     assert lines[0] == "   season 1 ↑  4  Fog Bank"
     assert lines[5] == "   specials ●  1  Lighthouse Diaries"
 }
+
+test "a synopsis breaks at every kind of whitespace" {
+    assert tui.titles.wrap("one\u{2028}two\u{85}three\u{a0}four", 9, 9) == ["one two", "three", "four"]
+}

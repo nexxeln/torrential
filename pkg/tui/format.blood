@@ -16,7 +16,7 @@ pub fn ellipsize(s: str, max: u64) -> str {
         std.text.push_scalar(mut out, c)
         used += w
     }
-    "${std.text.trim_end(out)}…"
+    "${core.text.trim_end(out)}…"
 }
 
 /// Cuts the middle out, for paths and file names, whose ends say the most.
@@ -205,7 +205,7 @@ fn rest_of(path: str, at: u64) -> str {
     loop {
         if end > at && std.text.byte(path, end - 1) == '/' {
             end -= 1
-        } else if end > at + 1 && path[end - 2..end] == "/." {
+        } else if end > at + 1 && std.text.byte(path, end - 1) == '.' && std.text.byte(path, end - 2) == '/' {
             end -= 1
         } else {
             return path[at..end].clone()

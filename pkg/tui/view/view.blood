@@ -289,7 +289,7 @@ fn empty(mut buf: tui.draw.Buffer, s: tui.State, screen: tui.layout.Screen, y: u
         return
     }
     if s.filtering() {
-        let first = "No loaded results match \"${std.text.trim(s.query.text)}\"."
+        let first = "No loaded results match \"${core.text.trim(s.query.text)}\"."
         empty_lines(mut buf, screen, y, "results", first, false, "Press enter to search for it.", tui.theme.PENCIL)
         return
     }

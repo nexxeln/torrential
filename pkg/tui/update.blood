@@ -559,7 +559,7 @@ fn State.enter_list(mut s: State) -> Vec<Effect> {
 }
 
 fn State.run_search(mut s: State) -> Vec<Effect> {
-    let text = core.text.sanitize(std.text.trim(s.query.text))
+    let text = core.text.sanitize(core.text.trim(s.query.text))
     if text.is_empty() { [] } else { s.search_for(text) }
 }
 

@@ -258,7 +258,7 @@ fn time_left(position: f64, duration: f64) -> str { "${core.units.duration(whole
 /// ellipsis.
 fn wrap(text: str, room: u64, most: u64) -> Vec<str> {
     let rows: Vec<str> = []
-    for word in std.text.split_whitespace(text) {
+    for word in core.text.split_space(text) {
         let wide = tui.format.width(word)
         let n = rows.len()
         let last = if n > 0 { tui.format.width(rows[n - 1]) } else { 0 }

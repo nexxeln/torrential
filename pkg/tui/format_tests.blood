@@ -85,6 +85,7 @@ test "home becomes a tilde" {
     assert home_path("/Users//ada/./a//b/./", home) == "~/a//b"
     assert home_path("/Users/ada/", home) == "~"
     assert home_path("/Users/ada", .None) == "/Users/ada"
+    assert home_path("/Users/ada/東京", home) == "~/東京"
 }
 
 test "percent rounds down" {

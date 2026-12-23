@@ -89,7 +89,7 @@ fn State.show_downloads(mut s: State) -> Vec<Effect> {
 }
 
 fn State.find_titles(mut s: State) -> Vec<Effect> {
-    let words = core.text.sanitize(std.text.trim(s.titles.query.text))
+    let words = core.text.sanitize(core.text.trim(s.titles.query.text))
     if s.titles.play_failed() { s.titles.play = .None }
     s.titles.typing = false
     s.titles.open = .None

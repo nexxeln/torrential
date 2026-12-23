@@ -233,7 +233,7 @@ pub fn State.release(s: State, id: core.ReleaseId) -> Option<core.Release> {
 
 /// Whether the words typed since the last search filter its results.
 pub fn State.filtering(s: State) -> bool {
-    let typed = std.text.trim(s.query.text)
+    let typed = core.text.trim(s.query.text)
     if typed.is_empty() { return false }
     match s.search { .Some(search) => search.text != typed, .None => false }
 }
@@ -241,7 +241,7 @@ pub fn State.filtering(s: State) -> bool {
 /// The results that show, in order, by their place in the search's `releases`.
 pub fn State.results(s: State) -> Vec<u64> {
     let .Some(search) = s.search else { return [] }
-    let words: Vec<str> = if s.filtering() { [core.text.lower(w) for w in std.text.split_whitespace(s.query.text)] } else { [] }
+    let words: Vec<str> = if s.filtering() { [core.text.lower(w) for w in core.text.split_space(s.query.text)] } else { [] }
     let shown: Vec<u64> = []
     for i in 0..search.releases.len() {
         let name = if words.is_empty() { "" } else { core.text.lower(search.releases[i].name) }
