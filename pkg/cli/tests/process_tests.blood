@@ -505,8 +505,13 @@ test "a login service someone else wrote is left alone" {
 }
 
 /// How `torrential <line>` ends when the shell applies `into` to it, and what it says to standard error.
-fn Home.into(h: Home, line: str, into: str) -> (u8, str) needs { std.sys.Process } {
-    let run = told(h.command_of("/bin/bash", ["-c", "\"$$0\" $line $into; exit $${PIPESTATUS[0]}", h.program.clone()]))
+fn Home.into(h: Home, line: str, into: str) -> (u8, str) needs { std.sys.Process } { h.shell("\"$$0\" $line $into") }
+
+/// The same when whoever reads its output has left before it starts.
+fn Home.unread(h: Home, line: str) -> (u8, str) needs { std.sys.Process } { h.shell("(sleep 0.5; exec \"$$0\" $line) | true; exit $${PIPESTATUS[0]}") }
+
+fn Home.shell(h: Home, script: str) -> (u8, str) needs { std.sys.Process } {
+    let run = told(h.command_of("/bin/bash", ["-c", script.clone(), h.program.clone()]))
     (run.code, run.err)
 }
 
@@ -521,18 +526,18 @@ test "a command whose output cannot be written says so, except for help and docu
         for line in ["--version", "schema", "completions bash", "skill show"] {
             let (code, err) = home.into(line, "> /dev/full")
             assert (code, err.contains(full)) == (101, true)
-            let (code, err) = home.into(line, "| true")
+            let (code, err) = home.unread(line)
             assert (code, err.contains(left)) == (101, true)
         }
         for line in ["--help", "status --help", "status", "status --json", "engine status"] {
             assert home.into(line, "> /dev/full") == (0, "")
-            assert home.into(line, "| true") == (0, "")
+            assert home.unread(line) == (0, "")
             assert home.into(line, ">&-") == (0, "")
         }
         assert home.into("status ffffff --json", "> /dev/full").0 == 101
-        assert home.into("status ffffff --json", "| true") == (3, "")
+        assert home.unread("status ffffff --json") == (3, "")
         assert home.into("status ffffff", "2> /dev/full").0 == 101
-        assert home.into("wait 6f2c81 --timeout 1s", "| true") == (8, "")
+        assert home.unread("wait 6f2c81 --timeout 1s") == (8, "")
     }
 }
 
