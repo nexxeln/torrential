@@ -185,7 +185,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `client/search.rs` | 98 | To do |
 | `client/server.rs` | 149 | To do |
 | `client/setup.rs` | 134 | To do |
-| `client/skill.rs` | 130 | To do |
+| `client/skill.rs` | 130 | Done |
 | `client/status.rs` | 110 | To do |
 | `client/titles/mod.rs` | 229 | To do |
 | `client/titles/view.rs` | 291 | To do |
@@ -200,7 +200,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `output/mod.rs` | 368 | Done |
 | `output/theme.rs` | 44 | Done |
 | `schema.rs` | 232 | Done |
-| `skill.rs` | 647 | To do |
+| `skill.rs` | 647 | Done, without the Windows parts |
 
 ## tui
 

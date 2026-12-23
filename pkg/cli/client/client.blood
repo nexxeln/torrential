@@ -1,0 +1,18 @@
+/// The commands: each asks the engine, or this machine, and prints what it learned.
+namespace cli.client
+
+/// The folder the command runs in.
+pub fn here() -> str needs { std.sys.Fs } { try { std.sys.Fs.resolve(".")? } catch { _ => "/" } }
+
+/// Runs the command `m` names. An error is printed, and gives the exit code.
+pub fn run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc } {
+    match (try dispatch(m, mode, env)) {
+        .Ok(exit) => exit,
+        .Err(e) => { cli.output.print_error(mode, e); daemon.exit.code(e.code) }
+    }
+}
+
+fn dispatch(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    if m.command.starts_with("skill ") { return cli.skill.run(m, mode, env, here())? }
+    fail core.Error.internal("torrential ${m.command} is not ported to Blood yet")
+}

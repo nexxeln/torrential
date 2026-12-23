@@ -1,0 +1,170 @@
+namespace cli.skill
+
+fn old() -> Shipped { Shipped { text: "---\nname: torrential\n---\nold\n", version: "0.0.9" } }
+fn now() -> Shipped { Shipped { text: SKILL, version: "0.1.0" } }
+
+fn writes(sandboxed: bool) -> daemon.files.Writes { daemon.files.Writes { sandboxed, rerun: "torrential skill install" } }
+
+fn states(l: Layout) -> str needs { std.sys.Fs } fails { core.Error } {
+    core.text.join(["${i.target.word()} ${i.state.word()}" for i in l.status(now())?], ", ")
+}
+
+fn said(changes: Vec<Change>) -> str { core.text.join(["${c.target.word()} ${c.result}" for c in changes], ", ") }
+
+fn put(path: str, text: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    daemon.files.make_folders(daemon.files.parent(path) ?? "", 0o755)?
+    daemon.files.write_atomic(path, text)?
+}
+
+const BOTH_UP_TO_DATE: str = "agents up_to_date, claude up_to_date"
+
+test "the skill in the binary is the one in the repository" {
+    provide { std.sys.SystemFs } { assert std.sys.Fs.read_text("skills/torrential/SKILL.md")? == SKILL }
+}
+
+test "install writes the copy and links claude to it, and twice changes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("skill")?
+        defer dir.close()?
+        let l = Layout.under(dir.path())
+        assert states(l)? == "agents missing, claude missing"
+        assert said(l.install(.All, false, now(), writes(false))?) == "agents installed, claude installed"
+        assert states(l)? == BOTH_UP_TO_DATE
+        assert std.sys.Fs.read_text("${l.copy}/SKILL.md")? == SKILL
+        assert std.sys.Fs.read_link(l.link)? == "../../.agents/skills/torrential"
+        assert std.sys.Fs.resolve(l.link)? == std.sys.Fs.resolve(l.copy)?
+        assert std.sys.Fs.read_text("${l.copy}/.torrential.json")? == "{\n  \"managed_by\": \"torrential\",\n  \"version\": \"0.1.0\",\n  \"sha256\": \"${daemon.files.sha256(SKILL)}\"\n}"
+        assert said(l.install(.All, false, now(), writes(false))?) == BOTH_UP_TO_DATE
+        assert std.sys.Fs.list(l.copy)?.len() == 2
+    }
+}
+
+test "an older copy is outdated until install or refresh updates it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("skill")?
+        defer dir.close()?
+        let l = Layout.under(dir.path())
+        let _ = l.install(.All, false, old(), writes(false))?
+        assert states(l)? == "agents outdated, claude outdated"
+        assert said(l.install(.All, false, now(), writes(false))?) == "agents updated, claude updated"
+        assert states(l)? == BOTH_UP_TO_DATE
+        let _ = l.install(.All, true, old(), writes(false))?
+        l.refresh(now(), writes(false))?
+        assert std.sys.Fs.read_text("${l.copy}/SKILL.md")? == SKILL
+    }
+}
+
+test "an edited copy is modified, and kept unless forced" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("skill")?
+        defer dir.close()?
+        let l = Layout.under(dir.path())
+        let _ = l.install(.All, false, now(), writes(false))?
+        put("${l.copy}/SKILL.md", "my notes")?
+        assert states(l)? == "agents modified, claude modified"
+        match (try l.install(.All, false, now(), writes(false))) {
+            .Err(e) => {
+                assert e.code == .PathConflict && e.message == "the installed skill was edited after torrential wrote it"
+                assert e.details == Option.Some(core.Details { paths: .Some([l.copy.clone()]) })
+                assert e.hint == Option.Some("keep it, or replace it with torrential skill install --force")
+            }
+            .Ok(_) => assert false,
+        }
+        l.refresh(now(), writes(false))?
+        assert said(l.uninstall(.All, now(), writes(false))?) == "agents kept_modified, claude kept_modified"
+        assert std.sys.Fs.read_text("${l.copy}/SKILL.md")? == "my notes"
+        assert said(l.install(.All, true, now(), writes(false))?) == "agents updated, claude updated"
+        assert states(l)? == BOTH_UP_TO_DATE
+    }
+}
+
+test "copies torrential did not write are foreign, and kept unless forced" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("skill")?
+        defer dir.close()?
+        let l = Layout.under(dir.path())
+        put("${l.copy}/SKILL.md", "someone else's skill")?
+        put("${l.link}/SKILL.md", SKILL)?
+        assert states(l)? == "agents foreign, claude foreign"
+        match (try l.install(.All, false, now(), writes(false))) {
+            .Err(e) => assert e.code == .PathConflict && e.message == "2 installed skills were edited or not written by torrential",
+            .Ok(_) => assert false,
+        }
+        assert said(l.uninstall(.All, now(), writes(false))?) == "agents kept_foreign, claude kept_foreign"
+        assert said(l.install(.All, true, now(), writes(false))?) == "agents updated, claude updated"
+        assert states(l)? == BOTH_UP_TO_DATE
+    }
+}
+
+test "force keeps a claude folder that holds other files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("skill")?
+        defer dir.close()?
+        let l = Layout.under(dir.path())
+        put("${l.link}/references/a.md", "a")?
+        put("${l.link}/SKILL.md", "mine")?
+        match (try l.install(.All, true, now(), writes(false))) { .Err(e) => assert e.code == .PathConflict, .Ok(_) => assert false }
+        assert std.sys.Fs.read_text("${l.link}/SKILL.md")? == "mine"
+    }
+}
+
+test "uninstall removes only what it wrote, and twice finds nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("skill")?
+        defer dir.close()?
+        let l = Layout.under(dir.path())
+        let _ = l.install(.All, false, now(), writes(false))?
+        put("${l.copy}/notes.md", "kept")?
+        assert said(l.uninstall(.All, now(), writes(false))?) == "agents removed, claude removed"
+        assert states(l)? == "agents missing, claude missing"
+        assert std.sys.Fs.read_text("${l.copy}/notes.md")? == "kept"
+        assert said(l.uninstall(.All, now(), writes(false))?) == "agents not_installed, claude not_installed"
+    }
+}
+
+test "uninstalling claude keeps the shared copy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("skill")?
+        defer dir.close()?
+        let l = Layout.under(dir.path())
+        let _ = l.install(.All, false, now(), writes(false))?
+        assert said(l.uninstall(.Claude, now(), writes(false))?) == "claude removed"
+        assert states(l)? == "agents up_to_date, claude missing"
+    }
+}
+
+test "a blocked write in a sandbox names the command for the person" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("skill")?
+        defer dir.close()?
+        let root = "${dir.path()}/shut"
+        std.sys.Fs.create_dir_mode(root, 0o555)?
+        // Root writes anywhere, so there is nothing to see.
+        if (try std.sys.Fs.create_dir_mode("$root/probe", 0o755)).is_ok() { return }
+        let l = Layout.under(root)
+        match (try l.install(.All, false, now(), writes(true))) {
+            .Err(e) => assert e.code == .SandboxWriteBlocked && e.hint == Option.Some("the sandbox blocks this write; ask the user to run it in a terminal: torrential skill install"),
+            .Ok(_) => assert false,
+        }
+        match (try l.install(.All, false, now(), writes(false))) { .Err(e) => assert e.code == .StorageError, .Ok(_) => assert false }
+        assert states(l)? == "agents missing, claude missing"
+    }
+}
+
+test "a crash before the first skill file lands reads as missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("skill")?
+        defer dir.close()?
+        let l = Layout.under(dir.path())
+        put("${l.copy}/.torrential.json", std.json.encode(now().sidecar()))?
+        assert states(l)? == "agents missing, claude missing"
+        assert said(l.install(.All, false, now(), writes(false))?) == "agents installed, claude installed"
+    }
+}
+
+test "the project's copy goes under the current folder" {
+    let l = Layout.new(.Project, daemon.Env.of([("HOME", "/nonexistent")]), "/src/p")?
+    assert l.copy == "/src/p/.agents/skills/torrential"
+    assert command("install", .Claude, .Project, true, "/src/my repo") == "cd '/src/my repo' && torrential skill install --agent claude --scope project --force"
+    match (try Layout.new(.User, daemon.Env.of([]), "/src/p")) { .Err(e) => assert e.message == "HOME is not set", .Ok(_) => assert false }
+}

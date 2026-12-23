@@ -15,7 +15,7 @@ const SHORT_HELP: str = r#"torrential searches torrent indexes and downloads tor
 Run torrential --help for every command, or torrential schema for JSON.
 "#
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     let env = daemon.Env.from_process()
     let line: Vec<str> = [match std.sys.Env.arg0_bytes() { .Some(b) => b.to_str() ?? "", .None => "" }]
     for a in std.os.args() { line.push(a.clone()) }
@@ -26,7 +26,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     started(line, env)
 }
 
-fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host } {
+fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc } {
     let words = line[1..].to_vec()
     let terminal = std.sys.Stdio.is_tty(1)
     let look = cli.args.Look { width: terminal_width(), color: cli.output.has_color(1) }
@@ -46,11 +46,7 @@ fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host } {
         "" => { let _ = try std.sys.Stdio.write_out(SHORT_HELP); 0 }
         "schema" => { let _ = try std.sys.Stdio.write_out(cli.output.json_document(cli.schema.document(cli.args.program(), env.version()), .None)); 0 }
         "completions" => completions(m, mode),
-        _ => {
-            let e = core.Error.internal("torrential ${m.command} is not ported to Blood yet")
-            cli.output.print_error(mode, e)
-            daemon.exit.code(e.code)
-        }
+        _ => cli.client.run(m, mode, env),
     }
 }
 

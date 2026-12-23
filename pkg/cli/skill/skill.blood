@@ -1,0 +1,265 @@
+/// The skill coding agents load: one copy in the shared `.agents/skills` folder, and a link to it where Claude Code
+/// looks.
+namespace cli.skill
+
+const FILE: str = "SKILL.md"
+/// Says beside the copy that torrential wrote it, and what it wrote.
+const SIDECAR: str = ".torrential.json"
+const LINK: str = "../../.agents/skills/torrential"
+
+@derive(Copy, Eq, Show)
+pub enum Agent { Agents, Claude, All }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Scope { User, Project }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Target { Agents, Claude }
+
+pub fn Target.word(t: Target) -> str { core.codec.word(t) }
+
+pub fn Agent.covers(a: Agent, t: Target) -> bool { a == .All || (if t == .Agents { a == .Agents } else { a == .Claude }) }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum State {
+    Missing,
+    UpToDate,
+    /// As an older torrential wrote it.
+    Outdated,
+    /// Edited since torrential wrote it.
+    Modified,
+    /// Not written by torrential.
+    Foreign,
+}
+
+pub fn State.word(s: State) -> str { core.codec.word(s) }
+
+/// The skill a binary holds.
+pub struct Shipped { pub text: str, pub version: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Installed { pub target: Target, pub path: str, pub state: State, pub version: Option<str> }
+
+/// What a command did to one target.
+@derive(Eq, Show, std.Json)
+pub struct Change { pub target: Target, pub path: str, pub result: str }
+
+@derive(Eq, Show, std.Json)
+struct Sidecar { managed_by: str, version: str, sha256: str }
+
+fn Shipped.sidecar(s: Shipped) -> Sidecar {
+    Sidecar { managed_by: "torrential", version: s.version.clone(), sha256: daemon.files.sha256(s.text) }
+}
+
+fn Sidecar.pretty(s: Sidecar) -> str {
+    "{\n  \"managed_by\": ${std.json.encode(s.managed_by)},\n  \"version\": ${std.json.encode(s.version)},\n  \"sha256\": ${std.json.encode(s.sha256)}\n}"
+}
+
+/// Where the copy and the link to it go.
+pub struct Layout { pub copy: str, pub link: str }
+
+@derive(Copy, Eq, Show)
+enum Link { Absent, ToCopy, Other }
+
+pub fn Layout.new(scope: Scope, env: daemon.Env, cwd: str) -> Layout fails { core.Error } {
+    match scope {
+        .User => match env.home() { .Some(home) => Layout.under(home), .None => fail core.Error.new(.Usage, "HOME is not set") },
+        .Project => Layout.under(cwd),
+    }
+}
+
+pub fn Layout.under(root: str) -> Layout {
+    Layout { copy: daemon.files.join(root, ".agents/skills/torrential"), link: daemon.files.join(root, ".claude/skills/torrential") }
+}
+
+/// The path with its links followed, or None when nothing is there.
+fn real(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch { _ => .None }
+}
+
+fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(path)?.kind) } catch { _ => .None }
+}
+
+fn Layout.link_kind(l: Layout) -> Link needs { std.sys.Fs } {
+    match kind_at(l.link) {
+        .None => .Absent,
+        .Some(kind) => {
+            if kind != .Symlink { return .Other }
+            let to: Option<str> = try std.sys.Fs.read_link(l.link)
+            let at = real(l.link)
+            if to == Option.Some(LINK) || at.is_some() && at == real(l.copy) { .ToCopy } else { .Other }
+        }
+    }
+}
+
+/// The command that does this again, for messages.
+pub fn command(verb: str, agent: Agent, scope: Scope, force: bool, cwd: str) -> str {
+    let words = "torrential skill $verb"
+    match agent { .All => {}, .Agents => words.push(" --agent agents"), .Claude => words.push(" --agent claude") }
+    if scope == .Project { words.push(" --scope project") }
+    if force { words.push(" --force") }
+    if scope == .Project { "cd ${cli.output.shell_word(cwd)} && $words" } else { words }
+}
+
+pub fn Layout.status(l: Layout, shipped: Shipped) -> Vec<Installed> needs { std.sys.Fs } fails { core.Error } {
+    let found = copy_state(l.copy, shipped)?
+    let version: Option<str> = match found.1 { .Some(s) => .Some(s.version.clone()), .None => .None }
+    let link: Installed = match l.link_kind() {
+        .Absent => Installed { target: .Claude, path: l.link.clone(), state: .Missing, version: .None },
+        .ToCopy => Installed { target: .Claude, path: l.link.clone(), state: found.0, version: version.clone() },
+        .Other => Installed { target: .Claude, path: l.link.clone(), state: .Foreign, version: .None },
+    }
+    [Installed { target: .Agents, path: l.copy.clone(), state: found.0, version: version.clone() }, move link]
+}
+
+pub fn Layout.install(l: Layout, agent: Agent, force: bool, shipped: Shipped, writes: daemon.files.Writes) -> Vec<Change>
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error }
+{
+    let found = copy_state(l.copy, shipped)?
+    let link = l.link_kind()
+    let conflicts: Vec<(str, State)> = []
+    if found.0 == .Modified || found.0 == .Foreign { conflicts.push((l.copy.clone(), found.0)) }
+    if agent.covers(.Claude) && link == .Other { conflicts.push((l.link.clone(), State.Foreign)) }
+    if !force && conflicts.len() > 0 { fail conflict(conflicts, writes) }
+    let result = write_copy(l.copy, found.0, found.1, shipped, writes)?
+    let changes = [Change { target: .Agents, path: l.copy.clone(), result: result.clone() }].to_vec()
+    if agent.covers(.Claude) {
+        let done: str = match link {
+            .ToCopy => result.clone(),
+            .Absent => { write_link(l.link, writes)?; "installed" }
+            .Other => { replace_with_link(l.link, writes)?; "updated" }
+        }
+        changes.push(Change { target: .Claude, path: l.link.clone(), result: done })
+    }
+    changes
+}
+
+/// Rewrites a copy that an older torrential wrote and nobody edited.
+pub fn Layout.refresh(l: Layout, shipped: Shipped, writes: daemon.files.Writes) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+    let found = copy_state(l.copy, shipped)?
+    if found.0 == .Outdated { let _ = write_copy(l.copy, found.0, found.1, shipped, writes)? }
+}
+
+pub fn Layout.uninstall(l: Layout, agent: Agent, shipped: Shipped, writes: daemon.files.Writes) -> Vec<Change> needs { std.sys.Fs } fails { core.Error } {
+    let copy = copy_state(l.copy, shipped)?.0
+    let kept: Option<str> = match copy { .Modified => .Some("kept_modified"), .Foreign => .Some("kept_foreign"), _ => .None }
+    let link: str = match l.link_kind() {
+        .Absent => "not_installed",
+        .Other => "kept_foreign",
+        .ToCopy => match kept {
+            .Some(why) => why.clone(),
+            .None => { remove(l.link, writes)?; "removed" }
+        },
+    }
+    let changes: Vec<Change> = []
+    if agent.covers(.Agents) {
+        let result: str = match kept {
+            .Some(why) => why.clone(),
+            .None => {
+                for file in [FILE, SIDECAR] {
+                    let path = daemon.files.join(l.copy, file)
+                    try { daemon.files.remove(path)? } catch { std.sys.IoError { kind, path: at } => fail writes.error(path, std.sys.IoError { kind, path: at }) }
+                }
+                // Files of someone else keep the folder.
+                let _ = try std.sys.Fs.remove(l.copy)
+                if copy == .Missing { "not_installed" } else { "removed" }
+            }
+        }
+        changes.push(Change { target: .Agents, path: l.copy.clone(), result })
+    }
+    changes.push(Change { target: .Claude, path: l.link.clone(), result: link })
+    changes
+}
+
+fn remove(path: str, writes: daemon.files.Writes) needs { std.sys.Fs } fails { core.Error } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, path: at } => fail writes.error(path, std.sys.IoError { kind, path: at }) }
+}
+
+fn make_folder(path: str, writes: daemon.files.Writes) needs { std.sys.Fs } fails { core.Error } {
+    try { daemon.files.make_folders(path, 0o777)? } catch { std.sys.IoError { kind, path: at } => fail writes.error(path, std.sys.IoError { kind, path: at }) }
+}
+
+/// What stands in the copy's folder, and what the note beside it says.
+fn copy_state(dir: str, shipped: Shipped) -> (State, Option<Sidecar>) needs { std.sys.Fs } fails { core.Error } {
+    let sidecar: Option<Sidecar> = try {
+        let read = std.json.decode_bytes<Sidecar>(std.sys.Fs.read(daemon.files.join(dir, SIDECAR))?)?
+        if read.managed_by == "torrential" { .Some(move read) } else { .None }
+    } catch { _ => .None }
+    let path = daemon.files.join(dir, FILE)
+    let text: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return (.Missing, move sidecar),
+        std.sys.IoError { kind, path: at } => {
+            let why = daemon.files.why(std.sys.IoError { kind, path: at })
+            fail core.Error.new(.StorageError, "cannot read $path: $why").hinted("fix the permissions of that file")
+        }
+    }
+    let ours: [u8] = shipped.text
+    let state: State = match sidecar {
+        .None => .Foreign,
+        .Some(s) => if text.view_of() == ours { .UpToDate } else if s.sha256 == daemon.files.sha256(text) { .Outdated } else { .Modified },
+    }
+    (state, move sidecar)
+}
+
+/// Writes the note before the skill the first time, and after it from then on, so that a crash between the two never
+/// makes torrential's own copy look like someone else's.
+fn write_copy(dir: str, state: State, sidecar: Option<Sidecar>, shipped: Shipped, writes: daemon.files.Writes) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error }
+{
+    let wanted = shipped.sidecar()
+    make_folder(dir, writes)?
+    if sidecar.is_none() { write(daemon.files.join(dir, SIDECAR), wanted.pretty(), writes)? }
+    if state != .UpToDate { write(daemon.files.join(dir, FILE), shipped.text, writes)? }
+    if sidecar is .Some(s) { if s != wanted { write(daemon.files.join(dir, SIDECAR), wanted.pretty(), writes)? } }
+    match state { .Missing => "installed", .UpToDate => "up_to_date", .Outdated | .Modified | .Foreign => "updated" }
+}
+
+fn write(path: str, text: str, writes: daemon.files.Writes) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+    try { daemon.files.write_atomic(path, text)? } catch { std.sys.IoError { kind, path: at } => fail writes.error(path, std.sys.IoError { kind, path: at }) }
+}
+
+fn write_link(link: str, writes: daemon.files.Writes) needs { std.sys.Fs, std.sys.Process } fails { core.Error } {
+    make_folder(daemon.files.parent(link) ?? "", writes)?
+    let partial = daemon.files.temporary(link)
+    let _ = try std.sys.Fs.remove(partial)
+    try {
+        std.sys.Fs.symlink(LINK, partial)?
+        std.sys.Fs.rename(partial, link)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = try std.sys.Fs.remove(partial)
+            fail writes.error(link, std.sys.IoError { kind, path })
+        }
+    }
+}
+
+/// Puts the link where a folder with only a skill in it stands, or a file or another link.
+fn replace_with_link(link: str, writes: daemon.files.Writes) needs { std.sys.Fs, std.sys.Process } fails { core.Error } {
+    if kind_at(link) == Option.Some(std.sys.FileKind.Dir) {
+        let listed = try { std.sys.Fs.list_lossless(link)? } catch { std.sys.IoError { kind, path } => fail writes.error(link, std.sys.IoError { kind, path }) }
+        let only_skill = listed.invalid.is_empty()
+        for e in listed.entries { if e.name != FILE && e.name != SIDECAR { only_skill = false } }
+        if !only_skill {
+            fail core.Error.new(.PathConflict, "$link contains files torrential did not write, so it was not replaced")
+                .hinted("move it aside, then run ${writes.rerun}")
+        }
+        for e in listed.entries { remove(daemon.files.join(link, e.name), writes)? }
+        remove(link, writes)?
+    }
+    write_link(link, writes)?
+}
+
+fn conflict(conflicts: Vec<(str, State)>, writes: daemon.files.Writes) -> core.Error {
+    let one = conflicts.len() == 1
+    let message = if !one { "${core.units.count(conflicts.len(), "installed skill")} were edited or not written by torrential" }
+        else if conflicts[0].1 == .Modified { "the installed skill was edited after torrential wrote it" }
+        else { "the installed skill was not written by torrential" }
+    let it = if one { "it" } else { "them" }
+    core.Error.new(.PathConflict, message)
+        .detailed(core.Details { paths: .Some([c.0.clone() for c in conflicts]) })
+        .hinted("keep $it, or replace $it with ${writes.rerun} --force")
+}
