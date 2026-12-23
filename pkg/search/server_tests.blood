@@ -1,0 +1,214 @@
+/// A web server on this machine for the tests, which answers what it is told to and counts what it is asked.
+namespace search
+
+/// One answer.
+@derive(Eq, Show)
+struct Canned {
+    status: u16
+    body: Vec<u8> = []
+    /// Waited before the head, and between the head and the body, in milliseconds.
+    delay: u64 = 0
+    stall: u64 = 0
+    /// Whether the head says how long the body is.
+    sized: bool = true
+    /// Lines the head has besides, where `*` stands for what followed the route's prefix.
+    also: str = ""
+}
+
+fn ok(body: [u8]) -> Canned { Canned { status: 200, body: std.slice.to_vec(body) } }
+
+fn file(name: str) -> Canned needs { std.sys.Fs } fails { std.sys.IoError } { ok(fixture(name)?.view_of()) }
+
+fn status(code: u16) -> Canned { Canned { status: code, body: std.bytes.of_str("no") } }
+
+fn after(ms: u64, move c: Canned) -> Canned { Canned { delay: ms, ..c } }
+
+fn moved(to: str) -> Canned { Canned { status: 302, also: "Location: $to\r\n" } }
+
+/// The answers to what starts with `prefix`, one after another, the last one for good.
+@derive(Eq, Show)
+struct Route { prefix: str, replies: Vec<Canned> }
+
+fn at_path(prefix: str, reply: Canned) -> Route { Route { prefix: prefix.clone(), replies: [reply.clone()] } }
+
+fn in_turn(prefix: str, replies: Vec<Canned>) -> Route { Route { prefix: prefix.clone(), replies: replies.clone() } }
+
+struct Site {
+    listener: std.os.Fd
+    port: u16
+    routes: Vec<Route>
+    /// Every request's head, in the order they came.
+    heard: std.sync.Mutex<Vec<str>>
+    stopped: std.sync.Atomic<bool>
+}
+
+fn Site.open(routes: Vec<Route>) -> Site needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    Site { listener, port, routes: routes.clone(), heard: std.sync.Mutex.new<Vec<str>>([]), stopped: std.sync.Atomic.new<bool>(false) }
+}
+
+fn Site.close(move s: Site) needs { std.sys.Net } {
+    let Site { listener, heard, .. } = s
+    std.sys.Net.close(move listener) ?? ()
+    let _ = std.sync.Mutex.into_inner(move heard)
+}
+
+fn Site.base(s: Site) -> str { "http://127.0.0.1:${s.port}" }
+
+/// The paths asked for so far.
+fn Site.asked(s: Site) -> Vec<str> {
+    let heads: Vec<str> = s.heard.with { mut heard => heard.clone() }
+    [path_in(head) for head in heads]
+}
+
+fn path_in(head: str) -> str {
+    let words = core.text.split(head, " ")
+    if words.len() > 1 { words[1].clone() } else { "/" }
+}
+
+/// How often the route of `prefix` was asked.
+fn Site.hits(s: Site, prefix: str) -> u64 {
+    let n: u64 = 0
+    for path in s.asked() { if s.route(path) is .Some(i) { if s.routes[i].prefix == prefix { n += 1 } } }
+    n
+}
+
+fn Site.route(s: Site, path: str) -> Option<u64> { s.routes.find_index({ r => path.starts_with(r.prefix) }) }
+
+/// Endpoints for `sources`, each under its own name.
+fn Site.config(s: Site, sources: Vec<str>) -> SearchConfig {
+    let endpoints: Map<str, str> = Map.new()
+    for name in sources { let _ = endpoints.insert(name.clone(), "${s.base()}/$name/") }
+    SearchConfig { endpoints }
+}
+
+/// A connection being served.
+struct Visit { fd: std.os.Fd, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64 = 0, body: Vec<u8> = [], head_at: u64 = 0, body_at: u64 = 0, stage: Stage = .Reading }
+
+@derive(Copy, Eq, Show)
+enum Stage { Reading, Waiting, Stalling, Sending, Done }
+
+/// Answers until `Site.stop`.
+fn Site.serve(s: Site) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let visits: Vec<Visit> = []
+    while !s.stopped.load(.SeqCst) {
+        loop {
+            let came: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(s.listener)
+            match move came { .Some(fd) => visits.push(Visit { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }), .None => break }
+        }
+        for i in 0..visits.len() { s.go_on(mut visits[i]) }
+        let left: Vec<Visit> = []
+        for v in move visits { if v.stage == Stage.Done { end_visit(move v) } else { left.push(v) } }
+        visits = left
+        let slept: Option<()> = try std.tasks.sleep(std.time.millis(1))
+        if slept.is_none() { break }
+    }
+    for v in move visits { end_visit(move v) }
+}
+
+fn Site.stop(s: Site) { s.stopped.store(true, .SeqCst) }
+
+fn end_visit(move v: Visit) needs { std.sys.Net } {
+    let Visit { fd, .. } = v
+    std.sys.Net.close(move fd) ?? ()
+}
+
+fn would_wait(e: std.sys.IoError) -> bool { match e.kind { .WouldBlock => true, .Other { code } => code == std.os.EAGAIN, _ => false } }
+
+fn Site.go_on(s: Site, mut v: Visit) needs { std.sys.Net, std.sys.Clock } {
+    if v.stage == Stage.Reading {
+        let got: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(v.fd, mut v.rx, 65536)? }
+        match got {
+            .Ok(n) => if n == 0 { v.stage = .Done },
+            .Err(e) => if !would_wait(e) { v.stage = .Done },
+        }
+        let text = std.text.from_utf8_lossy(v.rx.view_of())
+        let end: Option<u64> = try text.find("\r\n\r\n")
+        if end is .Some(end) { if whole_request(text, end) { s.answer(mut v, text) } }
+    }
+    let now = std.sys.Clock.now()
+    if v.stage == Stage.Waiting && now >= v.head_at { v.stage = .Stalling }
+    if v.stage == Stage.Stalling && now >= v.body_at {
+        v.tx.push_bytes(v.body)
+        v.stage = .Sending
+    }
+    while (v.stage == Stage.Sending || v.stage == Stage.Stalling) && v.sent < v.tx.len() {
+        let sent: Result<u64, std.sys.IoError> = try { std.sys.Net.send_from(v.fd, v.tx, v.sent)? }
+        match sent {
+            .Ok(n) => v.sent += n,
+            .Err(e) => {
+                if !would_wait(e) { v.stage = .Done }
+                return
+            }
+        }
+    }
+    if v.stage == Stage.Sending { v.stage = .Done }
+}
+
+/// Whether the body the head at `text[0..end]` promises is here too.
+fn whole_request(text: str, end: u64) -> bool {
+    let mark = "\r\ncontent-length: "
+    let from = std.text.lower(text).find(mark) ?? return true
+    if from > end { return true }
+    let to = std.text.find_from(text, "\r\n", from + mark.len()) ?? text.len()
+    text.len() >= end + 4 + (std.text.parse_u64(text[from + mark.len()..to]) ?? 0)
+}
+
+fn Site.answer(s: Site, mut v: Visit, request: str) needs { std.sys.Clock } {
+    let path = path_in(request)
+    let nth: u64 = 0
+    let reply = status(404)
+    let rest = ""
+    if s.route(path) is .Some(i) {
+        nth = s.hits(s.routes[i].prefix)
+        reply = s.routes[i].replies[std.num.min<u64>(nth, s.routes[i].replies.len() - 1)].clone()
+        rest = path[s.routes[i].prefix.len()..path.len()].clone()
+    }
+    s.heard.with { mut heard => heard.push(request.clone()) }
+    let head = "HTTP/1.1 ${reply.status} X\r\nConnection: close\r\n${core.text.join(core.text.split(reply.also, "*"), rest)}"
+    if reply.sized { head.push("Content-Length: ${reply.body.len()}\r\n") }
+    v.tx.push_bytes(std.bytes.of_str("$head\r\n"))
+    v.body = reply.body.clone()
+    v.head_at = std.sys.Clock.now() + reply.delay * MILLISECOND
+    v.body_at = v.head_at + reply.stall * MILLISECOND
+    v.stage = .Waiting
+}
+
+/// What `search` answers while `site` serves and its worker works.
+fn Site.search(s: Site, search: Search, q: core.SearchQuery) -> Result<core.SearchResult, core.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    s.searches(search, [q.clone()])[0].clone()
+}
+
+/// What `search` answers to each of `queries`, one after another. Its worker has ended after that.
+fn Site.searches(s: Site, search: Search, queries: Vec<core.SearchQuery>) -> Vec<Result<core.SearchResult, core.Error>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<Result<core.SearchResult, core.Error>> = []
+    s.stopped.store(false, .SeqCst)
+    provide { Web.Live(tls.TrustStore.new(), fetch.Proxies.none()), Watch.Nobody } {
+        scope {
+            let serving = fork { s.serve() }
+            let working = fork { search.work() }
+            for q in queries { out.push(try { search.search(q)? }) }
+            search.stop()
+            std.tasks.Task.join_ok(move working)
+            s.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+    out
+}
+
+fn shut(move s: Search) { ResultCache.close(Search.close(move s)) }
+
+/// A folder of its own for a test.
+fn scratch(name: str) -> str needs { std.sys.Clock } { "/tmp/torrential-search-$name-${std.sys.Clock.wall().ns}" }
+
+fn remove_scratch(dir: str) needs { std.sys.Fs } { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+
+/// Makes the file at `path` two days old.
+fn aged(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: std.sys.Clock.wall().ns - 2 * 86_400_000_000_000 } })?
+}
