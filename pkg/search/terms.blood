@@ -24,16 +24,18 @@ pub fn Terms.parse(text: str) -> Terms {
     let lower = core.text.lower(core.text.sanitize(text))
     let words: Vec<str> = []
     let year: Option<u16> = .None
-    for word in tokens(lower) {
-        if words.contains(word) { continue }
+    let flat = folded(lower)
+    for word in tokens(flat) {
+        if core.text.has(words, word) { continue }
         if year.is_none() { year = core.name.year(word) }
-        words.push(word.clone())
+        words.push(word.to_owned())
     }
     Terms { text: lower, words, year }
 }
 
 pub fn Terms.relevance(t: Terms, name: str) -> Relevance {
-    let name_tokens = tokens(name)
+    let flat = folded(name)
+    let name_tokens = tokens(flat)
     let year: YearMatch = match t.year {
         .None => .Absent,
         .Some(wanted) => {
@@ -52,14 +54,16 @@ pub fn Terms.relevance(t: Terms, name: str) -> Relevance {
 
 /// How many words `name` has beyond those of the search.
 pub fn Terms.extra_words(t: Terms, name: str) -> u16 {
-    let name_tokens = tokens(name)
+    let flat = folded(name)
+    let name_tokens = tokens(flat)
     let matched = t.hits(name, name_tokens)
     clamp_u16(if name_tokens.len() > matched { name_tokens.len() - matched } else { 0 })
 }
 
 /// Whether `name` holds a word of the search that says something, unless none does.
 pub fn Terms.is_relevant(t: Terms, name: str) -> bool {
-    let hits = t.matches(name, tokens(name))
+    let flat = folded(name)
+    let hits = t.matches(name, tokens(flat))
     let telling = false
     for word in t.words { if !core.text.has(STOPWORDS, word) { telling = true } }
     for i in 0..t.words.len() {
@@ -70,10 +74,11 @@ pub fn Terms.is_relevant(t: Terms, name: str) -> bool {
 
 /// Whether `name` holds every word of the search.
 pub fn Terms.covers(t: Terms, name: str) -> bool {
-    !t.words.is_empty() && t.hits(name, tokens(name)) == t.words.len()
+    let flat = folded(name)
+    !t.words.is_empty() && t.hits(name, tokens(flat)) == t.words.len()
 }
 
-priv fn Terms.hits(t: Terms, name: str, name_tokens: Vec<str>) -> u64 {
+priv fn Terms.hits(t: Terms, name: str, name_tokens: Vec<view str>) -> u64 {
     let n: u64 = 0
     for hit in t.matches(name, name_tokens) { if hit { n += 1 } }
     n
@@ -81,37 +86,43 @@ priv fn Terms.hits(t: Terms, name: str, name_tokens: Vec<str>) -> u64 {
 
 /// Whether each word of the search is in `name`. Two or three words side by side in either count as one, so
 /// that `spiderman` finds `Spider-Man`.
-priv fn Terms.matches(t: Terms, name: str, name_tokens: Vec<str>) -> Vec<bool> {
-    let folded = if t.words.any({ w => !std.text.is_ascii(w) }) { core.text.lower(name) } else { "" }
-    let hits: Vec<bool> = [if std.text.is_ascii(w) { holds(name_tokens, w) } else { folded.contains(w) } for w in t.words]
+priv fn Terms.matches(t: Terms, name: str, name_tokens: Vec<view str>) -> Vec<bool> {
+    let hits: Vec<bool> = []
+    let lower = ""
+    for w in t.words {
+        if std.text.is_ascii(w) {
+            hits.push(holds(name_tokens, w))
+        } else {
+            if lower.is_empty() { lower = core.text.lower(name) }
+            hits.push(lower.contains(w))
+        }
+    }
     for run in 2..=3u64 {
         if t.words.len() < run { break }
         for i in 0..=t.words.len() - run {
-            if joinable(t.words, i, run) && holds(name_tokens, joined(t.words, i, run)) {
-                for j in i..i + run { hits[j] = true }
-            }
+            if !joinable(t.words, i, run) { continue }
+            let joined = ""
+            for j in i..i + run { joined.push(t.words[j]) }
+            if holds(name_tokens, joined) { for j in i..i + run { hits[j] = true } }
         }
     }
     hits
 }
 
-/// Whether `s` is one of `words`, or two or three of them side by side.
-fn holds(words: Vec<str>, s: str) -> bool {
-    for from in 0..words.len() {
-        let at: u64 = 0
-        for run in 1..=3u64 {
-            if from + run > words.len() || !s[at..s.len()].starts_with(words[from + run - 1]) { break }
-            at += words[from + run - 1].len()
-            if at == s.len() && joinable(words, from, run) { return true }
+/// Whether `word` is one of `tokens`, or two or three of them side by side.
+fn holds(tokens: Vec<view str>, word: str) -> bool {
+    for i in 0..tokens.len() {
+        if !word.starts_with(tokens[i]) { continue }
+        let used = tokens[i].len()
+        if used == word.len() { return true }
+        for j in i + 1..std.num.min<u64>(i + 3, tokens.len()) {
+            if core.text.is_digits(tokens[j - 1]) && core.text.is_digits(tokens[j]) { break }
+            if !word[used..word.len()].starts_with(tokens[j]) { break }
+            used += tokens[j].len()
+            if used == word.len() { return true }
         }
     }
     false
-}
-
-fn joined(words: Vec<str>, from: u64, run: u64) -> str {
-    let out = ""
-    for i in from..from + run { out.push(words[i]) }
-    out
 }
 
 /// Two numbers side by side are not one word.
@@ -124,7 +135,8 @@ fn joinable(words: Vec<str>, from: u64, run: u64) -> bool {
 
 /// Orders names by their words, and a higher number first, so newer versions and dates lead.
 pub fn newer_first(a: str, b: str) -> Ordering {
-    let (left, right) = (tokens(a), tokens(b))
+    let (one, other) = (folded(a), folded(b))
+    let (left, right) = (tokens(one), tokens(other))
     for i in 0..std.num.min<u64>(left.len(), right.len()) {
         let (x, y) = (core.text.parse_u64(left[i]), core.text.parse_u64(right[i]))
         let order: Ordering = match x {
@@ -136,6 +148,19 @@ pub fn newer_first(a: str, b: str) -> Ordering {
     left.len().cmp(right.len())
 }
 
-fn tokens(s: str) -> Vec<str> { [core.text.lower(w) for w in core.name.words(s)] }
+/// `s` in lower case, for `tokens` to split.
+fn folded(s: str) -> str {
+    if std.text.is_ascii(s) { return core.text.lower(s) }
+    // Each word by itself, since the letters around one can change its lower case.
+    let out = std.text.with_capacity(s.len() + 8)
+    for w in core.name.word_views(s) {
+        if !out.is_empty() { out.push(" ") }
+        out.push(core.text.lower(w))
+    }
+    out
+}
+
+/// The words of a text that `folded` gave.
+fn tokens(flat: str) -> Vec<view str> { if std.text.is_ascii(flat) { core.name.word_views(flat) } else { flat.split_views(" ") } }
 
 fn clamp_u16(n: u64) -> u16 { if n > 0xFFFF { 0xFFFF } else { n.to_u16() } }

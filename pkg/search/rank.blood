@@ -84,7 +84,8 @@ const OLD_CODECS: [str; 4] = ["xvid", "divx", "mpeg2", "theora"]
 fn codec_of(c: Candidate, video: Option<VideoFile>) -> Option<VideoCodec> {
     if video is .Some(v) { if v.codec.is_some() { return v.codec } }
     if c.quality.codec is .Some(codec) { return .Some(.Modern(codec)) }
-    for tag in core.name.tags(c.release.name) { if core.text.has(OLD_CODECS, tag) { return .Some(.Old) } }
+    let lower = core.text.ascii_lower(c.release.name)
+    for tag in core.name.tag_views(lower) { if core.text.has(OLD_CODECS, tag) { return .Some(.Old) } }
     .None
 }
 
@@ -290,7 +291,7 @@ fn order_key(c: Candidate, sort: core.Sort, profile: core.Profile, video_search:
     let r = c.release
     let mbps: Option<f64> = match c.title { .Some(t) => t.mbps, .None => .None }
     let fit = fits(profile, r.size, c.quality, mbps)
-    let key: Vec<u64> = []
+    let key: Vec<u64> = Vec.with_capacity(40)
     if c.title is .Some(t) { play_key(mut key, c, t, profile, fit) }
     match sort {
         .Relevance => {}

@@ -38,25 +38,28 @@ pub fn merged(query: core.SearchQuery, profile: core.Profile, terms: Terms, runs
     let sightings: Vec<Sighting> = []
     let from: u64 = 0
     for i in 0..order.len() {
-        let run = runs[order[i]]
-        match run.answer {
-            .Fresh(rows) | .Cached(rows) => for row in rows { sightings.push(Sighting { source: run.source.clone(), row: row.clone() }) },
+        match runs[order[i]].answer {
+            .Fresh(rows) | .Cached(rows) => for n in 0..rows.len() { sightings.push(Sighting { source: runs[order[i]].source, row: rows[n] }) },
             .Failed(_) => {}
         }
-        if i + 1 == order.len() || runs[order[i + 1]].source.name != run.source.name {
+        if i + 1 == order.len() || runs[order[i + 1]].source.name != runs[order[i]].source.name {
             sources.push(report(runs, order[from..i + 1]))
             from = i + 1
         }
     }
     let hidden_adult: u32 = 0
-    let kept = filter(merge(sightings, terms), query, mut hidden_adult)
+    let kept = filter(move merge(sightings, terms), query, mut hidden_adult)
     rank(mut kept, query.sort, profile)
     let total = clamp_u32(kept.len())
     if kept.len() > query.limit.to_u64() { kept.truncate(query.limit.to_u64()) }
     let releases: Vec<core.Release> = [c.shown() for c in kept]
     let asked = query.clone()
     asked.profile = profile.clone()
-    let linked: Vec<Linked> = [Linked { release: c.release.clone(), source: c.private_url.clone() } for c in kept]
+    let linked: Vec<Linked> = Vec.with_capacity(kept.len())
+    for c in move kept {
+        let Candidate { release, private_url, .. } = move c
+        linked.push(Linked { release, source: private_url })
+    }
     Assembled { result: core.SearchResult { query: asked, releases, total, hidden_adult, sources, elapsed_ms }, linked }
 }
 
@@ -149,7 +152,7 @@ priv fn Candidate.shown(c: Candidate) -> core.Release {
 }
 
 /// One source's row.
-struct Sighting { source: SourceMeta, row: Observation }
+struct Sighting { source: view SourceMeta, row: view Observation }
 
 fn merge(sightings: Vec<Sighting>, terms: Terms) -> Vec<Candidate> {
     // A torrent listed by its v2 hash alone joins the listing that gives both.
@@ -274,8 +277,8 @@ fn combine(id: core.ReleaseId, sightings: Vec<Sighting>, group: Vec<u64>, terms:
     let trackers: std.BTreeSet<str> = std.BTreeSet.new()
     let authorities: Vec<(u16, str)> = []
     for i in group {
-        let s = sightings[i].source.clone()
-        let o = sightings[i].row.clone()
+        let s = sightings[i].source
+        let o = sightings[i].row
         peers = more_peers(peers, o.peers)
         if o.downloads is .Some(n) { downloads = .Some(std.num.max<u64>(n, downloads ?? 0)) }
         for f in o.flags { core.add_flag(mut flags, f) }
@@ -345,43 +348,40 @@ fn greater32(a: Option<[u8; 32]>, b: [u8; 32]) -> [u8; 32] {
     match a { .Some(x) => if std.text.cmp(std.enc.hex_str(x), std.enc.hex_str(b)) is .Greater { x } else { b }, .None => b }
 }
 
-fn filter(candidates: Vec<Candidate>, q: core.SearchQuery, mut hidden_adult: u32) -> Vec<Candidate> {
+fn filter(move candidates: Vec<Candidate>, q: core.SearchQuery, mut hidden_adult: u32) -> Vec<Candidate> {
     let kept: Vec<Candidate> = []
-    for c in candidates {
+    for c in move candidates {
         let r = c.release
         if q.category is .Some(want) { if r.category != Option.Some(want) { continue } }
         if q.min_seeds is .Some(min) { if r.seeders is .Some(s) { if s < min { continue } } else { continue } }
         if q.max_size is .Some(max) { if r.size is .Some(s) { if s > max { continue } } else { continue } }
-        let own: Option<Candidate> = match q.wanted { .Some(w) => fitted(c, w, q.profile.preferences.language), .None => .Some(c.clone()) }
-        if own is .Some(fit) {
-            if !q.adult && core.has_flag(fit.release.flags, .Adult) { hidden_adult += 1 } else { kept.push(fit) }
-        }
+        if q.wanted is .Some(w) { if !fitted(mut c, w, q.profile.preferences.language) { continue } }
+        if !q.adult && core.has_flag(c.release.flags, .Adult) { hidden_adult += 1 } else { kept.push(move c) }
     }
     kept
 }
 
-/// The candidate as a release of the wanted title, or None when it is another title or an extra such as its
-/// trailer, when its swarm is known to be dead, or when its bitrate says it is a fake.
-fn fitted(c: Candidate, wanted: core.Wanted, chosen: Option<core.Language>) -> Option<Candidate> {
-    if c.extra { return .None }
-    let reading = wanted.fit(c.release.name)?
-    let own_swarm = swarm(c.release.seeders, c.lawful)?
+/// Notes on the candidate how it is a release of the wanted title. False when it is another title or an extra such
+/// as its trailer, when its swarm is known to be dead, or when its bitrate says it is a fake.
+fn fitted(mut c: Candidate, wanted: core.Wanted, chosen: Option<core.Language>) -> bool {
+    if c.extra { return false }
+    let .Some(reading) = wanted.fit(c.release.name) else { return false }
+    let .Some(own_swarm) = swarm(c.release.seeders, c.lawful) else { return false }
     let mbps = bitrate(c.release.size, reading.span, wanted)
     // A batch that counts its episodes says how many it holds, which may be a few of a season.
     if reading.span is .Season(_) | .Complete {
         if reading.counted is .Some(run) { mbps = per_episode(c.release.size, counted(run.0, run.1), wanted) }
     }
-    if mbps is .Some(m) { if m < FAKE_MBPS { return .None } }
-    let out = c.clone()
-    out.release.span = .Some(reading.span)
-    out.release.swarm = .Some(own_swarm)
-    out.release.spoken = .Some(c.spoken.clone())
-    out.title = .Some(TitleFit {
+    if mbps is .Some(m) { if m < FAKE_MBPS { return false } }
+    c.release.span = .Some(reading.span)
+    c.release.swarm = .Some(own_swarm)
+    c.release.spoken = .Some(c.spoken.clone())
+    c.title = .Some(TitleFit {
         swarm: own_swarm,
         audio: audio(c.spoken, wanted.languages, chosen),
         undated: wanted.namesakes is .Leading && reading.year.is_none(),
         mbps,
         other_words: wanted.other_words(c.release.name),
     })
-    .Some(out)
+    true
 }
