@@ -159,5 +159,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice::there is a release or a draft $GITHUB_REF_NAME already, so this makes none"
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "torrential ${GITHUB_REF_NAME#v}" --notes ""
