@@ -1,0 +1,62 @@
+namespace tui.term
+
+fn shown(k: tui.Key) -> str {
+    let code: str = match k.code { .Char(c) => std.text.from_scalar(c), .F(n) => "F$n", code => "$code"[8..].clone() }
+    "${if k.ctrl { "ctrl+" } else { "" }}${if k.alt { "alt+" } else { "" }}$code${if k.released { " up" } else { "" }}"
+}
+
+fn read(bytes: [u8]) -> str {
+    let r = Reader {}
+    core.text.join([shown(k) for k in r.keys(bytes, false)], " ")
+}
+
+test "reads what terminals send for each key" {
+    let cases: Vec<(str, str)> = [
+        ("aZ é東", "a Z   é 東"),
+        ("\r\t\x7f\n", "Enter Tab Backspace ctrl+j"),
+        ("\x01\x03\x1a\x1c\0", "ctrl+a ctrl+c ctrl+z ctrl+4 ctrl+ "),
+        ("\x1b", "Esc"),
+        ("\x1b\x1b", "Esc"),
+        ("\x1bx", "alt+x"),
+        ("\x1b[A\x1b[B\x1b[C\x1b[D\x1b[H\x1b[F\x1b[Z", "Up Down Right Left Home End BackTab"),
+        ("\x1bOA\x1bOP\x1b[[A\x1b[P\x1b[11~\x1b[24~", "Up F1 F1 F1 F1 F12"),
+        ("\x1b[1~\x1b[2~\x1b[3~\x1b[4~\x1b[5~\x1b[6~", "Home Other Delete End PageUp PageDown"),
+        ("\x1b[1;5D\x1b[1;3C\x1b[3;5~", "ctrl+Left alt+Right ctrl+Delete"),
+        ("\x1b[97u\x1b[99;5u\x1b[97;1:3u\x1b[97:65;2u\x1b[9;2u\x1b[57414u", "a ctrl+c a up A BackTab Enter"),
+    ]
+    for c in cases { assert read(c.0) == c.1 }
+}
+
+test "drops what is no key" {
+    for bytes in ["\x1b[<0;10;10M", "\x1b[M !!", "\x1b[I", "\x1b[200~pasted\x1b[201~", "\x1b[?62c", "\x1b[12;40R", "\x1b[?1u"] {
+        assert read("${bytes}q") == "q"
+    }
+    assert read(b"\xffq\xc3(q") == "q q"
+}
+
+test "a key can come in pieces" {
+    let r = Reader {}
+    assert r.keys("\x1b", true).is_empty() && !r.is_empty()
+    assert r.keys("[1;", false).is_empty()
+    assert r.keys("5A", false) == [tui.Key { code: .Up, ctrl: true }]
+    assert r.keys(b"\xe6\x9d", false).is_empty()
+    assert r.keys(b"\xb1", false) == [tui.Key { code: .Char(std.text.Char(0x6771)) }] && r.is_empty()
+}
+
+@overflow(wrap)
+fn scramble(n: u64) -> u64 { let x = n * 0x9E37_79B9_7F4A_7C15; x ^ x >> 29 }
+
+test "no bytes at all stop the reader" {
+    let parts = ["\x1b", "\x1b[", "\x1bO", ";", ":", "M", "m", "~", "u", "R", "<", "?", "200~", "65535", "99999999999", "5", "é"]
+    let r = Reader {}
+    for i in 0..60_000 {
+        let n = scramble(i)
+        if n % 3 == 0 {
+            let _ = r.keys([(n >> 8 & 255).to_u8()], n % 5 == 0)
+        } else {
+            let _ = r.keys(parts[(n >> 8) % parts.len()], n % 5 == 0)
+        }
+    }
+    let _ = r.keys("\x1b[201~\x1b[201~", false)
+    assert read("q") == "q"
+}
