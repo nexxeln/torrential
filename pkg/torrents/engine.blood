@@ -782,8 +782,11 @@ fn settings_for(network: Network, port: u16, interface: Option<str>) -> btorrent
         choking_algorithm: .FixedSlots, unchoke_slots_limit: 0, allowed_fast_set_size: 0,
         // A port that is taken is given up for one the system picks, not for the next one.
         max_retry_port_bind: 0,
+        // A peer that never answers over uTP is called over TCP as well after this many milliseconds. libtorrent has no such
+        // setting and waits 3 s, which every download from peers behind such a router would.
+        utp_fallback_delay: 250,
         // The library has these of its own. This way it does what libtorrent does.
-        utp_fallback_delay: 0, tracker_race_delay: 0, follow_links: true,
+        tracker_race_delay: 0, follow_links: true,
     }
     match interface {
         .Some(name) => {
