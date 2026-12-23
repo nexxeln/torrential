@@ -5,7 +5,10 @@
 namespace torrents
 
 /// Reads `.torrent` files for the owner.
-pub layer Torrents.Real: daemon.Torrents { fn read(bytes: Vec<u8>) -> daemon.Metainfo fails { core.Error } { parse(bytes)? } }
+pub layer Torrents.Real: daemon.Torrents {
+    fn read(bytes: Vec<u8>) -> daemon.Metainfo fails { core.Error } { parse(bytes)? }
+    fn list(bytes: Vec<u8>) -> daemon.Metainfo fails { core.Error } { parse_into(bytes, [])? }
+}
 
 @derive(Copy, Eq, Show)
 enum Kind {
@@ -54,9 +57,12 @@ fn unreadable_state(f: btorrent.Fault) -> Trouble { Trouble.invalid("session sta
 fn told(f: btorrent.Fault) -> str { "${f.message} (${f.category} ${f.code})" }
 
 /// Reads a `.torrent` file.
-pub fn parse(bytes: [u8]) -> daemon.Metainfo fails { core.Error } {
+pub fn parse(bytes: [u8]) -> daemon.Metainfo fails { core.Error } { parse_into(bytes, bytes.to_vec())? }
+
+/// Reads the `.torrent` file `bytes`, and answers what it lists beside `kept`.
+fn parse_into(bytes: [u8], move kept: Vec<u8>) -> daemon.Metainfo fails { core.Error } {
     match (try read_file(bytes)) {
-        .Ok(p) => listing(p, bytes)?,
+        .Ok(p) => listing(p, move kept)?,
         .Err(t) => fail core.Error.new(.InvalidTorrent, "not a torrent file: ${t.message}"),
     }
 }
@@ -102,8 +108,8 @@ fn indices(p: btorrent.AddTorrent) -> Vec<u32> {
     match p.metainfo { .Some(m) => [e.index for e in entries(m.layout, p.renamed_files)], .None => [] }
 }
 
-/// What the `.torrent` file `bytes` lists, which was read as `p`.
-fn listing(p: btorrent.AddTorrent, bytes: [u8]) -> daemon.Metainfo fails { core.Error } {
+/// What the `.torrent` file read as `p` lists, with its `bytes`.
+fn listing(p: btorrent.AddTorrent, move bytes: Vec<u8>) -> daemon.Metainfo fails { core.Error } {
     let name = match p.metainfo { .Some(m) => m.layout.name.clone(), .None => p.name.clone() }
     let hash: Option<btorrent.InfoHash> = match p.metainfo { .Some(m) => .Some(m.info_hash), .None => p.info_hash }
     let list: Vec<Entry> = match p.metainfo { .Some(m) => entries(m.layout, p.renamed_files), .None => [] }
@@ -117,7 +123,7 @@ fn listing(p: btorrent.AddTorrent, bytes: [u8]) -> daemon.Metainfo fails { core.
         }
         files.push(daemon.MetaFile { path, size: e.size })
     }
-    let m = daemon.Metainfo.new(info_hash, name, move files, single_file, bytes.to_vec())?
+    let m = daemon.Metainfo.new(info_hash, name, move files, single_file, move bytes)?
     m.web_seeds = p.all_web_seeds()
     m
 }

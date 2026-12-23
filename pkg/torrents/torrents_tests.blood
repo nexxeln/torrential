@@ -85,6 +85,18 @@ test "a torrent file lists its web seeds as written" {
     assert plain.web_seeds.is_empty()
 }
 
+test "a list is what a read answers, without the file" {
+    provide { Torrents.Real } {
+        let file = listing_file("set", "5:filesl${file_entry("a.bin", 20000)}${file_entry("docs/b.txt", 5000)}e", 2, "8:url-listl4:/6/ae")
+        let read = daemon.Torrents.read(file)?
+        assert read.bytes == file
+        read.bytes = []
+        assert daemon.Torrents.list(file)? == read
+        let bad: Result<daemon.Metainfo, core.Error> = try daemon.Torrents.list(b"d4:infoi1ee".to_vec())
+        assert bad is .Err(e) && e.message == "not a torrent file: metainfo: missing or invalid 'info' section in torrent file"
+    }
+}
+
 fn refusal<T>(r: Result<T, Trouble>) -> str { match r { .Ok(_) => "accepted", .Err(t) => t.line() } }
 
 test "malformed inputs are invalid input" {

@@ -10,15 +10,22 @@ fn read_plainly(db: Db) -> Vec<JobEntry> needs { Torrents, std.sys.Fs, std.sys.C
     in_order([entry_of(stored)? for stored in store.jobs()?])
 }
 
+/// The same by several tasks, as for a library with large torrent files.
+fn read_by_tasks(db: Db) -> Vec<JobEntry> needs { Torrents, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let store = Store.open(db)?
+    defer store.close()
+    in_order(entries_by_tasks(store.jobs()?)?)
+}
+
 fn records(jobs: Vec<JobEntry>) -> Vec<(JobRecord, Option<Metainfo>)> { [(job.record.clone(), job.metainfo.clone()) for job in jobs] }
 
-test "the downloads read while the database is checked are those the engine would read itself" {
+test "the downloads read as the database opens are those the engine would read itself" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } { with_db({ path => read_early_or_not(path)? })? }
 }
 
 fn read_early_or_not(path: str) needs { Torrents, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
-    // A new database has nothing to read.
-    expect(open_state(path)?.1.is_none())
+    // A new database has none.
+    expect((open_state(path)?.1 ?? [JobEntry.new(stored_job(1), .None, .Absent)]).is_empty())
     for count in 0..8u8 {
         let store = open_at(path)?
         // Saved last to first, so the order of the IDs is not the order on disk.
@@ -28,7 +35,7 @@ fn read_early_or_not(path: str) needs { Torrents, std.sys.Fs, std.sys.Clock, std
         let (db, early) = open_state(path)?
         expect(early.is_some())
         let early = records(early ?? [])
-        expect(early.len() == count.to_u64() + 1 && early == records(read_plainly(db)?))
+        expect(early.len() == count.to_u64() + 1 && early == records(read_plainly(db)?) && early == records(read_by_tasks(db)?))
     }
     // What cannot be read is left to the engine, which says what is wrong.
     let store = open_at(path)?
@@ -37,6 +44,5 @@ fn read_early_or_not(path: str) needs { Torrents, std.sys.Fs, std.sys.Clock, std
     saved?
     let (db, early) = open_state(path)?
     expect(early.is_none())
-    let why: Result<Vec<JobEntry>, core.Error> = try read_plainly(db)
-    match why { .Ok(_) => expect(false), .Err(e) => expect(e.code == core.ErrorCode.StateCorrupt && e.message.starts_with("the stored file list of ${id_of(1).hex()} does not parse")) }
+    for why in [try read_plainly(db), try read_by_tasks(db)] { match why { .Ok(_) => expect(false), .Err(e) => expect(e.code == core.ErrorCode.StateCorrupt && e.message.starts_with("the stored file list of ${id_of(1).hex()} does not parse")) } }
 }

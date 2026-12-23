@@ -19,7 +19,11 @@ pub struct OwnerConfig {
 }
 
 /// Reads `.torrent` files.
-pub shareable service Torrents { fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error }; }
+pub shareable service Torrents {
+    fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error };
+    /// The same, without the bytes, which can be large.
+    fn list(bytes: Vec<u8>) -> Metainfo fails { core.Error };
+}
 
 pub bundle Owning = { Disk, Torrents, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 
@@ -167,8 +171,8 @@ fn Owner.load(mut o: Owner, move read: Option<Vec<JobEntry>>) needs { Owning } f
 /// A download on record, as the engine starts with it.
 fn entry_of(stored: StoredJob) -> JobEntry needs { Torrents } fails { core.Error } {
     let metainfo: Option<Metainfo> = match stored.metainfo {
-        .Some(bytes) => match (try Torrents.read(bytes.clone())) {
-            .Ok(m) => .Some(m.slim()),
+        .Some(bytes) => match (try Torrents.list(bytes)) {
+            .Ok(m) => .Some(m),
             .Err(e) => fail core.Error.new(.StateCorrupt, "the stored file list of ${stored.record.id.hex()} does not parse: ${e.message}"),
         },
         .None => .None,

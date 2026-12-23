@@ -55,7 +55,12 @@ pub fn Row.is_null(r: Row, i: u64) -> bool { r.vals[i].is_null() }
 
 /// Every row `sql` answers.
 pub fn rows(path: str, conn: Conn, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Row> needs { std.sys.Fs } fails { core.Error } {
-    let set = match (try conn.query(sql, params)) { .Ok(set) => move set, .Err(e) => fail sql_error(path, e) }
+    let set: Result<bsqlite.RowSet, bsqlite.Error> = try conn.query(sql, params)
+    rows_of(path, move set)?
+}
+
+fn rows_of(path: str, move read: Result<bsqlite.RowSet, bsqlite.Error>) -> Vec<Row> fails { core.Error } {
+    let set = match move read { .Ok(set) => move set, .Err(e) => fail sql_error(path, e) }
     let bsqlite.RowSet { columns: _, rows, outcome: _ } = move set
     let out: Vec<Row> = []
     for row in move rows {
@@ -75,16 +80,23 @@ fn put(mut tx: Link, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } 
 const JOBS: str = "SELECT j.id, j.info_hash, j.name, j.dir, j.selection, j.max_size, j.magnet, j.intent, j.finished_at, j.error, j.added_at, j.verified, j.piece_map, j.files_verified, m.bytes, j.max_size_from_setup, t.title, t.span, t.release, t.played, p.watched_at, p.by_hand, p.device, p.inode FROM jobs j LEFT JOIN metainfo m ON m.id = j.id LEFT JOIN job_titles t ON t.job = j.id LEFT JOIN plays p ON p.job = j.id ORDER BY j.added_at"
 
 pub fn Store.jobs(mut s: Store) -> Vec<StoredJob> needs { std.sys.Fs } fails { core.Error } {
-    [read_job(s.path, row)? for row in rows(s.path, s.conn, JOBS, [])?]
+    read_jobs(s.path, rows(s.path, s.conn, JOBS, [])?)?
 }
 
-fn read_job(path: str, row: Row) -> StoredJob fails { core.Error } {
-    match (try stored(row)) { .Ok(job) => job, .Err(bad) => fail corrupt(path, "job ${row.text(0) ?? ""} has an unreadable ${bad.what}") }
+fn read_jobs(path: str, move rows: Vec<Row>) -> Vec<StoredJob> fails { core.Error } {
+    let jobs: Vec<StoredJob> = Vec.with_capacity(rows.len())
+    for row in move rows { jobs.push(read_job(path, move row)?) }
+    jobs
+}
+
+fn read_job(path: str, move row: Row) -> StoredJob fails { core.Error } {
+    let metainfo: Option<Vec<u8>> = match std.mem.replace<bsqlite.OwnedVal>(mut row.vals[14], .Null) { .Blob(bytes) => .Some(move bytes), _ => .None }
+    match (try stored(row, move metainfo)) { .Ok(job) => job, .Err(bad) => fail corrupt(path, "job ${row.text(0) ?? ""} has an unreadable ${bad.what}") }
 }
 
 struct Unreadable { what: str }
 
-fn stored(r: Row) -> StoredJob fails { Unreadable } {
+fn stored(r: Row, move metainfo: Option<Vec<u8>>) -> StoredJob fails { Unreadable } {
     let hash: Option<core.InfoHash> = json_of<core.InfoHash>(r.text(1))
     let intent: Intent = match (r.text(7) ?? "", r.int(8), r.text(9)) {
         ("running", .None, .None) => .Running,
@@ -119,7 +131,7 @@ fn stored(r: Row) -> StoredJob fails { Unreadable } {
         title: linked(r)?,
         home,
     }
-    StoredJob { record, metainfo: r.blob(14) }
+    StoredJob { record, metainfo }
 }
 
 /// `text` as JSON, or None when it is not there or does not read.

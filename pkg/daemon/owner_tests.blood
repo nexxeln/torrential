@@ -3,7 +3,10 @@ namespace daemon
 
 bundle Rigged = { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, host.Disk, Disk, FakeDisk, Torrents, std.tasks.Tasks }
 
-layer Torrents.Fake: Torrents { fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)? } }
+layer Torrents.Fake: Torrents {
+    fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)? }
+    fn list(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)?.slim() }
+}
 
 const GI: u64 = 1_073_741_824
 const MI: u64 = 1_048_576

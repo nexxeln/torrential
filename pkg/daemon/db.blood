@@ -33,13 +33,6 @@ fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs, std.sys.Cl
 /// beside a log holds a buffer for it.
 const EMPTY_LOG: str = "PRAGMA wal_checkpoint(TRUNCATE)"
 
-/// Whether the database of `conn` has this version's schema, so that it can be read before `checked` is done with it.
-fn Db.current(conn: Conn) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let link = conn.take()?
-    defer conn.give(move link)
-    first_value(mut link.conn, "PRAGMA user_version")?.as_i64() == .Some(migrations().len().to_i64())
-}
-
 /// A connection to the database at `path`, once it is known to be whole and has this version's schema.
 fn checked(path: str, steps: Vec<str>) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let existed = std.sys.Fs.exists(path) ?? false

@@ -143,12 +143,7 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     let signals = match (try daemon.process.watch()) { .Ok(w) => w, .Err(e) => fail core.Error.internal("cannot watch for signals: ${daemon.files.why(e)}") }
     defer std.sys.Signals.close(move signals) catch { _ => {} }
     let fresh = !(std.sys.Fs.exists(paths.database()) ?? false)
-    let (opened, roots): (Result<(Db, Option<Vec<JobEntry>>), core.Error>, Result<tls.TrustStore, core.Error>) = scope {
-        let reading = fork { try roots() }
-        let opened = if made_up { provide { MadeUp } { try open_state(paths.database()) } } else { try open_state(paths.database()) }
-        (opened, std.tasks.Task.join_ok(move reading))
-    }
-    let (db, read) = opened?
+    let (db, read) = if made_up { provide { MadeUp } { open_state(paths.database())? } } else { open_state(paths.database())? }
     let downloads = settings.downloads_dir(paths)
     if made_up && fresh {
         let store = Store.open(db)?
@@ -167,7 +162,7 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     }
     defer plan.close()
     let pause = env.pause(daemon.hooks.TRASH_PAUSE)
-    provide { Disk.Real(plain_names(env), pause, made_up || env.roomy_disk()), search.Web.Live(roots?, plan.proxies) } {
+    provide { Disk.Real(plain_names(env), pause, made_up || env.roomy_disk()), search.Web.Live(roots()?, plan.proxies) } {
         // The catalog of the fake engine is made up too, unless a test asks for the real one.
         if made_up && !env.live(daemon.hooks.CATALOG) { provide { daemon.fake.Films(true) } { with_titles(plan, signals, made_up)? } } else {
             let titles: std.sync.Shared<search.Catalog> = std.sync.Shared.new(search.Catalog.new(search.CatalogConfig { cache_dir: .Some(daemon.files.join(paths.cache, "catalog")), ..settings.catalog.clone() })?)
@@ -287,7 +282,10 @@ fn with_made_up(plan: Plan, signals: std.sys.SignalWatcher) -> u8 needs { Runnin
     }
 }
 
-layer MadeUp: Torrents { fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)? } }
+layer MadeUp: Torrents {
+    fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)? }
+    fn list(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)?.slim() }
+}
 
 /// Runs every part of the engine until it is asked to stop. `torrents` downloads and answers the orders in the hub until those
 /// end.
