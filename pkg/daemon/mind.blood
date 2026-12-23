@@ -59,7 +59,7 @@ fn give_turns(ctx: Ctx, env: Env, told: Option<std.os.BorrowedFd>, mut poll: std
         while !std.tasks.scope_cancelled() {
             for part in over.with({ mut o => std.mem.replace<Vec<Part>>(mut o, []) }) {
                 let at: Option<u64> = turns.find_index { t => t.part == part }
-                if at is .Some(i) { finish(try turns.remove(i)) }
+                if at is .Some(i) { end_turn(try turns.remove(i)) }
             }
             for i in 0..PARTS.len {
                 let part = PARTS[i]
@@ -75,7 +75,7 @@ fn give_turns(ctx: Ctx, env: Env, told: Option<std.os.BorrowedFd>, mut poll: std
                 stopping.push(fork { stop_on_signal(ctx) })
             }
         }
-        for one in move turns { finish(.Some(one)) }
+        for one in move turns { end_turn(.Some(one)) }
         for one in move stopping { std.tasks.Task.join_ok(move one) }
     }
     let _ = std.sync.Mutex.into_inner(move over)
@@ -92,7 +92,7 @@ fn stop_on_signal(ctx: Ctx) needs { std.sys.Clock, std.sys.Stdio } {
     let _: Option<()> = try ctx.shutdown()
 }
 
-fn finish(move one: Option<Turn>) needs { std.tasks.Tasks } {
+fn end_turn(move one: Option<Turn>) needs { std.tasks.Tasks } {
     match move one {
         .Some(one) => {
             let Turn { task, .. } = one
