@@ -74,7 +74,7 @@ enum Check {
     Idle,
     /// The library was checking resume data, and hashes once it is done.
     Queued { hold: bool },
-    /// A recheck moves the torrent to `CheckingFiles`, so a `TorrentChecked` before that move belongs to an earlier check.
+    /// A recheck moves the torrent to `CheckingResumeData`, so a `TorrentChecked` before that move belongs to an earlier check.
     Hashing { hold: bool, started: bool },
 }
 
@@ -86,12 +86,17 @@ pub fn start(state: str, network: Network, interface: Option<str>, plain_names: 
     let settings = settings_for(network, port, interface)
     settings.ascii_names = plain_names
     let dht_state: Option<str> = if network == Network.Public { .Some(daemon.files.join(state, DHT_STATE_FILE)) } else { .None }
+    open(settings, dht_state, match network { .Public => [], .Loopback { peers } => peers.clone() }, interface)?
+}
+
+/// Starts an engine with `settings`, which goes on with the DHT nodes saved at `dht_state` and keeps them there.
+fn open(settings: btorrent.Settings, dht_state: Option<str>, peers: Vec<std.sys.SocketAddr>, interface: Option<str>) -> Engine needs { Running } fails { core.Error } {
     let saved: Vec<u8> = match dht_state { .Some(path) => saved_nodes(path), .None => [] }
-    let (session, lanes) = try { btorrent.start(btorrent.Config { settings, state: saved })? } catch { e => fail core.Error.internal("libtorrent did not start: ${Trouble.of(e).line()}") }
+    let (session, lanes) = try { btorrent.start(btorrent.Config { settings: settings.clone(), state: saved })? } catch { e => fail core.Error.internal("libtorrent did not start: ${Trouble.of(e).line()}") }
     let now = std.sys.Clock.now()
     let keeper = Keeper {
         session: move session, bound: match interface { .Some(name) => .Some(Bound { name: name.clone(), up: .None }), .None => .None }, reannounce: false, torrents: [], removing: [],
-        events: [], dht_state, dht_bootstrapped: false, peers: match network { .Public => [], .Loopback { peers } => peers.clone() },
+        events: [], dht_state: dht_state.clone(), dht_bootstrapped: false, peers: peers.clone(),
         stats_at: now, dht_saved_at: now, dht_checked_at: now, dht_watch: DhtWatch {},
     }
     // Said on the first poll, so a play asked for at once already knows the interface is down.
@@ -248,10 +253,10 @@ fn Keeper.report_if_finished(mut k: Keeper, id: core.TorrentId) {
     if (try k.status(id)) is .Ok(s) && s.state is .Finished | .Seeding { k.events.push(.Finished { id }) }
 }
 
-fn Keeper.start_hashing(mut k: Keeper, id: core.TorrentId, hold: bool, started: bool) needs { std.sys.Fs } fails { core.Error } {
+fn Keeper.start_hashing(mut k: Keeper, id: core.TorrentId, hold: bool) needs { std.sys.Fs } fails { core.Error } {
     try { k.do_recheck(id)? } catch { e => fail e.error() }
     if hold { try { k.do_resume(id)? } catch { e => fail e.error() } }
-    k.torrents[k.torrent(id)?].check = .Hashing { hold, started }
+    k.torrents[k.torrent(id)?].check = .Hashing { hold, started: false }
 }
 
 fn Keeper.stop_with(mut k: Keeper, id: core.TorrentId, error: core.Error) {
@@ -394,7 +399,7 @@ fn Keeper.listed(k: Keeper, id: core.TorrentId) -> (Vec<u32>, daemon.Metainfo) f
 fn Keeper.state_changed(mut k: Keeper, id: core.TorrentId, to: btorrent.State) needs { std.sys.Clock, std.sys.Fs } {
     let i = match k.at(id) { .Some(i) => i, .None => return }
     match (k.torrents[i].check, to) {
-        (.Hashing { hold, started: false }, .CheckingResumeData | .CheckingFiles) => k.torrents[i].check = .Hashing { hold, started: true },
+        (.Hashing { hold, started: false }, .CheckingResumeData) => k.torrents[i].check = .Hashing { hold, started: true },
         (.Queued { hold }, .CheckingFiles) => {
             k.torrents[i].check = .Hashing { hold, started: true }
             if hold && (try k.do_resume(id)) is .Err(e) { k.events.push(.Failed { id, error: e.error() }) }
@@ -415,7 +420,7 @@ fn Keeper.checked(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } {
     let i = match k.at(id) { .Some(i) => i, .None => return }
     match k.torrents[i].check {
         .Idle | .Hashing { started: false, .. } => {},
-        .Queued { hold } => if (try k.start_hashing(id, hold, false)) is .Err(error) { k.events.push(.Failed { id, error: error.clone() }) },
+        .Queued { hold } => if (try k.start_hashing(id, hold)) is .Err(error) { k.events.push(.Failed { id, error: error.clone() }) },
         .Hashing { hold, started: true } => {
             k.torrents[i].check = .Idle
             match (try k.counts(id)) {
@@ -648,11 +653,10 @@ fn Keeper.recheck(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails 
     let s = try { k.status(id)? } catch { e => fail e.error() }
     let hold = s.paused
     match s.state {
-        // A paused torrent does not finish checking its resume data here, so it goes on to the hashing at once.
-        .CheckingResumeData => if hold { k.start_hashing(id, hold, false)? } else { k.torrents[k.torrent(id)?].check = .Queued { hold } },
-        // The library is already hashing every piece. For a paused torrent it starts over without saying that it does.
-        .CheckingFiles => if hold { k.start_hashing(id, hold, true)? } else { k.torrents[k.torrent(id)?].check = .Hashing { hold, started: true } },
-        _ => k.start_hashing(id, hold, false)?,
+        .CheckingResumeData => k.torrents[k.torrent(id)?].check = .Queued { hold },
+        // The library is already hashing every piece and ignores a recheck.
+        .CheckingFiles if !hold => k.torrents[k.torrent(id)?].check = .Hashing { hold, started: true },
+        _ => k.start_hashing(id, hold)?,
     }
 }
 

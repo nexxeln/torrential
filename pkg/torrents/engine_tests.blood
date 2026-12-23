@@ -65,12 +65,16 @@ fn Fixture.intact(f: Fixture, dir: str, n: u64) -> bool needs { std.sys.Fs } {
 /// Seeds `add` from a session that uploads, without the pieces `lacks`, until `over`. Sends the port once it seeds, or
 /// closes `ports` when it cannot.
 fn serve(add: btorrent.AddTorrent, lacks: Vec<u32>, ports: std.sync.Channel<u16>, over: std.sync.Atomic<bool>) needs { Running } {
-    if (try seed(add, lacks, ports, over)) is .Err(_) { ports.close() }
+    if (try seed(add, lacks, uploading(), ports, over)) is .Err(_) { ports.close() }
 }
 
-fn seed(add: btorrent.AddTorrent, lacks: Vec<u32>, ports: std.sync.Channel<u16>, over: std.sync.Atomic<bool>) needs { Running } fails { btorrent.Error } {
-    let settings = btorrent.Settings { listen_interfaces: "127.0.0.1:0", enable_dht: false, enable_lsd: false, enable_upnp: false, enable_natpmp: false, allow_multiple_connections_per_ip: true, close_redundant_connections: false }
-    let (session, lanes) = btorrent.start(btorrent.Config { settings, lanes: 1 })?
+/// What a session that seeds is set to.
+fn uploading() -> btorrent.Settings {
+    btorrent.Settings { listen_interfaces: "127.0.0.1:0", enable_dht: false, enable_lsd: false, enable_upnp: false, enable_natpmp: false, allow_multiple_connections_per_ip: true, close_redundant_connections: false }
+}
+
+fn seed(add: btorrent.AddTorrent, lacks: Vec<u32>, settings: btorrent.Settings, ports: std.sync.Channel<u16>, over: std.sync.Atomic<bool>) needs { Running } fails { btorrent.Error } {
+    let (session, lanes) = btorrent.start(btorrent.Config { settings: settings.clone(), lanes: 1 })?
     defer lanes.close()
     scope {
         let work = fork { lanes.run() }
@@ -677,14 +681,153 @@ test "a taken port gives way to one the system picks" {
     }
 }
 
-test "a bound engine does not start while the library cannot bind, and never goes another way" {
+/// The loopback interface.
+fn loopback() -> str { if std.os.macos() { "lo0" } else { "lo" } }
+
+/// Runs `body` with an engine that is bound to the network interface `name`.
+fn bound(state: str, name: str, peers: Vec<std.sys.SocketAddr>, body: |mut Keeper| -> () from { body }) needs { Running } {
+    match move (try start(state, .Loopback { peers: peers.clone() }, .Some(name.clone()), false)) {
+        .Ok(e) => with_engine(move e, { mut k => body(mut k) }),
+        .Err(_) => expect(false),
+    }
+}
+
+test "an engine bound to an interface downloads through it" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root => for name in ["lo", "tr-missing0"] {
-            match move (try start("$root/state", .Loopback { peers: [] }, .Some(name.clone()), false)) {
-                .Ok(e) => { e.close(); expect(false) },
-                .Err(e) => expect(e.message.starts_with("libtorrent did not start: ")),
-            }
-        } })?
+        housed({ root =>
+            let f = fixture("$root/seed", "bound", [("a.bin", 40_000)], .V1)
+            seeded(f, [], { peer => bound("$root/state", loopback(), [peer], { mut k =>
+                k.does(.Add(f.order("$root/dl", [true])))
+                let seen = k.until({ e => is_finished(e) })
+                expect(seen.any({ e => e is .Interface { up: true, .. } }))
+                k.settle(f.id)
+                expect(f.intact("$root/dl", 0))
+            }) })
+        })?
+    }
+}
+
+test "an engine bound to a missing interface neither listens nor reaches a peer" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "unbound", [("a.bin", 40_000)], .V1)
+            seeded(f, [], { peer => bound("$root/state", "tr-missing0", [peer], { mut k =>
+                k.does(.Add(f.order("$root/dl", [true])))
+                // An unbound engine connects to a peer on 127.0.0.1 well within this.
+                let end = std.sys.Clock.now() + 3 * SECOND
+                let down = false
+                while std.sys.Clock.now() < end {
+                    down = down || k.idle(SECOND / 10).any({ e => e is .Interface { up: false, .. } })
+                    expect((try k.status(f.id)) is .Ok(s) && s.peers == 0)
+                }
+                expect(down && k.has(f.id) == 0 && k.session.listen_port() == 0)
+            }) })
+        })?
+    }
+}
+
+/// A session whose DHT runs at `address`, an address of its own on this machine, and starts from the node `from`.
+fn with_dht(settings: btorrent.Settings, address: str, from: str) -> btorrent.Settings {
+    // Nodes on this machine count as nodes without a way out.
+    btorrent.Settings { listen_interfaces: "$address:0", enable_dht: true, dht_bootstrap_nodes: from.clone(), dht_ignore_dark_internet: false, ..settings.clone() }
+}
+
+/// Runs `body` with the address of a DHT node on this machine, which has no torrent.
+fn with_node(body: |str| -> () from { body }) needs { Running } {
+    let up: std.sync.Channel<u16> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move up)
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let work = fork { if (try node(up, over)) is .Err(_) { up.close() } }
+        defer work.join_ok()
+        defer over.store(true, .Release)
+        match (try up.recv()) { .Ok(port) => body("127.0.1.1:$port"), .Err(_) => expect(false) }
+    }
+}
+
+fn node(up: std.sync.Channel<u16>, over: std.sync.Atomic<bool>) needs { Running } fails { btorrent.Error } {
+    let (session, lanes) = btorrent.start(btorrent.Config { settings: with_dht(settings_for(.Loopback { peers: [] }, 0, .None), "127.0.1.1", ""), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer session.stop()
+        while !over.load(.Acquire) && !session.is_dht_running() { let _ = session.wait_alerts(5_000_000)? }
+        let _ = up.try_send(session.listen_port())
+        while !over.load(.Acquire) { let _ = session.wait_alerts(20_000_000)? }
+    }
+}
+
+/// Runs `body` with an engine whose DHT starts from the node `from` and keeps its nodes at `path`.
+fn on_dht(path: str, from: str, body: |mut Keeper| -> () from { body }) needs { Running } {
+    match move (try open(with_dht(settings_for(.Loopback { peers: [] }, 0, .None), "127.0.3.1", from), .Some(path.clone()), [], .None)) {
+        .Ok(e) => with_engine(move e, { mut k => body(mut k) }),
+        .Err(_) => expect(false),
+    }
+}
+
+/// The ID of the DHT node saved at `path`, which comes first in a list of IDs with their addresses.
+fn node_id(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let read: Option<btorrent.SessionState> = try btorrent.SessionState.read(bytes_at(path), btorrent.StateParts { settings: false, dht: true, filter: false, extensions: false })
+    match read { .Some(state) => if state.dht.ids.is_empty() { [] } else { state.dht.ids[0].1.bytes.to_vec() }, .None => [] }
+}
+
+test "a magnet finds its peer through the DHT, whose node keeps its ID" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "dht", three(), .V1)
+            let path = "$root/state/dht.state"
+            with_node({ from => found_by_dht(f, from, { =>
+                on_dht(path, from, { mut k =>
+                    k.does(.Add(daemon.AddTorrent { id: f.id, source: .Magnet(f.magnet()), save_path: "$root/dl", wanted: .Some([true, true, true]), resume_data: .None, paused: false }))
+                    let end = std.sys.Clock.now() + PATIENCE
+                    let done = false
+                    while !done && std.sys.Clock.now() < end {
+                        // The other torrent may have come to the DHT after the first look.
+                        k.announce_to_dht(f.id)
+                        done = k.idle(SECOND / 2).any({ e => is_finished(e) })
+                    }
+                    expect(done && k.dht_bootstrapped)
+                    k.settle(f.id)
+                    for n in 0u64..3 { expect(f.intact("$root/dl", n)) }
+                })
+                let id = node_id(path)
+                expect(id.len() == 20)
+                on_dht(path, from, { mut k => let _ = k.idle(SECOND / 2) })
+                expect(node_id(path) == id)
+                on_dht("$root/state/other.state", from, { mut k => let _ = k.idle(SECOND / 2) })
+                expect(node_id("$root/state/other.state") != id)
+            }) })
+        })?
+    }
+}
+
+/// Runs `body` while a session that only the DHT knows of seeds `f`.
+fn found_by_dht(f: Fixture, from: str, body: || -> () from { body }) needs { Running } {
+    let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move ports)
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let work = fork { if (try seed(f.add, [], with_dht(uploading(), "127.0.2.1", from), ports, over)) is .Err(_) { ports.close() } }
+        defer work.join_ok()
+        defer over.store(true, .Release)
+        if (try ports.recv()) is .Ok(_) { body() } else { expect(false) }
+    }
+}
+
+test "a DHT that reaches no node has none, and runs again after a restart" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root => on_dht("$root/state/dht.state", "127.0.0.1:9", { mut k =>
+            let end = std.sys.Clock.now() + PATIENCE
+            while !k.session.is_dht_running() && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
+            expect(k.session.is_dht_running() && k.session.dht_nodes() == 0)
+            // As after two minutes without a node.
+            k.dht_watch = DhtWatch { empty_since: .Some(0) }
+            k.watch_dht()
+            expect(k.dht_watch.wait == 4 * MINUTE)
+            while !k.session.is_dht_running() && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
+            expect(k.session.is_dht_running() && k.session.dht_nodes() == 0)
+        }) })?
     }
 }
 
