@@ -14,18 +14,18 @@ const CONFIRM_WITHIN: u64 = 10 * SECOND
 /// How long a release has, in its trial run as an engine, to answer and then to stop.
 const TRIAL_WITHIN: u64 = 20 * SECOND
 
-@derive(Eq, Show)
-pub struct Releases { base: str }
+/// Where releases come from. It knows the proxies from the start, because a task cannot read the process's environment.
+pub struct Releases { base: str, proxies: fetch.Proxies }
 
 /// The GitHub releases. A test reads releases only from the server it names in `RELEASES`.
-pub fn Releases.from_env(env: daemon.Env) -> Option<Releases> {
+pub fn Releases.from_env(env: daemon.Env) -> Option<Releases> needs { std.sys.Env } {
     if env.get(IMAGE).is_some() { return .None }
     let base = if env.is_test() { env.hook(daemon.hooks.RELEASES)? } else { RELEASES }
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
-    .Some(Releases { base })
+    .Some(Releases { base, proxies: fetch.Proxies.from_env() })
 }
 
-pub fn Releases.required(env: daemon.Env) -> Releases fails { core.Error } {
+pub fn Releases.required(env: daemon.Env) -> Releases needs { std.sys.Env } fails { core.Error } {
     if env.get(IMAGE) is .Some(image) {
         fail core.Error.new(.Usage, "torrential runs from the container image $image").hinted("pull the newer image and recreate the container: docker pull $image")
     }
@@ -35,11 +35,10 @@ pub fn Releases.required(env: daemon.Env) -> Releases fails { core.Error } {
     }
 }
 
-/// A client for torrential's own downloads: its user agent, the system's certificates, and the proxies the environment
-/// names.
-pub fn downloader() -> fetch.Client needs { std.sys.Env, std.sys.TlsRoots } fails { core.Error } {
+/// A client for torrential's own downloads: its user agent, the system's certificates, and `proxies`.
+pub fn downloader(proxies: fetch.Proxies) -> fetch.Client needs { std.sys.TlsRoots } fails { core.Error } {
     let roots = try { tls.TrustStore.system()? } catch { e => fail core.Error.internal("cannot build an HTTP client: $e") }
-    fetch.Client.new(fetch.Options { agent: "torrential/${daemon.VERSION}", roots, proxies: fetch.Proxies.from_env() })
+    fetch.Client.new(fetch.Options { agent: "torrential/${daemon.VERSION}", roots, proxies: proxies.clone() })
 }
 
 /// The innermost reason a fetch failed.
@@ -59,29 +58,29 @@ fn unreachable(url: str, e: fetch.Error) -> core.Error {
 fn unusable(message: str) -> core.Error { core.Error.new(.FetchFailed, message).hinted("run torrential update again later") }
 
 /// The answer at `url`, once the client is closed again.
-fn get(url: str, redirects: fetch.Redirects, limits: fetch.Limits) -> Result<fetch.Reply, fetch.Error>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots } fails { core.Error } {
-    let client = downloader()?
+fn Releases.get(r: Releases, url: str, redirects: fetch.Redirects, limits: fetch.Limits) -> Result<fetch.Reply, fetch.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    let client = downloader(r.proxies)?
     let reply: Result<fetch.Reply, fetch.Error> = try { client.fetch(fetch.Request { url: url.clone(), redirects }, limits)? }
     client.close()
     reply
 }
 
 fn Releases.latest(r: Releases) -> daemon.update.Version
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots } fails { core.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
     let url = "${r.base}/latest"
     let limits = fetch.Limits { until: std.sys.Clock.now() + CHECK_WITHIN, connect: CHECK_WITHIN, cap: MAX_ASSET }
-    let reply = match get(url, .Stop, limits)? { .Ok(reply) => reply, .Err(e) => fail unreachable(url, e) }
+    let reply = match r.get(url, .Stop, limits)? { .Ok(reply) => reply, .Err(e) => fail unreachable(url, e) }
     let latest: Option<daemon.update.Version> = match fetch.header(reply.headers, "location") { .Some(place) => daemon.update.tag_version(place), .None => .None }
     if reply.status >= 300 && reply.status < 400 && latest is .Some(version) { return version }
     fail unusable("$url returned ${daemon.status_text(reply.status)} without a release version")
 }
 
 fn Releases.download(r: Releases, version: daemon.update.Version, asset: str) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots } fails { core.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
     let url = "${r.base}/download/v${version.text()}/$asset"
     let limits = fetch.Limits { connect: 5 * SECOND, quiet: 30 * SECOND, cap: MAX_ASSET }
-    let got = get(url, .Follow { most: 10 }, limits)?
+    let got = r.get(url, .Follow { most: 10 }, limits)?
     let fetch.Reply { status, body, .. } = match move got {
         .Ok(reply) => reply,
         .Err(e) => fail if e is .TooLarge { .. } { core.Error.new(.FetchFailed, "$url is larger than 256 MiB") } else { unreachable(url, e) },
@@ -92,7 +91,7 @@ fn Releases.download(r: Releases, version: daemon.update.Version, asset: str) ->
 
 /// Asks which release is the latest and keeps the answer, or that there was none.
 pub fn check(releases: Releases, paths: daemon.Paths, now: i64) -> daemon.update.Version
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
     let checked = daemon.update.Checked.read(paths)
     let latest: Result<daemon.update.Version, core.Error> = try { releases.latest()? }
     match latest {
@@ -110,63 +109,65 @@ pub fn check(releases: Releases, paths: daemon.Paths, now: i64) -> daemon.update
 pub enum Outcome { Latest(daemon.update.Version), Updated(daemon.update.Version) }
 
 pub fn install(releases: Releases, paths: daemon.Paths, env: daemon.Env, now: i64) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls } fails { core.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls } fails { core.Error } {
     let latest = check(releases, paths, now)?
     if !latest.newer_than(env.version()) { return Outcome.Latest(latest) }
     let (exe, target) = installed(env)?
     let version = match put_release(releases, env, latest, exe, target, || true)? {
         .Installed | .NotWanted => latest,
-        .Current(installed) => installed,
-        .Refused(error) => fail error,
+        .Current { version } => version,
+        .Refused { error } => fail error,
     }
     let _: Option<daemon.process.Ran> = try daemon.process.run(exe, ["skill", "refresh"], .None)
     Outcome.Updated(version)
 }
 
-/// What `put_release` found or did.
-@derive(Eq, Show)
-pub enum Put {
-    Installed,
-    /// This release or a newer one is installed already, by another torrential that runs from the same executable, such
-    /// as the engine of another home.
-    Current(daemon.update.Version),
-    /// `wanted` said no before the download or before the binary went in.
-    NotWanted,
-    /// The release's binary does not run here, says it is another release, or fails as an engine.
-    Refused(core.Error),
+/// Releases as the engine's update watcher finds and installs them, for the torrential that `env` says is installed.
+pub layer Live(releases: Option<Releases>, env: daemon.Env): daemon.switch.Releases
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls } {
+    fn any() -> bool { releases.is_some() }
+    fn check(paths: daemon.Paths, now: i64) -> daemon.update.Version fails { core.Error } { check(sought(releases)?, paths, now)? }
+    fn put(paths: daemon.Paths, latest: daemon.update.Version) -> daemon.switch.Put fails { core.Error } {
+        let (exe, target) = installed(env)?
+        put_release(sought(releases)?, env, latest, exe, target, || daemon.switch.wants_auto(paths))?
+    }
+}
+
+fn sought(releases: Option<Releases>) -> Releases fails { core.Error } {
+    match releases { .Some(r) => r.clone(), .None => fail core.Error.internal("this torrential does not look for releases") }
 }
 
 /// Downloads release `version` for `target` and puts its binary in place of `exe`, once the new binary says it is the
 /// release and runs as an engine. It asks `wanted` right before the download and right before the binary goes in, and
 /// holds the lock on the folder of `exe` throughout, so torrentials that share the executable install one release at a
 /// time.
-pub fn put_release(releases: Releases, env: daemon.Env, version: daemon.update.Version, exe: str, target: str, wanted: || -> bool) -> Put
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls } fails { core.Error } {
+pub fn put_release(releases: Releases, env: daemon.Env, version: daemon.update.Version, exe: str, target: str, wanted: || -> bool) -> daemon.switch.Put
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls } fails { core.Error } {
     let dir = daemon.files.parent(exe) ?? "/"
     let lock = folder_lock(dir)?
-    let put: Result<Put, core.Error> = try { put_locked(releases, env, version, exe, dir, target, wanted)? }
+    let put: Result<daemon.switch.Put, core.Error> = try { put_locked(releases, env, version, exe, dir, target, wanted)? }
     std.sys.Fs.close_quiet(move lock)
     put?
 }
 
-fn put_locked(releases: Releases, env: daemon.Env, version: daemon.update.Version, exe: str, dir: str, target: str, wanted: || -> bool) -> Put
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls } fails { core.Error } {
-    if version_of(exe) is .Some(installed) { if !version.after(installed) { return Put.Current(installed) } }
+fn put_locked(releases: Releases, env: daemon.Env, version: daemon.update.Version, exe: str, dir: str, target: str, wanted: || -> bool) -> daemon.switch.Put
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls } fails { core.Error } {
+    if version_of(exe) is .Some(installed) { if !version.after(installed) { return daemon.switch.Put.Current { version: installed } } }
     let writes = daemon.files.Writes.new(env, "torrential update")
     let partial = daemon.files.join(dir, ".torrential.${std.sys.Process.pid()}.update")
     create_partial(partial, dir, writes)?
     // Once the binary is in place there is nothing here any more.
     defer { let _: Option<()> = try std.sys.Fs.remove(partial) }
-    if !wanted() { return Put.NotWanted }
+    if !wanted() { return daemon.switch.Put.NotWanted }
     write_partial(partial, fetch_binary(releases, version, target)?, exe, writes)?
     let tried: Result<(), core.Error> = try {
         confirm(partial, version)?
         trial(partial, version, env)?
     }
-    if tried is .Err(e) { if e.code == core.ErrorCode.VerificationFailed { return Put.Refused(e.clone()) } else { fail e.clone() } }
-    if !wanted() { return Put.NotWanted }
+    if tried is .Err(e) { if e.code == core.ErrorCode.VerificationFailed { return daemon.switch.Put.Refused { error: e.clone() } } else { fail e.clone() } }
+    if !wanted() { return daemon.switch.Put.NotWanted }
     place(partial, exe, dir, writes)?
-    Put.Installed
+    daemon.switch.Put.Installed
 }
 
 /// An exclusive lock on the folder `dir` itself, once no one else holds it. Closing it lets go.
@@ -201,7 +202,7 @@ pub fn installed(env: daemon.Env) -> (str, str) needs { std.sys.Fs } fails { cor
 
 /// Downloads the binary of release `version` for `target` and checks it against its published checksum.
 fn fetch_binary(releases: Releases, version: daemon.update.Version, target: str) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots } fails { core.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
     let archive = daemon.update.Archive.of(target)
     let asset = archive.asset(target)
     let packed = releases.download(version, asset)?
@@ -237,8 +238,8 @@ fn says(binary: str) -> Result<str, str> needs { std.sys.Process } {
 /// request and then stops cleanly. A release that answers `--version` but fails as an engine fails here, before it
 /// replaces anything.
 fn trial(binary: str, version: daemon.update.Version, env: daemon.Env)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls } fails { core.Error } {
-    let home = daemon.files.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "torrential-trial.${std.sys.Process.pid()}")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls } fails { core.Error } {
+    let home = daemon.files.join(env.get("TMPDIR") ?? "/tmp", "torrential-trial.${std.sys.Process.pid()}")
     let _: Option<()> = try std.sys.Fs.remove_tree(home)
     defer { let _: Option<()> = try std.sys.Fs.remove_tree(home) }
     try {
@@ -248,7 +249,7 @@ fn trial(binary: str, version: daemon.update.Version, env: daemon.Env)
     let paths = daemon.Paths.from_process(env.clone().with("TORRENTIAL_HOME", home))?
     let cmd = std.sys.command(binary)
     cmd.args = ["daemon", "run", "--http-port", "0"]
-    let vars = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "HOME" && v.0 != "TORRENTIAL_HOME"]
+    let vars = ["${v.0}=${v.1}" for v in env.all() if v.0 != "HOME" && v.0 != "TORRENTIAL_HOME"]
     vars.push("HOME=$home")
     vars.push("TORRENTIAL_HOME=$home")
     cmd.env = .Some(vars)
@@ -313,12 +314,18 @@ fn verify(asset: str, packed: [u8], sums: [u8]) fails { core.Error } {
 
 /// The binary in the release asset `asset`, packed as `archive`.
 fn unpack(archive: daemon.update.Archive, asset: str, packed: [u8]) -> Vec<u8> fails { core.Error } {
-    let packing: daemon.archive.Packing = match archive { .TarGz => .TarGz, .Zip => .Zip }
-    let found = try { daemon.archive.files(packed, packing, [archive.binary()], 1, MAX_ASSET)? } catch {
-        daemon.archive.Broken { why } => fail core.Error.new(.FetchFailed, "cannot unpack $asset: $why"),
-    }
-    if found.len() == 0 { fail core.Error.new(.FetchFailed, "$asset contains no torrential binary") }
-    found[0].bytes.clone()
+    let wanted = [archive.binary()]
+    let found = false
+    let binary: Vec<u8> = []
+    // The first such file is the one.
+    try {
+        match archive {
+            .TarGz => daemon.archive.tar_gz(packed, wanted, MAX_ASSET, |_, left, bytes| { found = true; binary.push_bytes(bytes); left > 0 })?,
+            .Zip => daemon.archive.zipped(packed, wanted, MAX_ASSET, |_, left, bytes| { found = true; binary.push_bytes(bytes); left > 0 })?,
+        }
+    } catch { daemon.archive.Broken { why } => fail core.Error.new(.FetchFailed, "cannot unpack $asset: $why") }
+    if !found { fail core.Error.new(.FetchFailed, "$asset contains no torrential binary") }
+    binary
 }
 
 /// Makes the file `path` that the new binary is written to, next to the one it replaces in `dir`.

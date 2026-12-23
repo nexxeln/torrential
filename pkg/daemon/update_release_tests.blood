@@ -2,25 +2,29 @@ namespace daemon.update.release
 
 fn version(text: str) -> daemon.update.Version fails { std.NotFound } { daemon.update.Version.parse(text).get()? }
 
-fn base(pairs: [(str, str)]) -> str { match Releases.from_env(daemon.Env.of(pairs)) { .Some(r) => r.base.clone(), .None => "-" } }
+fn base(pairs: [(str, str)]) -> str needs { std.sys.Env } { match Releases.from_env(daemon.Env.of(pairs)) { .Some(r) => r.base.clone(), .None => "-" } }
 
 test "a test engine looks for releases only where the test points it" {
-    let local = (daemon.hooks.RELEASES, "http://127.0.0.1:8080/")
-    assert base([]) == "https://github.com/nexxeln/torrential/releases"
-    // Only a test process reads it.
-    assert base([local.clone()]) == "https://github.com/nexxeln/torrential/releases"
-    assert base([(daemon.hooks.NETWORK, "loopback")]) == "-"
-    assert base([(daemon.hooks.ENGINE, "fake")]) == "-"
-    assert base([(daemon.hooks.NETWORK, "loopback"), local]) == "http://127.0.0.1:8080"
+    provide { std.sys.Host } {
+        let local = (daemon.hooks.RELEASES, "http://127.0.0.1:8080/")
+        assert base([]) == "https://github.com/nexxeln/torrential/releases"
+        // Only a test process reads it.
+        assert base([local.clone()]) == "https://github.com/nexxeln/torrential/releases"
+        assert base([(daemon.hooks.NETWORK, "loopback")]) == "-"
+        assert base([(daemon.hooks.ENGINE, "fake")]) == "-"
+        assert base([(daemon.hooks.NETWORK, "loopback"), local]) == "http://127.0.0.1:8080"
+    }
 }
 
 test "torrential in the container image leaves updates to the image" {
-    let env = daemon.Env.of([(IMAGE, "ghcr.io/nexxeln/torrential")])
-    // The engine never looks for releases.
-    assert Releases.from_env(env).is_none()
-    let refused: Result<Releases, core.Error> = try { Releases.required(env)? }
-    assert refused is .Err(e) && e == core.Error.new(.Usage, "torrential runs from the container image ghcr.io/nexxeln/torrential")
-        .hinted("pull the newer image and recreate the container: docker pull ghcr.io/nexxeln/torrential")
+    provide { std.sys.Host } {
+        let env = daemon.Env.of([(IMAGE, "ghcr.io/nexxeln/torrential")])
+        // The engine never looks for releases.
+        assert Releases.from_env(env).is_none()
+        let refused: Result<Releases, core.Error> = try { Releases.required(env)? }
+        assert refused is .Err(e) && e == core.Error.new(.Usage, "torrential runs from the container image ghcr.io/nexxeln/torrential")
+            .hinted("pull the newer image and recreate the container: docker pull ghcr.io/nexxeln/torrential")
+    }
 }
 
 /// Writes a program that says and does what `text` tells the shell.
@@ -204,7 +208,7 @@ fn update_from(listener: std.os.Fd, home: str, wrong: Wrong) -> (str, Vec<str>)
         let server = fork { serve(listener, world) }
         let outcome: Result<Outcome, core.Error> = try { install(releases, paths, env, 1_790_000_000)? }
         said = match outcome { .Ok(.Latest(v)) => "latest ${v.text()}", .Ok(.Updated(v)) => "updated ${v.text()}", .Err(e) => "${e.code.word()}: ${e.message}" }
-        let _: Result<Result<fetch.Reply, fetch.Error>, core.Error> = try { get("${releases.base}/stop", .Stop, fetch.Limits { cap: 9 })? }
+        let _: Result<Result<fetch.Reply, fetch.Error>, core.Error> = try { releases.get("${releases.base}/stop", .Stop, fetch.Limits { cap: 9 })? }
         asked = std.tasks.Task.join_ok(move server)
     }
     (said, asked)
@@ -268,7 +272,7 @@ test "a folder no one may write is refused before the download" {
         std.sys.Fs.create_dir_mode("$home/bin", 0o555)?
         let env = daemon.Env.of([(daemon.hooks.NETWORK, "loopback")])
         let release = version("0.1.1")?
-        let put: Result<Put, core.Error> = try { put_release(Releases { base: "http://127.0.0.1:1" }, env, release, "$home/bin/torrential", "x86_64-unknown-linux-musl", || true)? }
+        let put: Result<daemon.switch.Put, core.Error> = try { put_release(Releases { base: "http://127.0.0.1:1", proxies: fetch.Proxies.none() }, env, release, "$home/bin/torrential", "x86_64-unknown-linux-musl", || true)? }
         assert put is .Err(e) && e == core.Error.new(.StorageError, "cannot write $home/bin: Permission denied (os error 13)")
             .hinted("reinstall torrential in a folder you can write, such as ~/.local/bin, or run torrential update as a user who can write $home/bin")
         host.set_mode("$home/bin", 0o755)?

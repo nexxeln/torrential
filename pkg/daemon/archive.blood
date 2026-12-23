@@ -2,25 +2,49 @@
 /// names the paths it wants, and nothing here writes to disk, so no path in an archive leads anywhere.
 namespace daemon.archive
 
-/// What an archive is packed as.
-@derive(Copy, Eq, Show)
-pub enum Packing { TarGz, TarXz, Zip }
-
 /// Why an archive cannot be read.
 @derive(Eq, Show)
 pub struct Broken { pub why: str }
 
-/// A file of an archive.
-@derive(Eq, Show)
-pub struct Packed { pub path: str, pub bytes: Vec<u8> }
+/// Hands on the files in the .tar.gz `packed` whose path is one of `wanted`, as `tar_xz` does.
+pub fn tar_gz(packed: [u8], wanted: [str], cap: u64, on: |str, u64, [u8]| -> bool) fails { Broken } {
+    let walk = Walk { reader: tar.Reader.with_options(tar.Options.raw()), wanted: wanted.to_vec() }
+    if walk.feed(gunzipped(packed, cap)?, on)? { walk.end()? }
+}
 
-/// The files in `packed` whose path is one of `wanted`, in the archive's order and up to `most` of them. Fails when the
-/// archive is damaged, or has more than `cap` bytes unpacked.
-pub fn files(packed: [u8], packing: Packing, wanted: [str], most: u64, cap: u64) -> Vec<Packed> fails { Broken } {
-    match packing {
-        .TarGz => in_tar(gunzipped(packed, cap)?, wanted, most)?,
-        .TarXz => in_tar(unxzed(packed, cap)?, wanted, most)?,
-        .Zip => in_zip(packed, wanted, most, cap)?,
+/// Hands on the files in the .tar.xz open as `file` whose path is one of `wanted`, in its order. `on` gets a file's path,
+/// how many of its bytes are still to come, and some of them: none at first, when only its name is known. When it
+/// answers false the rest is not read. Fails when the archive is damaged, or has more than `cap` bytes unpacked.
+pub fn tar_xz(file: std.os.Fd, wanted: [str], cap: u64, on: |str, u64, [u8]| -> bool) needs { std.sys.Fs } fails { Broken } {
+    let walk = Walk { reader: tar.Reader.with_options(tar.Options.raw()), wanted: wanted.to_vec() }
+    let size = std.sys.Fs.size(file) ?? 0
+    match blocks(file, size) {
+        .Some(blocks) => {
+            let left = cap
+            for b in blocks {
+                let piece = unxzed(alone(read(file, 0, 12)?, read(file, b.at, padded(b.len))?, b), left)?
+                left -= piece.len()
+                if !walk.feed(piece, on)? { return }
+            }
+        }
+        .None => if !walk.feed(unxzed(read(file, 0, size)?, cap)?, on)? { return },
+    }
+    walk.end()?
+}
+
+/// Hands on the files in the .zip `packed` whose path is one of `wanted`, as `tar_xz` does.
+pub fn zipped(packed: [u8], wanted: [str], cap: u64, on: |str, u64, [u8]| -> bool) fails { Broken } {
+    let options = zip.Options { max_archive_bytes: std.u64.MAX, max_entry_bytes: cap, max_inflated_bytes: cap, max_inflate_bytes: cap }
+    let archive = try { zip.Archive.from_bytes_with(packed, options)? } catch { e => fail zip_broken(e, cap) }
+    let entries = archive.entries()
+    for i in 0..entries.len {
+        let entry = entries[i]
+        let is_link = (entry.version_made_by >> 8) == 3 && (entry.external_attrs >> 16 & TYPE) == LINK
+        // A path that leaves the archive's own folder is not one of the wanted ones.
+        if is_link || entry.path.ends_with("/") || entry.path.starts_with("./") || !is_wanted(entry.path, wanted) { continue }
+        if !on(entry.path, entry.uncompressed_size, []) { return }
+        let bytes = try { archive.bytes_at(i, options)? } catch { e => fail zip_broken(e, cap) }
+        if bytes.len() > 0 && !on(entry.path, 0, bytes) { return }
     }
 }
 
@@ -60,65 +84,134 @@ fn is_wanted(path: str, wanted: [str]) -> bool {
     false
 }
 
-/// A block of a tar file.
-const BLOCK: u64 = 512
+/// A tar file on its way in, a piece at a time.
+struct Walk {
+    reader: tar.Reader
+    wanted: Vec<str>
+    /// The wanted file it is in, and how much of it is still to come.
+    path: Option<str> = .None
+    left: u64 = 0
+}
 
-fn in_tar(bytes: Vec<u8>, wanted: [str], most: u64) -> Vec<Packed> fails { Broken } {
-    let found: Vec<Packed> = []
-    let reader = tar.Reader.with_options(tar.Options.raw())
-    let fed: u64 = 0
-    while found.len() < most {
-        let step = try { reader.next()? } catch {
+/// Reads on through `piece`, and answers whether there is more to read: false after the end of the tar file, or once
+/// `on` has enough.
+fn Walk.feed(mut w: Walk, piece: [u8], on: |str, u64, [u8]| -> bool) -> bool fails { Broken } {
+    w.reader.push(piece)
+    w.steps(on)?
+}
+
+fn Walk.end(mut w: Walk) fails { Broken } {
+    w.reader.finish()
+    let _ = w.steps(|_, _, _| true)?
+}
+
+fn Walk.steps(mut w: Walk, on: |str, u64, [u8]| -> bool) -> bool fails { Broken } {
+    loop {
+        let step = try { w.reader.next()? } catch {
             tar.Error.Truncated { .. } => fail broken("unexpected end of file"),
             other => fail Broken { why: "damaged tar header ($other)" },
         }
         match step {
-            .Entry { header } => {
-                let from = reader.offset()
-                if header.size > bytes.len() - from { fail broken("unexpected end of file") }
-                if header.kind == tar.Kind.Regular && is_wanted(header.path, wanted) {
-                    found.push(Packed { path: header.path.clone(), bytes: bytes[from..from + header.size].to_vec() })
-                }
-            }
-            .NeedMore => {
-                // The reader need not see what a file holds.
-                let passed = reader.skip_data()
-                if passed > 0 {
-                    fed += passed
-                } else if fed >= bytes.len() {
-                    reader.finish()
-                } else {
-                    let to = std.num.min<u64>(fed + BLOCK, bytes.len())
-                    reader.push(bytes[fed..to])
-                    fed = to
-                }
-            }
-            .End => break,
-            _ => (),
+            .Entry { header } => if header.kind == tar.Kind.Regular && is_wanted(header.path, w.wanted) {
+                if !on(header.path, header.size, []) { return false }
+                w.path = .Some(header.path.clone())
+                w.left = header.size
+            },
+            .Data { at, len } => if w.path is .Some(path) {
+                w.left -= len
+                if !on(path, w.left, w.reader.buffer()[at..at + len]) { return false }
+            },
+            .EntryEnd => w.path = .None,
+            .NeedMore => return true,
+            .End => return false,
         }
     }
-    found
+}
+
+/// One block of an .xz file, which unpacks without the others: where it is, its length without the padding at its end,
+/// and how many bytes it holds.
+@derive(Copy)
+struct Block { at: u64, len: u64, holds: u64 }
+
+fn padded(len: u64) -> u64 { (len + 3) / 4 * 4 }
+
+/// The blocks of the .xz file of `size` bytes, from the index at its end, so that it unpacks a block at a time: ffmpeg
+/// builds hold half a gigabyte. None for one that is not a single stream, or is damaged.
+fn blocks(file: std.os.Fd, size: u64) -> Option<Vec<Block>> needs { std.sys.Fs } {
+    if size < 32 { return .None }
+    let foot = read(file, size - 12, 12) ?? return .None
+    if foot[10] != 'Y' || foot[11] != 'Z' || xz.crc32(foot[4..10]) != little(foot[0..4]) { return .None }
+    let len = (little(foot[4..8]).to_u64() + 1) * 4
+    if len + 24 > size || len > LONGEST_INDEX { return .None }
+    let index = read(file, size - 12 - len, len) ?? return .None
+    if index[0] != 0 || xz.crc32(index[0..len - 4]) != little(index[len - 4..len]) { return .None }
+    let i: u64 = 1
+    let out: Vec<Block> = []
+    let at: u64 = 12
+    for _ in 0..number(index, mut i)? {
+        let (block, holds) = (number(index, mut i)?, number(index, mut i)?)
+        if block == 0 || block > size { return .None }
+        out.push(Block { at, len: block, holds })
+        at += padded(block)
+    }
+    if out.len() == 0 || at != size - 12 - len { .None } else { .Some(out) }
+}
+
+const LONGEST_INDEX: u64 = 1_048_576
+
+/// The number at `i` as .xz writes one, seven bits to a byte with the lowest first, and moves `i` past it.
+fn number(bytes: [u8], mut i: u64) -> Option<u64> {
+    let n: u64 = 0
+    for k in 0..9 {
+        if i >= bytes.len { return .None }
+        let b = bytes[i]
+        i += 1
+        n |= (b & 127).to_u64() << (7 * k)
+        if b < 128 { return .Some(n) }
+    }
+    .None
+}
+
+fn put_number(mut out: Vec<u8>, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        out.push((rest & 127).to_u8() | 128)
+        rest >>= 7
+    }
+    out.push(rest.to_u8())
+}
+
+fn little(b: [u8]) -> u32 { b[0].to_u32() | b[1].to_u32() << 8 | b[2].to_u32() << 16 | b[3].to_u32() << 24 }
+
+fn put_little(mut out: Vec<u8>, n: u32) { for k in 0u32..4 { out.push((n >> (8 * k) & 255).to_u8()) } }
+
+/// An .xz file of the one block `b`, whose bytes are `block`, for a file that starts with `head`.
+fn alone(head: Vec<u8>, block: Vec<u8>, b: Block) -> Vec<u8> {
+    let index: Vec<u8> = [0, 1]
+    put_number(mut index, b.len)
+    put_number(mut index, b.holds)
+    while index.len() % 4 != 0 { index.push(0) }
+    let sum = xz.crc32(index)
+    put_little(mut index, sum)
+    let foot: Vec<u8> = []
+    put_little(mut foot, (index.len() / 4 - 1).to_u32())
+    foot.push_bytes(head[6..8])
+    let out = head.clone()
+    out.push_bytes(block)
+    out.push_bytes(index)
+    put_little(mut out, xz.crc32(foot))
+    out.push_bytes(foot)
+    out.push_bytes(['Y', 'Z'])
+    out
+}
+
+fn read(file: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Broken } {
+    try { std.sys.Fs.read_exact_at(file, at, len)? } catch { e => fail Broken { why: daemon.files.why(e) } }
 }
 
 /// The type of a file, in the top half of what Unix writes as a zip entry's attributes, and a link's there.
 const TYPE: u32 = 0o170000
 const LINK: u32 = 0o120000
-
-fn in_zip(packed: [u8], wanted: [str], most: u64, cap: u64) -> Vec<Packed> fails { Broken } {
-    let options = zip.Options { max_archive_bytes: std.u64.MAX, max_entry_bytes: cap, max_inflated_bytes: cap, max_inflate_bytes: cap }
-    let archive = try { zip.Archive.from_bytes_with(packed, options)? } catch { e => fail zip_broken(e, cap) }
-    let found: Vec<Packed> = []
-    let entries = archive.entries()
-    for i in 0..entries.len {
-        if found.len() == most { break }
-        let entry = entries[i]
-        let is_link = (entry.version_made_by >> 8) == 3 && (entry.external_attrs >> 16 & TYPE) == LINK
-        // A path that leaves the archive's own folder is not one of the wanted ones.
-        if is_link || entry.path.ends_with("/") || entry.path.starts_with("./") || !is_wanted(entry.path, wanted) { continue }
-        found.push(Packed { path: entry.path.clone(), bytes: try { archive.bytes_at(i, options)? } catch { e => fail zip_broken(e, cap) } })
-    }
-    found
-}
 
 fn zip_broken(e: zip.Error, cap: u64) -> Broken {
     match e {

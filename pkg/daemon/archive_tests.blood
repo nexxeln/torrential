@@ -2,6 +2,9 @@ namespace daemon.archive
 
 const MIB: u64 = 1_048_576
 
+@derive(Copy, Eq, Show)
+enum Packing { TarGz, TarXz, Zip }
+
 /// An archive of `files`, each a path and what it holds.
 fn packed_as(packing: Packing, files: [(str, str)]) -> Vec<u8> fails { tar.Error, zip.Error } {
     if packing == Packing.Zip {
@@ -16,23 +19,48 @@ fn packed_as(packing: Packing, files: [(str, str)]) -> Vec<u8> fails { tar.Error
     if packing == Packing.TarXz { xz.compress(out) } else { std.compress.gzip.compress(out) }
 }
 
-/// The files found, each as `path: text`, or why there are none.
-fn found(packed: [u8], packing: Packing, wanted: [str], cap: u64) -> str {
-    match (try files(packed, packing, wanted, 9, cap)) {
-        .Ok(files) => core.text.join(["${f.path}: ${std.text.from_utf8_lossy(f.bytes)}" for f in files], ", "),
-        .Err(e) => "error: ${e.why}",
+/// The files that come out of `packed`, each as `path: text`, or why there are none.
+fn found(packed: [u8], packing: Packing, wanted: [str], cap: u64) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    let read: Result<(), Broken> = try {
+        match packing {
+            .TarGz => tar_gz(packed, wanted, cap, |path, left, bytes| took(mut out, path, left, bytes))?,
+            .Zip => zipped(packed, wanted, cap, |path, left, bytes| took(mut out, path, left, bytes))?,
+            .TarXz => {
+                let dir = std.r#test.TempDir.with_prefix("xz") ?? return "no folder"
+                let path = "${dir.path()}/a.tar.xz"
+                std.sys.Fs.write(path, packed.to_vec()) ?? ()
+                let file = std.sys.Fs.open(path, .Read) ?? { dir.close() ?? (); return "no file" }
+                let read: Result<(), Broken> = try { tar_xz(file, wanted, cap, |path, left, bytes| took(mut out, path, left, bytes))? }
+                std.sys.Fs.close_quiet(move file)
+                dir.close() ?? ()
+                read?
+            },
+        }
     }
+    match read { .Ok(_) => core.text.join(out, ", "), .Err(e) => "error: ${e.why}" }
+}
+
+/// Keeps a part of the file at `path` in `out`, whose parts come in order and none short.
+fn took(mut out: Vec<str>, path: str, left: u64, bytes: [u8]) -> bool {
+    if bytes.len == 0 { out.push("$path: "); return true }
+    let last = out.len() - 1
+    out[last] = "${out[last]}${std.text.from_utf8_lossy(bytes)}"
+    let _ = left
+    true
 }
 
 const ALL: [Packing; 3] = [Packing.TarGz, Packing.TarXz, Packing.Zip]
 
 test "only the wanted paths come out" {
-    for packing in ALL {
-        let packed = packed_as(packing, [("ffmpeg", "a decoy"), ("b/bin/ffmpeg", "one"), ("b/doc/ffmpeg", "another"), ("b/bin/ffprobe", "two")])?
-        assert found(packed, packing, ["b/bin/ffmpeg", "b/bin/ffprobe"], MIB) == "b/bin/ffmpeg: one, b/bin/ffprobe: two"
-        assert found(packed, packing, ["bin/ffmpeg"], MIB) == ""
+    provide { std.sys.Host } {
+        for packing in ALL {
+            let packed = packed_as(packing, [("ffmpeg", "a decoy"), ("b/bin/ffmpeg", "one"), ("b/doc/ffmpeg", "another"), ("b/bin/ffprobe", "two")])?
+            assert found(packed, packing, ["b/bin/ffmpeg", "b/bin/ffprobe"], MIB) == "b/bin/ffmpeg: one, b/bin/ffprobe: two"
+            assert found(packed, packing, ["bin/ffmpeg"], MIB) == ""
+        }
+        assert plain("./a//b/./c/") == "a/b/c" && plain("/a") == "/a" && plain("../a") == "../a"
     }
-    assert plain("./a//b/./c/") == "a/b/c" && plain("/a") == "/a" && plain("../a") == "../a"
 }
 
 /// A tarball by hand, with one file at `path`, which `tar` itself refuses to write.
@@ -64,50 +92,92 @@ fn octal(n: u64) -> str {
 }
 
 test "a path that leads out of the archive is no wanted one, and neither is a link" {
-    for path in ["../torrential", "/torrential", "a/../torrential", "torrential/../torrential"] {
-        assert found(std.compress.gzip.compress(tar_of(path, "x", '0')), .TarGz, ["torrential"], MIB) == ""
-        assert found(xz.compress(tar_of(path, "x", '0')), .TarXz, ["torrential"], MIB) == ""
+    provide { std.sys.Host } {
+        for path in ["../torrential", "/torrential", "a/../torrential", "torrential/../torrential"] {
+            assert found(std.compress.gzip.compress(tar_of(path, "x", '0')), .TarGz, ["torrential"], MIB) == ""
+            assert found(xz.compress(tar_of(path, "x", '0')), .TarXz, ["torrential"], MIB) == ""
+        }
+        assert found(std.compress.gzip.compress(tar_of("./torrential", "x", '0')), .TarGz, ["torrential"], MIB) == "./torrential: x"
+        assert found(std.compress.gzip.compress(tar_of("torrential", "", '2')), .TarGz, ["torrential"], MIB) == ""
     }
-    assert found(std.compress.gzip.compress(tar_of("./torrential", "x", '0')), .TarGz, ["torrential"], MIB) == "./torrential: x"
-    assert found(std.compress.gzip.compress(tar_of("torrential", "", '2')), .TarGz, ["torrential"], MIB) == ""
 }
 
 test "an archive that holds more than it may is refused" {
-    let big = std.text.repeat("0", 3 * MIB)
-    for packing in ALL {
-        let packed = packed_as(packing, [("big", big.clone()), ("a", "b")])?
-        assert packed.len() < 64 * 1024
-        assert found(packed, packing, ["a"], 2 * MIB) == "error: it holds more than 2 MiB"
-        assert found(packed, packing, ["a"], 4 * MIB) == "a: b"
+    provide { std.sys.Host } {
+        let big = std.text.repeat("0", 3 * MIB)
+        for packing in ALL {
+            let packed = packed_as(packing, [("big", big.clone()), ("a", "b")])?
+            assert packed.len() < 64 * 1024
+            assert found(packed, packing, ["a"], 2 * MIB) == "error: it holds more than 2 MiB"
+            assert found(packed, packing, ["a"], 4 * MIB) == "a: b"
+        }
+        // A size no archive has is not believed.
+        let huge = tar_of("a", "b", '0')
+        let size: [u8] = "77777777777"
+        let sum: u64 = 0
+        for i in 0..size.len { sum += (size[i] - huge[124 + i]).to_u64(); huge[124 + i] = size[i] }
+        let old = std.num.parse_u64_radix(std.text.from_utf8_lossy(huge[148..154]), 8)?
+        let digits = octal(old + sum)
+        let bytes: [u8] = digits[5..11]
+        for i in 0..6 { huge[148 + i] = bytes[i] }
+        assert found(std.compress.gzip.compress(huge), .TarGz, ["a"], MIB) == "error: unexpected end of file"
     }
-    // A size no archive has is not believed.
-    let huge = tar_of("a", "b", '0')
-    let size: [u8] = "77777777777"
-    let sum: u64 = 0
-    for i in 0..size.len { sum += (size[i] - huge[124 + i]).to_u64(); huge[124 + i] = size[i] }
-    let old = std.num.parse_u64_radix(std.text.from_utf8_lossy(huge[148..154]), 8)?
-    let digits = octal(old + sum)
-    let bytes: [u8] = digits[5..11]
-    for i in 0..6 { huge[148 + i] = bytes[i] }
-    assert found(std.compress.gzip.compress(huge), .TarGz, ["a"], MIB) == "error: unexpected end of file"
 }
 
 test "fuzz: a damaged archive is refused or gives what it held" (seed: u64) {
-    let rng = std.rand.seeded(seed)
-    let t = std.Tape.replaying([rng.next() for _ in 0..64])
-    let text = std.text.repeat("torrential ", 40)
-    let packing = ALL[t.pick(3)]
-    let packed = packed_as(packing, [("LICENSE", "MIT"), ("torrential", text.clone())])?
-    for _ in 0..1 + t.pick(3) {
-        match t.pick(3) {
-            0 => packed[t.pick(packed.len())] = t.pick(256).to_u8(),
-            1 => packed = packed[0..1 + t.pick(packed.len())].to_vec(),
-            _ => packed.push(t.pick(256).to_u8()),
+    provide { std.sys.Host } {
+        let rng = std.rand.seeded(seed)
+        let t = std.Tape.replaying([rng.next() for _ in 0..64])
+        let text = std.text.repeat("torrential ", 40)
+        let packing = ALL[t.pick(3)]
+        let packed = packed_as(packing, [("LICENSE", "MIT"), ("torrential", text.clone())])?
+        for _ in 0..1 + t.pick(3) {
+            match t.pick(3) {
+                0 => packed[t.pick(packed.len())] = t.pick(256).to_u8(),
+                1 => packed = packed[0..1 + t.pick(packed.len())].to_vec(),
+                _ => packed.push(t.pick(256).to_u8()),
+            }
+        }
+        // Each packing has a checksum of what it packs.
+        let said = found(packed, packing, ["torrential"], MIB)
+        assert said == "" || said == "torrential: $text" || said.starts_with("error: ") && said != "error: "
+    }
+}
+
+/// A .tar.xz of b/bin/ffmpeg, b/LICENSE.txt and b/bin/ffprobe that `xz --block-size=1000` wrote, in seven blocks.
+const BLOCKS: str = "/Td6WFoAAATm1rRGA8BJ6AchARYAAAAAwL1QCeAD5wBBXQAxC8hG1B4w5Ht1VZj+eZkDXQMPeYc3gMqXiOAXIboupQQgmohpHdUfQ9rS+Mev0U3Lm7JDjhzrpfxAQInCvu98AAAAAACm4XsZ++JvvQPAHegHIQEWAAAAAPKbr7ngA+cAFV0AM4gI2G06HLK3GVgDwwZeUydL3ARgAAAAAGmZUt8off3IA8BL6AchARYAAAAA/W2lDeAD5wBDXQAAbjipLgqq2DMG9Kvnp7V/9LyaHlbrMmPEE6Tc9d46cCE8HpE1GIeDm6nt4kokXYSF5hcBY89MSCBNT8rys7UooewgAAC2basbNodnrAPAS+gHIQEWAAAAAP1tpQ3gA+cAQ10AAG5oqG4QL0YCjQNB0OIUrPdfyNXu5+bN+FKUVGYsKAYfv8vUSdeAOdE7JXpcDnyhq1TS9icIO8DXjTFoJ2HLvoQ7AAAAQXRsOvJKHUwDwBvoByEBFgAAAAC167G04APnABNdADNhvOTXe5POYBa1t3ELvuqyuwAAAAqBSZ46qe+fA8Ac6AchARYAAAAAzPBtVuAD5wAUXQAzYbzk13uTzl74LL2E3IXn7s2jVAC8/pTbHtN4/QPAEpAFIQEWAAAAAM+m+kHgAo8ACl0AAG/9//+DElPjAAAAAOcj/DCHux4ZAAdh6Ac16Adj6Adj6Acz6Ac06AcqkAUA+AlyUaeG9mAGAAAAAARZWg=="
+
+test "an xz file in blocks is unpacked a block at a time" {
+    provide { std.sys.Host } {
+        let packed = std.enc.base64_decode_vec(BLOCKS, std.enc.Base64.Standard)?
+        let all = "b/bin/ffmpeg: ${std.text.repeat("ffmpeg ", 200)}, b/bin/ffprobe: ${std.text.repeat("ffprobe ", 200)}"
+        assert found(packed, .TarXz, ["b/bin/ffmpeg", "b/bin/ffprobe"], MIB) == all
+        // The cap is on all of it, not on each block.
+        assert found(packed, .TarXz, ["none"], 6656) == "" && found(packed, .TarXz, ["none"], 5000) == "error: it holds more than 0 MiB"
+        let dir = std.r#test.TempDir.with_prefix("blocks")?
+        defer dir.close()?
+        // One stream in blocks is split, and two streams in one file are read as they are.
+        let twice = packed.clone()
+        twice.push_bytes(packed)
+        let cases: Vec<(Vec<u8>, u64)> = [(packed.clone(), 7), (twice, 0), (xz.compress(packed), 1)]
+        for case in cases {
+            let (bytes, split) = (case.0.clone(), case.1)
+            std.sys.Fs.write("${dir.path()}/a", bytes.clone())?
+            let file = std.sys.Fs.open("${dir.path()}/a", .Read)?
+            let count = match blocks(file, bytes.len()) { .Some(b) => b.len(), .None => 0 }
+            std.sys.Fs.close_quiet(move file)
+            assert count == split
         }
     }
-    match (try files(packed, packing, ["torrential"], 1, MIB)) {
-        // Each packing has a checksum of what it packs.
-        .Ok(files) => assert files.len() == 0 || files[0].bytes == std.bytes.of_str(text),
-        .Err(e) => assert e.why != "",
+}
+
+test "fuzz: a damaged xz file in blocks is refused or gives what it held" (seed: u64) {
+    provide { std.sys.Host } {
+        let rng = std.rand.seeded(seed)
+        let packed = std.enc.base64_decode_vec(BLOCKS, std.enc.Base64.Standard)?
+        let at = rng.next() % packed.len()
+        if rng.next() % 4 == 0 { packed = packed[0..at].to_vec() } else { packed[at] = (rng.next() % 256).to_u8() }
+        let said = found(packed, .TarXz, ["b/bin/ffmpeg"], MIB)
+        assert said == "b/bin/ffmpeg: ${std.text.repeat("ffmpeg ", 200)}" || said.starts_with("error: ")
     }
 }
