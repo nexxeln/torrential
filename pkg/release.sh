@@ -86,9 +86,10 @@ case "$target" in
   *-linux-musl)
     BLOOD_MUSL_SYSROOT=$(musl "${target%%-*}")
     export BLOOD_MUSL_SYSROOT
-    # pkg/order/cc puts the functions an engine runs first, which halves the memory the program takes at rest.
+    # pkg/order/cc has the few functions that take most of the time compiled for speed, and puts those an engine runs
+    # first in the program. Without --strip-blame the program is 1.8 MB larger and its error traces name their lines.
     ORDER_CC=${BLOOD_CC:-clang} BLOOD_CC=$PWD/pkg/order/cc BLOOD_CPU=generic \
-      blood build cli.main --release --target "$target" -o "$bin"
+      blood build cli.main --opt z --strip-blame --target "$target" -o "$bin"
     case "$(file "$bin")" in
       *"statically linked, stripped"*) ;;
       *)
