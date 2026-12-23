@@ -46,12 +46,12 @@ fn Answered.is_error(a: Answered, status: u32, code: str, message: str) -> bool 
 
 fn Answered.unpaired(a: Answered) -> bool { a.is_error(401, "not_paired", UNPAIRED) }
 
-fn listed(ctx: Ctx, request: core.Request) -> core.DeviceList needs { Served } fails { core.Error } {
+fn device_list(ctx: Ctx, request: core.Request) -> core.DeviceList needs { Served } fails { core.Error } {
     match reply_to(ctx, request) { .Devices { list } => list, _ => fail core.Error.internal("not a device list") }
 }
 
 /// Opens a pairing offer, and answers its code.
-fn add_device(ctx: Ctx) -> core.PairingOffer needs { Served } fails { core.Error } { listed(ctx, .AddDevice)?.offer ?? fail core.Error.internal("no offer") }
+fn add_device(ctx: Ctx) -> core.PairingOffer needs { Served } fails { core.Error } { device_list(ctx, .AddDevice)?.offer ?? fail core.Error.internal("no offer") }
 
 fn takes(ctx: Ctx, ip: str) -> bool needs { std.sys.Net } {
     let address: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(ip, ctx.http_port)
@@ -112,7 +112,7 @@ const HELLO_BODY: str = "{\"op\":\"hello\"}"
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "a phone reaches nothing until it pairs, and nothing once it is removed" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { pairs_and_leaves(r, ctx)? }) })? })? } }
 }
 
@@ -157,7 +157,7 @@ fn pairs_and_leaves(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 
     let events = Page.to(ctx, ip)
     expect(events.post(.Some(phone.token()), .Watch { refs: [] }, core.WIRE_VERSION) == 200 && events.frame().is_some())
-    let left: Option<core.DeviceList> = try listed(ctx, .RemoveDevice { id: ctx.devices.list(ctx.http_port).devices[0].id.clone() })
+    let left: Option<core.DeviceList> = try device_list(ctx, .RemoveDevice { id: ctx.devices.list(ctx.http_port).devices[0].id.clone() })
     expect(match left { .Some(l) => l.devices.is_empty(), .None => false })
     // Removing the phone ends the events it was receiving, and a connection from the network closes with the network.
     expect(events.rest(2 * SECOND).is_some())
@@ -176,7 +176,7 @@ fn pairs_and_leaves(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "a request from the network must name this machine and come from its own page" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { names_this_machine(r, ctx)? }) })? })? } }
 }
 
@@ -208,7 +208,7 @@ fn names_this_machine(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "a server listens with nothing paired and lets its phone in by any name" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure { server: true }, { r, ctx => went(try { server_lets_in(r, ctx)? }) })? })? } }
 }
 
@@ -225,7 +225,7 @@ fn server_lets_in(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     expect(phone.get(ctx, "/api/jobs").status == 200)
     expect(phone.send(ctx, "POST", "/api/pause", ["Sec-Fetch-Site: cross-site"], "{\"refs\":[\"x\"]}").status == 403)
 
-    let _ = listed(ctx, .RemoveDevice { id: ctx.devices.list(ctx.http_port).devices[0].id.clone() })?
+    let _ = device_list(ctx, .RemoveDevice { id: ctx.devices.list(ctx.http_port).devices[0].id.clone() })?
     // A server keeps listening.
     expect(ctx.devices.reach().0 == .Network && phone.get(ctx, "/pair").status == 200)
     let _ = r
@@ -234,7 +234,7 @@ fn server_lets_in(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "a phone pairs through a proxy at the public address with a secure cookie, and is never this machine" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure { public_address: PublicAddress.parse("https://tv.example.com") }, { r, ctx => went(try { through_a_proxy(r, ctx)? }) })? })? } }
 }
 
@@ -268,7 +268,7 @@ fn through_a_proxy(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 @tag("home")
 @timeout(ms: 60000)
 test "an address that offers tokens that open nothing gets no more checked this minute" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { guesses_run_out(r, ctx)? }) })? })? } }
 }
 
@@ -278,7 +278,7 @@ fn guesses_run_out(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     listening(ctx, ip, true)
     let phone = Phone.on(ctx, ip)
     let _ = phone.pair(ctx, offer.code)
-    expect(listed(ctx, .Devices)?.devices[0].seen_from == .Some(ip.clone()))
+    expect(device_list(ctx, .Devices)?.devices[0].seen_from == .Some(ip.clone()))
     // Waits out the last seconds of a minute, so tries counted by the minute all fall in one.
     let second = daemon.log.now() % 60
     if second > 50 { nap((61 - second).to_u64() * 1000) }
@@ -295,7 +295,7 @@ fn guesses_run_out(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     // The same device from another address.
     let elsewhere = Phone { cookie: phone.cookie.clone(), ..mac(ctx) }
     expect(elsewhere.send(ctx, "GET", "/api/jobs", ["X-Forwarded-For: 198.51.100.9"], "").status == 200)
-    expect(listed(ctx, .Devices)?.devices[0].seen_from == .Some("198.51.100.9"))
+    expect(device_list(ctx, .Devices)?.devices[0].seen_from == .Some("198.51.100.9"))
 
     for n in 0..31u64 {
         expect(mac(ctx).send(ctx, "POST", hello_path(), ["Authorization: Bearer ${std.text.fmt_hex_u64(n + 1, 64)}"], HELLO_BODY).status == 401)
@@ -308,7 +308,7 @@ fn guesses_run_out(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "every answer says nosniff, and the app's page runs only its own scripts" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { says_nosniff(r, ctx)? }) })? })? } }
 }
 
@@ -329,7 +329,7 @@ fn says_nosniff(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "only the token over loopback reaches the command line's requests, whatever the address" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { token_over_loopback(r, ctx)? }) })? })? } }
 }
 
@@ -357,7 +357,7 @@ fn token_over_loopback(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } 
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "a paired machine reaches what a device may ask, and a stranger reaches nothing" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { paired_machine(r, ctx)? }) })? })? } }
 }
 
@@ -380,20 +380,20 @@ fn paired_machine(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     ]
     for request in refused { expect(match from_machine(ctx, ip, token, request).1 { .Some(.Error { error }) => error.code == .LocalOnly, _ => false }) }
     // The engine still runs, and no device was added.
-    expect(from_machine(ctx, ip, token, .Hello).1.is_some() && listed(ctx, .Devices)?.devices.len() == 1)
+    expect(from_machine(ctx, ip, token, .Hello).1.is_some() && device_list(ctx, .Devices)?.devices.len() == 1)
 
     expect(from_machine(ctx, ip, "0".repeat(64), .Hello).0 == 401 && from_machine(ctx, ip, ctx.devices.local_token(), .Hello).0 == 401)
-    let id = listed(ctx, .Devices)?.devices[0].id.clone()
+    let id = device_list(ctx, .Devices)?.devices[0].id.clone()
     // An open code keeps the engine on the network once the laptop is gone.
     let _ = add_device(ctx)?
-    let _ = listed(ctx, .RemoveDevice { id })?
+    let _ = device_list(ctx, .RemoveDevice { id })?
     expect(from_machine(ctx, ip, token, .Hello).0 == 401)
 }
 
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "only this machine and its paired machines reach the indexers" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { reach_the_indexers(r, ctx)? }) })? })? } }
 }
 
@@ -423,17 +423,17 @@ fn reach_the_indexers(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     expect(match from_machine(ctx, ip, token, remove).1 { .Some(.Indexers { list }) => list.indexers.is_empty(), _ => false })
     let kept: Option<str> = try std.sys.Fs.read_text(config)
     expect(kept == .Some("# mine\n"))
-    let id = listed(ctx, .Devices)?.devices[0].id.clone()
+    let id = device_list(ctx, .Devices)?.devices[0].id.clone()
     // An open code keeps the engine on the network once the laptop is gone.
     let _ = add_device(ctx)?
-    let _ = listed(ctx, .RemoveDevice { id })?
+    let _ = device_list(ctx, .RemoveDevice { id })?
     expect(from_machine(ctx, ip, token, .AddIndexer { url: "http://127.0.0.1:9/api", name: .None, key: .None }).0 == 401)
 }
 
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "a cast grant serves its one file to a TV until it is dropped" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { grant_serves(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -487,7 +487,7 @@ fn grant_serves(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } fai
     expect(after.status == 404 && after.body == ended)
     let phone = Phone.on(ctx, ip)
     let _ = phone.pair(ctx, offer.code)
-    let _ = listed(ctx, .RemoveDevice { id: listed(ctx, .Devices)?.devices[0].id.clone() })?
+    let _ = device_list(ctx, .RemoveDevice { id: device_list(ctx, .Devices)?.devices[0].id.clone() })?
     listening(ctx, ip, false)
 }
 
@@ -495,7 +495,7 @@ fn grant_serves(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } fai
 @tag("home")
 @timeout(ms: 60000)
 test "a connection from the network that sends no whole request closes within ten seconds" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { no_whole_request(r, ctx)? }) })? })? } }
 }
 
@@ -518,7 +518,7 @@ fn no_whole_request(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "a paired phone gets in while strangers hold every connection they may" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { gets_in(r, ctx)? }) })? })? } }
 }
 
@@ -543,7 +543,7 @@ fn gets_in(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "a paired phone whose first request is slow stays open while strangers come" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { slow_phone(r, ctx)? }) })? })? } }
 }
 
@@ -573,7 +573,7 @@ fn slow_phone(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "a request whose body arrives after its device is removed is refused, and changes nothing" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { removed_meanwhile(r, ctx)? }) })? })? } }
 }
 
@@ -585,7 +585,7 @@ fn removed_meanwhile(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     listening(ctx, ip, true)
     let phone = Phone.on(ctx, ip)
     let _ = phone.pair(ctx, offer.code)
-    let id = listed(ctx, .Devices)?.devices[0].id.clone()
+    let id = device_list(ctx, .Devices)?.devices[0].id.clone()
     // An open code keeps the engine on the network once the phone is gone.
     let _ = add_device(ctx)?
     let body = "{\"refs\":[\"${film.info_hash.id().hex()}\"]}"
@@ -593,7 +593,7 @@ fn removed_meanwhile(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     slow.raw("POST /api/remove HTTP/1.1\r\nHost: ${phone.host}\r\nCookie: ${phone.cookie ?? ""}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
     // Time for the engine to read the head and trust the phone's connection.
     nap(300)
-    let removed: Option<core.DeviceList> = try listed(ctx, .RemoveDevice { id })
+    let removed: Option<core.DeviceList> = try device_list(ctx, .RemoveDevice { id })
     slow.raw(body)
     let answer = slow.rest(5 * SECOND) ?? ""
     slow.close()
@@ -605,7 +605,7 @@ fn removed_meanwhile(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "the engine keeps trying the home network while another program holds its port" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { keeps_trying(r, ctx)? }) })? })? } }
 }
 
@@ -627,7 +627,7 @@ fn keeps_trying(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 }
 
 test "this machine alone adds and removes devices, and loopback keeps its checks" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { loopback_checks(r, ctx)? }) })? })? } }
 }
 
@@ -677,7 +677,7 @@ fn unreachable(ctx: Ctx, why: Option<str>) needs { Served } {
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "a code opened while the engine starts listening still opens it to the network" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, Idle, NoSearch, daemon.fake.Films(true) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true) } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, _swarm => opened_while_starting(root)? })? } }
 }
 
@@ -686,7 +686,7 @@ fn opened_while_starting(root: str) needs { Served } fails { core.Error } {
     let _ = Db.connect("$root/state.db")?
     let hub: std.sync.Shared<Hub> = std.sync.Shared.new(Hub.new())
     errdefer let_hub_go(move hub)
-    let (ctx, listener) = context(root, hub, Exposure {}, .Unavailable)?
+    let (ctx, listener) = context(root, hub, Exposure {}, Setting {})?
     let doors: std.sync.Channel<daemon.http.Listener> = std.sync.Channel.new(1)
     match move hand(doors, move listener) { .Some(l) => l.close(), .None => {} }
     // The socket is on 127.0.0.1 alone, and no one has looked at what the devices ask for.

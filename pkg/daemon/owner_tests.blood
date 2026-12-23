@@ -13,7 +13,17 @@ const STALL: u64 = SECOND
 const MS: u64 = 1_000_000
 
 /// What a test sets before the engine starts.
-struct Setting { plays_max: u64 = 21_474_836_480, idle_after: u64 = IDLE_AFTER, max_size: Option<u64> = .None, deletion_pause: u64 = 0, fetch: daemon.ffmpeg.fetch.Fetch = .Unavailable }
+struct Setting {
+    plays_max: u64 = 21_474_836_480
+    idle_after: u64 = IDLE_AFTER
+    max_size: Option<u64> = .None
+    deletion_pause: u64 = 0
+    fetch: daemon.ffmpeg.fetch.Fetch = .Unavailable
+    /// Where searches for TVs go: nowhere that answers, unless a test runs a fake TV.
+    tvs: std.sys.SocketAddr = std.sys.SocketAddr.localhost(9)
+    timing: daemon.titles.Timing = TIMING
+    tools: daemon.ffmpeg.Tools = daemon.ffmpeg.Tools {}
+}
 
 /// The engine a test asks. `hub` reaches the owner.
 struct Rig { root: str, setting: Setting }
