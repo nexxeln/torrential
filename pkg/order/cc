@@ -3,7 +3,7 @@
 
 Linux loads a program in runs of pages, so functions spread over the whole file bring most of it into memory. Together
 they take about 2 MB instead of 13. `functions` lists them in the order an engine first runs them, each by the CRC-32
-of its name without the hash of its contents, so the list still serves after a change. record.sh writes a new one. An
+of its name without the hash of its contents, so the list still serves after a change. record.py writes a new one. An
 old list costs memory and nothing else."""
 import os, pathlib, re, subprocess, sys, tempfile, zlib
 
