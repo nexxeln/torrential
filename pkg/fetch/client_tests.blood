@@ -37,6 +37,7 @@ test "a request that would write lines of its own is refused before anything is 
     provide { std.sys.Host } {
         let client = test_client(tls.TrustStore.new())
         for ask in [
+            Request { url: "http://127.0.0.1:1/", method: "" }
             Request { url: "http://127.0.0.1:1/", method: "GET / HTTP/1.1\r\nx" }
             Request { url: "http://127.0.0.1:1/", headers: [Header { name: "a", value: "b\r\nc: d" }] }
             Request { url: "http://127.0.0.1:1/", headers: [Header { name: "a: b\r\nc", value: "d" }] }
@@ -153,16 +154,16 @@ test "one connection serves many requests, and one that was closed meanwhile is 
         // The server takes the next request and closes without a word: it is asked again elsewhere.
         let r = talk([Play { replies: [OK], then: .Reset }, Play { replies: [OK] }], [at("/1"), at("/2")], soon(), [], tls.TrustStore.new())?
         assert told(r.got[1]) == "200 ok" && r.heard[1].starts_with("GET /2 ")
-        // An answer that ends with its connection leaves nothing to keep.
-        let r = talk([Play { replies: ["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"] }, Play { replies: [OK] }], [at("/1"), at("/2")], soon(), [], tls.TrustStore.new())?
-        assert told(r.got[1]) == "200 ok" && r.heard.len() == 2
+        // The client takes the server at its word that the connection is over.
+        let r = talk([Play { replies: ["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok", OK] }, Play { replies: [OK] }], [at("/1"), at("/2")], soon(), [], tls.TrustStore.new())?
+        assert told(r.got[1]) == "200 ok" && r.heard.len() == 3 && r.heard[1] == "the client left"
     }
 }
 
 test "an answer to something that was not asked spoils the connection it came on" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let r = talk([Play { replies: ["${OK}HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"] }, Play { replies: [OK] }], [at("/1"), at("/2")], soon(), [], tls.TrustStore.new())?
-        assert told(r.got[0]) == "200 ok" && told(r.got[1]) == "200 ok"
+        let r = talk([Play { replies: ["${OK}HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil", OK] }, Play { replies: [OK] }], [at("/1"), at("/2")], soon(), [], tls.TrustStore.new())?
+        assert told(r.got[0]) == "200 ok" && told(r.got[1]) == "200 ok" && r.heard[1] == "the client left"
     }
 }
 
@@ -172,6 +173,124 @@ test "a post is never sent twice" {
         let r = talk([Play { replies: [OK] }, Play { replies: [""] }], [at("/1"), post], soon(), [], tls.TrustStore.new())?
         assert told(r.got[1]) == "connect error sending request: client error (SendRequest): connection closed before message completed"
         assert r.heard.len() == 2
+    }
+}
+
+test "a post does not go out on a kept connection, which may be closed as it arrives" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let post = Request { method: "POST", url: "http://127.0.0.1:PORT/2" }
+        // The server serves one connection after another, so it reads the post once the client left.
+        let r = talk([Play { replies: [OK, ""] }, Play { replies: [""] }], [at("/1"), post], Limits { quiet: 200_000_000, cap: 10 }, [], tls.TrustStore.new())?
+        assert r.got[1] == .Err(Error.Timeout) && r.heard.len() == 3
+        assert r.heard[1] == "the client left" && r.heard[2].starts_with("POST /2 ")
+    }
+}
+
+test "a request that ran out of time is not asked again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let from: u64 = std.sys.Clock.now()
+        let r = talk([Play { replies: [OK, ""], then: .Hold }], [at("/1"), at("/2")], Limits { quiet: 500_000_000, cap: 10 }, [], tls.TrustStore.new())?
+        assert r.got[1] == .Err(Error.Timeout) && std.sys.Clock.now() - from < 950_000_000
+    }
+}
+
+/// A connected pair: the client's stream and the server's.
+priv fn joined() -> (Stream, Stream) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError, std.Malformed } {
+    let (listener, port) = listen_at("127.0.0.1")?
+    defer std.sys.Net.close_quiet(move listener)
+    let near: Stream = stream_of(dial([std.sys.SocketAddr.parse_ip("127.0.0.1", port)?], NEVER)?)?
+    let there: Result<Stream, Error> = try { stream_of(accept_soon(listener, NEVER) ?? fail Error.Timeout)? }
+    match move there {
+        .Ok(far) => (near, far)
+        .Err(e) => {
+            near.close()
+            fail e.clone()
+        }
+    }
+}
+
+test "a kept connection that said something or ended meanwhile is not used" {
+    provide { std.sys.Host } {
+        for (said, ends, good) in [("", false, true), ("HTTP/1.1 408 Too slow\r\n\r\n", false, false), ("", true, false)] {
+            let (near, far) = joined()?
+            let client = test_client(tls.TrustStore.new())
+            far.write(said, NEVER) ?? ()
+            if ends { far.close() } else { keep(client, "far", move far, 0) }
+            std.sys.Clock.sleep(std.time.millis(20))
+            keep(client, "near", move near, std.sys.Clock.now())
+            match move reuse(client, "near") {
+                .Some(kept) => {
+                    kept.close()
+                    assert good
+                }
+                .None => assert !good
+            }
+            client.close()
+        }
+    }
+}
+
+test "a kept connection grows old" {
+    provide { std.sys.Host } {
+        let client = test_client(tls.TrustStore.new())
+        defer client.close()
+        let (near, far) = joined()?
+        near.rx.push_byte(1)
+        let left: bool = is_quiet(mut near)
+        near.rx.clear()
+        let quiet: bool = is_quiet(mut near)
+        keep(client, "near", move near, 0)
+        let old: bool = match move reuse(client, "near") { .Some(kept) => { kept.close(); false }, .None => true }
+        far.close()
+        assert !left && quiet
+        // Unless this machine started less than a minute ago.
+        assert old || std.sys.Clock.now() < MAX_IDLE_NS
+    }
+}
+
+test "a cancelled task does not write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (near, far) = joined()?
+        let wrote: Result<(), Error> = scope {
+            std.tasks.scope_token().cancel()
+            let wrote: Result<(), Error> = try { near.write("x", NEVER)? }
+            wrote
+        }
+        let read: Result<bool, Error> = scope {
+            std.tasks.scope_token().cancel()
+            let into = std.bytes.Bytes.new()
+            let read: Result<bool, Error> = try { near.read(mut into, NEVER)? }
+            read
+        }
+        let nothing: bool = is_quiet(mut far)
+        near.close()
+        far.close()
+        assert wrote is .Err(Error.Cancelled) && read == .Err(Error.Cancelled) && nothing
+    }
+}
+
+test "an address that says nothing costs the next one a head start, and all of them the time there is" {
+    provide { std.sys.Host } {
+        // A listener whose queue is full drops what else comes.
+        let full: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions { backlog: 0 })?
+        defer std.sys.Net.close_quiet(move full)
+        let silent: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip("127.0.0.1", std.sys.Net.local_port(full)?)?
+        let (listener, port) = listen_at("127.0.0.1")?
+        defer std.sys.Net.close_quiet(move listener)
+        let alive: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip("127.0.0.1", port)?
+        let dead: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip("127.0.0.1", 1)?
+        let queued: std.os.Fd = dial([silent], NEVER)?
+        defer std.sys.Net.close_quiet(move queued)
+        let trials: Vec<(Vec<std.sys.SocketAddr>, u64, u64)> = [([silent, alive], 300, 900), ([silent, dead, alive], 300, 900), ([dead, alive], 0, 250)]
+        for (order, least, most) in trials {
+            let from: u64 = std.sys.Clock.now()
+            std.sys.Net.close_quiet(move dial(order, NEVER)?)
+            let took: u64 = (std.sys.Clock.now() - from) / 1_000_000
+            assert took >= least && took < most
+        }
+        let from: u64 = std.sys.Clock.now()
+        let none: Result<(), Error> = try { std.sys.Net.close_quiet(move dial([silent, silent], from + 400_000_000)?) }
+        assert none is .Err(Error.Timeout) && std.sys.Clock.now() - from >= 400_000_000
     }
 }
 
@@ -232,7 +351,8 @@ test "a client of the public internet does not follow a redirect inside" {
             let server = fork { serve(listener, port, [Play { replies: [moved(302, "/same"), moved(302, "http://127.0.0.2:PORT/")] }], []) }
             let reply: Result<Reply, Error> = try { client.fetch(Request { url: "http://127.0.0.1:$port/" }, soon())? }
             assert told(reply) == "302 "
-            assert std.tasks.Task.join_ok(move server).len() == 2
+            let heard: Vec<str> = std.tasks.Task.join_ok(move server)
+            assert heard.len() == 2 && heard[1].starts_with("GET /same ")
         }
     }
 }
@@ -308,7 +428,11 @@ test "the first good answer of two wins, and the other's connection is dropped" 
             let b = fork { serve(fast, fast_port, [Play { replies: [OK] }], []) }
             let won: Result<Reply, Error> = try { race_ok {
                 client.fetch(Request { url: "http://127.0.0.1:$slow_port/" }, Limits { cap: 100 })?
-                client.fetch(Request { url: "http://127.0.0.1:$fast_port/" }, Limits { cap: 100 })?
+                {
+                    // The second one joins later, as a search's does.
+                    std.tasks.sleep(std.time.millis(100)) ?? ()
+                    client.fetch(Request { url: "http://127.0.0.1:$fast_port/" }, Limits { cap: 100 })?
+                }
             } }
             let _ = std.tasks.Task.join_ok(move b)
             let heard: Vec<str> = std.tasks.Task.join_ok(move a)
@@ -370,6 +494,17 @@ test "many tasks use one client at once" {
             }
             assert std.tasks.Task.join_ok(move server).len() == 40
             assert all.all { x => x == "200 ok" }
+        }
+    }
+}
+
+test "a lookup that outlasts the time there was is a timeout, whatever it found" {
+    provide { std.sys.Host } {
+        let client = test_client(tls.TrustStore.new())
+        defer client.close()
+        for host in ["localhost", "nosuch.invalid"] {
+            let got: Result<Reply, Error> = try { client.fetch(Request { url: "http://$host:1/" }, Limits { until: std.sys.Clock.now(), cap: 1 })? }
+            assert got == .Err(Error.Timeout)
         }
     }
 }

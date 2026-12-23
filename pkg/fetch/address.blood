@@ -160,7 +160,6 @@ priv const LONGEST_WAIT_NS: u64 = 3_600_000_000_000
 /// the task's scope ends the wait at once.
 priv fn wait_ready(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
-        if std.tasks.scope_cancelled() { fail Error.Cancelled }
         let now: u64 = std.sys.Clock.now()
         if now >= until { return false }
         let left: u64 = std.num.min<u64>(until - now, LONGEST_WAIT_NS)

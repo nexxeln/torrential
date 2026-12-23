@@ -44,6 +44,30 @@ test "a head has its limits" {
     assert head_fault("\x15\x03\x01\x00\x02\x02\x46\x00") == "invalid HTTP version parsed"
 }
 
+test "a head that is not well formed is refused" {
+    for (line, why) in [
+        ("HTTP/1.1", "version"), ("HTTP/1.1x200 OK", "version"), ("HTTP/1.2 200 OK", "version"), ("http/1.1 200 OK", "version")
+        ("HTTP/1.1 20", "status-code"), ("HTTP/1.1 2000 OK", "status-code"), ("HTTP/1.1 2/0 OK", "status-code"), ("HTTP/1.1 2:0 OK", "status-code"), ("HTTP/1.1 200 a\x01b", "status-code")
+        ("HTTP/1.1 200 OK\r\n: x", "header"), ("HTTP/1.1 200 OK\r\nnothing", "header"), ("HTTP/1.1 200 OK\r\na: b\x01c", "header"), ("HTTP/1.1 200 OK\r\na: b\rc", "header")
+    ] {
+        assert head_fault("$line\r\n\r\n") == "invalid HTTP $why parsed"
+    }
+}
+
+test "a connection is kept only by HTTP/1.1, and only when neither side closes it" {
+    for (head, kept) in [("HTTP/1.1 200 OK\r\n", true), ("HTTP/1.0 200 OK\r\n", false), ("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n", false), ("HTTP/1.1 200 OK\r\nConnection: x, Close\r\n", false)] {
+        let h = HeadReader {}
+        assert read_head(mut h, "$head\r\n")? && keeps_alive(h) == kept
+    }
+}
+
+test "an origin is a scheme, a host and a port" {
+    let home = std.url.parse("https://a.example/x")?
+    for (url, same) in [("https://a.example:443/y", true), ("https://A.example/", true), ("http://a.example:443/", false), ("https://a.example:444/", false), ("https://b.example/", false)] {
+        assert same_origin(home, std.url.parse(url)?) == same
+    }
+}
+
 test "a chunked body is read the same however its bytes arrive" {
     let whole: str = "3\r\nhel\r\n0b ; x=y\r\nlo, world. \r\n0\r\nA: b\r\n\r\nNEXT"
     for cut in 0..whole.len() {
@@ -70,6 +94,9 @@ priv fn chunk_fault(bytes: str) -> str {
 test "chunks that are not well formed are refused" {
     for (bytes, why) in [
         ("5\r\nhelloX\r\n", "Invalid chunk body CRLF")
+        ("5\r\nhelloX\n", "Invalid chunk body CRLF")
+        ("5\r\nhello\rX", "Invalid chunk body CRLF")
+        ("\n", "Invalid chunk size LF")
         ("5\nhello\r\n", "Invalid chunk size LF")
         ("\r\n", "Invalid chunk size line: missing size digit")
         ("-5\r\n", "Invalid chunk size line: missing size digit")

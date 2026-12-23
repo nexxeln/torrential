@@ -6,6 +6,8 @@ namespace fetch
 priv struct Play {
     priv replies: Vec<str>
     priv then: End = .Close
+    /// Whether this connection is in the clear even where the others are not.
+    priv clear: bool = false
 }
 
 @derive(Eq, Show, Copy)
@@ -59,7 +61,7 @@ priv fn serve(listener: std.os.Fd, port: u16, plays: Vec<Play>, leaf: Vec<u8>) -
         match move opened {
             .Err(_) => heard.push("no stream")
             .Ok(stream) => {
-                if leaf.is_empty() || greet(mut stream, leaf) { serve_one(mut stream, port, play, mut heard) } else { heard.push("no handshake") }
+                if leaf.is_empty() || play.clear || greet(mut stream, leaf) { serve_one(mut stream, port, play, mut heard) } else { heard.push("no handshake") }
                 if play.then == End.Cut { cut(move stream) } else { stream.close() }
             }
         }

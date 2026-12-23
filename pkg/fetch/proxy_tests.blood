@@ -87,6 +87,7 @@ test "a clear request goes to the proxy whole, and an encrypted one through a tu
         for (answer, why) in [
             ("HTTP/1.1 407 No\r\n\r\n", "tunnel error: proxy authorization required")
             ("HTTP/1.1 502 No\r\n\r\n", "tunnel error: unsuccessful")
+            ("HTTP/1.1 200 OK\r\n\r\nmore", "tunnel error: unsuccessful")
             ("", "tunnel error: unexpected end of file")
             ("HTTP/1.1 200 OK\r\n\r\n", "tls handshake eof")
         ] {

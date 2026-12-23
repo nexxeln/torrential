@@ -174,8 +174,12 @@ priv fn finish(client: Client, move a: Answer) needs { std.sys.Net, std.sys.Poll
         stream.close()
         return
     }
-    let since: u64 = std.sys.Clock.now()
-    let fresh: Vec<Idle> = [Idle { key, stream, since }]
+    keep(client, key, move stream, std.sys.Clock.now())
+}
+
+/// Puts a connection by, and closes the oldest when there are too many.
+priv fn keep(client: Client, key: str, move stream: Stream, since: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fresh: Vec<Idle> = [Idle { key: key.clone(), stream, since }]
     let over: Vec<Idle> = client.idle.with { mut idle =>
         for one in move std.mem.replace<Vec<Idle>>(mut fresh, []) { idle.push(one) }
         if idle.len() > MAX_IDLE { one_of(try idle.remove(0)) } else { [] }
@@ -314,14 +318,14 @@ priv fn open_stream(client: Client, place: Place, alpn: Vec<str>, until: u64) ->
 /// A clear connection to `place`, or through its proxy as far as `place`.
 priv fn reach(client: Client, place: Place, until: u64) -> Stream needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } fails { Error } {
     let proxy: Proxy = match place.proxy {
-        .None => return stream_of(dial(addresses(place.host, place.port, client.options.only_public)?, until)?)?
+        .None => return stream_of(dial(look_up(client, place.host, place.port, until)?, until)?)?
         .Some(proxy) => proxy.clone()
     }
     if proxy.scheme != "http" {
         let within: str = if place.secure { "tunnel error: failed to create underlying connection: " } else { "" }
         fail unreachable("${within}unsupported scheme ${proxy.scheme}")
     }
-    let stream: Stream = stream_of(dial(addresses(proxy.host, proxy.port, client.options.only_public)?, until)?)?
+    let stream: Stream = stream_of(dial(look_up(client, proxy.host, proxy.port, until)?, until)?)?
     if !place.secure { return stream }
     let opened: Result<(), Error> = try { tunnel(mut stream, client.options.agent, place, proxy, until)? }
     match move opened {
@@ -331,6 +335,15 @@ priv fn reach(client: Client, place: Place, until: u64) -> Stream needs { std.sy
             fail e.clone()
         }
     }
+}
+
+/// The addresses of `host`. The system's lookup cannot be interrupted, so one that outlasts `until`
+/// or a cancel is waited for, and then counts as that.
+priv fn look_up(client: Client, host: str, port: u16, until: u64) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns, std.sys.Clock } fails { Error } {
+    let found: Result<Vec<std.sys.SocketAddr>, Error> = try { addresses(host, port, client.options.only_public)? }
+    if std.tasks.scope_cancelled() { fail Error.Cancelled }
+    if std.sys.Clock.now() >= until { fail Error.Timeout }
+    found?
 }
 
 /// Asks the proxy for a way through to `place` (RFC 9110 §9.3.6).
@@ -346,7 +359,7 @@ priv fn tunnel(mut stream: Stream, agent: str, place: Place, proxy: Proxy, until
         .Err(.Unheard { .. }) => fail unreachable("tunnel error: unexpected end of file")
         .Ok(head) => {
             if head.reader.status == 407 { fail unreachable("tunnel error: proxy authorization required") }
-            if head.reader.status < 200 || head.reader.status > 299 || head.wire.len() > 0 { fail unreachable("tunnel error: unsuccessful") }
+            if head.reader.status > 299 || head.wire.len() > 0 { fail unreachable("tunnel error: unsuccessful") }
         }
     }
 }

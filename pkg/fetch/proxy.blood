@@ -125,7 +125,6 @@ priv fn covers(name: str, host: str) -> bool {
     let low: str = name.lower()
     let bare: str = if low.starts_with(".") { low[1..low.len()].clone() } else { low }
     let asked: str = host.lower()
-    if bare.is_empty() { return false }
     asked == bare || asked.ends_with(".$bare")
 }
 

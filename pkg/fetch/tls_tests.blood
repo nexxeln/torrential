@@ -85,3 +85,18 @@ test "a raw connection carries bytes both ways, in the clear and over TLS" {
         }
     }
 }
+
+test "a server known for TLS 1.3 that stops answering is not spoken to in the clear" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = over_tls(Play { replies: [], then: .Hold, clear: true }, "localhost", trusted()?)?
+        assert told(r.got[0]) == "connect error sending request: client error (Connect): tls handshake eof"
+        assert r.heard == ["no handshake", "said more"]
+    }
+}
+
+test "a redirect from https to http does not say where it came from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = talk([Play { replies: [] }, Play { replies: [moved(302, "http://localhost:PORT/b")] }, Play { replies: [OK], clear: true }], [Request { url: "https://localhost:PORT/a?secret" }], soon(), leaf_for("localhost")?, trusted()?)?
+        assert told(r.got[0]) == "200 ok" && r.heard[2].starts_with("GET /b ") && !r.heard[2].contains("referer")
+    }
+}
