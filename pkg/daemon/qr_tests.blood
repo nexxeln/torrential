@@ -1,0 +1,79 @@
+namespace daemon.qr
+
+/// The hash of a whole code, its rows joined with `/`. The hashes here are of what 0.8.1 drew.
+fn drawn(text: str) -> str { daemon.files.sha256(core.text.join(qr(text), "/")) }
+
+fn repeated(text: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { std.text.push(mut out, text) }
+    out
+}
+
+test "a pairing link becomes the code it always was" {
+    assert qr("http://192.168.1.20:47919/pair#123456") == [
+        "11111110010100100101001111111",
+        "10000010000111111010101000001",
+        "10111010110010011001101011101",
+        "10111010110100011110101011101",
+        "10111010111001000001001011101",
+        "10000010111101110010001000001",
+        "11111110101010101010101111111",
+        "00000000101011011000100000000",
+        "10111110011000111110101111100",
+        "00110101111110000101001010001",
+        "01001111110100011010000110000",
+        "10001001111110100001011010010",
+        "01101010101010011111110101100",
+        "10010000111011100111001010101",
+        "10010010110111110100011000100",
+        "11001000000101000000010100010",
+        "00001011101110111100110000100",
+        "11010100010000000001011011101",
+        "10011110110100011010001001100",
+        "10010001011010110011011010010",
+        "10100110111100011100111110111",
+        "00000000111011100011100011111",
+        "11111110010101111011101011100",
+        "10000010100101000000100010000",
+        "10111010100100110100111111100",
+        "10111010100100000110110100011",
+        "10111010101011110011101011010",
+        "10000010001110100000110110010",
+        "11111110111010011100000001100",
+    ]
+}
+
+test "digits, capitals and other text each pack their own way" {
+    let codes = [
+        ("", "df237207a16f6337b9923c576fca24229dde86fb3afd3f7f64f909ce6487fbbb"),
+        ("0123456789", "27ffaab2ca8506e4be606c6ec8ee18781bc313440b6d71dfb0bae5f612220940"),
+        ("HTTP://NAS.LOCAL/", "0e04cecdd1f12bf819264cab57e4cb6e3309b50d6d3adb31efd5367b8794e892"),
+        ("https://tv.example.com/pair#042137", "ea0a3f4b1fed15cadd1beb85c8abb4db6de52f1e0fe1977b39d0f2d4797628e2"),
+        ("日本語のテキスト", "450d6098aff18006cc9214a24a51a5a5d3234eb0fc286a9183b3b3a174e95ca6"),
+    ]
+    for c in codes { assert drawn(c.0) == c.1 }
+}
+
+test "the largest code holds what it holds, and longer text has no code" {
+    let largest = [
+        ("7", 5596u64, "f0d67f11cad8734714dc3c795c7a8dff83956bb6e8ee73d195c5041ae54d4adb"),
+        ("A", 3391u64, "7a5e7bcbe3998037160e70fe8c5579aaaf35ef54415a67e145afcbde8590ef4b"),
+        ("a", 2331u64, "fe918e5938bc88c4b5da39172b6327af7fbadc3c57148e74c5b2cbb0a5a0214a"),
+    ]
+    for c in largest {
+        assert drawn(repeated(c.0, c.1)) == c.2
+        assert qr(repeated(c.0, c.1 + 1)).is_empty()
+    }
+}
+
+test "codes of 37 sizes are as they were" {
+    let all = ""
+    let sizes: Set<u64> = Set.new()
+    for i in 0..81u64 {
+        let rows = qr(repeated("a", 10 + i * 29))
+        let _ = sizes.insert(rows.len())
+        std.text.push(mut all, core.text.join(rows, "/"))
+    }
+    assert sizes.len() == 37
+    assert daemon.files.sha256(all) == "2e36827d14049a3cc09eb352674612c1fb3db39907bf383578ddfbd99189b4ff"
+}
