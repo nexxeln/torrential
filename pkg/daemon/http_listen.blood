@@ -178,6 +178,8 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
     scope {
         let seats: Vec<Seat> = []
         let (number, heralded): (u64, bool) = (0, false)
+        // How many workers the connections that are ready can use.
+        let wanted: u64 = 0
         let (retry, seen, checked): (u64, u64, u64) = (0, ctx.devices.reach().1, ctx.devices.bell.count())
         while !std.tasks.scope_cancelled() && !ctx.ended() {
             let ended = hall.done.with({ mut d => std.mem.replace<Vec<u64>>(mut d, []) })
@@ -186,8 +188,8 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
                 if at is .Some(i) { join(try seats.remove(i)) }
             }
             let starts: Vec<u64> = []
-            // Those that came while every worker was busy.
-            let wanted = if ended.is_empty() { 0 } else { std.num.min<u64>(hall.ready.len(), most.saturating_sub(seats.len())) }
+            // Some may have come while every worker was busy.
+            if !ended.is_empty() { wanted = std.num.max<u64>(wanted, hall.ready.len()) }
             while move hall.back.try_recv() is .Ok(back) {
                 let Back { c, pause } = back
                 match pause {
@@ -200,6 +202,12 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
                     }
                 }
             }
+            for _ in 0..std.num.min<u64>(wanted, most.saturating_sub(seats.len())) {
+                number += 1
+                starts.push(number)
+            }
+            wanted = 0
+            for mine in starts { seats.push(Seat { number: mine, task: fork { run_task(ctx, hall, mine) } }) }
             let rung = ctx.devices.bell.count()
             if rung != checked { checked = rung; rows.sweep(mut doors.poll, ctx) }
             let (want, changes) = ctx.devices.reach()
@@ -222,11 +230,6 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
                 }
             }
             doors.events = events
-            for _ in 0..std.num.min<u64>(wanted, most.saturating_sub(seats.len())) {
-                number += 1
-                starts.push(number)
-            }
-            for mine in starts { seats.push(Seat { number: mine, task: fork { run_task(ctx, hall, mine) } }) }
         }
         for one in move seats { join(.Some(one)) }
     }
