@@ -239,7 +239,7 @@ fn Tries.spent(t: Tries, from: std.sys.IpAddr, now: i64, most: u32) -> bool {
 /// table, on a connection of their own to the engine's database. Many tasks may use one at once: its state and its
 /// connection each have a lock, taken in that order.
 pub struct Devices {
-    conn: std.sync.Mutex<bsqlite.Database>
+    conn: std.sync.Mutex<daemon.Conn>
     db: daemon.Db
     state: std.sync.Mutex<State>
     /// Rings when the engine should listen elsewhere, when a device or a grant is gone, and when a code opens.
@@ -248,29 +248,27 @@ pub struct Devices {
     local: Token
 }
 
-/// The devices paired before, reached as `exposure` says.
+/// The same, on a connection of their own.
 pub fn Devices.open(db: daemon.Db, exposure: daemon.Exposure) -> Devices
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } { Devices.on(daemon.Conn.own(db.open()?), db, exposure)? }
+
+/// The devices paired before, on the connection `conn` to `db`, reached as `exposure` says.
+pub fn Devices.on(move conn: daemon.Conn, db: daemon.Db, exposure: daemon.Exposure) -> Devices
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } {
+    errdefer conn.close()
     let local = Token.new()?
     let state = State {
         paired: [], grants: std.Map.new<Key, Grant>(), tries: Tries { by: counts()? }, misses: Tries { by: counts()? },
         names: daemon.names.Names.read(), tailnet: daemon.names.Tailnet.read(), exposure: exposure.clone(),
     }
-    let conn = db.open()?
-    match (try load(db, mut conn)) {
-        .Ok(paired) => state.paired = paired
-        .Err(e) => {
-            bsqlite.Database.close(move conn)
-            fail e
-        }
-    }
+    state.paired = load(db, conn)?
     state.told = state.reach(std.sys.Clock.now())
-    Devices { conn: std.sync.Mutex.new<bsqlite.Database>(move conn), db: daemon.Db { path: db.path.clone() }, state: std.sync.Mutex.new<State>(state), bell: daemon.Bell.new(), local }
+    Devices { conn: std.sync.Mutex.new<daemon.Conn>(move conn), db: db.clone(), state: std.sync.Mutex.new<State>(state), bell: daemon.Bell.new(), local }
 }
 
 pub fn Devices.close(move d: Devices) needs { std.sys.Fs } {
     let Devices { conn, state, bell, .. } = d
-    bsqlite.Database.close(std.sync.Mutex.into_inner(move conn))
+    daemon.Conn.close(std.sync.Mutex.into_inner(move conn))
     let _ = std.sync.Mutex.into_inner(move state)
     bell.close()
 }
@@ -281,8 +279,8 @@ fn counts() -> std.SecureMap<str, Count> needs { std.sys.Random } fails { core.E
 
 fn unreadable(e: std.sys.IoError) -> core.Error { core.Error.internal("cannot read random bytes: ${daemon.files.why(e)}") }
 
-fn load(db: daemon.Db, mut conn: bsqlite.Database) -> Vec<Paired> needs { std.sys.Fs } fails { core.Error } {
-    let rows = match (try conn.query("SELECT id, token_hash, name, added_at, seen_at, seen_from FROM devices")) { .Ok(rows) => rows, .Err(e) => fail db.fault(e) }
+fn load(db: daemon.Db, conn: daemon.Conn) -> Vec<Paired> needs { std.sys.Fs } fails { core.Error } {
+    let rows = match (try conn.query("SELECT id, token_hash, name, added_at, seen_at, seen_from FROM devices", [])) { .Ok(rows) => rows, .Err(e) => fail db.fault(e) }
     let paired: Vec<Paired> = []
     for row in rows.rows {
         let hash: [u8; 32] = [0; 32]
@@ -423,7 +421,7 @@ fn Devices.expire(d: Devices) needs { std.sys.Clock } {
 }
 
 fn Devices.execute(d: Devices, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { core.Error } {
-    let done: Result<i64, bsqlite.Error> = d.conn.with { mut conn => try conn.exec_params(sql, params) }
+    let done: Result<i64, bsqlite.Error> = d.conn.with { mut conn => try conn.execute(sql, params) }
     match done { .Ok(_) => {}, .Err(e) => fail d.db.fault(e) }
 }
 

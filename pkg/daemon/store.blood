@@ -28,13 +28,16 @@ pub struct StoredJob { pub record: JobRecord, pub metainfo: Option<Vec<u8>> }
 /// most it takes up.
 pub struct Doomed { pub play: PlayName, pub folder: host.Identity, pub bytes: u64 }
 
-pub linear struct Store { priv conn: bsqlite.Database, priv path: str }
+pub linear struct Store { priv conn: Conn, priv path: str }
 
-pub fn Store.open(db: Db) -> Store needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Store { conn: db.open()?, path: db.path.clone() } }
+pub fn Store.open(db: Db) -> Store needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Store.on(Conn.own(db.open()?), db) }
+
+/// The store on the connection `conn` to `db`.
+pub fn Store.on(move conn: Conn, db: Db) -> Store { Store { conn: move conn, path: db.path.clone() } }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { conn, path: _ } = move s
-    bsqlite.Database.close(move conn)
+    conn.close()
 }
 
 fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
@@ -52,8 +55,8 @@ pub fn Row.real(r: Row, i: u64) -> Option<f64> { match r.vals[i] { .Real(x) => .
 pub fn Row.is_null(r: Row, i: u64) -> bool { r.vals[i].is_null() }
 
 /// Every row `sql` answers.
-pub fn rows(path: str, mut conn: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Row> needs { std.sys.Fs } fails { core.Error } {
-    let set = match (try conn.query_params(sql, params)) { .Ok(set) => move set, .Err(e) => fail sql_error(path, e) }
+pub fn rows(path: str, conn: Conn, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Row> needs { std.sys.Fs } fails { core.Error } {
+    let set = match (try conn.query(sql, params)) { .Ok(set) => move set, .Err(e) => fail sql_error(path, e) }
     let bsqlite.RowSet { columns: _, rows, outcome: _ } = move set
     let out: Vec<Row> = []
     for row in move rows { out.push(Row { vals: row.vals.clone() }) }
@@ -71,7 +74,7 @@ const JOBS: str = "SELECT j.id, j.info_hash, j.name, j.dir, j.selection, j.max_s
 
 pub fn Store.jobs(mut s: Store) -> Vec<StoredJob> needs { std.sys.Fs } fails { core.Error } {
     let jobs: Vec<StoredJob> = []
-    for row in rows(s.path, mut s.conn, JOBS, [])? {
+    for row in rows(s.path, s.conn, JOBS, [])? {
         match (try stored(row)) {
             .Ok(job) => jobs.push(job),
             .Err(bad) => fail corrupt(s.path, "job ${row.text(0) ?? ""} has an unreadable ${bad.what}"),
@@ -214,11 +217,11 @@ pub fn Store.cache_metainfo(mut s: Store, id: core.TorrentId, bytes: Vec<u8>, no
 }
 
 pub fn Store.metainfo(mut s: Store, id: core.TorrentId) -> Option<Vec<u8>> needs { std.sys.Fs } fails { core.Error } {
-    first_blob(rows(s.path, mut s.conn, "SELECT bytes FROM metainfo WHERE id = ?1", [hex(id)])?)
+    first_blob(rows(s.path, s.conn, "SELECT bytes FROM metainfo WHERE id = ?1", [hex(id)])?)
 }
 
 pub fn Store.resume(mut s: Store, id: core.TorrentId) -> Option<Vec<u8>> needs { std.sys.Fs } fails { core.Error } {
-    first_blob(rows(s.path, mut s.conn, "SELECT bytes FROM resume WHERE job = ?1", [hex(id)])?)
+    first_blob(rows(s.path, s.conn, "SELECT bytes FROM resume WHERE job = ?1", [hex(id)])?)
 }
 
 fn first_blob(found: Vec<Row>) -> Option<Vec<u8>> { if found.is_empty() { .None } else { found[0].blob(0) } }
@@ -260,7 +263,7 @@ pub fn Store.remove(mut s: Store, gone: Tombstone, play: Option<Doomed>) -> Opti
 /// The deletions on record that are not done, oldest first.
 pub fn Store.deletions(mut s: Store) -> Vec<Recorded> needs { std.sys.Fs } fails { core.Error } {
     let recorded: Vec<Recorded> = []
-    for r in rows(s.path, mut s.conn, "SELECT rowid, job, play, device, inode, bytes FROM deletions ORDER BY rowid", [])? {
+    for r in rows(s.path, s.conn, "SELECT rowid, job, play, device, inode, bytes FROM deletions ORDER BY rowid", [])? {
         let key = r.int(0) ?? 0
         match (core.TorrentId.of_hex(r.text(1) ?? ""), PlayName.parse(r.text(2) ?? "")) {
             (.Some(job), .Some(play)) => recorded.push(Recorded { key, job, play, folder: identity(r.int(3) ?? 0, r.int(4) ?? 0), bytes: (r.int(5) ?? 0).cast_unsigned() }),
@@ -283,7 +286,7 @@ const PLAYS_FOLDER: str = "SELECT device, inode FROM plays_folder"
 
 /// The plays folder the engine used last.
 pub fn Store.plays_folder(mut s: Store) -> Option<host.Identity> needs { std.sys.Fs } fails { core.Error } {
-    let found = rows(s.path, mut s.conn, PLAYS_FOLDER, [])?
+    let found = rows(s.path, s.conn, PLAYS_FOLDER, [])?
     if found.is_empty() { .None } else { .Some(identity(found[0].int(0) ?? 0, found[0].int(1) ?? 0)) }
 }
 
@@ -337,7 +340,7 @@ pub fn Store.remove_duplicate(mut s: Store, id: core.TorrentId) needs { std.sys.
 /// The downloads removed within the last day.
 pub fn Store.tombstones(mut s: Store, now: i64) -> Vec<Tombstone> needs { std.sys.Fs } fails { core.Error } {
     let out: Vec<Tombstone> = []
-    for r in rows(s.path, mut s.conn, "SELECT id, name, path, removed_at FROM tombstones WHERE removed_at >= ?1", [.Int(now - TOMBSTONE_SECS)])? {
+    for r in rows(s.path, s.conn, "SELECT id, name, path, removed_at FROM tombstones WHERE removed_at >= ?1", [.Int(now - TOMBSTONE_SECS)])? {
         let id = match core.TorrentId.of_hex(r.text(0) ?? "") { .Some(id) => id, .None => fail corrupt(s.path, "a tombstone has an unreadable id") }
         out.push(Tombstone { id, name: r.text(1), path: match r.blob(2) { .Some(p) => .Some(std.text.from_utf8_lossy(p)), .None => .None }, removed_at: r.int(3) ?? 0 })
     }
@@ -348,7 +351,7 @@ pub fn Store.tombstones(mut s: Store, now: i64) -> Vec<Tombstone> needs { std.sy
 pub fn Store.alias_owners(mut s: Store, info_hash: core.InfoHash) -> Vec<core.TorrentId> needs { std.sys.Fs } fails { core.Error } {
     let owners: Vec<core.TorrentId> = []
     for key in alias_keys(info_hash) {
-        for r in rows(s.path, mut s.conn, "SELECT DISTINCT job FROM aliases WHERE hash = ?1", [text(key)])? {
+        for r in rows(s.path, s.conn, "SELECT DISTINCT job FROM aliases WHERE hash = ?1", [text(key)])? {
             let id = match core.TorrentId.of_hex(r.text(0) ?? "") { .Some(id) => id, .None => fail corrupt(s.path, "an alias names an unreadable job id") }
             if !owners.contains(id) { owners.push(id) }
         }
@@ -370,7 +373,7 @@ pub fn Store.record_results(mut s: Store, found: Vec<(core.Release, Option<searc
 /// What searches found within the last week, the latest first.
 pub fn Store.results(mut s: Store, now: i64) -> Vec<(core.Release, Option<search.SavedLink>)> needs { std.sys.Fs } fails { core.Error } {
     let out: Vec<(core.Release, Option<search.SavedLink>)> = []
-    for r in rows(s.path, mut s.conn, "SELECT release, link FROM results WHERE seen_at >= ?1 ORDER BY seen_at DESC", [.Int(now - RESULTS_SECS)])? {
+    for r in rows(s.path, s.conn, "SELECT release, link FROM results WHERE seen_at >= ?1 ORDER BY seen_at DESC", [.Int(now - RESULTS_SECS)])? {
         let release = json_of<core.Release>(r.text(0))
         let link = json_of<search.SavedLink>(r.text(1))
         if link.is_none() && !r.is_null(1) { fail corrupt(s.path, "a search result is unreadable") }

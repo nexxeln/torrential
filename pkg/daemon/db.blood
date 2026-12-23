@@ -67,6 +67,105 @@ pub fn Db.open(db: Db) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } f
     move conn
 }
 
+/// A connection to the engine's database. More than one part of the engine may hold it, and one uses it at a time: whoever does
+/// takes it out of `idle` and puts it `back`.
+pub linear struct Conn {
+    priv idle: std.sync.Receiver<bsqlite.Database>
+    priv back: std.sync.Sink<bsqlite.Database>
+    /// Who opened the connection has this, and closes it last.
+    priv own: Option<std.sync.Channel<bsqlite.Database>>
+}
+
+pub fn Conn.own(move conn: bsqlite.Database) -> Conn needs { std.sys.Fs } {
+    let own = std.sync.Channel.new<bsqlite.Database>(1)
+    let c = Conn { idle: own.with_receiver({ r => r.share() }), back: own.sink(), own: .Some(own) }
+    c.give(move conn)
+    move c
+}
+
+pub fn Conn.share(c: Conn) -> Conn { Conn { idle: c.idle.share(), back: c.back.share(), own: .None } }
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Fs } {
+    let Conn { idle, back, own } = move c
+    idle.release()
+    back.release()
+    match move own { .Some(ch) => ch.close_drain({ move conn => bsqlite.Database.close(move conn) }), .None => {} }
+}
+
+/// The connection, once whoever uses it is done.
+fn Conn.take(c: Conn) -> bsqlite.Database fails { bsqlite.Error } {
+    match (try c.idle.recv()) { .Ok(conn) => move conn, .Err(_) => fail .Usage }
+}
+
+fn Conn.give(c: Conn, move conn: bsqlite.Database) needs { std.sys.Fs } {
+    // There is room for the one connection, and who opened it holds the channel open.
+    match move c.back.try_send(move conn) { .Ok(_) => {}, .Err(.Closed { item } | .Full { item }) => bsqlite.Database.close(move item) }
+}
+
+pub fn Conn.query(c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let conn = c.take()?
+    defer c.give(move conn)
+    conn.query_params(sql, params)?
+}
+
+pub fn Conn.execute(c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let conn = c.take()?
+    defer c.give(move conn)
+    conn.exec_params(sql, params)?
+}
+
+/// Runs `body` in a transaction, which is undone when `body` or the commit fails.
+@inline
+pub fn Conn.transaction<T>(c: Conn, body: |mut bsqlite.Database| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    let conn = c.take()?
+    defer c.give(move conn)
+    let _ = conn.exec("BEGIN")?
+    defer undo(mut conn)
+    let value = body(mut conn)?
+    let _ = conn.exec("COMMIT")?
+    value
+}
+
+/// The same, holding the database for writing from the start.
+@inline
+pub fn Conn.transaction_immediate<T>(c: Conn, body: |mut bsqlite.Database| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    let conn = c.take()?
+    defer c.give(move conn)
+    let _ = conn.exec("BEGIN IMMEDIATE")?
+    defer undo(mut conn)
+    let value = body(mut conn)?
+    let _ = conn.exec("COMMIT")?
+    value
+}
+
+fn undo(mut conn: bsqlite.Database) needs { std.sys.Fs } { if conn.is_in_transaction() { let _ = try conn.exec("ROLLBACK") } }
+
+/// Where the parts of one engine get their connections.
+pub linear struct Connections { pub db: Db, priv one: Option<Conn> }
+
+/// Each part gets a connection of its own. On Windows they share one: there Blood's SQLite keeps the whole file for a connection
+/// that has written until that connection closes.
+pub fn Connections.new(db: Db) -> Connections needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
+    if std.os.target() is .Windows { Connections.shared(db)? } else { Connections { db: db.clone(), one: .None } }
+}
+
+fn Connections.shared(db: Db) -> Connections needs { std.sys.Clock, std.sys.Fs } fails { core.Error } { Connections { db: db.clone(), one: .Some(Conn.own(db.open()?)) } }
+
+pub fn Connections.open(c: Connections) -> Conn needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
+    match c.one { .Some(one) => one.share(), .None => Conn.own(c.db.open()?) }
+}
+
+/// The same connections, for a part of the engine that runs in a task of its own. It closes them before the engine closes its own.
+pub fn Connections.share(c: Connections) -> Connections {
+    let one: Option<Conn> = match c.one { .Some(one) => .Some(one.share()), .None => .None }
+    Connections { db: c.db.clone(), one: move one }
+}
+
+pub fn Connections.close(move c: Connections) needs { std.sys.Fs } {
+    let Connections { one, .. } = move c
+    match move one { .Some(conn) => conn.close(), .None => {} }
+}
+
 pub fn Db.fault(db: Db, e: bsqlite.Error) -> core.Error { sql_error(db.path, e) }
 
 fn configure(path: str, mut conn: bsqlite.Database) needs { std.sys.Fs } fails { core.Error } {

@@ -111,7 +111,7 @@ fn no_ids() -> std.BTreeSet<core.TorrentId> { std.BTreeSet.new() }
 fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 /// Opens the owner of the downloads on record in `db`. It hands the parts it was given back when it cannot.
-pub fn Owner.new(move hub: std.sync.Shared<Hub>, db: Db, move reach: Reach, config: OwnerConfig) -> Owner needs { host.FolderCalls, Owning } fails { core.Error } {
+pub fn Owner.new(move hub: std.sync.Shared<Hub>, db: Connections, move reach: Reach, config: OwnerConfig) -> Owner needs { host.FolderCalls, Owning } fails { core.Error } {
     let o = match (try open_records(db, config)) {
         .Ok(parts) => Owner.of(move hub, move parts, move reach, config.clone()),
         .Err(e) => {
@@ -144,9 +144,9 @@ fn Owner.of(move hub: std.sync.Shared<Hub>, move records: Records, move reach: R
 linear struct Records { store: Store, shelf: Shelf, deleter: Deleter }
 
 /// The deleter is opened first, for a plays folder other than the one used before changes what the plays are.
-fn open_records(db: Db, config: OwnerConfig) -> Records needs { host.FolderCalls, Owning } fails { core.Error } {
-    let store = Store.open(db)?
-    let shelf = match (try Shelf.open(db)) { .Ok(s) => move s, .Err(e) => { store.close(); fail e } }
+fn open_records(db: Connections, config: OwnerConfig) -> Records needs { host.FolderCalls, Owning } fails { core.Error } {
+    let store = Store.on(db.open()?, db.db)
+    let shelf = match (try db.open()) { .Ok(conn) => Shelf.on(move conn, db.db), .Err(e) => { store.close(); fail e } }
     match (try Deleter.open(config.plays.root, config.trash, mut store)) {
         .Ok(d) => Records { store: move store, shelf: move shelf, deleter: move d },
         .Err(e) => { store.close(); shelf.close(); fail e },

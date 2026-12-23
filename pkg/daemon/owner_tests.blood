@@ -56,11 +56,13 @@ fn own(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: s
 }
 
 fn owner_at(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, root: str, setting: Setting) -> Owner needs { host.FolderCalls, Owning } fails { core.Error } {
-    let db = match (try Db.connect("$root/state.db")) {
-        .Ok(db) => db,
+    let opened: Result<Connections, core.Error> = try { Connections.new(Db.connect("$root/state.db")?)? }
+    let conns = match move opened {
+        .Ok(conns) => move conns,
         .Err(e) => { asks.close(); std.sync.Shared.release_with(move hub, { move h => h.close() }); fail e },
     }
-    Owner.new(move hub, db, Reach.new(asks, answers, ["$root/plays"]), rig_config(root, setting))?
+    defer conns.close()
+    Owner.new(move hub, conns, Reach.new(asks, answers, ["$root/plays"]), rig_config(root, setting))?
 }
 
 /// Runs `body` against an engine whose home is `root`. The engine crashes when `body` ends, so what it had not saved is lost.

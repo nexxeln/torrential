@@ -41,7 +41,7 @@ fn serve_home(env: Env, paths: Paths, service: bool, http_port: Option<u16>, ser
         .Ok(.None) => fail Startup.AlreadyRunning("another engine owns ${paths.state}"),
         .Err(e) => fail Startup.Failed(e),
     }
-    let code: Result<u8, core.Error> = try serve_owned(env, paths, settings, service, http_port)
+    let code: Result<u8, core.Error> = try serve_owned(env, paths, settings, service, http_port, held.borrow().raw_fd())
     std.sys.Fs.close_quiet(move held)
     match code { .Ok(code) => code, .Err(e) => fail Startup.Failed(e) }
 }
@@ -64,7 +64,7 @@ fn own_home(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Process 
         .Ok(file) => match (try std.sys.Fs.lock(file, .ExclusiveNonBlocking)) {
             .Ok(_) => {
                 let text: [u8] = "${std.sys.Process.pid()}\n"
-                let _: Option<()> = try { std.sys.Fs.truncate(file, 0)?; std.sys.Fs.write_all(file, text)? }
+                let _: Option<()> = if std.os.target() is .Windows { try std.sys.Fs.write(pid_file(path), text.to_vec()) } else { try { std.sys.Fs.truncate(file, 0)?; std.sys.Fs.write_all(file, text)? } }
                 .Some(file)
             }
             .Err(e) => {
@@ -85,6 +85,8 @@ fn prepare_runtime(dir: str) needs { host.FolderCalls, std.sys.Fs, std.os.Libc, 
     match (try daemon.files.make_folders(dir, 0o777)) { .Ok(_) => {}, .Err(e) => if !(e.kind is .Exists) { fail unfit("cannot create $dir: ${daemon.files.why(e)}") } }
     let stat = match (try std.sys.Fs.lstat(dir)) { .Ok(s) => s, .Err(e) => fail unfit("cannot inspect $dir: ${daemon.files.why(e)}") }
     if stat.kind != std.sys.FileKind.Dir { fail unfit("$dir is not a directory") }
+    // On Windows the folder is under the person's local app data folder, which is theirs alone.
+    if std.os.target() is .Windows { return }
     let owner: Option<u32> = try {
         let folder = host.Folder.open(dir)?
         defer folder.close()
@@ -109,11 +111,14 @@ struct Plan {
     config: OwnerConfig
     find: daemon.cast.ssdp.Find
     proxies: fetch.Proxies
+    /// The open lock on the state folder, which the engine lets go of itself where it starts the next one.
+    lock: i32
 }
 
 /// Runs the engine of the home it owns, and answers the exit status.
-fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: bool, http_port: Option<u16>) -> u8 needs { Running } fails { core.Error } {
+fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: bool, http_port: Option<u16>, lock: i32) -> u8 needs { Running } fails { core.Error } {
     persist("remove ${paths.startup_error()}", try daemon.files.remove(paths.startup_error()))
+    if std.os.target() is .Windows { if (try env.installed()) is .Ok(exe) { daemon.update.release.remove_set_aside(exe) } }
     prepare_runtime(paths.runtime)?
     match (try daemon.service.add_at_start(env, paths)) {
         .Ok(.Some(unit)) => daemon.log.say("added a login service at $unit, so the engine starts at login"),
@@ -137,7 +142,7 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     ports.push(http_port ?? env.http_port() ?? daemon.wire.PORT)
     let plan = Plan {
         env: env.clone(), paths: paths.clone(), db, settings: settings.clone(), service, ports, last, config: owner_config(env, paths, settings, downloads),
-        find: match env.ssdp()? { .Some(to) => .At { to }, .None => .Multicast }, proxies: fetch.Proxies.from_env(),
+        find: match env.ssdp()? { .Some(to) => .At { to }, .None => .Multicast }, proxies: fetch.Proxies.from_env(), lock,
     }
     // Before any task starts, or the signal would end the process instead.
     let signals = match (try daemon.process.watch()) { .Ok(w) => w, .Err(e) => fail core.Error.internal("cannot watch for signals: ${daemon.files.why(e)}") }
@@ -216,14 +221,18 @@ fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub| -> () from
     store.close()
     Finder.restore([search.Remembered { release: r.0.clone(), saved: r.1.clone() } for r in kept?])
     let hub: std.sync.Shared<Hub> = std.sync.Shared.new(Hub.new())
-    let ended: Result<u8, core.Error> = try engine_on(plan, signals, db, hub, torrents)
+    let ended: Result<u8, core.Error> = try {
+        let conns = Connections.new(db)?
+        defer conns.close()
+        engine_on(plan, signals, conns, hub, torrents)?
+    }
     std.sync.Shared.release_with(move hub, { move h => h.close() })
     ended?
 }
 
-fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, db: Db, hub: std.sync.Shared<Hub>, torrents: |Hub| -> () from {}) -> u8
+fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, conns: Connections, hub: std.sync.Shared<Hub>, torrents: |Hub| -> () from {}) -> u8
     needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
-    let devices = daemon.devices.Devices.open(db, plan.settings.exposure)?
+    let devices = daemon.devices.Devices.on(conns.open()?, conns.db, plan.settings.exposure)?
     errdefer devices.close()
     let bound: Result<daemon.http.Listener, std.sys.IoError> = try daemon.http.bind(plan.ports, devices.reach().0)
     let listener: daemon.http.Listener = match move bound { .Ok(l) => l, .Err(e) => fail core.Error.internal("cannot listen for players and the web app: ${daemon.files.why(e)}") }
@@ -234,7 +243,7 @@ fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, db: Db, hub: std.sync.S
         .Ok(_) => {},
         .Err(e) => fail core.Error.new(.StateCorrupt, "cannot write $token: ${daemon.files.why(e)}"),
     }
-    let titles = daemon.titles.Titles.new(Shelf.open(db)?, timing_of(plan.env))
+    let titles = daemon.titles.Titles.new(Shelf.on(conns.open()?, conns.db), timing_of(plan.env))
     errdefer titles.close()
     let casts = daemon.cast.Casts.new(plan.find, port)?
     let installs = daemon.ffmpeg.fetch.Fetch.from_env(plan.env, plan.settings.fetch_ffmpeg)
@@ -247,22 +256,22 @@ fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, db: Db, hub: std.sync.S
     }
     ctx.news.post(daemon.switch.opening(plan.env, plan.paths))
     let client = daemon.cast.lan_client()
-    let code = connected(plan, signals, ctx, hub, client, move listener, torrents)
+    let code = connected(plan, signals, ctx, conns, hub, client, move listener, torrents)
     client.close()
     ctx.close()
     code
 }
 
 /// Runs the engine with what reaches other computers: TVs through `client`, and the releases of torrential.
-fn connected(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, hub: std.sync.Shared<Hub>, client: fetch.Client, move listener: daemon.http.Listener, torrents: |Hub| -> () from {}) -> u8
+fn connected(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connections, hub: std.sync.Shared<Hub>, client: fetch.Client, move listener: daemon.http.Listener, torrents: |Hub| -> () from {}) -> u8
     needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } {
     let releases = daemon.update.release.Releases.from_env(plan.env)
-    provide { daemon.cast.Lan.Live(client), daemon.cast.Engine.Live(ctx), daemon.Restarts(hub), daemon.update.release.Live(releases, plan.env) } { parts(plan, signals, ctx, move listener, torrents) }
+    provide { daemon.cast.Lan.Live(client), daemon.cast.Engine.Live(ctx), daemon.Restarts(hub), daemon.update.release.Live(releases, plan.env) } { parts(plan, signals, ctx, conns, move listener, torrents) }
 }
 
 /// Every task of the engine. The process ends here once the engine has: a folder that never answers would hold up its task for
 /// good.
-fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, move listener: daemon.http.Listener, torrents: |Hub| -> () from {}) -> u8
+fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connections, move listener: daemon.http.Listener, torrents: |Hub| -> () from {}) -> u8
     needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog, daemon.cast.Lan, daemon.cast.Engine, daemon.switch.Running, daemon.switch.Releases } {
     let asks: std.sync.Channel<Asked> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move asks)
@@ -271,6 +280,9 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, move listener: da
     let doors: std.sync.Channel<daemon.http.Listener> = std.sync.Channel.new(1)
     defer doors.close_drain({ move l => l.close() })
     match move hand(doors, move listener) { .Some(l) => l.close(), .None => {} }
+    let lent: std.sync.Channel<Connections> = std.sync.Channel.new(1)
+    defer lent.close_drain({ move c => c.close() })
+    match move hand(lent, conns.share()) { .Some(c) => c.close(), .None => {} }
     let opened: std.sync.Channel<Option<core.Error>> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move opened)
     let told = std.sys.Signals.poll_fd(signals)
@@ -278,7 +290,7 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, move listener: da
     scope {
         let looks = fork { looking(asks, answers) }
         defer looks.cancel()
-        let owner = fork { owning(ctx.hub, asks, answers, plan, opened) }
+        let owner = fork { owning(ctx.hub, asks, answers, plan, lent, opened) }
         let started: Option<Option<core.Error>> = try opened.recv()
         if (started ?? .Some(core.Error.internal("the owner did not start"))) is .Some(e) { std.sys.Process.exit(fail_start(.Some(plan.paths.clone()), e)) }
         let working = fork { ctx.hub.with { h =>
@@ -313,6 +325,11 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, move listener: da
         ctx.hub.with { h => h.engine.close() }
         working.join_ok()
         daemon.log.say("engine stopped")
+        if ended == .Restart && plan.service && std.os.target() is .Windows {
+            // The next engine takes the state folder once this one has let go of it.
+            std.os.close_quiet(std.os.from_raw(plan.lock))
+            daemon.service.start_next(plan.env, plan.paths)
+        }
         std.sys.Process.exit(if ended == .Restart && plan.service { daemon.service.RESTART } else { 0 })
     }
     code
@@ -333,11 +350,12 @@ fn serve_first(ctx: Ctx, doors: std.sync.Channel<daemon.http.Listener>) needs { 
 }
 
 /// Runs the owner, and says in `opened` whether it could start.
-fn owning(hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, plan: Plan, opened: std.sync.Channel<Option<core.Error>>) -> Ended
+fn owning(hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, plan: Plan, lent: std.sync.Channel<Connections>, opened: std.sync.Channel<Option<core.Error>>) -> Ended
     needs { host.FolderCalls, Owning, std.tasks.Tasks } {
     let made: Result<Owner, core.Error> = try {
-        let db = plan.db.clone()
-        Owner.new(hub.share(), db, Reach.new(asks, answers, [plan.config.plays.root.clone()]), plan.config)?
+        let conns = match move lent.try_recv() { .Ok(c) => move c, .Err(_) => fail core.Error.internal("the owner has no database") }
+        defer conns.close()
+        Owner.new(hub.share(), conns, Reach.new(asks, answers, [plan.config.plays.root.clone()]), plan.config)?
     }
     let ended: Ended = match move made {
         .Ok(o) => {
@@ -352,8 +370,15 @@ fn owning(hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std
     ended
 }
 
-/// Stops the engine once the system tells of a signal through `told`.
-fn stop_on_signal(ctx: Ctx, told: Option<std.os.BorrowedFd>) needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+/// Stops the engine once the system tells of a signal through `told`. Windows tells a watcher only when it asks.
+fn stop_on_signal(ctx: Ctx, told: Option<std.os.BorrowedFd>) needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if std.os.target() is .Windows {
+        if provide { std.sys.Signals.Live } { daemon.process.asked_on_console() } {
+            daemon.log.say("stopping on a signal")
+            let _: Option<()> = try ctx.shutdown()
+        }
+        return
+    }
     let fd = told ?? return
     let caught: Result<bool, std.sys.IoError> = try {
         let poll = std.sys.Poll.open()?

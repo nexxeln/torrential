@@ -75,7 +75,7 @@ fn links_kept(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error 
     expect(titles == [Option.Some(Linked { link: link.clone(), played: false }), Option.Some(Linked { link: link.clone(), played: true })])
     let _ = store.remove(Tombstone { id: id_of(1), name: .None, path: .None, removed_at: 120 }, .None)?
     expect([j.record.id for j in store.jobs()?] == [id_of(3)])
-    expect(first_int(path, mut store.conn, "SELECT count(*) FROM job_titles")? == 1)
+    expect(rows(path, store.conn, "SELECT job FROM job_titles", [])?.len() == 1)
 }
 
 test "a title link keeps whether it played and goes with its download" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => links_kept(path)? })? } }
@@ -204,12 +204,12 @@ fn from_0_4_0(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error 
     {
         defer Store.close(move old)
         // The plays came with a later version, so what one download keeps is written as that version did.
-        let wrote = try put(mut old.conn, "INSERT INTO jobs (id, info_hash, name, dir, selection, max_size, intent, added_at, max_size_from_setup) VALUES (?1, ?2, 'job 1', x'2f646c', ?3, 7, 'running', 100, 1)", [hex(id_of(1)), text(std.json.encode(stored_job(1).info_hash)), text(std.json.encode(stored_job(1).selection))])
+        let wrote = try old.conn.execute("INSERT INTO jobs (id, info_hash, name, dir, selection, max_size, intent, added_at, max_size_from_setup) VALUES (?1, ?2, 'job 1', x'2f646c', ?3, 7, 'running', 100, 1)", [hex(id_of(1)), text(std.json.encode(stored_job(1).info_hash)), text(std.json.encode(stored_job(1).selection))])
         expect(wrote is .Ok(_))
     }
     let store = open_at(path)?
     defer Store.close(move store)
-    expect(first_int(path, mut store.conn, "PRAGMA user_version")? == 9)
+    expect(run(path, "PRAGMA user_version")? == 9)
     let kept = stored_job(1)
     kept.magnet = .None
     expect(store.jobs()?[0].record == kept)
@@ -292,3 +292,31 @@ fn library(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
 }
 
 test "the library keeps each saved title card until it is unsaved" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => library(path)? })? } }
+
+/// The store of an engine whose owner has already let go of the connections it was lent.
+fn lent_store(conns: Connections) -> Store needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let lent = conns.share()
+    defer lent.close()
+    Store.on(lent.open()?, lent.db)
+}
+
+/// Two parts of an engine on one connection, as on Windows.
+fn on_one_connection(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let conns = Connections.shared(Db.connect(path)?)?
+    defer conns.close()
+    let store = lent_store(conns)?
+    defer store.close()
+    let shelf = Shelf.on(conns.open()?, conns.db)
+    defer shelf.close()
+    let three: Vec<u8> = [1, 2, 3]
+    store.cache_metainfo(id_of(1), three, 10)?
+    shelf.watch(stop_at("tt0063350", 5.0, .None, 40)?)?
+    expect(store.metainfo(id_of(1))? == Option.Some(three.clone()))
+    // A change that fails is undone, and the connection is there for the next.
+    let refused: Result<(), bsqlite.Error> = try { store.conn.transaction<()>({ mut tx => put(mut tx, "DELETE FROM metainfo", [])?; put(mut tx, "DELETE FROM nothing", [])? })? }
+    expect(refused is .Err(_))
+    expect(seen(shelf.recent(5)?) == [("tt0063350", 5.0, 40)])
+    expect(rows(path, shelf.conn, "SELECT id FROM metainfo", [])?.len() == 1)
+}
+
+test "two parts of the engine take turns on one connection" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => on_one_connection(path)? })? } }

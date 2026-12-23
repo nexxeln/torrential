@@ -2,17 +2,20 @@
 namespace daemon
 
 /// Watch positions and the library, on a connection of its own to the engine's database.
-pub linear struct Shelf { priv conn: bsqlite.Database, priv path: str }
+pub linear struct Shelf { priv conn: Conn, priv path: str }
 
-pub fn Shelf.open(db: Db) -> Shelf needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Shelf { conn: db.open()?, path: db.path.clone() } }
+pub fn Shelf.open(db: Db) -> Shelf needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Shelf.on(Conn.own(db.open()?), db) }
+
+/// The shelf on the connection `conn` to `db`.
+pub fn Shelf.on(move conn: Conn, db: Db) -> Shelf { Shelf { conn: move conn, path: db.path.clone() } }
 
 pub fn Shelf.close(move s: Shelf) needs { std.sys.Fs } {
     let Shelf { conn, path: _ } = move s
-    bsqlite.Database.close(move conn)
+    conn.close()
 }
 
 fn Shelf.put(mut s: Shelf, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { core.Error } {
-    match (try s.conn.exec_params(sql, params)) { .Ok(_) => {}, .Err(e) => fail sql_error(s.path, e) }
+    match (try s.conn.execute(sql, params)) { .Ok(_) => {}, .Err(e) => fail sql_error(s.path, e) }
 }
 
 fn real_or_null(x: Option<f64>) -> bsqlite.OwnedVal { match x { .Some(x) => .Real(x), .None => .Null } }
@@ -52,7 +55,7 @@ pub fn Shelf.recent(mut s: Shelf, most: u64) -> Vec<core.Watched> needs { std.sy
 
 fn Shelf.read(mut s: Shelf, sql: str, params: [bsqlite.OwnedVal]) -> Vec<core.Watched> needs { std.sys.Fs } fails { core.Error } {
     let out: Vec<core.Watched> = []
-    for r in rows(s.path, mut s.conn, sql, params)? {
+    for r in rows(s.path, s.conn, sql, params)? {
         let video = r.text(0) ?? ""
         let found: Option<core.VideoRef> = try core.VideoRef.parse(video)
         let of = match found { .Some(v) => v, .None => fail s.unreadable("video $video") }
@@ -68,13 +71,13 @@ fn Shelf.read(mut s: Shelf, sql: str, params: [bsqlite.OwnedVal]) -> Vec<core.Wa
 fn Shelf.unreadable(s: Shelf, what: str) -> core.Error { core.Error.new(.StateCorrupt, "${s.path} has an unreadable $what") }
 
 pub fn Shelf.is_saved(mut s: Shelf, title: core.TitleId) -> bool needs { std.sys.Fs } fails { core.Error } {
-    !rows(s.path, mut s.conn, "SELECT 1 FROM library WHERE title = ?1", [text(title.text())])?.is_empty()
+    !rows(s.path, s.conn, "SELECT 1 FROM library WHERE title = ?1", [text(title.text())])?.is_empty()
 }
 
 /// The saved titles, the most recently saved first.
 pub fn Shelf.saved(mut s: Shelf) -> Vec<core.TitleCard> needs { std.sys.Fs } fails { core.Error } {
     let cards: Vec<core.TitleCard> = []
-    for r in rows(s.path, mut s.conn, "SELECT title, kind, name, year, rating FROM library ORDER BY saved_at DESC, rowid DESC", [])? {
+    for r in rows(s.path, s.conn, "SELECT title, kind, name, year, rating FROM library ORDER BY saved_at DESC, rowid DESC", [])? {
         let word = r.text(1) ?? ""
         let kind: core.TitleKind = match word { "film" => .Film, "series" => .Series, _ => fail s.unreadable("kind $word") }
         let id = match core.TitleId.of_text(r.text(0) ?? "") { .Some(id) => id, .None => fail s.unreadable("saved title") }
