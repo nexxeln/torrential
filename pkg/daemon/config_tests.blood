@@ -104,6 +104,7 @@ test "bad preferences name the line" {
 test "reads the player, and names the line of a bad one" {
     assert of("player: mpv\n")?.player == Option.Some(daemon.player.Choice.Mpv)
     assert of("player: /usr/local/bin/play\n")?.player == Option.Some(daemon.player.Choice.Program("/usr/local/bin/play"))
+    assert of("updates: auto\n")?.player.is_none()
     assert wrong("updates: auto\nplayer: celluloid\n") == "2: player \"celluloid\" is not iina, mpv, vlc, or an absolute path"
 }
 
@@ -197,8 +198,15 @@ test "only a test process reads a stand-in for the title catalogue" {
 }
 
 test "updates install by themselves unless the file says notify or off" {
-    assert of("sources: {}\n")?.updates == Policy.Auto && of("updates: notify\n")?.updates == Policy.Notify && of("updates: off\n")?.updates == Policy.Off
+    assert of("")?.updates == Policy.Auto && of("sources: {}\n")?.updates == Policy.Auto && of("updates: notify\n")?.updates == Policy.Notify && of("updates: off\n")?.updates == Policy.Off
     assert wrong("sources: {}\nupdates: always\n") == "2: unknown variant `always`, expected one of notify, auto, off"
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("config")?
+        defer dir.close()?
+        put(dir.path(), "config.yaml", "sources: {}\nupdates: always\n")?
+        let read: Result<Config, core.Error> = try { Config.load(paths_in(dir.path())?, in_home(dir.path()))? }
+        assert read is .Err(e) && e.message.replace(dir.path(), "$$HOME") == "$$HOME/config/config.yaml line 2: unknown variant `always`, expected one of notify, auto, off"
+    }
 }
 
 test "setup writes the updates line, and server the server line, and keep the rest" {
@@ -269,7 +277,10 @@ test "an indexer takes its key from the file or from the engine's environment" {
     for t in of(text)?.search.torznab { assert t.api_key == Option.Some("k3y") }
     let listed = read_indexers(text)?.entries
     assert listed[0].key.origin() == core.KeyFrom.Config && listed[1].key.origin() == core.KeyFrom.Env("JACKETT_KEY")
-    for e in listed { assert e.key.resolve(ada()) == core.ApiKey.new("k3y") }
+    for e in listed {
+        let key = e.key.resolve(ada())
+        assert key == core.ApiKey.new("k3y") && !"$key".contains("k3y")
+    }
 }
 
 test "adding and removing indexers keeps every other line and comment" {
@@ -301,6 +312,7 @@ test "a new list goes where the file has none" {
             == "player: mpv\nsources:\n    disabled: [nyaa]\n    torznab:\n      - name: thepiratebay\n        url: http://127.0.0.1:9117/api\n        api_key: k3y\n"
         put(home, "config.yaml", "sources: {torznab: [{name: old, url: 'http://x/api'}]}\nplayer: mpv\n")?
         assert with_indexers(home, [indexer("thepiratebay", "http://127.0.0.1:9117/api", inline("k3y"))], [])? == "${block}player: mpv\n"
+        assert indexers(paths_in(home)?)?.entries[0].key == inline("k3y")
         put(home, "config.yaml", "sources:\n  disabled: [nyaa, old]\n  torznab:\n    - name: old\n      url: http://x/api\n")?
         assert with_indexers(home, [], ["nyaa"])? == "sources:\n  disabled: [nyaa]\n"
     }

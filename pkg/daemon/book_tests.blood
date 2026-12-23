@@ -29,7 +29,8 @@ test "a download waiting for its interface shows why, and no stale rate" {
             assert job.view(.None).progress.down_rate == 6 * MIB
             job.record.intent = .Done { finished_at: 7 }
             // A finished download needs no peers.
-            assert job.view(.Some("wg0")).waiting_for.is_none()
+            let done = job.view(.Some("wg0"))
+            assert done.waiting_for.is_none() && done.progress.down_rate == 0 && done.progress.peers == 0
         }
     }
 }
@@ -106,16 +107,20 @@ test "starts the oldest waiting downloads into free slots" {
 }
 
 test "the piece map is the engine's, then the last save's, and ends when done" {
-    let two = core.PieceMap.of_text("2".repeat(64))
-    let five = core.PieceMap.of_text("5".repeat(64))
-    let job = job_of(1, 0, .Running, .InEngine(.Downloading))
-    job.record.piece_map = two
-    assert job.piece_map() == two
-    job.stats.piece_map = five
-    assert job.piece_map() == five
-    job.record.intent = .Failed { error: core.Error.new(.DiskFull, "disk full") }
-    job.observed = .Absent
-    assert job.piece_map() == two
-    job.record.intent = .Done { finished_at: 7 }
-    assert job.piece_map().is_none()
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
+        provide { Disk.Fake(plain_disk()) } {
+            let two = core.PieceMap.of_text("2".repeat(64))
+            let five = core.PieceMap.of_text("5".repeat(64))
+            let job = job_of(1, 0, .Running, .InEngine(.Downloading))
+            job.record.piece_map = two
+            assert job.view(.None).progress.piece_map == two
+            job.stats.piece_map = five
+            assert job.view(.None).progress.piece_map == five
+            job.record.intent = .Failed { error: core.Error.new(.DiskFull, "disk full") }
+            job.observed = .Absent
+            assert job.view(.None).progress.piece_map == two
+            job.record.intent = .Done { finished_at: 7 }
+            assert job.view(.None).progress.piece_map.is_none()
+        }
+    }
 }

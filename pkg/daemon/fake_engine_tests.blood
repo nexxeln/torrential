@@ -66,7 +66,7 @@ test "a made-up landing counts files from the pieces its map draws" {
     for arrived in all {
         let l = land(m, wanted, arrived, 0)
         assert l.verified <= arrived
-        let map = match l.piece_map { .Some(map) => map, .None => continue }
+        let map = l.piece_map.get()?
         assert disagreement(m, wanted, l.verified, l.files, map) == Option.None
     }
     let full = land(m, wanted, 1_200_000_434, 0)

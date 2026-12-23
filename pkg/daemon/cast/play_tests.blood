@@ -273,7 +273,7 @@ test "a source the TV takes and does not play gives way to the one it played" {
             check(1, c.list().casts[0].switch_error.is_none() && streamed() == ["c1", "c2"])?
             pass(c, 8)
             let back = until(c, "the old source again", { cast => cast.switch_error.is_some() })?
-            check(2, back.download == hex(0xc1) && back.switch_error == Option.Some(unplayed("Fake TV")))?
+            check(2, back.download == hex(0xc1) && match back.switch_error { .Some(e) => e.message == "Fake TV took the new source but did not play it", .None => false })?
             let _ = until(c, "the old source playing", { cast => cast.state is .Playing })?
             check(3, files_sent() == ["Night.1968.1080p.mkv", "Night.1968.720p.mkv", "Night.1968.1080p.mkv"])?
             let _ = c.control(.None, .Stop)?

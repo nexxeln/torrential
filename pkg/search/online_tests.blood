@@ -156,7 +156,9 @@ test "an episode is searched by its series, season and number" {
         assert found.title == .Some(core.Title { name: "Breaking Bad", year: .Some(2008), episode: .Some(core.Episode { season: 3, episode: 5 }) })
         assert site.asked() == ["/imdb/suggestion/x/breaking%20bad.json", "/os/subtitles/series/tt0903747:3:5.json"]
         // The source lists six.
-        assert ids_in(found, "eng").len() == 5
+        let english: u64 = 0
+        for s in found.subtitles { if s.language == "eng" { english += 1 } else { break } }
+        assert english == 5
     }
 }
 

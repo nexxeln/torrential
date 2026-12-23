@@ -74,9 +74,10 @@ fn quiet_at_last(p: Playing) needs { std.sys.Clock, std.tasks.Tasks } fails { co
         p.over()
         nap(50)
         let still = done.load(.Acquire)
+        let last = std.sys.Clock.now()
         p.over()
         let shut = waiting.join_ok()
-        expect(early == 0 && another.is_some() && still == 0 && shut && !p.any())
+        expect(early == 0 && another.is_some() && still == 0 && shut && std.sys.Clock.now() - last < SECOND && !p.any())
     }
     let _ = std.sync.Atomic.into_inner(move done)
     let e = failure<()>(try p.open())

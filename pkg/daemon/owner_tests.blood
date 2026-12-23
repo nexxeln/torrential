@@ -490,7 +490,8 @@ fn case_get_runs_a_download_stopped_over_its_cap_once_it_fits(root: str, swarm: 
         raised.max_size = .Some(4 * GI)
         expect(h.get(raised)?.outcome is .Started | .Queued)
         expect(h.get(raised)?.outcome == core.GetOutcome.Existing)
-        let _ = h.until("the show runs", { jobs => jobs[1].status.name() is "checking" | "downloading" })
+        let id = show.info_hash.id()
+        let _ = h.until("the show runs", { jobs => let any = false; for j in jobs { any = any || j.id == id && j.status.name() == "checking" }; any })
     }) })
 }
 

@@ -53,6 +53,7 @@ test "paused and done downloads fold while the cursor is in the results" {
     let state = searched((100, 30))
     assert cursor_name(state) == "Night of the Living Dead (1968)"
     assert folds_shown(state) == ["paused", "done"]
+    assert shot(state).contains("paused │ 1 download ") && shot(state).contains("done │ 2 downloads ")
     assert state.download_rows().len() == 2
     press(mut state, "k")
     assert cursor_name(state) == "archlinux-2026.09.01-x86_64.iso"

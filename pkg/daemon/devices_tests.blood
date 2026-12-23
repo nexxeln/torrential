@@ -240,6 +240,7 @@ test "a removed device is locked out, and its open requests end" {
         let (device, token) = d.pair(code(d)?, .Some(IPHONE), phone(), NOW)?
         let asker = Asker.Device { id: device.id.clone() }
         let done = std.sync.Atomic.new<bool>(false)
+        let soon = false
         let (early, left): (bool, Result<core.DeviceList, core.Error>) = scope {
             let waiting = fork {
                 d.revoked(asker)
@@ -247,12 +248,14 @@ test "a removed device is locked out, and its open requests end" {
             }
             std.tasks.sleep(std.time.millis(50)) ?? ()
             let early = done.load(.Acquire)
+            let removed = std.sys.Clock.now()
             let left: Result<core.DeviceList, core.Error> = try { d.remove(device.id, PORT)? }
             std.tasks.Task.join_ok(move waiting)
+            soon = std.sys.Clock.now() - removed < SECOND
             (early, left)
         }
         // A paired device keeps its requests.
-        assert !early && done.load(.Acquire) && left?.devices.is_empty()
+        assert !early && soon && done.load(.Acquire) && left?.devices.is_empty()
         let again = at_home(dir.path())?
         defer again.close()
         assert d.holder(token, phone(), NOW).is_none() && again.holder(token, phone(), NOW).is_none()
@@ -278,13 +281,16 @@ test "a grant serves its one path until it is released" {
         ]
         let leaks = [other.clone() for other in others if d.granted(other) is .Some(_)]
         let asker = match granted { .Some(granted) => Asker.Cast { granted }, .None => Asker.Local }
+        let soon = false
         scope {
             let waiting = fork { d.revoked(asker) }
+            let released = std.sys.Clock.now()
             d.release(move grant)
             // Releasing it ends the cast's requests.
             std.tasks.Task.join_ok(move waiting)
+            soon = std.sys.Clock.now() - released < SECOND
         }
-        assert path == "/cast/$token/Big%20Buck%20Bunny.mp4" && leaks == []
+        assert soon && path == "/cast/$token/Big%20Buck%20Bunny.mp4" && leaks == []
         assert granted is .Some(g) && g.id == film() && g.index == 2
         assert d.granted(path).is_none()
     } }

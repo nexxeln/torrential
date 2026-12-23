@@ -116,7 +116,7 @@ These are meant to stay, or wait for Blood or a library. Faults and weaker tests
 - The core refuses or accepts a few damaged JSON documents that serde did not, all of them documents neither version writes: an enum given by its number, a struct given as an array, an error's `details` with no member, a download with a broken `finished_at` or `error` that its state does not use, a search's `anime` given as null, a key's origin with extra members or as `{"config":null}`.
 - A search sent with `"anime": false` comes back with that member. 0.8.1 left it out. No torrential client sends it, since both versions leave a false one out when they write a search themselves.
 - Unusual addresses read as `std.url` reads them. A `^` in a path is written `%5E`. A `\` straight after the port of a tracker that is not on the web is refused. A host name with capital letters outside ASCII gets another `xn--` name. A path with a part such as `b|` before `..` loses that part.
-- Search asks over HTTP/1.1, with a connection for each request under way, where 0.8.1 also spoke HTTP/2.
+- Search asks over HTTP/1.1, with a connection for each request under way, where 0.8.1 also spoke HTTP/2. Every new HTTPS connection makes a whole TLS handshake, where 0.8.1 could take up an earlier session.
 - A crash inside a source ends the engine, where 0.8.1 reported "the source adapter crashed" and went on.
 - A `.torrent` file a listing leads to, whose hashing finishes first, does not come first: hashed results keep the order of the listing.
 - A request body the web app's API cannot read is refused with the same status and code, but the reason after "the request body is not the JSON this route takes:" is worded by `std.json`, not serde.
@@ -128,6 +128,7 @@ These are meant to stay, or wait for Blood or a library. Faults and weaker tests
 - On Windows, a player that is a console program gets a console window of its own, a file in use can read as "Access is denied.", and an error's code is the most common one of its kind.
 - The engine keeps fewer connections open at once: 97 event streams to the web app at last count, where 0.8.1 kept 700. Up to 64 of those places can be held by devices that are not paired.
 - The web app's page allows WebAssembly: its Content-Security-Policy has `'wasm-unsafe-eval'`, which the original had no need of.
+- When a rule of the database refuses a change, the error ends with "constraint failed". SQLite named the rule, or gave the words of the trigger that refused it, which `bsqlite` does not keep.
 - Before it migrates a database, the engine copies the file, where 0.8.1 had SQLite write a new one. At each start it reads the whole file as it opens it and checks the tables' rules, where 0.8.1 ran SQLite's `quick_check`.
 - When the note about a file going to the Trash cannot be written because of an invalid argument, the reason given is that the disk cannot move the file in one step. 0.8.1 gave the system's words.
 - The engine's address for `torrential connect` may hold letters from any language, but rare ones are not folded as the original did: `①.com` stays as typed where 0.8.1 read `1.com`, and a broken `xn--` name is tried where 0.8.1 refused it.

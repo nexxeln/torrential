@@ -255,7 +255,7 @@ fn play_rm_delete_keeps_a_file_another_download_writes_through_a_linked_folder(r
         written(file, MI)
         let _ = h.until_all(["done", "done"])
         let gone = h.rm([named(ours)], true)?
-        expect(gone[0].trashed.is_empty() && gone[0].kept == [core.Kept { path: "$alias/set/a.bin", reason: "another download uses it" }])
+        expect(gone[0].deleted.is_empty() && gone[0].trashed.is_empty() && gone[0].kept == [core.Kept { path: "$alias/set/a.bin", reason: "another download uses it" }])
         expect(read(file).len() == MI)
     }) })
 }
@@ -283,7 +283,7 @@ fn play_rm_delete_keeps_a_file_a_download_the_engine_has_not_let_go_of_writes(ro
         let _ = h.rm([named(theirs)], false)?
         until_held(swarm, 1)
         let gone = h.rm([named(ours)], true)?
-        expect(gone[0].trashed.is_empty() && gone[0].kept == [core.Kept { path: "$alias/set/a.bin", reason: "another download uses it" }])
+        expect(gone[0].deleted.is_empty() && gone[0].trashed.is_empty() && gone[0].kept == [core.Kept { path: "$alias/set/a.bin", reason: "another download uses it" }])
         expect(read(file).len() == MI)
         swarm.let_go()
     }) })
@@ -353,7 +353,8 @@ fn play_get_on_a_play_fails_when_it_cannot_note_that_the_play_is_the_person_s_(r
         let _ = h.until_all(["done"])
         run_sql(r.root, "CREATE TRIGGER refuse BEFORE UPDATE OF by_hand ON plays BEGIN SELECT RAISE(ABORT, 'the disk is failing'); END;")?
         let e = failure<core.GetReply>(try r.get(h, by_id(mine), []))
-        expect(e.message.starts_with("mine is yours now, but the engine cannot note that"))
+        // SQLite ends with the trigger's own words, "the disk is failing". bsqlite does not keep them.
+        expect(e.message == "mine is yours now, but the engine cannot note that, so it may leave the plays folder once the engine starts again: ${r.root}/state.db: constraint failed")
         run_sql(r.root, "DROP TRIGGER refuse")?
         let _ = r.play_web(h, swarm, made(0x62, "next", [("next.mp4", 2 * GI)]))?
         let _ = h.until_all(["done", "done"])
@@ -543,7 +544,7 @@ fn play_plays_in_a_plays_folder_replaced_while_the_engine_was_stopped_stop_and(r
     folder_at("$root/plays")
     let _ = boot(root, Setting {}, swarm, { _r, h =>
         let jobs = h.jobs()
-        expect(stands(jobs) == ["done", "error"] && jobs[0].name == Option.Some("clip"))
+        expect(stands(jobs) == ["done", "error"] && [j.name.clone() ?? "" for j in jobs] == ["clip", "film"])
         for j in jobs { expect(j.place == core.Place.Folder) }
         let e = stopped_by(jobs[1])
         expect(e.code == core.ErrorCode.PathConflict && e.message == "the plays folder it was in was moved or replaced, so torrential stopped it")
@@ -716,7 +717,7 @@ fn play_more_files_for_a_running_download_need_room_on_the_disk_now_not_room_a(r
         let set = made(0xe9, "set", [("a.bin", MI), ("b.bin", 2 * GI)])
         let _ = r.get(h, by_file(set), ["a.bin"])?
         expect(failure<core.GetReply>(try r.get(h, by_id(set), ["a.bin", "b.bin"])).code == core.ErrorCode.DiskFull)
-        for j in h.jobs() { if j.name == Option.Some("set") { expect(j.selection == core.Selection.Patterns(["a.bin"])) } }
+        expect([j.selection.clone() for j in h.jobs() if j.name == Option.Some("set")] == [core.Selection.Patterns(["a.bin"])])
     }) })
 }
 
