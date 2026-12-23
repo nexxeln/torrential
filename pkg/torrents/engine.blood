@@ -110,10 +110,14 @@ pub fn start(state: str, network: Network, interface: Option<str>, plain_names: 
     open(settings, dht_state, match network { .Public => [], .Loopback { peers } => peers.clone() }, interface)?
 }
 
+/// The most lanes, each of which is two threads. The library starts one for each processor, far more than a home's line fills.
+const MOST_LANES: u32 = 4
+
 /// Starts an engine with `settings`, which goes on with the DHT nodes saved at `dht_state` and keeps them there.
 fn open(settings: btorrent.Settings, dht_state: Option<str>, peers: Vec<std.sys.SocketAddr>, interface: Option<str>) -> Engine needs { Running } fails { core.Error } {
     let saved: Vec<u8> = match dht_state { .Some(path) => saved_nodes(path), .None => [] }
-    let (session, lanes) = try { btorrent.start(btorrent.Config { settings: settings.clone(), state: saved })? } catch { e => fail core.Error.internal("libtorrent did not start: ${Trouble.of(e).line()}") }
+    let lanes = std.num.min<u32>(std.tasks.Tasks.width().to_u32(), MOST_LANES)
+    let (session, lanes) = try { btorrent.start(btorrent.Config { settings: settings.clone(), state: saved, lanes })? } catch { e => fail core.Error.internal("libtorrent did not start: ${Trouble.of(e).line()}") }
     session.set_peer_class_filter(every_peer_global())
     let now = std.sys.Clock.now()
     let keeper = Keeper {
