@@ -157,8 +157,8 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `process.rs` | 110 | Done, without the Windows parts |
 | `qr.rs` | 10 | Done |
 | `selection.rs` | 29 | To do |
-| `service.rs` | 581 | To do |
-| `update/mod.rs` | 277 | To do |
+| `service.rs` | 581 | Done, without the Windows parts |
+| `update/mod.rs` | 277 | Done |
 | `update/release.rs` | 645 | To do |
 | `wire.rs` | 357 | To do |
 

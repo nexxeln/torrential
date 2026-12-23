@@ -1,0 +1,65 @@
+namespace daemon.update
+
+fn version(text: str) -> Version fails { std.NotFound } { Version.parse(text).get()? }
+
+test "versions parse with or without a v and order numerically" {
+    assert version("v0.1.10")?.text() == "0.1.10"
+    assert version("0.1.10")?.after(version("0.1.9")?)
+    assert version("1.0.0")?.after(version("0.99.99")?)
+    assert version("0.2.0")?.after(version("0.2.0-rc1")?)
+    assert version("0.2.0-rc1")?.after(version("0.1.9")?)
+    for bad in ["", "0.1", "0.1.0.0", "x.1.0", "latest"] { assert Version.parse(bad).is_none() }
+}
+
+fn found(location: str) -> str { match tag_version(location) { .Some(v) => v.text(), .None => "-" } }
+
+test "the latest redirect names the tag" {
+    assert found("https://github.com/nexxeln/torrential/releases/tag/v0.1.1") == "0.1.1"
+    assert found("/nexxeln/torrential/releases/tag/v2.0.3/") == "2.0.3"
+    assert found("https://github.com/nexxeln/torrential/releases") == "-"
+    assert found("https://github.com/nexxeln/torrential/releases/tag/nightly") == "-"
+}
+
+const T: i64 = 1_790_000_000
+
+fn next(checked_at: Option<i64>, failed_at: Option<i64>) -> i64 { (Checked { checked_at, failed_at }).next_check() }
+
+test "the engine checks a day after an answer and an hour after a failure" {
+    assert next(.None, .None) <= T
+    assert next(.Some(T), .None) == T + DAY
+    assert next(.None, .Some(T)) == T + HOUR
+    assert next(.Some(T), .Some(T + 25 * HOUR)) == T + 26 * HOUR
+    assert next(.Some(T + HOUR), .Some(T)) == T + HOUR + DAY
+}
+
+test "a notice waits a day after the last" {
+    assert due(.None, T)
+    assert !due(.Some(T), T)
+    assert !due(.Some(T), T + DAY - 1)
+    assert due(.Some(T), T + DAY)
+    // A clock that went back does not silence notices for good.
+    assert due(.Some(T + HOUR), T)
+}
+
+test "auto mode installs a newer version and waits a day after a failure" {
+    assert (Checked { latest: .Some("0.1.1") }).install_due("0.1.0", T)
+    assert !(Checked { latest: .Some("0.1.0") }).install_due("0.1.0", T)
+    assert !(Checked { latest: .Some("0.1.1"), install_failed_at: .Some(T - HOUR) }).install_due("0.1.0", T)
+    assert (Checked { latest: .Some("0.1.1"), install_failed_at: .Some(T - DAY) }).install_due("0.1.0", T)
+    assert !(Checked { latest: .Some("0.1.1"), refused: .Some("v0.1.1") }).install_due("0.1.0", T)
+}
+
+test "a check is kept, and one that cannot be read is none" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("update")?
+        defer dir.close()?
+        let paths = daemon.Paths.resolve(daemon.Env.of([("HOME", dir.path()), ("TORRENTIAL_HOME", dir.path())]), 501, .None)?
+        assert Checked.read(paths) == Checked {}
+        let checked = Checked { latest: .Some("0.1.1"), checked_at: .Some(T) }
+        checked.write(paths)
+        assert std.sys.Fs.read_text("${paths.state}/update.json")? == "{\"latest\":\"0.1.1\",\"checked_at\":1790000000,\"failed_at\":null,\"install_failed_at\":null,\"refused\":null}"
+        assert Checked.read(paths) == checked
+        std.sys.Fs.write("${paths.state}/update.json", ['{'])?
+        assert Checked.read(paths) == Checked {}
+    }
+}
