@@ -37,9 +37,11 @@ layer Terminal.Desk(desk: std.sync.Shared<std.sync.Mutex<Desk>>): tui.term.Termi
     fn wait(tty: tui.term.Tty, keys: bool, timeout: Option<u64>) -> tui.term.Woke fails { std.os.Errno } {
         if next_keys(desk).is_some() { return tui.term.Woke { input: true } }
         if timeout == Option.Some(0) { return tui.term.Woke {} }
-        let idle = std.sync.Shared.with_mutex(desk, { mut d => d.idle += 1; d.idle })
-        if idle > 5000 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+        // Told by the clock, since a sleep of 1 ms takes several on macOS.
+        let from = std.sys.Clock.now()
         std.sys.Clock.sleep(std.time.millis(1))
+        let idle = std.sync.Shared.with_mutex(desk, { mut d => d.idle += std.sys.Clock.now() - from; d.idle })
+        if idle > 5_000_000_000 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
         tui.term.Woke {}
     }
     fn read(tty: tui.term.Tty, mut into: [u8]) -> u64 {
@@ -129,7 +131,7 @@ test "starts the new version once an update is installed" {
 test "a terminal that fails ends the UI with what the system said" {
     provide { std.sys.Host, std.tasks.PoolTasks, tui.term.Bell } {
         let d = played_out([("no such words", "q")], .None)
-        assert d.ended == "restored Operation timed out (os error 110)"
+        assert d.ended == "restored Operation timed out (os error ${std.os.ETIMEDOUT})"
     }
 }
 

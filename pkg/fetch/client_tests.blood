@@ -285,8 +285,8 @@ test "a cancelled task neither writes nor reads, even what is there" {
 
 test "an address that says nothing costs the next one a head start, and all of them the time there is" {
     provide { std.sys.Host } {
-        // A listener whose queue is full drops what else comes.
-        let full: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions { backlog: 0 })?
+        // A listener whose queue is full drops what else comes. Linux keeps one more than asked for, and macOS takes 0 for the most there is.
+        let full: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions { backlog: if std.os.macos() { 1 } else { 0 } })?
         defer std.sys.Net.close_quiet(move full)
         let silent: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip("127.0.0.1", std.sys.Net.local_port(full)?)?
         let (listener, port) = listen_at("127.0.0.1")?
@@ -317,8 +317,8 @@ test "a refused connection says what the system said" {
         client.close()
         match got {
             .Err(.Connect { fault }) => {
-                assert fault.reason() == "error sending request: client error (Connect): tcp connect error: Connection refused (os error 111)"
-                assert fault.cause == "Connection refused (os error 111)" && !fault.denied
+                assert fault.reason() == "error sending request: client error (Connect): tcp connect error: Connection refused (os error ${std.os.ECONNREFUSED})"
+                assert fault.cause == "Connection refused (os error ${std.os.ECONNREFUSED})" && !fault.denied
             }
             _ => assert false
         }
