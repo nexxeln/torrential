@@ -800,3 +800,56 @@ test "rm --delete keeps the files while another download's folder does not answe
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_rm_delete_keeps_the_files_while_another_download_s_folder_does_not_ans(root, swarm)? })? }
     }
 }
+
+/// Other ways to write the folder `dir`.
+fn respelled(dir: str) -> Vec<str> {
+    if !(std.os.target() is .Windows) {
+        let up = daemon.files.parent(dir) ?? dir.clone()
+        return [dir.clone(), "$dir/", "$dir//", "$dir/./", "$dir/../${daemon.files.name(dir) ?? ""}", "$up//${daemon.files.name(dir) ?? ""}"]
+    }
+    let (there, back) = (dir.replace("\\", "/"), dir.replace("/", "\\"))
+    [there.clone(), back.clone(), "\\\\?\\$back", "$there/./", "$back\\x\\..", core.text.lower(there)]
+}
+
+fn play_another_torrent_with_the_same_files_is_refused_however_its_folder_is_w(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.get_into(h, made(0x61, "film", [("film.mkv", MI)]), r.downloads())?
+        let file = "${r.downloads()}/film/film.mkv"
+        put_file(file, "the finished film")
+        let _ = h.until_all(["done"])
+        let n: u8 = 0x62
+        for dir in respelled(r.downloads()) {
+            // Not the same torrent: its file has another length.
+            let e = failure<core.GetReply>(try r.get_into(h, made(n, "film", [("film.mkv", 2 * MI)]), dir))
+            expect(e.code == core.ErrorCode.PathConflict && e.message.starts_with("1 file under "))
+            expect(e.message.ends_with(" is already a file of download 616161 (film)"))
+            expect(h.jobs().len() == 1 && read(file) == "the finished film")
+            n += 1
+        }
+        let jobs: u64 = 1
+        for dir in respelled(r.downloads()) {
+            expect(r.get_into(h, made(n, "film", [("extras$n.mkv", MI)]), dir)?.outcome is .Started | .Queued)
+            n += 1
+            jobs += 1
+            expect(h.jobs().len() == jobs && read(file) == "the finished film")
+        }
+    }) })
+}
+
+test "another torrent with the same files is refused however its folder is written, and one with other files is not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_another_torrent_with_the_same_files_is_refused_however_its_folder_is_w(root, swarm)? })? }
+    }
+}
+
+test "a file's path has one key however it is written, and only on Windows are both slashes the same" {
+    for p in ["C:\\x\\DL\\a.mkv", "c:/x/dl/a.mkv", "C:/x\\dl//a.mkv", "C:/x/./dl/a.mkv", "C:/x/y/../dl/a.mkv", r"\\?\C:\x\dl\a.mkv"] {
+        assert claim_key(p, .Windows) == r"c:\x\dl\a.mkv"
+    }
+    for p in [r"\\nas\films\a.mkv", "//nas/films/a.mkv", r"\\?\UNC\nas\films\a.mkv"] { assert claim_key(p, .Windows) == r"\\nas\films\a.mkv" }
+    for p in ["C:/x/dl2/a.mkv", "D:/x/dl/a.mkv", "C:/x/dl/b.mkv"] { assert claim_key(p, .Windows) != r"c:\x\dl\a.mkv" }
+    // A download's own folders come after the one it is in, which a path with `\\?\` takes in parts of its own.
+    for dir in ["C:/x/dl", r"C:\x\films\..\dl\.", r"\\?\C:\x\dl"] { assert claim_key(daemon.files.joined_on_windows(dir, "film/./b/../a.mkv"), .Windows) == r"c:\x\dl\film\a.mkv" }
+    for p in ["/x/DL/a.mkv", "/x//dl/a.mkv", "/x/./dl/a.mkv", "/x/y/../dl/a.mkv"] { assert claim_key(p, .Posix) == "/x/dl/a.mkv" }
+    assert claim_key("/x/dl/a\\b", .Posix) == "/x/dl/a\\b"
+}

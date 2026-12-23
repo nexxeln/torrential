@@ -617,15 +617,25 @@ fn Owner.check_writes(o: Owner, i: u64, links: Vec<str>, command: str) needs { D
     }
 }
 
+/// What the paths of one file have in common, however they are written. Default macOS filesystems ignore case, and so do those of
+/// Windows, where a path can also have either slash in it, and `\\?\` before it.
+fn claim_key(path: str, on: std.path.PathFlavor) -> str {
+    let key = core.text.lower(path)
+    if on is .Posix { return std.path.normalize_in(on, key) }
+    key = key.replace("/", "\\")
+    let share: Option<str> = try key.strip_prefix(r"\\?\unc\")
+    std.path.normalize_in(.Windows, match share { .Some(share) => "\\\\$share", .None => key.strip_prefix(r"\\?\") ?? key })
+}
+
 fn Owner.check_claims(o: Owner, id: core.TorrentId, m: Metainfo, dir: str, wanted: Vec<bool>, retry: Option<str>) needs { Disk } fails { core.Error } {
-    // Default macOS filesystems ignore case.
+    let on: std.path.PathFlavor = if std.os.target() is .Windows { .Windows } else { .Posix }
     let paths: std.Map<str, str> = std.Map.new()
-    for p in daemon.layout.targets(m, dir, wanted) { paths.insert(core.text.lower(p), p.clone()) }
+    for p in daemon.layout.targets(m, dir, wanted) { paths.insert(claim_key(p, on), p.clone()) }
     for job in o.jobs {
         if job.record.id == id || job.record.intent is .Failed { .. } { continue }
         if job.metainfo is .Some(theirs) && job.wanted() is .Some(their_wanted) {
             let taken: Vec<str> = []
-            for p in daemon.layout.targets(theirs, job.record.dir, their_wanted) { if paths.get_cloned(core.text.lower(p)) is .Some(ours) { taken.push(ours.clone()) } }
+            for p in daemon.layout.targets(theirs, job.record.dir, their_wanted) { if paths.get_cloned(claim_key(p, on)) is .Some(ours) { taken.push(ours.clone()) } }
             if !taken.is_empty() { fail daemon.admission.claimed(daemon.layout.root(dir, m.name), job.record.id, theirs.name, taken, retry) }
         }
     }
