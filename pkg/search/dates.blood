@@ -31,7 +31,7 @@ priv fn Reader.sign(mut r: Reader) -> Option<i64> { if r.eat('+') { .Some(1) } e
 /// Unix seconds of a date, a time and an offset in minutes, or None when no such time exists. A leap second
 /// may only end a month, and reads as the second before it.
 fn moment(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, offset: i64) -> Option<i64> {
-    if day < 1 || hour > 23 || minute > 59 || second > 60 { return .None }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 { return .None }
     let m = std.time.Month.check(month.to_u8())?
     if day > std.time.days_in_month(year.to_i32(), m).to_i64() { return .None }
     let d = std.time.Day.check(day.to_u8())?

@@ -117,7 +117,7 @@ priv fn Reader.markup(mut r: Reader) -> Event fails { search.Unread } {
         let end = end_after(r.text, from, "?")
         let .Some(at) = end else {
             // Only a declaration has a space or a question mark after `<?xml`.
-            let word = r.text[from..std.num.min<u64>(from + 5, len)] == "<?xml"
+            let word = std.text.matches_at(r.text, from, "<?xml")
             let next: u8 = if from + 5 < len { std.text.byte(r.text, from + 5) } else { ' ' }
             fail unclosed(if word && (is_space(next) || next == '?') { "XML declaration" } else { "processing instruction" }, "?>")
         }
@@ -153,11 +153,10 @@ priv fn Reader.markup(mut r: Reader) -> Event fails { search.Unread } {
 priv fn Reader.bang(mut r: Reader) -> Event fails { search.Unread } {
     let from = r.at
     let third: u8 = if from + 2 < r.text.len() { std.text.byte(r.text, from + 2) } else { 0 }
-    let start = r.text[from..std.num.min<u64>(from + 9, r.text.len())]
     if third == '[' {
         let end = end_after(r.text, from, "]]")
         let .Some(at) = end else { fail unclosed("CDATA", "]]>") }
-        if start != "<![CDATA[" { fail unclosed("CDATA", "]]>") }
+        if !std.text.matches_at(r.text, from, "<![CDATA[") { fail unclosed("CDATA", "]]>") }
         r.at = at + 1
         return .Text(Span { from: from + 9, to: at - 2 })
     }
@@ -166,13 +165,13 @@ priv fn Reader.bang(mut r: Reader) -> Event fails { search.Unread } {
         let end = end_after(r.text, from + 2, "--")
         while end is .Some(at) { if at - from > 5 { break } else { end = end_after(r.text, at - 1, "--") } }
         let .Some(at) = end else { fail unclosed("comment", "-->") }
-        if !start.starts_with("<!--") { fail unclosed("comment", "-->") }
+        if !std.text.matches_at(r.text, from, "<!--") { fail unclosed("comment", "-->") }
         r.at = at + 1
         return .Other
     }
     if third == 'D' || third == 'd' {
         let .Some(at) = doctype_end(r.text, from) else { fail unclosed("DOCTYPE", ">") }
-        if core.text.ascii_lower(start) != "<!doctype" { fail unclosed("DOCTYPE", ">") }
+        if !is_doctype(r.text, from) { fail unclosed("DOCTYPE", ">") }
         let name = from + 9
         while name < at && is_space(std.text.byte(r.text, name)) { name += 1 }
         if name == at { fail ill("`<!DOCTYPE>` declaration does not contain a name of a document type") }
@@ -180,6 +179,16 @@ priv fn Reader.bang(mut r: Reader) -> Event fails { search.Unread } {
         return .Other
     }
     fail syntax("unknown or missed symbol in markup")
+}
+
+/// Whether `<!DOCTYPE` is at `from`, in any case.
+fn is_doctype(text: str, from: u64) -> bool {
+    let word = "<!doctype"
+    if from + word.len() > text.len() { return false }
+    for i in 0..word.len() {
+        if std.text.ascii_lower(std.text.byte(text, from + i)) != std.text.byte(word, i) { return false }
+    }
+    true
 }
 
 /// Where the DOCTYPE that starts at `from` ends, past the declarations it may hold in brackets.

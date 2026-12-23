@@ -201,3 +201,94 @@ test "rejects error documents and HTML" {
     assert feed_refusal("<html><body>Just a moment</body></html>") == "expected an RSS feed, got <html>"
     assert feed_refusal("") == "empty document"
 }
+
+test "a month or a day too large for a byte is no date" {
+    assert dates.civil("2026-1026-1") == .None
+    assert dates.civil("2026-0260-30") == .None
+    assert dates.civil("2026-01-257") == .None
+}
+
+test "a broken tag may be cut inside a character" {
+    assert feed_refusal("<rss><!éé語語語") == "malformed XML: syntax error: unknown or missed symbol in markup"
+    assert feed_refusal("<rss><!--é語語語-->é</rss>") == "read"
+    assert feed_refusal("<rss><?xm語>") == "malformed XML: syntax error: processing instruction not closed: `?>` not found before end of input"
+    assert feed_refusal("<rss><!DOCTYP語>") == "malformed XML: syntax error: DOCTYPE not closed: `>` not found before end of input"
+}
+
+/// Numbers from a seed. A `std.Tape` runs only in the interpreter, and hashes and addresses only natively.
+struct Dice { state: u64 }
+
+fn Dice.of(seed: u64) -> Dice { Dice { state: (seed + 1) ^ 0x9E37_79B9_7F4A_7C15 } }
+
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 7
+    d.state ^= d.state << 17
+    d.state
+}
+
+fn Dice.pick(mut d: Dice, n: u64) -> u64 { (d.next() >> 11) % n }
+
+/// How many damaged documents each seed tries.
+const TRIALS: u64 = 400
+
+/// `whole` bent in one to four places: a byte changed, a run cut out or doubled, or a piece of `parts` put in.
+fn bent(mut t: Dice, whole: [u8], parts: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = whole.to_vec()
+    for _ in 0..1 + t.pick(4) {
+        let at = t.pick(out.len() + 1)
+        let to = std.num.min<u64>(at + t.pick(12), out.len())
+        let head: Vec<u8> = out[0..at].to_vec()
+        let tail: Vec<u8> = out[at..out.len()].to_vec()
+        match t.pick(4) {
+            0 => if at < out.len() { out[at] = t.pick(256).to_u8() },
+            1 => {
+                let rest: Vec<u8> = out[to..out.len()].to_vec()
+                out = head
+                out.push_bytes(rest)
+            }
+            2 => out.truncate(at),
+            _ => {
+                out = head
+                out.push_bytes(std.bytes.of_str(parts[t.pick(parts.len())]))
+                out.push_bytes(tail)
+            }
+        }
+    }
+    out
+}
+
+test "fuzz: any feed is read or refused" (seed: u64) {
+    let t = Dice.of(seed)
+    for _ in 0..TRIALS {
+        let base = "<?xml version=\"1.0\"?><!DOCTYPE rss [<!ENTITY a \"x>y\"><!-- c -->]><rss><item><title>A &amp; é &#x41;</title><!-- hi --><d><![CDATA[<b>]]></d><t:attr name=\"k\" value='v'/><enclosure url=\"u\"/></item></rss>"
+        let xml = bent(mut t, std.bytes.of_str(base), ["<", ">", "&", ";", "\"", "'", "=", "/", "<!--", "-->", "<![CDATA[", "]]>", "<?", "?>", "<!DOCTYPE", "[", "]", "&#x", "語", "<!"])
+        let got: Result<Vec<rss.Item>, Unread> = try { rss.items(xml)? }
+        if got is .Ok(items) { assert items.len() <= xml.len() }
+    }
+}
+
+test "fuzz: any torrent is read or refused" (seed: u64) {
+    let t = Dice.of(seed)
+    for _ in 0..TRIALS {
+        let base = "d8:announce39:udp://tracker.example.org:1337/announce13:announce-listll3:x:yee4:infod5:filesld6:lengthi1024e4:pathl1:aeee12:meta versioni2e6:pieces2:aaee"
+        let bytes = bent(mut t, std.bytes.of_str(base), ["i1e", "i-1e", "l", "d", "e", "0:", "1:a", "6:length", "i", ":", "99999999999999999999", "语", "4:info"])
+        if metainfo(bytes) is .Ok(m) { assert m.trackers.len() <= 2 + bytes.len() }
+    }
+}
+
+test "fuzz: any text is a date, a link and a hash, or none" (seed: u64) {
+    let t = Dice.of(seed)
+    for _ in 0..TRIALS {
+        for base in ["2016-12-31T23:59:60.25+00:00", "Tue,(a (b) \\) c) 02 Feb 2049\r\n 10 : 11 : 12 (x) ut", "2026-09-12 13:32", "magnet:?xt=urn:btih:9b521219bc48550140a666f74a29048ed78e933b&tr=udp%3A%2F%2FT.example%3A80", "udp://user@T.example:1337/A"] {
+            let text = std.text.from_utf8_lossy(bent(mut t, std.bytes.of_str(base), [" ", "\r\n ", "(", ")", "\\", ":", "-", "+", "9", "Z", "@", "/", "[", "%", "é"]))
+            if dates.rfc3339(text) is .Some(at) { assert at < 253_402_387_200 }
+            if dates.rfc2822(text) is .Some(at) { assert at < 253_402_387_200 }
+            if dates.civil(text) is .Some(at) { assert at < 253_402_387_200 }
+            if tracker(text) is .Some(url) { assert !url.is_empty() }
+            if parse_magnet(text) is .Some(m) { assert m.hash.id().hex().len() == 40 }
+            let terms = Terms.parse(text)
+            assert terms.relevance(text).matched.to_u64() <= terms.words.len()
+        }
+    }
+}
