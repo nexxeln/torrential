@@ -76,7 +76,7 @@ pub fn doctor_run(env: daemon.Env, mode: cli.output.Mode, network: bool) -> u8
         .Err(e) => checks.push(Finding { check: "skill", status: .Fail, detail: e.message }),
     }
     let machine: Result<core.Machine, core.Error> = try daemon.machine.detect(env)
-    for c in search_checks(paths, settings, network) { checks.push(c.clone()) }
+    for c in search_checks(paths, env, settings, network) { checks.push(c.clone()) }
     checks.push(match settings {
         .Err(_) => Finding { check: "profile", status: .Skipped, detail: "the config has an error" },
         .Ok(config) => match machine {
@@ -119,11 +119,14 @@ fn engine_check(paths: daemon.Paths, env: daemon.Env) -> Finding needs { std.sys
 }
 
 /// The config, and the sources it leaves enabled, each asked once with `network`.
-fn search_checks(paths: daemon.Paths, settings: Result<daemon.config.Config, core.Error>, network: bool) -> Vec<Finding>
+fn search_checks(paths: daemon.Paths, env: daemon.Env, settings: Result<daemon.config.Config, core.Error>, network: bool) -> Vec<Finding>
     needs { std.sys.Host, std.tasks.Tasks } {
     let made: Result<search.Search, core.Error> = try {
         match settings {
-            .Ok(config) => search.Search.new(search.SearchConfig { cache_dir: .Some(daemon.files.join(paths.cache, "search")), ..config.search.clone() }, search.ResultCache.new())?,
+            .Ok(config) => {
+                if !daemon.trusts_any(env) { fail core.Error.internal("cannot build the HTTP client: builder error") }
+                search.Search.new(search.SearchConfig { cache_dir: .Some(daemon.files.join(paths.cache, "search")), ..config.search.clone() }, search.ResultCache.new())?
+            }
             .Err(e) => fail e.clone(),
         }
     }
@@ -144,7 +147,7 @@ fn search_checks(paths: daemon.Paths, settings: Result<daemon.config.Config, cor
 
 fn asked_sources(finder: search.Search, enabled: Vec<str>) -> Vec<Finding> needs { std.sys.Host, std.tasks.Tasks } {
     let answered: Result<Vec<core.SourceReport>, core.Error> = try {
-        let roots = try { tls.TrustStore.system()? } catch { e => fail core.Error.internal("cannot build an HTTP client: $e") }
+        let roots: tls.TrustStore = fetch.system_roots() ?? fail core.Error.internal("cannot build the HTTP client: builder error")
         let query = core.SearchQuery { sources: enabled.clone(), fresh: true, ..core.SearchQuery.new("linux") }
         let found: Result<core.SearchResult, core.Error> = try { provide { search.Web.Live(roots, fetch.Proxies.from_env()), search.Watch.Nobody } { finder.search(query)? } }
         match found {

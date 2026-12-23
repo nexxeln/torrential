@@ -1,0 +1,144 @@
+/// The certificates this machine trusts, found as 0.8.1 finds them: with rustls-native-certs 0.8.5 and openssl-probe 0.2.1.
+namespace host
+
+/// Where a bundle of all certificates may be. Only the first that is there counts.
+const BUNDLES: [str; 8] = [
+    "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem", "/etc/ssl/cert.pem", "/opt/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/cacert.pem",
+]
+/// Folders of certificates, which all count beside the bundle.
+const FOLDERS: [str; 3] = ["/etc/ssl/certs", "/etc/pki/tls/certs", "/etc/security/certificates"]
+
+/// Where to read certificates.
+@derive(Eq, Show)
+pub struct Places { pub file: Option<str>, pub folders: Vec<str> }
+
+/// What `SSL_CERT_FILE` and `SSL_CERT_DIR` say, and None when they say nothing. A file that is set counts even when it is
+/// empty, and then there is no certificate in it. The folders are apart with colons, and empty ones are left out.
+pub fn Places.named(file: Option<str>, folders: Option<str>) -> Option<Places> {
+    let some = [f.clone() for f in (folders ?? "").split(":") if !f.is_empty()]
+    if file.is_none() && some.is_empty() { .None } else { .Some(Places { file: file.clone(), folders: some }) }
+}
+
+/// The places `SSL_CERT_FILE` and `SSL_CERT_DIR` name, or else where this system keeps certificates.
+pub fn Places.of(file: Option<str>, folders: Option<str>) -> Places needs { std.sys.Fs } { Places.named(file, folders) ?? Places.usual() }
+
+/// Where this system keeps them.
+fn Places.usual() -> Places needs { std.sys.Fs } {
+    let file: Option<str> = .None
+    for i in 0..BUNDLES.len { if file.is_none() && followed(BUNDLES[i]).is_some() { file = .Some(BUNDLES[i].clone()) } }
+    let folders: Vec<str> = []
+    for i in 0..FOLDERS.len { if followed(FOLDERS[i]).is_some() { folders.push(FOLDERS[i].clone()) } }
+    Places { file, folders }
+}
+
+/// What `path` leads to, if that is there.
+fn followed(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    stat
+}
+
+/// Every certificate in the file and in the files of the folders, in order and each once.
+pub fn Places.certificates(p: Places) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let out: Vec<Vec<u8>> = []
+    let _ = p.any({ der => out.push(der.clone()); false })
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Whether `good` says yes to a certificate in the file or in the files of the folders. It reads no further than that one. What
+/// cannot be read is passed over, and so is a file under a second name.
+pub fn Places.any(p: Places, good: |Vec<u8>| -> bool) -> bool needs { std.sys.Fs } {
+    let seen: Vec<std.sys.FileId> = []
+    if p.file is .Some(file) {
+        if followed(file) is .Some(stat) && stat.file_id() is .Some(id) { seen.push(id) }
+        if any_in(bytes_at(file), good) { return true }
+    }
+    for folder in p.folders {
+        let listed: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) ?? []
+        for entry in listed {
+            let path = std.path.join(folder, entry.name)
+            let stat: std.sys.Stat = followed(path) ?? continue
+            if stat.kind != std.sys.FileKind.File { continue }
+            if stat.file_id() is .Some(id) {
+                if seen.contains(id) { continue }
+                seen.push(id)
+            }
+            if any_in(bytes_at(path), good) { return true }
+        }
+    }
+    false
+}
+
+fn bytes_at(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) ?? [] }
+
+const BEGIN: str = "-----BEGIN "
+const END: str = "-----END "
+const DASHES: str = "-----"
+const CERTIFICATE: str = "CERTIFICATE"
+
+/// Whether `good` says yes to a certificate in the PEM `text`, which is read as rustls-pki-types 1.15.1 reads it: a certificate
+/// that is broken costs only itself. A block that another begins in goes on in that one, so both are lost.
+fn any_in(text: Vec<u8>, good: |Vec<u8>| -> bool) -> bool {
+    let label: Option<Vec<u8>> = .None
+    let body: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte2(text, at, text.len(), 0x0a, 0x0d)
+        let line = text[at..end]
+        at = end + 1
+        if starts(line, BEGIN) {
+            // The dashes that end it, which blanks may follow or part.
+            let dashes: u64 = 0
+            let from = line.len
+            let i = line.len
+            while i > 0 && (line[i - 1] == 0x2d || line[i - 1] == 0x20) {
+                i -= 1
+                if line[i] == 0x2d { dashes += 1; from = i }
+            }
+            if dashes == 5 { label = .Some(std.slice.to_vec(line[BEGIN.len()..from])) } else { label = .None; body = [] }
+            continue
+        }
+        let name: Vec<u8> = match label { .Some(l) => l.clone(), .None => continue }
+        if starts(line, END) && starts(line[END.len()..line.len], name) && starts(line[END.len() + name.len()..line.len], DASHES) {
+            if std.bytes.eq(name, CERTIFICATE) && unpacked(body) is .Some(der) && good(der) { return true }
+            label = .None
+            body = []
+            continue
+        }
+        body.push_bytes(line)
+    }
+    false
+}
+
+fn starts(line: [u8], with: [u8]) -> bool { line.len >= with.len && std.bytes.eq(line[0..with.len], with) }
+
+/// The bytes that `text` is the base64 of. Blanks do not count, and the padding may be missing but not wrong.
+fn unpacked(text: [u8]) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = []
+    let pads: u64 = 0
+    for i in 0..text.len {
+        let b = text[i]
+        if b == 0x20 || (b >= 0x09 && b <= 0x0d) { continue }
+        if b == 0x3d { pads += 1; continue }
+        if pads > 0 { return .None }
+        digits.push(b)
+    }
+    let over = digits.len() % 4
+    if over == 1 || (pads > 0 && (over == 0 || over + pads != 4)) { return .None }
+    for _ in 0..(4 - over) % 4 { digits.push(0x3d) }
+    let der: Option<Vec<u8>> = try std.enc.base64_decode_vec_with(digits, .Standard, .Lenient)
+    der
+}
+
+/// Whether 0.8.1 reads the certificates itself. On macOS and Windows it leaves them, and the two variables, to the system.
+pub fn reads_roots() -> bool { !(std.os.target() is .MacOs | .Windows) }
+
+/// The certificates this machine trusts, or those `file` and `folders` name, which are `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+pub layer Roots(file: Option<str>, folders: Option<str>): std.sys.TlsRoots needs { std.sys.Fs, std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if !reads_roots() { return std.sys.TlsRoots.system_roots()? }
+        .Der { certs: Places.of(file, folders).certificates() }
+    }
+}

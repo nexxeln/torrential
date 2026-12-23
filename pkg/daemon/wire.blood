@@ -350,7 +350,7 @@ fn not_http(line: str) -> Failed { Failed.Unreadable { why: "not HTTP: ${core.te
 fn open(address: Address, within: u64) -> fetch.Stream
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
     let roots = if address.tls {
-        try { tls.TrustStore.system()? } catch { e => fail Failed.Other { why: "$e" } }
+        fetch.system_roots() ?? fail Failed.Other { why: "unexpected error: No CA certificates were loaded from the system" }
     } else {
         tls.TrustStore.new()
     }

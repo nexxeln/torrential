@@ -37,7 +37,7 @@ pub fn Releases.required(env: daemon.Env) -> Releases needs { std.sys.Env } fail
 
 /// A client for torrential's own downloads: its user agent, the system's certificates, and `proxies`.
 pub fn downloader(proxies: fetch.Proxies) -> fetch.Client needs { std.sys.TlsRoots } fails { core.Error } {
-    let roots = try { tls.TrustStore.system()? } catch { e => fail core.Error.internal("cannot build an HTTP client: $e") }
+    let roots: tls.TrustStore = fetch.system_roots() ?? fail core.Error.internal("cannot build an HTTP client: builder error")
     fetch.Client.new(fetch.Options { agent: "torrential/${daemon.VERSION}", roots, proxies: proxies.clone() })
 }
 

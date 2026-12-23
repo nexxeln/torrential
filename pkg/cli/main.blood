@@ -46,6 +46,11 @@ fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCa
     let env = daemon.Env.from_process()
     let line: Vec<str> = [match std.sys.Env.arg0_bytes() { .Some(b) => b.to_str() ?? "", .None => "" }]
     for a in std.os.args() { line.push(a.clone()) }
+    let (file, folders) = env.certificates()
+    provide { host.Roots(file, folders) } { answered(line, env) }
+}
+
+fn answered(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling, daemon.Torrents, daemon.Swarm } {
     match (try cli.complete.answer(line, env.home(), { => cli.client.downloads(env) })) {
         .Ok(done) => if done is .Some(text) {
             if (try std.sys.Stdio.write_out(text)) is .Err(e) {

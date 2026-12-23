@@ -164,7 +164,7 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     }
     defer plan.close()
     let pause = env.pause(daemon.hooks.TRASH_PAUSE)
-    check_roots()?
+    check_roots(env, made_up)?
     provide { Disk.Real(plain_names(env), pause, made_up || env.roomy_disk()), search.Web.System(plan.proxies) } {
         // The catalog of the fake engine is made up too, unless a test asks for the real one.
         if made_up && !env.live(daemon.hooks.CATALOG) { provide { daemon.fake.Films(true) } { with_titles(plan, signals, made_up)? } } else {
@@ -186,9 +186,21 @@ fn timing_of(env: Env) -> daemon.titles.Timing {
 
 fn port_of(text: str) -> Option<u16> { match core.text.parse_u32(core.text.trim(text)) { .Some(n) => if n <= 65_535 { .Some(n.to_u16()) } else { .None }, .None => .None } }
 
-/// Fails when the certificates this machine trusts cannot be read. They are read again for the first request.
-fn check_roots() needs { std.sys.TlsRoots } fails { core.Error } {
-    match (try tls.TrustStore.system()) { .Ok(_) => {}, .Err(e) => fail core.Error.internal("cannot build an HTTP client: $e") }
+/// Fails when there is no certificate this machine trusts, as 0.8.1 does. They are all read for the first request.
+fn check_roots(env: Env, made_up: bool) needs { std.sys.Fs } fails { core.Error } {
+    if !trusts_any(env) { fail core.Error.internal("cannot ${if made_up { "build the HTTP client" } else { "start the HTTP client for subtitles" }}: builder error") }
+}
+
+/// Whether there is a certificate to check servers against. Where the system does that, 0.8.1 does not look.
+pub fn trusts_any(env: Env) -> bool needs { std.sys.Fs } {
+    if !host.reads_roots() { return true }
+    let (file, folders) = env.certificates()
+    host.Places.of(file, folders).any({ der => is_certificate(der) })
+}
+
+fn is_certificate(der: Vec<u8>) -> bool {
+    let read: Option<tls.Cert> = try tls.Cert.parse_anchor(der)
+    read.is_some()
 }
 
 fn owner_config(env: Env, paths: Paths, settings: daemon.config.Config, downloads: str) -> OwnerConfig {
