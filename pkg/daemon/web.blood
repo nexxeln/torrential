@@ -13,6 +13,9 @@ pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.ht
     needs { daemon.http.Serving } fails { daemon.http.Gone } {
     match (request.method, route) {
         (.Post, "search") => return search(mut c, ctx, request)?,
+        (.Get, "title/sources") => return sources(mut c, ctx, request, asker)?,
+        (.Post, "title/play") => return title_play(mut c, ctx, request, asker)?,
+        (.Get, "title/art") => return art(mut c, ctx, request)?,
         _ => {}
     }
     // A browser that leaves, or stops a request, closes the connection. The work stops with it.
@@ -32,6 +35,12 @@ fn respond(ctx: daemon.Ctx, request: daemon.http.Request, route: str, asker: dae
         (.Post, "cast") => cast_start(ctx, body<CastStart>(request)?)?,
         (.Post, "cast/switch") => cast_switch(ctx, body<CastSwitch>(request)?)?,
         (.Post, "cast/control") => cast_control(ctx, body<CastControl>(request)?, body<core.CastAction>(request)?)?,
+        (.Get, "titles") => titles_named(request)?,
+        (.Get, "title") => title_page(ctx, request)?,
+        (.Post, "watched") => watched(ctx, body<Position>(request)?)?,
+        (.Post, "watched/forget") => forget(ctx, body<Forget>(request)?)?,
+        (.Post, "library") => shelve(ctx, body<Shelve>(request)?)?,
+        (.Get, "home") => std.json.encode(daemon.titles.home(ctx)?),
         (.Post, "play") => std.json.encode(play(ctx, body<Play>(request)?)?),
         (.Get, "version") => std.json.encode(Version { version: ctx.version.clone(), notice: ctx.news.line() }),
         (.Get, "pieces") => {

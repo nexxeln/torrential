@@ -34,6 +34,8 @@ pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, http: daemon.http.
             return c.end(ctx)?
         }
         .Ok(.Search { query, stream }) => if stream { stream_search(mut c, ctx, query)? } else { handle(ctx, .Search { query: query.clone(), stream }) },
+        .Ok(.PlayTitle { title }) => title_frames(mut c, ctx, title, .Plays)?,
+        .Ok(.GetTitle { title }) => title_frames(mut c, ctx, title, .Folder(.None))?,
         .Ok(.Cast { cast }) => cast_frames(mut c, ctx, cast)?,
         .Ok(other) => handle(ctx, other),
     }
@@ -82,7 +84,14 @@ fn single(ctx: daemon.Ctx, request: core.Request) -> core.Response needs { daemo
         .Indexers => .Indexers { list: ctx.indexers.list()? },
         .AddIndexer { url, name, key } => .Indexers { list: ctx.indexers.add(url, name, key)? },
         .RemoveIndexer { name } => .Indexers { list: ctx.indexers.remove(name)? },
-        .Titles { .. } | .Title { .. } | .Sources { .. } | .Home | .Follow { .. } => fail core.Error.internal("this engine does not answer this request yet"),
+        .Titles { words } => .Titles { titles: daemon.titles.Catalog.search(core.text.trim(words))? },
+        .Title { id } => .Title { title: daemon.titles.page(ctx, id)? },
+        .Sources { video } => .Sources { sources: daemon.titles.sources(ctx, video)? },
+        .Home => .Home { home: daemon.titles.home(ctx)? },
+        .Follow { video, release, socket } => {
+            ctx.titles.follow(video, release, socket)
+            .Ok
+        }
     }
 }
 
@@ -91,6 +100,47 @@ fn stream_search(mut c: daemon.http.Connection, ctx: daemon.Ctx, query: core.Sea
     let found = c.searching(ctx, query, { p => core.encode_frame(core.Event.SearchUpdate { result: p.result.clone(), pending: p.pending.clone() }) })?
     match found { .Ok(result) => .Search { result }, .Err(error) => .Error { error } }
 }
+
+/// Plays a film or an episode into `to` from the first of its sources that starts, with each step in `feed`. A play into the plays
+/// folder answers where the video and its subtitles are served, as `play` answers, and a play into a folder answers as `get`
+/// answers.
+fn play_title(ctx: daemon.Ctx, request: core.TitleRequest, to: daemon.Destination, feed: std.sync.Shared<daemon.Feed<core.AttemptEvent>>) -> core.Response
+    needs { daemon.titles.Finding } fails { core.Error } {
+    let pin: Option<core.ReleaseId> = match request.source { .Some(prefix) => .Some(daemon.titles.pinned(ctx, request.video, prefix)?.id), .None => .None }
+    let before = [j.id for j in ctx.jobs([])?]
+    let ask = daemon.titles.PlayTitle { video: request.video.clone(), pin, player: .External, plays: core.Plays.any(), to: to.clone() }
+    let p = match daemon.titles.play(ctx, ask, { step => daemon.tell(feed, step) }) {
+        .Played(p) => p,
+        .Failed { error, tried } => fail if tried.is_empty() { error } else { error.detailed(core.Details { tried: .Some(tried) }) },
+    }
+    let title = core.TitlePlayed { video: p.video.clone(), name: p.name.clone(), release: p.release.clone(), tried: p.tried.clone(), resume_at: p.resume_at, hears: p.hears.clone() }
+    let jobs = ctx.jobs([p.job.hex()])?
+    if jobs.is_empty() { fail core.Error.new(.NotFound, "the download that played is gone") }
+    let job = jobs[0].clone()
+    match to {
+        .Plays => {
+            let info = ctx.metadata(.Job(p.job), std.sys.Clock.now() + daemon.METADATA_WAIT)?
+            let playable = daemon.playback.around(ctx.listed(info), p.file) ?? fail core.Error.internal("the download has no file ${p.file}")
+            let files: Vec<u32> = [playable.video]
+            for s in playable.subtitles { files.push(s) }
+            .PlayTitle { reply: core.PlayReply { job, streams: ctx.streams(p.job, info.metainfo, files) }, title }
+        }
+        .Folder(_) => .GetTitle { reply: core.GetReply { outcome: if before.contains(p.job) { .Existing } else { .Started }, job, plan: .None, previous_selection: .None }, title },
+    }
+}
+
+/// A title play: a frame for each step, and returns the reply. The play stops, and the source under test is given up, if the client
+/// goes away first.
+fn title_frames(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: core.TitleRequest, to: daemon.Destination) -> core.Response needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    let feed: std.sync.Shared<daemon.Feed<core.AttemptEvent>> = std.sync.Shared.new(daemon.Feed.new<core.AttemptEvent>())
+    let played: Result<Result<core.Response, core.Error>, daemon.http.Gone> = try c.steps<core.AttemptEvent, Result<core.Response, core.Error>>(
+        ctx, feed, { => while_playing(ctx, request, to, feed) }, { step => core.encode_frame(core.TitleStep { step: step.clone() }) })
+    std.sync.Shared.release_with(move feed, { move f => f.close() })
+    match played? { .Ok(reply) => reply, .Err(error) => .Error { error } }
+}
+
+fn while_playing(ctx: daemon.Ctx, request: core.TitleRequest, to: daemon.Destination, feed: std.sync.Shared<daemon.Feed<core.AttemptEvent>>) -> Result<core.Response, core.Error>
+    needs { daemon.titles.Finding } { try ctx.while_open<core.Response>({ => try play_title(ctx, request, to, feed) }) }
 
 /// A cast: a frame for each step of finding a title's source, and returns the cast once the TV plays it. The cast goes on after
 /// the client leaves.
