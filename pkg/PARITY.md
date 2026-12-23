@@ -97,7 +97,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/files.rs` | 171 | Done |
 | `daemon/http.rs` | 1360 | Done |
 | `daemon/indexers.rs` | 283 | Done |
-| `daemon/libtorrent.rs` | 866 | To do |
+| `daemon/libtorrent.rs` | 866 | In part: in `torrents`, which the usual check passes over (see its `package.blood.in`). Missing until btorrent has them: the DHT, and torrents bound to a network interface |
 | `daemon/magnet.rs` | 113 | Done |
 | `daemon/media/ffmpeg.rs` | 308 | Done |
 | `daemon/media/mod.rs` | 211 | Done |
