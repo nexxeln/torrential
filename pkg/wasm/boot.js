@@ -78,9 +78,11 @@ const js = {
     return copy.length;
   },
   js_read: (at, length) => bytes(at, length).set(copy),
+  // One that is kept already gets a handle of its own, so each `keep` has its `release`.
   js_keep(of) {
-    passing.delete(of >>> 0);
-    return of;
+    const handle = passing.has(of >>> 0) ? of >>> 0 : hold(held[of >>> 0]);
+    passing.delete(handle);
+    return handle;
   },
   js_release: (of) => void (of >>> 0 > 4 && drop(of >>> 0)),
 };
