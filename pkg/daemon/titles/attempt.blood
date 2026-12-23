@@ -1,0 +1,445 @@
+/// One play of a title: find its sources, try them one at a time best first, move past each that will not start, clean up after it,
+/// and play the first that works.
+namespace daemon.titles
+
+const MOST_TRIED: u64 = 6
+/// Sources after the one under test whose file lists are asked for early, so dead swarms in a row cost one wait.
+const LOOK_AHEAD: u64 = 2
+/// How long a source whose file list was asked for early still waits for it, however long ago that was.
+const ANSWER_WITHIN: u64 = daemon.SECOND / 10
+/// How often a trial looks for the first bytes of its video.
+const LOOK_EVERY: u64 = daemon.SECOND / 10
+/// How long a title's search runs before a strong swarm from any index may go first. The quick indexes have answered by then, and
+/// a lawful catalog among them would lead.
+const STRONG_AFTER: u64 = 2500 * daemon.SECOND / 1000
+
+/// What a caller asks a title play for.
+@derive(Eq, Show)
+pub struct PlayTitle {
+    pub video: core.VideoRef
+    /// Play only this release, with no fallback.
+    pub pin: Option<core.ReleaseId> = .None
+    /// The download that stalled. It is never tried, and once another source plays it is paused.
+    pub replace: Option<core.TorrentId> = .None
+    /// The download the person switches away from. It plays on until the new source does, and is then let go.
+    pub leaving: Option<core.TorrentId> = .None
+    /// What the title plays in, which its sources are ranked for.
+    pub player: core.Player
+    /// What the screen plays, which a source's file must suit.
+    pub plays: core.Plays
+    /// Where its download goes. A title played into the plays folder downloads in playing order to be watched; one played into a
+    /// folder downloads as `get` downloads, to be kept.
+    pub to: daemon.Destination = .Plays
+}
+
+@derive(Eq, Show)
+pub enum Outcome { Played(Played), Failed { error: core.Error, tried: Vec<core.Tried> } }
+
+/// The source a title plays from, and the sources tried before it.
+@derive(Eq, Show)
+pub struct Played {
+    /// The film's name and year, or the series' name and the episode.
+    pub name: str
+    pub video: core.VideoRef
+    pub release: core.Release
+    pub job: core.TorrentId
+    /// The index of the video in the download.
+    pub file: u32
+    /// Seconds into the video where the person stopped, unless they finished it.
+    pub resume_at: Option<f64>
+    /// The languages its audio should be in, best first.
+    pub hears: Vec<core.Language>
+    /// The sources that did not play, in the order they were tried.
+    pub tried: Vec<core.Tried>
+}
+
+/// The play's last step, which says how it ended.
+fn Outcome.step(o: Outcome) -> core.AttemptEvent {
+    match o {
+        .Played(p) => .Playing { video: p.video.clone(), release: p.release.clone(), job: p.job, file: p.file, resume_at: p.resume_at },
+        .Failed { error, tried } => .Failed { error: error.clone(), tried: tried.clone() },
+    }
+}
+
+/// Plays `ask`, reports each step, the last being `playing` or `failed`, and answers how it ended. A download here that holds the
+/// video plays first, before any search. While the network interface torrents are bound to is down, only a finished one plays, and
+/// the play fails at once rather than try sources no peer can send. Otherwise sources are tried once the search so far holds one
+/// that could lead, while slower indexes go on answering, and each next source is the best of what has been found by then.
+/// Cancelling the task stops the play and gives up the source under test, and what it answers then means nothing.
+pub fn play(ctx: daemon.Ctx, ask: PlayTitle, report: |core.AttemptEvent| -> ()) -> Outcome needs { Finding } {
+    let w = Walk {}
+    let played: Result<Played, core.Error> = try w.through(ctx, ask, report)
+    let outcome: Outcome = match played { .Ok(p) => .Played(p), .Err(error) => .Failed { error, tried: w.tried.clone() } }
+    report(outcome.step())
+    if outcome is .Played(p) {
+        if ask.replace is .Some(old) { if old != p.job { let _: Option<Vec<core.Change>> = try ctx.pause([old.hex()]) } }
+        if ask.leaving is .Some(old) { if old != p.job { ctx.let_go(old) } }
+    }
+    outcome
+}
+
+/// The ID the sources of a title have for the release `pin` now. A search may know a release by a link or another hash of its
+/// torrent, and once it downloads it is listed as that download.
+fn listed_as(pin: core.ReleaseId, jobs: Vec<core.Job>) -> core.ReleaseId {
+    for j in jobs { if found_as(j) == .Some(pin) { return .Torrent(j.id) } }
+    pin
+}
+
+/// Why a title play tries no source: torrents reach peers only through `interface`, which is down.
+fn unreachable(interface: str) -> core.Error {
+    core.Error.new(.NetworkUnavailable, "torrential is waiting for $interface, the torrent_interface in config.yaml, to come up")
+        .hinted("bring $interface up, or remove torrent_interface from config.yaml and run torrential engine stop")
+}
+
+/// What a cancelled play fails with, which no one reads.
+fn given_up() -> core.Error { core.Error.internal("the play was given up") }
+
+/// Whether a title play may stop waiting for its search and try `first`, the best of its sources so far, `ran` into the search. A
+/// strong swarm in a lawful catalog leads whatever slower indexes find. Any strong swarm may go once the quick indexes have
+/// answered. Anything goes once the search is `over`.
+fn may_start(first: Option<core.Release>, ran: u64, over: bool) -> bool {
+    if over { return true }
+    match first {
+        .Some(r) => r.swarm == .Some(core.Swarm.Strong) && (ran >= STRONG_AFTER || r.sources.find_index({ s => search.lawful(s) }).is_some()),
+        .None => false,
+    }
+}
+
+/// Whether `ask` may try `release`: never the download it replaces, only the pinned release when one is, and never one whose name
+/// says a codec the screen does not decode, held here or not. A trial checks again once it knows the release's torrent.
+fn PlayTitle.may_try(ask: PlayTitle, release: core.Release) -> bool {
+    let replaced = match ask.replace { .Some(old) => release.id == .Torrent(old), .None => false }
+    let wanted = match ask.pin { .Some(pin) => release.id == pin, .None => true }
+    !replaced && wanted && ask.plays.takes_quality(release.quality())
+}
+
+/// The sources `ask` tries next, in the order of its `line`: those it may try and has not `tried`, as many as it has tries left.
+fn next_up(ask: PlayTitle, line: Vec<core.Release>, tried: Vec<core.Tried>) -> Vec<core.Release> {
+    let next = [r.clone() for r in line if tried.find_index({ t => t.release == r.id }).is_none() && ask.may_try(r)]
+    next.truncate(MOST_TRIED.saturating_sub(tried.len()))
+    next
+}
+
+/// A title's search as it runs in a task of its own.
+struct Searching {
+    feed: std.sync.Shared<daemon.Feed<search.Progress>>
+    /// Set before the feed is over.
+    ended: std.sync.Mutex<Option<Result<core.SearchResult, core.Error>>>
+    started: u64
+}
+
+/// The best of what a search has found so far, ranked for playing here.
+struct Found { releases: Vec<core.Release> = [], sources: Vec<core.SourceReport> = [], error: Option<core.Error> = .None, over: bool = false }
+
+fn Searching.new() -> Searching needs { std.sys.Clock } {
+    Searching { feed: std.sync.Shared.new(daemon.Feed.new<search.Progress>()), ended: std.sync.Mutex.new<Option<Result<core.SearchResult, core.Error>>>(.None), started: std.sys.Clock.now() }
+}
+
+fn Searching.close(move s: Searching) {
+    let Searching { feed, ended, .. } = s
+    std.sync.Shared.release_with(move feed, { move f => f.close() })
+    let _ = std.sync.Mutex.into_inner(move ended)
+}
+
+fn Searching.run(s: Searching, ctx: daemon.Ctx, query: core.SearchQuery) needs { daemon.Working } {
+    let found: Result<core.SearchResult, core.Error> = try ctx.search_into(query, s.feed)
+    s.ended.with { mut e => e = .Some(found.clone()) }
+    s.feed.with { f => f.over() }
+}
+
+/// Waits for the next source to answer, for `within` nanoseconds at most when given, and keeps what the search has found by then.
+/// False when none did, the task was cancelled, or the search was over before.
+fn Searching.next(s: Searching, ctx: daemon.Ctx, mut found: Found, within: Option<u64>) -> bool needs { daemon.Finder } {
+    if found.over { return false }
+    loop {
+        let (seen, fed): (u64, daemon.Fed<search.Progress>) = s.feed.with { f => (f.bell.count(), f.poll()) }
+        match fed {
+            .Item(p) => { found.take(ctx.recorded(p.result)); return true },
+            .Over => {
+                found.over = true
+                match s.ended.with({ mut e => e.clone() }) { .Some(.Ok(result)) => found.take(result), .Some(.Err(error)) => found.error = .Some(error.clone()), .None => {} }
+                return true
+            }
+            .Nothing => if !s.feed.with({ f => f.bell.wait(seen, within) }) { return false },
+        }
+    }
+}
+
+fn Found.take(mut f: Found, result: core.SearchResult) {
+    f.releases = result.releases.clone()
+    f.sources = result.sources.clone()
+}
+
+/// What stays the same while a play goes through its sources.
+struct Trying {
+    ask: PlayTitle
+    title: Resolved
+    /// The downloads on this machine.
+    jobs: Vec<core.Job>
+    ffmpeg: bool
+    end: u64
+}
+
+/// A title play's way through its sources.
+struct Walk {
+    /// The sources that did not play, in the order they were tried.
+    tried: Vec<core.Tried> = []
+    /// When the play first asked for each source's file list.
+    asked: Vec<(core.ReleaseId, u64)> = []
+}
+
+fn Walk.through(mut w: Walk, ctx: daemon.Ctx, ask: PlayTitle, report: |core.AttemptEvent| -> ()) -> Played needs { Finding } fails { core.Error } {
+    let end = std.sys.Clock.now() + ctx.titles.timing.budget
+    if ask.replace is .Some(id) { ctx.titles.fail_release(.Torrent(id), .Stalled) }
+    let title = ctx.titles.resolve(ask.video, daemon.log.now())?
+    report(.Resolved { video: title.video.clone(), title: title.details.card.clone(), episode: title.episode.clone() })
+    let jobs = ctx.jobs([])?
+    let waiting_for = ctx.waiting_for()?
+    let pin: Option<core.ReleaseId> = match ask.pin { .Some(pin) => .Some(listed_as(pin, jobs)), .None => .None }
+    let a = Trying { ask: PlayTitle { pin, ..ask.clone() }, title, jobs, ffmpeg: ask.plays.remux && ctx.ffmpeg.converts(), end }
+    // While no peer can be reached, only a finished download plays.
+    let healthy = [j.clone() for j in a.jobs if match j.status { .Error { .. } => false, .Done { .. } => true, _ => waiting_for.is_none() }]
+    for release in ctx.titles.line(healthy, a.title.video, [], ask.player, a.ffmpeg) {
+        if release.failed.is_some() || !a.ask.may_try(release) || !ask.player.reuses(release.quality(), a.ffmpeg) { continue }
+        if w.try_source(ctx, a, release, 1, report)? is .Some(played) { return played }
+        break
+    }
+    if waiting_for is .Some(interface) { fail unreachable(interface) }
+    let query = query(a.title, ctx.preferences(), ask.player)?
+    let s = Searching.new()
+    let played: Result<Played, core.Error> = .Err(given_up())
+    scope {
+        let searching = fork { s.run(ctx, query) }
+        played = try w.among(ctx, a, s, report)
+        std.tasks.Task.cancel(move searching)
+    }
+    s.close()
+    played?
+}
+
+/// The sources to try next, of those `found` so far.
+fn Walk.up(w: Walk, ctx: daemon.Ctx, a: Trying, found: Found) -> Vec<core.Release> needs { std.sys.Fs, std.sys.Clock } {
+    next_up(a.ask, ctx.titles.line(a.jobs, a.title.video, found.releases, a.ask.player, a.ffmpeg), w.tried)
+}
+
+/// Tries what the search `s` finds.
+fn Walk.among(mut w: Walk, ctx: daemon.Ctx, a: Trying, s: Searching, report: |core.AttemptEvent| -> ()) -> Played needs { Finding } fails { core.Error } {
+    let found = Found {}
+    loop {
+        let ran = std.sys.Clock.now() - s.started
+        let up = w.up(ctx, a, found)
+        if may_start(if up.is_empty() { .None } else { .Some(up[0].clone()) }, ran, found.over) { break }
+        let _ = s.next(ctx, mut found, if ran < STRONG_AFTER { .Some(STRONG_AFTER - ran) } else { .None })
+        if std.tasks.scope_cancelled() { fail given_up() }
+    }
+    if found.releases.is_empty() && found.error is .Some(error) { fail error.clone() }
+    report(.Searched { found: found.releases.len().to_u32(), sources: found.sources.clone() })
+    while std.sys.Clock.now() < a.end {
+        let up = w.up(ctx, a, found)
+        if up.is_empty() {
+            if found.over { break }
+            let _ = s.next(ctx, mut found, .None)
+        } else {
+            w.look_ahead(ctx, a, up)
+            if w.try_source(ctx, a, up[0], (w.tried.len() + up.len()).to_u32(), report)? is .Some(played) { return played }
+            // What the search found while the source was under test.
+            while s.next(ctx, mut found, .Some(0)) {}
+        }
+        if std.tasks.scope_cancelled() { fail given_up() }
+    }
+    fail failure(a.title.name(), w.tried, a.ask.pin.is_some(), a.ask.replace.is_some())
+}
+
+/// When the play first asked for the file list of `release`, which is now unless it did before.
+fn Walk.asked_at(mut w: Walk, release: core.ReleaseId) -> u64 needs { std.sys.Clock } {
+    for one in w.asked { if one.0 == release { return one.1 } }
+    let now = std.sys.Clock.now()
+    w.asked.push((release, now))
+    now
+}
+
+/// Asks peers for the file lists of the sources after the first of `up` while that one is under test. The owner keeps what
+/// arrives and drops each probe once nobody waits for it, so a probe never downloads.
+fn Walk.look_ahead(mut w: Walk, ctx: daemon.Ctx, a: Trying, up: Vec<core.Release>) needs { daemon.Finder, std.sys.Clock } {
+    for i in 1..std.num.min<u64>(up.len(), 1 + LOOK_AHEAD) {
+        if w.asked.find_index({ x => x.0 == up[i].id }).is_some() { continue }
+        let magnet = magnet_for(a, up[i]) ?? continue
+        let deadline = w.asked_at(up[i].id) + ctx.titles.timing.file_list
+        ctx.probe(magnet, deadline)
+    }
+}
+
+/// The magnet a trial of `release` asks peers for its file list with. None for a download here, and for a release with a .torrent
+/// file.
+fn magnet_for(a: Trying, release: core.Release) -> Option<daemon.Magnet> needs { daemon.Finder } {
+    if a.jobs.find_index({ j => release.id == .Torrent(j.id) }).is_some() { return .None }
+    let url: Result<Option<str>, core.Error> = try daemon.Finder.torrent_url(release)
+    if !(url is .Ok(.None)) { return .None }
+    if release.magnet is .Some(uri) {
+        let magnet: Option<daemon.Magnet> = try daemon.Magnet.parse(uri)
+        return magnet
+    }
+    match release.id { .Torrent(id) => .Some(daemon.Magnet.of_hash(.V1(id.bytes))), .Locator(_) => .None }
+}
+
+/// Tries `release` as the next of `of` sources, and answers how it plays, or None when it does not, and then it joins `tried`.
+fn Walk.try_source(mut w: Walk, ctx: daemon.Ctx, a: Trying, release: core.Release, of: u32, report: |core.AttemptEvent| -> ()) -> Option<Played> needs { Finding } fails { core.Error } {
+    report(.Trying { rank: w.tried.len().to_u32() + 1, of, release: release.clone() })
+    let asked = w.asked_at(release.id)
+    // Its hold on the download, from before it asks for one until that download plays.
+    let hold = ctx.fresh_hold()
+    let tested: Result<(core.Job, u32), core.Skip> = try test_source(ctx, a, release, asked, hold, report)
+    if std.tasks.scope_cancelled() { ctx.give_up(hold); fail given_up() }
+    match tested {
+        .Ok(started) => {
+            let (job, file) = started
+            match (try ctx.played(job.id)) { .Ok(_) => {}, .Err(e) => { ctx.give_up(hold); fail e } }
+            let video = a.title.video.clone()
+            .Some(Played {
+                name: a.title.name(), release: release.clone(), job: job.id, file, resume_at: resume_from(ctx, video), hears: hears(a.title, ctx.preferences()), tried: w.tried.clone(), video,
+            })
+        }
+        .Err(reason) => {
+            ctx.give_up(hold)
+            ctx.titles.fail_release(release.id, reason)
+            report(.Skipped { release: release.id, reason: reason.clone() })
+            w.tried.push(core.Tried { release: release.id, reason })
+            .None
+        }
+    }
+}
+
+/// Where the person stopped `video`, unless they finished it. A place that cannot be read plays from the beginning, and the log says
+/// why.
+fn resume_from(ctx: daemon.Ctx, video: core.VideoRef) -> Option<f64> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match (try ctx.titles.resume_at(video)) {
+        .Ok(at) => at,
+        .Err(e) => { daemon.log.say("${video.text()} plays from the beginning, for where it stopped cannot be read: ${e.line()}"); .None },
+    }
+}
+
+/// Checks `release` step by step and answers the download and the file that play. Its file list has been on its way since `asked`,
+/// and its download is under `hold`.
+fn test_source(ctx: daemon.Ctx, a: Trying, release: core.Release, asked: u64, hold: u64, report: |core.AttemptEvent| -> ()) -> (core.Job, u32) needs { Finding } fails { core.Skip } {
+    let timing = ctx.titles.timing
+    report(.Check { check: .FileList })
+    let deadline = std.num.max<u64>(std.num.min<u64>(a.end, asked + timing.file_list), std.sys.Clock.now() + ANSWER_WITHIN)
+    let (source, metainfo) = match (try files(ctx, release, deadline)) {
+        .Ok(found) => found,
+        .Err(error) => if error.code == core.ErrorCode.MetadataTimeout { fail .NoFileList { waited_s: seconds(std.sys.Clock.now() - asked) } } else { fail .Failed { error } },
+    }
+    // A release found by its .torrent link names no torrent until the file is read.
+    if a.ask.replace is .Some(stalled) { if download_of(ctx, source) == .Some(stalled) { fail .Stalled } }
+    let number: Option<u32> = match a.title.video.episode { .Some(e) => core.absolute(a.title.details, e), .None => .None }
+    let playable = video_of(metainfo, a.title.video.episode, number, a.ask.plays, ctx.ffmpeg.converts())?
+    let video = metainfo.files[playable.video.to_u64()].clone()
+    // ffmpeg comes while the download starts, when the screen cannot read this file itself.
+    if !a.ask.plays.opens_file(video.path, false) { let _: Option<daemon.ffmpeg.fetch.Fetching> = try ctx.ffmpeg.fetch() }
+
+    report(.Check { check: .Start })
+    let span: core.Span = release.span ?? match a.title.video.episode { .Some(e) => .Episode(e), .None => .Film }
+    let files: Vec<u32> = [playable.video]
+    for s in playable.subtitles { files.push(s) }
+    let play = daemon.PlayCommand {
+        source, to: a.ask.to.clone(), files, setup_max_size: ctx.preferences().max_size,
+        title: .Some(daemon.TitlePlay { link: core.TitleLink { title: a.title.video.title.clone(), span, release: .Some(release.id) }, hold }),
+        finish: match a.ask.to { .Plays => .Stream, .Folder(_) => .Keep },
+    }
+    let job = match (try ctx.start(play)) {
+        .Ok(started) => started.0.clone(),
+        .Err(error) => match error.code { .TooLarge | .DiskFull => fail .TooLarge { error }, _ => fail .Failed { error } },
+    }
+    ctx.fetch_end(job.id, playable.video, video.size)
+
+    report(.Check { check: .FirstBytes })
+    let begun = std.sys.Clock.now()
+    let within = std.num.min<u64>(timing.first_bytes, a.end.saturating_sub(begun))
+    loop {
+        let now = match (try ctx.jobs([job.id.hex()])) {
+            .Ok(jobs) => if jobs.is_empty() { fail .Failed { error: core.Error.new(.NotFound, "the download is gone") } } else { jobs[0].clone() },
+            .Err(error) => fail .Failed { error },
+        }
+        let bytes = ctx.file_bytes(job.id, playable.video)
+        if first_bytes(now.status, bytes, std.sys.Clock.now() - begun, within)? { return (now, playable.video) }
+        let slept: Option<()> = try std.tasks.sleep(std.time.nanos(LOOK_EVERY))
+        if slept.is_none() { fail .Failed { error: given_up() } }
+    }
+}
+
+/// The source of `release` and its file list, from a download on this machine, from the release's .torrent file as the engine kept
+/// it or fetches it now, or from peers, by `deadline`. The owner judges the deadline for a file list from peers, so one that arrived
+/// in time counts however long a slow disk keeps the owner from answering.
+fn files(ctx: daemon.Ctx, release: core.Release, deadline: u64) -> (daemon.Source, daemon.Metainfo) needs { daemon.Working } fails { core.Error } {
+    let cached: Option<daemon.Metainfo> = .None
+    if release.id is .Torrent(id) {
+        let here: Option<Vec<core.Job>> = try ctx.jobs([id.hex()])
+        if here.is_some() { return (.Download(id), ctx.metadata(.Job(id), deadline)?.metainfo) }
+        cached = ctx.cached(id)
+    }
+    let found: Option<Result<daemon.Source, core.Error>> = before<Result<daemon.Source, core.Error>>(deadline, { => try ctx.release_source(release, cached) })
+    let source = (found ?? fail core.Error.new(.MetadataTimeout, "the .torrent file did not arrive in time"))?
+    match source {
+        .Magnet(magnet) => {
+            let (source, info) = ctx.by_peers(magnet, deadline)?
+            (source, info.metainfo)
+        }
+        .Torrent { metainfo, .. } => (source.clone(), metainfo.clone()),
+        .Download(id) => (.Download(id), ctx.metadata(.Job(id), deadline)?.metainfo),
+    }
+}
+
+/// The download on this machine that `source` is, by either hash of its torrent.
+fn download_of(ctx: daemon.Ctx, source: daemon.Source) -> Option<core.TorrentId> {
+    let reference = match source { .Download(id) => id.hex(), .Magnet(magnet) => magnet.uri.clone(), .Torrent { metainfo, .. } => daemon.Magnet.of_hash(metainfo.info_hash).uri }
+    let jobs: Option<Vec<core.Job>> = try ctx.jobs([reference])
+    let jobs = jobs?
+    if jobs.is_empty() { .None } else { .Some(jobs[0].id) }
+}
+
+fn seconds(ns: u64) -> u32 { ((ns + daemon.SECOND / 2) / daemon.SECOND).to_u32() }
+
+/// The file of the film, or of `episode` in a pack, and its subtitles, or why none plays on a screen that `plays` them. A torrent
+/// that holds only sample clips holds no video. `number` is the episode's counted from the series' first, which finds it in a pack
+/// that counts so when no file names its season and episode.
+fn video_of(metainfo: daemon.Metainfo, episode: Option<core.Episode>, number: Option<u32>, plays: core.Plays, remux: bool) -> daemon.playback.Playable fails { core.Skip } {
+    let listing = metainfo.listing()
+    let torrent = core.text.sanitize(metainfo.name)
+    let found: Option<daemon.playback.Playable> = match episode {
+        .Some(e) => {
+            let named = daemon.playback.episode(listing, torrent, e)
+            if named.is_some() { named } else { match number { .Some(n) => daemon.playback.counted(listing, torrent, e, n), .None => .None } }
+        }
+        .None => daemon.playback.pick(listing, plays),
+    }
+    let playable = found ?? fail .NoVideo
+    let path = listing[playable.video.to_u64()].path.clone()
+    if daemon.playback.is_sample(path) { fail .NoVideo }
+    if plays.opens_file(path, remux) { return playable }
+    let container = core.extension(path)
+    match plays.opens { .Only(_) => fail .NotOnTv { container }, .Browser | .Any => fail .Unplayable { container } }
+}
+
+/// Whether a download under test has started: the video has bytes, or the download is done. A download that fails, or that gets
+/// nothing `within` its start, will not do.
+fn first_bytes(status: core.JobStatus, video_bytes: u64, waited: u64, within: u64) -> bool fails { core.Skip } {
+    if status is .Done { .. } || video_bytes > 0 { return true }
+    if status is .Error { error } { fail .Failed { error: error.clone() } }
+    if waited >= within { fail .NoData { waited_s: seconds(waited) } }
+    false
+}
+
+/// Why no source played `name`.
+fn failure(name: str, tried: Vec<core.Tried>, pinned: bool, replacing: bool) -> core.Error {
+    if tried.is_empty() { return core.Error.new(.NoSource, "no source of $name was found").hinted("search the torrents for it by name") }
+    let (unplayable, not_on_tv, too_large): (u64, u64, u64) = (0, 0, 0)
+    for t in tried {
+        match t.reason { .Unplayable { .. } => unplayable += 1, .NotOnTv { .. } => not_on_tv += 1, .TooLarge { .. } => too_large += 1, _ => {} }
+    }
+    if unplayable == tried.len() { return core.Error.new(.NoSource, "no source of $name plays in the browser without ffmpeg").hinted("${daemon.ffmpeg.install()}, then play it again") }
+    if not_on_tv == tried.len() { return core.Error.new(.NoSource, "no source of $name comes in a container the TV plays").hinted("play it here, or choose a source in MKV or MP4") }
+    if too_large == tried.len() && tried[0].reason is .TooLarge { error } { return error.clone() }
+    let (message, hint): (str, str) = if pinned { ("this source of $name does not play now", "let torrential choose a source") }
+        else if replacing { ("no other source of $name plays now", "keep waiting on this one, or try again later") }
+        else { ("no source of $name plays now", "try again later, or choose a source") }
+    core.Error.new(.NoSource, message).hinted(hint)
+}

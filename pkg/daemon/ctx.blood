@@ -14,12 +14,16 @@ pub struct Ctx {
     pub assets: Vec<daemon.web.Asset>
     /// The tracks of the videos the engine has read.
     pub media: daemon.media.State
+    /// The ffmpeg that converts what a screen cannot read.
+    pub ffmpeg: daemon.ffmpeg.fetch.Ffmpeg
     pub news: daemon.switch.Board
     /// The phones and TVs this machine let in, and the grants casts play from.
     pub devices: daemon.devices.Devices
     pub strangers: daemon.http.Strangers
     /// The TVs on the home network, and the casts playing on them.
     pub casts: daemon.cast.Casts
+    /// Films and series: where the person stopped, the titles they saved, and what a title play remembers.
+    pub titles: daemon.titles.Titles
     /// The Torznab indexers in config.yaml.
     pub indexers: daemon.indexers.Indexers
     /// Set once the server stops.
@@ -66,13 +70,15 @@ pub fn Ctx.ended(c: Ctx) -> bool { c.over.load(.Acquire) }
 
 /// Frees what the engine kept while it ran.
 pub fn Ctx.close(move c: Ctx) needs { std.sys.Fs } {
-    let Ctx { hub, machine, media, news, devices, strangers, casts, indexers, .. } = c
+    let Ctx { hub, machine, media, ffmpeg, news, devices, strangers, casts, titles, indexers, .. } = c
     casts.close()
+    titles.close()
     indexers.close()
     strangers.close()
     devices.close()
     news.close()
     media.close()
+    ffmpeg.close()
     std.sync.Shared.release_with(move machine, { move m => m.close() })
     std.sync.Shared.release_with(move hub, { move h => h.close() })
 }

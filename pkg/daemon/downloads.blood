@@ -176,6 +176,38 @@ pub fn Ctx.play(c: Ctx, request: core.PlayRequest) -> core.PlayReply needs { Wor
     c.while_open<core.PlayReply>({ => try c.play_open(request) })?
 }
 
+/// Asks peers for the files of the torrent `magnet` names by `deadline`, for whoever asks for them after. Nothing waits for them.
+pub fn Ctx.probe(c: Ctx, magnet: Magnet, deadline: u64) { c.hub.with { h => h.tell(.Metadata { target: .Magnet(magnet.clone()), deadline, reply: Reply.unheard<FilesInfo>() }) } }
+
+/// The files of the torrent `id`, when the engine kept its .torrent file.
+pub fn Ctx.cached(c: Ctx, id: core.TorrentId) -> Option<Metainfo> {
+    let kept: Option<Option<Metainfo>> = try c.ask<Option<Metainfo>>({ move reply => .Cached { id, reply: move reply } })
+    kept ?? .None
+}
+
+/// The network interface torrents reach peers through, while it is down.
+pub fn Ctx.waiting_for(c: Ctx) -> Option<str> fails { core.Error } { c.ask<Option<str>>({ move reply => .WaitingFor { reply: move reply } })? }
+
+/// A hold on a download no other play has.
+pub fn Ctx.fresh_hold(c: Ctx) -> u64 { c.hub.with { h => h.fresh_hold() } }
+
+/// The download a title play tested plays, so it stays.
+pub fn Ctx.played(c: Ctx, id: core.TorrentId) fails { core.Error } { c.ask<()>({ move reply => .Played { id, reply: move reply } })? }
+
+/// Gives up the download `hold` is on, and waits until the owner has started to put it back. A cancelled task does not wait.
+pub fn Ctx.give_up(c: Ctx, hold: u64) { let _: Option<()> = try c.ask<()>({ move reply => .Release { hold, reply: move reply } }) }
+
+/// The person switched from download `id` to another source.
+pub fn Ctx.let_go(c: Ctx, id: core.TorrentId) { c.hub.with { h => h.tell(.LetGo { id }) } }
+
+pub fn Ctx.shelve(c: Ctx, shelving: Shelving) fails { core.Error } { c.ask<()>({ move reply => .Library { shelving: shelving.clone(), reply: move reply } })? }
+
+/// How much of file `index` of download `id` is verified, as the engine says.
+pub fn Ctx.file_bytes(c: Ctx, id: core.TorrentId, index: u32) -> u64 {
+    let said: Option<Said> = try c.ask_engine(.FileProgress(id))
+    match said { .Some(.Progress(bytes)) => if index.to_u64() < bytes.len() { bytes[index.to_u64()] } else { 0 }, _ => 0 }
+}
+
 /// Runs `work` while it counts as something that plays, which an update waits for.
 pub fn Ctx.while_open<T>(c: Ctx, work: || -> Result<T, core.Error> from { work }) -> T fails { core.Error } {
     let opened: Result<(), core.Error> = c.hub.with { h => try h.playing.open() }

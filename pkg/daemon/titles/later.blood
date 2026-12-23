@@ -1,0 +1,75 @@
+/// Work on titles that outlives the request that asks for it.
+namespace daemon.titles
+
+/// What is asked of `Titles.run`: the jobs no task has taken yet, each under its number, and the numbers of those that are done.
+struct Later { waiting: Vec<(u64, Job)> = [], over: Vec<u64> = [], last: u64 = 0 }
+
+enum Job {
+    /// Look up the languages of the title a person looks at, so the play it leads to has them.
+    Languages(core.TitleDetails),
+    /// Follow a player `torrential play` opened.
+    Follow(Followed),
+}
+
+/// One task of `Titles.run`.
+linear struct Running { number: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+fn Titles.put_off(t: Titles, job: Job) {
+    t.later.with { mut l => 
+        l.last += 1
+        l.waiting.push((l.last, job.clone()))
+    }
+    t.bell.ring()
+}
+
+/// Does what requests leave for later, each in a task of its own, until the task is cancelled. The engine runs this in a task of
+/// its own.
+pub fn Titles.run(t: Titles) needs { Catalog, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
+    scope {
+        let running: Vec<Running> = []
+        let started: u64 = 0
+        loop {
+            let rung = t.bell.count()
+            let (last, over) = t.later.with { mut l => (l.last, std.mem.replace<Vec<u64>>(mut l.over, [])) }
+            while started < last {
+                started += 1
+                let number = started
+                running.push(Running { number, task: fork { t.work(number) } })
+            }
+            for number in over {
+                let at: Option<u64> = running.find_index { r => r.number == number }
+                if at is .Some(i) { join(try running.remove(i)) }
+            }
+            if std.tasks.scope_cancelled() { break }
+            let _ = t.bell.wait(rung, .None)
+        }
+        for one in move running { join(.Some(one)) }
+    }
+}
+
+fn join(move one: Option<Running>) needs { std.tasks.Tasks } {
+    match move one {
+        .Some(one) => {
+            let Running { task, .. } = one
+            std.tasks.Task.join_ok(move task)
+        }
+        .None => {}
+    }
+}
+
+/// Takes job `number` out of those that wait.
+fn Later.take(mut l: Later, number: u64) -> Option<Job> {
+    let at = l.waiting.find_index({ w => w.0 == number })?
+    let taken: Option<(u64, Job)> = try l.waiting.remove(at)
+    .Some(taken?.1)
+}
+
+fn Titles.work(t: Titles, number: u64) needs { Catalog, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
+    match t.later.with({ mut l => l.take(number) }) {
+        .Some(.Languages(details)) => { let _ = Catalog.languages(details, LANGUAGES_AHEAD) }
+        .Some(.Follow(f)) => t.follow_player(f, .Player(number))
+        .None => {}
+    }
+    t.later.with { mut l => l.over.push(number) }
+    t.bell.ring()
+}

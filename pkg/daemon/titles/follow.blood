@@ -1,0 +1,137 @@
+/// Follows a player that `torrential play` opened, through the JSON socket mpv and IINA open, and keeps where it is in the watch
+/// history as a browser tab or a TV keeps theirs.
+namespace daemon.titles
+
+/// How long a player may take to open its socket once `torrential play` starts it.
+const OPEN_WITHIN: u64 = 30 * daemon.SECOND
+/// How often to look for the socket meanwhile.
+const LOOK_FOR_SOCKET: u64 = daemon.SECOND / 10
+const SAVE_EVERY: u64 = core.SAVE_EVERY * daemon.SECOND
+/// What the player reports each time it changes, by the number it reports it under.
+const OBSERVED: [str; 3] = ["time-pos", "duration", "pause"]
+const READ_SIZE: u64 = 16 * 1024
+
+/// A player to follow, at the socket it opens.
+struct Followed { video: core.VideoRef, release: Option<core.ReleaseId>, socket: str }
+
+/// Follows the player at `socket` playing `video` until the player quits, keeping its place.
+pub fn Titles.follow(t: Titles, video: core.VideoRef, release: Option<core.ReleaseId>, socket: str) {
+    t.put_off(.Follow(Followed { video: video.clone(), release, socket: socket.clone() }))
+}
+
+fn Titles.follow_player(t: Titles, f: Followed, screen: Screen) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
+    match move opened(f.socket) {
+        .Some(fd) => {
+            t.start(screen, f.video)
+            let followed: Result<(), std.sys.IoError> = try t.follow_open(f, screen, fd)
+            if followed is .Err(e) { daemon.log.say("lost the player of ${f.video.text()}: ${daemon.files.why(e)}") }
+            std.sys.Net.close_quiet(move fd)
+            t.stop(screen, f.video)
+            let _: Option<()> = try std.sys.Fs.remove(f.socket)
+        }
+        .None => if !std.tasks.scope_cancelled() { daemon.log.say("the player of ${f.video.text()} opened no socket at ${f.socket}, so its place is not kept") },
+    }
+}
+
+/// The socket at `path` once the player opens it, or None if it never does.
+fn opened(path: str) -> Option<std.os.Fd> needs { std.sys.Clock, std.sys.Unix, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + OPEN_WITHIN
+    loop {
+        let fd: Option<std.os.Fd> = try std.sys.Unix.connect(path)
+        match move fd { .Some(fd) => return .Some(move fd), .None => {} }
+        if std.sys.Clock.now() >= deadline { return .None }
+        let slept: Option<()> = try std.tasks.sleep(std.time.nanos(LOOK_FOR_SOCKET))
+        if slept.is_none() { return .None }
+    }
+}
+
+/// What the player last said.
+@derive(Copy, Eq, Show)
+struct Place {
+    /// Seconds. A player that stops playing the video says nothing, so this stays where it was.
+    position: Option<f64> = .None
+    duration: Option<f64> = .None
+    paused: bool = false
+}
+
+/// A line from the player that says a property changed. `data` is as the player wrote it.
+@derive(std.Json)
+struct Said { event: str = "", name: str = "", @std.Json(raw) data: str = "null" }
+
+/// Takes in one line from the player. Answers true when the player resumes.
+fn Place.heard(mut p: Place, line: str) -> bool {
+    let said: Option<Said> = try std.json.decode<Said>(line)
+    let said = said ?? return false
+    if said.event != "property-change" { return false }
+    let number: Option<f64> = try std.json.decode<f64>(said.data)
+    let seconds: Option<f64> = match number { .Some(at) => if at >= 0.0 && at <= std.f64.MAX { .Some(at) } else { .None }, .None => .None }
+    match said.name {
+        "time-pos" => if seconds.is_some() { p.position = seconds },
+        "duration" => if seconds is .Some(length) { if length > 0.0 { p.duration = seconds } },
+        "pause" => {
+            let now: Option<bool> = try std.json.decode<bool>(said.data)
+            let paused = now ?? p.paused
+            let resumed = p.paused && !paused
+            p.paused = paused
+            return resumed
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Saves the place every few seconds, and once more when the player quits.
+fn Titles.follow_open(t: Titles, f: Followed, screen: Screen, fd: std.os.Fd) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let place = Place {}
+    let saved = place
+    for i in 0..OBSERVED.len {
+        let ask: [u8] = "{\"command\":[\"observe_property\",${i + 1},\"${OBSERVED[i]}\"]}\n"
+        std.sys.Net.send(fd, ask)?
+    }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
+    let due = std.sys.Clock.now() + SAVE_EVERY
+    let quit: Result<(), std.sys.IoError> = loop {
+        let now = std.sys.Clock.now()
+        if now >= due {
+            if place != saved { t.save_place(f, screen, place); saved = place }
+            due = now + SAVE_EVERY
+        }
+        let _: Option<u64> = try std.sys.Poll.wait(mut poll, mut events, .Some(due.saturating_sub(now)))
+        // The engine stops, and what the player says after it is not kept.
+        if std.tasks.scope_cancelled() { return }
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut rx, READ_SIZE)
+        match got {
+            .Ok(n) => if n == 0 { break .Ok(()) },
+            .Err(e) => if !daemon.http.not_ready(e) { break .Err(e) },
+        }
+        while next_line(mut rx) is .Some(line) { if place.heard(line) { t.start(screen, f.video) } }
+    }
+    // A player that quits need not end its last line.
+    let _ = place.heard(std.text.from_utf8_lossy(rx.view_of()))
+    if place != saved { t.save_place(f, screen, place) }
+    quit?
+}
+
+/// The next whole line that arrived.
+fn next_line(mut rx: std.bytes.Bytes) -> Option<str> {
+    for i in 0..rx.len() {
+        if rx.byte(i) == '\n' {
+            let line = std.text.from_utf8_lossy(rx.view_range(0, i))
+            rx.consume(i + 1)
+            return .Some(line)
+        }
+    }
+    .None
+}
+
+fn Titles.save_place(t: Titles, f: Followed, screen: Screen, place: Place) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let position = place.position ?? return
+    if place.duration is .Some(length) { if position > length { position = length } }
+    let saved: Result<bool, core.Error> = try t.save(screen, core.Watched { video: f.video.clone(), position, duration: place.duration, release: f.release, at: daemon.log.now() })
+    if saved is .Err(e) { daemon.log.say("cannot keep where ${f.video.text()} stopped: ${e.line()}") }
+}

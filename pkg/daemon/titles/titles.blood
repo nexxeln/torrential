@@ -1,0 +1,311 @@
+/// Films and series: finding one, playing it from the first source that works, and where a person stopped.
+namespace daemon.titles
+
+/// How long a release that failed stays at the back of the line.
+const FAILED_FOR: u64 = 6 * 60 * 60 * daemon.SECOND
+/// Ranked releases a play looks at. The rest rarely play better than these.
+const MOST_CONSIDERED: u64 = 12
+/// A play waits this long at most for the languages its title was made in, and goes on without them.
+const LANGUAGES_WITHIN: u64 = 3 * daemon.SECOND
+/// A play from a download here, which waits for no search, waits only this long.
+const LANGUAGES_AT_ONCE: u64 = daemon.SECOND
+/// How long a title's page looks them up in the background, so the play it leads to has them.
+const LANGUAGES_AHEAD: u64 = 10 * daemon.SECOND
+/// Titles listed under Continue on the home screens.
+const CONTINUE_MOST: u64 = 20
+
+/// What finding a title and its sources takes.
+pub bundle Finding = { Catalog, daemon.Working, host.Calls }
+
+/// What the engine knows about films and series, beside its downloads.
+pub struct Titles {
+    /// Where the person stopped each film and episode, and the titles they saved.
+    shelf: std.sync.Mutex<daemon.Shelf>
+    /// The screen that keeps each video's place.
+    keepers: std.sync.Mutex<std.BTreeMap<str, Screen>>
+    pub timing: Timing
+    /// When each release last failed to play, and why. In memory, so a restart gives every one a chance.
+    failed: std.sync.Mutex<std.BTreeMap<str, (u64, core.Skip)>>
+    later: std.sync.Mutex<Later>
+    /// Rings when `later` changes.
+    bell: daemon.Bell
+}
+
+/// Every deadline of a title play, and of the home lists, in nanoseconds. Tests shrink them.
+@derive(Copy, Eq, Show)
+pub struct Timing {
+    /// For a source's file list.
+    pub file_list: u64 = 20_000_000_000
+    /// For the first bytes of the video, from the start of its download.
+    pub first_bytes: u64 = 30_000_000_000
+    /// For the whole play.
+    pub budget: u64 = 180_000_000_000
+    /// For the catalog lookups of the home lists, all together. Past it, the copies kept on this machine answer.
+    pub home: u64 = 3_000_000_000
+}
+
+pub fn Titles.new(move shelf: daemon.Shelf, timing: Timing) -> Titles {
+    Titles {
+        shelf: std.sync.Mutex.new<daemon.Shelf>(move shelf), keepers: std.sync.Mutex.new<std.BTreeMap<str, Screen>>(std.BTreeMap.new()), timing,
+        failed: std.sync.Mutex.new<std.BTreeMap<str, (u64, core.Skip)>>(std.BTreeMap.new()), later: std.sync.Mutex.new<Later>(Later {}), bell: daemon.Bell.new(),
+    }
+}
+
+pub fn Titles.close(move t: Titles) needs { std.sys.Fs } {
+    let Titles { shelf, keepers, failed, later, bell, .. } = t
+    daemon.Shelf.close(std.sync.Mutex.into_inner(move shelf))
+    let _ = std.sync.Mutex.into_inner(move keepers)
+    let _ = std.sync.Mutex.into_inner(move failed)
+    let _ = std.sync.Mutex.into_inner(move later)
+    bell.close()
+}
+
+/// Every film or episode of `title` with a position, the most recently watched last.
+pub fn Titles.watched(t: Titles, title: core.TitleId) -> Vec<core.Watched> needs { std.sys.Fs } fails { core.Error } {
+    let found: Result<Vec<core.Watched>, core.Error> = t.shelf.with { mut s => try s.watched(title) }
+    found?
+}
+
+fn Titles.fail_release(t: Titles, release: core.ReleaseId, why: core.Skip) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    t.failed.with { mut f => let _ = f.insert(release.text(), (now, why.clone())) }
+}
+
+fn Titles.failed_lately(t: Titles, release: core.ReleaseId) -> Option<core.Skip> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match t.failed.with({ mut f => f.get_cloned(release.text()) }) { .Some(f) => if now.saturating_sub(f.0) < FAILED_FOR { .Some(f.1.clone()) } else { .None }, .None => .None }
+}
+
+/// `video`'s sources in the order a play in `player` tries them and a list of sources shows them: the downloads in `jobs` that
+/// hold it, then the top of `ranked`. A download takes the place of the release of `ranked` it was found as. A download on this
+/// machine goes ahead of a release that is not, when `player` reuses it with `ffmpeg` there or not. Any other download that
+/// holds it comes after the top of `ranked`. A release that failed lately goes last, with why. Of the downloads, the one the
+/// person last watched it from leads, so a source they switched to plays the next time too. Releases ranked below the top rarely
+/// play better, so neither shows them.
+pub fn Titles.line(t: Titles, jobs: Vec<core.Job>, video: core.VideoRef, ranked: Vec<core.Release>, player: core.Player, ffmpeg: bool) -> Vec<core.Release>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let last = t.last_release(video)
+    let found_as: Vec<core.ReleaseId> = []
+    let (first, other): (Vec<core.Release>, Vec<core.Release>) = ([], [])
+    for by_last in [true, false] {
+        for job in jobs {
+            if watched_last(job, last) != by_last { continue }
+            let (release, found) = holding(job, video, ranked) ?? continue
+            if found is .Some(id) { found_as.push(id) }
+            if reused(jobs, release, player, ffmpeg) { first.push(release) } else { other.push(release) }
+        }
+    }
+    let line = first
+    for i in 0..std.num.min<u64>(ranked.len(), MOST_CONSIDERED) { if !found_as.contains(ranked[i].id) { line.push(ranked[i].clone()) } }
+    for r in other { line.push(r.clone()) }
+    let listed: Vec<core.Release> = []
+    for r in line {
+        if lists(listed, r.id) { continue }
+        listed.push(core.Release { failed: t.failed_lately(r.id), ..r.clone() })
+    }
+    let out: Vec<core.Release> = []
+    for failed in [false, true] {
+        for here in [true, false] {
+            for r in listed { if r.failed.is_some() == failed && reused(jobs, r, player, ffmpeg) == here { out.push(r.clone()) } }
+        }
+    }
+    out
+}
+
+/// The release the person last watched `video` from.
+fn Titles.last_release(t: Titles, video: core.VideoRef) -> Option<core.ReleaseId> needs { std.sys.Fs } {
+    let watched: Option<Vec<core.Watched>> = try t.watched(video.title)
+    for w in watched ?? [] { if w.video == video { return w.release } }
+    .None
+}
+
+fn watched_last(job: core.Job, last: Option<core.ReleaseId>) -> bool {
+    match last { .Some(id) => id == .Torrent(job.id) || found_as(job) == .Some(id), .None => false }
+}
+
+/// The search result a title play's download came from.
+fn found_as(job: core.Job) -> Option<core.ReleaseId> { match job.title { .Some(link) => link.release, .None => .None } }
+
+fn lists(releases: Vec<core.Release>, id: core.ReleaseId) -> bool { releases.find_index({ r => r.id == id }).is_some() }
+
+/// Whether `release` is one of the downloads `jobs`, and `player` plays it with `ffmpeg` there or not.
+fn reused(jobs: Vec<core.Job>, release: core.Release, player: core.Player, ffmpeg: bool) -> bool {
+    jobs.find_index({ j => release.id == .Torrent(j.id) }).is_some() && player.reuses(release.quality(), ffmpeg)
+}
+
+/// A download on this machine that a title play made for `video`'s title and that holds it, as a release to try, and the ID of
+/// the release of `ranked` it was found as. It has that release's name, sources, and age, but its own ID and size.
+fn holding(job: core.Job, video: core.VideoRef, ranked: Vec<core.Release>) -> Option<(core.Release, Option<core.ReleaseId>)> {
+    let link = job.title.clone()?
+    if link.title != video.title || !link.span.covers(video.episode) { return .None }
+    let id: core.ReleaseId = .Torrent(job.id)
+    for found in ranked {
+        if found.id == id || link.release == .Some(found.id) {
+            return .Some((core.Release { id, size: job.progress.size, span: .Some(link.span), failed: .None, ..found.clone() }, .Some(found.id)))
+        }
+    }
+    let name = job.name.clone() ?? job.id.hex()
+    .Some((core.Release { id, spoken: .Some(core.Spoken.named_in(name, [])), name, size: job.progress.size, category: .Some(.Video), span: .Some(link.span) }, .None))
+}
+
+/// A film or an episode a person asked for, as the catalog describes it.
+@derive(Eq, Show)
+pub struct Resolved {
+    pub video: core.VideoRef
+    pub details: core.TitleDetails
+    pub episode: Option<core.EpisodeInfo>
+}
+
+/// The film's name and year, or the series' name and the episode, as a person reads it.
+pub fn Resolved.name(r: Resolved) -> str { core.title_name(r.details.card, r.video.episode) }
+
+/// The film or episode `video` names, from the catalog's details alone. A series without an episode is its next episode to watch,
+/// or its first when the person has caught up.
+pub fn Titles.resolve(t: Titles, video: core.VideoRef, now: i64) -> Resolved needs { Catalog, std.sys.Fs } fails { core.Error } {
+    let details = Catalog.title(video.title)?.as_of(now)
+    let video = if details.card.kind == core.TitleKind.Series && video.episode.is_none() { next_episode(details, t.watched(video.title)?, now)? } else { video.clone() }
+    let episode = playable(details, video.episode, now)?
+    Resolved { video, details, episode }
+}
+
+/// The search for `title`'s releases, ranked for playing now in `player` with `preferences`. It asks the catalog which titles
+/// share the name, which takes the catalog's search. So a play asks for this only when it is about to search, and a title whose
+/// download is here plays without it.
+pub fn query(title: Resolved, preferences: core.Preferences, player: core.Player) -> core.SearchQuery needs { Catalog, std.tasks.Tasks } fails { core.Error } {
+    let namesakes: Result<Vec<core.TitleCard>, core.Error> = .Ok([])
+    let anime: Option<Vec<str>> = .None
+    let languages: Vec<core.Language> = []
+    scope {
+        let names = fork { try Catalog.namesakes(title.details.card) }
+        let others = fork { Catalog.anime(title.details) }
+        languages = Catalog.languages(title.details, LANGUAGES_WITHIN)
+        anime = others.join_ok()
+        namesakes = names.join_ok()
+    }
+    let wanted = core.Wanted {
+        anime: if anime.is_some() { .Some(true) } else { .None }, aliases: anime ?? [], languages, ..core.Wanted.of(title.details, namesakes?, title.video.episode)?
+    }
+    let queries = wanted.queries()
+    let text = if queries.is_empty() { wanted.name.clone() } else { queries[0].clone() }
+    core.SearchQuery { category: .Some(.Video), profile: core.Profile { preferences: preferences.clone(), player }, wanted: .Some(wanted), ..core.SearchQuery.new(text) }
+}
+
+/// The languages `title`'s audio should be in, best first: the one the person chose, then those it was made in. A search for it
+/// has them by now, and a play without one waits a second at most.
+fn hears(title: Resolved, preferences: core.Preferences) -> Vec<core.Language> needs { Catalog } {
+    let original = Catalog.languages(title.details, LANGUAGES_AT_ONCE)
+    let out: Vec<core.Language> = []
+    if preferences.language is .Some(chosen) { out.push(chosen.clone()) }
+    for l in original { if preferences.language != .Some(l.clone()) { out.push(l.clone()) } }
+    out
+}
+
+/// The episode a series plays next, or its first aired one when the person has caught up.
+fn next_episode(details: core.TitleDetails, watched: Vec<core.Watched>, now: i64) -> core.VideoRef fails { core.Error } {
+    match core.play_target(details, watched, now) { .Some(next) => next.video.clone(), .None => fail core.Error.new(.NotFound, "no episode of ${details.card.name} has aired yet") }
+}
+
+/// The film, or the aired episode, that `episode` names of the title `details` describes: None for the film. Refuses an episode of
+/// a film, a series without an episode, an episode the series does not have, and one that has not aired. A title play, its sources
+/// and a saved place all ask here.
+pub fn playable(details: core.TitleDetails, episode: Option<core.Episode>, now: i64) -> Option<core.EpisodeInfo> fails { core.Error } {
+    let _ = core.season_episodes(details, episode)?
+    let e = episode ?? return .None
+    let info = info_of(details, e) ?? fail core.Error.internal("season_episodes found the episode")
+    if info.aired_by(now) { return .Some(info) }
+    let named = "${details.card.name} ${e.text()}"
+    match info.aired {
+        .Some(aired) => fail core.Error.new(.Usage, "$named has not aired: it airs on ${core.units.timestamp(aired)[0..10]}"),
+        .None => fail core.Error.new(.Usage, "$named has not aired, and has no air date yet"),
+    }
+}
+
+fn info_of(details: core.TitleDetails, episode: core.Episode) -> Option<core.EpisodeInfo> {
+    for s in details.seasons { for info in s.episodes { if info.episode == episode { return .Some(info.clone()) } } }
+    .None
+}
+
+/// One title as the catalog describes it, with where the person stopped, what plays next, and the downloads made by playing it.
+/// The command line's `title` and `GET /api/title` both answer with it.
+pub fn page(ctx: daemon.Ctx, id: core.TitleId) -> core.TitlePage needs { Catalog, std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let now = daemon.log.now()
+    let details = Catalog.title(id)?.as_of(now)
+    let watched = ctx.titles.watched(id)?
+    ctx.titles.put_off(.Languages(details.clone()))
+    let saved: Result<bool, core.Error> = ctx.titles.shelf.with { mut s => try s.is_saved(id) }
+    core.TitlePage {
+        next: core.next(details, watched, now), play_target: core.play_target(details, watched, now), saved: saved?,
+        downloads: [j.clone() for j in ctx.jobs([])? if is_for(j, id)], watched, details,
+    }
+}
+
+fn is_for(job: core.Job, id: core.TitleId) -> bool { match job.title { .Some(link) => link.title == id, .None => false } }
+
+/// For each title watched lately, its video to go on with, and the saved titles. A finished film, and a series the person has
+/// caught up with, are left out. The catalog lookups share one deadline, so an unreachable catalog cannot hold the lists up. Past
+/// it, each title's details come from the copy kept on this machine, and a title with none is left out.
+pub fn home(ctx: daemon.Ctx) -> core.Home needs { Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let now = daemon.log.now()
+    let deadline = std.sys.Clock.now() + ctx.titles.timing.home
+    let recent: Result<Vec<core.Watched>, core.Error> = ctx.titles.shelf.with { mut s => try s.recent(CONTINUE_MOST) }
+    let going_on: Vec<core.Continue> = []
+    for one in recent? {
+        let id = one.video.title.clone()
+        let looked_up: Option<Result<core.TitleDetails, core.Error>> = before<Result<core.TitleDetails, core.Error>>(deadline, { => try Catalog.title(id) })
+        let known: Option<core.TitleDetails> = match looked_up { .Some(.Ok(d)) => .Some(d.clone()), .Some(.Err(_)) => .None, .None => Catalog.kept(id) }
+        let details = (known ?? continue).as_of(now)
+        let watched = ctx.titles.watched(id)?
+        let next = core.next(details, watched, now) ?? continue
+        let episode: Option<core.EpisodeInfo> = match next.video.episode { .Some(e) => info_of(details, e), .None => .None }
+        let duration: Option<f64> = .None
+        for w in watched { if w.video == next.video { duration = w.duration } }
+        going_on.push(core.Continue { title: details.card.clone(), video: next.video.clone(), episode, resume_at: next.resume_at, duration })
+    }
+    let saved: Result<Vec<core.TitleCard>, core.Error> = ctx.titles.shelf.with { mut s => try s.saved() }
+    core.Home { going_on, saved: saved? }
+}
+
+/// The releases of the film or episode `video` names, in the order a play tries them.
+pub fn sources(ctx: daemon.Ctx, video: core.VideoRef) -> core.TitleSources needs { Finding } fails { core.Error } {
+    let title = ctx.titles.resolve(video, daemon.log.now())?
+    let result = ctx.search(query(title, ctx.preferences(), .External)?)?
+    let releases = ctx.titles.line(ctx.jobs([])?, title.video, result.releases, .External, ctx.ffmpeg.converts())
+    core.TitleSources { video: title.video.clone(), title: title.details.card.clone(), episode: title.episode.clone(), result: core.SearchResult { releases, ..result } }
+}
+
+/// The release among `video`'s sources whose ID starts with `prefix`, or that is the download here of a release whose ID does, as
+/// listed before the download started.
+pub fn pinned(ctx: daemon.Ctx, video: core.VideoRef, prefix: str) -> core.Release needs { Finding } fails { core.Error } {
+    let parsed = core.HexPrefix.parse(prefix)?
+    let sources = sources(ctx, video)?
+    let name = core.title_name(sources.title, sources.video.episode)
+    let jobs = ctx.jobs([])?
+    let matching = [r.clone() for r in sources.result.releases if parsed.matches(r.id) || was_found_as(jobs, r, parsed)]
+    if matching.len() == 1 { return matching[0].clone() }
+    if matching.is_empty() {
+        fail core.Error.new(.NotFound, "no source of $name has an ID that starts with $prefix")
+            .hinted("run torrential sources ${video.text()} to list them").then("torrential sources ${video.text()}")
+    }
+    fail core.Error.new(.AmbiguousRef, "$prefix starts the IDs of ${matching.len()} sources of $name").hinted("give more of the ID")
+}
+
+fn was_found_as(jobs: Vec<core.Job>, release: core.Release, prefix: core.HexPrefix) -> bool {
+    for j in jobs { if release.id == .Torrent(j.id) && found_as(j) is .Some(found) { if prefix.matches(found) { return true } } }
+    false
+}
+
+/// What `work` answers, or None when `deadline` comes first or the task is cancelled, which cancels it.
+fn before<T: std.Portable>(deadline: u64, work: || -> T from {}) -> Option<T> needs { std.sys.Clock, std.tasks.Tasks } {
+    let done = daemon.Bell.new()
+    let made: Option<T> = .None
+    scope {
+        let task = fork {
+            let made = work()
+            done.ring()
+            made
+        }
+        if done.wait(0, .Some(deadline.saturating_sub(std.sys.Clock.now()))) { made = .Some(task.join_ok()) } else { std.tasks.Task.cancel(move task) }
+    }
+    done.close()
+    move made
+}

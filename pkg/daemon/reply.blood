@@ -11,6 +11,17 @@ fn Awaited.new<T: std.Portable>() -> Awaited<T> { Awaited<T> { queue: std.sync.C
 
 fn Reply.to<T: std.Portable>(answers: Awaited<T>) -> Reply<T> { Reply<T> { to: answers.queue.sink(), flag: answers.flag.share() } }
 
+/// Where an answer goes that nobody waits for.
+fn Reply.unheard<T: std.Portable>() -> Reply<T> {
+    let answers: Awaited<T> = Awaited.new()
+    let reply = Reply.to(answers)
+    let Awaited { queue, flag } = move answers
+    queue.close()
+    std.sync.Channel.release(move queue)
+    std.sync.Shared.release(move flag)
+    move reply
+}
+
 /// Awaited. False when nobody waits for it any more, and then nobody gets `value`.
 pub fn Reply.send<T: std.Portable>(move r: Reply<T>, move value: Result<T, core.Error>) -> bool {
     let Reply { to, flag } = move r
