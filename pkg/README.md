@@ -37,7 +37,7 @@ The first command writes the built web app into a folder, each asset named by a 
 ## Conventions
 
 - **Core's types are the wire types.** Use them as they are. If one lacks something, add it to `core` in a commit of its own, with a test.
-- **JSON is byte for byte what serde wrote.** Derive `std.Json` where the shape allows it. Where it does not, write a private `…Wire` struct and convert, as `core/job.blood` does.
+- **JSON is byte for byte what serde wrote.** Derive `std.Json` where the shape allows it. Where it does not, write a private `…Wire` struct and convert, as `core/job.blood` does. A type written by the thousand writes its members with `core.codec.member`, which copies nothing.
 - **The words of an enum live in its JSON**, once. `core.codec.word` and `core.codec.of_word` give them.
 - **Quote what a person typed with `core.text.quoted`**, which writes what Rust's `{:?}` writes.
 - **The outside world is a service** (`needs { … }`), so that tests give a fake one. Nothing reads the clock or the network in passing.
@@ -57,13 +57,15 @@ The first command writes the built web app into a folder, each asset named by a 
 - A `Vec` has no `unwrap`, `iter` or `extend_from_slice`: use comprehensions, `for`, `push_bytes`, `find_index`.
 - `Map` and `Set` hash without a seed. For keys that strangers choose, use `std.SecureMap`.
 - `Task.cancel` cancels the task's whole `scope`, siblings and the scope's own body included. Give a task that ends alone a scope of its own, and cancel last in it.
+- Text built one character at a time, and words copied out of a name, made the title rules slower than Rust. Find where a run ends and push or keep the slice: a `Vec<view str>` holds words without a copy, as `core.name.word_views` gives them.
+- A derived `std.Json` goes over a record twice when a member is flattened or has a default that is not a plain literal, `= .None` included. An `Option` member needs no default to be left out.
 - `blood build X` builds what `X` reaches, so it can pass while `blood check` refuses something else. Run both.
 
 Compare with the Rust version whenever the code has an answer that can be printed: feed both the same inputs, damaged ones too, and compare every line. The core was checked this way on 45,650 release names and 21,641 JSON documents.
 
 ## Known differences from 0.8.1
 
-- The core refuses or accepts a few damaged JSON documents that serde did not, all of them documents neither version writes: an enum given by its number, a struct given as an array, an error's `details` with no member, a search's `anime` given as null, a key's origin with extra members or as `{"config":null}`.
+- The core refuses or accepts a few damaged JSON documents that serde did not, all of them documents neither version writes: an enum given by its number, a struct given as an array, an error's `details` with no member, a download with a broken `finished_at` or `error` that its state does not use, a search's `anime` given as null, a key's origin with extra members or as `{"config":null}`.
 - A search sent with `"anime": false` comes back with that member. 0.8.1 left it out. No torrential client sends it, since both versions leave a false one out when they write a search themselves.
 - Unusual addresses read as `std.url` reads them. A `^` in a path is written `%5E`. A `\` straight after the port of a tracker that is not on the web is refused. A host name with capital letters outside ASCII gets another `xn--` name. A path with a part such as `b|` before `..` loses that part.
 - Search asks over HTTP/1.1, with a connection for each request under way, where 0.8.1 also spoke HTTP/2.

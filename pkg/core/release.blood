@@ -46,7 +46,7 @@ pub fn add_flag(mut flags: Vec<Flag>, flag: Flag) {
 
 pub fn has_flag(flags: Vec<Flag>, flag: Flag) -> bool { flags.find_index({ f => f == flag }).is_some() }
 
-/// A release as it goes on the wire: its fields, and the quality its name says, which a read leaves out.
+/// A release as it is read from the wire. The quality is left out, since the name says it.
 @derive(std.Json)
 struct ReleaseWire {
     id: ReleaseId
@@ -56,37 +56,50 @@ struct ReleaseWire {
     leechers: Option<u32>
     published: Option<i64>
     category: Option<Category>
-    @std.Json(raw) quality: str = "null"
     flags: Vec<Flag>
     sources: Vec<str>
     magnet: Option<str>
     torrent_url: Option<str>
     info_url: Option<str>
-    @std.Json(omit_empty: true) span: Option<Span> = .None
-    @std.Json(omit_empty: true) swarm: Option<Swarm> = .None
-    @std.Json(omit_empty: true) spoken: Option<Spoken> = .None
-    @std.Json(omit_empty: true) failed: Option<Skip> = .None
+    @std.Json(omit_empty: true) span: Option<Span>
+    @std.Json(omit_empty: true) swarm: Option<Swarm>
+    @std.Json(omit_empty: true) spoken: Option<Spoken>
+    @std.Json(omit_empty: true) failed: Option<Skip>
 }
 
 impl std.Json for Release {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        let w = ReleaseWire {
-            id: x.id, name: x.name.clone(), size: x.size, seeders: x.seeders, leechers: x.leechers, published: x.published,
-            category: x.category, quality: std.json.encode(x.quality()), flags: x.flags.clone(), sources: x.sources.clone(), magnet: x.magnet.clone(),
-            torrent_url: x.torrent_url.clone(), info_url: x.info_url.clone(), span: x.span, swarm: x.swarm, spoken: x.spoken.clone(),
-            failed: x.failed.clone(),
-        }
-        w.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, "{\"id\":")
+        x.id.to_json(mut out, mut at)
+        core.codec.member(mut out, mut at, "name", x.name)
+        core.codec.member(mut out, mut at, "size", x.size)
+        core.codec.member(mut out, mut at, "seeders", x.seeders)
+        core.codec.member(mut out, mut at, "leechers", x.leechers)
+        core.codec.member(mut out, mut at, "published", x.published)
+        core.codec.member(mut out, mut at, "category", x.category)
+        core.codec.member(mut out, mut at, "quality", x.quality())
+        core.codec.member(mut out, mut at, "flags", x.flags)
+        core.codec.member(mut out, mut at, "sources", x.sources)
+        core.codec.member(mut out, mut at, "magnet", x.magnet)
+        core.codec.member(mut out, mut at, "torrent_url", x.torrent_url)
+        core.codec.member(mut out, mut at, "info_url", x.info_url)
+        core.codec.known_member(mut out, mut at, "span", x.span)
+        core.codec.known_member(mut out, mut at, "swarm", x.swarm)
+        core.codec.known_member(mut out, mut at, "spoken", x.spoken)
+        core.codec.known_member(mut out, mut at, "failed", x.failed)
+        std.json.put(mut out, mut at, "}")
     }
     fn from_json(bytes: [u8], mut at: u64) -> Release fails { std.json.Bad } { Release.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Release fails { std.json.Bad } {
         let w = ReleaseWire.from_json_at(bytes, mut at, depth)?
+        let ReleaseWire {
+            id, name, size, seeders, leechers, published, category, flags: listed, sources, magnet, torrent_url, info_url, span, swarm,
+            spoken, failed,
+        } = move w
         let flags: Vec<Flag> = []
-        for f in w.flags { add_flag(mut flags, f) }
+        for f in listed { add_flag(mut flags, f) }
         Release {
-            id: w.id, name: w.name.clone(), size: w.size, seeders: w.seeders, leechers: w.leechers, published: w.published,
-            category: w.category, flags, sources: w.sources.clone(), magnet: w.magnet.clone(), torrent_url: w.torrent_url.clone(),
-            info_url: w.info_url.clone(), span: w.span, swarm: w.swarm, spoken: w.spoken.clone(), failed: w.failed.clone(),
+            id, name, size, seeders, leechers, published, category, flags, sources, magnet, torrent_url, info_url, span, swarm, spoken, failed,
         }
     }
     fn absent() -> Release fails { std.json.Bad } { fail core.codec.missing("a release") }

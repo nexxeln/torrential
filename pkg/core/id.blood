@@ -20,9 +20,10 @@ impl std.Show for TorrentId {
 }
 
 impl std.Json for TorrentId {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.hex()) }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { core.codec.put_hex(mut out, mut at, x.bytes) }
     fn from_json(bytes: [u8], mut at: u64) -> TorrentId fails { std.json.Bad } { TorrentId.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TorrentId fails { std.json.Bad } {
+        if core.codec.get_hex20(bytes, mut at) is .Some(id) { return TorrentId { bytes: id } }
         let start = std.json.skip_ws(bytes, at)
         match TorrentId.of_hex(std.json.get_str(bytes, mut at)?) { .Some(id) => id, .None => fail core.codec.bad(start, "a torrent ID", .Str) }
     }
@@ -77,30 +78,37 @@ struct InfoHashWire {
     @std.Json(omit_empty: true) v2: Option<str>
 }
 
+const WANTED: str = "a v1 or v2 infohash"
+
 impl std.Json for InfoHash {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        let wire = InfoHashWire {
-            v1: match x.v1() { .Some(b) => .Some(std.enc.hex_str(b)), .None => .None },
-            v2: match x.v2() { .Some(b) => .Some(std.enc.hex_str(b)), .None => .None },
+        std.json.put(mut out, mut at, "{")
+        if x.v1() is .Some(v1) {
+            std.json.put(mut out, mut at, "\"v1\":")
+            core.codec.put_hex(mut out, mut at, v1)
+            if x.v2().is_some() { std.json.put(mut out, mut at, ",") }
         }
-        wire.to_json(mut out, mut at)
+        if x.v2() is .Some(v2) {
+            std.json.put(mut out, mut at, "\"v2\":")
+            core.codec.put_hex(mut out, mut at, v2)
+        }
+        std.json.put(mut out, mut at, "}")
     }
     fn from_json(bytes: [u8], mut at: u64) -> InfoHash fails { std.json.Bad } { InfoHash.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> InfoHash fails { std.json.Bad } {
         let start = at
         let wire = InfoHashWire.from_json_at(bytes, mut at, depth)?
-        let bad = core.codec.bad(start, "a v1 or v2 infohash", .Str)
         let v1: Option<[u8; 20]> = match wire.v1 {
-            .Some(s) => match hex20(s) { .Some(b) => .Some(b), .None => fail bad },
+            .Some(s) => match hex20(s) { .Some(b) => .Some(b), .None => fail core.codec.bad(start, WANTED, .Str) },
             .None => .None,
         }
         let v2: Option<[u8; 32]> = match wire.v2 {
-            .Some(s) => match hex32(s) { .Some(b) => .Some(b), .None => fail bad },
+            .Some(s) => match hex32(s) { .Some(b) => .Some(b), .None => fail core.codec.bad(start, WANTED, .Str) },
             .None => .None,
         }
         match v1 {
             .Some(a) => match v2 { .Some(b) => .Hybrid { v1: a, v2: b }, .None => .V1(a) },
-            .None => match v2 { .Some(b) => .V2(b), .None => fail bad },
+            .None => match v2 { .Some(b) => .V2(b), .None => fail core.codec.bad(start, WANTED, .Str) },
         }
     }
     fn absent() -> InfoHash fails { std.json.Bad } { fail core.codec.missing("an infohash") }
@@ -128,6 +136,7 @@ impl std.Json for ReleaseId {
     fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
     fn from_json(bytes: [u8], mut at: u64) -> ReleaseId fails { std.json.Bad } { ReleaseId.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ReleaseId fails { std.json.Bad } {
+        if core.codec.get_hex20(bytes, mut at) is .Some(id) { return .Torrent(TorrentId { bytes: id }) }
         let start = std.json.skip_ws(bytes, at)
         match ReleaseId.of_text(std.json.get_str(bytes, mut at)?) { .Some(id) => id, .None => fail core.codec.bad(start, "a release ID", .Str) }
     }

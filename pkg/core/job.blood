@@ -24,7 +24,8 @@ pub struct Job {
     pub waiting_for: Option<str> = .None
 }
 
-/// A job as it goes on the wire, with the status's own members beside the job's.
+/// A job as it is read from the wire, with the status's own members beside the job's. They are not a flattened
+/// `StatusWire`, and the one default is a plain word, since the derived reader goes over any other record twice.
 @derive(std.Json)
 struct JobWire {
     id: TorrentId
@@ -32,33 +33,49 @@ struct JobWire {
     name: Option<str>
     dir: str
     path: Option<str>
-    @std.Json(flatten: true) status: StatusWire
+    state: str
+    @std.Json(omit_empty: true) finished_at: Option<i64>
+    @std.Json(omit_empty: true) error: Option<Error>
     progress: Progress
     selection: Selection
     added_at: i64
-    @std.Json(omit_empty: true) title: Option<TitleLink> = .None
-    place: Place = .Folder
-    @std.Json(omit_empty: true) waiting_for: Option<str> = .None
+    @std.Json(omit_empty: true) title: Option<TitleLink>
+    place: str = "folder"
+    @std.Json(omit_empty: true) waiting_for: Option<str>
 }
 
 impl std.Json for Job {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        let w = JobWire {
-            id: x.id, info_hash: x.info_hash, name: x.name.clone(), dir: x.dir.clone(), path: x.path.clone(), status: x.status.wire(),
-            progress: x.progress, selection: x.selection.clone(), added_at: x.added_at, title: x.title.clone(), place: x.place,
-            waiting_for: x.waiting_for.clone(),
+        std.json.put(mut out, mut at, "{\"id\":")
+        x.id.to_json(mut out, mut at)
+        core.codec.member(mut out, mut at, "info_hash", x.info_hash)
+        core.codec.member(mut out, mut at, "name", x.name)
+        core.codec.member(mut out, mut at, "dir", x.dir)
+        core.codec.member(mut out, mut at, "path", x.path)
+        core.codec.member(mut out, mut at, "state", x.status.name())
+        match x.status {
+            .Done { finished_at } => core.codec.member(mut out, mut at, "finished_at", finished_at),
+            .Error { error } => core.codec.member(mut out, mut at, "error", error),
+            _ => {}
         }
-        w.to_json(mut out, mut at)
+        core.codec.member(mut out, mut at, "progress", x.progress)
+        core.codec.member(mut out, mut at, "selection", x.selection)
+        core.codec.member(mut out, mut at, "added_at", x.added_at)
+        core.codec.known_member(mut out, mut at, "title", x.title)
+        core.codec.member(mut out, mut at, "place", x.place)
+        core.codec.known_member(mut out, mut at, "waiting_for", x.waiting_for)
+        std.json.put(mut out, mut at, "}")
     }
     fn from_json(bytes: [u8], mut at: u64) -> Job fails { std.json.Bad } { Job.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Job fails { std.json.Bad } {
         let start = at
         let w = JobWire.from_json_at(bytes, mut at, depth)?
-        let status = match w.status.read() { .Some(s) => s, .None => fail core.codec.bad(start, "a download's state", .Str) }
-        Job {
-            id: w.id, info_hash: w.info_hash, name: w.name.clone(), dir: w.dir.clone(), path: w.path.clone(), status, progress: w.progress,
-            selection: w.selection.clone(), added_at: w.added_at, title: w.title.clone(), place: w.place, waiting_for: w.waiting_for.clone(),
-        }
+        let JobWire {
+            id, info_hash, name, dir, path, state, finished_at, error, progress, selection, added_at, title, place, waiting_for,
+        } = move w
+        let status = match (StatusWire { state, finished_at, error }).read() { .Some(s) => s, .None => fail core.codec.bad(start, "a download's state", .Str) }
+        let home: Place = match place { "folder" => .Folder, "plays" => .Plays, _ => fail core.codec.bad(start, "Place", .Str) }
+        Job { id, info_hash, name, dir, path, status, progress, selection, added_at, title, place: home, waiting_for }
     }
     fn absent() -> Job fails { std.json.Bad } { fail core.codec.missing("a download") }
 }
@@ -221,7 +238,14 @@ pub fn PieceMap.of_text(s: str) -> Option<PieceMap> {
 impl std.Show for PieceMap { fn show(x: Self, mut s: str) { std.text.push(mut s, x.text()) } }
 
 impl std.Json for PieceMap {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "\"")
+        for s in x.slices {
+            if at < out.len { out[at] = s.symbol() }
+            at += 1
+        }
+        std.json.put(mut out, mut at, "\"")
+    }
     fn from_json(bytes: [u8], mut at: u64) -> PieceMap fails { std.json.Bad } { PieceMap.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PieceMap fails { std.json.Bad } {
         let start = std.json.skip_ws(bytes, at)
@@ -241,20 +265,29 @@ pub enum Selection {
 @derive(std.Json)
 struct SelectionWire {
     kind: str
-    @std.Json(omit_empty: true) value: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) value: Option<Vec<str>>
 }
 
 impl std.Json for Selection {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        let w = match x { .All => SelectionWire { kind: "all" }, .Patterns(p) => SelectionWire { kind: "patterns", value: .Some(p.clone()) } }
-        w.to_json(mut out, mut at)
+        match x {
+            .All => std.json.put(mut out, mut at, "{\"kind\":\"all\"}"),
+            .Patterns(p) => {
+                std.json.put(mut out, mut at, "{\"kind\":\"patterns\"")
+                core.codec.member(mut out, mut at, "value", p)
+                std.json.put(mut out, mut at, "}")
+            }
+        }
     }
     fn from_json(bytes: [u8], mut at: u64) -> Selection fails { std.json.Bad } { Selection.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Selection fails { std.json.Bad } {
         let start = at
         let w = SelectionWire.from_json_at(bytes, mut at, depth)?
         if w.kind == "all" { return .All }
-        if w.kind == "patterns" { if w.value is .Some(p) { return .Patterns(p.clone()) } }
+        if w.kind == "patterns" {
+            let SelectionWire { value, .. } = move w
+            if move value is .Some(p) { return .Patterns(move p) }
+        }
         fail core.codec.bad(start, "a selection of files", .Str)
     }
     fn absent() -> Selection fails { std.json.Bad } { fail core.codec.missing("a selection of files") }
