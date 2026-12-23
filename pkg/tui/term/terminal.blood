@@ -11,6 +11,8 @@ pub struct Tty {
     held: i32 = 1
     /// What `Bell.ring` ends this terminal's wait with.
     pub bell: u64 = 0
+    /// What the console on Windows had switched on: for its input in the upper half, and for its output in the lower.
+    was: u64 = 0
 }
 
 /// Why a wait ended. None of these: its time ran out, or the bell rang.
@@ -43,26 +45,32 @@ pub service Terminal {
 pub shareable extern service Bell {
     @target(os: "linux", os: "macos")
     fn ring(bell: u64) -> i32 = "blood_term_wake";
+    @target(os: "windows")
+    fn SetEvent(bell: u64) -> i32 = "SetEvent";
 }
 
 /// Rings the bell a `Tty` names.
 pub fn ring(bell: u64) needs { Bell } {
+    if std.os.target() is .Windows { let _ = Bell.SetEvent(bell); return }
     // Never runs. It names the runtime's half of the bell, which is otherwise left out of a program that opens
     // no terminal, as a test is.
     if false { let _ = std.os.TermWakeHandle.inert() }
-    let _ = Bell.ring(bell)
+    if !(std.os.target() is .Windows) { let _ = Bell.ring(bell) }
 }
 
-pub layer Terminal.Live: Terminal needs { std.os.Libc, std.sys.Process } {
-    fn enter() -> Tty fails { std.os.Errno } { provide { Bridge } { enter_live()? } }
+pub layer Terminal.Live: Terminal needs { std.os.Libc, std.sys.Clock, std.sys.Process, Console } {
+    fn enter() -> Tty fails { std.os.Errno } { if std.os.target() is .Windows { enter_console()? } else { provide { Bridge } { enter_live()? } } }
     fn size(tty: Tty) -> (u16, u16) fails { std.os.Errno } {
+        if std.os.target() is .Windows { return console_size()? }
         let size = std.os.term_winsize(tty.held)?
         (size.cols, size.rows)
     }
-    fn wait(tty: Tty, keys: bool, timeout: Option<u64>) -> Woke fails { std.os.Errno } { provide { Bridge } { wait_live(tty, keys, timeout)? } }
-    fn read(tty: Tty, mut into: [u8]) -> u64 { provide { Bridge } { read_live(tty, mut into) } }
-    fn write(tty: Tty, bytes: [u8]) fails { std.os.Errno } { provide { Bridge } { write_live(tty, bytes)? } }
-    fn leave(tty: Tty) fails { std.os.Errno } { provide { Bridge } { leave_live(tty)? } }
+    fn wait(tty: Tty, keys: bool, timeout: Option<u64>) -> Woke fails { std.os.Errno } {
+        if std.os.target() is .Windows { wait_console(tty, keys, timeout)? } else { provide { Bridge } { wait_live(tty, keys, timeout)? } }
+    }
+    fn read(tty: Tty, mut into: [u8]) -> u64 { if std.os.target() is .Windows { read_console(mut into) } else { provide { Bridge } { read_live(tty, mut into) } } }
+    fn write(tty: Tty, bytes: [u8]) fails { std.os.Errno } { if std.os.target() is .Windows { write_console(bytes)? } else { provide { Bridge } { write_live(tty, bytes)? } } }
+    fn leave(tty: Tty) fails { std.os.Errno } { if std.os.target() is .Windows { leave_console(tty)? } else { provide { Bridge } { leave_live(tty)? } } }
     fn copy(text: str) -> bool { std.os.macos() && pbcopy(text) }
 }
 
