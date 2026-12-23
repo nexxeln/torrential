@@ -305,6 +305,8 @@ fn Sender.loopback_allowed(s: Sender, port: u16) -> bool {
     }
 }
 
+fn Sender.asks_loopback(s: Sender) -> bool { match s.host { .Some(host) => names_loopback(split_host(host).0), .None => true } }
+
 fn names_loopback(host: str) -> bool { host == "127.0.0.1" || host == "localhost" || host == "::1" }
 
 /// For a request from the network, true when it names this machine by the address it connected to, its .local name or its tailnet

@@ -143,3 +143,50 @@ test "a damaged state file is described in the words of 0.8.1" {
         }
     }
 }
+
+/// What `tailscale status --json` prints on a machine named box.
+const TAILSCALE: str = r#"{"BackendState":"Running","Self":{"DNSName":"box.tail1234.ts.net.","TailscaleIPs":["100.101.102.103"]}}"#
+
+/// The status line the engine at `ip` answers a paired device that asks for `/api/jobs` by the name `host`.
+fn asked_by_name(ip: std.sys.Ipv4Addr, port: u16, host: str, token: str) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let came: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), .None)
+    if move came is .Some(fd) {
+        std.sys.Net.send(fd, std.bytes.of_str("GET /api/jobs HTTP/1.1\r\nHost: $host:$port\r\nCookie: torrential_device=$token\r\nConnection: close\r\n\r\n")) ?? ()
+        while (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) > 0 {}
+        std.sys.Net.close(move fd) ?? ()
+    }
+    lines(std.text.from_utf8_lossy(got.view_of()))[0].clone()
+}
+
+test "an engine starts without waiting for a slow tailscale, and judges who asks by name once it has answered" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, host.Calls } {
+        if !asked_for() { return }
+        let server = a_server()?
+        defer (move server).close()
+        let laptop = a_laptop()?
+        defer (move laptop).close()
+        let lan = pair(server, laptop).0
+        let token = at(read_json(text_at(laptop.path("th/state/remotes.json")))?, "paired.0.token")
+        let (ip, port) = core.text.split_once(core.text.after(lan, "http://") ?? "", ":") ?? ("", "")
+        let to = std.sys.Ipv4Addr.parse(ip)?
+        let port = (core.text.parse_u32(port) ?? 0).to_u16()
+
+        assert server.say("engine stop")?.code == 0
+        let said = server.path("tailscale-said")
+        let bin = server.stub("tailscale", "sleep 2\n: > '$said'\necho '$TAILSCALE'")?
+        server.set("PATH", "$bin:${std.sys.Env.var("PATH") ?? ""}")
+        assert server.say("status")?.code == 0
+        // This machine is answered at once.
+        assert !there(said)
+        let (friend, stranger, address) = scope {
+            let friend = fork { asked_by_name(to, port, "box.tail1234.ts.net", token) }
+            let stranger = fork { asked_by_name(to, port, "rebound.example", token) }
+            let address = fork { asked_by_name(to, port, ip, token) }
+            (friend.join_ok(), stranger.join_ok(), address.join_ok())
+        }
+        assert there(said)
+        assert (friend, stranger, address) == ("HTTP/1.1 200 OK\r", "HTTP/1.1 403 Forbidden\r", "HTTP/1.1 200 OK\r")
+        assert at(server.doc("devices add"), "offer.tailnet_address") == "http://box.tail1234.ts.net:$port"
+    }
+}

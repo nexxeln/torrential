@@ -108,6 +108,8 @@ struct Plan {
     paths: Paths
     /// The database, checked and migrated.
     db: Db
+    /// The downloads in it, for the owner to take, if they were read while it was checked.
+    read: std.sync.Mutex<Option<Vec<JobEntry>>>
     settings: daemon.config.Config
     /// The login service starts the engine again after a switch.
     service: bool
@@ -121,6 +123,11 @@ struct Plan {
     lock: i32
 }
 
+fn Plan.close(move p: Plan) {
+    let Plan { read, .. } = p
+    let _ = std.sync.Mutex.into_inner(move read)
+}
+
 /// Runs the engine of the home it owns, and answers the exit status.
 fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: bool, http_port: Option<u16>, lock: i32) -> u8 needs { Running } fails { core.Error } {
     persist("remove ${paths.startup_error()}", try daemon.files.remove(paths.startup_error()))
@@ -132,9 +139,16 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
         .Err(e) => daemon.log.say("cannot add a login service: ${e.message}"),
     }
     let made_up = env.fake_engine()
+    // Before any task starts, or the signal would end the process instead.
+    let signals = match (try daemon.process.watch()) { .Ok(w) => w, .Err(e) => fail core.Error.internal("cannot watch for signals: ${daemon.files.why(e)}") }
+    defer std.sys.Signals.close(move signals) catch { _ => {} }
     let fresh = !(std.sys.Fs.exists(paths.database()) ?? false)
-    let db = Db.connect(paths.database())?
-    db.empty_log()?
+    let (opened, roots): (Result<(Db, Option<Vec<JobEntry>>), core.Error>, Result<tls.TrustStore, core.Error>) = scope {
+        let reading = fork { try roots() }
+        let opened = if made_up { provide { MadeUp } { try open_state(paths.database()) } } else { try open_state(paths.database()) }
+        (opened, std.tasks.Task.join_ok(move reading))
+    }
+    let (db, read) = opened?
     let downloads = settings.downloads_dir(paths)
     if made_up && fresh {
         let store = Store.open(db)?
@@ -148,14 +162,12 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     let ports: Vec<u16> = match last { .Some(port) => [port], .None => [] }
     ports.push(http_port ?? env.http_port() ?? daemon.wire.PORT)
     let plan = Plan {
-        env: env.clone(), paths: paths.clone(), db, settings: settings.clone(), service, ports, last, config: owner_config(env, paths, settings, downloads),
+        env: env.clone(), paths: paths.clone(), db, read: std.sync.Mutex.new<Option<Vec<JobEntry>>>(read), settings: settings.clone(), service, ports, last, config: owner_config(env, paths, settings, downloads),
         find: match env.ssdp()? { .Some(to) => .At { to }, .None => .Multicast }, proxies: fetch.Proxies.from_env(), lock,
     }
-    // Before any task starts, or the signal would end the process instead.
-    let signals = match (try daemon.process.watch()) { .Ok(w) => w, .Err(e) => fail core.Error.internal("cannot watch for signals: ${daemon.files.why(e)}") }
-    defer std.sys.Signals.close(move signals) catch { _ => {} }
+    defer plan.close()
     let pause = env.pause(daemon.hooks.TRASH_PAUSE)
-    provide { Disk.Real(plain_names(env), pause, made_up || env.roomy_disk()), search.Web.Live(roots()?, plan.proxies) } {
+    provide { Disk.Real(plain_names(env), pause, made_up || env.roomy_disk()), search.Web.Live(roots?, plan.proxies) } {
         // The catalog of the fake engine is made up too, unless a test asks for the real one.
         if made_up && !env.live(daemon.hooks.CATALOG) { provide { daemon.fake.Films(true) } { with_titles(plan, signals, made_up)? } } else {
             let titles: std.sync.Shared<search.Catalog> = std.sync.Shared.new(search.Catalog.new(search.CatalogConfig { cache_dir: .Some(daemon.files.join(paths.cache, "catalog")), ..settings.catalog.clone() })?)
@@ -280,15 +292,14 @@ layer MadeUp: Torrents { fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error 
 /// Runs every part of the engine until it is asked to stop. `torrents` downloads and answers the orders in the hub until those
 /// end.
 fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub, std.sync.Channel<()>| -> () from {}) -> u8 needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
-    let db = plan.db.clone()
-    let store = Store.open(db)?
-    let kept: Result<Vec<(core.Release, Option<search.SavedLink>)>, core.Error> = try store.results(daemon.log.now())
-    store.close()
-    Finder.restore([search.Remembered { release: r.0.clone(), saved: r.1.clone() } for r in kept?])
     let hub: std.sync.Shared<Hub> = std.sync.Shared.new(Hub.new())
     let ended: Result<u8, core.Error> = try {
-        let conns = Connections.new(db)?
+        let conns = Connections.new(plan.db)?
         defer conns.close()
+        let store = Store.on(conns.open(), plan.db)
+        let kept: Result<Vec<(core.Release, Option<search.SavedLink>)>, core.Error> = try store.results(daemon.log.now())
+        store.close()
+        Finder.restore([search.Remembered { release: r.0.clone(), saved: r.1.clone() } for r in kept?])
         engine_on(plan, signals, conns, hub, torrents)?
     }
     std.sync.Shared.release_with(move hub, { move h => h.close() })
@@ -371,6 +382,8 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
         // One that cannot start ends the process before anyone hears of it.
         let _: Option<()> = try up.recv()
         let web = fork { serve_first(ctx, doors) }
+        let naming = fork { ctx.devices.learn_names() }
+        defer naming.cancel()
         let minding = fork { mind(ctx, plan.env, told) }
         defer minding.cancel()
         let updating = fork {
@@ -427,7 +440,8 @@ fn owning(hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std
     let made: Result<Owner, core.Error> = try {
         let conns = match move lent.try_recv() { .Ok(c) => move c, .Err(_) => fail core.Error.internal("the owner has no database") }
         defer conns.close()
-        Owner.new(hub.share(), conns, Reach.new(asks, answers, [plan.config.plays.root.clone()]), plan.config)?
+        let read: Option<Vec<JobEntry>> = plan.read.with { mut r => std.mem.replace<Option<Vec<JobEntry>>>(mut r, .None) }
+        Owner.with(hub.share(), conns, Reach.new(asks, answers, [plan.config.plays.root.clone()]), plan.config, move read)?
     }
     let ended: Ended = match move made {
         .Ok(o) => {

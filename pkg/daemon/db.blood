@@ -25,9 +25,26 @@ pub struct Db { pub path: str }
 pub fn Db.connect(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { connect_with(path, migrations())? }
 
 fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    bsqlite.Database.close(checked(path, steps)?)
+    Db { path: path.clone() }
+}
+
+/// Empties the write-ahead log. SQLite does so when the last connection closes, and bsqlite does not: each connection that opens
+/// beside a log holds a buffer for it.
+const EMPTY_LOG: str = "PRAGMA wal_checkpoint(TRUNCATE)"
+
+/// Whether the database of `conn` has this version's schema, so that it can be read before `checked` is done with it.
+fn Db.current(conn: Conn) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let link = conn.take()?
+    defer conn.give(move link)
+    first_value(mut link.conn, "PRAGMA user_version")?.as_i64() == .Some(migrations().len().to_i64())
+}
+
+/// A connection to the database at `path`, once it is known to be whole and has this version's schema.
+fn checked(path: str, steps: Vec<str>) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let existed = std.sys.Fs.exists(path) ?? false
     let conn = match (try unlocked(path, false)) { .Ok(conn) => move conn, .Err(e) => fail if e is .Busy { sql_error(path, e) } else { corrupt(path, sqlite_text(e)) } }
-    defer bsqlite.Database.close(move conn)
+    errdefer bsqlite.Database.close(move conn)
     let mode = first_text(path, mut conn, "PRAGMA journal_mode = WAL")?
     if core.text.ascii_lower(mode) != "wal" {
         fail corrupt(path, "SQLite could not switch to WAL mode and is in $mode mode")
@@ -35,7 +52,7 @@ fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs, std.sys.Cl
     configure(path, mut conn)?
     if existed { check_rules(path, mut conn)? }
     migrate(path, mut conn, steps)?
-    Db { path: path.clone() }
+    move conn
 }
 
 /// The CHECK rules of each table.
@@ -105,14 +122,6 @@ pub fn Db.open(db: Db) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } f
     errdefer bsqlite.Database.close(move conn)
     configure(db.path, mut conn)?
     move conn
-}
-
-/// Empties the write-ahead log the last engine left. SQLite does so when the last connection closes, and bsqlite does not: each
-/// connection that opens beside a log holds a buffer for it.
-pub fn Db.empty_log(db: Db) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let conn = db.open()?
-    let _ = try first_value(mut conn, "PRAGMA wal_checkpoint(TRUNCATE)")
-    bsqlite.Database.close(move conn)
 }
 
 /// A connection to the engine's database. More than one part of the engine may hold it, and one uses it at a time: whoever does

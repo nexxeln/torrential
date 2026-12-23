@@ -112,6 +112,11 @@ fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_00
 
 /// Opens the owner of the downloads on record in `db`. It hands the parts it was given back when it cannot.
 pub fn Owner.new(move hub: std.sync.Shared<Hub>, db: Connections, move reach: Reach, config: OwnerConfig) -> Owner needs { host.FolderCalls, Owning } fails { core.Error } {
+    Owner.with(move hub, db, move reach, config, .None)?
+}
+
+/// The same, for downloads that may have been read already.
+fn Owner.with(move hub: std.sync.Shared<Hub>, db: Connections, move reach: Reach, config: OwnerConfig, move read: Option<Vec<JobEntry>>) -> Owner needs { host.FolderCalls, Owning } fails { core.Error } {
     let o = match (try open_records(db, config)) {
         .Ok(parts) => Owner.of(move hub, move parts, move reach, config.clone()),
         .Err(e) => {
@@ -120,7 +125,7 @@ pub fn Owner.new(move hub: std.sync.Shared<Hub>, db: Connections, move reach: Re
             fail e
         },
     }
-    match (try o.load()) { .Ok(_) => {}, .Err(e) => { o.close(); fail e } }
+    match (try o.load(move read)) { .Ok(_) => {}, .Err(e) => { o.close(); fail e } }
     // A download in a folder that has not answered yet starts once it does.
     let folders: Vec<str> = [job.record.dir.clone() for job in o.jobs]
     o.reach.wait(folders, FOLDERS_AT_START)
@@ -153,19 +158,27 @@ fn open_records(db: Connections, config: OwnerConfig) -> Records needs { host.Fo
     }
 }
 
-fn Owner.load(mut o: Owner) needs { Owning } fails { core.Error } {
-    for stored in o.store.jobs()? {
-        let metainfo: Option<Metainfo> = match stored.metainfo {
-            .Some(bytes) => match (try Torrents.read(bytes.clone())) {
-                .Ok(m) => .Some(m.slim()),
-                .Err(e) => fail core.Error.new(.StateCorrupt, "the stored file list of ${stored.record.id.hex()} does not parse: ${e.message}"),
-            },
-            .None => .None,
-        }
-        o.enter(JobEntry.new(stored.record.clone(), metainfo, .Absent))
-    }
+fn Owner.load(mut o: Owner, move read: Option<Vec<JobEntry>>) needs { Owning } fails { core.Error } {
+    o.jobs = match move read { .Some(jobs) => jobs, .None => in_order([entry_of(stored)? for stored in o.store.jobs()?]) }
     o.tombstones = o.store.tombstones(daemon.log.now())?
     o.saved = [card.id.clone() for card in o.shelf.saved()?]
+}
+
+/// A download on record, as the engine starts with it.
+fn entry_of(stored: StoredJob) -> JobEntry needs { Torrents } fails { core.Error } {
+    let metainfo: Option<Metainfo> = match stored.metainfo {
+        .Some(bytes) => match (try Torrents.read(bytes.clone())) {
+            .Ok(m) => .Some(m.slim()),
+            .Err(e) => fail core.Error.new(.StateCorrupt, "the stored file list of ${stored.record.id.hex()} does not parse: ${e.message}"),
+        },
+        .None => .None,
+    }
+    JobEntry.new(stored.record.clone(), metainfo, .Absent)
+}
+
+fn in_order(move jobs: Vec<JobEntry>) -> Vec<JobEntry> {
+    jobs.sort_by { a, b => a.record.id.cmp(b.record.id) }
+    jobs
 }
 
 /// Ends the owner. Whoever still waits for it hears that the engine stops.
@@ -191,8 +204,18 @@ fn Owner.order(o: Owner, order: Order) { o.hub.with { h => h.order(order) } }
 
 /// The position of `id` in the list.
 fn Owner.at(o: Owner, id: core.TorrentId) -> Option<u64> {
-    for i in 0..o.jobs.len() { if o.jobs[i].record.id == id { return .Some(i) } }
-    .None
+    let place = o.place(id)
+    if place < o.jobs.len() && o.jobs[place].record.id == id { .Some(place) } else { .None }
+}
+
+/// Where `id` is in the list, or would be: after every ID before it.
+fn Owner.place(o: Owner, id: core.TorrentId) -> u64 {
+    let (low, high) = (0u64, o.jobs.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if o.jobs[middle].record.id.cmp(id) == .Less { low = middle + 1 } else { high = middle }
+    }
+    low
 }
 
 /// The position of `id`, which is on the list.
@@ -202,14 +225,7 @@ fn Owner.has(o: Owner, id: core.TorrentId) -> bool { o.at(id).is_some() }
 
 fn Owner.ids(o: Owner) -> Vec<core.TorrentId> { [job.record.id for job in o.jobs] }
 
-fn Owner.enter(mut o: Owner, job: JobEntry) {
-    let (low, high) = (0u64, o.jobs.len())
-    while low < high {
-        let middle = (low + high) / 2
-        if o.jobs[middle].record.id.cmp(job.record.id) == .Less { low = middle + 1 } else { high = middle }
-    }
-    let _ = try o.jobs.insert(low, job.clone())
-}
+fn Owner.enter(mut o: Owner, job: JobEntry) { let _ = try o.jobs.insert(o.place(job.record.id), job.clone()) }
 
 /// Has the engine take `id` out, which is draining until it has.
 fn Owner.take_out(mut o: Owner, id: core.TorrentId) {

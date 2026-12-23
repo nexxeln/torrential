@@ -1,0 +1,53 @@
+/// The first look at the engine's database, before the engine does anything with it.
+namespace daemon
+
+/// How many tasks read what the downloads have on record.
+const READERS: u64 = 3
+
+/// Opens the database at `path` as `Db.connect` does, and empties the write-ahead log the last engine left. The downloads in it are
+/// read while it is checked, and the answer has them unless something kept them from being read. Who loads them again then says what.
+fn open_state(path: str) -> (Db, Option<Vec<JobEntry>>) needs { Torrents, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { core.Error } {
+    // Opened before the check opens its own, since two that open at once keep each other waiting. SQLite makes the file as it opens
+    // it, and a new one has nothing to read.
+    let lent: std.sync.Channel<Conn> = std.sync.Channel.new(1)
+    defer lent.close_drain({ move c => c.close() })
+    if std.sys.Fs.exists(path) ?? false {
+        let own: Option<Conn> = try Conn.own(Db { path: path.clone() })
+        match move own { .Some(own) => match move hand(lent, move own) { .Some(back) => back.close(), .None => {} }, .None => {} }
+    }
+    let (conn, jobs): (Result<bsqlite.Database, core.Error>, Option<Vec<JobEntry>>) = scope {
+        let reading = fork { read_early(path, lent) }
+        let conn = try checked(path, migrations())
+        (move conn, std.tasks.Task.join_ok(move reading))
+    }
+    let conn = match move conn { .Ok(conn) => move conn, .Err(e) => fail e }
+    // Nothing else reads the database now, or the log could not be emptied.
+    let _ = try first_value(mut conn, EMPTY_LOG)
+    bsqlite.Database.close(move conn)
+    (Db { path: path.clone() }, jobs)
+}
+
+/// The downloads in the database at `path`, which may still turn out to be damaged. It closes the connection in `lent`, if there is
+/// one.
+fn read_early(path: str, lent: std.sync.Channel<Conn>) -> Option<Vec<JobEntry>> needs { Torrents, std.sys.Fs, std.tasks.Tasks } {
+    let conn = match move lent.try_recv() { .Ok(conn) => move conn, .Err(_) => return .None }
+    defer conn.close()
+    let read: Result<Option<Vec<JobEntry>>, core.Error> = try { if (try Db.current(conn)) == Result.Ok(true) { .Some(entries(path, rows(path, conn, JOBS, [])?)?) } else { .None } }
+    match read { .Ok(jobs) => jobs, .Err(_) => .None }
+}
+
+/// The downloads in `rows`, in the order of their IDs.
+fn entries(path: str, rows: Vec<Row>) -> Vec<JobEntry> needs { Torrents, std.tasks.Tasks } fails { core.Error } {
+    let each = rows.len() / READERS + 1
+    let jobs: Vec<JobEntry> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<Result<Vec<JobEntry>, core.Error>, std.tasks.NoError>> = []
+        for first in 0..READERS {
+            tasks.push(fork { try { [entry_of(read_job(path, rows[i])?)? for i in std.num.min<u64>(first * each, rows.len())..std.num.min<u64>((first + 1) * each, rows.len())] } })
+        }
+        let read: Vec<Result<Vec<JobEntry>, core.Error>> = []
+        for t in move tasks { read.push(std.tasks.Task.join_ok(move t)) }
+        for part in move read { match move part { .Ok(some) => for job in move some { jobs.push(move job) }, .Err(e) => fail e } }
+    }
+    in_order(jobs)
+}

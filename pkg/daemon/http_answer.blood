@@ -69,6 +69,8 @@ fn Connection.until_by(c: Connection) -> Pause needs { std.sys.Clock } { if std.
 fn Connection.admit(mut c: Connection, ctx: daemon.Ctx, request: Request) -> bool needs { Serving } fails { Gone } {
     c.peer = c.accepted.of_request(request, ctx.devices.addressing())
     let peer = c.peer
+    // What a request over loopback may do depends on those names only when it asks by one.
+    if peer is .Network { .. } || !request.from.asks_loopback() { ctx.devices.learn_names() }
     // No token from an address that offered too many that opened nothing is checked.
     if (request.cookie.is_some() || request.bearer.is_some()) && ctx.devices.spent(peer.ip(), daemon.log.now()) {
         let _ = c.empty(ctx, "429 Too Many Requests", "Retry-After: 60\r\n", false)?

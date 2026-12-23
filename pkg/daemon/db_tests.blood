@@ -128,7 +128,7 @@ test "a database with a row its rules forbid is refused, as SQLite's quick_check
         let _ = Db.connect(path)?
         let _ = run(path, "INSERT INTO library (title, kind, name, saved_at) VALUES ('tt1', 'film', 'A', 1)")?
         let _ = Db.connect(path)?
-        (Db { path: path.clone() }).empty_log()?
+        let _ = run(path, EMPTY_LOG)?
         let bytes = std.sys.Fs.read(path)?
         let row: [u8] = "tt1film"
         let at: u64 = 0

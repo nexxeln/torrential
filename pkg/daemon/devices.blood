@@ -140,8 +140,10 @@ struct State {
     tries: Tries
     /// Tokens that opened nothing, by address.
     misses: Tries
-    names: daemon.names.Names
-    tailnet: Option<daemon.names.Tailnet>
+    names: daemon.names.Names = daemon.names.Names {}
+    tailnet: Option<daemon.names.Tailnet> = .None
+    /// Whether `names` and `tailnet` have been read.
+    named: bool = false
     /// Why the engine's last try to listen on the home network failed, or None after one that worked.
     refused: Option<str> = .None
     exposure: daemon.Exposure
@@ -242,6 +244,8 @@ pub struct Devices {
     conn: std.sync.Mutex<daemon.Conn>
     db: daemon.Db
     state: std.sync.Mutex<State>
+    /// Held by who reads this machine's names.
+    naming: std.sync.Mutex<()>
     /// Rings when the engine should listen elsewhere, when a device or a grant is gone, and when a code opens.
     bell: daemon.Bell
     /// The token this user's torrential sends, new each time the engine starts.
@@ -250,24 +254,50 @@ pub struct Devices {
 
 /// The same, on a connection of their own.
 pub fn Devices.open(db: daemon.Db, exposure: daemon.Exposure) -> Devices
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } { Devices.on(daemon.Conn.own(db)?, db, exposure)? }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } {
+    let d = Devices.on(daemon.Conn.own(db)?, db, exposure)?
+    d.learn_names()
+    d
+}
 
-/// The devices paired before, on the connection `conn` to `db`, reached as `exposure` says.
+/// The devices paired before, on the connection `conn` to `db`, reached as `exposure` says. It has yet to learn this machine's names.
 pub fn Devices.on(move conn: daemon.Conn, db: daemon.Db, exposure: daemon.Exposure) -> Devices
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } {
     errdefer conn.close()
     let local = Token.new()?
     let state = State {
         paired: [], grants: std.Map.new<Key, Grant>(), tries: Tries { by: counts()? }, misses: Tries { by: counts()? },
-        names: daemon.names.Names.read(), tailnet: daemon.names.Tailnet.read(), exposure: exposure.clone(),
+        exposure: exposure.clone(),
     }
     state.paired = load(db, conn)?
     state.told = state.reach(std.sys.Clock.now())
-    Devices { conn: std.sync.Mutex.new<daemon.Conn>(move conn), db: db.clone(), state: std.sync.Mutex.new<State>(state), bell: daemon.Bell.new(), local }
+    Devices { conn: std.sync.Mutex.new<daemon.Conn>(move conn), db: db.clone(), state: std.sync.Mutex.new<State>(state), naming: std.sync.Mutex.new<()>(()), bell: daemon.Bell.new(), local }
+}
+
+/// Reads this machine's names, unless that is done. The engine starts without them, since `tailscale` can take its time, and who
+/// needs them before they are there waits here.
+pub fn Devices.learn_names(d: Devices) needs { std.sys.Process, host.NetworkCalls } {
+    if d.named() { return }
+    d.naming.with { mut _one =>
+        if !d.named() {
+            let names = daemon.names.Names.read()
+            let tailnet = daemon.names.Tailnet.read()
+            d.state.with { mut s => if !s.named { s.name(names, tailnet) } }
+        }
+    }
+}
+
+fn Devices.named(d: Devices) -> bool { d.state.with { mut s => s.named } }
+
+fn State.name(mut s: State, names: daemon.names.Names, tailnet: Option<daemon.names.Tailnet>) {
+    s.names = names.clone()
+    s.tailnet = tailnet.clone()
+    s.named = true
 }
 
 pub fn Devices.close(move d: Devices) needs { std.sys.Fs } {
-    let Devices { conn, state, bell, .. } = d
+    let Devices { conn, state, naming, bell, .. } = d
+    std.sync.Mutex.into_inner(move naming)
     daemon.Conn.close(std.sync.Mutex.into_inner(move conn))
     let _ = std.sync.Mutex.into_inner(move state)
     bell.close()
@@ -372,8 +402,7 @@ pub fn Devices.add(d: Devices, port: u16, now: i64) -> core.DeviceList
     let code = draw_code()?
     let list = d.state.with { mut s =>
         let at = std.sys.Clock.now()
-        s.names = names.clone()
-        s.tailnet = tailnet.clone()
+        s.name(names, tailnet)
         s.offer = .Some(Offer { code: code.clone(), expires_at: now + OFFER.to_i64(), deadline: at + OFFER * SECOND })
         let _ = s.publish(at)
         s.list(port, at)

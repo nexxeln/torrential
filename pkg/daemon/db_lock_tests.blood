@@ -143,15 +143,14 @@ fn leaves_a_log(db: Db, id: core.TorrentId) needs { std.sys.Fs, std.sys.Clock } 
 }
 
 test "a new engine empties the log the last one left" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
         let dir = std.r#test.TempDir.with_prefix("log")?
         defer dir.close()?
         let path = "${dir.path()}/state.db"
         let id = core.TorrentId.of_hex("aa".repeat(20)) ?? fail std.NotFound {}
         leaves_a_log(Db.connect(path)?, id)?
         expect(log_len(path) > 0)
-        let db = Db.connect(path)?
-        db.empty_log()?
+        let (db, _) = open_state(path)?
         expect(log_len(path) == 0)
         let again = Store.open(db)?
         defer again.close()

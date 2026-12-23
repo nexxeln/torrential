@@ -58,7 +58,10 @@ pub fn rows(path: str, conn: Conn, sql: str, params: [bsqlite.OwnedVal]) -> Vec<
     let set = match (try conn.query(sql, params)) { .Ok(set) => move set, .Err(e) => fail sql_error(path, e) }
     let bsqlite.RowSet { columns: _, rows, outcome: _ } = move set
     let out: Vec<Row> = []
-    for row in move rows { out.push(Row { vals: row.vals.clone() }) }
+    for row in move rows {
+        let bsqlite.OutRow { vals, .. } = move row
+        out.push(Row { vals: move vals })
+    }
     out
 }
 
@@ -72,14 +75,11 @@ fn put(mut tx: Link, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } 
 const JOBS: str = "SELECT j.id, j.info_hash, j.name, j.dir, j.selection, j.max_size, j.magnet, j.intent, j.finished_at, j.error, j.added_at, j.verified, j.piece_map, j.files_verified, m.bytes, j.max_size_from_setup, t.title, t.span, t.release, t.played, p.watched_at, p.by_hand, p.device, p.inode FROM jobs j LEFT JOIN metainfo m ON m.id = j.id LEFT JOIN job_titles t ON t.job = j.id LEFT JOIN plays p ON p.job = j.id ORDER BY j.added_at"
 
 pub fn Store.jobs(mut s: Store) -> Vec<StoredJob> needs { std.sys.Fs } fails { core.Error } {
-    let jobs: Vec<StoredJob> = []
-    for row in rows(s.path, s.conn, JOBS, [])? {
-        match (try stored(row)) {
-            .Ok(job) => jobs.push(job),
-            .Err(bad) => fail corrupt(s.path, "job ${row.text(0) ?? ""} has an unreadable ${bad.what}"),
-        }
-    }
-    jobs
+    [read_job(s.path, row)? for row in rows(s.path, s.conn, JOBS, [])?]
+}
+
+fn read_job(path: str, row: Row) -> StoredJob fails { core.Error } {
+    match (try stored(row)) { .Ok(job) => job, .Err(bad) => fail corrupt(path, "job ${row.text(0) ?? ""} has an unreadable ${bad.what}") }
 }
 
 struct Unreadable { what: str }
