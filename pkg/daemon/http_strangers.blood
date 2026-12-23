@@ -14,30 +14,15 @@ pub struct Strangers { open: std.sync.Mutex<Open> }
 
 struct Open { waiting: Vec<Waiting> = [], next: u64 = 1 }
 
-/// `waker` is there once the connection has a poller to wake.
-struct Waiting { id: u64, ip: std.sys.IpAddr, waker: Option<std.sys.Waker> }
+@derive(Copy)
+struct Waiting { id: u64, ip: std.sys.IpAddr }
 
 pub fn Strangers.new() -> Strangers { Strangers { open: std.sync.Mutex.new<Open>(Open {}) } }
 
-pub fn Strangers.close(move s: Strangers) {
-    let Strangers { open } = s
-    let Open { waiting, .. } = std.sync.Mutex.into_inner(move open)
-    for one in move waiting { one.end(false) }
-}
-
-fn Waiting.end(move w: Waiting, wake: bool) {
-    let Waiting { waker, .. } = w
-    match move waker {
-        .Some(waker) => {
-            if wake { waker.wake() }
-            waker.release()
-        }
-        .None => {}
-    }
-}
+pub fn Strangers.close(move s: Strangers) { let Strangers { open } = s; let _ = std.sync.Mutex.into_inner(move open) }
 
 /// Counts a connection from `ip` until `leave` gets the number this gives. The accept loop calls it, so connections count in
-/// the order they came.
+/// the order they came, and then closes those that `has` no longer knows.
 fn Strangers.admit(s: Strangers, ip: std.sys.IpAddr) -> u64 {
     s.open.with { mut o =>
         let oldest: Option<u64> = .None
@@ -48,24 +33,11 @@ fn Strangers.admit(s: Strangers, ip: std.sys.IpAddr) -> u64 {
             if oldest.is_none() { oldest = .Some(w.id) }
         }
         if from_here < STRANGERS_PER_ADDRESS { oldest = if o.waiting.len() >= STRANGERS { .Some(o.waiting[0].id) } else { .None } }
-        if oldest is .Some(id) { let _ = o.drop(id, true) }
+        if oldest is .Some(id) { let _ = o.drop(id) }
         let id = o.next
         o.next += 1
-        o.waiting.push(Waiting { id, ip, waker: .None })
+        o.waiting.push(Waiting { id, ip })
         id
-    }
-}
-
-/// Has `waker` wake when connection `id` must close for a newer one. It may have to already, which `has` says.
-fn Strangers.listen(s: Strangers, id: u64, waker: std.sys.Waker) {
-    s.open.with { mut o =>
-        let kept: Vec<Waiting> = []
-        for one in move std.mem.replace<Vec<Waiting>>(mut o.waiting, []) {
-            if one.id != id { kept.push(one); continue }
-            kept.push(Waiting { id, ip: one.ip, waker: .Some(waker.share()) })
-            one.end(false)
-        }
-        for none in move std.mem.replace<Vec<Waiting>>(mut o.waiting, move kept) { none.end(false) }
     }
 }
 
@@ -80,16 +52,10 @@ fn Strangers.has(s: Strangers, id: u64) -> bool {
 
 /// Stops counting connection `id`: it ended, or its request showed a device's cookie or a cast grant, and then no newer
 /// stranger can close it. False when one already has.
-fn Strangers.leave(s: Strangers, id: u64) -> bool { s.open.with { mut o => o.drop(id, false) } }
+fn Strangers.leave(s: Strangers, id: u64) -> bool { s.open.with { mut o => o.drop(id) } }
 
-fn Open.drop(mut o: Open, id: u64, wake: bool) -> bool {
-    let kept: Vec<Waiting> = []
-    let found = false
-    for one in move std.mem.replace<Vec<Waiting>>(mut o.waiting, []) {
-        if one.id != id { kept.push(one); continue }
-        found = true
-        one.end(wake)
-    }
-    for none in move std.mem.replace<Vec<Waiting>>(mut o.waiting, move kept) { none.end(false) }
-    found
+fn Open.drop(mut o: Open, id: u64) -> bool {
+    let before = o.waiting.len()
+    o.waiting.retain({ x => x.id != id })
+    o.waiting.len() < before
 }

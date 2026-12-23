@@ -168,7 +168,7 @@ fn Connection.send_some(mut c: Connection, ctx: daemon.Ctx, mut s: Sending) -> O
             s.measure(ctx)
             if sent > 0 { until = std.sys.Clock.now() + PATIENCE; continue }
             if std.sys.Clock.now() >= until { s.slow = true; return .Some(.Wait { writing: true, until: s.due }) }
-            let _ = c.wait(ctx, true, std.num.min<u64>(until, s.due))?
+            c.wait_to_send(ctx, std.num.min<u64>(until, s.due))?
         }
     }
     .None

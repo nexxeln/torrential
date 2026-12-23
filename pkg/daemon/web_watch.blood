@@ -195,12 +195,7 @@ fn fetch_ffmpeg(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.
             c.begin(ctx, NDJSON, request)?
             let last: FfmpegLine = match fetching {
                 .Here => .Ready,
-                .Running(number) => {
-                    let hung = c.hang(ctx, ctx.ffmpeg.bell)?
-                    let ended: Result<FfmpegLine, daemon.http.Gone> = try c.follow_fetch(ctx, number)
-                    ctx.ffmpeg.bell.take_down(hung)
-                    ended?
-                }
+                .Running(number) => c.follow_fetch(ctx, number)?,
             }
             c.chunk(ctx, line(last))?
             c.end(ctx)?
@@ -217,6 +212,6 @@ fn daemon.http.Connection.follow_fetch(mut c: daemon.http.Connection, ctx: daemo
             .Ready => return .Ready,
             .Failed(error) => return .Error { error },
         }
-        let _ = c.attend(ctx, ctx.ffmpeg.bell, seen, daemon.http.NEVER)?
+        c.attend(ctx, ctx.ffmpeg.bell, seen)?
     }
 }

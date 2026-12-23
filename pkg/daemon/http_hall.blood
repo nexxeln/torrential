@@ -120,7 +120,7 @@ fn hand_on<T: ?Discard + std.Portable>(queue: std.sync.Channel<T>, move one: T, 
 fn work(ctx: daemon.Ctx, hall: Hall, number: u64) needs { Serving } {
     while move hall.ready.try_recv() is .Ok(c) {
         let next: Option<Pause> = try c.go(ctx)
-        c.rise(ctx.devices)
+        c.rise()
         match next ?? .Over {
             .Over => c.close(ctx),
             pause => {

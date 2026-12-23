@@ -13,6 +13,10 @@ fn film_there(r: Rig, ctx: Ctx, seed: u8, size: u64) -> (str, str) needs { Serve
     ("/${film.info_hash.id().hex()}/0/film.mkv", text)
 }
 
+/// How many of `wanted` connections to open, each of which takes a file descriptor at both ends here, and which the system may
+/// give this process fewer of.
+fn fitting(wanted: u64) -> u64 needs { std.os.Libc } { std.num.min<u64>(wanted, std.os.nofile_soft_limit().saturating_sub(128) / 2) }
+
 fn is_prompt(ctx: Ctx, path: str, range: str, expected: str) needs { Served } {
     let asked = std.sys.Clock.now()
     let a = asks(ctx, "GET", path, ["Range: bytes=$range"], "")
@@ -29,14 +33,15 @@ test "a player starts at once while a thousand connections are open" {
 fn a_crowd(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     let (path, text) = film_there(r, ctx, 84, MI)?
     let (streams, idle): (Vec<Page>, Vec<Page>) = (Vec.new_linear(), Vec.new_linear())
-    for _ in 0..500u64 {
+    let half = fitting(1000) / 2
+    for _ in 0..half {
         let stream = Page.to(ctx, LOCAL)
         stream.send("GET", "/api/events", [], "")
         expect(stream.head().status == 200)
         expect(stream.event().starts_with("{\"event\":\"snapshot\""))
         streams.push_linear(move stream)
     }
-    for _ in 0..500u64 {
+    for _ in 0..half {
         let page = Page.to(ctx, LOCAL)
         page.send("HEAD", "/", [], "")
         expect(page.answer(true).status == 200)
@@ -68,7 +73,7 @@ fn a_silent_crowd(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     let (path, text) = film_there(r, ctx, 86, 10_000)?
     let silent: Vec<Page> = Vec.new_linear()
     let first = std.sys.Clock.now()
-    for _ in 0..300u64 { silent.push_linear(Page.to(ctx, LOCAL)) }
+    for _ in 0..fitting(300) { silent.push_linear(Page.to(ctx, LOCAL)) }
     is_prompt(ctx, path, "100-199", text[100..200].clone())
     for one in move silent {
         one.patience = 20 * SECOND
@@ -90,7 +95,7 @@ fn paused_players(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     let size = 8 * MI
     let (path, text) = film_there(r, ctx, 87, size)?
     let paused: Vec<Page> = Vec.new_linear()
-    for _ in 0..120u64 {
+    for _ in 0..fitting(120) {
         let player = Page.to(ctx, LOCAL)
         player.send("GET", path, [], "")
         expect(player.head().status == 200)
