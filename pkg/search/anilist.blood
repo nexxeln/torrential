@@ -1,0 +1,123 @@
+/// AniList's names for an anime, read into the other names its releases go by. Fansub groups name a release
+/// by the romaji title, as `Sousou no Frieren` for Frieren: Beyond Journey's End, which neither Cinemeta nor
+/// IMDb lists. AniList's API needs no key. Nothing else sees its JSON.
+namespace search.anilist
+
+@derive(std.Json) struct Question { query: str, variables: Variables }
+@derive(std.Json) struct Variables { search: str }
+
+/// Asks for the anime named like `name`, best match first.
+pub fn question(name: str) -> str {
+    let query = "query($$search:String){Page(perPage:10){media(search:$$search,type:ANIME,sort:SEARCH_MATCH){format startDate{year} title{romaji english}}}}"
+    std.json.encode(Question { query, variables: Variables { search: name.clone() } })
+}
+
+struct Media { format: Option<str> = .None, year: Option<u16> = .None, romaji: Option<str> = .None, english: Option<str> = .None }
+
+/// What came: whether it holds errors, and the list of anime when there is one.
+struct Answer { errors: bool = false, media: Option<Vec<Media>> = .None }
+
+const ANSWER: [str; 2] = ["data?", "errors="]
+const DATA: [str; 1] = ["Page?"]
+const PAGE: [str; 1] = ["media"]
+const MEDIA: [str; 3] = ["format?", "startDate?", "title?"]
+const DATE: [str; 1] = ["year?"]
+const NAMES: [str; 2] = ["romaji?", "english?"]
+
+fn media(mut r: search.json.Reader) -> Media fails { search.Unread } {
+    let m = Media {}
+    r.object("Media")?
+    loop {
+        match r.field("Media", MEDIA)? {
+            .None => return m,
+            .Some(0) => m.format = r.maybe_text()?,
+            .Some(1) => if !r.null()? {
+                r.object("Date")?
+                while r.field("Date", DATE)?.is_some() { m.year = r.maybe_u16()? }
+            },
+            .Some(_) => if !r.null()? {
+                r.object("Names")?
+                loop {
+                    match r.field("Names", NAMES)? {
+                        .None => break,
+                        .Some(0) => m.romaji = r.maybe_text()?,
+                        .Some(_) => m.english = r.maybe_text()?,
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn page(mut r: search.json.Reader) -> Vec<Media> fails { search.Unread } {
+    let out: Vec<Media> = []
+    r.object("Page")?
+    while r.field("Page", PAGE)?.is_some() {
+        r.list()?
+        while r.more()? { out.push(media(mut r)?) }
+    }
+    out
+}
+
+fn answer(body: [u8]) -> Answer fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let a = Answer {}
+    r.object("Answer")?
+    loop {
+        match r.field("Answer", ANSWER)? {
+            .None => break,
+            .Some(0) => if !r.null()? {
+                r.object("Data")?
+                while r.field("Data", DATA)?.is_some() { if !r.null()? { a.media = .Some(page(mut r)?) } }
+            },
+            .Some(_) => if !r.null()? {
+                r.list()?
+                while r.more()? {
+                    let _ = r.value()?
+                    a.errors = true
+                }
+            },
+        }
+    }
+    r.end()?
+    a
+}
+
+/// AniList's formats a series can be, and those a film can be.
+fn is_format(kind: core.TitleKind, format: str) -> bool {
+    match kind {
+        .Series => match format { "TV" | "TV_SHORT" | "ONA" | "OVA" => true, _ => false },
+        .Film => match format { "MOVIE" | "SPECIAL" | "OVA" | "ONA" => true, _ => false },
+    }
+}
+
+fn Media.names(m: Media) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.romaji is .Some(n) { out.push(search.trim(n)) }
+    if m.english is .Some(n) { out.push(search.trim(n)) }
+    out
+}
+
+/// The other names of `card` in an answer: the romaji and English titles of the first anime that is `card`,
+/// less any that compares as `card`'s own name. None when no anime in it is `card`. An anime is `card` when one
+/// of its titles compares as `card`'s name, it is a series for a series and a film for a film, and it began
+/// within a year of `card`'s year. An answer that is not AniList's list of anime, as one that only reports an
+/// error is not, fails.
+pub fn aliases(body: [u8], card: core.TitleCard) -> Option<Vec<str>> fails { search.Unread } {
+    let answer = answer(body)?
+    if answer.errors { fail search.Unread { why: "AniList answered with an error" } }
+    let media: Vec<Media> = answer.media ?? fail search.Unread { why: "AniList answered no list" }
+    let own = core.normalized(card.name)
+    for m in media {
+        let year = match card.year { .None => true, .Some(c) => match m.year { .Some(began) => (if c > began { c - began } else { began - c }) <= 1, .None => false } }
+        let format = match m.format { .Some(f) => is_format(card.kind, f), .None => false }
+        if !year || !format || !m.names().any({ n => core.normalized(n) == own }) { continue }
+        let aliases: Vec<str> = []
+        for name in m.names() {
+            let compared = core.normalized(name)
+            if !compared.is_empty() && compared != own && !aliases.any({ kept => core.normalized(kept) == compared }) { aliases.push(name.clone()) }
+        }
+        return .Some(aliases)
+    }
+    .None
+}

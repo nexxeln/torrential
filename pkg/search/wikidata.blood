@@ -1,0 +1,182 @@
+/// The languages a title was made in, from Wikidata, which knows Malayalam from Tamil where Cinemeta says only
+/// India. Its API needs no key. It finds a title's item by the title's IMDb ID, and then says the languages of
+/// that item. Nothing else sees its JSON.
+namespace search.wikidata
+
+/// The code of the language Wikidata's item is, of those films are most often made in, or "". A dialect counts
+/// as its language, and Mandarin and Cantonese as Chinese, as releases and audio tracks have them.
+pub fn code_of(item: u32) -> str {
+    match item {
+        1860 | 7976 | 7979 => "en",
+        5287 => "ja",
+        188 | 387066 => "de",
+        1321 => "es",
+        150 | 979914 => "fr",
+        9176 => "ko",
+        652 => "it",
+        7737 => "ru",
+        9288 => "he",
+        1568 => "hi",
+        8097 => "te",
+        5885 => "ta",
+        9027 => "sv",
+        5146 | 750553 => "pt",
+        7411 => "nl",
+        9240 => "id",
+        9168 => "fa",
+        36236 => "ml",
+        13955 | 29919 | 56426 => "ar",
+        256 => "tr",
+        809 => "pl",
+        9043 => "no",
+        9610 => "bn",
+        9056 => "cs",
+        33673 => "kn",
+        1412 => "fi",
+        9067 => "hu",
+        9035 => "da",
+        7850 | 9192 | 9186 | 7033959 | 727694 | 24841726 | 262828 | 36778 | 2391532 => "zh",
+        7913 => "ro",
+        7026 => "ca",
+        9301 => "sh",
+        33810 => "or",
+        8798 => "uk",
+        9217 => "th",
+        9237 => "ms",
+        9292 => "az",
+        1571 => "mr",
+        36510 | 9129 => "el",
+        33298 | 34057 => "tl",
+        9299 => "sr",
+        1617 => "ur",
+        9072 => "et",
+        58635 => "pa",
+        7918 => "bg",
+        6654 => "hr",
+        9078 => "lv",
+        34311 => "yo",
+        9199 => "vi",
+        9246 => "mn",
+        8748 => "sq",
+        9063 => "sl",
+        13267 => "si",
+        8108 => "ka",
+        9058 => "sk",
+        8785 => "hy",
+        294 => "is",
+        14196 => "af",
+        8752 => "eu",
+        9307 => "gl",
+        33823 => "ne",
+        29401 => "as",
+        9309 => "cy",
+        9091 => "be",
+        5137 => "gu",
+        9296 => "mk",
+        9083 => "lt",
+        9142 => "ga",
+        8641 => "yi",
+        36368 => "ku",
+        9205 => "km",
+        _ => "",
+    }
+}
+
+/// What to ask for the item of the title `id`.
+pub fn item_question(id: core.TitleId) -> Vec<(str, str)> {
+    [("action", "query"), ("format", "json"), ("list", "search"), ("srsearch", "haswbstatement:P345=${id.text()}"), ("srlimit", "1"), ("srprop", "")]
+}
+
+/// What to ask for the original languages of `item`.
+pub fn languages_question(item: str) -> Vec<(str, str)> {
+    [("action", "wbgetclaims"), ("format", "json"), ("property", "P364"), ("entity", item.clone())]
+}
+
+const ITEMS: [str; 1] = ["query"]
+const QUERY: [str; 1] = ["search"]
+const ITEM: [str; 1] = ["title"]
+
+/// The item an answer names, or None for a title Wikidata does not have.
+pub fn item(body: [u8]) -> Option<str> fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let titles: Vec<str> = []
+    r.object("Items")?
+    while r.field("Items", ITEMS)?.is_some() {
+        r.object("Query")?
+        while r.field("Query", QUERY)?.is_some() {
+            r.list()?
+            while r.more()? {
+                r.object("Item")?
+                while r.field("Item", ITEM)?.is_some() { titles.push(r.text()?) }
+            }
+        }
+    }
+    r.end()?
+    if titles.is_empty() { .None } else { .Some(titles[0].clone()) }
+}
+
+struct Statement { language: Option<u32> = .None, rank: u64 = 0 }
+
+const CLAIMS: [str; 1] = ["claims"]
+const STATEMENTS: [str; 1] = ["P364="]
+const STATEMENT: [str; 2] = ["mainsnak", "rank"]
+const SAYS: [str; 1] = ["datavalue?"]
+const DATAVALUE: [str; 1] = ["value"]
+const ENTITY: [str; 1] = ["numeric-id"]
+const RANKS: [str; 3] = ["preferred", "normal", "deprecated"]
+
+fn says(mut r: search.json.Reader) -> Option<u32> fails { search.Unread } {
+    let number: Option<u32> = .None
+    r.object("Says")?
+    while r.field("Says", SAYS)?.is_some() {
+        if r.null()? { continue }
+        r.object("Datavalue")?
+        while r.field("Datavalue", DATAVALUE)?.is_some() {
+            r.object("Entity")?
+            while r.field("Entity", ENTITY)?.is_some() { number = .Some(r.u32()?) }
+        }
+    }
+    number
+}
+
+fn statement(mut r: search.json.Reader) -> Statement fails { search.Unread } {
+    let s = Statement {}
+    r.object("Statement")?
+    loop {
+        match r.field("Statement", STATEMENT)? {
+            .None => return s,
+            .Some(0) => s.language = says(mut r)?,
+            .Some(_) => s.rank = r.word(RANKS)?,
+        }
+    }
+}
+
+fn statements(body: [u8]) -> Vec<Statement> fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let out: Vec<Statement> = []
+    r.object("Claims")?
+    while r.field("Claims", CLAIMS)?.is_some() {
+        r.object("Statements")?
+        while r.field("Statements", STATEMENTS)?.is_some() {
+            r.list()?
+            while r.more()? { out.push(statement(mut r)?) }
+        }
+    }
+    r.end()?
+    out
+}
+
+/// The languages in an answer, each once, in its order: those it prefers when it prefers any, which leaves out
+/// the dubs some items list too. Empty for a title without one, such as a silent film.
+pub fn languages(body: [u8]) -> Vec<core.Language> fails { search.Unread } {
+    let statements = statements(body)?
+    let rank: u64 = if statements.any({ s => s.rank == 0 }) { 0 } else { 1 }
+    let out: Vec<core.Language> = []
+    for s in statements {
+        if s.rank != rank { continue }
+        let code = code_of(s.language ?? 0)
+        if code.is_empty() { continue }
+        if core.Language.from_locale(code) is .Some(l) { if !out.contains(l) { out.push(l) } }
+    }
+    out
+}

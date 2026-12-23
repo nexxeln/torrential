@@ -1,0 +1,128 @@
+/// IMDb's suggestions: the titles its own search box lists for some words, best known first. They need no key.
+/// The catalog searches with them, and subtitles find a file's IMDb ID with them. Each reads IMDb's kinds of
+/// title its own way: the catalog lists films and series as cards, and subtitles also take a video or a TV
+/// short as a film.
+namespace search.imdb
+
+/// Wide enough for a card and a title page. IMDb's original poster is often 1000 or more.
+const POSTER_WIDTH: u32 = 300
+
+@derive(Eq, Show)
+pub struct Suggestion {
+    /// A title's ID such as `tt1727587`, or a person's such as `nm0000001`.
+    pub id: str = ""
+    /// The title. People are listed too, by name.
+    pub name: str = ""
+    pub year: Option<u16> = .None
+    /// The kind of title, such as `movie` or `tvSeries`. People have none.
+    pub kind: Option<str> = .None
+    /// Where a title's poster is, or a person's photo.
+    pub image: Option<str> = .None
+}
+
+const SUGGESTIONS: [str; 1] = ["d="]
+const SUGGESTION: [str; 5] = ["id", "l=", "y?", "qid?", "i?"]
+const IMAGE: [str; 1] = ["imageUrl"]
+
+fn suggestion(mut r: search.json.Reader) -> Suggestion fails { search.Unread } {
+    let s = Suggestion {}
+    r.object("Suggestion")?
+    loop {
+        match r.field("Suggestion", SUGGESTION)? {
+            .None => return s,
+            .Some(0) => s.id = r.text()?,
+            .Some(1) => s.name = r.text()?,
+            .Some(2) => s.year = r.maybe_u16()?,
+            .Some(3) => s.kind = r.maybe_text()?,
+            .Some(_) => if !r.null()? {
+                r.object("Image")?
+                while r.field("Image", IMAGE)?.is_some() { s.image = .Some(r.text()?) }
+            },
+        }
+    }
+}
+
+pub fn read(body: [u8]) -> Vec<Suggestion> fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let out: Vec<Suggestion> = []
+    r.object("Suggestions")?
+    while r.field("Suggestions", SUGGESTIONS)?.is_some() {
+        r.list()?
+        while r.more()? { out.push(suggestion(mut r)?) }
+    }
+    r.end()?
+    out
+}
+
+/// The kinds of title the catalog lists, by IMDb's name. Anything else, such as a video, a game, a single
+/// episode, or a person, it leaves out.
+fn kind_of(name: str) -> Option<core.TitleKind> {
+    match name { "movie" | "short" | "tvMovie" | "tvSpecial" => .Some(.Film), "tvSeries" | "tvMiniSeries" => .Some(.Series), _ => .None }
+}
+
+/// Whether subtitles take a title of this kind for an episode's series, or for a film. Anything else, such as a
+/// single episode or a video game, is neither.
+fn is_kind(name: str, series: bool) -> bool {
+    match name {
+        "tvSeries" | "tvMiniSeries" => series,
+        "movie" | "short" | "tvMovie" | "video" | "tvSpecial" | "tvShort" => !series,
+        _ => false,
+    }
+}
+
+/// The films and series among `suggestions`, in IMDb's order, each with its poster about 300 pixels wide.
+pub fn listed(suggestions: Vec<Suggestion>) -> Vec<search.Listed> {
+    let out: Vec<search.Listed> = []
+    for s in suggestions {
+        let kind = kind_of(s.kind ?? "") ?? continue
+        let name = search.trim(s.name)
+        let id = core.TitleId.of_text(s.id) ?? continue
+        if name.is_empty() { continue }
+        let image: Option<std.url.Url> = match s.image { .Some(url) => search.parse_url(search.trim(url)), .None => .None }
+        let poster: Option<std.url.Url> = match image { .Some(url) => .Some(sized(url)), .None => .None }
+        out.push(search.Listed { card: core.TitleCard { id, kind, name, year: s.year, rating: .None }, poster })
+    }
+    out
+}
+
+/// `poster` about 300 pixels wide. IMDb's pictures are Amazon's, which resize to what a `._V1_SX300` before the
+/// extension says, in place of whatever cropping or sizing the address had.
+pub fn sized(poster: std.url.Url) -> std.url.Url {
+    let (stem, extension) = core.text.rsplit_once(poster.path, ".") ?? return poster.clone()
+    if extension.contains("/") { return poster.clone() }
+    let end = std.text.find(stem, "._V1") ?? stem.len()
+    search.with_path(poster, "${stem[0..end]}._V1_SX$POSTER_WIDTH.$extension")
+}
+
+@derive(Eq, Show)
+pub struct Matched {
+    /// Such as `tt1727587`.
+    pub id: str
+    /// The name and year IMDb has, with the episode the file's name gave.
+    pub title: core.Title
+}
+
+/// The suggestion that is `title`: the same name, a film for a film and a series for an episode, and the year
+/// the name carried. A film's year may be off by one, since a release can name the year after its premiere.
+/// IMDb lists the best-known title first, which decides between equals.
+pub fn pick(title: core.Title, suggestions: Vec<Suggestion>) -> Option<Matched> {
+    let name = core.normalized(title.name)
+    let series = title.episode.is_some()
+    let within = core.year_slack(series)
+    let best: Option<(u16, u64)> = .None
+    for i in 0..suggestions.len() {
+        let s = suggestions[i].clone()
+        if !s.id.starts_with("tt") || core.normalized(s.name) != name || !is_kind(s.kind ?? "", series) { continue }
+        let off: u16 = match title.year {
+            .None => 0,
+            .Some(named) => {
+                let listed: u16 = s.year ?? continue
+                if named > listed { named - listed } else { listed - named }
+            }
+        }
+        if off <= within && off < (match best { .Some(b) => b.0, .None => 65535 }) { best = .Some((off, i)) }
+    }
+    let at = (best ?? return .None).1
+    let found = suggestions[at].clone()
+    .Some(Matched { id: found.id.clone(), title: core.Title { name: found.name.clone(), year: found.year, episode: title.episode } })
+}
