@@ -1,0 +1,3 @@
+/// The types and rules every part of torrential shares: the engine, the command line, the terminal
+/// UI, and the web app. Nothing here reads a file, a clock, or the network.
+Package { name: "core", caps: [] }

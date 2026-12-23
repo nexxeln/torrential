@@ -1,0 +1,54 @@
+/// How release names split into words and years. The title reader, quality, cut and architecture tags,
+/// language markers and the search's relevance all split names this way.
+namespace core.name
+
+/// A year as a name writes it: four digits from 1900 to 2099.
+pub fn year(token: str) -> Option<u64> {
+    if token.len() != 4 || !core.text.is_digits(token) { return .None }
+    let y = std.text.parse_u64(token) ?? 0
+    if y >= 1900 && y < 2100 { .Some(y) } else { .None }
+}
+
+/// The words of a name: its runs of letters and digits, in any script.
+pub fn words(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in name.chars() {
+        if std.text.is_alphanumeric(c) {
+            std.text.push_scalar(mut word, c)
+        } else if !word.is_empty() {
+            out.push(std.mem.take(mut word))
+        }
+    }
+    if !word.is_empty() { out.push(move word) }
+    out
+}
+
+/// The tags of a name, in lower case: its runs of ASCII letters and digits. Tags are ASCII, so any other
+/// character ends one.
+pub fn tags(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower = core.text.ascii_lower(name)
+    let from: u64 = 0
+    for i in 0..=lower.len() {
+        let inside = i < lower.len() && is_tag(std.text.byte(lower, i))
+        if !inside {
+            if i > from { out.push(lower[from..i].clone()) }
+            from = i + 1
+        }
+    }
+    out
+}
+
+fn is_tag(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' }
+
+/// Whether `run` stands in `tags`, one after the other.
+pub fn says(tags: Vec<str>, run: [str]) -> bool {
+    if run.len > tags.len() { return false }
+    for i in 0..=tags.len() - run.len {
+        let all = true
+        for j in 0..run.len { if tags[i + j] != run[j] { all = false } }
+        if all { return true }
+    }
+    false
+}

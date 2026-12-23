@@ -1,0 +1,181 @@
+/// Text from strangers, made fit to print.
+namespace core.text
+
+/// Removes terminal escape sequences, control characters, and bidirectional overrides, and folds
+/// every run of whitespace, tabs and newlines included, into one space.
+pub fn sanitize(input: str) -> str {
+    let out = std.text.with_capacity(input.len())
+    let chars = [c for c in input.chars()]
+    let i: u64 = 0
+    let space = false
+    while i < chars.len() {
+        let c = chars[i]
+        i += 1
+        if c == 0x1b {
+            i = after_escape(chars, i)
+            continue
+        }
+        if std.text.is_whitespace(c) {
+            space = !out.is_empty()
+            continue
+        }
+        if is_control(c) || is_invisible(c) { continue }
+        if space { std.text.push(mut out, " ") }
+        space = false
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+pub fn is_control(c: u32) -> bool { c < 0x20 || c >= 0x7f && c < 0xa0 }
+
+fn is_invisible(c: u32) -> bool {
+    c >= 0x200b && c <= 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x2069 || c == 0xfeff
+}
+
+/// Where the escape sequence whose first character after ESC is at `i` ends.
+fn after_escape(chars: Vec<std.text.Char>, i: u64) -> u64 {
+    if i >= chars.len() { return i }
+    let kind = chars[i]
+    let at = i + 1
+    // CSI: parameters and intermediates, then one final byte in @..~.
+    if kind == '[' {
+        while at < chars.len() {
+            let c = chars[at]
+            at += 1
+            if c >= '@' && c <= '~' { break }
+        }
+        return at
+    }
+    // OSC, DCS, and similar strings end at BEL or ESC \.
+    if kind == ']' || kind == 'P' || kind == '^' || kind == '_' || kind == 'X' {
+        while at < chars.len() {
+            let c = chars[at]
+            at += 1
+            if c == 7 { break }
+            if c == 0x1b && at < chars.len() && chars[at] == '\\' {
+                at += 1
+                break
+            }
+        }
+    }
+    at
+}
+
+/// Cuts `input` to at most `max` characters, ending with an ellipsis when cut.
+pub fn truncate(input: str, max: u64) -> str {
+    if std.text.char_count(input) <= max { return input.clone() }
+    if max == 0 { return "" }
+    let out = ""
+    let n: u64 = 1
+    for c in input.chars() {
+        if n >= max { break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    std.text.push(mut out, "…")
+    out
+}
+
+/// `input` in quotes, with what cannot be printed escaped, as messages quote what a person typed.
+pub fn quoted(input: str) -> str {
+    let out = "\""
+    for c in input.chars() {
+        if c == '"' || c == '\\' {
+            std.text.push(mut out, "\\")
+            std.text.push_scalar(mut out, c)
+        } else if c == '\n' {
+            std.text.push(mut out, "\\n")
+        } else if c == '\r' {
+            std.text.push(mut out, "\\r")
+        } else if c == '\t' {
+            std.text.push(mut out, "\\t")
+        } else if c == 0 {
+            std.text.push(mut out, "\\0")
+        } else if is_control(c) || is_invisible(c) || c == 0xad || c != ' ' && std.text.is_whitespace(c) {
+            std.text.push(mut out, "\\u{")
+            let shift: u32 = 20
+            loop {
+                if shift == 0 || c >> shift != 0 { std.text.push_byte(mut out, std.enc.hex_digit_lower((c >> shift & 15).to_u64())) }
+                if shift == 0 { break }
+                shift -= 4
+            }
+            std.text.push(mut out, "}")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    std.text.push(mut out, "\"")
+    out
+}
+
+/// `s` in lower case, in any script.
+pub fn lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() {
+        // The one letter whose lower case is two characters.
+        if c == 0x130 { std.text.push(mut out, "i\u{307}") } else { std.text.push_scalar(mut out, std.text.lower_char(c)) }
+    }
+    out
+}
+
+/// `s` with its ASCII letters in lower case, and everything else as it is.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b >= 'A' && b <= 'Z' {
+            std.text.push(mut out, s[from..i])
+            std.text.push_byte(mut out, b + 32)
+            from = i + 1
+        }
+    }
+    std.text.push(mut out, s[from..s.len()])
+    out
+}
+
+pub fn eq_ascii_case(a: str, b: str) -> bool { a.len() == b.len() && ascii_lower(a) == ascii_lower(b) }
+
+pub fn is_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b < '0' || b > '9' { return false }
+    }
+    !s.is_empty()
+}
+
+pub fn join(parts: Vec<str>, between: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { std.text.push(mut out, between) }
+        std.text.push(mut out, parts[i])
+    }
+    out
+}
+
+/// A number of digits and at most one point, such as `1.5`, `.5`, or `007`.
+pub fn parse_decimal(s: str) -> Option<f64> {
+    let point = std.text.find(s, ".") ?? s.len()
+    let whole = s[0..point].clone()
+    let rest = if point < s.len() { s[point + 1..s.len()].clone() } else { "" }
+    if whole.is_empty() && rest.is_empty() { return .None }
+    if !whole.is_empty() && !is_digits(whole) || !rest.is_empty() && !is_digits(rest) { return .None }
+    let from = std.text.skip_bytes(whole, 0, { b => b == '0' })
+    let kept = if from == whole.len() { "0" } else { whole[from..whole.len()].clone() }
+    let text = if rest.is_empty() { kept } else { "$kept.$rest" }
+    match (try std.json.decode<f64>(text)) { .Ok(n) => .Some(n), .Err(_) => .None }
+}
+
+/// A whole number as Rust reads one: digits, which one `+` may lead.
+pub fn parse_u64(s: str) -> Option<u64> {
+    let digits = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if !is_digits(digits) { return .None }
+    let n: Option<u64> = try std.text.parse_u64(digits)
+    n
+}
+
+/// Like `parse_u64`, for a number that fits 32 bits.
+pub fn parse_u32(s: str) -> Option<u32> {
+    match parse_u64(s) { .Some(n) => if n <= 0xFFFF_FFFF { .Some(n.to_u32()) } else { .None }, .None => .None }
+}

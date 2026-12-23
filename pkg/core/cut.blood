@@ -1,0 +1,41 @@
+/// Which cut of a film a release name says it is. Subtitles timed for one cut drift out of step with
+/// another wherever their scenes differ, and no single offset fixes that.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Cut {
+    /// What cinemas showed. A name that says no cut is this one.
+    Theatrical,
+    Extended,
+    DirectorsCut,
+    FinalCut,
+    Ultimate,
+    Unrated,
+    Uncut,
+    SpecialEdition,
+    Redux,
+    Remastered,
+}
+
+/// The cut `name` says. A name that says two is the one asked first: the cuts that change the running
+/// time come before `remastered`, which keeps it.
+pub fn Cut.of(name: str) -> Cut {
+    let tags = core.name.tags(name)
+    if core.name.says(tags, ["extended"]) { .Extended }
+    else if core.name.says(tags, ["directors", "cut"]) { .DirectorsCut }
+    else if core.name.says(tags, ["director", "s", "cut"]) { .DirectorsCut }
+    else if core.name.says(tags, ["director", "cut"]) { .DirectorsCut }
+    else if core.name.says(tags, ["dircut"]) { .DirectorsCut }
+    else if core.name.says(tags, ["dc"]) { .DirectorsCut }
+    else if core.name.says(tags, ["final", "cut"]) { .FinalCut }
+    else if core.name.says(tags, ["ultimate", "cut"]) { .Ultimate }
+    else if core.name.says(tags, ["ultimate", "edition"]) { .Ultimate }
+    else if core.name.says(tags, ["unrated"]) { .Unrated }
+    else if core.name.says(tags, ["uncut"]) { .Uncut }
+    else if core.name.says(tags, ["special", "edition"]) { .SpecialEdition }
+    else if core.name.says(tags, ["redux"]) { .Redux }
+    else if core.name.says(tags, ["theatrical"]) { .Theatrical }
+    else if core.name.says(tags, ["remastered"]) { .Remastered }
+    else if core.name.says(tags, ["remaster"]) { .Remastered }
+    else { .Theatrical }
+}

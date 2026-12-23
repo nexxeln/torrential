@@ -1,0 +1,21 @@
+/// How types with a form of their own read from JSON and write to it.
+namespace core.codec
+
+pub fn bad(at: u64, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: expected.clone(), found }
+}
+
+/// The failure of a type that a document must hold.
+pub fn missing(expected: str) -> std.json.Bad { bad(0, expected, .Missing) }
+
+/// The word of a value that writes as one, such as `not_found` for an error's code. The JSON is the
+/// one table of these words.
+pub fn word<T: std.Json>(x: T) -> str {
+    let quoted = std.json.encode(x)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+/// The value whose word is `text`.
+pub fn of_word<T: std.Json>(text: str) -> Option<T> {
+    match (try std.json.decode<T>(std.json.encode(text))) { .Ok(v) => .Some(v), .Err(_) => .None }
+}

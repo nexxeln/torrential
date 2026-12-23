@@ -1,0 +1,88 @@
+namespace core
+
+const ARCH: str = "9b521219bc48550140a666f74a29048ed78e933b"
+
+fn id_of(hex: str) -> TorrentId { TorrentId.of_hex(hex) ?? TorrentId { bytes: [0; 20] } }
+
+test "a minimum longer than an ID returns the whole ID" {
+    let id = id_of(ARCH)
+    assert shortest_unique_prefix(id, [id], 64) == ARCH
+}
+
+test "base32 and hex infohashes agree" {
+    assert parse_infohash(ARCH).is_some()
+    assert parse_infohash(ARCH) == parse_infohash("TNJBEGN4JBKQCQFGM33UUKIER3LY5EZ3")
+}
+
+test "v2 IDs truncate to twenty bytes" {
+    let v2: [u8; 32] = [0xab; 32]
+    let v1: [u8; 20] = [1; 20]
+    assert InfoHash.V2(v2).id().hex() == std.text.repeat("ab", 20)
+    assert InfoHash.Hybrid { v1, v2 }.id().hex() == std.text.repeat("01", 20)
+}
+
+test "the shortest unique prefix grows past collisions" {
+    let a = id_of("9b5212${std.text.repeat("0", 34)}")
+    let b = id_of("9b5212f${std.text.repeat("0", 33)}")
+    let c = id_of("51e0c7${std.text.repeat("0", 34)}")
+    assert shortest_unique_prefix(a, [a, b, c], 6) == "9b52120"
+    assert shortest_unique_prefix(c, [a, b, c], 6) == "51e0c7"
+}
+
+test "release IDs round trip through JSON" {
+    let locator: ReleaseId = .Locator([0x0f; 20])
+    let json = std.json.encode(locator)
+    assert json == "\"u${std.text.repeat("0f", 20)}\""
+    assert std.json.decode<ReleaseId>(json)? == locator
+}
+
+test "infohashes round trip through JSON and need a digest" {
+    let hash: InfoHash = .Hybrid { v1: id_of(ARCH).bytes, v2: [0xab; 32] }
+    assert std.json.decode<InfoHash>(std.json.encode(hash))? == hash
+    assert std.json.encode(InfoHash.V1(id_of(ARCH).bytes)) == "{\"v1\":\"$ARCH\"}"
+    let none: Option<InfoHash> = try std.json.decode<InfoHash>("{}")
+    assert none.is_none()
+}
+
+test "error codes write as their documented names" {
+    let words = [c.word() for c in ERROR_CODES]
+    assert words[0] == "usage"
+    assert words[12] == "sandbox_network_blocked"
+    assert words[26] == "internal"
+    for c in ERROR_CODES { assert core.codec.of_word<ErrorCode>(c.word()) == Option.Some(c) }
+}
+
+test "errors write with optional parts left out" {
+    let e = Error.new(.NotFound, "no download matches 9b52").hinted("run torrential status")
+    assert std.json.encode(e) == "{\"code\":\"not_found\",\"message\":\"no download matches 9b52\",\"hint\":\"run torrential status\"}"
+}
+
+test "an error's details write under their own name" {
+    let e = Error.new(.AmbiguousRef, "two").detailed(Details { candidates: .Some([Candidate { id: "9b52", name: "a", kind: .SearchResult }]) })
+    let json = std.json.encode(e)
+    assert json == "{\"code\":\"ambiguous_ref\",\"message\":\"two\",\"details\":{\"candidates\":[{\"id\":\"9b52\",\"name\":\"a\",\"kind\":\"search result\"}]}}"
+    assert std.json.decode<Error>(json)? == e
+}
+
+test "source reports flatten their outcome" {
+    let report = SourceReport { source: "apibay", outcome: .Http { status: 503 }, elapsed_ms: 412 }
+    let json = std.json.encode(report)
+    assert json == "{\"source\":\"apibay\",\"outcome\":\"http\",\"status\":503,\"elapsed_ms\":412}"
+    assert std.json.decode<SourceReport>(json)? == report
+}
+
+test "skips say why in words, which a read leaves out" {
+    let full = Error.new(.DiskFull, "not enough space")
+    let cases: Vec<(Skip, str)> = [
+        (.NoFileList { waited_s: 20 }, "{\"reason\":\"no_file_list\",\"waited_s\":20,\"text\":\"no peer sent its file list in 20s\"}"),
+        (.NoVideo, "{\"reason\":\"no_video\",\"text\":\"none of its files is the video\"}"),
+        (.Unplayable { container: "avi" }, "{\"reason\":\"unplayable\",\"container\":\"avi\",\"text\":\"its .avi file needs ffmpeg, which is not installed\"}"),
+        (.TooLarge { error: move full }, "{\"reason\":\"too_large\",\"error\":{\"code\":\"disk_full\",\"message\":\"not enough space\"},\"text\":\"not enough space\"}"),
+        (.NoData { waited_s: 30 }, "{\"reason\":\"no_data\",\"waited_s\":30,\"text\":\"no data arrived in 30s\"}"),
+        (.Stalled, "{\"reason\":\"stalled\",\"text\":\"it stalled\"}"),
+    ]
+    for c in cases {
+        assert std.json.encode(c.0) == c.1
+        assert std.json.decode<Skip>(c.1)? == c.0
+    }
+}
