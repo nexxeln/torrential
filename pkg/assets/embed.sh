@@ -11,7 +11,7 @@ table=
 cd "$dist"
 for path in $(find . -type f | LC_ALL=C sort); do
     cp "$path" "$here/built/$n.bin"
-    echo "/* $(sha256sum "$path" | cut -d' ' -f1) */"
+    echo "/* $({ sha256sum "$path" 2>/dev/null || shasum -a 256 "$path"; } | cut -d' ' -f1) */"
     echo "static const unsigned char f$n[] = {"
     echo "#embed \"$n.bin\""
     echo "};"
