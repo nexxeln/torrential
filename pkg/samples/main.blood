@@ -1,0 +1,30 @@
+/// The program: `blood run samples.main -- <name> [arguments]`.
+namespace samples
+
+const USAGE: str = "usage: samples live\n       samples record <source> <query words...>\n       samples record_catalog [part of a fixture's name...]\n       samples title_sources <tt0063350 | tt1748166:1:2> [--screen 1080p|2160p] [--language en] [--prefer hi]"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks, search.Web.Live(roots(), fetch.Proxies.from_env()) } {
+        let args = arguments()
+        if args.is_empty() { wrong() } else { program(args[0], args[1..].to_vec()) }
+    }
+}
+
+fn wrong() -> u8 needs { std.sys.Stdio } { complain(USAGE); 2 }
+
+fn program(name: str, args: Vec<str>) -> u8 needs { search.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    match name {
+        "live" => match (try samples.live.run()) {
+            .Ok(good) => if good { 0 } else { 1 },
+            .Err(e) => { complain(e.line()); 1 }
+        },
+        "record" => if args.is_empty() { wrong() } else { samples.record.run(args[0], core.text.join(args[1..].to_vec(), " ")) },
+        "record_catalog" => samples.record_catalog.run(args),
+        "title_sources" => {
+            let asked: (core.VideoRef, core.Profile) = samples.title_sources.wanted_of(args) ?? return wrong()
+            let ran: Result<(), core.Error> = try { samples.title_sources.run(asked.0, asked.1)? }
+            match ran { .Ok(_) => 0, .Err(e) => { complain(e.line()); 1 } }
+        }
+        _ => wrong(),
+    }
+}

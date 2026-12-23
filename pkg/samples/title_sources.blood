@@ -1,0 +1,131 @@
+/// Shows which releases a title's search keeps and which it drops, against the live sources. Run it to judge the
+/// matcher on real names: `blood run samples.main -- title_sources tt0063350`. `--screen 1080p` or `--screen 2160p` and
+/// `--language en` rank as a machine with that screen and system language would, and `--prefer hi` for a person who chose
+/// that language.
+namespace samples.title_sources
+
+const MOST: u16 = 200
+const WITHIN_MS: u32 = 12_000
+
+/// The video, and a profile with the screen and language the flags name.
+pub fn wanted_of(args: Vec<str>) -> Option<(core.VideoRef, core.Profile)> {
+    let video: Option<core.VideoRef> = .None
+    let profile = core.Profile {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg != "--screen" && arg != "--language" && arg != "--prefer" {
+            video = try core.VideoRef.parse(arg)
+            if video.is_none() { return .None }
+            continue
+        }
+        if i == args.len() { return .None }
+        let value = args[i].clone()
+        i += 1
+        match arg {
+            "--screen" => profile.preferences.screen = match value { "1080p" => .Some(.Tv), "2160p" => .Some(.Tv4k), _ => return .None },
+            "--language" => {
+                let language: core.Language = core.Language.from_locale(value) ?? return .None
+                let os: core.Os = if std.os.macos() { .Macos } else { .Linux }
+                profile.detected = .Some(core.Machine { os, display: .None, arch: .None, language: .Some(language) })
+            }
+            _ => {
+                let language: core.Language = core.Language.of(value) ?? return .None
+                profile.preferences.language = .Some(language)
+            }
+        }
+    }
+    .Some((video ?? return .None, profile))
+}
+
+pub fn run(video: core.VideoRef, profile: core.Profile) needs { search.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { core.Error } {
+    let catalog = search.Catalog.new(search.CatalogConfig {})?
+    let read: Result<core.Wanted, core.Error> = try { described(catalog, video)? }
+    catalog.close()
+    let wanted: core.Wanted = match read { .Ok(w) => w.clone(), .Err(e) => fail e.clone() }
+    let year = match wanted.year { .Some(y) => "Some($y)", .None => "None" }
+    samples.say("${wanted.name} ($year), ${core.text.after("${wanted.namesakes}", "Namesakes.") ?? ""}, queries ${list(wanted.queries())}")
+    samples.say("ranked for ${profile.describe()}")
+
+    let s = search.Search.new(search.SearchConfig {}, search.ResultCache.new())?
+    let ran: Result<(), core.Error> = .Ok(())
+    scope {
+        let worker = fork { s.work() }
+        ran = try { judge(s, wanted, profile)? }
+        s.stop()
+        std.tasks.Task.join_ok(move worker)
+    }
+    search.ResultCache.close(search.Search.close(move s))
+    if ran is .Err(e) { fail e.clone() }
+}
+
+fn list(all: Vec<str>) -> str { "[${core.text.join([core.text.quoted(s) for s in all], ", ")}]" }
+
+fn described(catalog: search.Catalog, video: core.VideoRef) -> core.Wanted needs { search.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { core.Error } {
+    let details = catalog.title(video.title)?
+    let same: Option<Vec<core.TitleCard>> = try catalog.namesakes(details.card)
+    let wanted = core.Wanted.of(details, same ?? [], video.episode)?
+    let anime = catalog.anime(details)
+    let languages = catalog.languages(details, 8_000_000_000)
+    samples.say("made in ${list([l.name() for l in languages])}")
+    core.Wanted { anime: if anime.is_some() { .Some(true) } else { .None }, aliases: anime ?? [], languages, ..wanted }
+}
+
+/// A release the search dropped.
+@derive(Eq, Ord, Show)
+struct Dropped { span: Option<core.Span>, name: str, seeders: Option<u32>, size: Option<u64> }
+
+fn asking(text: str, wanted: Option<core.Wanted>, profile: core.Profile) -> core.SearchQuery {
+    core.SearchQuery { category: .Some(.Video), limit: MOST, timeout_ms: WITHIN_MS, profile: profile.clone(), wanted: wanted.clone(), ..core.SearchQuery.new(text) }
+}
+
+fn judge(s: search.Search, wanted: core.Wanted, profile: core.Profile) needs { search.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { core.Error } {
+    let kept = samples.searched(s, asking(wanted.name, .Some(wanted.clone()), profile))?
+    samples.say("\nkept ${kept.releases.len()} of ${kept.total} in play order:")
+    for r in kept.releases {
+        let span = match r.span { .Some(span) => span.text(), .None => "" }
+        let seeders = match r.seeders { .Some(n) => "$n", .None => "?" }
+        let size = match r.size { .Some(bytes) => "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1000000000.0, 1)}G", .None => "?" }
+        samples.say("  ${samples.left(span, 9)}${samples.right(seeders, 6)} seeds ${samples.right(size, 7)} +${wanted.other_words(r.name)}  ${r.name}  [${core.text.join(r.sources, ",")}]")
+    }
+
+    let dropped: Vec<Dropped> = []
+    for text in wanted.queries() {
+        let raw: Option<core.SearchResult> = try samples.searched(s, asking(text, .None, profile))
+        if raw is .Some(raw) {
+            for r in raw.releases {
+                if kept.releases.any({ k => k.id == r.id }) { continue }
+                let span: Option<core.Span> = match wanted.fit(r.name) { .Some(n) => .Some(n.span), .None => .None }
+                let one = Dropped { span, name: r.name.clone(), seeders: r.seeders, size: r.size }
+                if !dropped.contains(one) { dropped.push(one) }
+            }
+        }
+    }
+    dropped.sort()
+    let name = core.normalized(wanted.name)
+    let fits: Vec<Dropped> = [d.clone() for d in dropped if d.span.is_some()]
+    let near: Vec<Dropped> = [d.clone() for d in dropped if d.span.is_none() && core.normalized(d.name).contains(name)]
+    samples.say("\ndropped ${fits.len()} that fit the title, for no seeders, a fake size, or being an extra:")
+    for d in fits {
+        let rate: Option<f64> = match d.span { .Some(span) => mbps(wanted, span, d.size), .None => .None }
+        let reason = if d.seeders == .Some(0) { "no seeders" } else if (rate ?? 1.0) < 0.25 { "${std.text.fmt_f64_fixed_ties_even(rate ?? 0.0, 2)} Mbit/s" } else { "an extra" }
+        samples.say("  ${samples.left(reason, 12)}  ${d.name}")
+    }
+    samples.say("\ndropped ${near.len()} that do not fit, whose name holds the title:")
+    for d in near { samples.say("  ${match d.seeders { .Some(n) => "Some($n)", .None => "None" }} seeds  ${d.name}") }
+    samples.say("\ndropped ${dropped.len() - fits.len() - near.len()} others")
+}
+
+/// Mbit/s per film or episode, as the search works it out to drop a fake.
+fn mbps(wanted: core.Wanted, span: core.Span, size: Option<u64>) -> Option<f64> {
+    let episodes: u32 = match span {
+        .Film | .Episode(_) => 1,
+        .Season(_) => wanted.season_episodes ?? return .None,
+        .Seasons { first, last } => (wanted.season_episodes ?? return .None) * (last - first + 1),
+        .Complete => return .None,
+    }
+    let bytes: u64 = size ?? return .None
+    let runtime: u64 = wanted.runtime_s ?? return .None
+    .Some(bytes.to_f64() * 8.0 / (runtime.to_f64() * episodes.to_f64()) / 1000000.0)
+}

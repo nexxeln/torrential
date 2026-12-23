@@ -1,0 +1,64 @@
+/// Records what one source answers a query into its folder of fixtures.
+namespace samples.record
+
+const RSS_ITEMS: u64 = 40
+
+pub fn run(source: str, query: str) -> u8 needs { search.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let got: Result<(str, Vec<(str, Vec<u8>)>), core.Error> = try { search.record(search.SearchConfig {}, source, query)? }
+    match got {
+        .Err(e) => { samples.complain(e.line()); return 1 }
+        .Ok(recorded) => {
+            for (url, whole) in recorded.1 {
+                let body = trim_rss(whole)
+                let name = file_name(url, query, body)
+                if body.len() > samples.MAX_BODY { samples.say("skipped $url (${body.len()} bytes)"); continue }
+                let kept: Result<(), std.sys.IoError> = try { samples.keep("$source/$name", body)? }
+                if kept is .Err(e) { samples.complain("write the fixture: $e"); return 1 }
+                samples.say("$url -> $source/$name (${body.len()} bytes)")
+            }
+            samples.say("$source: ${recorded.0}")
+        }
+    }
+    0
+}
+
+/// The fixture's name for what `url` answered: its path, the query's words when it has a query, and what the body is.
+pub fn file_name(url: str, query: str, body: [u8]) -> str {
+    let asked = url.contains("?")
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    let path = match parsed { .Some(u) => u.path.clone(), .None => "" }
+    let parts: Vec<str> = core.text.split(path, "/")
+    while !parts.is_empty() && parts[0].is_empty() { let _: Option<str> = try parts.remove(0) }
+    while !parts.is_empty() && parts[parts.len() - 1].is_empty() { let _: Option<str> = try parts.pop() }
+    let stem = if parts.is_empty() { "index" } else { core.text.join(parts, "-") }
+    if asked { stem = "$stem-${slug(query)}" }
+    let start = core.text.ascii_lower(core.text.trim(std.text.from_utf8_lossy(body[0..std.num.min<u64>(body.len, 256)])))
+    let named = stem.ends_with(".torrent") || stem.ends_with(".json") || stem.ends_with(".xml") || stem.ends_with(".html")
+    let kind = if named { "" }
+        else if start.starts_with("{") || start.starts_with("[") { ".json" }
+        else if start.starts_with("<?xml") || start.starts_with("<rss") { ".xml" }
+        else if start.starts_with("d") && stem.contains("torrent") { ".torrent" }
+        else { ".html" }
+    "$stem$kind"
+}
+
+fn slug(s: str) -> str {
+    let words: Vec<str> = []
+    let word = ""
+    for c in std.text.chars(s) {
+        if std.text.is_alphanumeric(c) { std.text.push_char(mut word, c) } else if !word.is_empty() { words.push(core.text.lower(word)); word = "" }
+    }
+    if !word.is_empty() { words.push(core.text.lower(word)) }
+    core.text.join(words, "-")
+}
+
+/// A feed cut after `RSS_ITEMS` items, and anything else as it is.
+pub fn trim_rss(body: [u8]) -> Vec<u8> {
+    let text = std.text.from_utf8_lossy(body)
+    if !core.text.trim(text).starts_with("<?xml") { return body.to_vec() }
+    let pieces = core.text.split(text, "</item>")
+    if pieces.len() <= RSS_ITEMS { return body.to_vec() }
+    let rest = core.text.join(pieces[RSS_ITEMS..].to_vec(), "</item>")
+    if !rest.contains("<item>") { return body.to_vec() }
+    std.bytes.of_str("${core.text.join(pieces[0..RSS_ITEMS].to_vec(), "</item>")}</item>\n</channel>\n</rss>\n")
+}

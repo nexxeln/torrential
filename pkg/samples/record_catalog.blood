@@ -1,0 +1,55 @@
+/// Records what Cinemeta and IMDb's suggestions answer for the catalogue's tests. With arguments, records only the
+/// answers whose fixture names hold one of them, so the others keep what the tests expect:
+/// `blood run samples.main -- record_catalog sintel big-buck-bunny`.
+namespace samples.record_catalog
+
+const CINEMETA: str = "https://v3-cinemeta.strem.io/"
+const IMDB: str = "https://v3.sg.media-imdb.com/"
+
+/// Each recorded answer: where it is asked for, and its fixture.
+fn answers() -> Vec<(str, str, str)> {
+    [
+        (CINEMETA, "catalog/movie/top/search=night%20of%20the%20living%20dead.json", "cinemeta/search-movie-night-of-the-living-dead.json"),
+        (CINEMETA, "catalog/series/top/search=night%20of%20the%20living%20dead.json", "cinemeta/search-series-night-of-the-living-dead.json"),
+        (CINEMETA, "catalog/movie/top/search=sintel.json", "cinemeta/search-movie-sintel.json"),
+        (CINEMETA, "catalog/series/top/search=sintel.json", "cinemeta/search-series-sintel.json"),
+        (CINEMETA, "catalog/movie/top/search=big%20buck%20bunny.json", "cinemeta/search-movie-big-buck-bunny.json"),
+        (CINEMETA, "catalog/series/top/search=big%20buck%20bunny.json", "cinemeta/search-series-big-buck-bunny.json"),
+        (CINEMETA, "meta/movie/tt0063350.json", "cinemeta/meta-movie-tt0063350.json"),
+        (CINEMETA, "meta/series/tt0063350.json", "cinemeta/meta-series-tt0063350.json"),
+        (CINEMETA, "meta/movie/tt1727587.json", "cinemeta/meta-movie-tt1727587.json"),
+        (CINEMETA, "meta/series/tt1727587.json", "cinemeta/meta-series-tt1727587.json"),
+        (CINEMETA, "meta/series/tt0903747.json", "cinemeta/meta-series-tt0903747.json"),
+        // Cinemeta answers a series asked for as a film with another film's name.
+        (CINEMETA, "meta/movie/tt0903747.json", "cinemeta/meta-movie-tt0903747.json"),
+        (IMDB, "suggestion/x/sintel.json", "imdb/suggestion-sintel.json"),
+        (IMDB, "suggestion/x/breaking%20bad.json", "imdb/suggestion-breaking-bad.json"),
+        (IMDB, "suggestion/x/big%20buck%20bunny.json", "imdb/suggestion-big-buck-bunny.json"),
+        (IMDB, "suggestion/x/night%20of%20the%20living%20dead.json", "imdb/suggestion-night-of-the-living-dead.json"),
+        // Lists a video to leave out and a TV film to keep.
+        (IMDB, "suggestion/x/the%20matrix.json", "imdb/suggestion-the-matrix.json"),
+        (IMDB, "suggestion/x/the%20office.json", "imdb/suggestion-the-office.json"),
+        ("https://images.metahub.space/", "poster/small/tt1727587/img", "cinemeta/poster-small-tt1727587.jpg"),
+    ]
+}
+
+pub fn run(only: Vec<str>) -> u8 needs { search.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    for (base, path, name) in answers() {
+        if !only.is_empty() && !only.any({ o => name.contains(o) }) { continue }
+        let parsed: Option<std.url.Url> = try std.url.parse("$base$path")
+        let url: std.url.Url = parsed ?? return 1
+        // Any length, and a minute, where 0.8.1 waited for good.
+        let ask = search.Ask { url: url.clone(), agent: .Browser, cap: 64 << 20, until: std.sys.Clock.now() + 60_000_000_000 }
+        let got: Result<search.Reply, search.FetchError> = try { search.fetch_once(ask)? }
+        match got {
+            .Err(e) => { samples.complain("${url.text}: ${e.reason()}"); return 1 }
+            .Ok(reply) => {
+                if reply.body.len() > samples.MAX_BODY { samples.say("skipped ${url.text} (${reply.body.len()} bytes)"); continue }
+                let kept: Result<(), std.sys.IoError> = try { samples.keep(name, reply.body)? }
+                if kept is .Err(e) { samples.complain("write the fixture: $e"); return 1 }
+                samples.say("${url.text} -> $name (${reply.body.len()} bytes)")
+            }
+        }
+    }
+    0
+}
