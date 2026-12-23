@@ -1,0 +1,393 @@
+/// How torrential reaches an engine. Each request is a POST to the engine's HTTP port with a token: the one the engine
+/// wrote in its state folder for this user's torrential, or the device token `torrential connect` got by pairing with an
+/// engine on another machine. The engine answers in frames: the updates the request streams, then its reply. The request
+/// is HTTP/1.0, so the frames follow the head as they are, and the answer ends when the engine closes the connection.
+namespace daemon.wire
+
+/// The engine's own HTTP port.
+pub const PORT: u16 = 47919
+/// Where requests go on the engine's HTTP port.
+pub const PATH: str = "/engine"
+/// The type of an answer made of frames.
+pub const FRAMES: str = "application/x-torrential-frames"
+
+/// Why an engine did not answer. What a command says about it depends on which it is.
+@derive(Eq, Show)
+pub enum Failed {
+    /// Connecting, or waiting for more, took too long.
+    Late,
+    /// The connection ended before the answer did.
+    Ended { why: str },
+    /// This machine did not let the request out, as a sandbox does not.
+    Denied { why: str },
+    /// What came is not an answer an engine gives.
+    Unreadable { why: str },
+    Other { why: str },
+}
+
+pub fn Failed.why(f: Failed) -> str {
+    match f { .Late => "timed out", .Ended { why } | .Denied { why } | .Unreadable { why } | .Other { why } => why.clone() }
+}
+
+fn cut_short() -> Failed { Failed.Ended { why: "unexpected end of file" } }
+
+fn failed_of(e: fetch.Error) -> Failed {
+    match e {
+        .Timeout => .Late,
+        .Connect { fault } | .Decode { fault } => {
+            let why = fault.cause.clone()
+            let ended = [std.os.ECONNRESET, std.os.ECONNABORTED]
+            if fault.denied { return Failed.Denied { why } }
+            for code in ended { if why.ends_with("(os error $code)") { return Failed.Ended { why } } }
+            if why == "peer closed connection without sending TLS close_notify" || why == "tls handshake eof" { Failed.Ended { why } } else { Failed.Other { why } }
+        }
+        .Cancelled => Failed.Other { why: "operation canceled" },
+        .TooLarge { .. } => Failed.Other { why: "the answer is too long" },
+    }
+}
+
+/// What the engine writes in its state folder for this user's torrential: where it listens, and the token that lets a
+/// request in.
+@derive(Eq, Show, std.Json)
+pub struct Access {
+    /// The engine's HTTP port on 127.0.0.1.
+    pub port: u16
+    /// 32 random bytes as 64 hex digits, new each time the engine starts.
+    pub token: str
+}
+
+/// What an engine left at `path`, or None when none did. Fails with why it cannot be read.
+pub fn Access.read(path: str) -> Option<Access> needs { std.sys.Fs } fails { Failed } {
+    let bytes = match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => bytes,
+        .Err(e) => if e.kind is .NotFound { return .None } else { fail Failed.Other { why: daemon.files.why(e) } },
+    }
+    match (try std.json.decode_bytes<Access>(bytes)) { .Ok(access) => .Some(access), .Err(e) => fail Failed.Unreadable { why: "$e" } }
+}
+
+/// Writes this to `path`, so that only this user can read it.
+pub fn Access.write(a: Access, path: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let text: [u8] = std.json.encode(a)
+    daemon.files.write_private(path, text)?
+}
+
+/// Where this machine's engine answers.
+pub fn Access.address(a: Access) -> Address { Address.local(a.port) }
+
+/// Where an engine answers: `http://127.0.0.1:47919` for this machine's, or another machine's address. An `https`
+/// address reaches an engine behind a proxy such as Caddy, which the engine itself never needs.
+@derive(Eq, Show)
+pub struct Address {
+    pub tls: bool
+    /// A name, an IPv4 address, or an IPv6 address without brackets.
+    pub host: str
+    pub port: u16
+}
+
+/// What a person typed is not an address.
+@derive(Eq, Show)
+pub struct NotAddress { pub why: str }
+
+pub fn Address.local(port: u16) -> Address { Address { tls: false, host: "127.0.0.1", port } }
+
+/// Reads what a person types for an engine on another machine: a URL or a pairing link such as
+/// `http://nas.local:47919/pair#123456`, a `host:port`, or a name alone, such as a Tailscale machine's, for the engine's
+/// own port. A pairing link's code comes back with it.
+pub fn Address.parse(text: str) -> (Address, Option<str>) fails { NotAddress } {
+    let text = core.text.trim(text)
+    let whole = if text.contains("://") { text.clone() } else { "http://$text" }
+    let url = match (try std.url.parse(plain_host(whole))) { .Ok(url) => url, .Err(_) => fail NotAddress { why: "$text is not an address: ${fault(whole)}" } }
+    if url.scheme != "http" && url.scheme != "https" {
+        fail NotAddress { why: "$text is not an address: torrential speaks http and https, not ${url.scheme}" }
+    }
+    let tls = url.scheme == "https"
+    let port: u16 = url.port ?? if tls { 443 } else { PORT }
+    let code = core.text.trim(url.fragment ?? "")
+    (Address { tls, host: bare_host(url.host), port }, if code == "" { .None } else { .Some(code) })
+}
+
+/// `url` with its host in lower case, and the wide letters, digits and dots a Japanese or Chinese keyboard types there as
+/// plain ones, which `std.url` leaves to its callers.
+fn plain_host(url: str) -> str {
+    let from = (url.find("://") ?? return url.clone()) + 3
+    let rest = url[from..url.len()].clone()
+    let to = rest.len()
+    for end in ["/", "?", "#", "\\", ":"] { to = std.num.min<u64>(to, rest.find(end) ?? rest.len()) }
+    let host = ""
+    for c in rest[0..to].chars() {
+        let wide: u32 = c
+        let narrow = if wide >= 0xff0d && wide <= 0xff5a { wide - 0xfee0 } else { wide }
+        let kept = narrow >= '0' && narrow <= '9' || narrow >= 'A' && narrow <= 'Z' || narrow >= 'a' && narrow <= 'z' || narrow == '-' || narrow == '.'
+        std.text.push_scalar(mut host, if kept { std.text.Char(narrow) } else { c })
+    }
+    "${url[0..from]}${core.text.lower_each(host)}${rest[to..rest.len()]}"
+}
+
+/// The host of a URL without the brackets of an IPv6 address, and with the IPv4 address in one written as such.
+fn bare_host(host: str) -> str {
+    if !host.starts_with("[") { return host.clone() }
+    let bare = host[1..host.len() - 1].clone()
+    let halves = core.text.split(core.text.after(bare, "::ffff:") ?? return bare, ":")
+    if halves.len() != 2 { return bare }
+    let high = std.num.parse_u64_radix(halves[0], 16) ?? return bare
+    let low = std.num.parse_u64_radix(halves[1], 16) ?? return bare
+    "::ffff:${high >> 8}.${high & 255}.${low >> 8}.${low & 255}"
+}
+
+/// Why `text` is no URL.
+fn fault(typed: str) -> str {
+    let text = typed.replace("\t", "").replace("\n", "").replace("\r", "")
+    while text.len() > 0 && std.text.byte(text, text.len() - 1) <= ' ' { text = text[0..text.len() - 1].clone() }
+    while text.len() > 0 && std.text.byte(text, 0) <= ' ' { text = text[1..text.len()].clone() }
+    let end = text.find(":") ?? 0
+    if end == 0 { return "relative URL without a base" }
+    let bytes: [u8] = text
+    for i in 0..end {
+        let b = bytes[i]
+        let letter = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+        if !letter && (i == 0 || !(b >= '0' && b <= '9' || b == '+' || b == '-' || b == '.')) { return "relative URL without a base" }
+    }
+    let scheme = core.text.ascii_lower(text[0..end])
+    if scheme == "file" { return "invalid international domain name" }
+    let special = core.text.has(["http", "https", "ws", "wss", "ftp"], scheme)
+    let from = end + 1
+    while from < bytes.len && (bytes[from] == '/' || special && bytes[from] == '\\') { from += 1 }
+    let to = from
+    while to < bytes.len && bytes[to] != '/' && bytes[to] != '?' && bytes[to] != '#' && !(special && bytes[to] == '\\') { to += 1 }
+    let authority = text[from..to].clone()
+    let after_user = match core.text.rsplit_once(authority, "@") { .Some(p) => p.1, .None => authority }
+    let host_end = if after_user.starts_with("[") { (after_user.find("]") ?? return "invalid IPv6 address") + 1 } else { after_user.find(":") ?? after_user.len() }
+    let host = after_user[0..host_end].clone()
+    if host == "" { return "empty host" }
+    let alone: Option<std.url.Url> = try std.url.parse("${text[0..end]}://$host/")
+    if alone.is_some() { return "invalid port number" }
+    if host.starts_with("[") { return "invalid IPv6 address" }
+    if !special { return "invalid domain character" }
+    // Under another ending it is a name, and one that is wrong as a name is not taken for an address.
+    let named: Option<std.url.Url> = try std.url.parse("http://$host.a/")
+    if ends_in_a_number(host) && named.is_some() { "invalid IPv4 address" } else { "invalid international domain name" }
+}
+
+fn ends_in_a_number(host: str) -> bool {
+    let parts = core.text.split(host, ".")
+    let at = parts.len() - 1
+    let last = if at > 0 && parts[at] == "" { parts[at - 1].clone() } else { parts[at].clone() }
+    if core.text.is_digits(last) { return true }
+    let hex = core.text.after(core.text.ascii_lower(last), "0x") ?? return false
+    let bytes: [u8] = hex
+    for b in bytes { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+/// `host:port`, as a `Host` header names it.
+pub fn Address.authority(a: Address) -> str { if a.host.contains(":") { "[${a.host}]:${a.port}" } else { "${a.host}:${a.port}" } }
+
+pub fn Address.text(a: Address) -> str {
+    if !a.tls { return "http://${a.authority()}" }
+    let authority = a.authority()
+    if a.port == 443 { authority = authority[0..authority.len() - 4].clone() }
+    "https://$authority"
+}
+
+impl std.Json for Address {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
+    fn from_json(bytes: [u8], mut at: u64) -> Address fails { std.json.Bad } { Address.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Address fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let text = std.json.get_str(bytes, mut at)?
+        try { Address.parse(text)?.0 } catch { NotAddress { why } => fail core.codec.bad(start, why, .Str) }
+    }
+    fn absent() -> Address fails { std.json.Bad } { fail core.codec.missing("an engine's address") }
+}
+
+/// Who sends a request: the torrential release, and the protocol it speaks.
+@derive(Eq, Show)
+pub struct Client { pub version: str, pub wire: u32 }
+
+/// What torrential tells an engine it is. A device that pairs is named after its system.
+fn agent() -> str { "torrential/${daemon.VERSION} (${match std.os.target() { .MacOs => "Macintosh", .Windows => "Windows", _ => "Linux" }})" }
+
+/// The status and headers of an answer, with lowercase header names.
+@derive(Eq, Show)
+pub struct Head { pub status: u16, pub headers: Vec<(str, str)> }
+
+pub fn Head.header(h: Head, name: str) -> Option<str> {
+    for pair in h.headers { if pair.0 == name { return .Some(pair.1.clone()) } }
+    .None
+}
+
+/// The rest of an answer as it arrives. `close` ends the connection.
+pub struct Reader {
+    stream: fetch.Stream
+    /// Arrived and not yet taken.
+    held: std.bytes.Bytes
+    /// How long to wait for more, in nanoseconds, or no limit.
+    within: Option<u64>
+}
+
+pub fn Reader.close(move r: Reader) needs { std.sys.Net, std.sys.Poll } {
+    let Reader { stream, .. } = r
+    stream.close()
+}
+
+pub fn Reader.wait_at_most(mut r: Reader, within: Option<u64>) { r.within = within }
+
+fn deadline(within: Option<u64>) -> u64 needs { std.sys.Clock } { match within { .Some(ns) => std.sys.Clock.now().saturating_add(ns), .None => fetch.NEVER } }
+
+/// Waits for more, and answers false at the end.
+fn Reader.more(mut r: Reader) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let until = deadline(r.within)
+    try { r.stream.read(mut r.held, until)? } catch { e => fail failed_of(e) }
+}
+
+/// Moves what arrives next onto `into`, and answers false at the end.
+pub fn Reader.read(mut r: Reader, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    if r.held.len() == 0 && !r.more()? { return false }
+    into.push_bytes(r.held.view_of())
+    r.held.clear()
+    true
+}
+
+/// The next line with its end, or what is left when the answer ends without one. Empty at the end.
+fn Reader.line(mut r: Reader) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let seen: u64 = 0
+    let ended = false
+    let size = loop {
+        let bytes = r.held.view_of()
+        while seen < bytes.len && bytes[seen] != '\n' { seen += 1 }
+        if seen < bytes.len { break seen + 1 }
+        if ended { break seen }
+        ended = !r.more()?
+    }
+    let line: Option<str> = try std.text.from_utf8_slice(r.held.view_range(0, size))
+    r.held.consume(size)
+    match line { .Some(line) => line, .None => fail Failed.Unreadable { why: "stream did not contain valid UTF-8" } }
+}
+
+/// The next frame, or None when the engine closed the connection between frames.
+pub fn Reader.frame<T: std.Json>(mut r: Reader) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    if r.held.len() == 0 && !r.more()? { return .None }
+    loop {
+        let place = try { core.next_frame(r.held.view_of(), 0)? } catch { bad => fail Failed.Unreadable { why: bad.text() } }
+        if place is .Some(p) {
+            let read: Result<T, core.BadFrame> = try { core.decode_frame<T>(r.held.view_range(p.0, p.1))? }
+            r.held.consume(p.1)
+            return match move read { .Ok(value) => .Some(value), .Err(bad) => fail Failed.Unreadable { why: bad.text() } }
+        }
+        if !r.more()? { fail Failed.Ended { why: "failed to fill whole buffer" } }
+    }
+}
+
+/// Sends `method target` with `headers` and `body` to the engine at `address`, waiting at most `within` nanoseconds to
+/// connect and for each read and write, and reads the head of the answer. The rest of the answer follows in the reader.
+pub fn exchange(address: Address, method: str, target: str, headers: [(str, str)], body: [u8], within: u64) -> (Head, Reader)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+    let head = "$method $target HTTP/1.0\r\nHost: ${address.authority()}\r\nUser-Agent: ${agent()}\r\n"
+    for h in headers { head.push("${h.0}: ${h.1}\r\n") }
+    if method == "POST" { head.push("Content-Length: ${body.len}\r\n") }
+    head.push("\r\n")
+    let sent: Vec<u8> = []
+    let text: [u8] = head
+    sent.push_bytes(text)
+    sent.push_bytes(body)
+    let reader = Reader { stream: open(address, within)?, held: std.bytes.Bytes.new(), within: .Some(within) }
+    let answered: Result<Head, Failed> = try {
+        reader.send(sent)?
+        reader.head()?
+    }
+    match move answered {
+        .Ok(head) => (head, reader),
+        .Err(e) => {
+            reader.close()
+            fail e
+        }
+    }
+}
+
+fn Reader.send(mut r: Reader, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let until = deadline(r.within)
+    try { r.stream.write(bytes, until)? } catch { e => fail failed_of(e) }
+}
+
+fn Reader.head(mut r: Reader) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let first = r.line()?
+    if first == "" { fail cut_short() }
+    let words = core.text.split(first, " ")
+    let status: Option<u32> = if words.len() > 1 { core.text.parse_u32(words[1]) } else { .None }
+    let code = match status { .Some(n) => if n <= 65535 { n.to_u16() } else { fail not_http(first) }, .None => fail not_http(first) }
+    let headers: Vec<(str, str)> = []
+    loop {
+        let line = r.line()?
+        if line == "" { fail cut_short() }
+        if line == "\r\n" { return Head { status: code, headers } }
+        if core.text.split_once(line, ":") is .Some(pair) { headers.push((core.text.ascii_lower(core.text.trim(pair.0)), core.text.trim(pair.1))) }
+    }
+}
+
+fn not_http(line: str) -> Failed { Failed.Unreadable { why: "not HTTP: ${core.text.quoted(line)}" } }
+
+/// A connection to `address`. TLS trusts what the system trusts.
+fn open(address: Address, within: u64) -> fetch.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+    let roots = if address.tls {
+        try { tls.TrustStore.system()? } catch { e => fail Failed.Other { why: "$e" } }
+    } else {
+        tls.TrustStore.new()
+    }
+    let client = fetch.Client.new(fetch.Options { agent: "", roots })
+    let opened: Result<fetch.Stream, fetch.Error> = try { client.connect(address.host, address.port, address.tls, deadline(.Some(within)))? }
+    client.close()
+    match move opened { .Ok(stream) => stream, .Err(e) => fail failed_of(e) }
+}
+
+/// How the engine answered a request.
+pub enum Answer {
+    /// The frames of the reply.
+    Frames(Reader),
+    /// An answer without frames, by its status, such as 401 for a token the engine does not take.
+    Status(u16),
+}
+
+/// Sends `request` to the engine at `address` with `token`, and reads the head of the answer, waiting at most `within`
+/// nanoseconds to connect and for each read.
+pub fn post(address: Address, token: str, client: Client, request: core.Request, within: u64) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+    let version = ""
+    std.url.encode_form(mut version, client.version)
+    let headers = [("Authorization", "Bearer $token"), ("Content-Type", "application/json")]
+    let body: [u8] = std.json.encode(request)
+    let (head, reader) = exchange(address, "POST", "$PATH?version=$version&wire=${client.wire}", headers, body, within)?
+    if head.status == 200 { return Answer.Frames(reader) }
+    reader.close()
+    Answer.Status(head.status)
+}
+
+/// Where an engine serves file `index` of download `id`, whole or in ranges, under its own name.
+pub fn file_route(id: core.TorrentId, index: u32, path: str) -> str { "/${id.hex()}/$index/${url_name(path)}" }
+
+/// The last part of `path`, percent-encoded for a URL.
+pub fn url_name(path: str) -> str {
+    let name = match core.text.rsplit_once(path, "/") { .Some(p) => p.1, .None => path.clone() }
+    let out = ""
+    let bytes: [u8] = name
+    for b in bytes {
+        let plain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain { std.text.push_byte(mut out, b & 127) } else { out.push("%${HEX[(b >> 4).to_u64()]}${HEX[(b & 15).to_u64()]}") }
+    }
+    out
+}
+
+const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+/// Sends `request` to this machine's engine and reads its reply, which comes in one frame.
+pub fn ask(access: Access, client: Client, request: core.Request) -> core.Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+    match move post(access.address(), access.token, client, request, request.within_ms() * 1_000_000)? {
+        .Frames(reader) => {
+            let read: Result<Option<core.Response>, Failed> = try { reader.frame<core.Response>()? }
+            reader.close()
+            match move read { .Ok(.Some(reply)) => reply, .Ok(.None) => fail cut_short(), .Err(e) => fail e }
+        }
+        .Status(status) => fail Failed.Other { why: "the engine answered $status" },
+    }
+}

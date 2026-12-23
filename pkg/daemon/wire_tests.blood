@@ -1,0 +1,189 @@
+namespace daemon.wire
+
+fn read(text: str) -> str {
+    try {
+        let (address, code) = Address.parse(text)?
+        "${address.text()} ${code ?? "-"}"
+    } catch { NotAddress { why } => why }
+}
+
+test "an address is read from a pairing link, a URL, a host and port, or a name" {
+    let cases = [
+        ("http://nas.local:47919/pair#123456", "http://nas.local:47919 123456"),
+        ("nas.local:47919", "http://nas.local:47919 -"),
+        ("  NAS.local  ", "http://nas.local:47919 -"),
+        ("my-server", "http://my-server:47919 -"),
+        ("my-server.tail1234.ts.net", "http://my-server.tail1234.ts.net:47919 -"),
+        ("100.101.102.103:8080", "http://100.101.102.103:8080 -"),
+        ("[fd7a:115c:a1e0::1]:47919", "http://[fd7a:115c:a1e0::1]:47919 -"),
+        ("https://tv.example.com", "https://tv.example.com -"),
+        ("https://tv.example.com:8443/", "https://tv.example.com:8443 -"),
+        ("ＮＡＳ．local", "http://nas.local:47919 -"),
+        ("Übung.local", "http://xn--bung-zra.local:47919 -"),
+        ("ftp://nas.local", "ftp://nas.local is not an address: torrential speaks http and https, not ftp"),
+        ("http://", "http:// is not an address: empty host"),
+        ("nas.local:99999", "nas.local:99999 is not an address: invalid port number"),
+    ]
+    for c in cases { assert read(c.0) == c.1 }
+    let tailnet = Address.parse("my-server.tail1234.ts.net")?.0
+    assert std.json.encode(tailnet) == "\"http://my-server.tail1234.ts.net:47919\""
+    assert std.json.decode<Address>("\"http://my-server.tail1234.ts.net:47919\"")? == tailnet
+    assert (try std.json.decode<Address>("\"ftp://nas\"")) is .Err(_)
+    assert Address.local(47919).authority() == "127.0.0.1:47919"
+}
+
+test "a file's address ends in its name" {
+    assert url_name("a/b/Big Buck é.mkv") == "Big%20Buck%20%C3%A9.mkv" && url_name("x~_-.") == "x~_-." && url_name("a/") == ""
+}
+
+test "only this user can read the token, and one that is damaged says so" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("access")?
+        defer dir.close()?
+        let path = "${dir.path()}/engine-token"
+        assert Access.read(path)? is .None
+        let access = Access { port: 47919, token: std.text.repeat("ab", 32) }
+        access.write(path)?
+        assert Access.read(path)? == .Some(access)
+        assert std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 == 0o600
+        std.sys.Fs.write(path, ['{'])?
+        assert (try Access.read(path)) is .Err(.Unreadable { .. })
+    }
+}
+
+/// Waits for one connection at `listener`, reads its request, writes `says`, and either closes or, with `hold`, waits
+/// for the other side to. Answers the request.
+fn engine(listener: std.os.Fd, says: Vec<u8>, hold: bool) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    let heard: Result<str, std.sys.IoError> = try { converse(fd, says, hold)? }
+    std.sys.Net.close(move fd)?
+    heard?
+}
+
+fn converse(fd: std.os.Fd, says: Vec<u8>, hold: bool) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let heard = std.bytes.Bytes.new()
+    while true {
+        let text = std.text.from_utf8_lossy(heard.view_of())
+        if text.contains("\r\n\r\n") && (text.starts_with("GET") || text.ends_with("}")) { break }
+        if std.sys.Net.recv_upto(fd, mut heard, 65536)? == 0 { break }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(says)
+    let sent: u64 = 0
+    while sent < out.len() { sent += std.sys.Net.send_from(fd, out, sent)? }
+    let rest = std.bytes.Bytes.new()
+    if hold { let _ = std.sys.Net.recv_upto(fd, mut rest, 1)? }
+    std.text.from_utf8_lossy(heard.view_of())
+}
+
+const SECOND: u64 = 1_000_000_000
+
+/// What `then` answers of an engine that says `says`, and the request that engine heard.
+fn with_engine(says: Vec<u8>, hold: bool, then: |Access| -> str) -> (str, str)
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+    let access = Access { port: std.sys.Net.local_port(listener) ?? 0, token: "abc" }
+    let answered = ""
+    let heard = ""
+    scope {
+        let server = fork { engine(listener, says, hold) ?? "failed" }
+        answered = then(access)
+        heard = std.tasks.Task.join_ok(move server)
+    }
+    std.sys.Net.close(move listener)?
+    (answered, heard)
+}
+
+fn told(r: Result<core.Response, Failed>) -> str {
+    match r {
+        .Ok(reply) => std.json.encode(reply),
+        .Err(.Late) => "late", .Err(.Ended { why }) => "ended: $why", .Err(.Denied { why }) => "denied: $why",
+        .Err(.Unreadable { why }) => "unreadable: $why", .Err(.Other { why }) => "other: $why",
+    }
+}
+
+fn asked(says: Vec<u8>) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    with_engine(says, false, |access| told(try ask(access, Client { version: "0.8.1+é", wire: 12 }, core.Request.Hello)))?
+}
+
+fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+test "a request is a POST with the token, and its reply is one frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let reply = core.Response.Hello { engine_version: "0.8.1", wire: 12, pid: 7 }
+        let says = bytes("HTTP/1.0 200 OK\r\nContent-Type: $FRAMES\r\n\r\n")
+        says.push_bytes(core.encode_frame(reply))
+        let (answered, heard) = asked(says)?
+        assert answered == std.json.encode(reply)
+        let lines = core.text.split(heard, "\r\n")
+        assert lines[0] == "POST /engine?version=0.8.1%2B%C3%A9&wire=12 HTTP/1.0"
+        assert lines[1].starts_with("Host: 127.0.0.1:") && lines[2].starts_with("User-Agent: torrential/0.8.1 (")
+        assert [line.clone() for line in lines[3..lines.len()]] == ["Authorization: Bearer abc", "Content-Type: application/json", "Content-Length: 14", "", "{\"op\":\"hello\"}"]
+    }
+}
+
+test "an answer that is not one says what it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cases = [
+            ("", "ended: unexpected end of file"),
+            ("HTTP/1.0 401 Unauthorized\r\n\r\n", "other: the engine answered 401"),
+            ("HTTP/1.0 200 OK\r\nA: b\r\n", "ended: unexpected end of file"),
+            ("SSH-2.0-x\r\n", "unreadable: not HTTP: \"SSH-2.0-x\\r\\n\""),
+            ("HTTP/1.0 99999 x\r\n\r\n", "unreadable: not HTTP: \"HTTP/1.0 99999 x\\r\\n\""),
+            ("HTTP/1.0 200 OK\r\n\r\n", "ended: unexpected end of file"),
+            ("HTTP/1.0 200 OK\r\n\r\n\0\0", "ended: failed to fill whole buffer"),
+            ("HTTP/1.0 200 OK\r\n\r\n\0\0\0\x05ab", "ended: failed to fill whole buffer"),
+            ("HTTP/1.0 200 OK\r\n\r\n\x7f\0\0\0", "unreadable: a 2130706432-byte frame is over the 33554432-byte limit"),
+        ]
+        for c in cases { assert asked(bytes(c.0))?.0 == c.1 }
+    }
+}
+
+test "an engine that says nothing is late, and one that is not there refuses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let quiet = with_engine([], true, |access| {
+            match move (try post(access.address(), "abc", Client { version: "1", wire: 12 }, core.Request.Hello, SECOND / 10)) {
+                .Err(e) => told(.Err(e)),
+                .Ok(.Status(_)) => "a status",
+                .Ok(.Frames(reader)) => {
+                    reader.close()
+                    "frames"
+                }
+            }
+        })?
+        assert quiet.0 == "late"
+        assert told(try ask(Access { port: 1, token: "" }, Client { version: "1", wire: 12 }, core.Request.Hello)) == "other: Connection refused (os error 111)"
+    }
+}
+
+test "an answer is read in pieces, with its headers in lower case" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (body, heard) = with_engine(bytes("HTTP/1.1 206 Partial Content\r\nContent-Range:  bytes 0-4/5 \r\nnothing\r\n\r\nhello"), false, |access| {
+            match move (try exchange(access.address(), "GET", "/x", [("Range", "bytes=0-")], [], SECOND)) {
+                .Err(e) => told(.Err(e)),
+                .Ok(answer) => {
+                    let (head, reader) = move answer
+                    let into = std.bytes.Bytes.new()
+                    while (reader.read(mut into) ?? false) {}
+                    reader.close()
+                    "${head.status} ${head.header("content-range") ?? "-"} ${std.text.from_utf8_lossy(into.view_of())}"
+                }
+            }
+        })?
+        assert body == "206 bytes 0-4/5 hello"
+        assert heard.starts_with("GET /x HTTP/1.0\r\n") && heard.ends_with("\r\nRange: bytes=0-\r\n\r\n") && !heard.contains("Content-Length")
+    }
+}
+
+test "fuzz: any text is an address or says why, and an address reads back as itself" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let t = std.Tape.replaying([rng.next() for _ in 0..16])
+    let parts = ["http", "https", "ftp", "a", ":", "/", "//", "://", "@", "#", "?", "[", "]", "::1", "ffff", ".", "1", "0x", "255", "65536", " ", "%41", "\\", "é", "-", "\0", "\t"]
+    let text = ""
+    for _ in 0..t.pick(12) { text.push(parts[t.pick(parts.len)]) }
+    let got: Result<(Address, Option<str>), NotAddress> = try { Address.parse(text)? }
+    match got {
+        .Ok(found) => assert (try { Address.parse(found.0.text())?.0 }) == Result.Ok(found.0),
+        .Err(e) => assert e.why.starts_with("${core.text.trim(text)} is not an address: "),
+    }
+}
