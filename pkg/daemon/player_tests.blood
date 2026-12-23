@@ -1,0 +1,159 @@
+namespace daemon.player
+
+const VIDEO: str = "http://127.0.0.1:47919/4c1e9a5d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c/0/Night.mp4"
+const ENGLISH: str = "http://127.0.0.1:47919/4c1e9a5d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c/3/Night.en.srt"
+const FRENCH: str = "http://127.0.0.1:47919/4c1e9a5d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c/4/Night.fr.srt"
+
+fn argv(kind: Kind, program: str, move subtitles: Vec<str>, move language: Option<str>) -> Vec<str> {
+    let launch = Launch { video: VIDEO, subtitles, language, title: "Night of the Living Dead (1968)" }
+    let (program, args) = command(Player { kind, program: program.clone() }, launch)
+    let out: Vec<str> = [program]
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+fn told(kind: Kind) -> str {
+    let launch = Launch { video: VIDEO, audio: ["ml", "mal", "en"], title: "Night" }
+    for a in command(Player { kind, program: "player" }, launch).1 { if a.contains("lang") { return a.clone() } }
+    ""
+}
+
+test "each player is told which audio to play" {
+    assert told(.Iina) == "--mpv-alang=ml,mal,en"
+    assert told(.Mpv) == "--alang=ml,mal,en"
+    assert told(.Vlc) == "--audio-language=ml,mal,en"
+    assert told(.Program) == ""
+}
+
+test "IINA gets every subtitle in one escaped list" {
+    let cli = "/Applications/IINA.app/Contents/MacOS/iina-cli"
+    assert argv(.Iina, cli, [ENGLISH, FRENCH], .Some("en")) == [
+        cli.clone(),
+        "--no-stdin",
+        "--mpv-sub-files=http\\://127.0.0.1\\:47919/4c1e9a5d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c/3/Night.en.srt:http\\://127.0.0.1\\:47919/4c1e9a5d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c/4/Night.fr.srt",
+        "--mpv-slang=en",
+        "--mpv-force-media-title=Night of the Living Dead (1968)",
+        VIDEO,
+    ]
+    assert argv(.Iina, cli, [], .None) == [cli, "--no-stdin", "--mpv-force-media-title=Night of the Living Dead (1968)", VIDEO]
+}
+
+test "mpv gets one sub-file per subtitle" {
+    assert argv(.Mpv, "/opt/homebrew/bin/mpv", [ENGLISH, FRENCH], .Some("en")) == [
+        "/opt/homebrew/bin/mpv",
+        "--sub-file=$ENGLISH",
+        "--sub-file=$FRENCH",
+        "--slang=en",
+        "--force-media-title=Night of the Living Dead (1968)",
+        VIDEO,
+    ]
+}
+
+test "VLC gets subtitles as input slaves" {
+    assert argv(.Vlc, "/Applications/VLC.app/Contents/MacOS/VLC", [ENGLISH, FRENCH], .Some("fr")) == [
+        "/Applications/VLC.app/Contents/MacOS/VLC",
+        "--input-slave=$ENGLISH#$FRENCH",
+        "--sub-language=fr",
+        "--meta-title=Night of the Living Dead (1968)",
+        VIDEO,
+    ]
+}
+
+fn started(kind: Kind, program: str) -> Vec<str> {
+    command(Player { kind, program: program.clone() }, Launch { video: VIDEO, title: "Night", start: .Some(std.time.Duration { ns: 200_900_000_000 }) }).1
+}
+
+test "each known player starts at the whole second a person stopped" {
+    assert started(.Iina, "/Applications/IINA.app/Contents/MacOS/iina-cli") == ["--no-stdin", "--mpv-force-media-title=Night", "--mpv-start=200", VIDEO]
+    assert started(.Mpv, "/opt/homebrew/bin/mpv") == ["--force-media-title=Night", "--start=200", VIDEO]
+    assert started(.Vlc, "/Applications/VLC.app/Contents/MacOS/VLC") == ["--meta-title=Night", "--start-time=200", VIDEO]
+    assert started(.Opener, "/usr/bin/xdg-open") == [VIDEO]
+    assert started(.Program, "/usr/local/bin/play") == [VIDEO]
+}
+
+/// Whether the program says where it is, and what it is started with, on one line.
+fn given(program: str) -> str {
+    let player = Player { kind: .Program, program: program.clone() }
+    let launch = Launch {
+        video: VIDEO, language: .Some("en"), title: "Night", start: .Some(std.time.Duration { ns: 200_900_000_000 }),
+        socket: .Some("/tmp/th/run/player-1.sock"),
+    }
+    "${player.says_where()} ${core.text.join(command(player, launch).1, " ")}"
+}
+
+test "a program given as a path starts where a person stopped, and says where it is, as the known player it is named" {
+    let mpv = "true --start=200 --input-ipc-server=/tmp/th/run/player-1.sock $VIDEO"
+    let iina = "true --mpv-start=200 --mpv-input-ipc-server=/tmp/th/run/player-1.sock $VIDEO"
+    let vlc = "false --start-time=200 $VIDEO"
+    let other = "false $VIDEO"
+    assert given("/opt/homebrew/bin/mpv") == mpv
+    assert given("/usr/local/bin/MPV") == mpv
+    assert given("/usr/local/bin/iina") == iina
+    assert given("/Applications/IINA.app/Contents/MacOS/iina-cli") == iina
+    assert given("/Applications/IINA.app/Contents/MacOS/IINA") == iina
+    assert given("/usr/bin/vlc") == vlc
+    assert given("/Applications/VLC.app/Contents/MacOS/VLC") == vlc
+    assert given("/usr/local/bin/mpv-wrapper") == other
+    assert given("/usr/local/bin/play") == other
+}
+
+test "other programs get only the URL" {
+    assert argv(.Opener, "/usr/bin/xdg-open", [ENGLISH], .Some("en")) == ["/usr/bin/xdg-open", VIDEO]
+    assert argv(.Program, "/usr/local/bin/play", [ENGLISH], .None) == ["/usr/local/bin/play", VIDEO]
+}
+
+test "config names a player or an absolute path" {
+    assert Choice.parse("iina") == Option.Some(Choice.Iina)
+    assert Choice.parse("mpv") == Option.Some(Choice.Mpv)
+    assert Choice.parse("vlc") == Option.Some(Choice.Vlc)
+    assert Choice.parse("/usr/local/bin/play") == Option.Some(Choice.Program { path: "/usr/local/bin/play" })
+    for wrong in ["celluloid", "bin/play", "IINA", ""] { assert Choice.parse(wrong).is_none() }
+}
+
+test "the first runnable mpv on PATH is found, then VLC, then the desktop's opener" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("player")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        for folder in ["a", "b", "c"] { std.sys.Fs.create_dir_mode("$root/$folder", 0o700)? }
+        let env = daemon.Env.of([("PATH", "$root/none:$root/a:$root/b:$root/c")])
+        assert find(.None, env).is_none()
+        let nothing: [u8] = ""
+        std.sys.Fs.write("$root/c/xdg-open", nothing.to_vec())?
+        host.set_mode("$root/c/xdg-open", 0o755)?
+        assert find(.None, env) == Option.Some(Player { kind: .Opener, program: "$root/c/xdg-open" })
+        std.sys.Fs.write("$root/b/vlc", nothing.to_vec())?
+        host.set_mode("$root/b/vlc", 0o755)?
+        assert find(.None, env) == Option.Some(Player { kind: .Vlc, program: "$root/b/vlc" })
+        // One that may not run is passed over.
+        std.sys.Fs.write("$root/a/mpv", nothing.to_vec())?
+        host.set_mode("$root/a/mpv", 0o644)?
+        std.sys.Fs.symlink("$root/b/vlc", "$root/b/mpv")?
+        assert find(.None, env) == Option.Some(Player { kind: .Mpv, program: "$root/b/mpv" })
+        assert find(.Some(.Vlc), env) == Option.Some(Player { kind: .Vlc, program: "$root/b/vlc" })
+        assert find(.Some(.Iina), env).is_none()
+    }
+}
+
+test "a player starts with its arguments, and one that is not there says so" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("player")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        let script: [u8] = "#!/bin/sh\necho \"$$@\" > \"$$0.part\" && mv \"$$0.part\" \"$$0.said\"\n"
+        std.sys.Fs.write("$root/vlc", script.to_vec())?
+        host.set_mode("$root/vlc", 0o755)?
+        Player { kind: .Program, program: "$root/vlc" }.launch(Launch { video: VIDEO, title: "Night", start: .Some(std.time.Duration { ns: 5_000_000_000 }) })?
+        let waited: u64 = 0
+        while !std.sys.Fs.exists("$root/vlc.said")? && waited < 500 { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }); waited += 1 }
+        assert std.sys.Fs.read_text("$root/vlc.said")? == "--start-time=5 $VIDEO\n"
+        let gone: Result<(), core.Error> = try Player { kind: .Program, program: "$root/none" }.launch(Launch { video: VIDEO, title: "Night" })
+        match gone {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.message == "cannot start $root/none: No such file or directory (os error 2)"
+                assert e.code == core.ErrorCode.Usage
+            }
+        }
+    }
+}
