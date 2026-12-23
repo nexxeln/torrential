@@ -459,6 +459,67 @@ test "a download limit holds a torrent back until it is lifted" {
     }
 }
 
+test "a pause stops every write" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "pause", [("a.bin", 200_000), ("b.bin", 280_000)], .V1)
+            seeded(f, [], { peer => started("$root/state", [peer], { mut k =>
+                let t = f.order("$root/dl", [true, true])
+                t.paused = true
+                k.does(.Add(t))
+                k.does(.Limit { id: f.id, rate: .Some(65_536) })
+                k.does(.Resume(f.id))
+                let end = std.sys.Clock.now() + PATIENCE
+                while k.has(f.id) < 65_536 && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
+                k.does(.Pause(f.id))
+                let _ = k.until({ e => is_paused(e) })
+                let had = k.has(f.id)
+                expect(had >= 65_536 && had < 480_000)
+                let before = [bytes_at("$root/dl/pause/${f.paths[n]}") for n in 0u64..2]
+                expect(!k.idle(SECOND * 3 / 2).any({ e => e is .Stats { .. } }))
+                expect([bytes_at("$root/dl/pause/${f.paths[n]}") for n in 0u64..2] == before)
+                expect(k.has(f.id) == had)
+            }) })
+        })?
+    }
+}
+
+test "a torrent added again from resume data has no download limit" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "relimited", [("a.bin", 2_000_000)], .V1)
+            seeded(f, [], { peer =>
+                let saved: Vec<Vec<u8>> = []
+                started("$root/state", [peer], { mut k =>
+                    let t = f.order("$root/dl", [true])
+                    t.paused = true
+                    k.does(.Add(t))
+                    k.does(.Limit { id: f.id, rate: .Some(16_384) })
+                    k.does(.Resume(f.id))
+                    let end = std.sys.Clock.now() + PATIENCE
+                    while k.has(f.id) == 0 && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
+                    k.does(.SaveResume(f.id))
+                    for e in k.until({ e => e is .ResumeData { .. } }) { if e is .ResumeData { data, .. } { saved.push(data.clone()) } }
+                    let had = k.has(f.id)
+                    expect(had > 0 && had < 500_000)
+                })
+                expect(saved.len() == 1)
+                started("$root/state", [peer], { mut k =>
+                    let t = f.order("$root/dl", [true])
+                    t.resume_data = .Some(saved[0].clone())
+                    let from = std.sys.Clock.now()
+                    k.does(.Add(t))
+                    let _ = k.until({ e => is_finished(e) })
+                    // At the limit it takes a minute and a half.
+                    expect(std.sys.Clock.now() - from < 20 * SECOND)
+                    k.settle(f.id)
+                    expect(f.intact("$root/dl", 0))
+                })
+            })
+        })?
+    }
+}
+
 test "nothing is uploaded to a peer that needs it" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
