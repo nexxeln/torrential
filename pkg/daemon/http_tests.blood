@@ -98,7 +98,7 @@ test "the public address lets its own https page in and no other" {
     assert !through_proxy("other.example.com", .None, .None)
 }
 
-fn read(text: str) -> Option<Request> {
+fn request_of(text: str) -> Option<Request> {
     let bytes: [u8] = text
     match head(bytes) { .Whole(r, _) => .Some(r), _ => .None }
 }
@@ -111,7 +111,7 @@ fn reads(text: str) -> str {
 
 fn proxied(p: Peer, host: str, by: Option<str>) -> Peer {
     let line = match by { .Some(from) => "X-Forwarded-For: $from\r\n", .None => "" }
-    match read("GET /api/jobs HTTP/1.1\r\nHost: $host\r\n$line\r\n") {
+    match request_of("GET /api/jobs HTTP/1.1\r\nHost: $host\r\n$line\r\n") {
         .Some(r) => p.of_request(r, addressing(.None, false, .Some("https://tv.example.com"))),
         .None => p,
     }
@@ -168,12 +168,12 @@ test "a head is read once it is whole, and what is no HTTP is refused" {
 }
 
 test "a request keeps the cookie, the token and what follows the connection" {
-    let r = read("POST /engine?version=0.8.1&wire=3&none= HTTP/1.1\r\ncookie: a=b; Torrential_Device=AB12\r\nAuthorization: Bearer  C0FFEE \r\ncontent-type: application/json\r\nContent-Length: 12\r\n\r\n") ?? return assert false
+    let r = request_of("POST /engine?version=0.8.1&wire=3&none= HTTP/1.1\r\ncookie: a=b; Torrential_Device=AB12\r\nAuthorization: Bearer  C0FFEE \r\ncontent-type: application/json\r\nContent-Length: 12\r\n\r\n") ?? return assert false
     assert r.cookie == .Some("ab12")
     assert r.bearer == .Some("c0ffee")
     assert (r.param("version"), r.param("none"), r.param("more")) == (.Some("0.8.1"), .None, .None)
     assert (r.length, r.keep_alive, r.chunks) == (12, true, true)
-    let old = read("GET / HTTP/1.0\r\n\r\n") ?? return assert false
+    let old = request_of("GET / HTTP/1.0\r\n\r\n") ?? return assert false
     assert (old.keep_alive, old.chunks) == (false, false)
 }
 

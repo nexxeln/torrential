@@ -1,0 +1,264 @@
+/// The engine's HTTP server. It serves downloads to video players, the web app with its API, and the requests of torrential at
+/// `wire.PATH`, this user's and paired machines'. It listens on 127.0.0.1, and on the home network too while a phone or TV is
+/// paired. A request for bytes that have not arrived asks the engine for their pieces first and waits for them, so a player can
+/// start and seek while the rest of the file downloads.
+namespace daemon.http
+
+/// How often the engine tries the home network again while another program holds its port.
+const RETRY: u64 = 2 * daemon.SECOND
+/// How long the engine waits after it fails to accept a connection, such as when it has no file descriptor left, before it
+/// tries again.
+const BACKOFF: u64 = daemon.SECOND
+const BACKLOG: i32 = 1024
+/// Tasks that the engine itself, its searches and its casts need, which connections leave free.
+const TASKS_KEPT: u64 = 60
+const V4: std.sys.Token = std.sys.Token { raw: 1 }
+const V6: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// The socket the engine listens on, and where it takes connections from.
+pub struct Listener { fd: std.os.Fd, pub reach: daemon.devices.Reach }
+
+pub fn Listener.port(l: Listener) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(l.fd)? }
+
+pub fn Listener.close(move l: Listener) needs { std.sys.Net } { let Listener { fd, .. } = l; std.sys.Net.close_quiet(move fd) }
+
+/// Binds the first of `ports` that is free where `reach` says, or any free port when other programs hold them all.
+pub fn bind(ports: Vec<u16>, reach: daemon.devices.Reach) -> Listener needs { std.sys.Net } fails { std.sys.IoError } {
+    for port in ports {
+        if answers(port) { continue }
+        let taken: Option<Listener> = try listener(reach, port)
+        match move taken { .Some(l) => return l, .None => {} }
+    }
+    listener(reach, 0)?
+}
+
+/// Whether a program already takes connections on 127.0.0.1 at `port`. macOS lets a socket on 127.0.0.1 share a port with
+/// another program's socket on every address, or the other way round, so the bind alone would leave the browser and the CLI
+/// talking to the other engine.
+fn answers(port: u16) -> bool needs { std.sys.Net } {
+    let reached: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 500_000_000 }))
+    match move reached { .Some(fd) => { std.sys.Net.close_quiet(move fd); true }, .None => false }
+}
+
+/// A listening socket on `port` where `reach` says.
+fn listener(reach: daemon.devices.Reach, port: u16) -> Listener needs { std.sys.Net } fails { std.sys.IoError } {
+    let address = match reach { .Loopback => std.sys.SocketAddr.localhost(port), .Network => std.sys.SocketAddr.unspecified(port) }
+    // The last engine's port is free at once, though it is in TIME_WAIT, since the layer sets SO_REUSEADDR.
+    let fd = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: BACKLOG })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    Listener { fd, reach }
+}
+
+/// What the accept loop listens on. Each vector holds one socket at most: `v4` always one but while it moves, and `v6` one for
+/// IPv6 alone beside it on the home network, so a device on a tailnet reaches the engine at its IPv6 address there too. One
+/// socket for both would let macOS hand it the port while another program holds IPv4.
+struct Doors { poll: std.sys.Poller, events: Vec<std.sys.PollEvent> = [], v4: Vec<Listener>, v6: Vec<std.os.Fd>, watching: bool = false }
+
+fn Doors.reach(d: Doors) -> daemon.devices.Reach { if d.v4.is_empty_linear() { .Loopback } else { d.v4[0].reach } }
+
+/// Has the poller watch the sockets, or leave them be while the engine takes no more connections.
+fn Doors.watch(mut d: Doors, on: bool) needs { std.sys.Poll } {
+    if d.watching == on { return }
+    d.watching = on
+    for i in 0..d.v4.len_linear() {
+        let _: Option<()> = if on { try std.sys.Poll.register_fd(mut d.poll, d.v4[i].fd.borrow(), V4, std.sys.Interest.of(.Readable)) } else { try std.sys.Poll.deregister_fd(mut d.poll, d.v4[i].fd.borrow()) }
+    }
+    for i in 0..d.v6.len_linear() {
+        let _: Option<()> = if on { try std.sys.Poll.register_fd(mut d.poll, d.v6[i].borrow(), V6, std.sys.Interest.of(.Readable)) } else { try std.sys.Poll.deregister_fd(mut d.poll, d.v6[i].borrow()) }
+    }
+}
+
+fn Doors.shut(mut d: Doors) needs { std.sys.Net, std.sys.Poll } {
+    d.watch(false)
+    for l in move std.mem.replace<Vec<Listener>>(mut d.v4, Vec.new_linear<Listener>()) { l.close() }
+    for fd in move std.mem.replace<Vec<std.os.Fd>>(mut d.v6, Vec.new_linear<std.os.Fd>()) { std.sys.Net.close_quiet(move fd) }
+}
+
+fn Doors.add_v6(mut d: Doors, port: u16) needs { std.sys.Net, std.os.Libc } {
+    if d.reach() != .Network { return }
+    // None where the machine has no IPv6.
+    let opened: Option<std.os.Fd> = try host.listen_v6(port, BACKLOG)
+    match move opened {
+        .Some(fd) => {
+            let _: Option<()> = try std.sys.Net.set_nonblocking(fd, true)
+            d.v6.push_linear(move fd)
+        }
+        .None => {}
+    }
+}
+
+/// Listens on `port` where `reach` says in place of what it listened on. Linux refuses every address while 127.0.0.1 holds the
+/// port, so the old socket closes first. When the home network cannot be had, 127.0.0.1 can, and `devices` records why.
+fn Doors.move_to(mut d: Doors, reach: daemon.devices.Reach, port: u16, devices: daemon.devices.Devices)
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    d.shut()
+    loop {
+        let opened: Result<Listener, std.sys.IoError> = try listener(reach, port)
+        match move opened {
+            .Ok(l) => {
+                let _ = devices.refused(.None)
+                daemon.log.say(match reach { .Network => "listening on the home network on port $port", .Loopback => "listening on 127.0.0.1 only on port $port" })
+                d.v4.push_linear(move l)
+                break
+            }
+            .Err(e) => {
+                // The engine tries the home network again every few seconds, so each new reason is logged once.
+                if reach == .Loopback || devices.refused(.Some(daemon.devices.cannot(e))) {
+                    daemon.log.say("cannot listen on ${if reach == .Network { "every address" } else { "127.0.0.1" }} on port $port: ${daemon.files.why(e)}")
+                }
+            }
+        }
+        if reach == .Network {
+            let instead: Option<Listener> = try listener(.Loopback, port)
+            match move instead { .Some(l) => { d.v4.push_linear(move l); break }, .None => {} }
+        }
+        let slept: Option<()> = try std.tasks.sleep(std.time.seconds(1))
+        if slept.is_none() { return }
+    }
+    d.add_v6(port)
+}
+
+/// A connection on its way to its task.
+struct Arrival { fd: std.os.Fd, peer: Peer }
+
+/// Takes one connection from socket `v6` or the other, if one is there.
+fn Doors.take(d: Doors, v6: bool) -> Option<Arrival> needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    if (if v6 { d.v6.is_empty_linear() } else { d.v4.is_empty_linear() }) { return .None }
+    let fd = if v6 { std.sys.Net.accept_nonblocking(d.v6[0])? } else { std.sys.Net.accept_nonblocking(d.v4[0].fd)? }
+    let ends: Option<(std.sys.IpAddr, std.sys.IpAddr)> = try host.ends(fd)
+    match ends {
+        .Some(ends) => .Some(Arrival { fd, peer: Peer.of(ends.0, ends.1) }),
+        .None => { std.sys.Net.close_quiet(move fd); .None },
+    }
+}
+
+fn drop(move a: Option<Arrival>) needs { std.sys.Net } {
+    match move a { .Some(a) => { let Arrival { fd, .. } = a; std.sys.Net.close_quiet(move fd) }, .None => {} }
+}
+
+/// Which connections' tasks are done, and wakes the accept loop as each is.
+struct Floor { done: std.sync.Mutex<Vec<u64>>, bell: daemon.Bell }
+
+linear struct Seat { number: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Serves connections until `ctx.end`, and keeps the listening socket where the devices say the engine should
+/// listen, trying the home network again every few seconds while another program holds the port. Connections already open stay
+/// open. While as many are open as the engine has tasks for, more wait in the system's queue.
+pub fn accept(ctx: daemon.Ctx, move first: Listener) needs { Serving } {
+    let opened: Option<std.sys.Poller> = try std.sys.Poll.open()
+    match move opened {
+        .None => { first.close(); daemon.log.say("cannot take connections: the system gives no poller") },
+        .Some(poll) => {
+            let waker: Option<std.sys.Waker> = try poll.waker(std.sys.WAKE_TOKEN)
+            let v4: Vec<Listener> = Vec.new_linear()
+            v4.push_linear(move first)
+            let doors = Doors { poll, v4, v6: Vec.new_linear<std.os.Fd>() }
+            match move waker { .Some(w) => { accepting(ctx, mut doors, w); w.release() }, .None => {} }
+            doors.shut()
+            let Doors { poll: p, v4: a, v6: b, .. } = doors
+            for l in move a { l.close() }
+            for fd in move b { std.sys.Net.close_quiet(move fd) }
+            std.sys.Poll.close(mut p) ?? ()
+        }
+    }
+}
+
+fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Serving } {
+    let floor = Floor { done: std.sync.Mutex.new<Vec<u64>>([]), bell: daemon.Bell.new() }
+    let arrivals: std.sync.Channel<Arrival> = std.sync.Channel.unbounded<Arrival>()
+    let (on_devices, on_floor) = (ctx.devices.bell.hang(waker), floor.bell.hang(waker))
+    let most = std.num.max<u64>(std.tasks.Tasks.carrier_limit().saturating_sub(TASKS_KEPT) / 2, 8)
+    doors.add_v6(ctx.http_port)
+    scope {
+        let seats: Vec<Seat> = []
+        let number: u64 = 0
+        let (retry, seen): (u64, u64) = (0, ctx.devices.reach().1)
+        while !std.tasks.scope_cancelled() && !ctx.ended() {
+            let ended = floor.done.with({ mut d => std.mem.replace<Vec<u64>>(mut d, []) })
+            for done in ended {
+                let at: Option<u64> = seats.find_index { x => x.number == done }
+                if at is .Some(i) { join(try seats.remove(i)) }
+            }
+            let (want, changes) = ctx.devices.reach()
+            if changes != seen { seen = changes; retry = 0 }
+            if doors.reach() != want && std.sys.Clock.now() >= retry {
+                doors.move_to(want, ctx.http_port, ctx.devices)
+                retry = std.sys.Clock.now() + RETRY
+            }
+            let full = seats.len() >= most
+            doors.watch(!full)
+            let now = std.sys.Clock.now()
+            let within = if doors.reach() != want { retry.saturating_sub(now) } else { LONGEST_WAIT }
+            let _: Option<u64> = try std.sys.Poll.wait(mut doors.poll, mut doors.events, .Some(within))
+            if full { continue }
+            let ready: Vec<bool> = [e.token == V6 for e in doors.events if e.token != std.sys.WAKE_TOKEN]
+            for v6 in ready {
+                match move doors.accepted(v6) {
+                    .Some(arrival) => {
+                        drop(daemon.hand(arrivals, move arrival))
+                        number += 1
+                        let mine = number
+                        seats.push(Seat { number: mine, task: fork { serve_next(ctx, floor, arrivals, mine) } })
+                    }
+                    .None => {}
+                }
+            }
+        }
+        for one in move seats { join(.Some(one)) }
+    }
+    ctx.devices.bell.take_down(on_devices)
+    floor.bell.take_down(on_floor)
+    arrivals.close_drain({ move a => let Arrival { fd, .. } = a; std.sys.Net.close_quiet(move fd) })
+    let Floor { done, bell } = floor
+    let _ = std.sync.Mutex.into_inner(move done)
+    bell.close()
+}
+
+/// The next connection, and None when there is none or it cannot be taken.
+fn Doors.accepted(d: Doors, v6: bool) -> Option<Arrival> needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let taken: Result<Option<Arrival>, std.sys.IoError> = try d.take(v6)
+    match move taken {
+        .Ok(arrival) => arrival,
+        .Err(e) => {
+            // A client that left before the engine took its connection.
+            let left = not_ready(e) || code_of(e) == std.os.ECONNABORTED || code_of(e) == std.os.ECONNRESET
+            if !left {
+                // Out of file descriptors or memory, which connections give back as they end.
+                daemon.log.say("cannot take a connection: ${daemon.files.why(e)}")
+                let _: Option<()> = try std.tasks.sleep(std.time.nanos(BACKOFF))
+            }
+            .None
+        }
+    }
+}
+
+fn join(move one: Option<Seat>) needs { std.tasks.Tasks } {
+    match move one {
+        .Some(one) => {
+            let Seat { task, .. } = one
+            std.tasks.Task.join_ok(move task)
+        }
+        .None => {}
+    }
+}
+
+/// Serves the connection that waits the longest.
+fn serve_next(ctx: daemon.Ctx, floor: Floor, arrivals: std.sync.Channel<Arrival>, number: u64) needs { Serving } {
+    match arrivals.try_recv() {
+        .Ok(arrival) => {
+            let Arrival { fd, peer } = arrival
+            let opened: Option<Connection> = try Connection.open(move fd, peer, ctx.devices, ctx.strangers)
+            match move opened {
+                .Some(c) => {
+                    let _: Option<()> = try c.serve(ctx)
+                    c.close(ctx.devices, ctx.strangers)
+                }
+                .None => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    floor.done.with { mut d => d.push(number) }
+    floor.bell.ring()
+}

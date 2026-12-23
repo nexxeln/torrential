@@ -1,0 +1,106 @@
+/// The pairing page a stranger on the home network gets, and the API this machine adds and removes devices with.
+namespace daemon.web
+
+/// The page that pairs a phone or TV.
+pub const PAIR: str = "/pair"
+/// `web/pair.html` of 0.8.1, with `{{lead}}` where the sentence above the code goes.
+const PAGE: str = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"theme-color\" content=\"#14120f\">\n<link rel=\"icon\" href=\"data:,\">\n<title>Pair with torrential</title>\n<style>\n  :root { color-scheme: dark; }\n  html { background: #14120f; color: #bdb5a6; font: 16px/1.5 ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif; }\n  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }\n  main { width: 100%; max-width: 26rem; }\n  h1 { margin: 0 0 8px; font-size: 1.125rem; font-weight: 600; color: #f0e9dc; }\n  p { margin: 0; }\n  form { margin-top: 24px; display: flex; flex-direction: column; gap: 12px; }\n  label { font-size: 0.875rem; color: #837c70; }\n  input { font: inherit; font-size: 2rem; letter-spacing: 0.3em; text-align: center; color: #f0e9dc; background: #1d1a16; border: 1px solid #3b3730; border-radius: 12px; padding: 12px; width: 100%; box-sizing: border-box; }\n  button { font: inherit; font-weight: 500; color: #14120f; background: #a6c79a; border: 0; border-radius: 12px; padding: 14px; cursor: pointer; }\n  button[disabled] { opacity: 0.5; }\n  :focus-visible { outline: 2px solid #a6c79a; outline-offset: 2px; }\n  #status { min-height: 1.5em; font-size: 0.875rem; }\n  #status.error { color: #e2806e; }\n</style>\n</head>\n<body>\n<main>\n  <h1>torrential</h1>\n  <p>{{lead}}</p>\n  <form id=\"pair\" novalidate>\n    <label for=\"code\">Code</label>\n    <input id=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"7\" autofocus>\n    <button id=\"go\" type=\"submit\">Pair</button>\n    <p id=\"status\" role=\"status\"></p>\n  </form>\n</main>\n<script>\n(function () {\n  var form = document.getElementById(\"pair\");\n  var input = document.getElementById(\"code\");\n  var go = document.getElementById(\"go\");\n  var status = document.getElementById(\"status\");\n\n  function sentence(text) {\n    text = String(text).trim();\n    text = text.charAt(0).toUpperCase() + text.slice(1);\n    return /[.?]$$/.test(text) ? text : text + \".\";\n  }\n\n  function show(text, error) {\n    status.textContent = text;\n    status.className = error ? \"error\" : \"\";\n  }\n\n  function pair() {\n    var code = input.value.replace(/\\D/g, \"\");\n    if (code.length !== 6) {\n      show(\"The code has six digits, so enter all six.\", true);\n      input.focus();\n      return;\n    }\n    go.disabled = true;\n    show(\"Pairing\", false);\n    // XMLHttpRequest, because some TV browsers have no fetch.\n    var request = new XMLHttpRequest();\n    request.open(\"POST\", \"/api/pair\");\n    request.setRequestHeader(\"Content-Type\", \"application/json\");\n    request.onload = function () {\n      if (request.status === 200) {\n        show(\"Paired\", false);\n        location.replace(\"/\");\n        return;\n      }\n      var message = \"torrential refused the code, so try again\";\n      try {\n        message = JSON.parse(request.responseText).error.message;\n      } catch (e) {}\n      go.disabled = false;\n      show(sentence(message), true);\n      input.select();\n    };\n    request.onerror = function () {\n      go.disabled = false;\n      show(\"Cannot reach torrential, so check that the computer running it is awake and on this network.\", true);\n    };\n    request.send(JSON.stringify({ code: code }));\n  }\n\n  form.addEventListener(\"submit\", function (event) {\n    event.preventDefault();\n    pair();\n  });\n\n  // The QR code on the Mac carries the code after #, which never reaches the server.\n  var linked = location.hash.replace(/\\D/g, \"\");\n  if (linked.length === 6) {\n    history.replaceState(null, \"\", location.pathname);\n    input.value = linked;\n    pair();\n  }\n})();\n</script>\n</body>\n</html>\n"
+const LEAD: str = "Enter the code that Add a device shows on the computer running torrential."
+const REMOVED_LEAD: str = "This device was removed, so enter a new code from Add a device on the computer running torrential."
+const NOT_PAIRED: str = "this device is not paired with torrential, so open /pair and enter the code that Add a device shows"
+const REMOVED: str = "this device was removed from torrential, so open /pair and enter a new code from Add a device"
+/// Browsers keep a cookie at most 400 days.
+const COOKIE_SECS: u32 = 34_560_000
+const PAGE_HEADERS: str = "Cache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nReferrer-Policy: no-referrer\r\n"
+
+/// The header that gives a device its token, which only requests to this machine carry, and only over HTTPS when `secure` says
+/// the device reached it at the HTTPS public address.
+pub fn set_cookie(token: str, secure: bool) -> str {
+    "Set-Cookie: ${daemon.devices.COOKIE}=$token; Path=/; Max-Age=$COOKIE_SECS; HttpOnly; SameSite=Strict${if secure { "; Secure" } else { "" }}\r\n"
+}
+
+/// What a browser that is not paired may reach: the pairing page, and the request that pairs it.
+pub fn stranger(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, removed: bool) -> bool
+    needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    if request.method == .Post && request.path == "/api/pair" { return pair(mut c, ctx, request)? }
+    if request.path.starts_with("/api/") {
+        return c.json(ctx, "401 Unauthorized", failed(core.Error.new(.NotPaired, if removed { REMOVED } else { NOT_PAIRED })), request)?
+    }
+    if request.method == .Post { return c.send(ctx, "405 Method Not Allowed", "text/plain; charset=utf-8", "", [], request)? }
+    if request.path != PAIR { return c.send(ctx, "303 See Other", "text/plain; charset=utf-8", "Location: $PAIR\r\nCache-Control: no-store\r\n", [], request)? }
+    let page = PAGE.replace("{{lead}}", if removed { REMOVED_LEAD } else { LEAD })
+    let bytes: [u8] = page
+    c.send(ctx, "200 OK", "text/html; charset=utf-8", PAGE_HEADERS, bytes, request)?
+}
+
+@derive(std.Json)
+struct Pair { code: str }
+
+/// `POST /api/pair`: the device a code paired.
+@derive(std.Json)
+struct Paired { device: core.Device }
+
+fn pair(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request) -> bool needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    let code = match (try body<Pair>(request)) { .Ok(p) => p.code.clone(), .Err(e) => return c.json(ctx, "400 Bad Request", failed(e), request)? }
+    match (try ctx.devices.pair(code, request.agent, c.peer.ip(), daemon.log.now())) {
+        .Ok(paired) => {
+            let text = std.json.encode(Paired { device: paired.0.clone() })
+            let headers = "Cache-Control: no-store\r\n${set_cookie(paired.1, ctx.devices.addressing().exposure.secure(request.host()))}"
+            let bytes: [u8] = text
+            c.send(ctx, "200 OK", "application/json", headers, bytes, request)?
+        }
+        .Err(refused) => c.json(ctx, refused.status(), failed(refused.error()), request)?,
+    }
+}
+
+/// `GET /api/me`: whether the browser asking is this machine or a paired device.
+@derive(std.Json)
+@std.Json(tag: "asker", rename_all: "snake_case")
+enum Me { Device { device: Option<core.Device> }, Mac }
+
+fn me(ctx: daemon.Ctx, asker: daemon.devices.Asker) -> str {
+    std.json.encode(match asker { .Device { id } => Me.Device { device: ctx.devices.device(id) }, _ => Me.Mac })
+}
+
+/// `GET /api/devices`.
+fn devices_list(ctx: daemon.Ctx, asker: daemon.devices.Asker) -> str needs { std.sys.Clock } fails { core.Error } {
+    local_only(asker)?
+    shown(ctx.devices.list(ctx.http_port))
+}
+
+/// `POST /api/devices/add`: opens a pairing offer.
+fn devices_add(ctx: daemon.Ctx, asker: daemon.devices.Asker) -> str needs { daemon.http.Serving } fails { core.Error } {
+    local_only(asker)?
+    shown(ctx.devices.add(ctx.http_port, daemon.log.now())?)
+}
+
+@derive(std.Json)
+struct RemoveDevice { id: str }
+
+/// `POST /api/devices/remove`.
+fn devices_remove(ctx: daemon.Ctx, asker: daemon.devices.Asker, ask: RemoveDevice) -> str needs { daemon.http.Serving } fails { core.Error } {
+    local_only(asker)?
+    shown(ctx.devices.remove(ask.id, ctx.http_port)?)
+}
+
+fn local_only(asker: daemon.devices.Asker) fails { core.Error } {
+    if asker is .Local { return }
+    fail core.Error.new(.LocalOnly, "only the computer running torrential can add or remove devices").hinted("open torrential on that computer to do it")
+}
+
+/// The devices as the web app shows them, with the offer's QR code.
+@derive(std.Json)
+struct ShownDevices { devices: Vec<core.Device>, offer: Option<ShownOffer>, unreachable: Option<str> }
+
+@derive(std.Json)
+struct ShownOffer {
+    @std.Json(flatten)
+    offer: core.PairingOffer
+    /// Rows of `1` and `0`, without the quiet zone.
+    qr: Vec<str>
+}
+
+fn shown(list: core.DeviceList) -> str {
+    let offer: Option<ShownOffer> = match list.offer { .Some(o) => .Some(ShownOffer { offer: o.clone(), qr: daemon.qr.qr(o.url) }), .None => .None }
+    std.json.encode(ShownDevices { devices: list.devices.clone(), offer, unreachable: list.unreachable.clone() })
+}

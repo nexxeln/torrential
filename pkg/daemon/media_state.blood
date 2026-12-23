@@ -1,0 +1,18 @@
+namespace daemon.media
+
+/// The videos the engine has read since it started.
+pub struct State { probes: std.sync.Mutex<Kept<(core.TorrentId, u32), Media>> }
+
+pub fn State.new() -> State { State { probes: std.sync.Mutex.new<Kept<(core.TorrentId, u32), Media>>(Kept.new<(core.TorrentId, u32), Media>(PROBES_KEPT)) } }
+
+pub fn State.close(move s: State) { let State { probes } = s; let _ = std.sync.Mutex.into_inner(move probes) }
+
+/// The tracks of file `index` of download `id`, if they have been read already, without reading them now.
+pub fn State.probed(s: State, id: core.TorrentId, index: u32) -> Option<Media> { s.probes.with { mut p => p.get((id, index)) } }
+
+/// How long the file plays in nanoseconds, once something has read it.
+pub fn State.runtime(s: State, id: core.TorrentId, index: u32) -> Option<u64> {
+    let seconds = s.probed(id, index)?.duration?
+    if !(seconds >= 0.0) || seconds >= 18446744073.0 { return .None }
+    .Some((seconds * 1e9).to_u64())
+}

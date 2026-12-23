@@ -1,0 +1,21 @@
+/// The web app's API.
+namespace daemon.web
+
+/// The body of every failed request.
+@derive(std.Json)
+struct ErrorBody { error: core.Error }
+
+pub fn failed(e: core.Error) -> str { std.json.encode(ErrorBody { error: e.clone() }) }
+
+/// The body of `request`, which names what the route takes.
+fn body<T: std.Json>(request: daemon.http.Request) -> T fails { core.Error } {
+    match (try std.json.decode_bytes<T>(request.body)) {
+        .Ok(read) => read,
+        .Err(e) => fail core.Error.new(.Usage, "the request body is not the JSON this route takes: $e"),
+    }
+}
+
+pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, route: str, asker: daemon.devices.Asker) -> bool
+    needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    c.json(ctx, "200 OK", me(ctx, asker), request)?
+}

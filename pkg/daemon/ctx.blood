@@ -1,0 +1,75 @@
+/// What every part of the engine reaches: the way to the owner, and each feature's state.
+namespace daemon
+
+pub struct Ctx {
+    pub hub: std.sync.Shared<Hub>
+    /// What the engine ranks for.
+    pub machine: std.sync.Shared<Detector>
+    pub version: str
+    /// Where the preferences are, which rank searches and cap new downloads.
+    pub preferred: Preferred
+    /// Where the HTTP server serves downloads to players, and the web app.
+    pub http_port: u16
+    /// The files of the web app.
+    pub assets: Vec<daemon.web.Asset>
+    /// The tracks of the videos the engine has read.
+    pub media: daemon.media.State
+    pub news: daemon.switch.Board
+    /// The phones and TVs this machine let in, and the grants casts play from.
+    pub devices: daemon.devices.Devices
+    pub strangers: daemon.http.Strangers
+    /// The TVs on the home network, and the casts playing on them.
+    pub casts: daemon.cast.Casts
+    /// Set once the server stops.
+    over: std.sync.Atomic<bool>
+}
+
+/// Where the preferences are read each time they are asked for.
+pub enum Preferred {
+    /// In config.yaml.
+    File(Paths),
+    Given(core.Preferences),
+}
+
+/// The preferences now, or the default ones when config.yaml cannot be read.
+pub fn Ctx.preferences(c: Ctx) -> core.Preferences needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match c.preferred {
+        .Given(p) => p.clone(),
+        .File(paths) => match (try daemon.config.preferences(paths)) {
+            .Ok(p) => p,
+            .Err(e) => { daemon.log.say("using the default preferences, for ${e.message}"); core.Preferences {} },
+        },
+    }
+}
+
+/// File `index` of download `id`, which must be selected.
+pub fn Ctx.stream_file(c: Ctx, id: core.TorrentId, index: u32) -> StreamFile fails { core.Error } {
+    let file: Result<StreamFile, core.Error> = c.hub.with { h => try h.ask<StreamFile>({ move reply => .StreamFile { id, index, reply: move reply } }) }
+    file?
+}
+
+/// The same file with a lease, which `Hub.end_lease` ends, for a stream of it.
+pub fn Ctx.stream(c: Ctx, id: core.TorrentId, index: u32) -> (StreamFile, u64) fails { core.Error } {
+    let streaming: Result<(StreamFile, u64), core.Error> = c.hub.with { h => try h.ask<(StreamFile, u64)>({ move reply => .Stream { id, index, reply: move reply } }) }
+    streaming?
+}
+
+/// Ends the server: it takes no more connections, and those that are open close.
+pub fn Ctx.end(c: Ctx) {
+    c.over.store(true, .Release)
+    c.devices.bell.ring()
+}
+
+pub fn Ctx.ended(c: Ctx) -> bool { c.over.load(.Acquire) }
+
+/// Frees what the engine kept while it ran.
+pub fn Ctx.close(move c: Ctx) needs { std.sys.Fs } {
+    let Ctx { hub, machine, media, news, devices, strangers, casts, .. } = c
+    casts.close()
+    strangers.close()
+    devices.close()
+    news.close()
+    media.close()
+    std.sync.Shared.release_with(move machine, { move m => m.close() })
+    std.sync.Shared.release_with(move hub, { move h => h.close() })
+}

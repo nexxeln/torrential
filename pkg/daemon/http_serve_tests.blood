@@ -1,0 +1,320 @@
+/// The engine's HTTP server over real sockets, with the test engine behind it.
+namespace daemon
+
+bundle Served = {
+    Rigged, daemon.cast.Engine, daemon.cast.Lan, host.Calls, host.NetworkCalls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+}
+
+/// No TV is ever found, and nothing plays on one.
+layer Nowhere: daemon.cast.Lan {
+    fn ask(_ask: daemon.cast.Ask) -> daemon.cast.Answer fails { fetch.Error } { fail .Timeout }
+    fn search(_find: daemon.cast.ssdp.Find) -> Vec<daemon.cast.ssdp.Heard> { [] }
+    fn facing(ip: std.sys.Ipv4Addr) -> std.sys.Ipv4Addr fails { std.sys.IoError } { ip }
+}
+
+fn no_cast() -> core.Error { core.Error.internal("this test plays nothing on a TV") }
+
+layer Idle: daemon.cast.Engine {
+    fn open() fails { core.Error } { fail no_cast() }
+    fn done() {}
+    fn stream(_id: core.TorrentId, _file: u32) -> u64 fails { core.Error } { fail no_cast() }
+    fn release(_stream: u64) {}
+    fn let_go(_id: core.TorrentId) {}
+    fn keep(_cast: u64, _video: core.VideoRef) {}
+    fn leave(_cast: u64, _video: core.VideoRef) {}
+    fn save(_cast: u64, _watched: core.Watched) fails { core.Error } { fail no_cast() }
+    fn resume_at(_video: core.VideoRef) -> Option<f64> fails { core.Error } { fail no_cast() }
+    fn card(_title: core.TitleId) -> core.TitleCard fails { core.Error } { fail no_cast() }
+    fn pinned(_video: core.VideoRef, _prefix: str) -> core.Release fails { core.Error } { fail no_cast() }
+    fn play(_ask: daemon.cast.PlayTitle, _report: |core.AttemptEvent| -> ()) -> daemon.cast.Played fails { core.Error } { fail no_cast() }
+    fn begin(_target: core.Target, _file: Option<u32>, _until: u64, _refuse: |str| -> Option<core.Error>) -> daemon.cast.Begun fails { core.Error } { fail no_cast() }
+    fn metainfo(_id: core.TorrentId, _until: u64) -> Metainfo fails { core.Error } { fail no_cast() }
+    fn duration(_id: core.TorrentId, _file: u32) -> Option<f64> { .None }
+}
+
+fn app() -> Vec<daemon.web.Asset> {
+    let page: [u8] = "<!doctype html><title>torrential</title>"
+    let script: [u8] = "js"
+    [daemon.web.Asset { path: "/index.html", bytes: page.to_vec() }, daemon.web.Asset { path: "/assets/index-a1b2.js", bytes: script.to_vec() }]
+}
+
+/// The context of an engine whose home is `root`, and the socket it listens on.
+fn context(root: str, hub: std.sync.Shared<Hub>, exposure: Exposure) -> (Ctx, daemon.http.Listener) needs { Served } fails { core.Error } {
+    let devices = daemon.devices.Devices.open(Db { path: "$root/state.db" }, exposure)?
+    errdefer devices.close()
+    let listener = first_door(devices.reach().0)?
+    errdefer listener.close()
+    let port = listener.port() ?? 0
+    let casts = daemon.cast.Casts.new(.At(std.sys.SocketAddr.localhost(9)), port)?
+    let machine = Detector.detected(core.Machine { os: .Linux, display: .None, arch: .Some(.X86_64), language: .None }, "$root/downloads")
+    (Ctx {
+        hub: hub.share(), machine: std.sync.Shared.new(machine), version: "0.1.0", preferred: .Given(core.Preferences {}), http_port: port, assets: app(),
+        media: daemon.media.State.new(), news: daemon.switch.Board.new(), devices, strangers: daemon.http.Strangers.new(), casts,
+        over: std.sync.Atomic.new<bool>(false),
+    }, listener)
+}
+
+fn first_door(reach: daemon.devices.Reach) -> daemon.http.Listener needs { std.sys.Net } fails { core.Error } {
+    let found: Option<daemon.http.Listener> = try daemon.http.bind([], reach)
+    match move found { .Some(l) => l, .None => fail core.Error.internal("no port is free") }
+}
+
+fn let_hub_go(move hub: std.sync.Shared<Hub>) { std.sync.Shared.release_with(move hub, { move h => h.close() }) }
+
+/// Runs `body` against an engine whose home is `root` and its HTTP server, and stops both when `body` ends.
+fn serve(root: str, setting: Setting, swarm: daemon.fake.Swarm, exposure: Exposure, body: |Rig, Ctx| -> () from { body }) needs { Served } fails { core.Error } {
+    // The owner makes the database.
+    let _ = Db.connect("$root/state.db")?
+    let hub: std.sync.Shared<Hub> = std.sync.Shared.new(Hub.new())
+    errdefer let_hub_go(move hub)
+    let (ctx, listener) = context(root, hub, exposure)?
+    let asks: std.sync.Channel<Asked> = std.sync.Channel.new(0)
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
+    let doors: std.sync.Channel<daemon.http.Listener> = std.sync.Channel.new(1)
+    let rig = Rig { root: root.clone(), setting: setting.clone() }
+    match move hand(doors, move listener) { .Some(l) => l.close(), .None => {} }
+    scope {
+        let looks = fork { looking(asks, answers) }
+        let owner = fork { own(hub.share(), asks, answers, root, setting) }
+        let engine = fork { with_hub(hub.share(), swarm) }
+        let web = fork { accept_first(ctx, doors) }
+        body(rig, ctx)
+        ctx.end()
+        web.join_ok()
+        hub.with { h => h.crash() }
+        let _ = owner.join_ok()
+        engine.join_ok()
+        looks.join_ok()
+    }
+    ctx.close()
+    std.sync.Shared.release_with(move hub, { move h => h.close() })
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move answers)
+    doors.close_drain({ move l => l.close() })
+}
+
+fn accept_first(ctx: Ctx, doors: std.sync.Channel<daemon.http.Listener>) needs { daemon.http.Serving } {
+    match doors.try_recv() { .Ok(l) => daemon.http.accept(ctx, move l), .Err(_) => {} }
+}
+
+/// One HTTP/1.1 connection from a browser, a player or curl, to `ip`.
+struct Page { stream: fetch.Stream, rx: std.bytes.Bytes, host: str }
+
+@derive(Eq, Show)
+struct Answered { status: u32, headers: Vec<str>, body: str }
+
+const LOCAL: str = "127.0.0.1"
+
+fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 10 * SECOND }
+
+fn Page.to(ctx: Ctx, ip: str) -> Page needs { Served } {
+    let client = fetch.Client.new(fetch.Options { agent: "", roots: tls.TrustStore.new() })
+    let opened: Option<fetch.Stream> = try client.connect(ip, ctx.http_port, false, soon())
+    client.close()
+    match move opened { .Some(stream) => Page { stream, rx: std.bytes.Bytes.new(), host: "$ip:${ctx.http_port}" }, .None => { expect(false); Page.to(ctx, ip) } }
+}
+
+fn Page.close(move p: Page) needs { Served } { let Page { stream, .. } = p; stream.close() }
+
+fn Page.send(mut p: Page, method: str, path: str, headers: Vec<str>, body: str) needs { Served } {
+    let text = "$method $path HTTP/1.1\r\n"
+    let named = false
+    for h in headers { text.push("$h\r\n"); if h.starts_with("Host:") { named = true } }
+    if !named { text.push("Host: ${p.host}\r\n") }
+    if !body.is_empty() { text.push("Content-Length: ${body.len()}\r\n") }
+    text.push("\r\n$body")
+    p.raw(text)
+}
+
+fn Page.raw(mut p: Page, text: str) needs { Served } {
+    let bytes: [u8] = text
+    let _: Option<()> = try p.stream.write(bytes, soon())
+}
+
+/// Reads until `n` bytes are there. False when the connection ends, or ten seconds pass, first.
+fn Page.need(mut p: Page, n: u64) -> bool needs { Served } {
+    while p.rx.len() < n {
+        let more: Option<bool> = try p.stream.read(mut p.rx, soon())
+        if more != .Some(true) { return false }
+    }
+    true
+}
+
+/// The next line, without its end. None when the connection ends first.
+fn Page.line(mut p: Page) -> Option<str> needs { Served } {
+    let at: u64 = 0
+    loop {
+        if !p.need(at + 2) { return .None }
+        if p.rx.byte(at) == '\r' && p.rx.byte(at + 1) == '\n' {
+            let line = std.text.from_utf8_lossy(p.rx.view_range(0, at))
+            p.rx.consume(at + 2)
+            return .Some(line)
+        }
+        at += 1
+    }
+}
+
+/// The status and the headers, lowercased and sorted. The status is 0 when the connection ended instead.
+fn Page.head(mut p: Page) -> Answered needs { Served } {
+    let first = p.line() ?? return Answered { status: 0, headers: [], body: "" }
+    let status = core.text.parse_u32(core.text.split(first, " ")[1]) ?? 0
+    let headers: Vec<str> = []
+    loop {
+        let line = p.line() ?? break
+        let (name, value) = core.text.split_once(line, ": ") ?? break
+        headers.push("${core.text.ascii_lower(name)}: $value")
+    }
+    headers.sort()
+    Answered { status, headers, body: "" }
+}
+
+fn Answered.header(a: Answered, name: str) -> Option<str> {
+    for h in a.headers { if core.text.after(h, "$name: ") is .Some(value) { return .Some(value) } }
+    .None
+}
+
+/// A whole answer. A body is read as text, each byte that is not UTF-8 as a replacement.
+fn Page.answer(mut p: Page, head_only: bool) -> Answered needs { Served } {
+    let a = p.head()
+    if head_only { return a }
+    let length = core.text.parse_u64(a.header("content-length") ?? "0") ?? 0
+    if !p.need(length) { a.status = 0; return a }
+    a.body = std.text.from_utf8_lossy(p.rx.view_range(0, length))
+    p.rx.consume(length)
+    a
+}
+
+/// One request on its own connection.
+fn asks(ctx: Ctx, method: str, path: str, headers: Vec<str>, body: str) -> Answered needs { Served } {
+    let p = Page.to(ctx, LOCAL)
+    p.send(method, path, headers, body)
+    let a = p.answer(method == "HEAD")
+    p.close()
+    a
+}
+
+fn plays(ctx: Ctx) -> bool { ctx.hub.with { h => h.playing.any() } }
+
+fn status_of(ctx: Ctx, method: str, path: str, headers: Vec<str>, body: str) -> u32 needs { Served } { asks(ctx, method, path, headers, body).status }
+
+const TYPED: str = "Content-Type: application/json"
+
+/// The bytes of a test file at `path`, which it writes: letters, so an answer reads as text.
+fn lettered(path: str, size: u64) -> str needs { std.sys.Fs } {
+    let bytes: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size { bytes.push('a' + (i % 23).to_u8()) }
+    std.sys.Fs.make_dir_all(daemon.files.parent(path) ?? "/") ?? ()
+    std.sys.Fs.write(path, bytes) ?? ()
+    std.text.from_utf8_lossy(bytes)
+}
+
+test "the app answers for its pages and not for missing scripts" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _r, ctx =>
+        let page = asks(ctx, "GET", "/", [], "")
+        expect(page.status == 200 && page.body.starts_with("<!doctype html>"))
+        expect(page.header("content-type") == .Some("text/html; charset=utf-8") && page.header("cache-control") == .Some("no-cache"))
+        for path in ["/watch/9b5212?file=2", "/watch/https%3A%2F%2Farchive.org%2Fdownload%2FSintel%2FSintel_archive.torrent", "/downloads"] {
+            expect(asks(ctx, "GET", path, [], "").body == page.body)
+        }
+        let head = asks(ctx, "HEAD", "/", [], "")
+        expect(head.status == 200 && head.header("content-length") == .Some("${page.body.len()}"))
+        expect(status_of(ctx, "GET", "/assets/index-gone.js", [], "") == 404 && status_of(ctx, "GET", "/assets/x.js", [], "") == 404)
+        expect(status_of(ctx, "POST", "/", [TYPED], "{}") == 405)
+    })? })? } }
+}
+
+test "one player connection gets whole files, ranges and refusals" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { whole_files_and_ranges(r, ctx)? }) })? })? } }
+}
+
+fn whole_files_and_ranges(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
+    let notes = made(81, "notes", [("notes.srt", 10_000), ("notes.txt", 10)])
+    let text = lettered("${r.downloads()}/notes/notes.srt", 10_000)
+    ctx.hub.with { h => went(try { let _ = r.get(h, by_file(notes), ["*.srt"])? }); let _ = h.until_all(["done"]) }
+    let id = notes.info_hash.id().hex()
+    let srt = "/$id/0/notes.srt"
+    let tag = "etag: \"$id-0\""
+    let nosniff = "x-content-type-options: nosniff"
+    let p = Page.to(ctx, LOCAL)
+    p.send("HEAD", srt, [], "")
+    // The infohash and the index name the file's bytes for good, so a browser can resume with it.
+    expect(p.answer(true) == Answered { status: 200, headers: ["accept-ranges: bytes", "content-length: 10000", "content-type: application/x-subrip", tag.clone(), nosniff.clone()], body: "" })
+    p.send("GET", srt, ["Range: bytes=-100"], "")
+    expect(p.answer(false) == Answered { status: 206, headers: ["accept-ranges: bytes", "content-length: 100", "content-range: bytes 9900-9999/10000", "content-type: application/x-subrip", tag, nosniff.clone()], body: text[9900..10_000].clone() })
+    p.send("GET", srt, ["Range: bytes=10000-"], "")
+    expect(p.answer(false) == Answered { status: 416, headers: ["accept-ranges: bytes", "content-length: 0", "content-range: bytes */10000", nosniff], body: "" })
+    p.send("GET", srt, [], "")
+    expect(p.answer(false).body == text)
+    // notes.txt is not selected.
+    p.send("GET", "/$id/1/notes.txt", ["Range: bytes=0-"], "")
+    expect(p.answer(false).status == 404)
+    p.send("GET", "/${"ab".repeat(20)}/0/a.mkv", [], "")
+    expect(p.answer(false).status == 404)
+    p.close()
+    // A web page that rebinds its hostname to 127.0.0.1.
+    expect(status_of(ctx, "GET", srt, ["Host: rebound.example:47919"], "") == 403)
+}
+
+test "a player gets a range once the engine has its pieces" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { a_range_that_arrives(r, ctx, swarm)? }) })? })? } }
+}
+
+fn a_range_that_arrives(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } fails { core.Error } {
+    let film = made(80, "film", [("film.mkv", 4 * MI), ("film.srt", 2000)])
+    let text = lettered("${r.downloads()}/film/film.mkv", 4 * MI)
+    ctx.hub.with { h => went(try { let _ = r.get(h, by_file(film), [])? }); let _ = h.until_all(["downloading"]) }
+    let id = film.info_hash.id().hex()
+    let p = Page.to(ctx, LOCAL)
+    p.send("GET", "/$id/0/film.mkv", ["Range: bytes=1000000-1000099"], "")
+    let a = p.head()
+    expect(a == Answered { status: 206, headers: ["accept-ranges: bytes", "content-length: 100", "content-range: bytes 1000000-1000099/4194304", "content-type: video/x-matroska", "etag: \"$id-0\"", "x-content-type-options: nosniff"], body: "" })
+    nap(300)
+    // No piece has arrived, so the player waits.
+    expect(p.rx.is_empty())
+    swarm.set_rate(100 * GI)
+    expect(p.need(100) && std.text.from_utf8_lossy(p.rx.view_of()) == text[1_000_000..1_000_100])
+    p.close()
+    // What the player holds back while it streams ends with its connection.
+    let until = soon()
+    while plays(ctx) && std.sys.Clock.now() < until { nap(10) }
+    expect(!plays(ctx))
+}
+
+test "a player that leaves while its bytes are still to come ends its stream" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { leaves(r, ctx)? }) })? })? } }
+}
+
+fn leaves(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
+    let film = made(80, "film", [("film.mkv", 4 * MI)])
+    ctx.hub.with { h => went(try { let _ = r.get(h, by_file(film), [])? }); let _ = h.until_all(["downloading"]) }
+    let p = Page.to(ctx, LOCAL)
+    p.send("GET", "/${film.info_hash.id().hex()}/0/film.mkv", [], "")
+    expect(p.head().status == 200 && plays(ctx))
+    p.close()
+    nap(500)
+    expect(!plays(ctx))
+}
+
+test "a player that asks while an update installs hears to try again" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { updating_meanwhile(r, ctx)? }) })? })? } }
+}
+
+fn updating_meanwhile(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
+    let notes = made(82, "notes", [("notes.srt", 10_000)])
+    let _ = lettered("${r.downloads()}/notes/notes.srt", 10_000)
+    ctx.hub.with { h => went(try { let _ = r.get(h, by_file(notes), [])? }); let _ = h.until_all(["done"]) }
+    let srt = "/${notes.info_hash.id().hex()}/0/notes.srt"
+    expect(ctx.hub.with { h => h.playing.try_shut() })
+    let p = Page.to(ctx, LOCAL)
+    p.send("GET", srt, [], "")
+    expect(p.answer(false) == Answered { status: 503, headers: ["content-length: 50", "content-type: text/plain; charset=utf-8", "retry-after: 5", "x-content-type-options: nosniff"], body: "torrential is updating, try again in a few seconds" })
+    ctx.hub.with { h => h.playing.reopen() }
+    p.send("GET", srt, [], "")
+    expect(p.answer(false).status == 200)
+    p.close()
+}

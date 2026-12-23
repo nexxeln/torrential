@@ -89,3 +89,30 @@ pub fn facing(to: std.sys.SocketAddr) -> std.sys.Ipv4Addr needs { std.sys.Net, s
     try { let _ = std.os.Libc.getsockname(fd.borrow().raw_fd(), mut address, mut len)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     std.sys.Ipv4Addr.from_bits(std.os.htonl(address.addr))
 }
+
+/// The addresses at this machine's end and at the other end of the connection `fd`.
+pub fn ends(fd: std.os.Fd) -> (std.sys.IpAddr, std.sys.IpAddr) needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw = fd.borrow().raw_fd()
+    let (here, there) = (std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }, std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] })
+    let (a, b) = (std.os.SockLen { len: 128 }, std.os.SockLen { len: 128 })
+    try {
+        let _ = std.os.Libc.getsockname(raw, mut here, mut a)?
+        let _ = std.os.Libc.getpeername(raw, mut there, mut b)?
+        (ip_of(std.os.sockaddr_decode(here, a.len)?), ip_of(std.os.sockaddr_decode(there, b.len)?))
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+}
+
+fn ip_of(address: std.sys.SocketAddr) -> std.sys.IpAddr { match address { .V4 { ip, .. } => .V4(ip), .V6 { ip, .. } => .V6(ip) } }
+
+/// A socket that listens on every IPv6 address of this machine, and on no IPv4 one, on `port`.
+pub fn listen_v6(port: u16, backlog: i32) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V6, .Stream)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.os.set_option(fd, 41, if std.os.macos() { 27 } else { 26 }, 1)?
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    std.sys.Net.bind(fd, std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, port))?
+    try { let _ = std.os.Libc.listen(fd.borrow().raw_fd(), backlog)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    fd
+}

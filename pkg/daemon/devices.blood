@@ -571,10 +571,14 @@ pub fn Devices.release(d: Devices, move g: CastGrant) needs { std.sys.Clock } {
 pub fn Devices.revoked(d: Devices, asker: Asker) {
     loop {
         let rung = d.bell.count()
-        let holds = d.state.with { mut s =>
-            match asker { .Device { id } => s.device(id) is .Some(_), .Cast { granted } => s.grants.contains(granted.key), _ => true }
-        }
-        if !holds || !d.bell.wait(rung, .None) { return }
+        if !d.holds(asker) || !d.bell.wait(rung, .None) { return }
+    }
+}
+
+/// Whether `asker` still has its access.
+pub fn Devices.holds(d: Devices, asker: Asker) -> bool {
+    d.state.with { mut s =>
+        match asker { .Device { id } => s.device(id) is .Some(_), .Cast { granted } => s.grants.contains(granted.key), _ => true }
     }
 }
 

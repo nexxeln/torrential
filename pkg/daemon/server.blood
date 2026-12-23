@@ -1,0 +1,6 @@
+namespace daemon.server
+
+pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, asker: daemon.devices.Asker) -> bool
+    needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    c.empty(ctx, "400 Bad Request", "", false)?
+}
