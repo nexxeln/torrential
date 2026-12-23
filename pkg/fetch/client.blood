@@ -18,26 +18,31 @@ pub struct Options {
 /// Many tasks may use one client at once.
 pub struct Client {
     priv options: Options
-    /// Hosts that answered with TLS 1.3, so that the next hello to them is `tls`'s own.
-    priv newest: std.sync.Mutex<Vec<str>>
+    priv speakers: std.sync.Mutex<Vec<Speaker>>
     priv idle: std.sync.Mutex<Vec<Idle>>
+    /// Requests that would take a connection of `idle`, the longest waiting first.
+    priv waiting: std.sync.Mutex<Vec<Waiter>>
+    priv tickets: std.sync.Atomic<u64>
 }
 
 /// A connection that waits for its next request.
 priv struct Idle { priv key: str, priv stream: Stream, priv since: u64 }
 
-priv const MAX_NEWEST: u64 = 256
 priv const MAX_IDLE: u64 = 32
 priv const MAX_IDLE_NS: u64 = 60_000_000_000
 
 pub fn Client.new(move options: Options) -> Client {
-    Client { options, newest: std.sync.Mutex.new<Vec<str>>([]), idle: std.sync.Mutex.new<Vec<Idle>>([]) }
+    Client {
+        options, speakers: std.sync.Mutex.new<Vec<Speaker>>([]), idle: std.sync.Mutex.new<Vec<Idle>>([])
+        waiting: std.sync.Mutex.new<Vec<Waiter>>([]), tickets: std.sync.Atomic.new<u64>(0)
+    }
 }
 
 /// Closes the connections that were kept.
 pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Poll } {
-    let Client { newest, idle, .. } = client
-    let _ = std.sync.Mutex.into_inner(move newest)
+    let Client { speakers, idle, waiting, .. } = client
+    let _ = std.sync.Mutex.into_inner(move speakers)
+    release_all(move std.sync.Mutex.into_inner(move waiting))
     let kept: Vec<Idle> = std.sync.Mutex.into_inner(move idle)
     for one in move kept {
         let Idle { stream, .. } = one
@@ -146,7 +151,8 @@ pub fn Client.stream(client: Client, request: Request, limits: Limits, on: (Repl
 /// certificate is checked for `host`. It never goes through a proxy.
 pub fn Client.connect(client: Client, host: str, port: u16, secure: bool, until: u64) -> Stream
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { Error } {
-    open_stream(client, Place { host: host.clone(), port, secure, proxy: .None }, [], until)?
+    let Opened { stream, .. } = open_stream(client, Place { host: host.clone(), port, secure, proxy: .None }, .None, [], until)?
+    stream
 }
 
 /// An answer whose body is still to be read.
@@ -189,6 +195,7 @@ priv fn keep(client: Client, key: str, move stream: Stream, since: u64) needs { 
     }
     close_idle(move over)
     close_idle(move fresh)
+    tell_waiting(client, key)
 }
 
 /// What was taken out of the list, if it was there.
@@ -286,41 +293,6 @@ priv fn path_of(url: std.url.Url) -> str {
 /// `url` as a request names it: without its user and its fragment.
 priv fn address_of(url: std.url.Url) -> str { "${url.scheme}://${authority(url)}${path_of(url)}" }
 
-/// A new connection to `place`, encrypted if that is asked for.
-priv fn open_stream(client: Client, place: Place, alpn: Vec<str>, until: u64) -> Stream
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { Error } {
-    if !place.secure { return reach(client, place, until)? }
-    let name: str = "${place.host}:${place.port}"
-    let known: bool = client.newest.with { mut names => names.contains(name) }
-    if !known {
-        let stream: Stream = reach(client, place, until)?
-        let done: Result<bool, Error> = try { encrypt(mut stream, place.host, client.options.roots, alpn, .Both, until)? }
-        match move done {
-            .Ok(true) => return stream
-            .Ok(false) => stream.close()
-            .Err(e) => {
-                stream.close()
-                fail e.clone()
-            }
-        }
-        client.newest.with { mut names =>
-            if names.len() >= MAX_NEWEST { let _ = names.remove(0) ?? "" }
-            names.push(name.clone())
-        }
-    }
-    let stream: Stream = reach(client, place, until)?
-    let done: Result<bool, Error> = try { encrypt(mut stream, place.host, client.options.roots, alpn, .Newest, until)? }
-    match move done {
-        .Ok(_) => stream
-        .Err(e) => {
-            stream.close()
-            // The server may have changed, so the next request asks for its version again.
-            client.newest.with { mut names => names.retain { n => n != name } }
-            fail e.clone()
-        }
-    }
-}
-
 /// A clear connection to `place`, or through its proxy as far as `place`.
 priv fn reach(client: Client, place: Place, until: u64) -> Stream needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } fails { Error } {
     let proxy: Proxy = match place.proxy {
@@ -384,32 +356,26 @@ priv fn ask_one(client: Client, url: std.url.Url, method: str, headers: Vec<Head
     let key: str = place_key(place)
     let bytes: std.bytes.Bytes = request_bytes(client.options.agent, place, url, method, headers, body, packed)?
     let safe: bool = method == "GET" || method == "HEAD"
-    if safe || client.options.reuse_for_all {
-        if reuse(client, key) is .Some(kept) {
-            let stream: Stream = kept
-            match try_exchange(mut stream, bytes, method == "HEAD", limits) {
-                .Ok(head) => return answer_of(move stream, key, url, move head)
-                // The server had closed it, or did so as the request arrived.
-                .Err(.Unheard { error }) => {
-                    let why: Error = error.clone()
-                    stream.close()
-                    if !safe { fail why }
-                }
-                .Err(.Failed { error }) => {
-                    let why: Error = error.clone()
-                    stream.close()
-                    fail why
-                }
+    let may_reuse: bool = safe || client.options.reuse_for_all
+    loop {
+        let at_hand: Option<Stream> = if may_reuse { reuse(client, key) } else { .None }
+        let Opened { stream, kept } = match move at_hand {
+            .Some(stream) => Opened { stream, kept: true }
+            .None => {
+                let now: u64 = std.sys.Clock.now()
+                open_stream(client, place, if may_reuse { .Some(key.clone()) } else { .None }, ["http/1.1"], std.num.min<u64>(limits.until, now.saturating_add(limits.connect)))?
             }
         }
-    }
-    let now: u64 = std.sys.Clock.now()
-    let stream: Stream = open_stream(client, place, ["http/1.1"], std.num.min<u64>(limits.until, now.saturating_add(limits.connect)))?
-    match try_exchange(mut stream, bytes, method == "HEAD", limits) {
-        .Ok(head) => answer_of(move stream, key, url, move head)
-        .Err(stop) => {
-            stream.close()
-            match move stop { .Unheard { error } | .Failed { error } => fail error }
+        match try_exchange(mut stream, bytes, method == "HEAD", limits) {
+            .Ok(head) => return answer_of(move stream, key, url, move head)
+            .Err(stop) => {
+                stream.close()
+                match move stop {
+                    // The server had closed a kept one, or did so as the request arrived: once more, on a new one.
+                    .Unheard { error } => if kept && safe { may_reuse = false } else { fail error }
+                    .Failed { error } => fail error
+                }
+            }
         }
     }
 }

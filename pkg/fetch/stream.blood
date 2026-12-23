@@ -189,32 +189,94 @@ pub fn Stream.close(move s: Stream) needs { std.sys.Net, std.sys.Poll } {
 @derive(Copy)
 priv enum Versions { Both, Newest }
 
+/// A TLS handshake with `host` under way, in the one of the two that speaks it. Both are empty once it is over.
+priv struct Hand { priv host: str, priv new: Vec<tls.TlsHandshake> = [], priv old: Vec<tls12.Handshake> = [] }
+
+/// Where a handshake is.
+@derive(Eq, Show, Copy)
+priv enum Shaken { Waits, Up, Newer }
+
+priv fn hand_for(host: str, roots: tls.TrustStore, alpn: Vec<str>, versions: Versions) -> Result<Hand, Error> needs { std.sys.Clock, std.sys.Random } {
+    try {
+        let bare: str = bare_host(host)
+        let name: tls.ServerName = tls.ServerName.parse(bare) ?? fail unreachable("invalid dns name")
+        let drawn: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail unreachable("no random bytes") }
+        if drawn.len() != 32 { fail unreachable("no random bytes") }
+        let seed: [u8; 32] = tls.array32(drawn)
+        drawn.zeroize()
+        defer std.mem.volatile_zero(mut seed)
+        match versions {
+            .Newest => Hand { host: bare, new: [tls.TlsHandshake.client(tls.ClientConfig { server_name: name, roots: roots.clone(), alpn: alpn.clone() }, seed, std.sys.Clock.wall())] }
+            .Both => {
+                let config = tls12.Config { server_name: name, roots: roots.clone(), alpn: alpn.clone() }
+                Hand { host: bare, old: [tls12.Handshake.client(config, seed, std.sys.Clock.wall()) ?? fail unreachable("invalid dns name")] }
+            }
+        }
+    }
+}
+
+priv fn end_hand(move h: Hand) {
+    let Hand { new, old, .. } = h
+    for hs in move new { let _ = hs.abort() }
+    for hs in move old { let _ = hs.abort() }
+}
+
+/// Goes on with a handshake as far as what arrived leads, and sends what it says.
+priv fn shake(mut s: Stream, mut h: Hand, until: u64) -> Shaken needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let new: Option<tls.TlsHandshake> = try h.new.remove(0)
+    if move new is .Some(hs) {
+        let stepped: Result<tls.Progress, tls.Error> = try { hs.step(mut s.rx, mut s.tx)? }
+        // The alert that says why goes out too, if it can.
+        let sent: Result<(), Error> = try { flush(mut s, until)? }
+        match move stepped {
+            .Err(e) => fail tls13_failed(e, h.host)
+            .Ok(.Established { session, .. }) => {
+                s.tls13.push(session)
+                sent?
+                return .Up
+            }
+            .Ok(.NeedMore { hs: next }) => h.new.push(next)
+        }
+        sent?
+    }
+    let old: Option<tls12.Handshake> = try h.old.remove(0)
+    if move old is .Some(hs) {
+        let stepped: Result<tls12.Progress, tls12.Error> = try { hs.step(mut s.rx, mut s.tx)? }
+        let sent: Result<(), Error> = try { flush(mut s, until)? }
+        match move stepped {
+            .Err(e) => fail tls12_failed(e, h.host)
+            .Ok(.Newer) => return .Newer
+            .Ok(.Established { session, .. }) => {
+                s.tls12.push(session)
+                sent?
+                return .Up
+            }
+            .Ok(.NeedMore { hs: next }) => h.old.push(next)
+        }
+        sent?
+    }
+    .Waits
+}
+
 /// Encrypts a clear connection to `host`. False means that the server takes TLS 1.3, which this
-/// connection can no longer be used for: close it and make one with `Newest`.
+/// connection can no longer be used for: close it and take one with `Newest`.
 ///
-/// `tls` speaks 1.3 alone and `tls12` 1.2 alone, so the first hello to a server comes from
+/// `tls` speaks 1.3 alone and `tls12` 1.2 alone, so the hello that decides comes from
 /// `tls12` and offers both. Nothing but the server's own choice of 1.2 leads to 1.2, and every
 /// failure ends the connection: there is no second try with less.
 priv fn encrypt(mut s: Stream, host: str, roots: tls.TrustStore, alpn: Vec<str>, versions: Versions, until: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let bare: str = bare_host(host)
-    let name: tls.ServerName = tls.ServerName.parse(bare) ?? fail unreachable("invalid dns name")
-    let drawn: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail unreachable("no random bytes") }
-    if drawn.len() != 32 { fail unreachable("no random bytes") }
-    let seed: [u8; 32] = tls.array32(drawn)
-    drawn.zeroize()
-    defer std.mem.volatile_zero(mut seed)
-    match versions {
-        .Newest => {
-            handshake13(mut s, tls.TlsHandshake.client(tls.ClientConfig { server_name: name, roots: roots.clone(), alpn: alpn.clone() }, seed, std.sys.Clock.wall()), bare, until)?
-            true
+    let hand: Hand = match move hand_for(host, roots, alpn, versions) { .Ok(hand) => hand, .Err(e) => fail e }
+    let ended: Result<bool, Error> = try {
+        let at: Shaken = shake(mut s, mut hand, until)?
+        while at == .Waits {
+            hear(mut s, until)?
+            at = shake(mut s, mut hand, until)?
         }
-        .Both => {
-            let config = tls12.Config { server_name: name, roots: roots.clone(), alpn: alpn.clone() }
-            let hs = tls12.Handshake.client(config, seed, std.sys.Clock.wall()) ?? fail unreachable("invalid dns name")
-            handshake12(mut s, move hs, bare, until)?
-        }
+        at == .Up
     }
+    end_hand(move hand)
+    ended?
 }
 
 /// Waits for more of the server's side of a handshake.
@@ -227,60 +289,5 @@ priv fn hear(mut s: Stream, until: u64) needs { std.sys.Net, std.sys.Poll, std.s
         .Ok(_) => ()
         .Err(.Connect { fault }) => fail unreachable(fault.cause)
         .Err(e) => fail e
-    }
-}
-
-priv fn handshake13(mut s: Stream, move first: tls.TlsHandshake, host: str, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let hs: tls.TlsHandshake = first
-    loop {
-        let stepped: Result<tls.Progress, tls.Error> = try { hs.step(mut s.rx, mut s.tx)? }
-        // The alert that says why goes out too, if it can.
-        let sent: Result<(), Error> = try { flush(mut s, until)? }
-        match move stepped {
-            .Err(e) => fail tls13_failed(e, host)
-            .Ok(.Established { session, .. }) => {
-                s.tls13.push(session)
-                return sent?
-            }
-            .Ok(.NeedMore { hs: next }) => {
-                let heard: Result<(), Error> = try {
-                    sent?
-                    hear(mut s, until)?
-                }
-                if heard is .Err(e) {
-                    let _ = next.abort()
-                    fail e
-                }
-                hs = next
-            }
-        }
-    }
-}
-
-priv fn handshake12(mut s: Stream, move first: tls12.Handshake, host: str, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let hs: tls12.Handshake = first
-    loop {
-        let stepped: Result<tls12.Progress, tls12.Error> = try { hs.step(mut s.rx, mut s.tx)? }
-        let sent: Result<(), Error> = try { flush(mut s, until)? }
-        match move stepped {
-            .Err(e) => fail tls12_failed(e, host)
-            .Ok(.Newer) => return false
-            .Ok(.Established { session, .. }) => {
-                s.tls12.push(session)
-                sent?
-                return true
-            }
-            .Ok(.NeedMore { hs: next }) => {
-                let heard: Result<(), Error> = try {
-                    sent?
-                    hear(mut s, until)?
-                }
-                if heard is .Err(e) {
-                    let _ = next.abort()
-                    fail e
-                }
-                hs = next
-            }
-        }
     }
 }

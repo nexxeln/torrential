@@ -89,68 +89,98 @@ priv fn by_turns(found: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
 /// A dial that has begun.
 priv struct Dial { priv fd: std.os.Fd, priv token: u64 }
 
-/// Connects to the first of `found` that answers, before `until`. The next address is tried when
-/// one fails or has had its head start, and the ones still trying then go on. Fails with what the
-/// last to fail said.
-priv fn dial(found: Vec<std.sys.SocketAddr>, until: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let poll: std.sys.Poller = std.sys.Poll.open() ?? fail unreachable("cannot open a poller")
-    defer { std.sys.Poll.close(mut poll) ?? () }
-    let order: Vec<std.sys.SocketAddr> = by_turns(found)
-    let dials: Vec<Dial> = []
-    let won: Result<std.os.Fd, Error> = try { race_dials(order, until, mut poll, mut dials)? }
+/// The dials to the addresses of one host. The next address is tried when one fails or has had its head start,
+/// and the ones still trying then go on.
+priv struct Race {
+    priv order: Vec<std.sys.SocketAddr>
+    /// Whether a second connection to the first address is dialled right after the first.
+    priv paired: bool = false
+    priv next: u64 = 0
+    priv next_at: u64 = 0
+    priv last: Error = unreachable("no address")
+    priv dials: Vec<Dial> = []
+    /// That second connection, which may still be on its way.
+    priv pair: Vec<std.os.Fd> = []
+}
+
+priv fn close_dials(move dials: Vec<Dial>) needs { std.sys.Net } {
     for left in move dials {
         let Dial { fd, .. } = left
         std.sys.Net.close(move fd) ?? ()
     }
-    match move won { .Ok(fd) => fd, .Err(e) => fail e }
 }
 
-priv fn race_dials(order: Vec<std.sys.SocketAddr>, until: u64, mut poll: std.sys.Poller, mut dials: Vec<Dial>) -> std.os.Fd
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let next: u64 = 0
-    let next_at: u64 = 0
-    let last: Error = unreachable("no address")
+/// Connects to the first of `found` that answers, before `until`. Fails with what the last to fail said.
+priv fn dial(found: Vec<std.sys.SocketAddr>, until: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let poll: std.sys.Poller = std.sys.Poll.open() ?? fail unreachable("cannot open a poller")
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let race = Race { order: by_turns(found) }
     let events: Vec<std.sys.PollEvent> = []
+    let won: Result<Option<std.os.Fd>, Error> = try { race_dials(mut race, mut poll, mut events, until)? }
+    let Race { dials, pair, .. } = race
+    close_dials(move dials)
+    for left in move pair { std.sys.Net.close(move left) ?? () }
+    match move won { .Ok(.Some(fd)) => fd, .Ok(.None) => fail unreachable("no address"), .Err(e) => fail e }
+}
+
+/// Goes on with `r` until a dial wins. `None` when `poll` told of something that is no dial.
+priv fn race_dials(mut r: Race, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, until: u64) -> Option<std.os.Fd>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
-        if next < order.len() && (dials.is_empty() || std.sys.Clock.now() >= next_at) {
-            let token: u64 = next
-            let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try { std.sys.Net.connect_start(order[next])? }
-            next += 1
-            next_at = std.sys.Clock.now() + HEAD_START_NS
+        if r.next < r.order.len() && (r.dials.is_empty() || std.sys.Clock.now() >= r.next_at) {
+            let token: u64 = r.next
+            let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try { std.sys.Net.connect_start(r.order[r.next])? }
+            r.next += 1
+            r.next_at = std.sys.Clock.now() + HEAD_START_NS
+            if r.paired && token == 0 && started is .Ok(_) {
+                let second: Result<std.os.TcpConnectStart, std.sys.IoError> = try { std.sys.Net.connect_start(r.order[0])? }
+                match move second { .Ok(.Connected { fd }) | .Ok(.InProgress { fd }) => r.pair.push(fd), .Err(_) => () }
+            }
             match move started {
-                .Ok(.Connected { fd }) => return fd
+                .Ok(.Connected { fd }) => return won_by(mut r, move fd, token)
                 .Ok(.InProgress { fd }) => {
                     let armed: Option<std.sys.IoError> = try { std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Writable))?; .None } catch { e => .Some(e) }
-                    dials.push(Dial { fd, token })
+                    r.dials.push(Dial { fd, token })
                     if armed is .Some(e) { fail dial_failed(e) }
                 }
                 .Err(e) => {
-                    last = dial_failed(e)
+                    r.last = dial_failed(e)
                     continue
                 }
             }
         }
-        if dials.is_empty() { fail last }
-        let wake: u64 = if next < order.len() { std.num.min<u64>(until, next_at) } else { until }
+        if r.dials.is_empty() { fail r.last.clone() }
+        let wake: u64 = if r.next < r.order.len() { std.num.min<u64>(until, r.next_at) } else { until }
         if !wait_ready(mut poll, mut events, wake)? {
             if std.sys.Clock.now() >= until { fail Error.Timeout }
             continue
         }
+        let other = false
         for event in events {
-            let at: u64 = dials.find_index { d => d.token == event.token.raw } ?? continue
-            let Dial { fd, .. } = dials.remove(at) ?? continue
+            let at: u64 = r.dials.find_index { d => d.token == event.token.raw } ?? {
+                other = true
+                continue
+            }
+            let Dial { fd, token } = r.dials.remove(at) ?? continue
             let done: Option<std.sys.IoError> = try { std.sys.Net.connect_finish(fd)?; .None } catch { e => .Some(e) }
             let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
             match done {
-                .None => return fd
+                .None => return won_by(mut r, move fd, token)
                 .Some(e) => {
                     std.sys.Net.close(move fd) ?? ()
-                    last = dial_failed(e)
-                    next_at = 0
+                    r.last = dial_failed(e)
+                    r.next_at = 0
                 }
             }
         }
+        if other { return .None }
     }
+}
+
+/// The dial that won. The second connection is of use only beside the first.
+priv fn won_by(mut r: Race, move fd: std.os.Fd, token: u64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    if token != 0 { for left in move std.mem.replace<Vec<std.os.Fd>>(mut r.pair, []) { std.sys.Net.close(move left) ?? () } }
+    .Some(fd)
 }
 
 /// The longest one wait is asked for, which every system takes.
