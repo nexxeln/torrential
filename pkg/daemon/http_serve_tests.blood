@@ -387,6 +387,23 @@ fn behind_a_player(r: Rig, ctx: Ctx, disc: u8, film: daemon.fake.TorrentFile) ->
     p
 }
 
+test "the engine hears at once that a player has closed its connection" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+        provide { Disk.Fake(plenty()) } { rigged(8 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => closes_early(r, ctx, swarm) })? })? }
+    }
+}
+
+fn closes_early(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } {
+    let film = made(100, "film", [("film.mkv", 40 * GI)])
+    let id = film.info_hash.id()
+    let p = behind_a_player(r, ctx, 99, film)
+    expect(swarm.gone(id).is_empty())
+    p.close()
+    let end = std.sys.Clock.now() + 10 * daemon.SECOND
+    while swarm.gone(id).is_empty() && std.sys.Clock.now() < end { let _: Option<()> = try std.tasks.sleep(std.time.nanos(10_000_000)) }
+    expect(swarm.gone(id).len() == 1 && swarm.gone(id)[0] != 0)
+}
+
 test "over HTTP, the other downloads trickle while a film is behind its player" {
     provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(8 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => behind_until_paused(r, ctx) })? })? } }

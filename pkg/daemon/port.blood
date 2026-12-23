@@ -67,8 +67,10 @@ pub enum Order {
     AddWebSeeds { id: core.TorrentId, seeds: Vec<str> },
     FileProgress(core.TorrentId),
     /// Fetches the pieces under this byte range of a file first. Answers how many bytes from `offset` on are verified
-    /// and on disk: `length` once all of them are.
-    WantRange { id: core.TorrentId, file: u32, offset: u64, length: u64 },
+    /// and on disk: `length` once all of them are. `reader` is the answer that reads there, or 0.
+    WantRange { id: core.TorrentId, file: u32, offset: u64, length: u64, reader: u64 = 0 },
+    /// `reader` has ended, and what only it wanted comes no longer first. The download may be gone.
+    ReaderGone { id: core.TorrentId, reader: u64 },
     /// How much of each of `runs` equal runs of this byte range of a file is verified and on disk, in order. Unlike
     /// `WantRange`, this asks peers for nothing.
     Written { id: core.TorrentId, file: u32, offset: u64, length: u64, runs: u32 },

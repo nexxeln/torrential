@@ -834,6 +834,69 @@ test "what a player waits for comes before what is only fetched ahead" {
     }
 }
 
+test "the stretch wanted ahead of a player is short where it begins, and grows as it reads on" {
+    expect(lead_of(16_384) == LEAST_LEAD)
+    expect(lead_of(524_288) == 4 * 524_288)
+    expect(lead_of(2_097_152) == MOST_LEAD && lead_of(16_777_216) == MOST_LEAD)
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "film", [("film.mkv", 2000 * PIECE)], .V1)
+            started("$root/state", [], { mut k =>
+                k.does(.Add(f.order("$root/dl", [true])))
+                let _ = k.idle(SECOND)
+                let length = 4 * PIECE
+                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 0, length }) == .Have(0))
+                expect([(r.from, r.to) for r in k.torrents[0].readers] == [(0u64, length + LEAST_LEAD)])
+                // It has read that much, and goes on there.
+                for (read, ahead) in [(100 * PIECE, GROWS * 100 * PIECE), (1000 * PIECE, MOST_LEAD)] {
+                    k.torrents[0].readers[0].can = read
+                    expect(k.ask(.WantRange { id: f.id, file: 0, offset: read, length }) == .Have(0))
+                    expect([(r.from, r.to) for r in k.torrents[0].readers] == [(read, read + length + ahead)])
+                }
+                k.torrents[0].readers[0].at = std.u64.MAX
+                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 500 * PIECE, length }) == .Have(0))
+                expect(k.torrents[0].readers.len() == 2 && k.torrents[0].readers[1].to == 500 * PIECE + length + LEAST_LEAD)
+            })
+        })?
+    }
+}
+
+/// The players it remembers, none of whom has been quiet for long.
+fn Keeper.reading(mut k: Keeper) -> Vec<u64> {
+    for i in 0..k.torrents[0].readers.len() { k.torrents[0].readers[i].at = std.u64.MAX }
+    [r.who for r in k.torrents[0].readers]
+}
+
+test "a player that leaves gives way at once, but not what another player wants" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "film", [("film.mkv", 600 * PIECE)], .V1)
+            started("$root/state", [], { mut k =>
+                k.does(.Add(f.order("$root/dl", [true])))
+                let _ = k.idle(SECOND)
+                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 0, length: 4 * PIECE, reader: 1 }) == .Have(0))
+                // Nobody stands still elsewhere, so the next reader goes on where this one was.
+                k.does(.ReaderGone { id: f.id, reader: 1 })
+                expect(k.reading() == [1])
+                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 0, length: 4 * PIECE, reader: 2 }) == .Have(0))
+                expect(k.reading() == [2])
+                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 0, length: 4 * PIECE, reader: 3 }) == .Have(0))
+                expect(k.reading() == [2, 3])
+                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 400 * PIECE, length: 4 * PIECE, reader: 4 }) == .Have(0))
+                expect(k.reading() == [2, 3, 4])
+                k.does(.ReaderGone { id: f.id, reader: 2 })
+                expect(k.reading() == [3, 4])
+                k.does(.ReaderGone { id: f.id, reader: 3 })
+                expect(k.reading() == [4])
+                // It may be told of a reader it does not know, and of a download that is gone.
+                k.does(.ReaderGone { id: f.id, reader: 9 })
+                k.does(.Remove(f.id))
+                k.does(.ReaderGone { id: f.id, reader: 4 })
+            })
+        })?
+    }
+}
+
 test "after a jump nothing is fetched first for the place the player left" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>

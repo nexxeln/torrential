@@ -14,8 +14,13 @@ const CHECK_DHT_EVERY: u64 = MINUTE
 const IDLE: u64 = SECOND / 2
 /// How long the session's task sleeps at most while no torrent moves. An order wakes it, and so does the session.
 const SLEEP: u64 = 60 * MINUTE
-/// How far past what a player asks for its next bytes are wanted, so that every peer sends those and none starts further on.
-const LEAD: u64 = 8 * 1_048_576
+/// How far past what a player asks for its next bytes are wanted, so that every peer sends those and none starts further on. Where
+/// it has just begun that is this many pieces, for with many small ones due at once slow peers would hold those it needs first.
+const LEAD: u64 = 4
+/// How much further that is for each byte it has read there since.
+const GROWS: u64 = 4
+const LEAST_LEAD: u64 = 1_048_576
+const MOST_LEAD: u64 = 8 * 1_048_576
 /// A player that waits asks every 100 ms. One that has not for this long has gone elsewhere, or has what it needs for now.
 const GONE: u64 = SECOND / 4
 /// How much later than a waiting player's bytes those are due that are only fetched ahead.
@@ -85,9 +90,10 @@ struct Torrent {
     readers: Vec<Reader> = []
 }
 
-/// A player's place in a file: what it asked for last, with what follows. It can go on up to `can`, and further on only by a jump.
+/// A player's place in a file: where it began, and what it asked for last, with what follows. It can go on up to `can`, and further on only by a jump.
+/// One that has `left` may yet go on there as another reader.
 @derive(Copy)
-struct Reader { file: u32, size: u64, from: u64, can: u64, to: u64, at: u64 }
+struct Reader { who: u64, left: bool, file: u32, size: u64, began: u64, lead: u64, from: u64, can: u64, to: u64, at: u64 }
 
 /// The library hashes only running torrents. `hold` is for one that is to be paused again after.
 @derive(Copy, Eq, Show)
@@ -486,27 +492,42 @@ fn Keeper.verified_bytes(k: Keeper, id: core.TorrentId) -> (u64, Vec<u64>) fails
 }
 
 /// Wants a range of file `index` for a player, and what follows it right after. Answers how much of the range is written.
-fn Keeper.read_on(mut k: Keeper, id: core.TorrentId, t: btorrent.TorrentId, index: u32, offset: u64, length: u64) -> u64 needs { Running } fails { btorrent.Error } {
+fn Keeper.read_on(mut k: Keeper, id: core.TorrentId, t: btorrent.TorrentId, who: u64, index: u32, offset: u64, length: u64) -> u64 needs { Running } fails { btorrent.Error } {
     let i = match k.at(id) { .Some(i) => i, .None => fail btorrent.Error.unknown_torrent() }
     let now = std.sys.Clock.now()
-    let at = k.torrents[i].readers.find_index({ r => r.file == index && r.from <= offset && offset <= r.can })
-    let size = match at { .Some(n) => k.torrents[i].readers[n].size, .None => k.session.layout(t)?.files[index.to_u64()].size }
+    let at = k.torrents[i].readers.find_index({ r => (r.who == who || r.left) && r.file == index && r.from <= offset && offset <= r.can })
+    let (size, lead, began): (u64, u64, u64) = match at {
+        .Some(n) => (k.torrents[i].readers[n].size, k.torrents[i].readers[n].lead, k.torrents[i].readers[n].began),
+        .None => { let l = k.session.layout(t)?; (l.files[index.to_u64()].size, lead_of(l.piece_length.to_u64()), offset) },
+    }
     if offset >= size || length > size - offset { return k.session.want_range(t, index, offset, length)? }
-    let to = std.num.min<u64>(offset + length + LEAD, size)
+    let to = std.num.min<u64>(offset + length + std.num.clamp(GROWS * (offset - std.num.min<u64>(began, offset)), lead, MOST_LEAD), size)
     let ready = std.num.min<u64>(k.session.want_range(t, index, offset, to - offset)?, length)
-    let reader = Reader { file: index, size, from: offset, can: offset + ready, to, at: now }
+    let reader = Reader { who, left: false, file: index, size, began, lead, from: offset, can: offset + ready, to, at: now }
     match at { .Some(n) => k.torrents[i].readers[n] = reader, .None => {
         if k.torrents[i].readers.len() >= READERS { let _ = try k.torrents[i].readers.remove(0) }
         k.torrents[i].readers.push(reader)
     } }
-    if ready == 0 { k.forget_gone(i, t, now)? }
+    if ready == 0 { k.forget_gone(i, t, now, reader)? }
     ready
 }
 
-/// Takes back what players want who no longer ask, for one that stands still.
-fn Keeper.forget_gone(mut k: Keeper, i: u64, t: btorrent.TorrentId, now: u64) needs { Running } fails { btorrent.Error } {
+/// How far ahead bytes are wanted for a player that has just begun.
+fn lead_of(piece: u64) -> u64 { std.num.clamp(LEAD * piece, LEAST_LEAD, MOST_LEAD) }
+
+/// Player `who` reads no longer. What it wanted gives way at once to one that stands still, or else to the next that does.
+fn Keeper.reader_gone(mut k: Keeper, i: u64, t: btorrent.TorrentId, who: u64) needs { Running } fails { btorrent.Error } {
+    let n = match k.torrents[i].readers.find_index({ r => r.who == who }) { .Some(n) => n, .None => return }
+    k.torrents[i].readers[n].left = true
+    let now = std.sys.Clock.now()
+    let waits = k.torrents[i].readers.find_index({ r => !r.left && r.can == r.from && now - std.num.min<u64>(r.at, now) <= GONE })
+    match waits { .Some(w) => k.forget_gone(i, t, now, k.torrents[i].readers[w])?, .None => {} }
+}
+
+/// Takes back what players want who no longer ask, for `waits`, who stands still.
+fn Keeper.forget_gone(mut k: Keeper, i: u64, t: btorrent.TorrentId, now: u64, waits: Reader) needs { Running } fails { btorrent.Error } {
     let (stay, gone): (Vec<Reader>, Vec<Reader>) = ([], [])
-    for r in k.torrents[i].readers { if now - std.num.min<u64>(r.at, now) > GONE { gone.push(r) } else { stay.push(r) } }
+    for r in k.torrents[i].readers { if r.left || now - std.num.min<u64>(r.at, now) > GONE { gone.push(r) } else { stay.push(r) } }
     if gone.is_empty() { return }
     k.torrents[i].readers = stay.clone()
     let layout = k.session.layout(t)?
@@ -521,6 +542,9 @@ fn Keeper.forget_gone(mut k: Keeper, i: u64, t: btorrent.TorrentId, now: u64) ne
         }
     }
     k.session.set_piece_priorities(t, left)?
+    // The library takes back what peers still owe of these only once a piece is newly wanted.
+    k.session.clear_piece_deadline(t, layout.piece_range(waits.file, waits.from, 1).0)?
+    let _ = k.session.want_range(t, waits.file, waits.from, waits.to - waits.from)?
 }
 
 /// Fetches a range of file `index` early, but after whatever a player waits for.
@@ -652,11 +676,14 @@ fn Keeper.act(mut k: Keeper, order: daemon.Order, waited: bool = true) -> daemon
         },
         .AddWebSeeds { id, seeds } => k.add_web_seeds(id, seeds),
         .FileProgress(id) => return .Progress(k.verified_bytes(id)?.1),
-        .WantRange { id, file, offset, length } => {
+        .WantRange { id, file, offset, length, reader } => {
             let index = k.file_index(id, file)?
             let t = try { k.known(id)? } catch { e => fail e.error() }
             if !waited { return k.fetch_ahead(id, t, index, offset, length)? }
-            return .Have(try { k.read_on(id, t, index, offset, length)? } catch { e => fail k.outside(id, t, index, offset, length, e).error() })
+            return .Have(try { k.read_on(id, t, reader, index, offset, length)? } catch { e => fail k.outside(id, t, index, offset, length, e).error() })
+        },
+        .ReaderGone { id, reader } => if k.at(id) is .Some(i) && (try k.known(id)) is .Ok(t) {
+            let _: Option<()> = try k.reader_gone(i, t, reader)
         },
         .Written { id, file, offset, length, runs } => {
             let index = k.file_index(id, file)?

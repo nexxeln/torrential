@@ -22,8 +22,8 @@ enum Arrived {
 }
 
 /// Asks the engine for the pieces under a range of a file, and answers what is there of it now.
-fn arrived(ctx: daemon.Ctx, id: core.TorrentId, file: u32, offset: u64, length: u64) -> Arrived fails { core.Error } {
-    let have: Option<daemon.Said> = ctx.hub.with { h => try h.ask_engine(.WantRange { id, file, offset, length }) }
+fn arrived(ctx: daemon.Ctx, id: core.TorrentId, file: u32, offset: u64, length: u64, reader: u64 = 0) -> Arrived fails { core.Error } {
+    let have: Option<daemon.Said> = ctx.hub.with { h => try h.ask_engine(.WantRange { id, file, offset, length, reader }) }
     if have is .Some(.Have(bytes)) { if bytes > 0 { return .Bytes(bytes) } }
     if ctx.stream_file(id, file)?.complete { .Done } else { .NotYet }
 }
@@ -82,8 +82,11 @@ struct Sending {
 
 /// The answer has ended.
 fn Sending.over(move s: Sending, ctx: daemon.Ctx) needs { std.sys.Fs, std.sys.Clock } {
-    let Sending { lease, disk, .. } = s
-    ctx.hub.with { h => h.end_lease(lease) }
+    let Sending { id, lease, complete, disk, .. } = s
+    ctx.hub.with { h => {
+        h.end_lease(lease)
+        if !complete { h.order(.ReaderGone { id, reader: lease }) }
+    } }
     match move disk { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
 }
 
@@ -189,7 +192,7 @@ fn Sending.arrive(mut s: Sending, ctx: daemon.Ctx) -> bool needs { std.sys.Clock
     if s.complete {
         s.ready = length
     } else {
-        match (try arrived(ctx, s.id, s.index, s.at, length)) {
+        match (try arrived(ctx, s.id, s.index, s.at, length, s.lease)) {
             .Ok(.Bytes(bytes)) => s.ready = std.num.min<u64>(bytes, length),
             .Ok(.Done) => { s.complete = true; s.ready = length },
             .Ok(.NotYet) => if std.sys.Clock.now() - since >= STALL { fail Gone {} } else { return false },
