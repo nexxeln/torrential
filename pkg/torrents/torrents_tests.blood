@@ -146,6 +146,13 @@ test "public sessions use every way to find peers, and bound and local ones do n
     for s in [public, bound, local] { assert s.choking_algorithm == btorrent.ChokingAlgorithm.FixedSlots && s.unchoke_slots_limit == 0 && s.allowed_fast_set_size == 0 }
 }
 
+test "the upload limits hold for peers at home and on this machine too" {
+    let f = every_peer_global()
+    for at in ["127.0.0.1", "10.0.0.2", "172.16.0.2", "192.168.1.2", "169.254.0.2", "93.184.216.34", "::1", "fe80::2", "fd00::2", "2606:2800::1"] {
+        assert f.access(std.sys.IpAddr.parse(at)?) == 1u32 << btorrent.policy.GLOBAL_CLASS.number
+    }
+}
+
 test "an interface is up when it has an address peers can reach" {
     provide { host.NetworkCalls } {
         assert interface_up(if std.os.macos() { "lo0" } else { "lo" })

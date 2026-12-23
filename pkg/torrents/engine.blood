@@ -95,6 +95,7 @@ pub fn start(state: str, network: Network, interface: Option<str>, plain_names: 
 fn open(settings: btorrent.Settings, dht_state: Option<str>, peers: Vec<std.sys.SocketAddr>, interface: Option<str>) -> Engine needs { Running } fails { core.Error } {
     let saved: Vec<u8> = match dht_state { .Some(path) => saved_nodes(path), .None => [] }
     let (session, lanes) = try { btorrent.start(btorrent.Config { settings: settings.clone(), state: saved })? } catch { e => fail core.Error.internal("libtorrent did not start: ${Trouble.of(e).line()}") }
+    session.set_peer_class_filter(every_peer_global())
     let now = std.sys.Clock.now()
     let keeper = Keeper {
         session: move session, bound: match interface { .Some(name) => .Some(Bound { name: name.clone(), up: .None }), .None => .None }, reannounce: false, torrents: [], removing: [],
@@ -104,6 +105,16 @@ fn open(settings: btorrent.Settings, dht_state: Option<str>, peers: Vec<std.sys.
     // Said on the first poll, so a play asked for at once already knows the interface is down.
     keeper.watch_interface()
     Engine { keeper: move keeper, lanes: move lanes }
+}
+
+/// By default peers on this machine and the home network join the local peer class, which ignores rate limits and unchoke
+/// slots, so they would be uploaded to. With every address in the global class the limits apply to all peers.
+fn every_peer_global() -> btorrent.policy.IpFilter {
+    let global = 1u32 << btorrent.policy.GLOBAL_CLASS.number
+    let f = btorrent.policy.IpFilter.new()
+    let _ = f.add_rule(.V4(std.sys.Ipv4Addr { addr: 0 }), .V4(std.sys.Ipv4Addr { addr: std.u32.MAX }), global)
+    let _ = f.add_rule(.V6(std.sys.Ipv6Addr { hi: 0, lo: 0 }), .V6(std.sys.Ipv6Addr { hi: std.u64.MAX, lo: std.u64.MAX }), global)
+    f
 }
 
 /// What of the session's state is kept.
@@ -673,7 +684,7 @@ fn Keeper.recheck(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails 
     }
 }
 
-fn Keeper.save(mut k: Keeper, id: core.TorrentId, when: btorrent.SaveIf) fails { core.Error } {
+fn Keeper.save(mut k: Keeper, id: core.TorrentId, when: btorrent.SaveIf) needs { std.sys.Fs } fails { core.Error } {
     let t = try { k.known(id)? } catch { e => fail e.error() }
     // With the file list in it, the torrent starts again without a peer.
     try { k.session.save_resume_data(t, when, true)? } catch { e => fail Trouble.of(e).about(id).error() }
