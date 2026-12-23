@@ -112,12 +112,33 @@ pub fn quoted(input: str) -> str {
 /// `s` in lower case, in any script.
 pub fn lower(s: str) -> str {
     let out = std.text.with_capacity(s.len())
-    for c in s.chars() {
-        // The one letter whose lower case is two characters.
-        if c == 0x130 { std.text.push(mut out, "i\u{307}") } else { std.text.push_scalar(mut out, std.text.lower_char(c)) }
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.Char(std.text.scalar_at(s, at))
+        if c == 0x3a3 && ends_word(s, at) { std.text.push(mut out, "ς") } else { push_lower(mut out, c) }
+        at += std.text.scalar_len(std.text.byte(s, at))
     }
     out
 }
+
+/// `s` with each character in lower case by itself, so that a sigma at the end of a word is one like the others.
+pub fn lower_each(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() { push_lower(mut out, c) }
+    out
+}
+
+fn push_lower(mut out: str, c: std.text.Char) {
+    // The one letter whose lower case is two characters.
+    if c == 0x130 {
+        std.text.push(mut out, "i\u{307}")
+    } else {
+        std.text.push_scalar(mut out, if is_later(c) { c } else { std.text.lower_char(c) })
+    }
+}
+
+/// The capitals Unicode 18 added, which 0.8.1 does not know.
+fn is_later(c: u32) -> bool { c == 0xa7dd || c == 0xa7e2 || c == 0xab6c || c == 0xab6d || c >= 0x1df40 && c <= 0x1df7e }
 
 /// `s` with its ASCII letters in lower case, and everything else as it is.
 pub fn ascii_lower(s: str) -> str {

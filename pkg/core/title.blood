@@ -91,7 +91,7 @@ pub fn year_slack(episode: bool) -> u16 { if episode { 0 } else { 1 } }
 pub fn normalized(title: str) -> str {
     let out = ""
     let space = false
-    for c in core.text.lower(title).chars() {
+    for c in core.text.lower_each(title).chars() {
         if c == '\'' || c == 0x2019 || c == '`' { continue }
         if c == '&' {
             std.text.push(mut out, if out.is_empty() { "and" } else { " and" })

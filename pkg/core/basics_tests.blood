@@ -21,6 +21,13 @@ test "text quotes what a person typed as Rust does" {
     assert core.text.quoted("a\"b\\c\n\t\u{1b}é\u{202e}") == "\"a\\\"b\\\\c\\n\\t\\u{1b}é\\u{202e}\""
 }
 
+test "text lowers a sigma at the end of a word as Rust does" {
+    assert core.text.lower("Ο ΠΟΛΕΜΟΣ ΤΩΝ ΑΣΤΡΩΝ") == "ο πολεμος των αστρων"
+    assert core.text.lower("ΟΔΟΣ. Σ ΣΑΣ'ΑΣ Α\u{301}Σ\u{301}") == "οδος. σ σασ'ας α\u{301}ς\u{301}"
+    assert core.text.lower("İSTANBUL ŻÓŁĆ") == "i\u{307}stanbul żółć"
+    assert core.text.lower_each("ΟΔΟΣ") == "οδοσ"
+}
+
 test "units write sizes as the shared vectors say" {
     let cases: Vec<(u64, str)> = [
         (0, "0 B"), (512, "512 B"), (1023, "1.0 KiB"), (1024, "1.0 KiB"), (1536, "1.5 KiB"), (10240, "10.0 KiB"),
