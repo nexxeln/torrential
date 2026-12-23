@@ -121,7 +121,7 @@ fn run_casts(ctx: Ctx) needs { Served } { provide { daemon.cast.Engine.Live(ctx)
 fn handled(ctx: Ctx, request: core.Request) -> core.Response needs { Served } { provide { daemon.cast.Engine.Live(ctx) } { daemon.server.handle(ctx, request) } }
 
 /// One HTTP/1.1 connection from a browser, a player or curl, to `ip`.
-struct Page { stream: fetch.Stream, rx: std.bytes.Bytes, host: str }
+struct Page { stream: fetch.Stream, rx: std.bytes.Bytes, host: str, patience: u64 = 10_000_000_000 }
 
 @derive(Eq, Show)
 struct Answered { status: u32, headers: Vec<str>, body: str }
@@ -157,7 +157,7 @@ fn Page.raw(mut p: Page, text: str) needs { Served } {
 /// Reads until `n` bytes are there. False when the connection ends, or ten seconds pass, first.
 fn Page.need(mut p: Page, n: u64) -> bool needs { Served } {
     while p.rx.len() < n {
-        let more: Option<bool> = try p.stream.read(mut p.rx, soon())
+        let more: Option<bool> = try p.stream.read(mut p.rx, std.sys.Clock.now() + p.patience)
         if more != .Some(true) { return false }
     }
     true

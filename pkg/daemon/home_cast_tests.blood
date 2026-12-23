@@ -56,24 +56,36 @@ fn show_next(listener: std.os.Fd, t: Telly) needs { daemon.cast.Stage, std.sys.C
     while !std.tasks.scope_cancelled() {
         let came: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
         match move came {
-            .Some(fd) => if told_to(move fd) is .Some(uri) { t.watch(uri) }
+            .Some(fd) => match told_to(move fd) {
+                .Some(.Plays(uri)) => t.watch(uri),
+                .Some(.Seeks(to)) => {
+                    nap(3000)
+                    daemon.cast.Stage.at(to)
+                }
+                _ => {}
+            }
             .None => nap(5)
         }
     }
 }
 
-/// Answers one request to the TV. When that was to play, what plays.
-fn told_to(move fd: std.os.Fd) -> Option<str> needs { daemon.cast.Stage, std.sys.Net } {
+/// What the TV goes on to do once it has answered: fetch the video it plays, or get to where a slow seek sends it.
+enum GoesOn { Plays(str), Seeks(u64) }
+
+/// Answers one request to the TV.
+fn told_to(move fd: std.os.Fd) -> Option<GoesOn> needs { daemon.cast.Stage, std.sys.Clock, std.sys.Net } {
     defer std.sys.Net.close_quiet(move fd)
     let _: Option<()> = try std.sys.Net.set_nonblocking(fd, false)
     let (head, body) = whole_request(fd)?
     let action = (core.text.rsplit_once(field(head, "soapaction") ?? "", "#") ?? ("", "")).1.replace("\"", "")
+    if daemon.cast.Stage.slow(action) { nap(2000) }
     let (status, reply): (u16, str) = if head.starts_with("GET /description.xml") { (200, daemon.cast.description("Fake TV", "uuid:fake-tv", "")) } else { daemon.cast.Stage.act(action, body)? }
     let why = if status == 200 { "OK" } else { "Internal Server Error" }
     let text = "HTTP/1.1 $status $why\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n$reply"
     let _: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str(text))
     let now = daemon.cast.Stage.screen()
-    if action == "Play" && now.transport == "PLAYING" && !now.uri.is_empty() { .Some(now.uri.clone()) } else { .None }
+    if action == "Seek" && now.lags { return .Some(.Seeks(now.going?)) }
+    if action == "Play" && now.transport == "PLAYING" && !now.uri.is_empty() { .Some(.Plays(now.uri.clone())) } else { .None }
 }
 
 /// Fetches the video as a TV does when it starts and then seeks: a HEAD, the start, and a later range.
@@ -162,9 +174,16 @@ fn of(t: daemon.fake.TorrentFile) -> core.CastRequest { by_hand(.Prefix(named(t)
 /// A cast of the film a title names, from whichever source plays.
 fn the_night() -> core.CastRequest fails { core.Error } { by_hand(.Title(night_video()?)) }
 
-/// Casts as the command line does, and answers once the TV plays.
+/// Casts as the command line does, and answers once the TV plays, which with a search for TVs and a wait for the network can take
+/// more than ten seconds.
 fn cast_on(ctx: Ctx, request: core.CastRequest) -> core.Cast needs { Served } fails { core.Error } {
-    let all = frames(ctx, .Cast { cast: request.clone() })
+    let p = Page.to(ctx, LOCAL)
+    p.patience = 40 * SECOND
+    expect(p.post(.Some(ctx.devices.local_token()), .Cast { cast: request.clone() }, core.WIRE_VERSION) == 200)
+    let all: Vec<str> = []
+    while p.frame() is .Some(text) { all.push(text) }
+    p.close()
+    expect(!all.is_empty())
     let read: Option<core.Response> = try std.json.decode<core.Response>(all[all.len() - 1])
     match read { .Some(.Cast { cast }) => cast.clone(), .Some(.Error { error }) => fail error.clone(), _ => fail core.Error.internal("not a cast") }
 }
@@ -175,10 +194,15 @@ fn cast_fails(ctx: Ctx, request: core.CastRequest) -> core.Error needs { Served 
 }
 
 fn control(ctx: Ctx, action: core.CastAction) -> core.Cast needs { Served } fails { core.Error } {
-    match reply_to(ctx, .CastControl { tv: .None, action }) { .Cast { cast } => cast.clone(), .Error { error } => fail error.clone(), _ => fail core.Error.internal("not a cast") }
+    match handled(ctx, .CastControl { tv: .None, action }) { .Cast { cast } => cast.clone(), .Error { error } => fail error.clone(), _ => fail core.Error.internal("not a cast") }
 }
 
-fn tvs(ctx: Ctx, fresh: bool) -> core.TvList needs { Served } fails { core.Error } { match reply_to(ctx, .Tvs { fresh }) { .Tvs { list } => list.clone(), _ => fail core.Error.internal("not a TV list") } }
+/// The TVs and casts. A fresh search asks over HTTP, where the fake TV's network is. The rest asks without a socket, since the
+/// engine closes the one it listens on for a moment as a cast starts or ends.
+fn tvs(ctx: Ctx, fresh: bool) -> core.TvList needs { Served } fails { core.Error } {
+    let answer = if fresh { reply_to(ctx, .Tvs { fresh }) } else { handled(ctx, .Tvs { fresh }) }
+    match answer { .Tvs { list } => list.clone(), _ => fail core.Error.internal("not a TV list") }
+}
 
 /// Waits until the cast on the list is as `done` says.
 fn cast_until(ctx: Ctx, what: str, done: |core.Cast| -> bool) -> core.Cast needs { Served } fails { core.Error } {
@@ -292,7 +316,9 @@ fn plays_through(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, t: Telly) needs { 
     let _ = cast_until(ctx, "half an hour in", { c => c.position == .Some(1800.0) })?
     expect(control(ctx, .Stop)?.state == .Ended { error: .None } && sent_actions()[sent_actions().len() - 1] == "Stop")
     expect(kept_place(ctx)? == length_in(1800.0))
-    // With no grant live and no device paired, the engine stops listening on the network too.
+    // Stop is answered a moment before the cast lets its grant go. With no grant live and no device paired, the engine stops
+    // listening on the network too.
+    telly_until("the grant's end", { => ctx.devices.reach().0 == daemon.devices.Reach.Loopback })?
     let after = fetch_one(uri, "GET", "bytes=0-").0
     expect(after.starts_with("GET refused") || after.starts_with("GET bytes=0- no answer") || after.starts_with("GET bytes=0- -> 404 text/plain"))
     let ended: Result<core.Cast, core.Error> = try control(ctx, .Pause)

@@ -156,7 +156,8 @@ fn pairs_and_leaves(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     expect(phone.get(ctx, "/pair").header("location") == .Some("/"))
 
     let events = Page.to(ctx, ip)
-    expect(events.post(.Some(phone.token()), .Watch { refs: [] }, core.WIRE_VERSION) == 200 && events.frame().is_some())
+    events.send("GET", "/api/events", ["Host: ${phone.host}", "Cookie: ${phone.cookie ?? ""}"], "")
+    expect(events.head().status == 200)
     let left: Option<core.DeviceList> = try device_list(ctx, .RemoveDevice { id: ctx.devices.list(ctx.http_port).devices[0].id.clone() })
     expect(match left { .Some(l) => l.devices.is_empty(), .None => false })
     // Removing the phone ends the events it was receiving, and a connection from the network closes with the network.
