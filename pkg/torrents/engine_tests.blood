@@ -359,6 +359,34 @@ test "a check finds a damaged piece, and downloading repairs it" {
     }
 }
 
+test "a paused torrent that was checked reaches its peers as soon as it resumes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "checked", three(), .V1)
+            seeded(f, [], { peer => started("$root/state", [peer], { mut k =>
+                let t = f.order("$root/dl", [true, true, true])
+                t.paused = true
+                k.does(.Add(t))
+                k.does(.Recheck(f.id))
+                let _ = k.until({ e => is_checked(e) })
+                expect(!k.idle(SECOND / 2).any({ e => is_paused(e) || is_finished(e) }))
+                expect(k.has(f.id) == 0)
+                let from = std.sys.Clock.now()
+                k.does(.Resume(f.id))
+                let _ = k.until({ e => is_finished(e) })
+                expect(std.sys.Clock.now() - from < 20 * SECOND)
+                // One that is resumed during the check stays running.
+                k.does(.Pause(f.id))
+                let _ = k.until({ e => is_paused(e) })
+                k.does(.Recheck(f.id))
+                k.does(.Resume(f.id))
+                let _ = k.until({ e => is_finished(e) })
+                expect(k.idle(SECOND * 3 / 2).any({ e => e is .Stats { .. } }))
+            }) })
+        })?
+    }
+}
+
 test "resume data restarts a download without hashing its files, and is saved only when something changed" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>

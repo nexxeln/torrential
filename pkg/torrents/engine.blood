@@ -211,6 +211,15 @@ fn Keeper.do_resume(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fail
     try { k.session.resume(t)? } catch { e => fail Trouble.of(e).about(id) }
 }
 
+/// Has the library pause the torrent as soon as its files are checked. Pausing it only once we hear of the check is too late:
+/// the library has then connected to its peers, and waits 60 seconds before it connects to them again.
+fn Keeper.pause_once_checked(mut k: Keeper, id: core.TorrentId, on: bool) needs { std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    let s = k.status(id)?
+    if s.flags.stop_when_ready == on { return }
+    s.flags.stop_when_ready = on
+    try { k.session.set_flags(s.torrent, s.flags)? } catch { e => fail Trouble.of(e).about(id) }
+}
+
 fn Keeper.do_recheck(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { Trouble } {
     let t = k.known(id)?
     try { k.session.recheck(t)? } catch { e => fail Trouble.of(e).about(id) }
@@ -382,7 +391,7 @@ fn Keeper.listed(k: Keeper, id: core.TorrentId) -> (Vec<u32>, daemon.Metainfo) f
     (indices(p), listing(p, bytes)?)
 }
 
-fn Keeper.state_changed(mut k: Keeper, id: core.TorrentId, to: btorrent.State) needs { std.sys.Fs } {
+fn Keeper.state_changed(mut k: Keeper, id: core.TorrentId, to: btorrent.State) needs { std.sys.Clock, std.sys.Fs } {
     let i = match k.at(id) { .Some(i) => i, .None => return }
     match (k.torrents[i].check, to) {
         (.Hashing { hold, started: false }, .CheckingResumeData | .CheckingFiles) => k.torrents[i].check = .Hashing { hold, started: true },
@@ -392,6 +401,7 @@ fn Keeper.state_changed(mut k: Keeper, id: core.TorrentId, to: btorrent.State) n
         },
         _ => {},
     }
+    if k.torrents[i].check is .Hashing { hold: true, started: true } && (try k.pause_once_checked(id, true)) is .Err(e) { k.events.push(.Failed { id, error: e.error() }) }
     let activity: Option<daemon.Activity> = match to {
         .CheckingFiles | .CheckingResumeData => .Some(.Checking),
         .DownloadingMetadata => .Some(.Metadata),
@@ -590,6 +600,8 @@ fn Keeper.add(mut k: Keeper, t: daemon.AddTorrent) needs { std.sys.Clock, std.sy
     p.flags.duplicate_is_error = false
     p.flags.default_dont_download = false
     p.flags.paused = t.paused
+    // Set in resume data saved during such a check.
+    p.flags.stop_when_ready = false
     p.file_priorities = []
     let all = files.is_some() && t.wanted is .Some(wanted) && !wanted.contains(false)
     if !all {
@@ -620,13 +632,14 @@ fn Keeper.pause(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { 
     } else if k.torrents[i].own_pause_pending { k.torrents[i].own_pause_pending = false } else { k.report_paused(id) }
 }
 
-fn Keeper.resume(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+fn Keeper.resume(mut k: Keeper, id: core.TorrentId) needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
     let i = k.torrent(id)?
     match k.torrents[i].check {
         .Queued { .. } => k.torrents[i].check = .Queued { hold: false },
         .Hashing { started, .. } => k.torrents[i].check = .Hashing { hold: false, started },
         .Idle => {},
     }
+    try { k.pause_once_checked(id, false)? } catch { e => fail e.error() }
     try { k.do_resume(id)? } catch { e => fail e.error() }
     k.report_if_finished(id)
 }
