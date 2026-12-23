@@ -67,6 +67,11 @@ pub fn text(path: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
 }
 
+/// Whether `path` is a file, or a link to one.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == std.sys.FileKind.File } catch { std.sys.IoError { .. } => false }
+}
+
 /// Turns a failed write into the error a person can act on: a sandbox that blocks it, or a folder that is
 /// not writable, with the command to run again.
 pub struct Writes { pub sandboxed: bool, pub rerun: str }
