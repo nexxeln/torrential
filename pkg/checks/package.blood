@@ -1,0 +1,13 @@
+/// A program that checks the parts of torrential that only macOS or Windows has, on that system. It is built like
+/// torrential itself, so it runs where Blood does not.
+Package {
+    name: "checks"
+    entry: "checks.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "daemon", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "host", allow_ffi: true, caps: [.Fs, .Net] },
+    ]
+    ffi: Ffi { symbols: ["CreateFileW", "CloseHandle", "ReadFile", "WriteFile", "CreateNamedPipeW", "ConnectNamedPipe", "FlushFileBuffers"] }
+}
