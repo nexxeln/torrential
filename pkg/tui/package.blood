@@ -1,0 +1,7 @@
+/// The terminal UI: films and shows, and the downloads with their torrent search. `tui.run` drives a
+/// terminal; everything the screen asks of the engine goes through `tui.Backend`.
+Package {
+    name: "tui"
+    caps: []
+    deps: [Dep { name: "core" }]
+}

@@ -1,0 +1,134 @@
+/// A screen of cells, and what it takes to turn one screen into the next, as ratatui 0.30 and crossterm 0.29
+/// do it.
+namespace tui.draw
+
+@derive(Copy, Eq, Show)
+pub enum Color {
+    Reset,
+    Red,
+    Green,
+    DarkGray,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// What text is drawn with. The background is the screen's own.
+@derive(Copy, Eq, Show)
+pub struct Style { pub fg: Color, pub bold: bool = false }
+
+@derive(Eq, Show)
+pub struct Cell {
+    pub symbol: str = " "
+    pub fg: Color = .Reset
+    pub bg: Color = .Reset
+    pub bold: bool = false
+    pub dim: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: u16, pub y: u16, pub width: u16, pub height: u16 }
+
+pub fn Rect.right(r: Rect) -> u16 { r.x + r.width }
+
+pub fn Rect.bottom(r: Rect) -> u16 { r.y + r.height }
+
+/// Where the caret goes.
+@derive(Copy, Eq, Show)
+pub struct Position { pub x: u16, pub y: u16 }
+
+@derive(Eq, Show)
+pub struct Buffer {
+    pub width: u16
+    pub height: u16
+    /// The rows from the top, each `width` cells.
+    pub cells: Vec<Cell>
+}
+
+pub fn Buffer.empty(width: u16, height: u16) -> Buffer {
+    Buffer { width, height, cells: std.Vec.filled(width.to_u64() * height.to_u64(), Cell {}) }
+}
+
+/// Where the cell at `x` and `y` is in `cells`. A place off the screen traps, as it panics in ratatui.
+pub fn Buffer.at(b: Buffer, x: u16, y: u16) -> u64 {
+    assert x < b.width && y < b.height
+    y.to_u64() * b.width.to_u64() + x.to_u64()
+}
+
+pub fn Buffer.symbol(b: Buffer, x: u16, y: u16) -> view str { b.cells[b.at(x, y)].symbol }
+
+/// Writes `text` from `x` to at most `max` cells, one grapheme cluster to a cell. A wide cluster blanks the
+/// cells behind it, and one that does not fit ends the text.
+pub fn Buffer.write(mut b: Buffer, x: u16, y: u16, text: str, max: u64, style: Style) {
+    let room = std.num.min(b.width.to_u64().saturating_sub(x.to_u64()), max)
+    let at = y.to_u64() * b.width.to_u64() + x.to_u64()
+    let from: u64 = 0
+    while from < text.len() {
+        let end = next_cluster(text, from)
+        let symbol: view str = text[from..end]
+        from = end
+        if holds_control(symbol) { continue }
+        let cells = cluster_width(symbol)
+        if cells == 0 { continue }
+        if cells > room { break }
+        room -= cells
+        b.cells[at].symbol = symbol.to_owned()
+        b.cells[at].fg = style.fg
+        if style.bold { b.cells[at].bold = true }
+        for i in 1..cells { b.cells[at + i] = Cell {} }
+        at += cells
+    }
+}
+
+fn holds_control(s: str) -> bool {
+    for c in s.chars() { if core.text.is_control(c) { return true } }
+    false
+}
+
+/// The cells that change `prev` into `next`, by their place in both, in the order they are drawn.
+///
+/// Terminals do not blank the second cell of an emoji that U+FE0F widened, and keep the background of a wide
+/// character on both its cells once a narrow one replaces it, so those cells are drawn too.
+pub fn changes(prev: Buffer, next: Buffer) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let len = std.num.min(prev.cells.len(), next.cells.len())
+    let i: u64 = 0
+    while i < len {
+        let at = i
+        i += 1
+        let cells = cluster_width(next.cells[at].symbol)
+        if next.cells[at] == prev.cells[at] {
+            i += cells.saturating_sub(1)
+            continue
+        }
+        out.push(at)
+        let before = cluster_width(prev.cells[at].symbol)
+        if cells > 1 && widened(next.cells[at].symbol) {
+            i = trailing(prev, next, i, std.num.min(at + cells, len), false, mut out)
+        } else if cells > 1 {
+            i += cells - 1
+        } else if before > cells && prev.cells[at].bg != Color.Reset {
+            i = trailing(prev, next, i, at + before, true, mut out)
+        }
+    }
+    out
+}
+
+fn widened(symbol: str) -> bool {
+    for c in symbol.chars() { if c == 0xfe0f { return true } }
+    false
+}
+
+/// Goes through the cells behind a wide character, from `at` to `end`, and adds those whose symbol changed, or
+/// all of them. Returns where the rest of the screen goes on.
+fn trailing(prev: Buffer, next: Buffer, at: u64, end: u64, all: bool, mut out: Vec<u64>) -> u64 {
+    let len = std.num.min(prev.cells.len(), next.cells.len())
+    let i = at
+    let stop = end
+    while i < stop {
+        let j = i
+        i += std.num.max(cluster_width(next.cells[j].symbol), 1)
+        stop = std.num.min(std.num.max(stop, i), len)
+        if all || prev.cells[j].symbol != next.cells[j].symbol { out.push(j) }
+    }
+    stop
+}
