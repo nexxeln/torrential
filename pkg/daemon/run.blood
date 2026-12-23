@@ -343,6 +343,8 @@ fn announce(plan: Plan, ctx: Ctx) needs { std.sys.Clock, std.sys.Fs, std.sys.Pro
     daemon.log.say("engine ${ctx.version} started, pid ${std.sys.Process.pid()}, web app and players http://127.0.0.1:${ctx.http_port}")
     if plan.settings.exposure.server { daemon.log.say("engine ${ctx.version} runs as a server, on the network on port ${ctx.http_port}") }
     persist("remove ${plan.paths.switching()}", try daemon.files.remove(plan.paths.switching()))
+    // Starting takes a few megabytes more than running does.
+    let _ = std.mem.trim_heap()
 }
 
 fn serve_first(ctx: Ctx, doors: std.sync.Channel<daemon.http.Listener>) needs { daemon.http.Serving } {
