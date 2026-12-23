@@ -2,6 +2,10 @@
 namespace daemon.http
 
 const CHUNK: u64 = 1_048_576
+/// How much is read at once for a player that has kept the engine waiting, which takes little at a time and may leave the rest,
+/// until it has taken `KEEPS_UP` without a wait in the hall.
+const MORSEL: u64 = 262_144
+const KEEPS_UP: u64 = 4 * CHUNK
 const POLL: u64 = 100_000_000
 const STALL: u64 = 300 * daemon.SECOND
 /// How often an answer measures how far the film on disk runs ahead of its player.
@@ -72,6 +76,8 @@ struct Sending {
     /// Since when it waits for the engine to write the bytes at `at`, if it does.
     since: Option<u64> = .None
     disk: Option<std.os.Fd> = .None
+    /// The player has kept the engine waiting.
+    slow: bool = false
 }
 
 /// The answer has ended.
@@ -141,8 +147,9 @@ fn Connection.send_some(mut c: Connection, ctx: daemon.Ctx, mut s: Sending) -> O
         s.measure(ctx)
         return .Some(.Wait { writing: true, until: s.due })
     }
-    let chunk = std.bytes.Bytes.new()
+    let (chunk, began) = (std.bytes.Bytes.new(), s.at)
     while s.at < s.end {
+        if s.at - began >= KEEPS_UP { s.slow = false }
         if s.ready == 0 {
             if !s.arrive(ctx)? {
                 // A player that seeks closes this connection and opens another.
@@ -153,14 +160,14 @@ fn Connection.send_some(mut c: Connection, ctx: daemon.Ctx, mut s: Sending) -> O
         }
         s.load(mut chunk)?
         let (from, until): (u64, u64) = (0, std.sys.Clock.now() + PATIENCE)
-        while s.ready > 0 {
+        while from < chunk.len() {
             let sent = c.push(chunk.view_range(from, chunk.len()), chunk.view_range(0, 0))?
             from += sent
             s.at += sent
             s.ready -= sent
             s.measure(ctx)
             if sent > 0 { until = std.sys.Clock.now() + PATIENCE; continue }
-            if std.sys.Clock.now() >= until { return .Some(.Wait { writing: true, until: s.due }) }
+            if std.sys.Clock.now() >= until { s.slow = true; return .Some(.Wait { writing: true, until: s.due }) }
             let _ = c.wait(ctx, true, std.num.min<u64>(until, s.due))?
         }
     }
@@ -193,7 +200,7 @@ fn Sending.arrive(mut s: Sending, ctx: daemon.Ctx) -> bool needs { std.sys.Clock
     true
 }
 
-/// Reads the bytes that are `ready` into `chunk`.
+/// Reads the first of the bytes that are `ready` into `chunk`.
 fn Sending.load(mut s: Sending, mut chunk: std.bytes.Bytes) needs { std.sys.Fs } fails { Gone } {
     // The file may only be there once its first bytes are.
     if s.disk is .None {
@@ -204,9 +211,10 @@ fn Sending.load(mut s: Sending, mut chunk: std.bytes.Bytes) needs { std.sys.Fs }
         }
     }
     chunk.clear()
-    chunk.reserve(s.ready)
-    while chunk.len() < s.ready {
-        let got: Option<u64> = match s.disk { .Some(disk) => try std.sys.Fs.read_at(disk, s.at + chunk.len(), s.ready - chunk.len(), mut chunk), .None => .None }
+    let length = std.num.min<u64>(s.ready, if s.slow { MORSEL } else { CHUNK })
+    chunk.reserve(length)
+    while chunk.len() < length {
+        let got: Option<u64> = match s.disk { .Some(disk) => try std.sys.Fs.read_at(disk, s.at + chunk.len(), length - chunk.len(), mut chunk), .None => .None }
         if (got ?? 0) == 0 { fail Gone {} }
     }
 }

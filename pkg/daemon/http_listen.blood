@@ -60,7 +60,8 @@ fn listener(reach: daemon.devices.Reach, port: u16) -> Listener needs { std.sys.
 /// its poller, and it takes no more until `tired` after it failed to take one.
 struct Doors { poll: std.sys.Poller, events: Vec<std.sys.PollEvent> = [], v4: Vec<Listener>, v6: Vec<std.os.Fd>, watching: bool = false, tired: u64 = 0 }
 
-fn Doors.is_shut(d: Doors) -> bool { d.v4.is_empty_linear() }
+/// Whether it listens anywhere but where `want` says.
+fn Doors.is_astray(d: Doors, want: daemon.devices.Reach) -> bool { d.v4.is_empty_linear() || d.reach() != want }
 
 fn Doors.reach(d: Doors) -> daemon.devices.Reach { if d.v4.is_empty_linear() { .Loopback } else { d.v4[0].reach } }
 
@@ -141,6 +142,11 @@ fn Doors.take(d: Doors, v6: bool) -> Option<Arrival> needs { host.NetworkCalls, 
 /// A task that serves connections.
 linear struct Seat { number: u64, task: std.tasks.Task<(), std.tasks.NoError> }
 
+/// The number of the herald's task.
+const HERALD: u64 = 0
+
+fn run_task(ctx: daemon.Ctx, hall: Hall, number: u64) needs { Serving } { if number == HERALD { herald(ctx, hall) } else { work(ctx, hall, number) } }
+
 /// Serves connections until `ctx.end`, and keeps the listening socket where the devices say the engine should
 /// listen, trying the home network again every few seconds while another program holds the port. Connections already open stay
 /// open. While the engine answers as many requests as it has tasks for, more wait their turn.
@@ -179,6 +185,7 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
                 let at: Option<u64> = seats.find_index { x => x.number == done }
                 if at is .Some(i) { join(try seats.remove(i)) }
             }
+            let starts: Vec<u64> = []
             // Those that came while every worker was busy.
             let wanted = if ended.is_empty() { 0 } else { std.num.min<u64>(hall.ready.len(), most.saturating_sub(seats.len())) }
             while move hall.back.try_recv() is .Ok(back) {
@@ -189,10 +196,7 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
                     .Follow => {
                         hand_on(hall.following, move c, { move c => c.close(ctx) })
                         hall.streams.ring()
-                        if !heralded {
-                            heralded = true
-                            seats.push(Seat { number: 0, task: fork { herald(ctx, hall) } })
-                        }
+                        if !heralded { heralded = true; starts.push(HERALD) }
                     }
                 }
             }
@@ -200,12 +204,12 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
             if rung != checked { checked = rung; rows.sweep(mut doors.poll, ctx) }
             let (want, changes) = ctx.devices.reach()
             if changes != seen { seen = changes; retry = 0 }
-            if (doors.reach() != want || doors.is_shut()) && std.sys.Clock.now() >= retry {
+            if doors.is_astray(want) && std.sys.Clock.now() >= retry {
                 let listens = doors.move_to(want, ctx.http_port, ctx.devices)
                 retry = std.sys.Clock.now() + if listens { RETRY } else { daemon.SECOND }
             }
             let now = std.sys.Clock.now()
-            let within = if doors.reach() != want || doors.is_shut() { retry.saturating_sub(now) } else { LONGEST_WAIT }
+            let within = if doors.is_astray(want) { retry.saturating_sub(now) } else { LONGEST_WAIT }
             doors.watch(now >= doors.tired)
             if now < doors.tired { within = std.num.min<u64>(within, doors.tired - now) }
             let _: Option<u64> = try std.sys.Poll.wait_timers(mut doors.poll, mut rows.timers, mut doors.events, .Some(within))
@@ -218,12 +222,11 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
                 }
             }
             doors.events = events
-            for _ in 0..wanted {
-                if seats.len() >= most { break }
+            for _ in 0..std.num.min<u64>(wanted, most.saturating_sub(seats.len())) {
                 number += 1
-                let mine = number
-                seats.push(Seat { number: mine, task: fork { work(ctx, hall, mine) } })
+                starts.push(number)
             }
+            for mine in starts { seats.push(Seat { number: mine, task: fork { run_task(ctx, hall, mine) } }) }
         }
         for one in move seats { join(.Some(one)) }
     }
@@ -232,6 +235,7 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
     rows.close(ctx)
     hall.close(ctx)
 }
+
 /// Takes the connections that have come, which wait for their first request.
 fn Doors.let_in(mut d: Doors, ctx: daemon.Ctx, mut rows: Rows, v6: bool) needs { Serving } {
     let strangers = false
