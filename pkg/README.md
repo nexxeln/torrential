@@ -8,8 +8,11 @@ The rewrite of torrential 0.8.1 in [Blood](https://github.com/anomalyco/blood). 
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
 sudo apt-get install -y clang-20 lld-20 llvm-20
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=clang-20
-blood check && blood test core
+git submodule update --init vendor/btorrent
+pkg/check.sh && blood test core
 ```
+
+`vendor/btorrent` is the torrent engine, a library of its own and private for now. `pkg/check.sh` checks every package here. A bare `blood check` also checks btorrent's own tests, and refuses some that only its workspace can check.
 
 `workspace.blood` pins the version of Blood. `ld.lld` and `wasm-ld` on the path must be version 20.
 
@@ -31,6 +34,7 @@ The first command writes the built web app into a folder, each asset named by a 
 | `fetch` | The HTTP client. |
 | `search` | Search sources, the title catalogue, subtitles, ranking. |
 | `samples` | Programs that ask the live services: what each source answers, what a title's search keeps, and recording fixtures. `replay` and `bench` time a search without the network. |
+| `torrents` | The engine's orders done by btorrent. |
 | `tui` | The terminal UI. |
 | `web`, `wasm` | The web app, and its WebAssembly build. |
 
@@ -59,7 +63,7 @@ The first command writes the built web app into a folder, each asset named by a 
 - `Task.cancel` cancels the task's whole `scope`, siblings and the scope's own body included. Give a task that ends alone a scope of its own, and cancel last in it.
 - Text built one character at a time, and words copied out of a name, made the title rules slower than Rust. Find where a run ends and push or keep the slice: a `Vec<view str>` holds words without a copy, as `core.name.word_views` gives them.
 - A derived `std.Json` goes over a record twice when a member is flattened or has a default that is not a plain literal, `= .None` included. An `Option` member needs no default to be left out.
-- `blood build X` builds what `X` reaches, so it can pass while `blood check` refuses something else. Run both.
+- `blood build X` builds what `X` reaches, so it can pass while `pkg/check.sh` refuses something else. Run both.
 
 Compare with the Rust version whenever the code has an answer that can be printed: feed both the same inputs, damaged ones too, and compare every line. The core was checked this way on 45,650 release names and 21,641 JSON documents.
 
