@@ -44,6 +44,10 @@ pub enum Look {
     Plan { metainfo: Metainfo, selection: core.Selection },
     /// Whether a chosen file is gone, or shorter than the torrent says.
     Lost(Chosen),
+    /// Which chosen files are where 0.8.1 put them.
+    Old(Chosen),
+    /// The places of a download with such files, for the engine.
+    Places(Metainfo),
     /// Whether a new download of `id` can write at `paths`.
     Free { paths: Vec<str>, id: core.TorrentId },
     /// Whether anything is at `paths`.
@@ -63,6 +67,8 @@ pub enum Found {
     Plan(Result<daemon.admission.Plan, core.Error>),
     Free(Option<core.Error>),
     Yes(bool),
+    Old(Vec<bool>),
+    Places(Option<daemon.old_places.Places>),
     InUse(Result<InUse, str>),
     Pin(Vec<Pinned>),
     Discard(Outcome),
@@ -130,6 +136,9 @@ pub fn Reach.reached(r: Reach, dir: str) -> bool { match r.holding(dir) { .Some(
 
 /// Whether `dir` answers now. A folder never looked in gets its first look.
 pub fn Reach.reach(mut r: Reach, dir: str) -> bool needs { std.sys.Clock } { r.answering(dir).is_some() }
+
+/// Notes that `dir` answered in a look at another folder.
+pub fn Reach.answered(mut r: Reach, dir: str) { if r.holding(dir).is_none() { r.looked.insert(dir.clone(), .Yes) } }
 
 /// The folder `dir` answers with, if it answers now. A folder never looked in gets its first look, and answers once
 /// that comes back.
@@ -272,6 +281,8 @@ fn seek(dir: str, move what: Look) -> Found needs { host.Bins, host.FolderCalls,
         },
         .Plan { metainfo, selection } => .Plan(try daemon.admission.plan(metainfo, selection, dir)),
         .Lost(c) => .Yes(lost(c, dir)),
+        .Old(c) => .Old(daemon.old_places.find(c.metainfo, dir, c.wanted)),
+        .Places(m) => .Places(daemon.old_places.places(m, dir)),
         .Free { paths, id } => match (try daemon.admission.check_free(paths, id)) { .Ok(_) => .Free(.None), .Err(e) => .Free(.Some(e)) },
         .Taken(paths) => .Yes(daemon.admission.taken(paths).is_some()),
         .InUse { targets } => .InUse(in_use(dir, targets)),

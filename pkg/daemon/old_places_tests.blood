@@ -1,0 +1,123 @@
+namespace daemon.old_places
+
+fn expect(ok: bool) { assert ok }
+
+fn torrent(name: str, files: [(str, u64)]) -> daemon.Metainfo fails { core.Error } {
+    (daemon.fake.TorrentFile { info_hash: .V1([7; 20]), name: name.clone(), files: [daemon.fake.File { path: f.0.clone(), size: f.1 } for f in files] }).metainfo()?
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(daemon.files.parent(path) ?? "")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// `m` as the engine has it once it looked in `dir`.
+fn looked(m: daemon.Metainfo, dir: str) -> daemon.Metainfo needs { daemon.Disk } {
+    let old = find(m, dir, Vec.filled(m.files.len(), true))
+    let out = m.clone()
+    for i in 0..old.len() { out.files[i].old = old[i] }
+    out
+}
+
+/// Runs `body` in a new folder, on a disk without a UTF-8 locale.
+fn without_locale(body: |str| -> () from { body } fails E) needs { host.FolderCalls, std.sys.Fs, std.sys.Env, std.os.Libc, host.Calls } fails { E, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("places")?
+    defer tmp.close()?
+    body(host.real_path(tmp.path()) ?? "")?
+}
+
+/// A downloads folder, a torrent and one of its files, where 0.8.1 put it, and where it goes now.
+fn cases_of() -> Vec<(str, str, str, str, str)> {
+    [
+        ("a/dl", "日本", "film.bin", "a/film.bin", "a/dl/__/film.bin"),
+        ("a/dl", "é", "film.bin", "a/dl/film.bin", "a/dl/_/film.bin"),
+        ("a/dl", "日.", "film.bin", "a/film.bin", "a/dl/__/film.bin"),
+        ("a/dl", "Film", "字幕/sub.srt", "a/dl/sub.srt", "a/dl/Film/__/sub.srt"),
+        ("a/dl", "Film", "字/sub.srt", "a/dl/Film/sub.srt", "a/dl/Film/_/sub.srt"),
+        ("a/dl", "Film", "x/y/字幕/sub.srt", "a/dl/Film/x/sub.srt", "a/dl/Film/x/y/__/sub.srt"),
+        ("a/映画", "Film", "film.bin", "Film/film.bin", "a/__/Film/film.bin"),
+        ("a/画", "Film", "film.bin", "a/Film/film.bin", "a/_/Film/film.bin"),
+        ("a/映画/dl", "Film", "film.bin", "dl/Film/film.bin", "a/__/dl/Film/film.bin"),
+    ]
+}
+
+/// The folders on the way that 0.8.1 had to have for the system to follow `..` there.
+fn on_the_way(root: str, dir: str, name: str, file: str) needs { std.sys.Fs, daemon.Disk } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/a")?
+    let way = daemon.files.parent(daemon.Disk.on_disk_before("$root/$dir/$name/$file")) ?? ""
+    let at = ""
+    for part in core.text.split(way, "/") {
+        if part == "" { continue }
+        at = "$at/$part"
+        if part != ".." { let _: Option<()> = try std.sys.Fs.make_dir_all(at) }
+    }
+}
+
+fn cases(root: str) needs { host.Calls, host.FolderCalls, std.sys.Fs, std.sys.Clock, std.os.Libc, host.Disk } fails { core.Error, std.sys.IoError } {
+    provide { daemon.Disk.Real(true, 0, false) } {
+        let all = cases_of()
+        for n in 0..all.len() {
+            let (dir, name, file, before, now) = all[n].clone()
+            let at = "$root/$n"
+            let m = torrent(name, [(file.clone(), 6)])?
+            m.single_file = false
+            let into = "$at/$dir"
+            on_the_way(at, dir, name, file)?
+            expect(possible(m, into))
+            // Nothing there: a new place of its own.
+            expect(!looked(m, into).files[0].old && daemon.layout.path(m, m.files[0], into) == "$at/$now")
+            // Something of another size is someone else's.
+            put("$at/$before", "someone's")?
+            expect(!looked(m, into).files[0].old)
+            put("$at/$before", "a film")?
+            let found = looked(m, into)
+            let path = daemon.layout.path(found, found.files[0], into)
+            expect(found.files[0].old && std.sys.Fs.read(path)? == std.sys.Fs.read("$at/$before")?)
+            // The engine gets the same file, without `..`.
+            let all = places(found, into)
+            expect(all is .Some(p) && daemon.files.join(p.folder, p.files[0]) == "$at/$before" && !p.files[0].contains(".."))
+            // One that is where it goes now is used.
+            put("$at/$now", "a film")?
+            expect(!looked(m, into).files[0].old)
+        }
+    }
+}
+
+test "a finished download is found where 0.8.1 put it without a UTF-8 locale" {
+    if std.os.target() is .Linux { provide { std.sys.Host, std.os.Libc, host.Disk } { without_locale({ root => cases(root)? })? } }
+}
+
+fn some_of_them(root: str) needs { host.Calls, host.FolderCalls, std.sys.Fs, std.sys.Clock, std.os.Libc, host.Disk } fails { core.Error, std.sys.IoError } {
+    let dir = "$root/a/dl"
+    std.sys.Fs.make_dir_all(dir)?
+    provide { daemon.Disk.Real(true, 0, false) } {
+        // Two files with one place, a file that is gone, and one that never had another place.
+        let m = torrent("Film", [("字幕/a.srt", 3), ("日本/a.srt", 3), ("字幕/b.srt", 3), ("film.bin", 4)])?
+        put("$dir/a.srt", "abc")?
+        put("$dir/Film/film.bin", "film")?
+        let found = looked(m, dir)
+        expect([f.old for f in found.files] == [true, false, false, false])
+        expect(places(found, dir) == Option.Some(Places { folder: dir.clone(), files: ["a.srt", "Film/__/a.srt", "Film/__/b.srt", "Film/film.bin"], parts: "" }))
+        // The parts file of 0.8.1 is used while it is there.
+        let away = "$root/b/映画"
+        let m = torrent("Film", [("x.bin", 3), ("film.bin", 4)])?
+        put("$root/Film/film.bin", "film")?
+        std.sys.Fs.make_dir_all("$root/b")?
+        let found = looked(m, away)
+        expect(places(found, away) == Option.Some(Places { folder: root.clone(), files: ["b/__/Film/x.bin", "Film/film.bin"], parts: "b/__" }))
+        put("$root/.0707070707070707070707070707070707070707.parts", "")?
+        expect(places(found, away) == Option.Some(Places { folder: root.clone(), files: ["b/__/Film/x.bin", "Film/film.bin"], parts: "" }))
+        // Only what the person chose is looked for.
+        expect(find(m, away, [true, false]) == [false, false])
+    }
+    // With a UTF-8 locale every name is the torrent's own.
+    provide { daemon.Disk.Real(false, 0, false) } {
+        let m = torrent("日本", [("film.bin", 4), ("b", 1)])?
+        put("$root/a/film.bin", "film")?
+        expect(!possible(m, dir) && !looked(m, dir).files[0].old)
+    }
+}
+
+test "each file of a finished download is found by itself" {
+    if std.os.target() is .Linux { provide { std.sys.Host, std.os.Libc, host.Disk } { without_locale({ root => some_of_them(root)? })? } }
+}

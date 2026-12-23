@@ -82,8 +82,14 @@ fn Owner.doom(mut o: Owner, i: u64, delete: bool) -> Option<Doom> needs { Disk, 
         .Folder => {
             if !delete { return .None }
             let c = o.jobs[i].chosen()?
-            let files: Vec<str> = [daemon.layout.relative(c.metainfo, c.metainfo.files[n]) for n in 0..c.metainfo.files.len() if c.wanted[n]]
-            .Some(.Files { dir: Disk.on_disk(dir), files })
+            let folder = daemon.layout.folder(c.metainfo, dir)
+            let files: Vec<str> = []
+            for n in 0..c.metainfo.files.len() {
+                let inside = daemon.layout.relative(c.metainfo, c.metainfo.files[n])
+                // Never a file of someone else's that is at the same place below the other folder.
+                if c.wanted[n] && daemon.files.join(folder, inside) == daemon.layout.path(c.metainfo, c.metainfo.files[n], dir) { files.push(inside) }
+            }
+            .Some(.Files { dir: folder, files })
         },
     }
 }

@@ -447,6 +447,66 @@ test "a check finds a damaged piece, and downloading repairs it" {
     }
 }
 
+test "files that 0.8.1 put outside the download's folder are checked there, and the resume data does not say so" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "old", [("a.bin", 40_000), ("b.bin", 30_000)], .V1)
+            folder("$root/dl/films/__")
+            put("$root/dl/a.bin", f.contents[0].clone())
+            put("$root/dl/films/__/b.bin", f.contents[1].clone())
+            put("$root/dl/someone.txt", noise(9, 1))
+            let saved: Vec<Vec<u8>> = []
+            started("$root/state", [], { mut k =>
+                let t = f.order("$root/dl/films", [true, true])
+                t.paused = true
+                t.places = .Some(daemon.old_places.Places { folder: "$root/dl", files: ["a.bin", "films/__/b.bin"], parts: "films" })
+                k.does(.Add(t))
+                k.does(.Recheck(f.id))
+                let seen = k.until({ e => is_checked(e) })
+                expect(seen[seen.len() - 1] is .Checked { damaged_pieces: 0, verified: 70_000, .. })
+                k.does(.SaveResume(f.id))
+                for e in k.until({ e => is_resume(e) }) { if e is .ResumeData { data, .. } { saved.push(data.clone()) } }
+                k.does(.Remove(f.id))
+                let _ = k.until({ e => is_removed(e) })
+            })
+            let read: Option<btorrent.AddTorrent> = try read_resume(saved[0])
+            expect(read is .Some(p) && p.save_path == "$root/dl/films" && p.renamed_files.is_empty() && p.part_file_dir == "")
+            expect(bytes_at("$root/dl/a.bin") == f.contents[0] && bytes_at("$root/dl/films/__/b.bin") == f.contents[1] && bytes_at("$root/dl/someone.txt") == noise(9, 1))
+        })?
+    }
+}
+
+/// Names of which several are the same once they are plain, some of them in folders or without an extension.
+const ALIKE: [str; 11] = ["一.mkv", "二.mkv", "三.mkv", "第一集.mkv", "第二集.mkv", "第一部/一.mkv", "第二部/二.mkv", "第一部/一", "第二部/二", "a.b/日", "日本.srt"]
+
+test "files whose names are the same without a UTF-8 locale are found where the library saves them" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls, host.Disk } {
+        housed({ root =>
+            for name in ALIKE { folder(daemon.files.parent("$root/seed/show/$name") ?? "") }
+            let files: Vec<(str, u64)> = []
+            for name in ALIKE { files.push((name.clone(), 20_000 + files.len())) }
+            let f = fixture("$root/seed", "show", files, .V1)
+            seeded(f, [], { peer => match move (try start("$root/state", .Loopback { peers: [peer] }, .None, true)) {
+                .Ok(e) => with_engine(move e, { mut k =>
+                    k.does(.Add(f.order("$root/dl", Vec.filled(ALIKE.len(), true))))
+                    let _ = k.until({ e => is_finished(e) })
+                    k.settle(f.id)
+                }),
+                .Err(_) => expect(false),
+            } })
+            provide { daemon.Disk.Real(true, 0, false) } {
+                match (try parse(f.bytes)) {
+                    .Ok(m) => {
+                        let m = daemon.layout.numbered(m)
+                        for n in 0..m.files.len() { expect(bytes_at(daemon.layout.path(m, m.files[n], "$root/dl")) == f.contents[n]) }
+                    },
+                    .Err(_) => expect(false),
+                }
+            }
+        })?
+    }
+}
+
 test "a paused torrent that was checked reaches its peers as soon as it resumes" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>

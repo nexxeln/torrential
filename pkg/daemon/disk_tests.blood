@@ -74,6 +74,7 @@ pub layer Disk.Fake(space: Space): Disk, FakeDisk needs { host.Disk, std.os.Libc
     }
     fn save_before_trash(path: str, text: str) { state.with_mutex({ mut s => s.saves.push((path.clone(), text.clone())) }) }
     fn on_disk(path: str) -> str { path.clone() }
+    fn on_disk_before(path: str) -> str { path.clone() }
     fn directory(path: str) { state.with_mutex({ mut s => let _ = s.paths.insert(path.clone()); let _ = s.allocated.remove(path) }) }
     fn file(path: str, allocated: u64) { state.with_mutex({ mut s => let _ = s.paths.insert(path.clone()); s.allocated.insert(path.clone(), allocated) }) }
     fn link(path: str) { state.with_mutex({ mut s => let _ = s.paths.insert(path.clone()); let _ = s.links.insert(path.clone()) }) }

@@ -85,6 +85,19 @@ fn read_resume(bytes: [u8]) -> btorrent.AddTorrent fails { Trouble } {
     p
 }
 
+/// Resume data as it is without `AddTorrent.places`. 0.8.1 names the files itself and would look for them at the wrong place.
+fn as_recorded(bytes: [u8], dir: str) -> Vec<u8> {
+    match (try read_resume(bytes)) {
+        .Ok(p) => {
+            p.save_path = dir.clone()
+            p.part_file_dir = ""
+            p.renamed_files = []
+            p.to_resume_data()
+        },
+        .Err(_) => bytes.to_vec(),
+    }
+}
+
 fn hashed(p: btorrent.AddTorrent) fails { Trouble } { if p.metainfo.is_none() && p.info_hash.is_none() { fail Trouble.invalid("no info hash") } }
 
 /// A file of a torrent, as its list numbers it.

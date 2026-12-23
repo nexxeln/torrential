@@ -75,7 +75,7 @@ pub fn links(m: daemon.Metainfo, dir: str, wanted: Vec<bool>) -> Vec<str> needs 
         let parts: Vec<str> = []
         for part in core.text.split(daemon.layout.relative(m, m.files[i]), "/") { if part != "." || parts.is_empty() { parts.push(part.clone()) } }
         if m.files[i].size == 0 { let _ = parts.try_pop() }
-        let path = daemon.Disk.on_disk(dir)
+        let path = if m.files[i].old { daemon.Disk.on_disk_before(dir) } else { daemon.Disk.on_disk(dir) }
         for part in parts {
             path = daemon.files.join(path, part)
             if daemon.Disk.is_link(path) {

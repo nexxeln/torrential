@@ -26,6 +26,7 @@ layer RoomDisk: Disk needs { Room } {
     fn move_new(_from: host.Folder, name: str, _into: host.Folder, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, name) }
     fn trashing(_path: str) {}
     fn on_disk(path: str) -> str { path.clone() }
+    fn on_disk_before(path: str) -> str { path.clone() }
 }
 
 const MAC: str = "{\"os\":\"macos\",\"display\":{\"width\":3024,\"height\":1964,\"hdr\":true},\"arch\":\"arm64\",\"language\":null}"

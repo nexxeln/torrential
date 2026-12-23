@@ -139,6 +139,7 @@ fn JobEntry.path(j: JobEntry) -> Option<str> needs { Disk } {
         if j.wanted() is .Some(wanted) {
             let targets = daemon.layout.targets(m, j.record.dir, wanted)
             if targets.len() == 1 { return .Some(targets[0].clone()) }
+            if m.files.any({ f => f.old }) { return .Some(Disk.on_disk_before(daemon.files.join(j.record.dir, m.name))) }
         }
     }
     match j.record.name { .Some(name) => .Some(daemon.layout.root(j.record.dir, name)), .None => .None }

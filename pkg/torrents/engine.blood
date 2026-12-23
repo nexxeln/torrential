@@ -80,6 +80,8 @@ struct Torrent {
     files: Option<Vec<u32>>
     /// The library counts metadata-only torrents as finished.
     wanted: Option<Vec<bool>>
+    /// The folder on record, while the session has another one because of `AddTorrent.places`.
+    save_path: Option<str> = .None
     /// Priority changes the library has not confirmed. Until it does, `TorrentFinished` can describe the previous selection.
     unconfirmed: u32 = 0
     check: Check = .Idle
@@ -367,7 +369,8 @@ fn Keeper.hear_of(mut k: Keeper, id: core.TorrentId, alert: btorrent.Alert) need
         .SaveResumeData { data, .. } => {
             let counts: Option<(u64, Vec<u64>)> = match (try k.verified_bytes(id)) { .Ok(c) => .Some(c), .Err(_) => .None }
             let (verified, files): (Option<u64>, Option<Vec<u64>>) = match counts { .Some(c) => (.Some(c.0), .Some(c.1.clone())), .None => (.None, .None) }
-            k.events.push(.ResumeData { id, data: data.clone(), verified, piece_map: k.piece_map(i), files })
+            let data = match k.torrents[i].save_path { .Some(dir) => as_recorded(data, dir), .None => data.clone() }
+            k.events.push(.ResumeData { id, data, verified, piece_map: k.piece_map(i), files })
         },
         .SaveResumeDataFailed { error, .. } => if error != btorrent.Fault.of(.ResumeDataNotModified) {
             let retry = "torrential resume ${short(id)}"
@@ -719,6 +722,11 @@ fn Keeper.add(mut k: Keeper, t: daemon.AddTorrent) needs { std.sys.Clock, std.sy
         }
     }
     p.save_path = t.save_path.clone()
+    if t.places is .Some(at) && files is .Some(files) {
+        p.save_path = at.folder.clone()
+        p.part_file_dir = at.parts.clone()
+        p.renamed_files = [(files[n], at.files[n].clone()) for n in 0..std.num.min<u64>(files.len(), at.files.len())]
+    }
     // Resume data carries the download limit a torrent had when it was saved. A limit lasts only as long as the session
     // that set it.
     p.download_limit = -1
@@ -745,7 +753,7 @@ fn Keeper.add(mut k: Keeper, t: daemon.AddTorrent) needs { std.sys.Clock, std.sy
     let added = try { k.session.add(move p)? } catch { e => fail Trouble.of(e).error() }
     if added.existed { fail core.Error.internal("the engine already has torrent ${id.hex()}") }
     k.torrents.retain({ x => x.id != id })
-    k.torrents.push(Torrent { id, files, wanted: t.wanted.clone() })
+    k.torrents.push(Torrent { id, files, wanted: t.wanted.clone(), save_path: if t.places.is_some() { .Some(t.save_path.clone()) } else { .None } })
     k.torrents.sort_by({ a, b => a.id.cmp(b.id) })
 }
 

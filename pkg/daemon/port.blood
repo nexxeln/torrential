@@ -13,6 +13,8 @@ pub struct AddTorrent {
     pub wanted: Option<Vec<bool>>
     pub resume_data: Option<Vec<u8>>
     pub paused: bool
+    /// Where the files are when 0.8.1 put some of them outside `save_path`.
+    pub places: Option<daemon.old_places.Places> = .None
 }
 
 @derive(Copy, Eq, Show)

@@ -14,7 +14,14 @@ pub struct Metainfo {
 }
 
 @derive(Eq, Show)
-pub struct MetaFile { pub path: str, pub size: u64 }
+pub struct MetaFile {
+    pub path: str
+    pub size: u64
+    /// Whether the file is still where 0.8.1 put it, which is not where this torrential would. See `daemon.old_places`.
+    pub old: bool = false
+    /// The number in its name on disk when earlier files have the same one there, or 0.
+    pub number: u64 = 0
+}
 
 pub fn Metainfo.new(info_hash: core.InfoHash, move name: str, move files: Vec<MetaFile>, single_file: bool, move bytes: Vec<u8>) -> Metainfo fails { core.Error } {
     let bad = escapes(name) || name.contains("/")

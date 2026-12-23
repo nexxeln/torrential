@@ -230,13 +230,15 @@ fn Owner.verify(mut o: Owner, id: core.TorrentId, repair: bool) -> core.Change n
     if o.jobs[i].observed is .InEngine(.Pausing | .Finishing { .. }) {
         fail core.Error.new(.JobConflict, "$name is busy saving its state").hinted("try torrential verify $name again in a few seconds")
     }
+    o.find_old(id)
     let links = o.measured(i)?.links
     o.check_writes(i, links, "verify")?
     if !o.jobs[i].observed.in_engine() {
-        let resume_data = o.store.resume(id)?
+        let places = o.places(i)?
+        let resume_data: Option<Vec<u8>> = if places.is_some() { .None } else { o.store.resume(id)? }
         let bytes = o.torrent_of(id)?
         o.add(AddTorrent {
-            id, source: .Torrent(bytes), save_path: o.jobs[i].record.dir.clone(), wanted: .Some(o.jobs[i].wanted() ?? Vec.filled(m.files.len(), true)), resume_data, paused: true,
+            id, source: .Torrent(bytes), save_path: o.jobs[i].record.dir.clone(), wanted: .Some(o.jobs[i].wanted() ?? Vec.filled(m.files.len(), true)), resume_data, paused: true, places,
         }, .Some(m))
     }
     o.order(.Recheck(id))
@@ -316,7 +318,7 @@ fn Owner.job_metadata(mut o: Owner, id: core.TorrentId, m: Metainfo) needs { Own
     let i = o.index(id)
     o.jobs[i].record.name = .Some(m.name.clone())
     o.jobs[i].record.info_hash = m.info_hash
-    o.jobs[i].metainfo = .Some(m.slim())
+    o.jobs[i].metainfo = .Some(daemon.layout.numbered(m.slim()))
     o.admit(id)
     if o.job_files(id) is .Some(info) { o.reply_waiters(id, .Ok(info.clone())) }
 }
@@ -599,11 +601,13 @@ fn Owner.start(mut o: Owner, id: core.TorrentId) needs { Owning } {
 }
 
 /// The download at `i` as the engine takes it.
-fn Owner.to_add(mut o: Owner, i: u64) -> AddTorrent needs { std.sys.Fs } fails { core.Error } {
+fn Owner.to_add(mut o: Owner, i: u64) -> AddTorrent needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
     let r = o.jobs[i].record.clone()
-    let resume_data = o.store.resume(r.id)?
+    let places = o.places(i)?
+    // The engine checks files that are where 0.8.1 put them before it writes any.
+    let resume_data: Option<Vec<u8>> = if places.is_some() { .None } else { o.store.resume(r.id)? }
     let source: AddSource = if o.jobs[i].metainfo.is_some() { .Torrent(o.torrent_of(r.id)?) } else { .Magnet(r.magnet ?? Magnet.of_hash(r.info_hash).uri) }
-    AddTorrent { id: r.id, source, save_path: r.dir, wanted: o.jobs[i].wanted(), resume_data, paused: false }
+    AddTorrent { id: r.id, source, save_path: r.dir, wanted: o.jobs[i].wanted(), resume_data, paused: false, places }
 }
 
 /// Refuses to write the download at `i` through any of the `links` on the way to its files, or into files another download

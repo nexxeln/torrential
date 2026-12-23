@@ -100,6 +100,8 @@ pub linear struct Owner {
     /// Downloads whose file list came while their folder did not answer. The engine downloads none of their files until
     /// the folder answers and they are admitted.
     unadmitted: std.BTreeSet<core.TorrentId>
+    /// Finished downloads to look for where 0.8.1 put them, once their folder answers.
+    unfound: std.BTreeSet<core.TorrentId>
     config: OwnerConfig
     resume_saved_at: u64
     /// The network interface torrents are bound to, while it is missing or down.
@@ -138,6 +140,10 @@ fn Owner.with(move hub: std.sync.Shared<Hub>, db: Connections, move reach: Reach
     // A download in a folder that has not answered yet starts once it does.
     let folders: Vec<str> = [job.record.dir.clone() for job in o.jobs]
     o.reach.wait(folders, FOLDERS_AT_START)
+    if daemon.layout.renames() {
+        for i in 0..o.jobs.len() { if o.jobs[i].metainfo is .Some(m) { o.jobs[i].metainfo = .Some(daemon.layout.numbered(m.clone())) } }
+        for id in o.ids() { o.find_old(id) }
+    }
     // Nothing is in the engine yet, so what a removal cut short by a crash left goes now.
     o.finish_deletions()
     o.schedule()
@@ -151,7 +157,7 @@ fn Owner.of(move hub: std.sync.Shared<Hub>, move records: Records, move reach: R
         others: .Free, slowed: no_ids(), decided_at: .None, holds: Holds {}, waiters: Vec.new_linear<MetadataWaiter>(), pauses: Vec.new_linear<PendingPause>(),
         deleter: move deleter, tending: Tending {}, removals: Vec.new_linear<Removal>(),
         stop: Stop { on: false, waiting: no_ids(), deadline: 0, replies: Vec.new_linear<Reply<()>>(), restart: .None, unsaved: false }, ended: .None,
-        reach: move reach, parked: Vec.new_linear<Parked>(), unadmitted: no_ids(), config, resume_saved_at: std.sys.Clock.now(), waiting_for: .None, stirred_at: std.sys.Clock.now(),
+        reach: move reach, parked: Vec.new_linear<Parked>(), unadmitted: no_ids(), unfound: no_ids(), config, resume_saved_at: std.sys.Clock.now(), waiting_for: .None, stirred_at: std.sys.Clock.now(),
     }
 }
 
@@ -429,6 +435,9 @@ fn Owner.reached_folders(mut o: Owner, now: u64) needs { host.FolderCalls, Ownin
         else { o.parked.push_linear(Parked { dir, since, command: move command }) }
     }
     if answered {
+        let unfound = o.unfound.to_vec_cloned()
+        o.unfound = no_ids()
+        for id in unfound { if o.has(id) { o.find_old(id) } }
         let waiting = o.unadmitted.to_vec_cloned()
         o.unadmitted = no_ids()
         for id in waiting { if o.has(id) { o.admit(id) } }
@@ -559,6 +568,39 @@ fn Owner.measured(mut o: Owner, i: u64) -> Measured needs { std.sys.Clock } fail
     match o.reach.ask(dir, .Measure(o.jobs[i].chosen()))? { .Measure(m) => m, _ => fail other_answer() }
 }
 
+/// Notes which files of the finished download `id` are where 0.8.1 put them, so they are played, checked and deleted there.
+fn Owner.find_old(mut o: Owner, id: core.TorrentId) needs { Disk, std.sys.Clock } {
+    let i = o.index(id)
+    let r = o.jobs[i].record.clone()
+    let finished = match r.intent { .Done { .. } => true, .Failed { error } => error.code == core.ErrorCode.VerificationFailed, _ => false }
+    if !finished || o.jobs[i].observed.in_engine() { return }
+    let c = match o.jobs[i].chosen() { .Some(c) => c, .None => return }
+    if !daemon.old_places.possible(c.metainfo, r.dir) { return }
+    let found: Option<Found> = try o.reach.ask(r.dir, .Old(c))
+    match found {
+        .Some(.Old(old)) => if o.jobs[i].metainfo is .Some(m) {
+            let found = m.clone()
+            for n in 0..old.len() { found.files[n].old = old[n] }
+            if old.contains(true) { o.reach.answered(daemon.layout.folder(found, r.dir)) }
+            o.jobs[i].metainfo = .Some(found)
+        },
+        _ => { let _ = o.unfound.insert(id) },
+    }
+}
+
+/// Where the engine finds the files of the download at `i`, when some are where 0.8.1 put them.
+fn Owner.places(mut o: Owner, i: u64) -> Option<daemon.old_places.Places> needs { std.sys.Clock } fails { core.Error } {
+    let m = match o.jobs[i].metainfo { .Some(m) => m.clone(), .None => return .None }
+    if !m.files.any({ f => f.old }) { return .None }
+    let dir = o.jobs[i].record.dir.clone()
+    match o.reach.ask(dir, .Places(m))? {
+        .Places(.Some(p)) => .Some(p),
+        .Places(.None) => fail core.Error.new(.StorageError, "torrential 0.8.1 put files of this download outside $dir, where the engine cannot check them")
+            .hinted("the files still play; they were not changed"),
+        _ => fail other_answer(),
+    }
+}
+
 fn other_answer() -> core.Error { core.Error.internal("a folder answered something else") }
 
 /// What `job` still needs on its disk, with `allocated` bytes of its selected files there already.
@@ -649,7 +691,7 @@ fn Owner.get(mut o: Owner, g: GetCommand, title: Option<Linked>, home: Home) -> 
         added_at: daemon.log.now(), intent: .Running, verified: 0, piece_map: .None, files_verified: .None, title: title.clone(), home,
     }
     let public: Option<core.DownloadPlan> = match plan { .Some(p) => .Some(p.public(cap)), .None => .None }
-    let slim: Option<Metainfo> = match full { .Some(m) => .Some(m.slim()), .None => .None }
+    let slim: Option<Metainfo> = match full { .Some(m) => .Some(daemon.layout.numbered(m.slim())), .None => .None }
     if g.dry_run { return core.GetReply { outcome: .Planned, job: JobEntry.new(record, slim, .Absent).view(.None), plan: public } }
     o.store.insert(record, match full { .Some(m) => .Some(m.bytes.clone()), .None => .None }, record.added_at)?
     o.tombstones.retain({ t => t.id != id })

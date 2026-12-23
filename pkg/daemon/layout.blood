@@ -17,12 +17,58 @@ pub fn targets(m: daemon.Metainfo, dir: str, wanted: Vec<bool>) -> Vec<str> need
 }
 
 /// Where `file` of a download in `dir` is on disk.
-pub fn path(m: daemon.Metainfo, file: daemon.MetaFile, dir: str) -> str needs { daemon.Disk } { daemon.files.join(daemon.Disk.on_disk(dir), relative(m, file)) }
+pub fn path(m: daemon.Metainfo, file: daemon.MetaFile, dir: str) -> str needs { daemon.Disk } {
+    if file.old { path_before(m, file, dir) } else { daemon.files.join(daemon.Disk.on_disk(dir), relative(m, file)) }
+}
+
+/// Where 0.8.1 put `file` of a download in `dir`.
+pub fn path_before(m: daemon.Metainfo, file: daemon.MetaFile, dir: str) -> str needs { daemon.Disk } {
+    daemon.Disk.on_disk_before(daemon.files.join(dir, listed(m, file)))
+}
 
 /// Where `file` is inside the download's folder, which can differ from the name the torrent lists.
 pub fn relative(m: daemon.Metainfo, file: daemon.MetaFile) -> str needs { daemon.Disk } {
-    daemon.Disk.on_disk(if m.single_file { m.name.clone() } else { daemon.files.join(m.name, file.path) })
+    if file.old { return daemon.Disk.on_disk_before(listed(m, file)) }
+    let name = daemon.Disk.on_disk(listed(m, file))
+    if file.number == 0 { name } else { with_number(name, file.number) }
 }
+
+/// Whether a name outside ASCII is another one on this disk.
+pub fn renames() -> bool needs { daemon.Disk } { daemon.Disk.on_disk("é") != "é" }
+
+/// `m` with a number for each file whose name on disk an earlier one has, as btorrent gives them: `一.mkv` and `二.mkv` are
+/// `..mkv` and `..1.mkv` where names are plain.
+pub fn numbered(move m: daemon.Metainfo) -> daemon.Metainfo needs { daemon.Disk } {
+    if !renames() { return m }
+    let taken: std.Set<str> = std.Set.new()
+    for i in 0..m.files.len() {
+        let name = daemon.Disk.on_disk(listed(m, m.files[i]))
+        let at = daemon.files.parent(name) ?? ""
+        while at != "" && taken.insert(at.clone()) { at = daemon.files.parent(at) ?? "" }
+        let n: u64 = 0
+        while !taken.insert(if n == 0 { name } else { with_number(name, n) }) { n += 1 }
+        m.files[i].number = n
+    }
+    m
+}
+
+/// `name` with `.n` before its extension.
+fn with_number(name: str, n: u64) -> str {
+    let bytes: [u8] = name
+    let (dot, i) = (bytes.len, bytes.len)
+    while i > 0 && bytes[i - 1] != 47 { i -= 1; if bytes[i] == 46 { dot = i; break } }
+    // A name that is all extension gets its number at the end.
+    if dot == 0 || bytes[dot - 1] == 47 { dot = bytes.len }
+    "${name[0..dot]}.$n${name[dot..name.len()]}"
+}
+
+/// The folder of a download in `dir`, below which its files are.
+pub fn folder(m: daemon.Metainfo, dir: str) -> str needs { daemon.Disk } {
+    for f in m.files { if f.old { return daemon.Disk.on_disk_before(dir) } }
+    daemon.Disk.on_disk(dir)
+}
+
+pub fn listed(m: daemon.Metainfo, file: daemon.MetaFile) -> str { if m.single_file { m.name.clone() } else { daemon.files.join(m.name, file.path) } }
 
 /// The torrent's folder or single file in `dir`.
 pub fn root(dir: str, name: str) -> str needs { daemon.Disk } { daemon.Disk.on_disk(daemon.files.join(dir, name)) }
@@ -30,8 +76,13 @@ pub fn root(dir: str, name: str) -> str needs { daemon.Disk } { daemon.Disk.on_d
 /// Where a download writes in `dir`: at or below the torrent's folder or single file, and to the parts file
 /// that keeps the pieces a selected file shares with one that is not selected.
 pub fn footprint(m: daemon.Metainfo, dir: str) -> Vec<str> needs { daemon.Disk } {
-    [root(dir, m.name), daemon.Disk.on_disk(daemon.files.join(dir, parts_file(m.info_hash)))]
+    [root(dir, m.name), parts(m, dir)]
 }
+
+pub fn parts(m: daemon.Metainfo, dir: str) -> str needs { daemon.Disk } { daemon.Disk.on_disk(daemon.files.join(dir, parts_file(m.info_hash))) }
+
+/// The parts file as 0.8.1 named it.
+pub fn parts_before(m: daemon.Metainfo, dir: str) -> str needs { daemon.Disk } { daemon.Disk.on_disk_before(daemon.files.join(dir, parts_file(m.info_hash))) }
 
 /// The parts file is named after the torrent's v2 hash cut to 20 bytes, or after its v1 hash when it has no
 /// v2 one, and is in the download folder.

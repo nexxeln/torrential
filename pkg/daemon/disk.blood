@@ -27,6 +27,8 @@ pub shareable service Disk {
     fn trashing(path: str);
     /// How `path` is named on this disk, where a name can differ from the one the torrent lists.
     fn on_disk(path: str) -> str;
+    /// How 0.8.1 named `path` on this disk.
+    fn on_disk_before(path: str) -> str;
 }
 
 /// What torrential leaves free on a disk of `total` bytes.
@@ -45,11 +47,28 @@ fn plain(path: str) -> str {
     for part in core.text.split(path, "/") {
         if !first { std.text.push(mut out, "/") }
         first = false
-        let name = ""
-        for c in part.chars() { std.text.push_scalar(mut name, if c < 0x80 { c } else { '.' }) }
+        let name = dotted(part)
         std.text.push(mut out, if name == part || name != "." && name != ".." { name } else if name == "." { "_" } else { "__" })
     }
     out
+}
+
+fn dotted(name: str) -> str {
+    let out = ""
+    for c in name.chars() { std.text.push_scalar(mut out, if c < 0x80 { c } else { '.' }) }
+    out
+}
+
+/// `path` as libtorrent opened it for 0.8.1, with a `.` for each character outside ASCII: `日本/film.mkv` is `../film.mkv`, and
+/// `日/film.mkv` is `film.mkv`.
+fn plain_before(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in core.text.split(path, "/") {
+        let name = dotted(part)
+        if name != "." || name == part { parts.push(name) }
+    }
+    let out = core.text.join(parts, "/")
+    if out == "" && path.starts_with("/") { "/" } else { out }
 }
 
 /// The disks of this machine. `trash_pause` is how many nanoseconds to wait before a file moves to the Trash, for a
@@ -64,6 +83,7 @@ pub layer Disk.Real(plain_names: bool, trash_pause: u64, roomy: bool): Disk need
     fn move_new(from: host.Folder, name: str, into: host.Folder, to: str) fails { std.sys.IoError } { move_in_one_step(from, name, into, to)? }
     fn trashing(path: str) { if trash_pause > 0 { std.sys.Clock.sleep(std.time.Duration { ns: trash_pause.to_i64() }) } }
     fn on_disk(path: str) -> str { if plain_names { plain(path) } else { path.clone() } }
+    fn on_disk_before(path: str) -> str { if plain_names { plain_before(path) } else { path.clone() } }
 }
 
 /// Linux says a disk has no such step with an invalid argument, and other systems in other words.
