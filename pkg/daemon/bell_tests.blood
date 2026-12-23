@@ -37,3 +37,23 @@ test "a task that is cancelled stops waiting and is forgotten" {
         assert !rang && b.state.with { mut s => s.waiting.len() } == 0
     }
 }
+
+test "a bell wakes the poller that hangs on it until it is taken down" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Bell.new()
+        defer b.close()
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let waker = poll.waker(std.sys.WAKE_TOKEN)?
+        defer waker.release()
+        let events: Vec<std.sys.PollEvent> = []
+        let id = b.hang(waker)
+        b.ring()
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000))? == 1
+        b.take_down(id)
+        b.ring()
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(5_000_000))? == 0
+        // One that still hangs goes with the bell.
+        let _ = b.hang(waker)
+    }
+}

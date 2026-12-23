@@ -65,7 +65,7 @@ pub fn Hub.happened(h: Hub, event: EngineEvent) { match move hand(h.mail, .Event
 
 /// Asks the owner something, and waits for the answer.
 pub fn Hub.ask<T: std.Portable>(h: Hub, make: |move Reply<T>| -> Command from { make }) -> T fails { core.Error } {
-    let answers: std.sync.Channel<Result<T, core.Error>> = std.sync.Channel.new(1)
+    let answers: Awaited<T> = Awaited.new()
     h.tell(make(Reply.to(answers)))
     match move heard(move answers) { .Some(.Ok(said)) => move said, .Some(.Err(e)) => fail e, .None => fail stopping() }
 }
@@ -77,7 +77,7 @@ pub fn Hub.order(h: Hub, order: Order) {
 
 /// Asks the engine something, and waits for the answer.
 pub fn Hub.ask_engine(h: Hub, order: Order) -> Said fails { core.Error } {
-    let answers: std.sync.Channel<Result<Said, core.Error>> = std.sync.Channel.new(1)
+    let answers: Awaited<Said> = Awaited.new()
     match move hand(h.engine, EngineLetter { order: order.clone(), reply: .Some(Reply.to(answers)) }) { .Some(back) => back.drop(), .None => {} }
     match move heard(move answers) { .Some(.Ok(said)) => said, .Some(.Err(e)) => fail e, .None => fail core.Error.internal("the engine thread stopped") }
 }

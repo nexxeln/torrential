@@ -4,16 +4,20 @@ namespace daemon
 
 pub struct Bell { state: std.sync.Mutex<BellState> }
 
-struct BellState { count: u64, waiting: Vec<Waiter>, next: u64 }
+struct BellState { count: u64, waiting: Vec<Waiter>, next: u64, hung: Vec<Hung> = [] }
 
 struct Waiter { id: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
+
+/// Wakes a poller each time the bell rings.
+struct Hung { id: u64, waker: std.sys.Waker }
 
 pub fn Bell.new() -> Bell { Bell { state: std.sync.Mutex.new<BellState>(BellState { count: 0, waiting: [], next: 0 }) } }
 
 pub fn Bell.close(move b: Bell) {
     let Bell { state } = b
-    let BellState { waiting, .. } = std.sync.Mutex.into_inner(move state)
+    let BellState { waiting, hung, .. } = std.sync.Mutex.into_inner(move state)
     wake(move waiting)
+    for one in move hung { one.waker.release() }
 }
 
 /// How often it has rung.
@@ -22,6 +26,7 @@ pub fn Bell.count(b: Bell) -> u64 { b.state.with { mut s => s.count } }
 pub fn Bell.ring(b: Bell) {
     wake(b.state.with { mut s =>
         s.count += 1
+        for one in s.hung { one.waker.wake() }
         std.mem.replace<Vec<Waiter>>(mut s.waiting, [])
     })
 }
@@ -60,5 +65,22 @@ fn Bell.leave(b: Bell, id: u64) -> Vec<Waiter> {
         for one in move std.mem.replace<Vec<Waiter>>(mut s.waiting, []) { if one.id == id { gone.push(one) } else { kept.push(one) } }
         for one in move kept { s.waiting.push(one) }
         gone
+    }
+}
+
+/// Wakes the poller of `waker` each time the bell rings, until `take_down` gets the number this gives.
+pub fn Bell.hang(b: Bell, waker: std.sys.Waker) -> u64 {
+    b.state.with { mut s =>
+        s.next += 1
+        s.hung.push(Hung { id: s.next, waker: waker.share() })
+        s.next
+    }
+}
+
+pub fn Bell.take_down(b: Bell, id: u64) {
+    b.state.with { mut s =>
+        let kept: Vec<Hung> = []
+        for one in move std.mem.replace<Vec<Hung>>(mut s.hung, []) { if one.id == id { one.waker.release() } else { kept.push(one) } }
+        for none in move std.mem.replace<Vec<Hung>>(mut s.hung, move kept) { none.waker.release() }
     }
 }
