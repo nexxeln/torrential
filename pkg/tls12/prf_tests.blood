@@ -1,0 +1,55 @@
+/// The pseudorandom function against NIST's vectors, from the ACVP files for TLS 1.2 with RFC 7627
+/// (test cases 1 and 21) and the CAVP ones that OpenSSL carries.
+namespace tls12
+
+priv fn unhex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+priv fn unhex32(s: str) -> [u8; 32] { tls.array32(unhex(s)) }
+
+priv fn prf_hex(alg: tls.HashAlg, secret: str, label: str, a: str, b: str, len: u64) -> str {
+    let out: Vec<u8> = std.Vec.filled<u8>(len, 0)
+    prf(alg, unhex(secret), label, unhex(a), unhex(b), mut out)
+    std.enc.hex_str(out)
+}
+
+test "the extended master secret and its key block match NIST's SHA-256 vector" {
+    let master = "4ec38663d2cefe30eda0f30957649953a5437d37cdbc409408da44f30bd8d9f280e07ee55233afa69e1c90d8a24239e3"
+    assert prf_hex(.Sha256, "75bf0f2b5c2058813c4bf66eae416c57cc05b7f7d631bc2400fe4372b2271c8d94947b0e380387d3b4dac40f269deb9d", "extended master secret", "15d4a2221a31ebd09626e539a1e136811bbd039353019dec59948b3c1865bcd8", "", 48) == master
+    assert prf_hex(.Sha256, master, "key expansion", "5e703da483a30b7fe0e7dec61e7fb242d8a1552352c915a794ca8204d855ebc9", "4a36795a5147ce96f33b1d2ef5db049b7ea8f8f5d0c2e7d8cb8fec513afebbfd", 64) == "b75c260ab116592109aa4d11593ad9ffe9845d6b3cb2441fd5d932c649cd89daca41b39e487c6b2ba0ba9de993fe56b9acff6e9bfbfe16d9fd076204d6fba2e4"
+}
+
+test "the extended master secret and its key block match NIST's SHA-384 vector" {
+    let master = "9896d185855afe89b7e8aca2fa2e9afcd506001ae4cd8053c04fcc0130d538c5adeada744f14debb8de08f8d64081218"
+    assert prf_hex(.Sha384, "fd4d86f4df8b6a9128094e17342f52f27980824041f37979e4629e1bea18efa2f21a92d697c631840969aa47c3e0bfa0", "extended master secret", "68703b041bd72d01cead43ce6f47f52bf3f08313b059f0e554dbe66384a44cb001c828b7ce49fb5c015024cc3cb4d1fa", "", 48) == master
+    assert prf_hex(.Sha384, master, "key expansion", "360364450c08c1554a87af98ae10fd3e6002d1ed6e79335b63114854890df07f", "aa50bf0f3683d59f6d3358e1c1a2550ad9eea0cbdc565ff6139ac8e2a72e89a2", 64) == "0572ed739a964eac717576d2336d16444ffe23560f6d73c14d40ed26ba71ac95cc0883f2fd7da934813b995ace9c47e49e44fb61ecd948aa175d93f975ec8485"
+}
+
+test "the master secret matches NIST's vector" {
+    let got = prf_hex(.Sha256, "f8938ecc9edebc5030c0c6a441e213cd24e6f770a50dda07876f8d55da062bcadb386b411fd4fe4313a604fce6c17fbc", "master secret", "36c129d01a3200894b9179faac589d9835d58775f9b5ea3587cb8fd0364cae8c", "f6c9575ed7ddd73e1f7d16eca115415812a43c2b747daaaae043abfb50053fce", 48)
+    assert got == "202c88c00f84a17a20027079604787461176455539e705be730890602c289a5001e34eeb3a043e5d52a65e66125188bf"
+}
+
+test "the key block is cut into the client's key, the server's key and the two nonce bases" {
+    let master: [u8; 48] = [7; 48]
+    let block: Vec<u8> = std.Vec.filled<u8>(88, 0)
+    for suite in [Suite.EcdsaAes128Gcm, Suite.EcdsaAes256Gcm, Suite.EcdsaChaCha20] {
+        prf(suite.hash(), master, "key expansion", [2u8; 32], [1u8; 32], mut block)
+        let k: u64 = suite.aead().key_len()
+        let n: u64 = fixed_iv_len(suite.aead())
+        let keys = keys_of(suite, master, [1; 32], [2; 32])
+        let client = half_new(suite.aead(), block.view_of()[0..k], block.view_of()[2 * k..2 * k + n])
+        let server = half_new(suite.aead(), block.view_of()[k..2 * k], block.view_of()[2 * k + n..2 * k + 2 * n])
+        assert sealed_hex(mut keys.write, "x") == sealed_hex(mut client, "x")
+        assert sealed_hex(mut keys.read, "x") == sealed_hex(mut server, "x")
+        keys_wipe(move keys)
+        half_wipe(move client)
+        half_wipe(move server)
+    }
+}
+
+/// One application data record of `content` in hex.
+priv fn sealed_hex(mut h: Half, content: str) -> str {
+    let out = std.bytes.Bytes.new()
+    half_seal(mut h, .ApplicationData, content, mut out) ?? ()
+    std.enc.hex_str(out.view_of())
+}

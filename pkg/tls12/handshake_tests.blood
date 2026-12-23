@@ -1,0 +1,268 @@
+/// The handshake against a server written for the tests: what is let in, and one test for each
+/// thing that is not.
+namespace tls12
+
+/// Runs `scene` to the end and sends a line each way.
+priv fn lets_in(move scene: Scene) -> Option<Peer> {
+    let last = std.bytes.Bytes.new()
+    match run_to(move scene, mut last) {
+        .Up { session, peer, server } => {
+            let wire = std.bytes.Bytes.new()
+            let heard = std.bytes.Bytes.new()
+            let good: Result<bool, Error> = try {
+                session.seal("ping", mut wire)?
+                (try { half_open(mut server.read, .ApplicationData, wire.view_range(5, wire.len()), mut heard)? } catch { Broken { .. } => () })
+                wire.clear()
+                half_seal(mut server.write, .ApplicationData, "pong", mut wire) ?? ()
+                let answered = session.open(mut wire, mut heard, mut last)?
+                answered == tls.Opened.Data && text_of(heard) == "pingpong"
+            }
+            session.abort()
+            keys_wipe(move server)
+            if good is .Ok(true) { .Some(peer) } else { .None }
+        }
+        .Newer | .Refused { .. } | .Stuck { .. } => .None
+    }
+}
+
+test "every ECDSA suite on every curve, whole and in pieces" {
+    for suite in [Suite.EcdsaAes128Gcm, Suite.EcdsaAes256Gcm, Suite.EcdsaChaCha20] {
+        for group in GROUPS {
+            for chunk in [1_000_000u64, 1u64, 7u64] {
+                let .Some(peer) = lets_in(Scene { suite, group, chunk, fragment: if chunk == 7 { 11 } else { 16384 } }) else {
+                    assert false
+                    return
+                }
+                assert peer.suite == suite
+                assert peer.group == group
+                assert peer.scheme == 0x0403
+                assert peer.extended_master_secret
+                assert peer.chain_len == 1
+                assert peer.not_after == 2_000_000_000
+                assert peer.alpn is .None
+            }
+        }
+    }
+}
+
+test "what a server may do differently is let in" {
+    let .Some(plain) = lets_in(Scene { twist: .NoExtendedSecret }) else { assert false; return }
+    assert !plain.extended_master_secret
+    assert refusal(Scene { twist: .AsksForCertificate }) == .None
+    assert refusal(Scene { twist: .ListsCurves }) == .None
+    assert refusal(Scene { twist: .WarnsAboutName }) == .None
+    assert lets_in(Scene { twist: .AsksForCertificate }) is .Some(_)
+    assert lets_in(Scene { twist: .ListsCurves }) is .Some(_)
+    assert lets_in(Scene { twist: .WarnsAboutName }) is .Some(_)
+    // A random that looks like the marker and is not.
+    assert lets_in(Scene { twist: .Marker { last: 2 } }) is .Some(_)
+}
+
+test "the protocol the server chooses is reported" {
+    let .Some(peer) = lets_in(Scene { alpn: ["h2", "http/1.1"], twist: .Protocol { name: "http/1.1" } }) else { assert false; return }
+    assert peer.alpn == .Some("http/1.1")
+    let .Some(quiet) = lets_in(Scene { alpn: ["http/1.1"] }) else { assert false; return }
+    assert quiet.alpn is .None
+}
+
+test "a server that takes TLS 1.3 is left to tls" {
+    let last = std.bytes.Bytes.new()
+    match run_to(Scene { twist: .Tls13 }, mut last) {
+        .Newer => ()
+        .Up { session, server, .. } => {
+            session.abort()
+            keys_wipe(move server)
+            assert false
+        }
+        .Refused { .. } | .Stuck { .. } => assert false
+    }
+    // Nothing more is said on that connection.
+    assert last.len() == 0
+}
+
+priv fn cert_refusal(move scene: Scene) -> Option<tls.CertError> {
+    match refusal(move scene) {
+        .Some(Error.Cert { fault, .. }) => .Some(fault)
+        _ => .None
+    }
+}
+
+test "a certificate out of its dates is refused" {
+    assert cert_refusal(Scene { until: 1_799_999_999 }) == .Some(tls.CertError.Expired)
+    assert cert_refusal(Scene { from: 1_800_000_001 }) == .Some(tls.CertError.NotYetValid)
+    assert refusal(Scene { until: 1_800_000_000 }) is .None
+    assert refusal(Scene { from: 1_800_000_000 }) is .None
+}
+
+test "a certificate for another name is refused" {
+    assert cert_refusal(Scene { cert_host: "other.test" }) == .Some(tls.CertError.NameMismatch)
+    assert cert_refusal(Scene { asked_host: "www.example.test" }) == .Some(tls.CertError.NameMismatch)
+    assert cert_refusal(Scene { asked_host: "192.0.2.1" }) == .Some(tls.CertError.NameMismatch)
+}
+
+test "a certificate no trusted authority signed is refused" {
+    assert cert_refusal(Scene { trusted: false }) == .Some(tls.CertError.UnknownIssuer)
+    // An authority of the same name with another key.
+    assert cert_refusal(Scene { trusted: false, impostor: true }) == .Some(tls.CertError.BadSignature)
+    assert cert_refusal(Scene { self_signed: true }) is .Some(_)
+}
+
+test "the version is 1.2 or 1.3 and nothing else" {
+    assert refusal(Scene { twist: .OldVersion }) == broke(.BadVersion, .ServerHello)
+    assert refusal(Scene { twist: .Tls13Draft }) == broke(.BadVersion, .ServerHello)
+}
+
+test "a server that speaks 1.3 and was asked for less is refused" {
+    assert refusal(Scene { twist: .Marker { last: 1 } }) == broke(.Downgrade, .ServerHello)
+    assert refusal(Scene { twist: .Marker { last: 0 } }) == broke(.Downgrade, .ServerHello)
+}
+
+test "a suite that was not offered is refused" {
+    // ECDHE with CBC, static RSA with GCM and with CBC, DHE, RC4, null, and a suite of TLS 1.3.
+    for code in [0xc023u16, 0xc009u16, 0xc013u16, 0x009cu16, 0x002fu16, 0x009eu16, 0xc011u16, 0x0000u16, 0x1301u16, 0x00ffu16] {
+        assert refusal(Scene { twist: .SuiteCode { code } }) == broke(.BadSuite, .ServerHello)
+    }
+}
+
+test "a key of another kind than the suite's is refused" {
+    assert refusal(Scene { suite: .RsaAes128Gcm }) == broke(.BadCertificateKey, .Certificate)
+}
+
+test "a ServerHello that breaks a rule is refused" {
+    assert refusal(Scene { twist: .Compresses }) == broke(.Compression, .ServerHello)
+    assert refusal(Scene { twist: .EchoesSession }) == broke(.Resumption, .ServerHello)
+    assert refusal(Scene { twist: .LongSession }) == broke(.Decode, .ServerHello)
+    assert refusal(Scene { twist: .HelloLeftover }) == broke(.Decode, .ServerHello)
+    assert refusal(Scene { twist: .HelloTwice }) == broke(.BadExtension, .ServerHello)
+    assert refusal(Scene { twist: .Renegotiated }) == broke(.BadExtension, .ServerHello)
+    assert refusal(Scene { twist: .NoUncompressedPoints }) == broke(.BadExtension, .ServerHello)
+    // A session ticket, a status request, a heartbeat, a key share: none was offered.
+    for code in [35u16, 5u16, 15u16, 51u16] { assert refusal(Scene { twist: .HelloExtension { code } }) == broke(.BadExtension, .ServerHello) }
+    assert refusal(Scene { twist: .Protocol { name: "h2" } }) == broke(.BadExtension, .ServerHello)
+    assert refusal(Scene { alpn: ["http/1.1"], twist: .Protocol { name: "h2" } }) == broke(.BadExtension, .ServerHello)
+}
+
+test "a key exchange the certificate's key did not sign for this connection is refused" {
+    for twist in [Twist.SignatureBent, Twist.SignsOldRandoms, Twist.SignsOtherPoint, Twist.SignedByAnother] {
+        assert refusal(Scene { twist: twist.clone() }) == broke(.BadServerKeyExchange, .ServerKeyExchange)
+    }
+}
+
+test "a signature scheme that was not offered or does not fit the key is refused" {
+    // ECDSA with SHA-1, then RSA-PSS, PKCS #1 and Ed25519 under an ECDSA key.
+    for code in [0x0203u16, 0x0804u16, 0x0401u16, 0x0807u16, 0x0000u16] {
+        assert refusal(Scene { twist: .SchemeCode { code } }) == broke(.BadSignatureScheme, .ServerKeyExchange)
+    }
+}
+
+test "a curve or a point that does not hold is refused" {
+    // P-521, X448 and a finite field group.
+    for code in [25u16, 30u16, 256u16] { assert refusal(Scene { twist: .CurveCode { code } }) == broke(.BadGroup, .ServerKeyExchange) }
+    assert refusal(Scene { twist: .ExplicitCurve }) == broke(.BadGroup, .ServerKeyExchange)
+    assert refusal(Scene { twist: .LowOrderPoint }) == broke(.BadKeyShare, .ServerHelloDone)
+    assert refusal(Scene { twist: .OffCurvePoint, group: .Secp256r1 }) == broke(.BadKeyShare, .ServerHelloDone)
+    assert refusal(Scene { twist: .OffCurvePoint, group: .Secp384r1 }) == broke(.BadKeyShare, .ServerHelloDone)
+    for group in GROUPS { assert refusal(Scene { twist: .ShortPoint, group }) == broke(.BadKeyShare, .ServerKeyExchange) }
+    assert refusal(Scene { twist: .KeyExchangeLeftover }) == broke(.Decode, .ServerKeyExchange)
+}
+
+test "a message out of its turn is refused" {
+    assert refusal(Scene { twist: .HelloRequestFirst }) == broke(.Renegotiation, .ServerHello)
+    assert refusal(Scene { twist: .CertificateTwice }) == broke(.UnexpectedMessage, .ServerKeyExchange)
+    assert refusal(Scene { twist: .SkipsKeyExchange }) == broke(.UnexpectedMessage, .ServerKeyExchange)
+    assert refusal(Scene { twist: .NoCertificates }) == broke(.Decode, .Certificate)
+    assert refusal(Scene { twist: .HugeCertificates }) == broke(.ChainTooLarge, .Certificate)
+    assert refusal(Scene { twist: .DoneWithBody }) == broke(.Decode, .ServerHelloDone)
+    assert refusal(Scene { twist: .MessageAfterDone }) == broke(.KeyBoundary, .ServerHelloDone)
+    assert refusal(Scene { twist: .DataBeforeFinished }) == broke(.UnexpectedMessage, .Finished)
+}
+
+test "a change of keys at another time, or none, is refused" {
+    assert refusal(Scene { twist: .EarlyChangeCipherSpec }) == broke(.BadChangeCipherSpec, .ServerHello)
+    assert refusal(Scene { twist: .BadChangeCipherSpec }) == broke(.BadChangeCipherSpec, .ChangeCipherSpec)
+    assert refusal(Scene { twist: .ChangeCipherSpecTwice }) == broke(.BadChangeCipherSpec, .Finished)
+    assert refusal(Scene { twist: .FinishedPlain }) == broke(.UnexpectedMessage, .ChangeCipherSpec)
+    assert refusal(Scene { twist: .NoChangeCipherSpec }) is .Some(Error.Protocol { at: .ChangeCipherSpec, .. })
+}
+
+test "a Finished that does not match the handshake is refused" {
+    assert refusal(Scene { twist: .FinishedBent }) == broke(.BadFinished, .Finished)
+    assert refusal(Scene { twist: .FinishedOfClient }) == broke(.BadFinished, .Finished)
+    assert refusal(Scene { twist: .FinishedShort }) == broke(.Decode, .Finished)
+    assert refusal(Scene { twist: .FinishedAndMore }) == broke(.KeyBoundary, .Finished)
+    assert refusal(Scene { twist: .FinishedRecordBent }) == broke(.BadRecordMac, .Finished)
+}
+
+test "an alert ends the handshake, whatever it says" {
+    assert refusal(Scene { twist: .FatalAlert }) == .Some(Error.Alert { code: 40, at: .ServerHello })
+    for code in [0u8, 40u8, 70u8, 86u8, 112u8] {
+        let hs = Handshake.client(config(Scene {}), CLIENT_SEED, at_unix(1_800_000_000)) ?? return
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        rx.push_bytes([21, 3, 1, 0, 2, 2, code])
+        let got: Result<Progress, Error> = try { hs.step(mut rx, mut tx)? }
+        match got {
+            .Err(error) => assert error == Error.Alert { code, at: .ServerHello }
+            .Ok(.NeedMore { hs }) => { let _ = hs.abort(); assert false }
+            .Ok(.Established { session, .. }) => { session.abort(); assert false }
+            .Ok(.Newer) => assert false
+        }
+    }
+}
+
+test "a refusal tells the server why" {
+    let last = std.bytes.Bytes.new()
+    assert refusal_after(Scene { trusted: false }, mut last) is .Some(_)
+    assert std.enc.hex_str(last.view_of()) == "15030300020230"
+    last.clear()
+    assert refusal_after(Scene { twist: .SignatureBent }, mut last) is .Some(_)
+    assert std.enc.hex_str(last.view_of()) == "15030300020233"
+    last.clear()
+    // Under the client's key, once it has changed to it.
+    assert refusal_after(Scene { twist: .FinishedBent }, mut last) is .Some(_)
+    assert std.enc.hex_str(last.view_range(0, 5)) == "150303001a"
+}
+
+test "a handshake that is cut stays unfinished" {
+    let hs = Handshake.client(config(Scene {}), CLIENT_SEED, at_unix(1_800_000_000)) ?? return
+    let srv = server_new(Scene {})
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    match hs.step(mut rx, mut tx)? {
+        .NeedMore { hs } => {
+            server_first(mut srv, mut tx, mut rx)
+            let whole: Vec<u8> = rx.view_of().to_vec()
+            rx.clear()
+            rx.push_bytes(whole.view_of()[0..whole.len() - 1])
+            match hs.step(mut rx, mut tx)? {
+                .NeedMore { hs } => assert hs.abort() == Phase.ServerHello
+                .Established { session, .. } => { session.abort(); assert false }
+                .Newer => assert false
+            }
+        }
+        .Established { session, .. } => { session.abort(); assert false }
+        .Newer => assert false
+    }
+}
+
+test "a config no ClientHello can carry is refused" {
+    let long: str = "a".repeat(256)
+    let lists: Vec<Vec<str>> = [[""], [long]]
+    for list in lists {
+        let alpn: Vec<str> = list.clone()
+        let made: Result<Handshake, BadConfig> = try { Handshake.client(config(Scene { alpn }), CLIENT_SEED, at_unix(0))? }
+        match made {
+            .Ok(hs) => { let _ = hs.abort(); assert false }
+            .Err(_) => ()
+        }
+    }
+    for name in ["", "a b", "EXAMPLE.test", "a..b", "a\r\nb"] {
+        let made: Result<Handshake, BadConfig> = try {
+            Handshake.client(Config { server_name: tls.ServerName.Dns { name: name.clone() }, roots: tls.TrustStore.new() }, CLIENT_SEED, at_unix(0))?
+        }
+        match made {
+            .Ok(hs) => { let _ = hs.abort(); assert false }
+            .Err(_) => ()
+        }
+    }
+}

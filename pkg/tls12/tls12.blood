@@ -1,0 +1,207 @@
+/// A TLS 1.2 client (RFC 5246): ECDHE key exchange with AEAD ciphers, and nothing else.
+///
+/// `Handshake` turns the bytes that arrived into the bytes to send, and `Session` protects
+/// application data once the server has proved who it is. Neither reads a socket, a clock or a
+/// random source: the caller passes them in. Hashes, ciphers, curves, signatures and certificate
+/// paths all come from Blood's `tls`.
+///
+/// The ClientHello offers TLS 1.3 as well. A server that takes 1.3 ends this handshake with
+/// `Progress.Newer`, and the caller connects again with `tls`, which speaks 1.3 and nothing older.
+/// No path leads from a failure to an older version.
+///
+/// This file holds the words the other files share.
+namespace tls12
+
+/// How a suite's server proves it holds its key.
+@derive(Eq, Show, Copy)
+pub enum Auth { Ecdsa, Rsa }
+
+/// The suites offered (RFC 5289, RFC 7905). None has CBC, static RSA or a hash older than SHA-256.
+@derive(Eq, Show, Copy)
+pub enum Suite {
+    EcdsaAes128Gcm
+    EcdsaChaCha20
+    EcdsaAes256Gcm
+    RsaAes128Gcm
+    RsaChaCha20
+    RsaAes256Gcm
+}
+
+/// What a suite is on the wire and what it is made of.
+@derive(Copy)
+priv struct SuiteRow { priv suite: Suite, priv code: u16, priv auth: Auth, priv aead: tls.AeadAlg, priv hash: tls.HashAlg }
+
+/// The suites in the order ClientHello offers them, which is the order `tls` offers its own in.
+priv const SUITE_ROWS: [SuiteRow; 6] = [
+    SuiteRow { suite: .EcdsaAes128Gcm, code: 0xc02b, auth: .Ecdsa, aead: .Aes128Gcm, hash: .Sha256 }
+    SuiteRow { suite: .EcdsaAes256Gcm, code: 0xc02c, auth: .Ecdsa, aead: .Aes256Gcm, hash: .Sha384 }
+    SuiteRow { suite: .EcdsaChaCha20, code: 0xcca9, auth: .Ecdsa, aead: .ChaCha20Poly1305, hash: .Sha256 }
+    SuiteRow { suite: .RsaAes128Gcm, code: 0xc02f, auth: .Rsa, aead: .Aes128Gcm, hash: .Sha256 }
+    SuiteRow { suite: .RsaAes256Gcm, code: 0xc030, auth: .Rsa, aead: .Aes256Gcm, hash: .Sha384 }
+    SuiteRow { suite: .RsaChaCha20, code: 0xcca8, auth: .Rsa, aead: .ChaCha20Poly1305, hash: .Sha256 }
+]
+
+priv fn suite_row(s: Suite) -> SuiteRow {
+    for row in SUITE_ROWS { if row.suite == s { return row } }
+    SUITE_ROWS[0]
+}
+
+pub fn Suite.code(s: Suite) -> u16 { suite_row(s).code }
+
+/// What the server's key must be to sign for this suite.
+pub fn Suite.auth(s: Suite) -> Auth { suite_row(s).auth }
+
+pub fn Suite.aead(s: Suite) -> tls.AeadAlg { suite_row(s).aead }
+
+/// The hash of the pseudorandom function and of the transcript.
+pub fn Suite.hash(s: Suite) -> tls.HashAlg { suite_row(s).hash }
+
+/// The offered suite `code` names, or `None` for every other.
+pub fn Suite.from_code(code: u16) -> Option<Suite> {
+    for row in SUITE_ROWS { if row.code == code { return .Some(row.suite) } }
+    .None
+}
+
+/// The curves offered for the key exchange, in the order they are offered.
+pub const GROUPS: [tls.Group; 3] = [tls.Group.X25519, tls.Group.Secp256r1, tls.Group.Secp384r1]
+
+priv fn group_from_code(code: u16) -> Option<tls.Group> {
+    for g in GROUPS { if g.code() == code { return .Some(g) } }
+    .None
+}
+
+/// A signature scheme a server may sign its key exchange with (RFC 8446 §4.2.3, which also says
+/// what the codes mean in TLS 1.2: an ECDSA scheme does not fix the curve there).
+@derive(Copy)
+priv struct SchemeRow { priv code: u16, priv alg: tls.SigAlg, priv auth: Auth }
+
+priv const SCHEME_ROWS: [SchemeRow; 12] = [
+    SchemeRow { code: 0x0403, alg: .Ecdsa { hash: .Sha256 }, auth: .Ecdsa }
+    SchemeRow { code: 0x0503, alg: .Ecdsa { hash: .Sha384 }, auth: .Ecdsa }
+    SchemeRow { code: 0x0807, alg: .Ed25519, auth: .Ecdsa }
+    SchemeRow { code: 0x0804, alg: .RsaPss { hash: .Sha256 }, auth: .Rsa }
+    SchemeRow { code: 0x0805, alg: .RsaPss { hash: .Sha384 }, auth: .Rsa }
+    SchemeRow { code: 0x0806, alg: .RsaPss { hash: .Sha512 }, auth: .Rsa }
+    SchemeRow { code: 0x0809, alg: .RsaPss { hash: .Sha256 }, auth: .Rsa }
+    SchemeRow { code: 0x080a, alg: .RsaPss { hash: .Sha384 }, auth: .Rsa }
+    SchemeRow { code: 0x080b, alg: .RsaPss { hash: .Sha512 }, auth: .Rsa }
+    SchemeRow { code: 0x0401, alg: .RsaPkcs1 { hash: .Sha256 }, auth: .Rsa }
+    SchemeRow { code: 0x0501, alg: .RsaPkcs1 { hash: .Sha384 }, auth: .Rsa }
+    SchemeRow { code: 0x0601, alg: .RsaPkcs1 { hash: .Sha512 }, auth: .Rsa }
+]
+
+priv fn scheme_row(code: u16) -> Option<SchemeRow> {
+    for row in SCHEME_ROWS { if row.code == code { return .Some(row) } }
+    .None
+}
+
+/// Whether `key` is of the kind a scheme signs with. An `id-RSASSA-PSS` key has schemes of its own
+/// (0x0809 and up), and signs under no other.
+priv fn scheme_takes(row: SchemeRow, key: tls.PublicKey) -> bool {
+    match key {
+        tls.PublicKey.P256 { .. } | tls.PublicKey.P384 { .. } => row.alg is tls.SigAlg.Ecdsa { .. }
+        tls.PublicKey.Ed25519 { .. } => row.alg is tls.SigAlg.Ed25519
+        tls.PublicKey.Rsa { form, .. } => row.auth == Auth.Rsa && (form is tls.RsaForm.Rsae) == (row.code < 0x0809)
+    }
+}
+
+/// Whether `key` may stand behind a suite of kind `auth`.
+priv fn auth_takes(auth: Auth, key: tls.PublicKey) -> bool {
+    (key is tls.PublicKey.Rsa { .. }) == (auth == Auth.Rsa)
+}
+
+/// What the connection was waiting for when it failed.
+@derive(Eq, Show, Copy)
+pub enum Phase { ServerHello, Certificate, ServerKeyExchange, ServerHelloDone, ChangeCipherSpec, Finished, Connected }
+
+/// A rule the server broke.
+@derive(Eq, Show, Copy)
+pub enum Rule {
+    /// A content type that is not 20 to 23, an empty record that may not be, or a record of
+    /// another version.
+    BadRecord
+    /// More than 2^14 bytes of content, or more ciphertext than that takes.
+    RecordOverflow
+    /// The cipher refused the record.
+    BadRecordMac
+    /// The key has protected as many records as it may.
+    KeySpent
+    /// A message this state does not take.
+    UnexpectedMessage
+    /// A handshake message that straddles the change of keys.
+    KeyBoundary
+    /// A length that overruns, or bytes left over.
+    Decode
+    /// The server chose a version that was not offered.
+    BadVersion
+    /// The server speaks TLS 1.3 and says it was asked for less (RFC 8446 §4.1.3): somebody on the
+    /// way changed the ClientHello.
+    Downgrade
+    /// The server chose a suite that was not offered.
+    BadSuite
+    /// The server chose a curve that was not offered, or described one of its own.
+    BadGroup
+    /// The server answered with the session id it was sent, which resumes a session there never was.
+    Resumption
+    /// The server chose to compress.
+    Compression
+    /// An extension that was not offered, or came twice, or with the wrong contents.
+    BadExtension
+    /// The certificate's key is not of the kind the suite signs with.
+    BadCertificateKey
+    /// The key exchange is signed under a scheme that was not offered or does not fit the key.
+    BadSignatureScheme
+    /// The key exchange's signature does not verify.
+    BadServerKeyExchange
+    /// The server's public value is not on its curve, or leads to an all-zero secret.
+    BadKeyShare
+    /// The server's Finished does not match the handshake.
+    BadFinished
+    /// The certificates are over 64 KiB.
+    ChainTooLarge
+    /// The server asked for a new handshake on this connection.
+    Renegotiation
+    /// A change_cipher_spec that is not the byte 1, or comes at another time than it may.
+    BadChangeCipherSpec
+}
+
+pub fn Rule.alert(r: Rule) -> tls.Alert {
+    match r {
+        Rule.RecordOverflow => tls.Alert.RecordOverflow
+        Rule.BadRecordMac => tls.Alert.BadRecordMac
+        Rule.KeySpent => tls.Alert.InternalError
+        Rule.Decode => tls.Alert.DecodeError
+        Rule.BadVersion => tls.Alert.ProtocolVersion
+        Rule.BadServerKeyExchange | Rule.BadFinished => tls.Alert.DecryptError
+        Rule.ChainTooLarge => tls.Alert.BadCertificate
+        Rule.BadExtension => tls.Alert.UnsupportedExtension
+        Rule.Renegotiation => tls.Alert.HandshakeFailure
+        Rule.BadRecord | Rule.UnexpectedMessage | Rule.KeyBoundary | Rule.BadChangeCipherSpec => tls.Alert.UnexpectedMessage
+        Rule.Downgrade | Rule.BadSuite | Rule.BadGroup | Rule.Resumption | Rule.Compression => tls.Alert.IllegalParameter
+        Rule.BadCertificateKey | Rule.BadSignatureScheme | Rule.BadKeyShare => tls.Alert.IllegalParameter
+    }
+}
+
+/// Everything a connection can fail with.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// The server's certificate path was refused, `depth` certificates above its own.
+    Cert { fault: tls.CertError, depth: u8 }
+    /// The server sent an alert that ends the connection.
+    Alert { code: u8, at: Phase }
+    /// The server broke a rule of the protocol.
+    Protocol { rule: Rule, at: Phase }
+}
+
+/// The alert that answers a failure, or `None` when the server already knows.
+pub fn Error.alert(e: Error) -> Option<tls.Alert> {
+    match e {
+        Error.Cert { fault, .. } => .Some(fault.alert())
+        Error.Protocol { rule, .. } => .Some(rule.alert())
+        Error.Alert { .. } => .None
+    }
+}
+
+/// A broken rule, before the handshake adds where it was.
+@derive(Eq, Show, Copy)
+priv struct Broken { priv rule: Rule }

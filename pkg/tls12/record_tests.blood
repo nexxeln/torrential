@@ -1,0 +1,125 @@
+/// Record protection. The records in hex were sealed by Python's `cryptography`, from the nonces and
+/// additional data RFC 5246 §6.2.3.3, RFC 5288 §3 and RFC 7905 §2 describe.
+namespace tls12
+
+priv fn counting(from: u8, len: u64) -> Vec<u8> { [from + i.to_u8() for i in 0..len] }
+
+priv fn half_at(aead: tls.AeadAlg, seq: u64) -> Half {
+    let h = half_new(aead, counting(0, aead.key_len()), counting(0xa0, fixed_iv_len(aead)))
+    h.seq = seq
+    h
+}
+
+priv fn text_of(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+/// What opening the record `hex` gives: its content, or the rule it breaks.
+priv fn opened(aead: tls.AeadAlg, seq: u64, kind: tls.RecordKind, record: [u8]) -> Result<str, Rule> {
+    let h = half_at(aead, seq)
+    let plain = std.bytes.Bytes.new()
+    let got: Result<(), Broken> = try { half_open(mut h, kind, record[5..record.len], mut plain)? }
+    half_wipe(move h)
+    match got {
+        .Ok(_) => .Ok(text_of(plain))
+        .Err(Broken { rule }) => .Err(rule)
+    }
+}
+
+priv struct Sample { priv aead: tls.AeadAlg, priv first: str, priv later: str }
+
+priv fn samples() -> Vec<Sample> {
+    [
+        Sample { aead: .Aes128Gcm, first: "17030300270000000000000000e238a2f128a3141d36a5455115ea4b69e9d87f3cc2b85f0e959193d0adce80", later: "17030300290000000000000102ce4bbda83abd6ff3518165ffe48cd66fb21e16dcc2b70d654718bdce0a07bb244f" }
+        Sample { aead: .Aes256Gcm, first: "1703030027000000000000000074dc305a4c4895cedc58d44135fa55c3939bae2509bf9138553a79d224c2ad", later: "17030300290000000000000102751c5e2175257579d8115049e6b82f9cd8ed9fd35b51671f60de76442335e707bc" }
+        Sample { aead: .ChaCha20Poly1305, first: "170303001f64ce143322cae2dfc56c9c6698dacd18f575f066f27aeef2fac4f2fb14ae53", later: "1703030021a3eede82eb72b9c3517d28c6d677490d36e460885c83a8138810c2b97747a44a5f" }
+    ]
+}
+
+test "records match another implementation's, sealing and opening" {
+    for s in samples() {
+        let h = half_at(s.aead, 0)
+        assert sealed_hex(mut h, "hello, record 0") == s.first
+        assert h.seq == 1
+        half_wipe(move h)
+        let late = half_at(s.aead, 258)
+        assert sealed_hex(mut late, "hello, record 258") == s.later
+        half_wipe(move late)
+        assert opened(s.aead, 0, .ApplicationData, unhex(s.first)) == .Ok("hello, record 0")
+        assert opened(s.aead, 258, .ApplicationData, unhex(s.later)) == .Ok("hello, record 258")
+    }
+}
+
+test "a record opens only as it was sealed: every bit, its number and its type count" {
+    for s in samples() {
+        let record = unhex(s.first)
+        for at in 5..record.len() {
+            let bent: Vec<u8> = record.clone()
+            bent[at] ^= 1
+            assert opened(s.aead, 0, .ApplicationData, bent) == .Err(Rule.BadRecordMac)
+        }
+        assert opened(s.aead, 1, .ApplicationData, record) == .Err(Rule.BadRecordMac)
+        assert opened(s.aead, 0, .Handshake, record) == .Err(Rule.BadRecordMac)
+        for keep in 5..record.len() { assert opened(s.aead, 0, .ApplicationData, record.view_of()[0..keep]) == .Err(Rule.BadRecordMac) }
+    }
+}
+
+test "a record that fails leaves nothing of itself behind" {
+    let record = unhex(samples()[0].first)
+    record[20] ^= 0x80
+    let h = half_at(.Aes128Gcm, 0)
+    let plain = std.bytes.Bytes.new()
+    plain.push_str("before")
+    let got: Result<(), Broken> = try { half_open(mut h, .ApplicationData, record.view_of()[5..record.len()], mut plain)? }
+    assert got is .Err(_)
+    assert text_of(plain) == "before"
+    assert h.seq == 0
+    half_wipe(move h)
+}
+
+test "a key stops sealing and opening at its limit" {
+    let h = half_at(.Aes128Gcm, SEAL_LIMIT)
+    let out = std.bytes.Bytes.new()
+    let sealed: Result<(), Broken> = try { half_seal(mut h, .ApplicationData, "x", mut out)? }
+    assert sealed is .Err(Broken { rule: .KeySpent })
+    assert out.len() == 0
+    half_wipe(move h)
+    assert opened(.Aes128Gcm, OPEN_LIMIT, .ApplicationData, unhex(samples()[0].first)) == .Err(Rule.KeySpent)
+}
+
+test "a wiped key seals and opens nothing" {
+    let keys = keys_blank()
+    let out = std.bytes.Bytes.new()
+    let sealed: Result<(), Broken> = try { half_seal(mut keys.write, .ApplicationData, "x", mut out)? }
+    let read: Result<(), Broken> = try { half_open(mut keys.read, .ApplicationData, [0u8; 40], mut out)? }
+    keys_wipe(move keys)
+    assert sealed is .Err(Broken { rule: .KeySpent })
+    assert read is .Err(Broken { rule: .KeySpent })
+}
+
+priv fn framed(record: [u8], protected: bool) -> Result<Frame, Broken> { try { frame_of(record, protected)? } }
+
+test "a record's header is judged before its body arrives" {
+    assert framed([22, 3, 3, 0], false) == .Ok(Frame.Partial)
+    assert framed([22, 3, 3, 0, 2, 9], false) == .Ok(Frame.Partial)
+    assert framed([22, 3, 1, 0, 2, 9, 9, 9], false) == .Ok(Frame.Whole { kind: .Handshake, len: 2 })
+    assert framed([19, 3, 3, 0, 1], false) == .Err(Broken { rule: Rule.BadRecord })
+    assert framed([24, 3, 3, 0, 1], false) == .Err(Broken { rule: Rule.BadRecord })
+    assert framed([22, 2, 3, 0, 1], false) == .Err(Broken { rule: Rule.BadRecord })
+    assert framed([22, 3, 3, 0, 0], false) == .Err(Broken { rule: Rule.BadRecord })
+    // An answer in plain HTTP.
+    assert framed(b"HTTP/1.1 400 Bad Request", false) == .Err(Broken { rule: Rule.BadRecord })
+    assert framed([22, 3, 3, 0x40, 0x00], false) == .Ok(Frame.Partial)
+    assert framed([22, 3, 3, 0x40, 0x01], false) == .Err(Broken { rule: Rule.RecordOverflow })
+    assert framed([23, 3, 3, 0x40, 0x18], true) == .Ok(Frame.Partial)
+    assert framed([23, 3, 3, 0x40, 0x19], true) == .Err(Broken { rule: Rule.RecordOverflow })
+}
+
+test "a record of more than 2^14 bytes of content is refused though its tag holds" {
+    let keys = half_at(.ChaCha20Poly1305, 0)
+    let content: Vec<u8> = std.Vec.filled<u8>(MAX_PLAIN + 1, 1)
+    let sealed = std.bytes.Bytes.new()
+    keys.key.seal(half_nonce(keys), half_aad(0, .ApplicationData, content.len()), content, mut sealed)
+    let plain = std.bytes.Bytes.new()
+    let got: Result<(), Broken> = try { half_open(mut keys, .ApplicationData, sealed.view_of(), mut plain)? }
+    half_wipe(move keys)
+    assert got is .Err(Broken { rule: .RecordOverflow })
+}

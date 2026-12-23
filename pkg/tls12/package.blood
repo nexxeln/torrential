@@ -1,0 +1,14 @@
+/// UNAUDITED: nobody outside this repository has reviewed this code.
+///
+/// `tls12`: a TLS 1.2 client (RFC 5246), sans-I/O, over the primitives and certificate checks of
+/// Blood's `tls`. It asks for `.Fs` only because `tls` declares it.
+Package {
+    name: "tls12"
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random]
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    batches: [
+        Batch { name: "tls12", include: ["pkg/tls12/*.blood"], exclude: ["pkg/tls12/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/tls12/*_tests.blood"] }
+    ]
+}
