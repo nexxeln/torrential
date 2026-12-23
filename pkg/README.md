@@ -126,3 +126,4 @@ Compare with the Rust version whenever the code has an answer that can be printe
 - Before it migrates a database, the engine copies the file, where 0.8.1 had SQLite write a new one. At each start it runs SQLite's `integrity_check`, where 0.8.1 ran the shorter `quick_check`.
 - Right after a play starts, `status` and the web app may say `checking` or `downloading` where 0.8.1 said `queued` for a moment.
 - When the note about a file going to the Trash cannot be written because of an invalid argument, the reason given is that the disk cannot move the file in one step. 0.8.1 gave the system's words.
+- The engine's address for `torrential connect` may hold letters from any language, but rare ones are not folded as the original did: `①.com` stays as typed where 0.8.1 read `1.com`, and a broken `xn--` name is tried where 0.8.1 refused it.
