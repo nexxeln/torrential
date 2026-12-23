@@ -1,0 +1,60 @@
+/// The Trash that macOS and Windows keep, each through its own shell.
+namespace host
+
+/// The Finder Trash and the Recycle Bin, which `finder.m` and `recycle.c` reach.
+pub shareable extern service Bins {
+    @target(os = "macos") fn torrential_finder_trash(@ptr path: [u8], @ptr mut out: [u8], room: u64) -> i32 = "torrential_finder_trash";
+    @target(os = "windows") fn torrential_recycle(@ptr path: [u16], @ptr mut code: [u32]) -> i32 = "torrential_recycle";
+    @target(os = "windows") fn torrential_message(code: u32, @ptr mut out: [u16], room: u32) -> u32 = "torrential_message";
+}
+
+/// What the system's Trash did with a file.
+@derive(Eq, Show)
+pub enum Binned {
+    /// It took the file, and says where it is now, if it does.
+    Taken(Option<str>),
+    /// The disk has no Trash, or none the file fits in, so the file stays.
+    NoTrash,
+    /// Another program holds the file open, so it stays.
+    Busy,
+    /// The file stays, for this reason.
+    Failed(str),
+}
+
+/// Moves the file at `path` to the Finder Trash. On another system there is none.
+pub fn finder_trash(path: str) -> Binned needs { Bins } {
+    if std.os.target() is .MacOs {
+        let name: Vec<u8> = match (try terminated(path)) { .Ok(name) => name, .Err(_) => return .Failed("nul byte found in provided data") }
+        let out: [u8; 4096] = [0; 4096]
+        let did = Bins.torrential_finder_trash(name, mut out, 4096)
+        let end: u64 = 0
+        while end < 4096 && out[end] != 0 { end += 1 }
+        let said = std.text.from_utf8_lossy(out[0..end])
+        return match did { 0 => .Taken(if said == "" { .None } else { .Some(said) }), 1 => .NoTrash, _ => .Failed(said) }
+    }
+    .NoTrash
+}
+
+/// Moves the file at `path` to the Recycle Bin. On another system there is none.
+pub fn recycle(path: str) -> Binned needs { Bins } {
+    if std.os.target() is .Windows {
+        // The shell takes no \\?\ path.
+        let plain = if path.starts_with("\\\\?\\") && !path.starts_with("\\\\?\\UNC\\") { path[4..path.len()].clone() } else { path.clone() }
+        let code: [u32; 1] = [0]
+        return match Bins.torrential_recycle(std.sys.utf8_to_utf16_nul(plain), mut code) {
+            0 => .Taken(.None),
+            1 => .NoTrash,
+            // The shell's own code for a file in use, and Windows' two.
+            _ => if code[0] == 0x8027_0027 || code[0] == 0x8007_0020 || code[0] == 0x8007_0021 { .Busy } else { .Failed(message(code[0])) },
+        }
+    }
+    .NoTrash
+}
+
+/// What Windows says of the error `code`.
+fn message(code: u32) -> str needs { Bins } {
+    let out: Vec<u16> = Vec.filled(1024, 0)
+    if std.os.target() is .Windows { let _ = Bins.torrential_message(code, mut out, 1024) }
+    let said: Option<str> = try text_of(out)
+    said ?? ""
+}

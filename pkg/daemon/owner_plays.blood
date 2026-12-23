@@ -63,7 +63,7 @@ struct Tending {
 linear struct Removal { waiting: std.BTreeSet<core.TorrentId>, changes: Vec<core.Change>, deadline: u64, reply: Reply<Vec<core.Change>> }
 
 /// The folder and the home of a new download a play makes. A play into the plays folder gets a new folder of its own.
-fn Owner.destination(o: Owner, id: core.TorrentId, to: Destination) -> (Option<str>, Home) needs { std.os.Libc, std.sys.Clock } fails { core.Error } {
+fn Owner.destination(o: Owner, id: core.TorrentId, to: Destination) -> (Option<str>, Home) needs { host.FolderCalls, std.os.Libc, std.sys.Clock } fails { core.Error } {
     match to {
         .Folder(dir) => (dir.clone(), .Folder),
         .Plays => {
@@ -131,7 +131,7 @@ fn Owner.first_stream(mut o: Owner, id: core.TorrentId) needs { Owning } {
 
 /// `rm`: takes downloads off the list, and answers once what it deletes is deleted, or once the engine has had as long to let
 /// go as a pause has to stop writing.
-fn Owner.rm(mut o: Owner, removing: Vec<Removing>, delete: bool, move reply: Reply<Vec<core.Change>>) needs { Owning } {
+fn Owner.rm(mut o: Owner, removing: Vec<Removing>, delete: bool, move reply: Reply<Vec<core.Change>>) needs { host.FolderCalls, Owning } {
     let changes = match (try o.remove(removing, delete)) {
         .Ok(changes) => changes,
         .Err(e) => { let _ = reply.send(.Err(e)); return },
@@ -143,7 +143,7 @@ fn Owner.rm(mut o: Owner, removing: Vec<Removing>, delete: bool, move reply: Rep
 }
 
 /// Runs each deletion whose download the engine has let go of, and answers the `rm`s whose deletions are done.
-fn Owner.finish_deletions(mut o: Owner) needs { Owning } {
+fn Owner.finish_deletions(mut o: Owner) needs { host.FolderCalls, Owning } {
     if o.deleter.ready(o.draining) {
         let in_use = o.in_use()
         for done in o.deleter.run(o.draining, in_use, mut o.store, mut o.reach) {
@@ -210,7 +210,7 @@ fn Owner.in_use(mut o: Owner) -> Result<InUse, str> needs { Disk, std.sys.Clock 
 /// Pauses the plays no one has streamed for a while, sooner when the person switched away from them, and takes the plays
 /// watched longest ago out of the plays folder while it is over its limit. A play the person started by hand, or whose title is
 /// in the library, is the person's: it does neither, and does not count.
-fn Owner.tend_plays(mut o: Owner, at: u64) needs { Owning } {
+fn Owner.tend_plays(mut o: Owner, at: u64) needs { host.FolderCalls, Owning } {
     if o.stop.on { return }
     if o.tending.tended_at is .Some(last) && less(at, last) < TEND_EVERY { return }
     o.tending.tended_at = .Some(at)
@@ -235,7 +235,7 @@ fn Owner.tend_plays(mut o: Owner, at: u64) needs { Owning } {
 
 /// Makes room in the plays folder for a new play of `id` that takes `bytes`, after every check but the one for room on the disk,
 /// so a full plays folder does not stop the play from starting, and a play refused for another reason sends no play away.
-fn Owner.make_room_for(mut o: Owner, id: core.TorrentId, bytes: u64) needs { Owning } { o.make_room(.Some(Share { id, bytes, watched_at: wall_ms(), busy: true })) }
+fn Owner.make_room_for(mut o: Owner, id: core.TorrentId, bytes: u64) needs { host.FolderCalls, Owning } { o.make_room(.Some(Share { id, bytes, watched_at: wall_ms(), busy: true })) }
 
 fn Owner.leaving(o: Owner, id: core.TorrentId) -> bool { o.tending.leaving.contains(id) }
 
@@ -272,7 +272,7 @@ fn Owner.tended(o: Owner, job: JobEntry) -> bool {
 fn Owner.is_playing(o: Owner, id: core.TorrentId) -> bool { o.streamed_now(id) || o.holds.testing(id) }
 
 /// Starts taking the plays watched longest ago out of the plays folder until the rest, and `incoming`, fit in its limit.
-fn Owner.make_room(mut o: Owner, incoming: Option<Share>) needs { Owning } {
+fn Owner.make_room(mut o: Owner, incoming: Option<Share>) needs { host.FolderCalls, Owning } {
     // What is still to be deleted, or is leaving, takes up room too.
     let going = o.deleter.play_bytes()
     let shares: Vec<Share> = match incoming { .Some(s) => [s], .None => [] }
@@ -297,7 +297,7 @@ fn Owner.make_room(mut o: Owner, incoming: Option<Share>) needs { Owning } {
 
 /// Starts taking `ids` out of the plays folder. Each stays on the list until the engine lets go of it, so that saving its title,
 /// or streaming it, in the meantime keeps it.
-fn Owner.evict(mut o: Owner, ids: Vec<core.TorrentId>) needs { Owning } {
+fn Owner.evict(mut o: Owner, ids: Vec<core.TorrentId>) needs { host.FolderCalls, Owning } {
     for id in ids {
         let i = match o.at(id) { .Some(i) => i, .None => continue }
         if o.jobs[i].observed.in_engine() {
@@ -315,7 +315,7 @@ fn Owner.evict(mut o: Owner, ids: Vec<core.TorrentId>) needs { Owning } {
 /// Takes out of the plays folder each leaving play the engine has let go of. Every save goes through the owner, so a play whose
 /// title was saved at any point before now stays. So does one someone streams, or one the person got by hand, since it started
 /// leaving.
-fn Owner.leave(mut o: Owner) needs { Owning } {
+fn Owner.leave(mut o: Owner) needs { host.FolderCalls, Owning } {
     let now = std.sys.Clock.now()
     let ready: Vec<core.TorrentId> = [kv.0 for kv in o.tending.leaving.entries_cloned() if !o.draining.contains(kv.0) && kv.1 <= now]
     if ready.is_empty() { return }

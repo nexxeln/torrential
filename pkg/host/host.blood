@@ -3,12 +3,20 @@ namespace host
 
 /// A root provides it to whatever reads the disk.
 pub shareable extern service Calls {
-    fn geteuid() -> u32 = "geteuid";
-    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    @target(os = "linux", os = "macos") fn geteuid() -> u32 = "geteuid";
+    @target(os = "linux", os = "macos") fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
     @target(os = "macos") fn removexattr(@ptr path: [u8], @ptr name: [u8], options: i32) -> i32 fails { std.os.Errno } = "removexattr";
-    fn statfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statfs";
-    fn statvfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statvfs";
-    fn realpath(@ptr path: [u8], @ptr mut out: [u8]) -> i64 = "realpath";
+    @target(os = "linux", os = "macos") fn statfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statfs";
+    @target(os = "linux", os = "macos") fn statvfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statvfs";
+    @target(os = "linux", os = "macos") fn realpath(@ptr path: [u8], @ptr mut out: [u8]) -> i64 = "realpath";
+    @target(os = "windows") fn GetLastError() -> u32 = "GetLastError";
+    @target(os = "windows") fn GetVolumePathNameW(@ptr path: [u16], @ptr mut out: [u16], len: u32) -> i32 = "GetVolumePathNameW";
+    @target(os = "windows") fn GetDriveTypeW(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
+    @target(os = "windows") fn GetDiskFreeSpaceExW(@ptr path: [u16], @ptr mut free: [u64], @ptr mut total: [u64], all: u64) -> i32 = "GetDiskFreeSpaceExW";
+    @target(os = "windows") fn ConvertStringSecurityDescriptorToSecurityDescriptorW(@ptr text: [u16], revision: u32, @ptr mut out: [u64], len: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    @target(os = "windows") fn GetSecurityDescriptorDacl(descriptor: u64, @ptr mut present: [i32], @ptr mut list: [u64], @ptr mut defaulted: [i32]) -> i32 = "GetSecurityDescriptorDacl";
+    @target(os = "windows") fn SetNamedSecurityInfoW(@ptr path: [u16], kind: i32, what: u32, owner: u64, group: u64, list: u64, audit: u64) -> u32 = "SetNamedSecurityInfoW";
+    @target(os = "windows") fn LocalFree(memory: u64) -> u64 = "LocalFree";
 }
 
 /// `path` as C reads it. A path cannot hold a zero byte.
@@ -22,25 +30,29 @@ fn terminated(path: [u8]) -> Vec<u8> fails { std.sys.IoError } {
     out
 }
 
-pub fn uid() -> u32 needs { Calls } { Calls.geteuid() }
+/// This user's number, which only Linux and macOS give one.
+pub fn uid() -> u32 needs { Calls } { if std.os.target() is .Windows { 0 } else { Calls.geteuid() } }
 
-/// Sets the permission bits of the file or folder at `path`.
+/// Sets the permission bits of the file or folder at `path`. Windows has none.
 pub fn set_mode(path: str, mode: u32) needs { Calls } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return }
     try { let _ = Calls.chmod(terminated(path)?, mode)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
 }
 
 /// `path` with every link on the way followed, or None when something on it is not there.
-pub fn real_path(path: str) -> Option<str> needs { Calls } {
-    // The longest path the system writes there, on Linux and on macOS.
-    let out: [u8; 4096] = [0; 4096]
-    let name: Option<Vec<u8>> = try terminated(path)
-    match name {
-        .Some(name) => if Calls.realpath(name, mut out) == 0 { return .None },
-        .None => return .None,
+pub fn real_path(path: str) -> Option<str> needs { Calls, FolderCalls } {
+    if std.os.target() is .Windows { try real_windows_path(path) } else {
+        // The longest path the system writes there, on Linux and on macOS.
+        let out: [u8; 4096] = [0; 4096]
+        let name: Option<Vec<u8>> = try terminated(path)
+        match name {
+            .Some(name) => if Calls.realpath(name, mut out) == 0 { return .None },
+            .None => return .None,
+        }
+        let end: u64 = 0
+        while end < 4096 && out[end] != 0 { end += 1 }
+        .Some(std.text.from_utf8_lossy(out[0..end]))
     }
-    let end: u64 = 0
-    while end < 4096 && out[end] != 0 { end += 1 }
-    .Some(std.text.from_utf8_lossy(out[0..end]))
 }
 
 /// macOS says so when a file has no such attribute, and its flag to work on a link itself.
@@ -61,20 +73,22 @@ pub fn unquarantine(path: str) needs { Calls } fails { std.sys.IoError } {
 /// The type of the file system `path` is on, when it is one that works over a network, where SQLite's
 /// locks and its write-ahead log are unreliable.
 pub fn network_kind(path: str) -> Option<str> needs { Calls } fails { std.sys.IoError } {
-    // Larger than the system's structure everywhere.
-    let out: [u8; 4096] = [0; 4096]
-    try { let _ = Calls.statfs(terminated(path)?, mut out)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
-    if std.os.macos() {
-        let name = ""
-        // After eight 4-byte and five 8-byte members.
-        for i in 72..88u64 {
-            if out[i] == 0 { break }
-            std.text.push_byte(mut name, out[i] & 127)
+    if std.os.target() is .Windows { network_drive(path)? } else {
+        // Larger than the system's structure everywhere.
+        let out: [u8; 4096] = [0; 4096]
+        try { let _ = Calls.statfs(terminated(path)?, mut out)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
+        if std.os.macos() {
+            let name = ""
+            // After eight 4-byte and five 8-byte members.
+            for i in 72..88u64 {
+                if out[i] == 0 { break }
+                std.text.push_byte(mut name, out[i] & 127)
+            }
+            let kinds = ["nfs", "smbfs", "afpfs", "webdav", "cifs", "ftp"]
+            return if (for k in kinds { if k == name { break true } } else { false }) { .Some(name) } else { .None }
         }
-        let kinds = ["nfs", "smbfs", "afpfs", "webdav", "cifs", "ftp"]
-        return if (for k in kinds { if k == name { break true } } else { false }) { .Some(name) } else { .None }
+        kind_of_magic(std.bytes.load_u64_le(out, 0))
     }
-    kind_of_magic(std.bytes.load_u64_le(out, 0))
 }
 
 fn kind_of_magic(magic: u64) -> Option<str> {
@@ -96,14 +110,16 @@ fn kind_of_magic(magic: u64) -> Option<str> {
 pub struct Room { pub total: u64, pub free: u64 }
 
 pub fn room(path: str) -> Room needs { Calls } fails { std.sys.IoError } {
-    // Larger than the system's structure everywhere.
-    let out: [u8; 4096] = [0; 4096]
-    try { let _ = Calls.statvfs(terminated(path)?, mut out)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
-    let block = std.bytes.load_u64_le(out, 8)
-    // The counts are 8 bytes each on Linux, and 4 on macOS.
-    if std.os.macos() {
-        Room { total: std.bytes.load_u32_le(out, 16).to_u64() * block, free: std.bytes.load_u32_le(out, 24).to_u64() * block }
-    } else {
-        Room { total: std.bytes.load_u64_le(out, 16) * block, free: std.bytes.load_u64_le(out, 32) * block }
+    if std.os.target() is .Windows { windows_room(path)? } else {
+        // Larger than the system's structure everywhere.
+        let out: [u8; 4096] = [0; 4096]
+        try { let _ = Calls.statvfs(terminated(path)?, mut out)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
+        let block = std.bytes.load_u64_le(out, 8)
+        // The counts are 8 bytes each on Linux, and 4 on macOS.
+        if std.os.macos() {
+            Room { total: std.bytes.load_u32_le(out, 16).to_u64() * block, free: std.bytes.load_u32_le(out, 24).to_u64() * block }
+        } else {
+            Room { total: std.bytes.load_u64_le(out, 16) * block, free: std.bytes.load_u64_le(out, 32) * block }
+        }
     }
 }

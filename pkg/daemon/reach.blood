@@ -209,7 +209,7 @@ fn Reach.arrived(mut r: Reach, a: Answer) -> bool {
 /// Looks in folders until `Reach.close`. Every look has a task to itself while it runs: a task that is done with one
 /// takes the next, and there is a new task when all the others wait for a folder. It returns once every look has come
 /// back, so an engine that stops while a folder does not answer ends its process instead of waiting for this.
-pub fn looking(asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>) needs { std.tasks.Tasks, Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
+pub fn looking(asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>) needs { host.Bins, host.FolderCalls, std.tasks.Tasks, Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
     let work: std.sync.Channel<Asked> = std.sync.Channel.new(0)
     let free: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
     scope {
@@ -231,7 +231,7 @@ pub fn looking(asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>)
     let _ = std.sync.Atomic.into_inner(move free)
 }
 
-fn look(work: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, free: std.sync.Atomic<i64>) needs { Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
+fn look(work: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, free: std.sync.Atomic<i64>) needs { host.Bins, host.FolderCalls, Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
     loop {
         let asked: Option<Asked> = try work.recv()
         match move asked {
@@ -246,7 +246,7 @@ fn look(work: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, free: 
     }
 }
 
-fn seek(dir: str, move what: Look) -> Found needs { Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
+fn seek(dir: str, move what: Look) -> Found needs { host.Bins, host.FolderCalls, Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
     match move what {
         .Any => { let _: Option<Vec<host.Identity>> = try Disk.lineage(dir); .Any },
         .Lineage => { let all: Option<Vec<host.Identity>> = try Disk.lineage(dir); .Lineage(all) },

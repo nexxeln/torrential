@@ -20,11 +20,11 @@ fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 fn read(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { _ => "(nothing)" } }
 
-fn there(path: str) -> bool needs { std.os.Libc } { let e: Option<Option<host.Entry>> = try host.entry(path); e is .Some(.Some(_)) }
+fn there(path: str) -> bool needs { host.FolderCalls, std.os.Libc } { let e: Option<Option<host.Entry>> = try host.entry(path); e is .Some(.Some(_)) }
 
-fn there_not(path: str) -> bool needs { std.os.Libc } { !there(path) }
+fn there_not(path: str) -> bool needs { host.FolderCalls, std.os.Libc } { !there(path) }
 
-fn names_in(dir: str) -> Vec<str> needs { std.os.Libc } {
+fn names_in(dir: str) -> Vec<str> needs { host.FolderCalls, std.os.Libc } {
     let out: Vec<str> = []
     let all: Option<Vec<Vec<u8>>> = try listed_in(dir)
     if all is .Some(all) { for n in all { out.push(std.text.from_utf8_lossy(n)) } }
@@ -32,7 +32,7 @@ fn names_in(dir: str) -> Vec<str> needs { std.os.Libc } {
     out
 }
 
-fn listed_in(dir: str) -> Vec<Vec<u8>> needs { std.os.Libc } fails { std.sys.IoError } {
+fn listed_in(dir: str) -> Vec<Vec<u8>> needs { host.FolderCalls, std.os.Libc } fails { std.sys.IoError } {
     let folder = host.Folder.open(dir)?
     defer host.Folder.close(move folder)
     folder.names()?

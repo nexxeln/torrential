@@ -38,6 +38,7 @@ pub enum Stays {
 const NO_TRASH: str = "there is no Trash on the disk it is on"
 const NO_SAFE_MOVE: str = "the disk it is on cannot move it to the Trash in one step that never replaces another file"
 const REPLACED: str = "it was replaced after you asked to delete it"
+const BUSY: str = "another program has it open, so torrential tries again once it lets go"
 
 /// The person's Trash on this system. `data_home` is `$XDG_DATA_HOME`, or `~/.local/share`.
 pub fn Trash.system(data_home: str) -> Trash {
@@ -51,11 +52,11 @@ pub fn Trash.system(data_home: str) -> Trash {
 /// Moves the file `name` in `folder` to the Trash, while it is the file `file`. `path` is where the person
 /// knows it to be. A file that cannot go stays where it is, and says why.
 pub fn Trash.put(t: Trash, folder: host.Folder, name: str, path: str, file: host.Identity) -> Trashed
-    needs { Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } fails { Stays }
+    needs { host.FolderCalls, host.Bins, Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } fails { Stays }
 {
     match t {
-        .Finder => fail Stays.For(NO_TRASH),
-        .RecycleBin => fail Stays.For(NO_TRASH),
+        .Finder => return finder(folder, name, file)?,
+        .RecycleBin => recycle_bin(folder, name, file)?,
         .Freedesktop { home } => {
             let found = freedesktop(home, folder, path)?
             let (trash, from) = move found
@@ -75,7 +76,7 @@ pub fn Trash.put(t: Trash, folder: host.Folder, name: str, path: str, file: host
 
 /// Checks that a move took the file `file` to `to` in `into`, and puts anything else back at `name` in `folder`,
 /// where it was. Answers why it stays, and whether it went back.
-fn check_moved(into: host.Folder, to: str, folder: host.Folder, name: str, file: host.Identity) -> Option<(str, bool)> needs { std.os.Libc, Disk } {
+fn check_moved(into: host.Folder, to: str, folder: host.Folder, name: str, file: host.Identity) -> Option<(str, bool)> needs { host.FolderCalls, std.os.Libc, Disk } {
     let entry: Option<host.Entry> = try into.entry(to)
     if entry is .Some(e) && e.identity == file { return .None }
     let back: Option<()> = try Disk.move_new(into, to, folder, name)
@@ -86,7 +87,7 @@ fn check_moved(into: host.Folder, to: str, folder: host.Folder, name: str, file:
 
 /// What became of the file `file` at `name` in `folder` once the Trash said it took it to `at`, if it said where.
 /// It is the file, or it goes back where it was. A Trash torrential cannot look in took it unchecked.
-fn in_trash(at: Option<str>, folder: host.Folder, name: str, file: host.Identity) -> Trashed needs { std.os.Libc, Disk } fails { Stays } {
+fn in_trash(at: Option<str>, folder: host.Folder, name: str, file: host.Identity) -> Trashed needs { host.FolderCalls, std.os.Libc, Disk } fails { Stays } {
     let at = match at { .Some(at) => at.clone(), .None => return .Unchecked }
     let to = match daemon.files.name(at) { .Some(to) => to, .None => return .Unchecked }
     let trash = match (try host.Folder.open_nofollow(daemon.files.parent(at) ?? "")) { .Ok(f) => move f, .Err(_) => return .Unchecked }
@@ -96,7 +97,40 @@ fn in_trash(at: Option<str>, folder: host.Folder, name: str, file: host.Identity
     match check_moved(trash, to, folder, name, file) { .Some(kept) => fail Stays.For(kept.0.clone()), .None => .Moved }
 }
 
-fn on_disk(path: str, device: u64) -> bool needs { std.os.Libc } {
+/// Moves `name` in `folder` to the Finder Trash.
+fn finder(folder: host.Folder, name: str, file: host.Identity) -> Trashed needs { host.Held, host.Bins, Disk } fails { Stays } {
+    // Where the folder checked is now, so what goes is the file found there.
+    let place = match (try folder.path()) { .Ok(place) => place, .Err(e) => fail not_trashed(daemon.files.why(e)) }
+    match host.finder_trash(daemon.files.join(place, name)) {
+        .Taken(at) => in_trash(at, folder, name, file)?,
+        .NoTrash | .Busy => fail Stays.For(NO_TRASH),
+        .Failed(why) => fail not_trashed(why),
+    }
+}
+
+/// Moves `name` in `folder` to the Recycle Bin, while it is the file `file`.
+fn recycle_bin(folder: host.Folder, name: str, file: host.Identity) needs { host.Held, host.Bins } fails { Stays } {
+    match (try folder.entry(name)) {
+        .Ok(entry) => if entry.identity != file { fail Stays.For(REPLACED) },
+        .Err(e) => fail not_recycled(daemon.files.why(e)),
+    }
+    let place = match (try folder.path()) { .Ok(place) => place, .Err(e) => fail not_recycled(daemon.files.why(e)) }
+    match host.recycle(daemon.files.join(place, name)) {
+        .Taken(_) => {}
+        .NoTrash => fail Stays.For(NO_TRASH),
+        .Busy => fail Stays.Busy(BUSY),
+        .Failed(why) => fail not_recycled(why),
+    }
+    match (try folder.entry(name)) {
+        .Ok(_) => fail not_recycled("it is still there"),
+        .Err(e) => if e.kind != std.sys.IoKind.NotFound { fail not_recycled("it is still there") },
+    }
+}
+
+fn not_trashed(why: str) -> Stays { .For("it could not go to the Trash: $why") }
+fn not_recycled(why: str) -> Stays { .For("it could not go to the Recycle Bin: $why") }
+
+fn on_disk(path: str, device: u64) -> bool needs { host.Held } {
     let found: Option<host.Identity> = try host.identity(path)
     match found { .Some(id) => id.device == device, .None => false }
 }
@@ -111,7 +145,7 @@ fn upwards(path: str) -> Vec<str> {
 
 /// The freedesktop trash for a file in `folder` at `path`, and the path to note it came from: `home` when it is on
 /// the same disk, and otherwise the trash at the top of the file's disk, which notes the path from that top folder.
-fn freedesktop(home: str, folder: host.Folder, path: str) -> (host.Folder, str) needs { std.os.Libc, std.sys.Fs, host.Calls } fails { Stays } {
+fn freedesktop(home: str, folder: host.Folder, path: str) -> (host.Folder, str) needs { host.FolderCalls, std.os.Libc, std.sys.Fs, host.Calls } fails { Stays } {
     let id: Option<host.Identity> = try folder.identity()
     let device = match id { .Some(id) => id.device, .None => fail Stays.For(NO_TRASH) }
     for up in upwards(home) {
@@ -143,13 +177,13 @@ fn freedesktop(home: str, folder: host.Folder, path: str) -> (host.Folder, str) 
 }
 
 /// The person's trash folder in `top`, the top folder of a disk.
-fn on_that_disk(top: host.Folder) -> host.Folder needs { std.os.Libc, host.Calls } fails { Stays } {
+fn on_that_disk(top: host.Folder) -> host.Folder needs { host.FolderCalls, std.os.Libc, host.Calls } fails { Stays } {
     // An administrator's shared .Trash is used only when it is a real folder with the sticky bit.
     let shared: Option<host.Folder> = try shared_trash(top)
     match move shared { .Some(made) => move made, .None => made_folder(top, ".Trash-${host.uid()}")? }
 }
 
-fn shared_trash(top: host.Folder) -> host.Folder needs { std.os.Libc, host.Calls } fails { Stays, std.sys.IoError } {
+fn shared_trash(top: host.Folder) -> host.Folder needs { host.FolderCalls, std.os.Libc, host.Calls } fails { Stays, std.sys.IoError } {
     let shared = top.open_in(".Trash")?
     defer host.Folder.close(move shared)
     if shared.owner()?.1 & 0o1000 == 0 { fail Stays.For(NO_TRASH) }
@@ -158,7 +192,7 @@ fn shared_trash(top: host.Folder) -> host.Folder needs { std.os.Libc, host.Calls
 
 /// Moves `name` in `folder` into the freedesktop trash `trash`, noting that it came from `from`, and puts it back
 /// when it was not the file `file`.
-fn put_in(trash: host.Folder, folder: host.Folder, name: str, from: str, file: host.Identity) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, Disk } fails { Stays } {
+fn put_in(trash: host.Folder, folder: host.Folder, name: str, from: str, file: host.Identity) needs { host.FolderCalls, std.os.Libc, std.sys.Clock, std.sys.Fs, Disk } fails { Stays } {
     // Every move is one step that never replaces what is there. There is no move in two steps, as a second name and then
     // the first removed, since it would remove for good a file saved at `name` in between.
     let files = made_folder(trash, "files")?
@@ -203,20 +237,21 @@ fn noted_move(move fd: std.os.Fd, note: str, folder: host.Folder, name: str, fil
 }
 
 fn stays(e: std.sys.IoError) -> Stays {
+    if host.is_locked(e) { return .Busy(BUSY) }
     match e.kind {
         .Other { code: 18 } => .For(NO_TRASH),
         .Invalid => .For(NO_SAFE_MOVE),
-        _ => .For("it could not go to the Trash: ${daemon.files.why(e)}"),
+        _ => not_trashed(daemon.files.why(e)),
     }
 }
 
 /// Opens the folder at `path`, never through a link at its last part.
-fn opened(path: str) -> host.Folder needs { std.os.Libc } fails { Stays } {
+fn opened(path: str) -> host.Folder needs { host.Held } fails { Stays } {
     match (try host.Folder.open_nofollow(path)) { .Ok(f) => move f, .Err(_) => fail Stays.For(NO_TRASH) }
 }
 
 /// Opens the folder `name` in `dir`, making it, for the person alone, when it is not there.
-fn made_folder(dir: host.Folder, name: str) -> host.Folder needs { std.os.Libc } fails { Stays } {
+fn made_folder(dir: host.Folder, name: str) -> host.Folder needs { host.Held } fails { Stays } {
     match (try dir.make(name, 0o700)) { .Ok(_) => {}, .Err(e) => if e.kind != std.sys.IoKind.Exists { fail Stays.For(NO_TRASH) } }
     match (try dir.open_in(name)) { .Ok(f) => move f, .Err(_) => fail Stays.For(NO_TRASH) }
 }

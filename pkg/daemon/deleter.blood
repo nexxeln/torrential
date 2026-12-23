@@ -96,7 +96,7 @@ pub linear struct Deleter {
 }
 
 /// Opens the plays folder at `path`, making it if it is not there. A link is refused.
-fn Root.open(path: str) -> Root needs { std.os.Libc, std.sys.Fs } fails { Refused } {
+fn Root.open(path: str) -> Root needs { host.FolderCalls, std.os.Libc, std.sys.Fs } fails { Refused } {
     match (try daemon.files.make_folders(path, 0o777)) { .Ok(_) => {}, .Err(e) => fail unusable(path, daemon.files.why(e)) }
     let folder = match (try host.Folder.open_nofollow(path)) {
         .Ok(f) => move f,
@@ -111,12 +111,12 @@ fn Root.open(path: str) -> Root needs { std.os.Libc, std.sys.Fs } fails { Refuse
 fn unusable(path: str, why: str) -> Refused { Refused { why: "torrential cannot use the plays folder $path: $why" } }
 
 /// Fails once the path no longer names the folder opened.
-fn Root.intact(r: Root) needs { std.os.Libc } fails { Refused } {
+fn Root.intact(r: Root) needs { host.Held } fails { Refused } {
     let now: Option<host.Identity> = try identity_nofollow(r.path)
     if now != Option.Some(r.identity) { fail Refused { why: MOVED } }
 }
 
-fn identity_nofollow(path: str) -> host.Identity needs { std.os.Libc } fails { std.sys.IoError } {
+fn identity_nofollow(path: str) -> host.Identity needs { host.Held } fails { std.sys.IoError } {
     let folder = host.Folder.open_nofollow(path)?
     defer host.Folder.close(move folder)
     folder.identity()?
@@ -131,7 +131,7 @@ fn Root.name(r: Root, dir: str) -> Option<PlayName> {
 /// Opens the plays folder at `plays` and picks up the deletions a stop cut short. When the folder there is not the one
 /// the engine used before, the plays it had stay where they are, stopped, as downloads in a folder the person chose.
 /// When it cannot be used, its plays stop and say why.
-pub fn Deleter.open(plays: str, trash: Trash, mut store: Store) -> Deleter needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { core.Error } {
+pub fn Deleter.open(plays: str, trash: Trash, mut store: Store) -> Deleter needs { host.FolderCalls, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { core.Error } {
     let root: Result<Root, str> = match (try Root.open(plays)) { .Ok(r) => .Ok(move r), .Err(e) => .Err(e.why.clone()) }
     let d = Deleter { plays: move root, trash: trash.clone(), pending: [] }
     match (try d.pick_up(plays, mut store)) { .Ok(_) => move d, .Err(e) => { d.close(); fail e } }
@@ -161,13 +161,13 @@ fn Deleter.pick_up(mut d: Deleter, plays: str, mut store: Store) needs { std.sys
     }
 }
 
-pub fn Deleter.close(move d: Deleter) needs { std.os.Libc } {
+pub fn Deleter.close(move d: Deleter) needs { host.Held } {
     let Deleter { plays, .. } = move d
     match move plays { .Ok(root) => { let Root { folder, .. } = move root; host.Folder.close(move folder) }, .Err(_) => {} }
 }
 
 /// Whether plays may be deleted now, or why not.
-pub fn Deleter.refusal(d: Deleter) -> Option<str> needs { std.os.Libc } {
+pub fn Deleter.refusal(d: Deleter) -> Option<str> needs { host.Held } {
     match d.plays {
         .Err(why) => .Some(why.clone()),
         .Ok(root) => match (try root.intact()) { .Ok(_) => .None, .Err(e) => .Some(e.why.clone()) },
@@ -175,7 +175,7 @@ pub fn Deleter.refusal(d: Deleter) -> Option<str> needs { std.os.Libc } {
 }
 
 /// Makes a new, empty folder for a play of `id`, and answers where it is and which it is.
-pub fn Deleter.make_play(d: Deleter, id: core.TorrentId) -> (str, host.Identity) needs { std.os.Libc } fails { core.Error } {
+pub fn Deleter.make_play(d: Deleter, id: core.TorrentId) -> (str, host.Identity) needs { host.Held } fails { core.Error } {
     match d.plays {
         .Err(why) => fail no_play(why),
         .Ok(root) => {
@@ -204,14 +204,14 @@ fn no_play(why: str) -> core.Error { core.Error.new(.StorageError, "no play can 
 
 fn unmade(path: str, e: std.sys.IoError) -> core.Error { core.Error.new(.StorageError, "cannot make a folder in $path: ${daemon.files.why(e)}") }
 
-fn identity_in(folder: host.Folder, name: str) -> host.Identity needs { std.os.Libc } fails { std.sys.IoError } {
+fn identity_in(folder: host.Folder, name: str) -> host.Identity needs { host.Held } fails { std.sys.IoError } {
     let made = folder.open_in(name)?
     defer host.Folder.close(move made)
     made.identity()?
 }
 
 /// Removes the folder made for a play that did not start. Nothing is in it.
-pub fn Deleter.unmake_play(d: Deleter, dir: str) needs { std.os.Libc } {
+pub fn Deleter.unmake_play(d: Deleter, dir: str) needs { host.Held } {
     if d.plays is .Ok(root) {
         if root.name(dir) is .Some(name) { let _: Option<()> = try root.folder.remove_folder(name.text()) }
     }
@@ -267,7 +267,7 @@ pub fn Deleter.play_bytes(d: Deleter) -> u64 {
 /// known. What fails is tried again at the next run. Answers what each deletion run for the first time did, for the `rm`
 /// that asked for it.
 pub fn Deleter.run(mut d: Deleter, draining: std.BTreeSet<core.TorrentId>, in_use: Result<InUse, str>, mut store: Store, mut reach: Reach) -> Vec<(core.TorrentId, Report)>
-    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { host.FolderCalls, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     let reports: Vec<(core.TorrentId, Report)> = []
     let all: Vec<Pending> = []
@@ -311,7 +311,7 @@ fn again(move report: Report) -> Outcome { .Again { report, files: [] } }
 
 fn only_kept(dir: str, why: str) -> Report { Report { kept: [(dir.clone(), why.clone())] } }
 
-fn Deleter.step(d: Deleter, mut what: What, in_use: Result<InUse, str>, mut reach: Reach) -> Outcome needs { std.os.Libc, std.sys.Clock } {
+fn Deleter.step(d: Deleter, mut what: What, in_use: Result<InUse, str>, mut reach: Reach) -> Outcome needs { host.FolderCalls, std.os.Libc, std.sys.Clock } {
     match what {
         .Play { name: .None, dir, .. } => .Refused(only_kept(dir, "it is not a folder directly in the plays folder")),
         .Play { key, name: .Some(name), dir, folder, bytes } => {
@@ -331,11 +331,11 @@ fn Deleter.step(d: Deleter, mut what: What, in_use: Result<InUse, str>, mut reac
 }
 
 /// Deletes the play's folder `name`, and answers what it still takes up.
-fn Deleter.delete_play(d: Deleter, name: PlayName, dir: str, made: host.Identity, bytes: u64, in_use: Result<InUse, str>) -> (Outcome, u64) needs { std.os.Libc } {
+fn Deleter.delete_play(d: Deleter, name: PlayName, dir: str, made: host.Identity, bytes: u64, in_use: Result<InUse, str>) -> (Outcome, u64) needs { host.Held } {
     match d.plays { .Ok(root) => root.delete_play(name, dir, made, bytes, in_use), .Err(why) => (again(only_kept(dir, why)), bytes) }
 }
 
-fn Root.delete_play(root: Root, name: PlayName, dir: str, made: host.Identity, bytes: u64, in_use: Result<InUse, str>) -> (Outcome, u64) needs { std.os.Libc } {
+fn Root.delete_play(root: Root, name: PlayName, dir: str, made: host.Identity, bytes: u64, in_use: Result<InUse, str>) -> (Outcome, u64) needs { host.Held } {
     match (try root.intact()) { .Ok(_) => {}, .Err(e) => return (again(only_kept(dir, e.why)), bytes) }
     let known = match in_use { .Ok(known) => known, .Err(why) => return (again(only_kept(dir, why)), bytes) }
     let folder = match (try root.folder.open_in(name.text())) {
@@ -364,7 +364,7 @@ fn Root.delete_play(root: Root, name: PlayName, dir: str, made: host.Identity, b
 
 /// Moves to the Trash each of `files` in `dir` that is still the file it was when the person asked to delete it, and that
 /// no other download uses. Those another program has open are tried again.
-fn discard(trash: Trash, dir: str, files: Vec<Pinned>, in_use: Result<InUse, str>) -> Outcome needs { Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
+fn discard(trash: Trash, dir: str, files: Vec<Pinned>, in_use: Result<InUse, str>) -> Outcome needs { host.Bins, host.FolderCalls, Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
     let known = match in_use {
         .Ok(known) => known,
         .Err(why) => return .Again { report: Report { kept: [(daemon.files.join(dir, f.path), why.clone()) for f in files] }, files: files.clone() },
@@ -397,7 +397,7 @@ fn discard(trash: Trash, dir: str, files: Vec<Pinned>, in_use: Result<InUse, str
 }
 
 /// Moves one file to the Trash. None when it is gone already.
-fn discard_one(trash: Trash, folder: host.Folder, file: str, path: str, pin: Pin, known: InUse) -> Option<Trashed> needs { Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } fails { Stays } {
+fn discard_one(trash: Trash, folder: host.Folder, file: str, path: str, pin: Pin, known: InUse) -> Option<Trashed> needs { host.Bins, host.FolderCalls, Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } fails { Stays } {
     let last = daemon.files.name(file) ?? ""
     let parent = match (try open_parent(folder, file)) {
         .Ok(found) => match move found { .Some(parent) => move parent, .None => return .None },
@@ -417,7 +417,7 @@ fn discard_one(trash: Trash, folder: host.Folder, file: str, path: str, pin: Pin
 }
 
 /// Each of `files` in `dir` as it is now, or why it stays. Files not there are left out.
-fn pinned(dir: str, files: Vec<str>) -> Vec<Pinned> needs { Disk, std.os.Libc } {
+fn pinned(dir: str, files: Vec<str>) -> Vec<Pinned> needs { host.FolderCalls, Disk, std.os.Libc } {
     let folder = match (try Disk.open_folder(dir)) {
         .Ok(f) => move f,
         .Err(e) => {
@@ -437,7 +437,7 @@ fn pinned(dir: str, files: Vec<str>) -> Vec<Pinned> needs { Disk, std.os.Libc } 
     out
 }
 
-fn pin_of(folder: host.Folder, file: str) -> Option<Pin> needs { std.os.Libc } fails { Refused } {
+fn pin_of(folder: host.Folder, file: str) -> Option<Pin> needs { host.Held } fails { Refused } {
     let parent = match move open_parent(folder, file)? { .Some(parent) => move parent, .None => return .None }
     defer host.Folder.close(move parent)
     let entry = match (try parent.entry(daemon.files.name(file) ?? "")) {
@@ -462,7 +462,7 @@ fn Left.count(mut l: Left, bytes: Option<u64>) { l.bytes = match l.bytes { .Some
 
 /// Deletes everything in `folder` on the disk `device` without following a link, and keeps the files `keep` names. It never
 /// goes into another disk mounted inside.
-fn empty(folder: host.Folder, keep: std.Set<host.Identity>, device: u64) -> Left needs { std.os.Libc } {
+fn empty(folder: host.Folder, keep: std.Set<host.Identity>, device: u64) -> Left needs { host.Held } {
     let left = Left { bytes: .Some(0), why: .None }
     let names = match (try folder.names()) { .Ok(names) => names, .Err(_) => { left.unmeasured("it cannot be read"); return left } }
     for name in names {
@@ -489,8 +489,10 @@ fn empty(folder: host.Folder, keep: std.Set<host.Identity>, device: u64) -> Left
             left.count(.Some(entry.bytes))
             left.fail_for("another download uses a file in it")
         } else {
-            let gone: Option<()> = try folder.remove_file(name)
-            if gone.is_none() { left.count(.Some(entry.bytes)); left.fail_for("a file in it could not be deleted") }
+            if (try folder.remove_file(name)) is .Err(e) {
+                left.count(.Some(entry.bytes))
+                left.fail_for(if host.is_locked(e) { "another program has a file in it open" } else { "a file in it could not be deleted" })
+            }
         }
     }
     left
@@ -500,7 +502,7 @@ const LEAVES: str = "its path leaves the download's folder"
 
 /// Opens the folder that holds `inside` below `folder`, going down one folder at a time without following a link. None when
 /// a folder on the way is missing.
-fn open_parent(folder: host.Folder, inside: str) -> Option<host.Folder> needs { std.os.Libc } fails { Refused } {
+fn open_parent(folder: host.Folder, inside: str) -> Option<host.Folder> needs { host.Held } fails { Refused } {
     let parts: Vec<str> = []
     let first = true
     for part in core.text.split(inside, "/") {
@@ -523,7 +525,7 @@ fn open_parent(folder: host.Folder, inside: str) -> Option<host.Folder> needs { 
 }
 
 /// Removes the folders on the way to `inside` below `folder` that are left empty, deepest first.
-fn prune(folder: host.Folder, inside: str) needs { std.os.Libc } {
+fn prune(folder: host.Folder, inside: str) needs { host.Held } {
     let at = daemon.files.parent(inside) ?? ""
     while at != "" {
         let name = match daemon.files.name(at) { .Some(name) => name, .None => return }
@@ -534,7 +536,7 @@ fn prune(folder: host.Folder, inside: str) needs { std.os.Libc } {
 }
 
 /// Removes the empty folder `name` at `path` below `folder`, never through a link. Answers whether it was there.
-fn removed_in(folder: host.Folder, path: str, name: str) -> bool needs { std.os.Libc } fails { Refused, std.sys.IoError } {
+fn removed_in(folder: host.Folder, path: str, name: str) -> bool needs { host.Held } fails { Refused, std.sys.IoError } {
     let parent = match move open_parent(folder, path)? { .Some(parent) => move parent, .None => return false }
     defer host.Folder.close(move parent)
     parent.remove_folder(name)?

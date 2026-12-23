@@ -14,7 +14,7 @@ fn trashed(trash: Trash, dir: str, name: str, file: host.Identity) -> Result<Tra
     try trash.put(folder, name, "$dir/$name", file)
 }
 
-fn with_folder(body: |str| -> () from { body } fails E) needs { std.sys.Fs, std.sys.Env, host.Calls } fails { E, std.sys.IoError } {
+fn with_folder(body: |str| -> () from { body } fails E) needs { host.FolderCalls, std.sys.Fs, std.sys.Env, host.Calls } fails { E, std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("trash")?
     defer { let _ = try tmp.close() }
     body(host.real_path(tmp.path()) ?? "")?

@@ -67,7 +67,7 @@ pub layer Disk.Real(plain_names: bool, trash_pause: u64, roomy: bool): Disk need
 }
 
 /// Linux says a disk has no such step with an invalid argument, and other systems in other words.
-fn move_in_one_step(from: host.Folder, name: str, into: host.Folder, to: str) needs { host.FolderCalls } fails { std.sys.IoError } {
+fn move_in_one_step(from: host.Folder, name: str, into: host.Folder, to: str) needs { std.os.Libc, host.FolderCalls } fails { std.sys.IoError } {
     try { from.rename_new(name, into, to)? } catch {
         std.sys.IoError { kind: .Other { code }, path } => {
             let none = if std.os.linux() { code == 38 || code == 95 } else { code == 45 || code == 78 || code == 102 }
@@ -77,7 +77,7 @@ fn move_in_one_step(from: host.Folder, name: str, into: host.Folder, to: str) ne
     }
 }
 
-fn real_space(path: str) -> Space needs { host.Calls, std.os.Libc } fails { std.sys.IoError } {
+fn real_space(path: str) -> Space needs { host.FolderCalls, host.Calls, std.os.Libc } fails { std.sys.IoError } {
     let at = path.clone()
     loop {
         let found: Option<host.Identity> = try host.identity(at)

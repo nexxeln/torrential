@@ -46,7 +46,7 @@ fn keep(mut kept: Vec<Heard>, heard: Heard) {
 /// Searches for media renderers from `sources`, this machine's addresses on the home network. The answers are one
 /// for each description, in the order they came.
 pub fn search(find: Find, sources: Vec<std.sys.Ipv4Addr>) -> Vec<Heard>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, host.NetworkCalls } fails { std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, host.NetworkCalls } fails { std.sys.IoError } {
     let sockets: Vec<std.os.Fd> = []
     defer { for fd in move sockets { std.sys.Net.close_quiet(move fd) } }
     let to = match find {
@@ -110,7 +110,7 @@ fn listen(sockets: Vec<std.os.Fd>, link_local: bool, until: u64) -> Vec<Vec<Hear
 
 /// A UDP socket that sends multicast out of the interface that holds `ip`, so a machine on Wi-Fi and a VPN at once
 /// still searches the home network.
-fn multicast_socket(ip: std.sys.Ipv4Addr) -> std.os.Fd needs { std.sys.Net, host.NetworkCalls } fails { std.sys.IoError } {
+fn multicast_socket(ip: std.sys.Ipv4Addr) -> std.os.Fd needs { std.os.Libc, std.sys.Net, host.NetworkCalls } fails { std.sys.IoError } {
     let fd = socket_at(ip)?
     let set: Result<(), std.sys.IoError> = try { host.multicast_from(fd, ip, TTL)? }
     if set is .Err(e) {

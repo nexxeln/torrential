@@ -46,7 +46,7 @@ test "what is done in a held folder never goes through a link" {
 }
 
 test "a folder's lineage is every folder above it, and skips parts not made yet" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FolderCalls, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("lineage")?
         defer dir.close()?
         let root = dir.path().clone()

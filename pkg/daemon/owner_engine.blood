@@ -251,7 +251,7 @@ fn Owner.torrent_of(mut o: Owner, id: core.TorrentId) -> Vec<u8> needs { std.sys
     match o.store.metainfo(id)? { .Some(bytes) => bytes, .None => fail core.Error.new(.StateCorrupt, "the stored file list of ${id.hex()} is gone") }
 }
 
-fn Owner.engine_event(mut o: Owner, event: EngineEvent) needs { Owning } {
+fn Owner.engine_event(mut o: Owner, event: EngineEvent) needs { host.FolderCalls, Owning } {
     match event {
         .Metadata { id, metainfo } => {
             if o.probes.remove(id) {
@@ -631,7 +631,7 @@ fn Owner.check_claims(o: Owner, id: core.TorrentId, m: Metainfo, dir: str, wante
     }
 }
 
-fn Owner.tick(mut o: Owner) needs { Owning } {
+fn Owner.tick(mut o: Owner) needs { host.FolderCalls, Owning } {
     let now = std.sys.Clock.now()
     o.reached_folders(now)
     o.expire_metadata(now)

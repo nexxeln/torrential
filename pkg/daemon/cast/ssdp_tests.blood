@@ -48,7 +48,7 @@ test "answers count only from devices that can be on the home network" {
 }
 
 test "a search asks twice, listens three seconds, and hears one address on the network" {
-    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls } {
         let lan = daemon.names.Names.read().lan
         if lan.is_empty() { return }
         let here = lan[0]

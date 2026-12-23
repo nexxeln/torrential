@@ -26,16 +26,33 @@ pub struct Entry {
     pub len: u64
 }
 
-pub linear struct Folder { priv fd: std.os.DirFd }
+/// On Windows `held` is a handle that refuses to let the folder be moved or deleted while it is open, so its path stays
+/// true. Elsewhere it is 0.
+pub linear struct Folder { priv fd: std.os.DirFd, priv held: u64 }
 
 /// The calls on folders that Blood's own do not cover.
-shareable extern service FolderCalls {
+pub shareable extern service FolderCalls {
+    // Blood's own two are calls of another kind on Windows, which keep a layer that reaches them from being provided
+    // anywhere but in `main`.
+    @target(os = "linux", os = "macos") fn openat(dir: i32, @ptr name: [u8], flags: i32) -> i32 fails { std.os.Errno } = "openat";
+    @target(os = "linux", os = "macos") fn fstatat(dir: i32, @ptr path: [u8], mut out: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
     @target(os = "linux") fn syscall(nr: i64, ...from: i64, @ptr name: [u8], into: i64, @ptr to: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall";
     @target(os = "macos") fn renameatx_np(from: i32, @ptr name: [u8], into: i32, @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np";
+    @target(os = "macos") fn fcntl(fd: i32, command: i32, ...@ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "fcntl";
+    @target(os = "windows") fn CreateFileW(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    @target(os = "windows") fn CloseHandle(handle: u64) -> i32 = "CloseHandle";
+    @target(os = "windows") fn GetLastError() -> u32 = "GetLastError";
+    @target(os = "windows") fn GetFileInformationByHandle(handle: u64, @ptr mut out: [u32]) -> i32 = "GetFileInformationByHandle";
+    @target(os = "windows") fn GetFinalPathNameByHandleW(handle: u64, @ptr mut out: [u16], len: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
+    @target(os = "windows") fn GetFullPathNameW(@ptr path: [u16], len: u32, @ptr mut out: [u16], name: u64) -> u32 = "GetFullPathNameW";
+    @target(os = "windows") fn MoveFileExW(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
 }
 
+/// What a program that holds folders needs.
+pub bundle Held = { std.os.Libc, FolderCalls }
+
 /// What a program that works on the disk provides at its root, beside `std.os.Libc`.
-pub bundle Disk = { Calls, FolderCalls }
+pub bundle Disk = { Calls, FolderCalls, Bins }
 
 fn identity_of(st: std.sys.CStat) -> Identity {
     Identity { device: st.words[0].to_u64() & std.sys.stat_layout().dev_mask, inode: std.sys.stat_ino(st) }
@@ -56,36 +73,75 @@ fn entry_of(st: std.sys.CStat) -> Entry {
 }
 
 /// Opens the folder at `path`, following any link on the way, as for a folder the person named.
-pub fn Folder.open(path: str) -> Folder needs { std.os.Libc } fails { std.sys.IoError } {
-    try { Folder { fd: std.os.DirFd.open_dir(path)? } } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+pub fn Folder.open(path: str) -> Folder needs { Held } fails { std.sys.IoError } {
+    opened(path, true)?
 }
 
 /// Opens the folder at `path`, refusing it when its last part is a link.
-pub fn Folder.open_nofollow(path: str) -> Folder needs { std.os.Libc } fails { std.sys.IoError } {
-    try { Folder { fd: std.os.DirFd.open_dir_nofollow(path)? } } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+pub fn Folder.open_nofollow(path: str) -> Folder needs { Held } fails { std.sys.IoError } {
+    opened(path, false)?
+}
+
+fn opened(path: str, follow: bool) -> Folder needs { Held } fails { std.sys.IoError } {
+    let held: u64 = if std.os.target() is .Windows { hold(path, follow)? } else { 0 }
+    errdefer close_handle(held)
+    try { Folder { fd: if follow { std.os.DirFd.open_dir(path)? } else { std.os.DirFd.open_dir_nofollow(path)? }, held } } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
 }
 
 /// Opens the folder `name` in this one, never through a link.
-pub fn Folder.open_in(f: Folder, name: [u8]) -> Folder needs { std.os.Libc } fails { std.sys.IoError } {
-    try { Folder { fd: f.fd.open_dir_at_nofollow_bytes(name)? } } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+pub fn Folder.open_in(f: Folder, name: [u8]) -> Folder needs { Held } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { opened(f.at(name)?, false)? } else {
+        try { Folder { fd: f.fd.open_dir_at_nofollow_bytes(name)?, held: 0 } } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
 }
 
 /// The same folder, held a second time.
-pub fn Folder.again(f: Folder) -> Folder needs { std.os.Libc } fails { std.sys.IoError } {
-    try { Folder { fd: f.fd.open_dir_at(".")? } } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+pub fn Folder.again(f: Folder) -> Folder needs { Held } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { opened(f.path()?, false)? } else {
+        try { Folder { fd: f.fd.open_dir_at(".")?, held: 0 } } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
 }
 
-pub fn Folder.close(move f: Folder) needs { std.os.Libc } {
-    let Folder { fd } = move f
+pub fn Folder.close(move f: Folder) needs { Held } {
+    let Folder { fd, held } = move f
     std.os.DirFd.close_quiet(move fd)
+    if std.os.target() is .Windows { close_handle(held) }
 }
 
-pub fn Folder.identity(f: Folder) -> Identity needs { std.os.Libc } fails { std.sys.IoError } {
-    try { identity_of(f.fd.borrow().fstat()?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+/// Where the folder is now, on Windows as a `\\?\` path. Linux does not say.
+pub fn Folder.path(f: Folder) -> str needs { Held } fails { std.sys.IoError } {
+    match std.os.target() {
+        .Windows => path_of(f.held)?,
+        .MacOs => {
+            // The longest path the system writes there.
+            let out: [u8; 1024] = [0; 1024]
+            // 50 is F_GETPATH.
+            try { let _ = FolderCalls.fcntl(f.fd.raw_fd(), 50, mut out)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+            let end: u64 = 0
+            while end < 1024 && out[end] != 0 { end += 1 }
+            std.text.from_utf8_lossy(out[0..end])
+        },
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+/// The path of `name` in this folder on Windows, where nothing can move the folder while it is held.
+fn Folder.at(f: Folder, name: [u8]) -> str needs { Held } fails { std.sys.IoError } {
+    match (try std.text.from_utf8_slice(name)) { .Ok(name) => {
+            // Only the root of a disk ends in a backslash.
+            let path = path_of(f.held)?
+            if path.ends_with("\\") { "$path$name" } else { "$path\\$name" }
+        }, .Err(_) => fail std.sys.io(.Invalid, "") }
+}
+
+pub fn Folder.identity(f: Folder) -> Identity needs { Held } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { entry_of_handle(f.held)?.identity } else {
+        try { identity_of(f.fd.borrow().fstat()?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
 }
 
 /// The user this folder belongs to, and its permission bits.
-pub fn Folder.owner(f: Folder) -> (u32, u32) needs { std.os.Libc } fails { std.sys.IoError } {
+pub fn Folder.owner(f: Folder) -> (u32, u32) needs { Held } fails { std.sys.IoError } {
     try {
         let st = f.fd.borrow().fstat()?
         (std.sys.stat_uid(st), std.sys.stat_mode(st).to_u32() & 0xFFF)
@@ -93,12 +149,14 @@ pub fn Folder.owner(f: Folder) -> (u32, u32) needs { std.os.Libc } fails { std.s
 }
 
 /// `name` in this folder, without following a link.
-pub fn Folder.entry(f: Folder, name: [u8]) -> Entry needs { std.os.Libc } fails { std.sys.IoError } {
-    try { entry_of(f.fd.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+pub fn Folder.entry(f: Folder, name: [u8]) -> Entry needs { Held } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { windows_entry(f.at(name)?, false)? } else {
+        try { entry_of(f.fd.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
 }
 
 /// The names in this folder as the disk has them, which are not always text.
-pub fn Folder.names(f: Folder) -> Vec<Vec<u8>> needs { std.os.Libc } fails { std.sys.IoError } {
+pub fn Folder.names(f: Folder) -> Vec<Vec<u8>> needs { Held } fails { std.sys.IoError } {
     let again = f.again()?
     defer Folder.close(move again)
     let out: Vec<Vec<u8>> = []
@@ -114,44 +172,51 @@ pub fn Folder.names(f: Folder) -> Vec<Vec<u8>> needs { std.os.Libc } fails { std
 }
 
 /// Makes the folder `name` with the permission bits `mode`.
-pub fn Folder.make(f: Folder, name: [u8], mode: u32) needs { std.os.Libc } fails { std.sys.IoError } {
+pub fn Folder.make(f: Folder, name: [u8], mode: u32) needs { Held } fails { std.sys.IoError } {
     try { f.fd.mkdir_at_bytes(name, mode)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
 }
 
 /// Makes the file `name`, readable by the person alone, failing when the name is taken.
-pub fn Folder.create_new(f: Folder, name: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+pub fn Folder.create_new(f: Folder, name: [u8]) -> std.os.Fd needs { Held } fails { std.sys.IoError } {
     let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
     try { f.fd.open_at_bytes(name, flags, 0o600)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
 }
 
 /// Removes the file or link `name`.
-pub fn Folder.remove_file(f: Folder, name: [u8]) needs { std.os.Libc } fails { std.sys.IoError } {
-    try { f.fd.unlink_at_bytes(name, 0)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+pub fn Folder.remove_file(f: Folder, name: [u8]) needs { Held } fails { std.sys.IoError } {
+    try { f.fd.unlink_at_bytes(name, 0)? } catch {
+        std.os.Errno { code } => {
+            if std.os.target() is .Windows && in_use(f.at(name)?) { fail std.sys.io_of(std.os.EBUSY, "") }
+            fail std.sys.io_of(code, "")
+        },
+    }
 }
 
 /// Removes the folder `name` when it is empty.
-pub fn Folder.remove_folder(f: Folder, name: [u8]) needs { std.os.Libc } fails { std.sys.IoError } {
+pub fn Folder.remove_folder(f: Folder, name: [u8]) needs { Held } fails { std.sys.IoError } {
     try { f.fd.unlink_at_bytes(name, std.os.AT_REMOVEDIR)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
 }
 
 /// Moves `name` to `to` in `into` in one step that never replaces what is there. It fails with `Exists`
 /// when `to` is taken.
-pub fn Folder.rename_new(f: Folder, name: [u8], into: Folder, to: [u8]) needs { FolderCalls } fails { std.sys.IoError } {
-    try {
-        let from = terminated(name)?
-        let dest = terminated(to)?
-        if std.os.linux() {
-            let nr: i64 = match std.os.host_cpu() { .Aarch64 => 276, .X86_64 => 316 }
-            let _ = FolderCalls.syscall(nr, f.fd.raw_fd().to_i64(), from, into.fd.raw_fd().to_i64(), dest, 1)?
-        } else {
-            let _ = FolderCalls.renameatx_np(f.fd.raw_fd(), from, into.fd.raw_fd(), dest, 4)?
-        }
-    } catch { std.os.Errno { code } => fail std.sys.io_of(code, ""), _ => ? }
+pub fn Folder.rename_new(f: Folder, name: [u8], into: Folder, to: [u8]) needs { Held } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { windows_move(f.at(name)?, into.at(to)?)? } else {
+        try {
+            let from = terminated(name)?
+            let dest = terminated(to)?
+            if std.os.linux() {
+                let nr: i64 = match std.os.host_cpu() { .Aarch64 => 276, .X86_64 => 316 }
+                let _ = FolderCalls.syscall(nr, f.fd.raw_fd().to_i64(), from, into.fd.raw_fd().to_i64(), dest, 1)?
+            } else {
+                let _ = FolderCalls.renameatx_np(f.fd.raw_fd(), from, into.fd.raw_fd(), dest, 4)?
+            }
+        } catch { std.os.Errno { code } => fail std.sys.io_of(code, ""), _ => ? }
+    }
 }
 
 /// Whether `name` is where a file system, or a part of one, is mounted. Only Linux tells, and only Linux
 /// mounts a part of the same disk, which needs root.
-pub fn Folder.mount_root(f: Folder, name: [u8]) -> bool needs { std.os.Libc } {
+pub fn Folder.mount_root(f: Folder, name: [u8]) -> bool needs { Held } {
     if !std.os.linux() { return false }
     let path = std.bytes.Bytes.new()
     path.push_bytes(name)
@@ -164,20 +229,38 @@ pub fn Folder.mount_root(f: Folder, name: [u8]) -> bool needs { std.os.Libc } {
 }
 
 /// The identity of what `path` names, following links.
-pub fn identity(path: str) -> Identity needs { std.os.Libc } fails { std.sys.IoError } {
-    try { identity_of(std.os.stat_bytes(path)?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+pub fn identity(path: str) -> Identity needs { Held } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { windows_entry(path, true)?.identity } else {
+        let found = std.sys.CStat { words: [0; 18] }
+        try { let _ = FolderCalls.fstatat(std.os.AT_FDCWD, terminated(path)?, mut found, 0)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
+        identity_of(found)
+    }
+}
+
+/// The bytes the file at `path` takes up on disk in `entry`, which are fewer than its length while it is sparse.
+fn allocated(entry: Entry, path: str) -> Entry needs { Held } {
+    let found: Option<std.sys.CStat> = try std.os.lstat(path)
+    match found { .Some(st) => Entry { bytes: st.words[std.sys.stat_layout().blocks_at].to_u64() * 512, ..entry }, .None => entry }
 }
 
 /// What is at `path`, without following a link, or None when nothing is there.
-pub fn entry(path: str) -> Option<Entry> needs { std.os.Libc } fails { std.sys.IoError } {
+pub fn entry(path: str) -> Option<Entry> needs { Held } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        return try { .Some(allocated(windows_entry(path, false)?, path)) } catch { std.sys.IoError { kind: .NotFound, .. } => .None, _ => ? }
+    }
     try { .Some(entry_of(std.os.lstat(path)?)) } catch {
         std.os.Errno { code } => if code == std.os.ENOENT { .None } else { fail std.sys.io_of(code, path) },
     }
 }
 
 /// Whether `path` is a link.
-pub fn links(path: str) -> bool needs { std.os.Libc } {
+pub fn links(path: str) -> bool needs { Held } {
     try { std.sys.stat_mode(std.os.lstat(path)?) & 0xF000 == 0xA000 } catch { std.os.Errno { .. } => false }
+}
+
+/// Whether another program holding a file open stopped it from being moved or deleted, as Windows lets one.
+pub fn is_locked(e: std.sys.IoError) -> bool {
+    if std.os.target() is .Windows { match e.kind { .Other { code } => code == std.os.EBUSY, _ => false } } else { false }
 }
 
 /// Whether opening a folder failed because a link, or a file, has its name.
@@ -187,13 +270,15 @@ pub fn is_link(e: std.sys.IoError) -> bool {
 
 /// The identities of the folder `path` names, or of the nearest one above it that exists, and of every
 /// folder above that, as the system finds them, whatever links or names lead there.
-pub fn lineage(path: str) -> Vec<Identity> needs { std.os.Libc } fails { std.sys.IoError } {
-    let here = Folder.open(if path.starts_with("/") { "/" } else { "." })?
-    defer Folder.close(move here)
-    try { climb(mut here, path)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+pub fn lineage(path: str) -> Vec<Identity> needs { Held } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { windows_lineage(path)? } else {
+        let here = Folder.open(if path.starts_with("/") { "/" } else { "." })?
+        defer Folder.close(move here)
+        try { climb(mut here, path)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    }
 }
 
-fn climb(mut here: Folder, path: str) -> Vec<Identity> needs { std.os.Libc } fails { std.os.Errno } {
+fn climb(mut here: Folder, path: str) -> Vec<Identity> needs { Held } fails { std.os.Errno } {
     // How many parts deep `path` goes below `here` into folders not made yet.
     let unmade: u64 = 0
     for part in path.split("/") {
@@ -214,8 +299,16 @@ fn climb(mut here: Folder, path: str) -> Vec<Identity> needs { std.os.Libc } fai
 }
 
 /// Holds the folder `name` in `here` in place of `here`.
-fn step(mut here: Folder, name: str) needs { std.os.Libc } fails { std.os.Errno } {
-    let next = Folder { fd: here.fd.open_dir_at(name)? }
-    std.mem.swap(mut here, mut next)
-    Folder.close(move next)
+fn step(mut here: Folder, name: str) needs { Held } fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        let named: Vec<u8> = std.bytes.of_str(name)
+        named.push(0)
+        let raw: i32 = loop {
+            let opened: Result<i32, std.os.Errno> = try { FolderCalls.openat(here.fd.raw_fd(), named, std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC)? }
+            match opened { .Ok(raw) => break raw, .Err(e) => if e.code != std.os.EINTR { fail e } }
+        }
+        let next = Folder { fd: std.os.DirFd.from_raw(raw), held: 0 }
+        std.mem.swap(mut here, mut next)
+        Folder.close(move next)
+    }
 }

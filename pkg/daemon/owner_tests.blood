@@ -40,7 +40,7 @@ fn rig_config(root: str, s: Setting) -> OwnerConfig {
     }
 }
 
-fn own(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, root: str, setting: Setting) -> Option<Ended> needs { Owning } {
+fn own(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, root: str, setting: Setting) -> Option<Ended> needs { host.FolderCalls, Owning } {
     let ready = hub.share()
     let ended: Option<Ended> = match (try owner_at(move hub, asks, answers, root, setting)) {
         .Ok(o) => {
@@ -55,7 +55,7 @@ fn own(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: s
     ended
 }
 
-fn owner_at(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, root: str, setting: Setting) -> Owner needs { Owning } fails { core.Error } {
+fn owner_at(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, root: str, setting: Setting) -> Owner needs { host.FolderCalls, Owning } fails { core.Error } {
     let db = match (try Db.connect("$root/state.db")) {
         .Ok(db) => db,
         .Err(e) => { asks.close(); std.sync.Shared.release_with(move hub, { move h => h.close() }); fail e },
@@ -190,7 +190,7 @@ fn stopped_by(j: core.Job) -> core.Error { match j.status { .Error { error } => 
 fn plenty() -> Space { Space { device: 1, total: 1000 * GI, free: 500 * GI } }
 
 /// Runs `body` in a folder of its own, with a swarm of `rate` bytes a second.
-fn rigged(rate: u64, body: |str, daemon.fake.Swarm| -> () from { body } fails E) needs { std.sys.Fs, std.sys.Env, std.os.Libc, host.Calls } fails { E, std.sys.IoError } {
+fn rigged(rate: u64, body: |str, daemon.fake.Swarm| -> () from { body } fails E) needs { host.FolderCalls, std.sys.Fs, std.sys.Env, std.os.Libc, host.Calls } fails { E, std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("owner")?
     defer tmp.close()?
     let swarm = daemon.fake.Swarm.new(rate)

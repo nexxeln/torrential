@@ -81,7 +81,7 @@ fn persist(what: str, done: Result<(), std.sys.IoError>) needs { std.sys.Clock, 
 fn unfit(why: str) -> core.Error { core.Error.new(.DaemonUnavailable, why).hinted("remove it, or set XDG_RUNTIME_DIR") }
 
 /// Makes the runtime folder this user's alone.
-fn prepare_runtime(dir: str) needs { std.sys.Fs, std.os.Libc, host.Calls } fails { core.Error } {
+fn prepare_runtime(dir: str) needs { host.FolderCalls, std.sys.Fs, std.os.Libc, host.Calls } fails { core.Error } {
     match (try daemon.files.make_folders(dir, 0o777)) { .Ok(_) => {}, .Err(e) => if !(e.kind is .Exists) { fail unfit("cannot create $dir: ${daemon.files.why(e)}") } }
     let stat = match (try std.sys.Fs.lstat(dir)) { .Ok(s) => s, .Err(e) => fail unfit("cannot inspect $dir: ${daemon.files.why(e)}") }
     if stat.kind != std.sys.FileKind.Dir { fail unfit("$dir is not a directory") }
@@ -333,7 +333,7 @@ fn serve_first(ctx: Ctx, doors: std.sync.Channel<daemon.http.Listener>) needs { 
 
 /// Runs the owner, and says in `opened` whether it could start.
 fn owning(hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, plan: Plan, opened: std.sync.Channel<Option<core.Error>>) -> Ended
-    needs { Owning, std.tasks.Tasks } {
+    needs { host.FolderCalls, Owning, std.tasks.Tasks } {
     let made: Result<Owner, core.Error> = try {
         let db = Db.connect(plan.paths.database())?
         Owner.new(hub.share(), db, Reach.new(asks, answers, [plan.config.plays.root.clone()]), plan.config)?

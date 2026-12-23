@@ -123,7 +123,7 @@ fn Doors.move_to(mut d: Doors, reach: daemon.devices.Reach, port: u16, devices: 
 struct Arrival { fd: std.os.Fd, peer: Peer, stranger: Option<u64> = .None }
 
 /// Takes one connection from socket `v6` or the other, if one is there.
-fn Doors.take(d: Doors, v6: bool) -> Option<Arrival> needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+fn Doors.take(d: Doors, v6: bool) -> Option<Arrival> needs { host.NetworkCalls, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
     if (if v6 { d.v6.is_empty_linear() } else { d.v4.is_empty_linear() }) { return .None }
     let fd = if v6 { std.sys.Net.accept_nonblocking(d.v6[0])? } else { std.sys.Net.accept_nonblocking(d.v4[0].fd)? }
     let ends: Option<(std.sys.IpAddr, std.sys.IpAddr)> = try host.ends(fd)
@@ -217,7 +217,7 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
 }
 
 /// The next connection, and None when there is none or it cannot be taken.
-fn Doors.accepted(d: Doors, v6: bool) -> Option<Arrival> needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn Doors.accepted(d: Doors, v6: bool) -> Option<Arrival> needs { host.NetworkCalls, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let taken: Result<Option<Arrival>, std.sys.IoError> = try d.take(v6)
     match move taken {
         .Ok(arrival) => arrival,

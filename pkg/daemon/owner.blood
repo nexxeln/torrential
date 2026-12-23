@@ -111,7 +111,7 @@ fn no_ids() -> std.BTreeSet<core.TorrentId> { std.BTreeSet.new() }
 fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 /// Opens the owner of the downloads on record in `db`. It hands the parts it was given back when it cannot.
-pub fn Owner.new(move hub: std.sync.Shared<Hub>, db: Db, move reach: Reach, config: OwnerConfig) -> Owner needs { Owning } fails { core.Error } {
+pub fn Owner.new(move hub: std.sync.Shared<Hub>, db: Db, move reach: Reach, config: OwnerConfig) -> Owner needs { host.FolderCalls, Owning } fails { core.Error } {
     let o = match (try open_records(db, config)) {
         .Ok(parts) => Owner.of(move hub, move parts, move reach, config.clone()),
         .Err(e) => {
@@ -144,7 +144,7 @@ fn Owner.of(move hub: std.sync.Shared<Hub>, move records: Records, move reach: R
 linear struct Records { store: Store, shelf: Shelf, deleter: Deleter }
 
 /// The deleter is opened first, for a plays folder other than the one used before changes what the plays are.
-fn open_records(db: Db, config: OwnerConfig) -> Records needs { Owning } fails { core.Error } {
+fn open_records(db: Db, config: OwnerConfig) -> Records needs { host.FolderCalls, Owning } fails { core.Error } {
     let store = Store.open(db)?
     let shelf = match (try Shelf.open(db)) { .Ok(s) => move s, .Err(e) => { store.close(); fail e } }
     match (try Deleter.open(config.plays.root, config.trash, mut store)) {
@@ -169,7 +169,7 @@ fn Owner.load(mut o: Owner) needs { Owning } fails { core.Error } {
 }
 
 /// Ends the owner. Whoever still waits for it hears that the engine stops.
-pub fn Owner.close(move o: Owner) needs { std.os.Libc, std.sys.Fs } {
+pub fn Owner.close(move o: Owner) needs { host.FolderCalls, std.os.Libc, std.sys.Fs } {
     let Owner { hub, store, shelf, waiters, pauses, deleter, removals, stop, reach, parked, .. } = move o
     waiters.drain_with({ move w => { let MetadataWaiter { reply, .. } = move w; reply.drop() } })
     pauses.drain_with({ move p => { let PendingPause { reply, .. } = move p; drop_reply(move reply) } })
@@ -214,7 +214,7 @@ fn Owner.take_out(mut o: Owner, id: core.TorrentId) {
 }
 
 /// Runs until the engine stops.
-pub fn Owner.run(mut o: Owner) -> Ended needs { Owning } {
+pub fn Owner.run(mut o: Owner) -> Ended needs { host.FolderCalls, Owning } {
     let ticked = std.sys.Clock.now()
     loop {
         if o.ended is .Some(ended) {
@@ -247,7 +247,7 @@ fn Hub.next_mail(h: Hub, within: u64) -> Option<Mail> {
     match h.mail.recv_timeout(within) { .Ok(m) => .Some(move m), .Err(_) => .None }
 }
 
-fn Owner.receive(mut o: Owner, move m: Mail) needs { Owning } {
+fn Owner.receive(mut o: Owner, move m: Mail) needs { host.FolderCalls, Owning } {
     match move m {
         .Command(c) => if o.ended.is_some() { c.refuse(stopping()) } else { o.run_or_park(move c, std.sys.Clock.now()) },
         .Event(e) => if o.ended.is_none() { o.engine_event(e) },
@@ -259,7 +259,7 @@ fn Owner.receive(mut o: Owner, move m: Mail) needs { Owning } {
 }
 
 /// Runs `command` once every folder it looks in has answered, which it may have waited for since `since`.
-fn Owner.run_or_park(mut o: Owner, move command: Command, since: u64) needs { Owning } {
+fn Owner.run_or_park(mut o: Owner, move command: Command, since: u64) needs { host.FolderCalls, Owning } {
     let folders = o.folders(command)
     for dir in folders {
         if !o.reach.reach(dir) {
@@ -270,7 +270,7 @@ fn Owner.run_or_park(mut o: Owner, move command: Command, since: u64) needs { Ow
     o.obey(move command)
 }
 
-fn Owner.obey(mut o: Owner, move command: Command) needs { Owning } {
+fn Owner.obey(mut o: Owner, move command: Command) needs { host.FolderCalls, Owning } {
     match move command {
         .Resolve { prefix, results, command, reply } => { let _ = reply.send(try o.resolve_any(prefix, results, command)) },
         .Get { get, reply } => { let _ = reply.send(try o.get_by_hand(get)) },
@@ -376,7 +376,7 @@ fn Owner.folders(mut o: Owner, command: Command) -> Vec<str> needs { std.sys.Fs 
 
 /// Notes the folders that answered and runs the commands and the downloads that waited for them. A command that has waited
 /// `SAY_AFTER` for a folder answers that it is waiting.
-fn Owner.reached_folders(mut o: Owner, now: u64) needs { Owning } {
+fn Owner.reached_folders(mut o: Owner, now: u64) needs { host.FolderCalls, Owning } {
     let answered = o.reach.catch_up(now)
     let parked = std.mem.replace<Vec<Parked>>(mut o.parked, Vec.new_linear<Parked>())
     for p in move parked {
@@ -548,7 +548,7 @@ fn Owner.space(mut o: Owner, dir: str) -> Option<Space> needs { std.sys.Clock } 
 }
 
 /// `get` as a person runs it, which makes a download under test theirs.
-fn Owner.get_by_hand(mut o: Owner, get: GetCommand) -> core.GetReply needs { Owning } fails { core.Error } {
+fn Owner.get_by_hand(mut o: Owner, get: GetCommand) -> core.GetReply needs { host.FolderCalls, Owning } fails { core.Error } {
     let reply = o.get(get, .None, .Folder)?
     if !get.dry_run {
         o.adopt([reply.job.id])
@@ -562,7 +562,7 @@ fn Owner.get_by_hand(mut o: Owner, get: GetCommand) -> core.GetReply needs { Own
 fn Owner.adopt(mut o: Owner, ids: Vec<core.TorrentId>) { for id in ids { o.holds.adopt(id) } }
 
 /// `title` links a download this creates to the title it is for, and `home` says where its files live.
-fn Owner.get(mut o: Owner, g: GetCommand, title: Option<Linked>, home: Home) -> core.GetReply needs { Owning } fails { core.Error } {
+fn Owner.get(mut o: Owner, g: GetCommand, title: Option<Linked>, home: Home) -> core.GetReply needs { host.FolderCalls, Owning } fails { core.Error } {
     if !g.files.is_empty() { let _ = daemon.selection.compile(g.files)? }
     let selection: core.Selection = if g.files.is_empty() { .All } else { .Patterns(g.files.clone()) }
     let hash: core.InfoHash = match g.source {
@@ -706,7 +706,7 @@ fn Owner.lost_files(mut o: Owner, i: u64) -> bool needs { std.sys.Clock } fails 
     }
 }
 
-fn Owner.play(mut o: Owner, p: PlayCommand) -> (core.Job, Metainfo) needs { Owning } fails { core.Error } {
+fn Owner.play(mut o: Owner, p: PlayCommand) -> (core.Job, Metainfo) needs { host.FolderCalls, Owning } fails { core.Error } {
     let id: core.TorrentId = match p.source {
         .Download(id) => { if !o.has(id) { fail daemon.resolve.no_download(id.hex()) }; id },
         .Magnet(m) => o.find_job(m.info_hash)? ?? m.info_hash.id(),
@@ -774,7 +774,7 @@ fn Owner.play(mut o: Owner, p: PlayCommand) -> (core.Job, Metainfo) needs { Owni
 fn see_files(name: str, message: str) -> core.Error { core.Error.new(.Usage, message).hinted("run torrential files $name first").then("torrential files $name") }
 
 /// Starts or joins the download of a play. A title play's new download starts only where nothing is in its way.
-fn Owner.start_play(mut o: Owner, id: core.TorrentId, m: Metainfo, get: GetCommand, made: Option<Linked>, home: Home) -> core.TorrentId needs { Owning } fails { core.Error } {
+fn Owner.start_play(mut o: Owner, id: core.TorrentId, m: Metainfo, get: GetCommand, made: Option<Linked>, home: Home) -> core.TorrentId needs { host.FolderCalls, Owning } fails { core.Error } {
     if made.is_some() {
         let into = o.folder_or_default(get.dir)
         match o.reach.ask(into, .Free { paths: daemon.layout.footprint(m, into), id })? { .Free(.None) => {}, .Free(.Some(e)) => fail e, _ => fail other_answer() }

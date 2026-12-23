@@ -52,7 +52,7 @@ fn folder_at(path: str) needs { std.sys.Fs } { did(try daemon.files.make_folders
 
 fn mode(path: str, bits: u32) needs { host.Calls } { did(try host.set_mode(path, bits)) }
 
-fn until_gone(path: str) needs { std.sys.Clock, std.os.Libc } {
+fn until_gone(path: str) needs { host.FolderCalls, std.sys.Clock, std.os.Libc } {
     let deadline = std.sys.Clock.now() + 5 * SECOND
     while there(path) { expect(std.sys.Clock.now() < deadline); nap(20) }
 }
