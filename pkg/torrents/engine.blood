@@ -68,6 +68,8 @@ struct Torrent {
     check: Check = .Idle
     own_pause_pending: bool = false
     failed: bool = false
+    /// Some of it is verified, and was told of.
+    begun: bool = false
 }
 
 /// The library hashes only running torrents. `hold` is for one that is to be paused again after.
@@ -320,6 +322,8 @@ fn Keeper.hear_of(mut k: Keeper, id: core.TorrentId, alert: btorrent.Alert) need
     match alert {
         .MetadataReceived { .. } => k.metadata(id),
         .MetadataFailed { error, .. } => daemon.log.say("${short(id)} sent metadata that failed its hash check: ${told(error)}"),
+        // Whoever waits for a film to start hears of its first piece at once, and of the others with the next report.
+        .PieceFinished { .. } => if !k.torrents[i].begun { k.stats_of(i) },
         .TorrentFinished { .. } => k.report_if_finished(id),
         .TorrentPaused { .. } => if k.torrents[i].own_pause_pending { k.torrents[i].own_pause_pending = false } else {
             k.report_paused(id)
@@ -459,16 +463,18 @@ fn Keeper.verified_bytes(k: Keeper, id: core.TorrentId) -> (u64, Vec<u64>) fails
     (sample(s, k.torrents[i]).verified, verified(s, k.torrents[i].files, all))
 }
 
-fn Keeper.stats(mut k: Keeper) {
-    for i in 0..k.torrents.len() {
-        let id = k.torrents[i].id
-        let s = match (try k.status(id)) { .Ok(s) => s, .Err(_) => continue }
-        if s.paused { continue }
-        let stats = sample(s, k.torrents[i])
-        stats.piece_map = k.piece_map(i)
-        stats.missing = k.missing(i, s)
-        k.events.push(.Stats { id, stats })
-    }
+fn Keeper.stats(mut k: Keeper) { for i in 0..k.torrents.len() { k.stats_of(i) } }
+
+/// Tells how far torrent `i` is, unless it is paused.
+fn Keeper.stats_of(mut k: Keeper, i: u64) {
+    let id = k.torrents[i].id
+    let s = match (try k.status(id)) { .Ok(s) => s, .Err(_) => return }
+    if s.paused { return }
+    let stats = sample(s, k.torrents[i])
+    stats.piece_map = k.piece_map(i)
+    stats.missing = k.missing(i, s)
+    if stats.verified > 0 { k.torrents[i].begun = true }
+    k.events.push(.Stats { id, stats })
 }
 
 fn Keeper.report_paused(mut k: Keeper, id: core.TorrentId) {
@@ -758,8 +764,8 @@ fn settings_for(network: Network, port: u16, interface: Option<str>) -> btorrent
         // queued with every peer.
         request_queue_time: 1,
         disk_io_write_mode: .OsCache, alert_queue_size: 10000,
-        // Status, errors, storage and the DHT.
-        alert_mask: 64 | 1 | 8 | 1024,
+        // Status, errors, storage, the DHT and finished pieces.
+        alert_mask: 64 | 1 | 8 | 1024 | 4194304,
         // Nothing is uploaded: peers stay choked, and what a choked peer asks for is refused.
         choking_algorithm: .FixedSlots, unchoke_slots_limit: 0, allowed_fast_set_size: 0,
         // A port that is taken is given up for one the system picks, not for the next one.

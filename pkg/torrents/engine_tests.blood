@@ -779,6 +779,26 @@ test "a file that cannot be written stops its torrent and says which file" {
     }
 }
 
+test "the first piece is told of at once" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "first", three(), .V1)
+            // Slow enough that the rest is still on its way at the next report.
+            seeded_at(60_000, f, [], { peer => started("$root/state", [peer], { mut k =>
+                k.does(.Add(f.order("$root/dl", [true, true, true])))
+                let last = k.stats_at
+                let told: Option<bool> = .None
+                while told.is_none() {
+                    let events = k.poll(SECOND / 100)
+                    for e in events { if e is .Stats { stats, .. } && stats.verified > 0 { told = .Some(k.stats_at == last) } }
+                    last = k.stats_at
+                }
+                expect(told == .Some(true))
+            }) })
+        })?
+    }
+}
+
 test "a check that cannot read a file ends all the same" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
