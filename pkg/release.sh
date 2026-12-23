@@ -3,7 +3,7 @@
 #   pkg/release.sh            for this machine: dist/torrential-<target>.tar.gz and its .sha256
 #   pkg/release.sh TARGET     for another Linux: x86_64-unknown-linux-musl or aarch64-unknown-linux-musl
 #   pkg/release.sh windows    dist/windows, from which pkg/release.ps1 makes the zip on Windows
-# It needs Blood, clang, lld and wasm-ld as pkg/README.md says, and Docker and Python 3 for the Linux builds.
+# It needs Blood, clang, lld, wasm-ld and wasm-opt as pkg/README.md says, and Docker and Python 3 for the Linux builds.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -24,6 +24,12 @@ case "$target" in
     exit 2
     ;;
 esac
+
+# Without it pkg/wasm/build.sh goes on with a larger web app, which is no release.
+command -v wasm-opt > /dev/null || {
+  echo "release.sh needs wasm-opt, of Binaryen 134, on the path to make the web app small. pkg/README.md says how to get it." >&2
+  exit 1
+}
 
 work=$PWD/target/blood
 mkdir -p "$work" dist

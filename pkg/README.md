@@ -23,7 +23,7 @@ pkg/wasm/build.sh /tmp/web && pkg/assets/embed.sh /tmp/web
 blood build cli.main -o torrential
 ```
 
-The first command writes the built web app into a folder, each asset named by a hash of its content. It makes the code a seventh smaller where `wasm-opt` of Binaryen is on the path, and says so where it is not. The second has the next build of the program carry it. `pkg/web/assets/app.css` is compiled by Tailwind and committed, so neither needs npm. `pkg/web/app.css` says how to compile it again after a change of classes.
+The first command writes the built web app into a folder, each asset named by a hash of its content. It makes the code a seventh smaller where `wasm-opt` is on the path, and says so where it is not. `pkg/release.sh` stops without it. It comes with Binaryen, here version 134: `npm install -g binaryen@134.0.0`, or the archive on [its releases page](https://github.com/WebAssembly/binaryen/releases/tag/version_134). The second has the next build of the program carry it. `pkg/web/assets/app.css` is compiled by Tailwind and committed, so neither needs npm. `pkg/web/app.css` says how to compile it again after a change of classes.
 
 ## A release
 
