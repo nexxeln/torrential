@@ -253,7 +253,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `lib/pieces.ts` | 34 | Done |
 | `lib/release.ts` | 74 | Done |
 | `lib/remote.ts` | 238 | Done |
-| `lib/storage.ts` | 127 | Open: with site data blocked in the browser every page is empty, because `js_get` in `wasm/boot.js` lets the error of `localStorage` through |
+| `lib/storage.ts` | 127 | Done |
 | `lib/tv.ts` | 60 | Done |
 | `lib/useLatest.ts` | 22 | Done |
 | `lib/video.ts` | 24 | Done |
@@ -272,7 +272,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `player/Stats.tsx` | 66 | Done |
 | `player/SubtitleLayer.tsx` | 161 | Done |
 | `player/TimeLabel.tsx` | 53 | Done |
-| `player/TitlePlayer.tsx` | 493 | Open: a language chosen while another source is fetched is not the one made ready, and choosing the source it is already switching to starts the switch again |
+| `player/TitlePlayer.tsx` | 493 | Done |
 | `player/TitleScreens.tsx` | 185 | Done |
 | `player/actions.ts` | 117 | Done |
 | `player/audio.ts` | 24 | Done |
@@ -282,14 +282,14 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `player/feedback.ts` | 54 | Done |
 | `player/ffmpeg.ts` | 47 | Done |
 | `player/frame.ts` | 27 | Done |
-| `player/keys.ts` | 144 | Open: the three tests of Back and Escape check only the command, not that the player leaves once or whether the browser's own action is stopped |
+| `player/keys.ts` | 144 | Done |
 | `player/page.ts` | 16 | Done |
 | `player/plan.ts` | 88 | Done |
-| `player/prime.ts` | 59 | Open: when the engine refuses the read that readies a source, its own reason shows in place of "Cannot reach the torrential engine." |
+| `player/prime.ts` | 59 | Done |
 | `player/recovery.ts` | 74 | Done |
 | `player/saving.ts` | 40 | Done |
 | `player/session.ts` | 70 | Done |
-| `player/source.ts` | 414 | Open: when `appendBuffer` fails for a reason other than room, the browser's message is only the hint, and a stream that fails within 150 ms of a seek keeps its error on the page |
+| `player/source.ts` | 414 | Done |
 | `player/switching.ts` | 76 | Done |
 | `player/system.ts` | 90 | Done |
 | `player/thumbnails.ts` | 49 | Done |
@@ -297,7 +297,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `player/tracks.ts` | 216 | Done |
 | `player/video.ts` | 97 | Done |
 | `player/vtt.ts` | 124 | Done |
-| `router.tsx` | 150 | Open: `/watch/<ref>?file=abc` plays file 0, where 0.8.1 lets the engine choose |
+| `router.tsx` | 150 | Done |
 | `search/Recent.tsx` | 131 | Done |
 | `search/ResultRow.tsx` | 155 | Done |
 | `search/SearchField.tsx` | 146 | Done |
