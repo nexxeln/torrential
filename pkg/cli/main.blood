@@ -132,7 +132,7 @@ fn engine(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 nee
         cli.output.print_error(mode, e)
         return daemon.exit.code(e.code)
     }
-    let port: Option<u16> = match core.text.parse_u32(m.text("http-port") ?? "") { .Some(n) => .Some(n.to_u16()), .None => .None }
+    let port: Option<u16> = match core.text.parse_u32(m.text("http_port") ?? "") { .Some(n) => .Some(n.to_u16()), .None => .None }
     daemon.run_engine(env, m.has("service"), port, m.has("server"))
 }
 

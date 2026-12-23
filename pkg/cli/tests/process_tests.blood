@@ -158,6 +158,35 @@ test "a command waits for the login service to start the engine it replaces" {
     }
 }
 
+/// The port an engine serves on when its command line gives `--http-port wanted`, and `usual` is the one it would take without.
+fn served_on(wanted: u16, usual: u16) -> str needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { std.sys.IoError } {
+    let home = Home.new()?
+    defer (move home).close()
+    home.set(daemon.hooks.HTTP_PORT, "$usual")
+    let log = home.path("run.log")
+    let engine = home.line_log("daemon run --http-port $wanted", log)
+    let stop = home.line("engine stop")
+    scope {
+        let runs = fork { told(engine) }
+        let _ = eventually(20, { => text_at(log).contains(" started, pid ") })
+        let _ = told(stop)
+        let _ = std.tasks.Task.join_ok(move runs)
+    }
+    for line in lines(text_at(log)) { if core.text.split_once(line, "web app and players http://127.0.0.1:") is .Some((_, port)) { return port.clone() } }
+    ""
+}
+
+test "an engine serves on the port its command line names, and on any for 0" {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let (wanted, usual) = (free_port()?, free_port()?)
+        assert served_on(wanted, usual)? == "$wanted"
+        // The updater tries a release this way, beside the engine that serves the person.
+        let any = served_on(0, usual)?
+        assert any != "" && any != "0" && any != "$usual"
+    }
+}
+
 test "a client that finds a newer engine says to restart this torrential and leaves it running" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
