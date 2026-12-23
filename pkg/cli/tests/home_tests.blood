@@ -1,0 +1,209 @@
+/// The program as a person runs it, from outside: what the end-to-end tests share. They run the program at the path in
+/// `TORRENTIAL_PROGRAM`, so that the same tests hold 0.8.1 and this port to the same answers, and pass without a look
+/// when it is not set.
+namespace cli.tests
+
+const PROGRAM: str = "TORRENTIAL_PROGRAM"
+const VERSION: str = daemon.VERSION
+const S: u64 = 1_000_000_000
+
+/// The machine every engine in these tests runs on, so none probes the real one.
+const MAC: str = r#"{"os": "macos", "display": {"width": 3024, "height": 1964, "hdr": true}, "arch": "arm64", "language": "en"}"#
+
+fn asked_for() -> bool needs { std.sys.Env } { std.sys.Env.var(PROGRAM).is_some() }
+
+/// A home whose engine sees only the variables a test sets.
+struct Home { program: str, dir: str, vars: Map<str, str>, temp: std.r#test.TempDir }
+
+@derive(Eq, Show)
+struct Run { code: u8, out: str, err: str }
+
+/// A home of its own on a loopback network.
+fn Home.new() -> Home needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("home")?
+    let dir = temp.path()
+    let vars: Map<str, str> = Map.new()
+    for p in [("HOME", dir.clone()), ("TORRENTIAL_HOME", "$dir/th"), (daemon.hooks.NETWORK, "loopback"), (daemon.hooks.MACHINE, MAC.clone())] { let _ = vars.insert(p.0.clone(), p.1.clone()) }
+    for name in ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"] { if std.sys.Env.var(name) is .Some(v) { let _ = vars.insert(name.clone(), v) } }
+    Home { program: std.sys.Env.var(PROGRAM) ?? "", dir, vars, temp }
+}
+
+/// A home whose engine is the made-up one, sending at `rate`.
+fn Home.fake(rate: str) -> Home needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = Home.new()?
+    home.set(daemon.hooks.ENGINE, "fake")
+    if rate != "" { home.set(daemon.hooks.FAKE_RATE, rate) }
+    home
+}
+
+fn Home.close(move h: Home) needs { std.sys.Fs, std.sys.Process } {
+    let _: Option<Run> = try h.run(["daemon", "stop"])
+    let Home { temp, .. } = h
+    temp.close_quiet()
+}
+
+fn Home.set(mut h: Home, name: str, value: str) { let _ = h.vars.insert(name.clone(), value.clone()) }
+
+fn Home.unset(mut h: Home, name: str) { let _ = h.vars.remove(name) }
+
+fn Home.path(h: Home, rest: str) -> str { "${h.dir}/$rest" }
+
+fn Home.state(h: Home) -> str { h.path("th/state") }
+
+fn Home.config(h: Home) -> str { h.path("th/config/config.yaml") }
+
+fn Home.token_file(h: Home) -> str { h.path("th/state/engine-token") }
+
+fn Home.log(h: Home) -> str needs { std.sys.Fs } { text_at(h.path("th/state/engine.log")) }
+
+fn Home.write_config(h: Home, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { put(h.config(), text)? }
+
+/// Writes an executable `bin/<name>` that runs `script`, and answers the folder.
+fn Home.stub(h: Home, name: str, script: str) -> str needs { std.sys.Fs, host.Calls } fails { std.sys.IoError } {
+    let path = h.path("bin/$name")
+    put(path, "#!/bin/sh\n$script\n")?
+    host.set_mode(path, 0o755)?
+    h.path("bin")
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { put_bytes(path, std.bytes.of_str(text))? }
+
+fn put_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if daemon.files.parent(path) is .Some(up) { std.sys.Fs.make_dir_all(up)? }
+    std.sys.Fs.write(path, bytes.clone())?
+}
+
+/// What the file at `path` says, or nothing when there is none.
+fn text_at(path: str) -> str needs { std.sys.Fs } { match (try std.sys.Fs.read(path)) { .Ok(bytes) => std.text.from_utf8_lossy(bytes), .Err(_) => "" } }
+
+fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) == Result.Ok(true) }
+
+fn Home.command(h: Home, args: Vec<str>) -> std.sys.Command { h.command_of(h.program, args) }
+
+fn Home.command_of(h: Home, program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(["${e.0}=${e.1}" for e in h.vars.entries()])
+    cmd.timeout_ns = 300 * S
+    cmd
+}
+
+fn ran(cmd: std.sys.Command) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    let done = std.sys.run_bytes(cmd, 0)?
+    Run { code: exit_of(done.status), out: std.text.from_utf8_lossy(done.stdout), err: std.text.from_utf8_lossy(done.stderr) }
+}
+
+fn exit_of(e: std.sys.Exit) -> u8 { match e { .Code { code } => code, _ => 255 } }
+
+/// What `torrential <args>` printed, and its exit code.
+fn Home.run(h: Home, args: Vec<str>) -> Run needs { std.sys.Process } fails { std.sys.IoError } { ran(h.command(args))? }
+
+/// The same, with the arguments as one line.
+fn Home.say(h: Home, line: str) -> Run needs { std.sys.Process } fails { std.sys.IoError } { h.run(core.text.split(line, " "))? }
+
+/// The JSON of a command that succeeds.
+fn Home.json(h: Home, line: str) -> std.json.Value needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let run = h.say("$line --json")?
+    assert run.code == 0 && run.err == ""
+    run.json()?
+}
+
+fn Run.json(r: Run) -> std.json.Value fails { std.json.Bad } { read_json(r.out)? }
+
+fn read_json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.decode<std.json.Value>(text)? }
+
+/// What is at `path` in `v`, such as `jobs.0.id`: a string's text, any other value as JSON, and `-` for nothing.
+fn at(v: std.json.Value, path: str) -> str {
+    match part(v, path) { .Some(.Str { value }) => value.clone(), .Some(found) => std.json.encode(found), .None => "-" }
+}
+
+fn part(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    let here = v.clone()
+    if path == "" { return .Some(here) }
+    for step in core.text.split(path, ".") {
+        let next: Option<std.json.Value> = match here {
+            .List { .. } => match core.text.parse_u64(step) { .Some(i) => try here.at(i), .None => .None },
+            _ => try here.get(step),
+        }
+        here = next?
+    }
+    .Some(here)
+}
+
+/// The items of the list at `path`.
+fn items(v: std.json.Value, path: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while part(v, if path == "" { "$i" } else { "$path.$i" }) is .Some(item) {
+        out.push(item)
+        i += 1
+    }
+    out
+}
+
+/// What is at `path` in each item of the list at `list`.
+fn each(v: std.json.Value, list: str, path: str) -> Vec<str> { [at(item, path) for item in items(v, list)] }
+
+fn lines(text: str) -> Vec<str> {
+    let out: Vec<str> = [l.clone() for l in core.text.split(text, "\n")]
+    if !out.is_empty() && out[out.len() - 1] == "" { out.truncate(out.len() - 1) }
+    out
+}
+
+fn last_line(text: str) -> str { let all = lines(text); if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
+
+/// The process ID and the version of the engine that runs, or None.
+fn Home.engine(h: Home) -> Option<(u32, str)> needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let doc = h.say("daemon status --json")?.json()?
+    match core.text.parse_u32(at(doc, "pid")) { .Some(pid) => .Some((pid, at(doc, "version"))), .None => .None }
+}
+
+fn Home.pid(h: Home) -> u32 needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad } { match h.engine()? { .Some(e) => e.0, .None => 0 } }
+
+/// Asks `done` until it says yes, for `secs` seconds at most.
+fn eventually(secs: u64, done: () -> bool fails E) -> bool needs { std.sys.Clock } fails E {
+    let until = std.sys.Clock.now() + secs * S
+    while !done()? {
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    true
+}
+
+fn end_at_once(pid: u32) needs { std.sys.Process } { let _: Option<()> = try std.sys.Process.kill(pid.to_u64(), 9) }
+
+/// Whether the process that `end_at_once` ended is gone.
+fn gone(pid: u32) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } { eventually(5, { => !daemon.process.alive(pid) }) }
+
+/// Puts `PORT` in place of each loopback port.
+fn portless(text: str) -> str { after_each(text, "127.0.0.1:", "PORT") }
+
+/// Puts `number` in place of the digits after each `before` in `text`.
+fn after_each(text: str, before: str, number: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    while core.text.split_once(rest, before) is .Some((head, tail)) {
+        let n: u64 = 0
+        let bytes: [u8] = tail
+        while n < bytes.len() && bytes[n] >= '0' && bytes[n] <= '9' { n += 1 }
+        std.text.push(mut out, "$head$before${if n > 0 { number } else { "" }}")
+        rest = tail[n..].clone()
+    }
+    std.text.push(mut out, rest)
+    out
+}
+
+/// `torrential <line>` as a command, for a task to run with `told`.
+fn Home.line(h: Home, line: str) -> std.sys.Command { h.command(core.text.split(line, " ")) }
+
+/// The same, with what it prints in the file `out`, so that a test sees the first line of a command that goes on.
+fn Home.line_into(h: Home, line: str, out: str) -> std.sys.Command { h.command_of("/bin/sh", ["-c", "exec \"$$0\" $line > '$out'", h.program.clone()]) }
+
+/// The same, with what it says on stderr in the file `log`, and its process ID in `log` with `.pid` after its name.
+fn Home.line_log(h: Home, line: str, log: str) -> std.sys.Command { h.command_of("/bin/sh", ["-c", "echo $$$$ > '$log.pid'; exec \"$$0\" $line 2> '$log'", h.program.clone()]) }
+
+/// What `cmd` printed. One that could not run says why on stderr.
+fn told(cmd: std.sys.Command) -> Run needs { std.sys.Process } {
+    let run: Result<Run, std.sys.IoError> = try ran(cmd)
+    match run { .Ok(run) => run, .Err(e) => Run { code: 255, out: "", err: daemon.files.why(e) } }
+}
