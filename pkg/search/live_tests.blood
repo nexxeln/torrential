@@ -1,0 +1,24 @@
+namespace search
+
+/// A machine without certificates, which cannot read them the first time. `reads` counts how often it was asked.
+layer SecondTime(reads: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if reads.with({ r => r.fetch_add(1, .AcqRel) }) == 0 { fail std.sys.io(.NotFound, "roots") }
+        .Der { certs: [] }
+    }
+}
+
+test "certificates are read once, for the first request, and again when they could not be" {
+    let reads: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new(std.sync.Atomic.new<u64>(0))
+    defer std.sync.Shared.release_atomic(move reads)
+    provide { std.sys.Host } { provide { SecondTime(reads) } {
+        let later = Later.new(fetch.Proxies.none())
+        defer Later.close(move later)
+        assert reads.with({ r => r.load(.Acquire) }) == 0
+        for (made, read) in [(false, 1u64), (true, 2), (true, 2)] {
+            let had = match move later.clients() { .Ok(c) => { let_go(move c); true }, .Err(_) => false }
+            assert had == made
+            assert reads.with({ r => r.load(.Acquire) }) == read
+        }
+    } }
+}

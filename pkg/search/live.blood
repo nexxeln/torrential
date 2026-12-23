@@ -32,16 +32,59 @@ pub layer Web.Live(roots: tls.TrustStore, proxies: fetch.Proxies): Web needs { s
     let clients: Clients = Clients.new(roots, proxies)
     defer Clients.close(move clients)
 
-    fn ask(ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply fails { FetchError } {
-        match ask.reach {
-            .Anywhere => match ask.agent {
-                .Engine => asked(clients.engine, ask, at, events)?,
-                .Browser => asked(clients.browser, ask, at, events)?,
-                .Named => asked(clients.named, ask, at, events)?,
-            },
-            .Public => asked(clients.seeds, ask, at, events)?,
-            .Pictures(_) => asked(clients.pictures, ask, at, events)?,
+    fn ask(ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply fails { FetchError } { clients.ask(ask, at, events)? }
+}
+
+/// The same with the certificates this machine trusts, which take 130 KB. They are read for the first request.
+pub layer Web.System(proxies: fetch.Proxies): Web needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let later: Later = Later.new(proxies)
+    defer Later.close(move later)
+
+    fn ask(ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply fails { FetchError } { later.ask(ask, at, events)? }
+}
+
+/// Clients that the first request makes.
+struct Later { proxies: fetch.Proxies, made: std.sync.Mutex<Option<std.sync.Shared<Clients>>> }
+
+fn Later.new(proxies: fetch.Proxies) -> Later { Later { proxies: proxies.clone(), made: std.sync.Mutex.new<Option<std.sync.Shared<Clients>>>(.None) } }
+
+fn Later.close(move l: Later) needs { std.sys.Net, std.sys.Poll } {
+    let Later { made, .. } = l
+    match move std.sync.Mutex.into_inner(move made) { .Some(c) => let_go(move c), .None => {} }
+}
+
+fn let_go(move clients: std.sync.Shared<Clients>) needs { std.sys.Net, std.sys.Poll } { std.sync.Shared.release_with(move clients, { move c => c.close() }) }
+
+fn Later.ask(l: Later, ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchError } {
+    let clients = match move l.clients() { .Ok(c) => move c, .Err(e) => fail .Connect("cannot read the certificates this machine trusts: $e") }
+    defer let_go(move clients)
+    let reply: Result<Reply, FetchError> = clients.with { c => try c.ask(ask, at, events) }
+    reply?
+}
+
+fn Later.clients(l: Later) -> Result<std.sync.Shared<Clients>, tls.Error> needs { std.sys.Net, std.sys.Poll, std.sys.TlsRoots } {
+    l.made.with { mut m => try {
+        let kept: Option<std.sync.Shared<Clients>> = match m { .Some(c) => .Some(c.share()), .None => .None }
+        match move kept {
+            .Some(c) => move c,
+            .None => {
+                let c = std.sync.Shared.new(Clients.new(tls.TrustStore.system()?, l.proxies))
+                match move std.mem.replace<Option<std.sync.Shared<Clients>>>(mut m, .Some(c.share())) { .Some(old) => let_go(move old), .None => {} }
+                move c
+            }
         }
+    } }
+}
+
+fn Clients.ask(c: Clients, ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { FetchError } {
+    match ask.reach {
+        .Anywhere => match ask.agent {
+            .Engine => asked(c.engine, ask, at, events)?,
+            .Browser => asked(c.browser, ask, at, events)?,
+            .Named => asked(c.named, ask, at, events)?,
+        },
+        .Public => asked(c.seeds, ask, at, events)?,
+        .Pictures(_) => asked(c.pictures, ask, at, events)?,
     }
 }
 

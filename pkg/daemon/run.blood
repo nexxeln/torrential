@@ -164,7 +164,8 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     }
     defer plan.close()
     let pause = env.pause(daemon.hooks.TRASH_PAUSE)
-    provide { Disk.Real(plain_names(env), pause, made_up || env.roomy_disk()), search.Web.Live(roots()?, plan.proxies) } {
+    check_roots()?
+    provide { Disk.Real(plain_names(env), pause, made_up || env.roomy_disk()), search.Web.System(plan.proxies) } {
         // The catalog of the fake engine is made up too, unless a test asks for the real one.
         if made_up && !env.live(daemon.hooks.CATALOG) { provide { daemon.fake.Films(true) } { with_titles(plan, signals, made_up)? } } else {
             let titles: std.sync.Shared<search.Catalog> = std.sync.Shared.new(search.Catalog.new(search.CatalogConfig { cache_dir: .Some(daemon.files.join(paths.cache, "catalog")), ..settings.catalog.clone() })?)
@@ -185,8 +186,9 @@ fn timing_of(env: Env) -> daemon.titles.Timing {
 
 fn port_of(text: str) -> Option<u16> { match core.text.parse_u32(core.text.trim(text)) { .Some(n) => if n <= 65_535 { .Some(n.to_u16()) } else { .None }, .None => .None } }
 
-fn roots() -> tls.TrustStore needs { std.sys.TlsRoots } fails { core.Error } {
-    match (try tls.TrustStore.system()) { .Ok(roots) => roots, .Err(e) => fail core.Error.internal("cannot build an HTTP client: $e") }
+/// Fails when the certificates this machine trusts cannot be read. They are read again for the first request.
+fn check_roots() needs { std.sys.TlsRoots } fails { core.Error } {
+    match (try tls.TrustStore.system()) { .Ok(_) => {}, .Err(e) => fail core.Error.internal("cannot build an HTTP client: $e") }
 }
 
 fn owner_config(env: Env, paths: Paths, settings: daemon.config.Config, downloads: str) -> OwnerConfig {
