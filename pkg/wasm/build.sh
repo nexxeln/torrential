@@ -28,6 +28,8 @@ name_in() {
   mv "$work/named" "$1"
 }
 
+# LLVM 20 crashes on WebAssembly for the CPU a release names for the program itself.
+unset BLOOD_CPU
 blood build wasm --target wasm32-unknown-unknown --emit cdylib --opt z --strip-blame -o "$work/app.wasm"
 # Binaryen's optimiser takes off another seventh. The features are the ones Blood's own output has: with all of them on, it
 # writes a form of WebAssembly no browser reads yet.
