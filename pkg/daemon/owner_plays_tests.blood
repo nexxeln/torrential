@@ -1,0 +1,801 @@
+/// Where plays download, how they leave the plays folder, and what `rm` deletes.
+namespace daemon
+
+/// The folder the first play of `t` downloads into.
+fn Rig.folder_of(r: Rig, t: daemon.fake.TorrentFile) -> str { "${r.root}/plays/${t.info_hash.id().hex()[0..16]}-0" }
+
+/// Plays `t` from the web app's search, into a folder of its own in the plays folder.
+fn Rig.play_web(r: Rig, h: Hub, swarm: daemon.fake.Swarm, t: daemon.fake.TorrentFile) -> core.Job needs { std.sys.Clock } fails { core.Error } {
+    swarm.publish(t)
+    let info = h.peers_files(t, 5 * SECOND)?
+    let play = PlayCommand { source: .Torrent { metainfo: info.metainfo.clone(), origin: .Peers }, to: .Plays, files: [0], setup_max_size: r.setting.max_size, finish: .Stream }
+    h.ask<(core.Job, Metainfo)>({ move reply => .Play { play: play.clone(), reply: move reply } })?.0
+}
+
+/// Plays `t` as the film its title's page plays, and counts it as played.
+fn Rig.play_title(r: Rig, h: Hub, swarm: daemon.fake.Swarm, t: daemon.fake.TorrentFile) -> core.Job needs { std.sys.Clock } fails { core.Error } {
+    swarm.publish(t)
+    let id = t.info_hash.id()
+    let info = h.peers_files(t, 5 * SECOND)?
+    let link = core.TitleLink { title: night_card()?.id, span: .Film, release: .Some(.Torrent(id)) }
+    let play = PlayCommand {
+        source: .Torrent { metainfo: info.metainfo.clone(), origin: .Peers }, to: .Plays, files: [0], setup_max_size: r.setting.max_size, title: .Some(TitlePlay { link, hold: h.fresh_hold() }), finish: .Stream,
+    }
+    let job = h.ask<(core.Job, Metainfo)>({ move reply => .Play { play: play.clone(), reply: move reply } })?.0
+    h.ask<()>({ move reply => .Played { id, reply: move reply } })?
+    job
+}
+
+fn night_card() -> core.TitleCard fails { core.Error } { core.TitleCard { id: core.TitleId.parse("tt0063350")?, kind: .Film, name: "Night of the Living Dead", year: .Some(1968), rating: .Some(7.8) } }
+
+fn Hub.shelve(h: Hub, shelving: Shelving) fails { core.Error } { h.ask<()>({ move reply => .Library { shelving: shelving.clone(), reply: move reply } })? }
+
+fn Rig.get_into(r: Rig, h: Hub, t: daemon.fake.TorrentFile, dir: str) -> core.GetReply fails { core.Error } {
+    let g = r.request(by_file(t))
+    g.dir = .Some(dir.clone())
+    h.get(g)?
+}
+
+fn Hub.names(h: Hub) -> Vec<str> { [j.name.clone() ?? "" for j in h.jobs()] }
+
+fn did(done: Result<(), std.sys.IoError>) { expect(done is .Ok(_)) }
+
+fn put_file(path: str, text: str) needs { std.sys.Fs } { did(try write(path, text)) }
+
+fn written(path: str, bytes: u64) needs { std.sys.Fs } { put_file(path, "x".repeat(bytes)) }
+
+fn move_to(from: str, to: str) needs { std.sys.Fs } { did(try std.sys.Fs.rename(from, to)) }
+
+fn link(target: str, at: str) needs { std.sys.Fs } { did(try std.sys.Fs.symlink(target, at)) }
+
+fn folder_at(path: str) needs { std.sys.Fs } { did(try daemon.files.make_folders(path, 0o755)) }
+
+fn mode(path: str, bits: u32) needs { host.Calls } { did(try host.set_mode(path, bits)) }
+
+fn until_gone(path: str) needs { std.sys.Clock, std.os.Libc } {
+    let deadline = std.sys.Clock.now() + 5 * SECOND
+    while there(path) { expect(std.sys.Clock.now() < deadline); nap(20) }
+}
+
+fn play_a_title_play_downloads_into_a_folder_of_its_own_and_leaves_a_folder_of(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(0xa4, "night_of_the_living_dead", [("night_of_the_living_dead.mp4", 747 * MI)])
+        let theirs = "${r.downloads()}/night_of_the_living_dead/night_of_the_living_dead.mp4"
+        put_file(theirs, "the person's own film")
+        let _ = r.play_title(h, swarm, film)?
+        let job = h.jobs()[0]
+        expect(job.dir == r.folder_of(film) && job.place == core.Place.Plays)
+        expect(read(theirs) == "the person's own film")
+    }) })
+}
+
+test "a title play downloads into a folder of its own and leaves a folder of the same name alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => play_a_title_play_downloads_into_a_folder_of_its_own_and_leaves_a_folder_of(root, swarm)? })? }
+    }
+}
+
+fn play_get_and_a_play_by_hand_download_into_the_downloads_folder(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.get(h, by_file(made(0xb1, "kept", [("kept.iso", MI)])), [])?
+        let _ = r.play(h, by_file(made(0xb2, "watched", [("watched.mp4", MI)])), [0])?
+        for j in h.jobs() { expect(j.dir == r.downloads() && j.place == core.Place.Folder) }
+        expect(h.jobs().len() == 2)
+    }) })
+}
+
+test "get and a play by hand download into the downloads folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => play_get_and_a_play_by_hand_download_into_the_downloads_folder(root, swarm)? })? }
+    }
+}
+
+fn play_rm_deletes_a_play_s_folder_and_trashes_the_files_of_a_download_in_the_(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let (film, iso) = (made(0xc1, "film", [("film.mp4", MI)]), made(0xc2, "iso", [("disc.iso", MI)]))
+        let _ = r.play_web(h, swarm, film)?
+        let folder = r.folder_of(film)
+        written("$folder/film/film.mp4", MI)
+        let _ = r.get(h, by_file(iso), [])?
+        let disc = "${r.downloads()}/iso/disc.iso"
+        written(disc, MI)
+        let _ = h.until_all(["done", "done"])
+        let gone = h.rm([named(film), named(iso)], false)?
+        expect(gone[0].result == core.ChangeResult.Removed && gone[0].deleted == [folder.clone()])
+        expect(gone[1].result == core.ChangeResult.Removed && gone[1].deleted.is_empty())
+        expect(there_not(folder) && read(disc).len() == MI)
+        let _ = r.get(h, by_file(iso), [])?
+        let _ = h.until_all(["done"])
+        let gone = h.rm([named(iso)], true)?
+        expect(gone[0].deleted.is_empty() && gone[0].trashed == [disc.clone()])
+        // The folder it leaves empty goes too.
+        expect(there_not("${r.downloads()}/iso"))
+    }) })
+}
+
+test "rm deletes a play's folder, and trashes the files of a download in the person's folder only when asked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_rm_deletes_a_play_s_folder_and_trashes_the_files_of_a_download_in_the_(root, swarm)? })? }
+    }
+}
+
+fn play_a_deletion_a_crash_cut_short_finishes_when_the_engine_starts_again(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let film = made(0xd1, "film", [("film.mp4", MI)])
+    let folder = "$root/plays/${film.info_hash.id().hex()[0..16]}-0"
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.play_web(h, swarm, film)?
+        written("$folder/film/film.mp4", MI)
+    }) })
+    let play = PlayName.parse(daemon.files.name(folder) ?? "")
+    let store = open_at("$root/state.db")?
+    {
+        defer Store.close(move store)
+        let gone = Tombstone { id: film.info_hash.id(), name: .None, path: .None, removed_at: 1 }
+        let _ = store.remove(gone, .Some(Doomed { play: play ?? PlayName.new(film.info_hash.id(), 0), folder: host.identity(folder)?, bytes: MI }))?
+    }
+    let _ = boot(root, Setting {}, swarm, { _r, h =>
+        expect(h.jobs().is_empty() && there_not(folder))
+    })
+    let store = open_at("$root/state.db")?
+    defer Store.close(move store)
+    // It is done, so a later start has nothing to delete.
+    expect(store.deletions()?.is_empty())
+}
+
+test "a deletion a crash cut short finishes when the engine starts again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => play_a_deletion_a_crash_cut_short_finishes_when_the_engine_starts_again(root, swarm)? })? }
+    }
+}
+
+fn play_the_play_watched_longest_ago_leaves_once_the_plays_folder_is_over_its_(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { plays_max: 3 * GI }, swarm, { r, h => went(try {
+        let night = made(0xa4, "night_of_the_living_dead", [("night_of_the_living_dead.mp4", 747 * MI)])
+        h.shelve(.Save(night_card()?))?
+        let _ = r.play_title(h, swarm, night)?
+        let (got, older, newer) = (made(0xe1, "got", [("got.mp4", GI)]), made(0xe2, "older", [("older.mp4", 2 * GI)]), made(0xe3, "newer", [("newer.mp4", 2 * GI)]))
+        let _ = r.play_web(h, swarm, got)?
+        let _ = r.get(h, by_id(got), [])?
+        let _ = r.play_web(h, swarm, older)?
+        // The plays that may leave take 2 GiB of 3 GiB.
+        let _ = h.until_all(["done", "done", "done"])
+        nap(1500)
+        expect(h.jobs().len() == 3)
+        let _ = r.play_web(h, swarm, newer)?
+        let _ = h.until("the play watched longest ago leaves", { jobs => jobs.len() == 3 })
+        let _ = h.until_all(["done", "done", "done"])
+        // A saved title's play and one got by hand stay.
+        expect(h.names() == ["night_of_the_living_dead", "got", "newer"])
+        expect(there_not(r.folder_of(older)) && there(r.folder_of(newer)))
+    }) })
+}
+
+test "the play watched longest ago leaves once the plays folder is over its limit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_the_play_watched_longest_ago_leaves_once_the_plays_folder_is_over_its_(root, swarm)? })? }
+    }
+}
+
+fn play_a_play_no_one_streams_pauses_and_streaming_it_again_resumes_it_but_a_s(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { idle_after: SECOND }, swarm, { r, h => went(try {
+        let night = made(0xa4, "night_of_the_living_dead", [("night_of_the_living_dead.mp4", 747 * MI)])
+        h.shelve(.Save(night_card()?))?
+        let _ = r.play_title(h, swarm, night)?
+        let film = made(0xf1, "film", [("film.mkv", 2 * GI)])
+        let _ = r.play_web(h, swarm, film)?
+        let lease = h.watch_from(film, 2_000_000_000)?
+        nap(2500)
+        // Someone streams the film.
+        expect(h.states() == ["downloading", "downloading"])
+        h.end_lease(lease)
+        let _ = h.until_all(["downloading", "paused"])
+        let lease = h.watch_from(film, 2_000_000_000)?
+        let _ = h.until_all(["downloading", "downloading"])
+        h.end_lease(lease)
+    }) })
+}
+
+test "a play no one streams pauses, and streaming it again resumes it, but a saved title's play goes on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(20 * MI, { root, swarm => play_a_play_no_one_streams_pauses_and_streaming_it_again_resumes_it_but_a_s(root, swarm)? })? }
+    }
+}
+
+fn play_a_plays_folder_moved_away_and_replaced_by_a_link_while_the_engine_runs(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(0x11, "film", [("film.mp4", MI)])
+        let _ = r.play_web(h, swarm, film)?
+        let folder = r.folder_of(film)
+        let name = daemon.files.name(folder) ?? ""
+        written("$folder/film/film.mp4", MI)
+        let _ = h.until_all(["done"])
+        move_to("${r.root}/plays", "${r.root}/plays.old")
+        put_file("${r.root}/decoys/$name/film/film.mp4", "mine")
+        link("${r.root}/decoys", "${r.root}/plays")
+        let gone = h.rm([named(film)], false)?
+        expect(gone[0].deleted.is_empty())
+        expect(gone[0].kept == [core.Kept { path: folder.clone(), reason: "the plays folder was moved or replaced since the engine started" }])
+        expect(read("${r.root}/decoys/$name/film/film.mp4") == "mine" && there("${r.root}/plays.old/$name/film/film.mp4"))
+    }) })
+}
+
+test "a plays folder moved away and replaced by a link while the engine runs has nothing deleted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_a_plays_folder_moved_away_and_replaced_by_a_link_while_the_engine_runs(root, swarm)? })? }
+    }
+}
+
+fn play_get_refuses_a_folder_inside_the_plays_folder_even_through_a_link(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h =>
+        let films = "${r.root}/films"
+        folder_at("${r.root}/plays")
+        link("${r.root}/plays", films)
+        let e = failure<core.GetReply>(try r.get_into(h, made(0x21, "iso", [("disc.iso", MI)]), "$films/mine"))
+        expect(e.code == core.ErrorCode.PathConflict)
+        expect(e.message == "$films/mine is inside ${r.root}/plays, the folder torrential keeps plays in")
+        expect(h.jobs().is_empty())
+    })
+}
+
+test "get refuses a folder inside the plays folder, even through a link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => play_get_refuses_a_folder_inside_the_plays_folder_even_through_a_link(root, swarm)? })? }
+    }
+}
+
+fn play_rm_delete_keeps_a_file_another_download_writes_through_a_linked_folder(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let (theirs, ours) = (made(0x31, "set", [("a.bin", MI)]), made(0x32, "set", [("a.bin", MI)]))
+        let alias = "${r.root}/alias"
+        folder_at(r.downloads())
+        link(r.downloads(), alias)
+        let _ = r.get_into(h, theirs, r.downloads())?
+        let _ = r.get_into(h, ours, alias)?
+        let file = "${r.downloads()}/set/a.bin"
+        written(file, MI)
+        let _ = h.until_all(["done", "done"])
+        let gone = h.rm([named(ours)], true)?
+        expect(gone[0].trashed.is_empty() && gone[0].kept == [core.Kept { path: "$alias/set/a.bin", reason: "another download uses it" }])
+        expect(read(file).len() == MI)
+    }) })
+}
+
+test "rm --delete keeps a file another download writes through a linked folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_rm_delete_keeps_a_file_another_download_writes_through_a_linked_folder(root, swarm)? })? }
+    }
+}
+
+fn play_rm_delete_keeps_a_file_a_download_the_engine_has_not_let_go_of_writes(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let (ours, theirs) = (made(0x33, "set", [("a.bin", MI)]), made(0x34, "set", [("a.bin", 4 * GI)]))
+        let alias = "${r.root}/alias"
+        folder_at(r.downloads())
+        link(r.downloads(), alias)
+        let _ = r.get_into(h, ours, alias)?
+        let _ = h.until_all(["done"])
+        swarm.set_rate(0)
+        let _ = r.get_into(h, theirs, r.downloads())?
+        let file = "${r.downloads()}/set/a.bin"
+        written(file, MI)
+        let _ = h.until_all(["done", "downloading"])
+        swarm.hold_of(.Removed, theirs.info_hash.id())
+        let _ = h.rm([named(theirs)], false)?
+        until_held(swarm, 1)
+        let gone = h.rm([named(ours)], true)?
+        expect(gone[0].trashed.is_empty() && gone[0].kept == [core.Kept { path: "$alias/set/a.bin", reason: "another download uses it" }])
+        expect(read(file).len() == MI)
+        swarm.let_go()
+    }) })
+}
+
+test "rm --delete keeps a file a download the engine has not let go of writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_rm_delete_keeps_a_file_a_download_the_engine_has_not_let_go_of_writes(root, swarm)? })? }
+    }
+}
+
+fn play_a_crash_before_rm_delete_gets_to_the_files_keeps_what_is_at_their_name(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let iso = made(0x41, "iso", [("disc.iso", 4 * GI)])
+    let disc = "$root/downloads/iso/disc.iso"
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.get_into(h, iso, r.downloads())?
+        written(disc, MI)
+        let _ = h.until_all(["downloading"])
+        swarm.hold(.Removed)
+        let _ = h.rm([named(iso)], true)?
+        until_held(swarm, 1)
+    }) })
+    swarm.let_go()
+    put_file(disc, "the person's own file")
+    let _ = boot(root, Setting {}, swarm, { _r, h =>
+        let _ = h.until("the engine is back", { jobs => jobs.is_empty() })
+        nap(500)
+    })
+    expect(read(disc) == "the person's own file")
+}
+
+test "a crash before rm --delete gets to the files keeps what is at their names after" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => play_a_crash_before_rm_delete_gets_to_the_files_keeps_what_is_at_their_name(root, swarm)? })? }
+    }
+}
+
+fn play_saving_a_title_while_its_play_leaves_the_plays_folder_keeps_the_play_a(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { plays_max: 200 * MI }, swarm, { r, h => went(try {
+        let night = made(0xa4, "night_of_the_living_dead", [("night_of_the_living_dead.mp4", 747 * MI)])
+        let _ = r.play_title(h, swarm, night)?
+        let film = "${r.folder_of(night)}/night_of_the_living_dead/night_of_the_living_dead.mp4"
+        written(film, MI)
+        let _ = h.until("some of it is there", { jobs => jobs[0].progress.verified >= 250 * MI })
+        swarm.hold_of(.Removed, night.info_hash.id())
+        let _ = r.play_web(h, swarm, made(0x51, "film", [("film.mp4", 2 * GI)]))?
+        until_held(swarm, 1)
+        h.shelve(.Save(night_card()?))?
+        swarm.let_go()
+        nap(1500)
+        let kept = h.names()
+        kept.sort()
+        expect(kept == ["film", "night_of_the_living_dead"] && there(film))
+    }) })
+}
+
+test "saving a title while its play leaves the plays folder keeps the play and its files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * MI, { root, swarm => play_saving_a_title_while_its_play_leaves_the_plays_folder_keeps_the_play_a(root, swarm)? })? }
+    }
+}
+
+fn play_get_on_a_play_fails_when_it_cannot_note_that_the_play_is_the_person_s_(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { plays_max: 3 * GI }, swarm, { r, h => went(try {
+        let mine = made(0x61, "mine", [("mine.mp4", 2 * GI)])
+        let _ = r.play_web(h, swarm, mine)?
+        let _ = h.until_all(["done"])
+        run_sql(r.root, "CREATE TRIGGER refuse BEFORE UPDATE OF by_hand ON plays BEGIN SELECT RAISE(ABORT, 'the disk is failing'); END;")?
+        let e = failure<core.GetReply>(try r.get(h, by_id(mine), []))
+        expect(e.message.starts_with("mine is yours now, but the engine cannot note that"))
+        run_sql(r.root, "DROP TRIGGER refuse")?
+        let _ = r.play_web(h, swarm, made(0x62, "next", [("next.mp4", 2 * GI)]))?
+        let _ = h.until_all(["done", "done"])
+        nap(1500)
+        expect(h.names() == ["mine", "next"])
+    }) })
+}
+
+test "get on a play fails when it cannot note that the play is the person's, and still keeps it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_get_on_a_play_fails_when_it_cannot_note_that_the_play_is_the_person_s_(root, swarm)? })? }
+    }
+}
+
+fn play_a_play_whose_file_is_handed_to_a_stream_stays_until_the_stream_ends(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { plays_max: 3 * GI }, swarm, { r, h => went(try {
+        let older = made(0x71, "older", [("older.mp4", 2 * GI)])
+        let _ = r.play_web(h, swarm, older)?
+        let _ = h.until_all(["done"])
+        let lease = h.ask<(StreamFile, u64)>({ move reply => .Stream { id: older.info_hash.id(), index: 0, reply: move reply } })?.1
+        let _ = r.play_web(h, swarm, made(0x72, "newer", [("newer.mp4", 2 * GI)]))?
+        let _ = h.until_all(["done", "done"])
+        nap(1500)
+        // Someone streams the older play.
+        expect(h.names() == ["older", "newer"])
+        h.end_lease(lease)
+        let _ = h.until("the older play leaves once no one streams it", { jobs => jobs.len() == 1 })
+    }) })
+}
+
+test "a play whose file is handed to a stream stays until the stream ends" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_a_play_whose_file_is_handed_to_a_stream_stays_until_the_stream_ends(root, swarm)? })? }
+    }
+}
+
+fn play_resume_all_starts_the_idle_clock_again_for_the_plays_it_resumes(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { idle_after: 3 * SECOND }, swarm, { r, h => went(try {
+        let _ = r.play_web(h, swarm, made(0x81, "film", [("film.mkv", 2 * GI)]))?
+        nap(2000)
+        let _ = h.until_all(["paused"])
+        let _ = h.resume([], true)?
+        nap(1500)
+        expect(h.states() == ["downloading"])
+    }) })
+}
+
+test "resume --all starts the idle clock again for the plays it resumes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(20 * MI, { root, swarm => play_resume_all_starts_the_idle_clock_again_for_the_plays_it_resumes(root, swarm)? })? }
+    }
+}
+
+fn play_a_play_folder_that_cannot_be_deleted_yet_counts_toward_the_limit_and_g(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { plays_max: 4 * MI }, swarm, { r, h => went(try {
+        if host.uid() != 0 {
+            let stuck = made(0x91, "stuck", [("stuck.mp4", 3 * MI)])
+            let _ = r.play_web(h, swarm, stuck)?
+            let folder = r.folder_of(stuck)
+            let inner = "$folder/stuck"
+            written("$inner/stuck.mp4", 3 * MI)
+            let _ = h.until_all(["done"])
+            mode(inner, 0o555)
+            let _ = h.rm([named(stuck)], false)?
+            expect(there("$inner/stuck.mp4"))
+            let _ = r.play_web(h, swarm, made(0x92, "older", [("older.mp4", MI)]))?
+            let _ = h.until_all(["done"])
+            let _ = r.play_web(h, swarm, made(0x93, "newer", [("newer.mp4", MI)]))?
+            // The play watched longest ago leaves, for what is left to delete counts.
+            let _ = h.until("older leaves", { jobs => jobs.len() == 1 && jobs[0].name == Option.Some("newer") })
+            mode(inner, 0o755)
+            until_gone(folder)
+        }
+    }) })
+}
+
+test "a play folder that cannot be deleted yet counts toward the limit, and goes once it can" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_a_play_folder_that_cannot_be_deleted_yet_counts_toward_the_limit_and_g(root, swarm)? })? }
+    }
+}
+
+fn play_a_new_play_on_a_full_disk_starts_once_older_plays_make_room(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { plays_max: 3 * GI }, swarm, { r, h => went(try {
+        let older = made(0xb1, "older", [("older.mp4", 8 * GI)])
+        let _ = r.play_web(h, swarm, older)?
+        let _ = h.until("a part of it is there", { jobs => jobs[0].progress.verified >= 2 * GI })
+        let _ = h.pause([named(older)])?
+        FakeDisk.set_free(reserve(plenty().total) + GI)
+        FakeDisk.frees(r.folder_of(older), 2 * GI)
+        let _ = r.play_web(h, swarm, made(0xb2, "newer", [("newer.mp4", 2 * GI)]))?
+        expect(h.names().contains("newer"))
+        let _ = h.until("the older play has left", { jobs => jobs.len() == 1 })
+    }) })
+}
+
+test "a new play on a full disk starts once older plays make room" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(2 * GI, { root, swarm => play_a_new_play_on_a_full_disk_starts_once_older_plays_make_room(root, swarm)? })? }
+    }
+}
+
+fn play_rm_delete_moves_the_files_of_a_download_in_the_person_s_folder_to_the_(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let set = made(0xc4, "set", [("a.mkv", MI), ("docs/b.txt", 2)])
+        let _ = r.get(h, by_file(set), [])?
+        let folder = "${r.downloads()}/set"
+        let (a, b) = ("$folder/a.mkv", "$folder/docs/b.txt")
+        written(a, MI)
+        put_file(b, "hi")
+        let _ = h.until_all(["done"])
+        let gone = h.rm([named(set)], true)?
+        expect(gone[0].trashed == [a.clone(), b.clone()])
+        expect(there_not(folder))
+        let trash = "${r.root}/trash"
+        expect(read("$trash/files/a.mkv").len() == MI && read("$trash/files/b.txt") == "hi")
+        let info: Vec<str> = [l.clone() for l in read("$trash/info/b.txt.trashinfo").split("\n")]
+        expect(info[0] == "[Trash Info]" && info[1] == "Path=$b" && info[2].starts_with("DeletionDate="))
+        expect(info[2].len() == "DeletionDate=2026-12-23T00:00:00".len())
+    }) })
+}
+
+test "rm --delete moves the files of a download in the person's folder to the Trash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_rm_delete_moves_the_files_of_a_download_in_the_person_s_folder_to_the_(root, swarm)? })? }
+    }
+}
+
+fn play_a_file_put_in_place_of_one_rm_delete_was_asked_for_stays_and_does_not_(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let iso = made(0x42, "iso", [("disc.iso", 4 * GI), ("notes.txt", 2)])
+        let _ = r.get_into(h, iso, r.downloads())?
+        let (disc, notes) = ("${r.downloads()}/iso/disc.iso", "${r.downloads()}/iso/notes.txt")
+        written(disc, MI)
+        put_file(notes, "hi")
+        let _ = h.until_all(["downloading"])
+        swarm.hold(.Removed)
+        let _ = h.rm([named(iso)], true)?
+        until_held(swarm, 1)
+        put_file("${r.downloads()}/theirs.iso", "the person's own file")
+        move_to("${r.downloads()}/theirs.iso", disc)
+        swarm.let_go()
+        until_gone(notes)
+        nap(200)
+        expect(read(disc) == "the person's own file")
+        expect(there("${r.root}/trash/files/notes.txt") && there_not("${r.root}/trash/files/disc.iso"))
+    }) })
+}
+
+test "a file put in place of one rm --delete was asked for stays and does not go to the Trash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => play_a_file_put_in_place_of_one_rm_delete_was_asked_for_stays_and_does_not_(root, swarm)? })? }
+    }
+}
+
+fn play_a_play_folder_moved_away_with_another_folder_put_at_its_name_has_nothi(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(0x12, "film", [("film.mp4", MI)])
+        let _ = r.play_web(h, swarm, film)?
+        let folder = r.folder_of(film)
+        written("$folder/film/film.mp4", MI)
+        let _ = h.until_all(["done"])
+        move_to(folder, "${r.root}/moved")
+        put_file("$folder/film/film.mp4", "mine")
+        let gone = h.rm([named(film)], false)?
+        expect(gone[0].deleted.is_empty())
+        expect(gone[0].kept == [core.Kept { path: folder.clone(), reason: "it is not the folder torrential made for the play" }])
+        expect(read("$folder/film/film.mp4") == "mine" && there("${r.root}/moved/film/film.mp4"))
+    }) })
+}
+
+test "a play folder moved away with another folder put at its name has nothing deleted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_a_play_folder_moved_away_with_another_folder_put_at_its_name_has_nothi(root, swarm)? })? }
+    }
+}
+
+fn play_plays_in_a_plays_folder_replaced_while_the_engine_was_stopped_stop_and(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let (clip, film) = (made(0x15, "clip", [("clip.mp4", MI)]), made(0x16, "film", [("film.mkv", 4 * GI)]))
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.play_web(h, swarm, clip)?
+        let _ = h.until_all(["done"])
+        swarm.set_rate(0)
+        let _ = r.play_web(h, swarm, film)?
+    }) })
+    move_to("$root/plays", "$root/plays.old")
+    folder_at("$root/plays")
+    let _ = boot(root, Setting {}, swarm, { _r, h =>
+        let jobs = h.jobs()
+        expect(stands(jobs) == ["done", "error"] && jobs[0].name == Option.Some("clip"))
+        for j in jobs { expect(j.place == core.Place.Folder) }
+        let e = stopped_by(jobs[1])
+        expect(e.code == core.ErrorCode.PathConflict && e.message == "the plays folder it was in was moved or replaced, so torrential stopped it")
+        expect(e.hint == Option.Some("resume it to go on downloading where it was, or remove it"))
+    })
+}
+
+test "plays in a plays folder replaced while the engine was stopped stop and say why" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_plays_in_a_plays_folder_replaced_while_the_engine_was_stopped_stop_and(root, swarm)? })? }
+    }
+}
+
+fn play_rm_delete_keeps_a_file_that_a_finished_download_the_engine_has_not_let(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let (ours, theirs) = (made(0x37, "set", [("a.bin", MI)]), made(0x38, "set", [("a.bin", MI)]))
+        let alias = "${r.root}/alias"
+        folder_at(r.downloads())
+        link(r.downloads(), alias)
+        let _ = r.get_into(h, ours, alias)?
+        let _ = h.until_all(["done"])
+        let file = "${r.downloads()}/set/a.bin"
+        written(file, MI)
+        swarm.hold_of(.Removed, theirs.info_hash.id())
+        let _ = r.get_into(h, theirs, r.downloads())?
+        let _ = h.until_all(["done", "done"])
+        until_held(swarm, 1)
+        let _ = h.rm([named(theirs)], false)?
+        let gone = h.rm([named(ours)], true)?
+        expect(gone[0].trashed.is_empty() && gone[0].kept == [core.Kept { path: "$alias/set/a.bin", reason: "another download uses it" }])
+        expect(read(file).len() == MI)
+        swarm.let_go()
+    }) })
+}
+
+test "rm --delete keeps a file that a finished download the engine has not let go of writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_rm_delete_keeps_a_file_that_a_finished_download_the_engine_has_not_let(root, swarm)? })? }
+    }
+}
+
+fn play_get_on_a_play_again_notes_that_it_is_the_person_s_when_the_first_get_c(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let mine = made(0x63, "mine", [("mine.mp4", MI)])
+        let _ = r.play_web(h, swarm, mine)?
+        let _ = h.until_all(["done"])
+        run_sql(r.root, "CREATE TRIGGER refuse BEFORE UPDATE OF by_hand ON plays BEGIN SELECT RAISE(ABORT, 'the disk is failing'); END;")?
+        let _ = failure<core.GetReply>(try r.get(h, by_id(mine), []))
+        run_sql(r.root, "DROP TRIGGER refuse")?
+        expect(run("${r.root}/state.db", "SELECT by_hand FROM plays")? == 0)
+        let _ = r.get(h, by_id(mine), [])?
+        // The next start finds the play the person's.
+        expect(run("${r.root}/state.db", "SELECT by_hand FROM plays")? == 1)
+    }) })
+}
+
+test "get on a play again notes that it is the person's when the first get could not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_get_on_a_play_again_notes_that_it_is_the_person_s_when_the_first_get_c(root, swarm)? })? }
+    }
+}
+
+fn play_a_play_too_large_to_get_is_refused_before_any_play_leaves_for_it(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { plays_max: 3 * GI }, swarm, { r, h => went(try {
+        let older = made(0xb5, "older", [("older.mp4", 2 * GI)])
+        let _ = r.play_web(h, swarm, older)?
+        let _ = h.until_all(["done"])
+        let e = failure<core.Job>(try r.play_web(h, swarm, made(0xb6, "huge", [("huge.mkv", 60 * GI)])))
+        expect(e.code == core.ErrorCode.TooLarge)
+        expect(h.names() == ["older"] && there(r.folder_of(older)))
+    }) })
+}
+
+test "a play too large to get is refused before any play leaves for it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_a_play_too_large_to_get_is_refused_before_any_play_leaves_for_it(root, swarm)? })? }
+    }
+}
+
+fn play_a_new_play_on_a_full_disk_stops_for_want_of_room_when_the_older_play_c(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { plays_max: 3 * GI }, swarm, { r, h => went(try {
+        if host.uid() != 0 {
+            let older = made(0xb7, "older", [("older.mp4", 8 * GI)])
+            let _ = r.play_web(h, swarm, older)?
+            let inner = "${r.folder_of(older)}/older"
+            written("$inner/older.mp4", MI)
+            let _ = h.until("a part of it is there", { jobs => jobs[0].progress.verified >= 2 * GI })
+            let _ = h.pause([named(older)])?
+            FakeDisk.set_free(reserve(plenty().total) + GI)
+            mode(inner, 0o555)
+            let _ = r.play_web(h, swarm, made(0xb8, "newer", [("newer.mp4", 2 * GI)]))?
+            let jobs = h.until("the newer play stops", { jobs => let any = false; for j in jobs { any = any || j.status.name() == "error" }; any })
+            mode(inner, 0o755)
+            expect(jobs.len() == 1 && jobs[0].name == Option.Some("newer") && stopped_by(jobs[0]).code == core.ErrorCode.DiskFull)
+        }
+    }) })
+}
+
+test "a new play on a full disk stops for want of room when the older play cannot be deleted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(2 * GI, { root, swarm => play_a_new_play_on_a_full_disk_stops_for_want_of_room_when_the_older_play_c(root, swarm)? })? }
+    }
+}
+
+fn play_rm_delete_puts_back_a_file_saved_over_between_its_check_and_its_move_t(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let set = made(0xc7, "set", [("notes.txt", MI)])
+        let _ = r.get(h, by_file(set), [])?
+        let notes = "${r.downloads()}/set/notes.txt"
+        written(notes, MI)
+        FakeDisk.save_before_trash(notes, "the person's own notes")
+        let _ = h.until_all(["done"])
+        let gone = h.rm([named(set)], true)?
+        expect(gone[0].trashed.is_empty() && gone[0].kept == [core.Kept { path: notes.clone(), reason: "it was replaced after you asked to delete it" }])
+        expect(read(notes) == "the person's own notes")
+        expect(names_in("${r.root}/trash/files").is_empty())
+    }) })
+}
+
+test "rm --delete puts back a file saved over between its check and its move to the Trash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_rm_delete_puts_back_a_file_saved_over_between_its_check_and_its_move_t(root, swarm)? })? }
+    }
+}
+
+fn play_a_plays_folder_replaced_by_a_link_while_the_engine_is_stopped_stops_ev(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.play_web(h, swarm, made(0x13, "film", [("film.mp4", 2 * GI)]))?
+        let _ = h.until_all(["downloading"])
+    }) })
+    move_to("$root/plays", "$root/plays.old")
+    folder_at("$root/decoys")
+    link("$root/decoys", "$root/plays")
+    let _ = boot(root, Setting {}, swarm, { _r, h =>
+        let e = stopped_by(h.until_all(["error"])[0])
+        expect(e.code == core.ErrorCode.PathConflict)
+        expect(e.message == "torrential cannot use the plays folder $root/plays: it is a link, and torrential deletes plays only in a folder of its own, so torrential stopped it")
+        nap(500)
+        // It stays stopped.
+        expect(h.states() == ["error"])
+    })
+    // Nothing goes through the link.
+    expect(names_in("$root/decoys").is_empty())
+}
+
+test "a plays folder replaced by a link while the engine is stopped stops every play and says why" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(20 * MI, { root, swarm => play_a_plays_folder_replaced_by_a_link_while_the_engine_is_stopped_stops_ev(root, swarm)? })? }
+    }
+}
+
+/// `newer` in the plays folder, while `older`, about 2 GiB of it there, leaves for it, held by the engine, and with 1 GiB free on
+/// the disk beyond what it keeps in reserve.
+fn older_play_leaving(r: Rig, h: Hub, swarm: daemon.fake.Swarm) needs { std.sys.Clock, std.sys.Stdio, FakeDisk } fails { core.Error } {
+    let older = made(0xe7, "older", [("older.mp4", 8 * GI)])
+    let _ = r.play_web(h, swarm, older)?
+    let _ = h.until("some of it is there", { jobs => jobs[0].progress.verified >= 2 * GI })
+    let _ = h.pause([named(older)])?
+    swarm.hold_of(.Removed, older.info_hash.id())
+    let _ = r.play_web(h, swarm, made(0xe8, "newer", [("newer.mp4", GI)]))?
+    until_held(swarm, 1)
+    let _ = h.until("newer is done", { jobs => let any = false; for j in jobs { any = any || j.name == Option.Some("newer") && j.status.name() == "done" }; any })
+    swarm.set_rate(0)
+    FakeDisk.set_free(reserve(plenty().total) + GI)
+}
+
+fn play_more_files_for_a_running_download_need_room_on_the_disk_now_not_room_a(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { plays_max: 3 * GI }, swarm, { r, h => went(try {
+        older_play_leaving(r, h, swarm)?
+        let set = made(0xe9, "set", [("a.bin", MI), ("b.bin", 2 * GI)])
+        let _ = r.get(h, by_file(set), ["a.bin"])?
+        expect(failure<core.GetReply>(try r.get(h, by_id(set), ["a.bin", "b.bin"])).code == core.ErrorCode.DiskFull)
+        for j in h.jobs() { if j.name == Option.Some("set") { expect(j.selection == core.Selection.Patterns(["a.bin"])) } }
+    }) })
+}
+
+test "more files for a running download need room on the disk now, not room a leaving play will give" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(2 * GI, { root, swarm => play_more_files_for_a_running_download_need_room_on_the_disk_now_not_room_a(root, swarm)? })? }
+    }
+}
+
+fn play_a_magnet_whose_files_need_room_a_leaving_play_will_give_stops_for_want(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting { plays_max: 3 * GI }, swarm, { r, h => went(try {
+        older_play_leaving(r, h, swarm)?
+        let set = made(0xea, "set", [("b.bin", 2 * GI)])
+        let _ = r.get(h, by_magnet(set), [])?
+        swarm.publish(set)
+        let jobs = h.until("the magnet stops", { jobs => let any = false; for j in jobs { any = any || j.status.name() == "error" }; any })
+        for j in jobs { if j.status.name() == "error" { expect(j.name == Option.Some("set") && stopped_by(j).code == core.ErrorCode.DiskFull) } }
+    }) })
+}
+
+test "a magnet whose files need room a leaving play will give stops for want of room" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(2 * GI, { root, swarm => play_a_magnet_whose_files_need_room_a_leaving_play_will_give_stops_for_want(root, swarm)? })? }
+    }
+}
+
+fn play_the_engine_answers_while_the_plays_folder_does_not(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.play_web(h, swarm, made(0x37, "film", [("film.mp4", GI)]))?
+        FakeDisk.stall("${r.root}/plays")
+        nap(2500)
+        h.answers_at_once()
+        expect(h.jobs().len() == 1)
+        FakeDisk.let_go("${r.root}/plays")
+    }) })
+}
+
+test "the engine answers while the plays folder does not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => play_the_engine_answers_while_the_plays_folder_does_not(root, swarm)? })? }
+    }
+}
+
+fn play_a_title_play_says_it_waits_for_a_plays_folder_that_does_not_answer(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h =>
+        let night = made(0xa4, "night_of_the_living_dead", [("night_of_the_living_dead.mp4", 747 * MI)])
+        FakeDisk.stall("${r.root}/plays")
+        let e = failure<core.Job>(try r.play_title(h, swarm, night))
+        expect(is_waiting(e, r.folder_of(night)))
+        FakeDisk.let_go("${r.root}/plays")
+    })
+}
+
+test "a title play says it waits for a plays folder that does not answer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => play_a_title_play_says_it_waits_for_a_plays_folder_that_does_not_answer(root, swarm)? })? }
+    }
+}
+
+fn play_rm_delete_keeps_the_files_while_another_download_s_folder_does_not_ans(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let (ours, theirs) = (made(0x38, "ours", [("a.bin", MI)]), made(0x39, "theirs", [("b.bin", MI)]))
+        let share = "${r.root}/share"
+        let _ = r.get_into(h, ours, r.downloads())?
+        let _ = r.get_into(h, theirs, share)?
+        let file = "${r.downloads()}/ours/a.bin"
+        written(file, MI)
+        let _ = h.until_all(["done", "done"])
+        FakeDisk.stall(share)
+        let gone = h.rm([named(ours)], true)?
+        expect(gone[0].kept == [core.Kept { path: file.clone(), reason: "torrential is waiting for access to $share, where another download is" }])
+        expect(there(file))
+        FakeDisk.let_go(share)
+        until_gone(file)
+    }) })
+}
+
+test "rm --delete keeps the files while another download's folder does not answer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => play_rm_delete_keeps_the_files_while_another_download_s_folder_does_not_ans(root, swarm)? })? }
+    }
+}
