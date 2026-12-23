@@ -221,17 +221,30 @@ fn with_real(plan: Plan, signals: std.sys.SignalWatcher) -> u8 needs { Running, 
 
 /// Looks up the web seeds that serve every file of the torrents the engine adds.
 fn find_seeds(hub: Hub, searches: search.Search) needs { search.Web, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let asks: std.sync.Channel<SeedAsk> = std.sync.Channel.unbounded<SeedAsk>()
+    let unanswered: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     scope {
         let seekers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..SEEKERS { seekers.push(fork { seeker(hub, searches) }) }
+        loop {
+            let next: Option<SeedAsk> = try hub.seeds.recv()
+            let ask: SeedAsk = next ?? break
+            // An idle seeker would hold a thread, so another starts only when all that run are busy.
+            let open = unanswered.fetch_add(1, .AcqRel) + 1
+            if open > seekers.len() && seekers.len() < SEEKERS { seekers.push(fork { seeker(hub, searches, asks, unanswered) }) }
+            let _ = asks.try_send(ask)
+        }
+        asks.close()
         for t in move seekers { std.tasks.Task.join_ok(move t) }
     }
+    std.sync.Channel.release(move asks)
+    let _ = std.sync.Atomic.into_inner(move unanswered)
 }
 
-fn seeker(hub: Hub, searches: search.Search) needs { search.Web, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn seeker(hub: Hub, searches: search.Search, asks: std.sync.Channel<SeedAsk>, unanswered: std.sync.Atomic<u64>) needs { search.Web, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     loop {
-        let next: Option<SeedAsk> = try hub.seeds.recv()
+        let next: Option<SeedAsk> = try asks.recv()
         let ask: SeedAsk = next ?? return
+        defer { let _ = unanswered.fetch_sub(1, .AcqRel) }
         if searches.seeds_for(ask.name, ask.file, ask.web_seeds) is .Some(lookup) {
             match (try searches.find_seeds(lookup)) {
                 .Ok(seeds) => if !seeds.is_empty() { hub.order(.AddWebSeeds { id: ask.id, seeds }) },
