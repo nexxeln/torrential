@@ -799,6 +799,38 @@ test "the first piece is told of at once" {
     }
 }
 
+test "what a player waits for comes before what is only fetched ahead" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "film", [("film.mkv", 192 * PIECE)], .V1)
+            let ahead = 64 * PIECE
+            // What is fetched ahead takes four seconds alone.
+            seeded_at((16 * PIECE).to_i64(), f, [], { peer => started("$root/state", [peer], { mut k =>
+                k.does(.Add(f.order("$root/dl", [true])))
+                let end = std.sys.Clock.now() + PATIENCE
+                while k.has(f.id) == 0 && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
+                expect((try k.act(.WantRange { id: f.id, file: 0, offset: 128 * PIECE, length: ahead }, false)) is .Ok(_))
+                let asked = std.sys.Clock.now()
+                let here = false
+                while !here && std.sys.Clock.now() < end {
+                    let _ = k.idle(SECOND / 20)
+                    here = k.ask(.WantRange { id: f.id, file: 0, offset: 32 * PIECE, length: 2 * PIECE }) == .Have(2 * PIECE)
+                }
+                let waited = (std.sys.Clock.now() - asked) / 1_000_000
+                if waited > 2500 { daemon.log.say("waited $waited ms") }
+                expect(here && waited <= 2500)
+                // It is not forgotten: it comes long before the rest of the film would.
+                let all = false
+                while !all && std.sys.Clock.now() < end {
+                    let _ = k.idle(SECOND / 20)
+                    all = k.ask(.Written { id: f.id, file: 0, offset: 128 * PIECE, length: ahead, runs: 1 }) == .Runs([core.Slice.of(1, 1)])
+                }
+                expect(all && k.has(f.id) < 160 * PIECE)
+            }) })
+        })?
+    }
+}
+
 test "a check that cannot read a file ends all the same" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>

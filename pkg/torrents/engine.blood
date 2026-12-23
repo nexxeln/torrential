@@ -185,7 +185,7 @@ fn Keeper.serve(mut k: Keeper, hub: daemon.Hub, inbox: std.sync.Channel<daemon.E
         loop {
             match move inbox.try_recv() {
                 .Ok(l) => {
-                    let said: Result<daemon.Said, core.Error> = try k.act(l.order)
+                    let said: Result<daemon.Said, core.Error> = try k.act(l.order, l.reply.is_some())
                     l.done(said, hub)
                 },
                 .Err(.Empty) => break,
@@ -463,6 +463,17 @@ fn Keeper.verified_bytes(k: Keeper, id: core.TorrentId) -> (u64, Vec<u64>) fails
     (sample(s, k.torrents[i]).verified, verified(s, k.torrents[i].files, all))
 }
 
+/// Fetches a range of file `index` early, but after whatever a player waits for. A deadline would not do: only the first one
+/// has peers give up what they were asked for before, and that is for the player's.
+fn Keeper.fetch_ahead(mut k: Keeper, id: core.TorrentId, t: btorrent.TorrentId, index: u32, offset: u64, length: u64) -> daemon.Said needs { Running } fails { core.Error } {
+    try {
+        let (first, stop) = k.session.layout(t)?.piece_range(index, offset, length)
+        let first_of_all: Vec<(u32, btorrent.Priority)> = [(p, btorrent.Priority.TOP) for p in first..stop]
+        k.session.set_piece_priorities(t, first_of_all)?
+    } catch { e => fail k.outside(id, t, index, offset, length, e).error() }
+    .Done
+}
+
 fn Keeper.stats(mut k: Keeper) { for i in 0..k.torrents.len() { k.stats_of(i) } }
 
 /// Tells how far torrent `i` is, unless it is paused.
@@ -554,8 +565,8 @@ fn Keeper.ids(k: Keeper) -> Vec<core.TorrentId> { [t.id for t in k.torrents] }
 
 fn Keeper.announce_to_dht(mut k: Keeper, id: core.TorrentId) { if (try k.known(id)) is .Ok(t) { let _ = try k.session.announce_to_dht(t) } }
 
-/// Does what the owner asks.
-fn Keeper.act(mut k: Keeper, order: daemon.Order) -> daemon.Said needs { Running } fails { core.Error } {
+/// Does what the owner asks. `waited` says whether anyone waits for the answer.
+fn Keeper.act(mut k: Keeper, order: daemon.Order, waited: bool = true) -> daemon.Said needs { Running } fails { core.Error } {
     match order {
         .Add(t) => k.add(t)?,
         .Select { id, wanted } => {
@@ -582,6 +593,7 @@ fn Keeper.act(mut k: Keeper, order: daemon.Order) -> daemon.Said needs { Running
         .WantRange { id, file, offset, length } => {
             let index = k.file_index(id, file)?
             let t = try { k.known(id)? } catch { e => fail e.error() }
+            if !waited { return k.fetch_ahead(id, t, index, offset, length)? }
             return .Have(try { k.session.want_range(t, index, offset, length)? } catch { e => fail k.outside(id, t, index, offset, length, e).error() })
         },
         .Written { id, file, offset, length, runs } => {
