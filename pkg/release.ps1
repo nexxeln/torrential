@@ -1,7 +1,7 @@
 # Builds the Windows release zip and its .sha256 from the LLVM IR that pkg/release.sh windows wrote into this folder, and
 # the program that checks the Windows parts:
 #   release.ps1   writes dist\torrential-x86_64-pc-windows-msvc.zip, its .sha256 and dist\checks.exe
-# Run it in a Developer PowerShell for Visual Studio. It needs the C++ build tools, a Windows SDK, and clang 18 or newer with
+# Run it in a Developer PowerShell for Visual Studio. It needs the C++ build tools, a Windows SDK, and clang 19 or newer with
 # lld-link and llvm-rc: set LLVM to the folder of its programs if clang is not on the PATH.
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot

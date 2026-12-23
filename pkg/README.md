@@ -25,6 +25,18 @@ blood build cli.main -o torrential
 
 The first command writes the built web app into a folder, each asset named by a hash of its content. The second has the next build of the program carry it. `pkg/web/assets/app.css` is compiled by Tailwind and committed, so neither needs npm. `pkg/web/app.css` says how to compile it again after a change of classes.
 
+## A release
+
+```sh
+pkg/release.sh                              # this machine: a Mac, or either Linux
+pkg/release.sh aarch64-unknown-linux-musl   # the other Linux, from here
+pkg/release.sh windows                      # dist/windows, for release.ps1 on a Windows machine
+```
+
+The archives have the names and contents of 0.8.1's, so `install.sh`, `install.ps1` and the `Dockerfile` take them as they are. The Linux builds need Docker, for Alpine's musl. Blood links Windows programs with a C runtime a fresh Windows may lack, so `release.sh` stops at LLVM IR there and `release.ps1` links with the static one.
+
+`blood test` runs only on the system it tests. `pkg/checks` is a program that checks what only Windows or macOS has, and `pkg/checks/windows.ps1` and `pkg/checks/macos.sh` run it with the rest of what has to be tried there.
+
 ## Packages
 
 | Package | What it holds |
@@ -36,6 +48,7 @@ The first command writes the built web app into a folder, each asset named by a 
 | `samples` | Programs that ask the live services: what each source answers, what a title's search keeps, and recording fixtures. `replay` and `bench` time a search without the network. |
 | `torrents` | The engine's orders done by btorrent. |
 | `tui` | The terminal UI. |
+| `checks` | A program that checks the Windows and macOS parts on their own system. |
 | `web`, `wasm` | The web app, and its WebAssembly build. |
 
 ## Conventions
@@ -67,6 +80,9 @@ The first command writes the built web app into a folder, each asset named by a 
 
 Compare with the Rust version whenever the code has an answer that can be printed: feed both the same inputs, damaged ones too, and compare every line. The core was checked this way on 45,650 release names and 21,641 JSON documents.
 
+- An `extern` for one system must be called under `if std.os.target() is .X { … }`. An early `return` or a call that fails on the other systems does not keep it out of their build.
+- On Windows a connection that has written keeps the whole database locked until it closes. The parts of the engine share one there: `daemon.Connections`.
+
 ## Known differences from 0.8.1
 
 - The core refuses or accepts a few damaged JSON documents that serde did not, all of them documents neither version writes: an enum given by its number, a struct given as an array, an error's `details` with no member, a download with a broken `finished_at` or `error` that its state does not use, a search's `anime` given as null, a key's origin with extra members or as `{"config":null}`.
@@ -80,3 +96,4 @@ Compare with the Rust version whenever the code has an answer that can be printe
 - The web app's requests hold their JSON members in another order, and write a whole number of seconds as `400.0`.
 - The web app refuses an answer of the engine that lacks a field or holds an unknown word. The original checked nothing. The engine writes neither.
 - In Chromium 94, which TVs of 2023 have, the web app stays blank: the browser refuses WebAssembly under the page's policy. The original opened there without its styles, as that browser has no cascade layers. In Chromium 108, which TVs of 2024 have, both work.
+- On Windows, a player that is a console program gets a console window of its own, a file in use can read as "Access is denied.", and an error's code is the most common one of its kind.

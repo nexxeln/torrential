@@ -140,10 +140,10 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `env/hooks.rs` | 53 | To do |
 | `exit.rs` | 78 | Done |
 | `ffmpeg/fetch.rs` | 1013 | Done |
-| `ffmpeg/mod.rs` | 245 | Done, without the Windows parts |
+| `ffmpeg/mod.rs` | 245 | Done; the Windows parts ran in Wine only |
 | `folder.rs` | 37 | Done |
 | `folder/unix.rs` | 186 | To do |
-| `folder/windows.rs` | 218 | To do |
+| `folder/windows.rs` | 218 | Done; ran in Wine only |
 | `fsutil.rs` | 159 | Done |
 | `lib.rs` | 23 | To do |
 | `log.rs` | 18 | Done |
@@ -153,11 +153,11 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `playback/mod.rs` | 6 | Done |
 | `playback/stream.rs` | 382 | Done |
 | `playback/subtitle.rs` | 179 | Done |
-| `player.rs` | 480 | Done, without the Windows parts |
-| `process.rs` | 110 | Done, without the Windows parts |
+| `player.rs` | 480 | Done; the Windows parts ran in Wine only |
+| `process.rs` | 110 | Done; the Windows parts ran in Wine only |
 | `qr.rs` | 10 | Done |
 | `selection.rs` | 29 | To do |
-| `service.rs` | 581 | Done, without the Windows parts |
+| `service.rs` | 581 | Done; the Windows parts ran in Wine only |
 | `update/mod.rs` | 277 | Done |
 | `update/release.rs` | 645 | Done |
 | `wire.rs` | 357 | Done |
@@ -176,7 +176,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `client/files.rs` | 121 | Done |
 | `client/get.rs` | 159 | Done |
 | `client/indexers.rs` | 125 | Done |
-| `client/launch.rs` | 248 | Done, without the Windows part |
+| `client/launch.rs` | 248 | Done; the Windows parts ran in Wine only |
 | `client/mod.rs` | 282 | Done |
 | `client/play.rs` | 452 | Done |
 | `client/pull.rs` | 419 | Done |
@@ -189,18 +189,18 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `client/status.rs` | 110 | Done |
 | `client/titles/mod.rs` | 229 | Done |
 | `client/titles/view.rs` | 291 | Done |
-| `client/tui.rs` | 208 | Done, without the Windows part |
+| `client/tui.rs` | 208 | Done; the Windows parts ran in Wine only |
 | `client/tv.rs` | 238 | Done |
 | `client/update.rs` | 121 | Done |
 | `client/wait.rs` | 555 | Done |
 | `client/web.rs` | 38 | Done |
 | `completions.rs` | 54 | Done |
-| `main.rs` | 162 | Done, without the Windows parts |
+| `main.rs` | 162 | Done; the Windows parts ran in Wine only |
 | `output/format.rs` | 119 | Done |
 | `output/mod.rs` | 368 | Done |
 | `output/theme.rs` | 44 | Done |
 | `schema.rs` | 232 | Done |
-| `skill.rs` | 647 | Done, without the Windows parts |
+| `skill.rs` | 647 | Done; the Windows parts ran in Wine only |
 
 ## tui
 

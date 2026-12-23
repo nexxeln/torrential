@@ -50,8 +50,8 @@ if [ "${1:-}" = --service ]; then
 fi
 
 say "every test"
-blood check
+pkg/check.sh
 unset TORRENTIAL_HOME
-for package in core host fetch search daemon tui cli; do blood test "pkg/$package"; done
+for package in core host fetch search daemon torrents tui cli; do blood test "pkg/$package"; done
 
 say "all of it passed"
