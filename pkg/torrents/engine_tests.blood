@@ -802,14 +802,14 @@ test "the first piece is told of at once" {
 test "what a player waits for comes before what is only fetched ahead" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
-            let f = fixture("$root/seed", "film", [("film.mkv", 192 * PIECE)], .V1)
-            let ahead = 64 * PIECE
-            // What is fetched ahead takes four seconds alone.
-            seeded_at((16 * PIECE).to_i64(), f, [], { peer => started("$root/state", [peer], { mut k =>
+            let f = fixture("$root/seed", "film", [("film.mkv", 900 * PIECE)], .V1)
+            let ahead = 192 * PIECE
+            // What is fetched ahead takes three seconds alone.
+            seeded_at((64 * PIECE).to_i64(), f, [], { peer => started("$root/state", [peer], { mut k =>
                 k.does(.Add(f.order("$root/dl", [true])))
                 let end = std.sys.Clock.now() + PATIENCE
                 while k.has(f.id) == 0 && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
-                expect((try k.act(.WantRange { id: f.id, file: 0, offset: 128 * PIECE, length: ahead }, false)) is .Ok(_))
+                expect((try k.act(.WantRange { id: f.id, file: 0, offset: 700 * PIECE, length: ahead }, false)) is .Ok(_))
                 let asked = std.sys.Clock.now()
                 let here = false
                 while !here && std.sys.Clock.now() < end {
@@ -817,15 +817,41 @@ test "what a player waits for comes before what is only fetched ahead" {
                     here = k.ask(.WantRange { id: f.id, file: 0, offset: 32 * PIECE, length: 2 * PIECE }) == .Have(2 * PIECE)
                 }
                 let waited = (std.sys.Clock.now() - asked) / 1_000_000
-                if waited > 2500 { daemon.log.say("waited $waited ms") }
-                expect(here && waited <= 2500)
+                if waited > 1500 { daemon.log.say("waited $waited ms") }
+                expect(here && waited <= 1500)
                 // It is not forgotten: it comes long before the rest of the film would.
                 let all = false
                 while !all && std.sys.Clock.now() < end {
                     let _ = k.idle(SECOND / 20)
-                    all = k.ask(.Written { id: f.id, file: 0, offset: 128 * PIECE, length: ahead, runs: 1 }) == .Runs([core.Slice.of(1, 1)])
+                    all = k.ask(.Written { id: f.id, file: 0, offset: 700 * PIECE, length: ahead, runs: 1 }) == .Runs([core.Slice.of(1, 1)])
                 }
-                expect(all && k.has(f.id) < 160 * PIECE)
+                expect(all && k.has(f.id) < 800 * PIECE)
+            }) })
+        })?
+    }
+}
+
+test "after a jump nothing is fetched first for the place the player left" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "film", [("film.mkv", 192 * PIECE)], .V1)
+            seeded_at((16 * PIECE).to_i64(), f, [], { peer => started("$root/state", [peer], { mut k =>
+                k.does(.Add(f.order("$root/dl", [true])))
+                let end = std.sys.Clock.now() + PATIENCE
+                // It reads from the start on, and its next bytes are wanted long before it gets there.
+                while k.ask(.WantRange { id: f.id, file: 0, offset: 0, length: 4 * PIECE }) != .Have(4 * PIECE) && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
+                let jumped = std.sys.Clock.now()
+                let here = false
+                while !here && std.sys.Clock.now() < end {
+                    here = k.ask(.WantRange { id: f.id, file: 0, offset: 150 * PIECE, length: 2 * PIECE }) == .Have(2 * PIECE)
+                    let _ = k.idle(SECOND / 20)
+                }
+                let waited = (std.sys.Clock.now() - jumped) / 1_000_000
+                if waited > 2500 { daemon.log.say("waited $waited ms") }
+                expect(here && waited <= 2500)
+                // What it left is still wanted.
+                while k.has(f.id) < 192 * PIECE && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
+                expect(k.has(f.id) == 192 * PIECE && f.intact("$root/dl", 0))
             }) })
         })?
     }
