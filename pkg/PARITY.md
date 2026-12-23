@@ -1,6 +1,6 @@
 # Parity with 0.8.1
 
-Each Rust module, and where it stands. **Done** means ported with its tests, and compared with the Rust version where its answers can be printed. A module's own differences are in `README.md`. What only Windows or macOS has is checked there by the program in `checks`, not by `blood test`.
+Each Rust module, and where it stands. **Done** means ported with its tests, and compared with the Rust version where its answers can be printed. **Open** means ported, but with a fault or a weaker test that is still there, and the row says which. Whoever fixes it sets the row back. A module's own differences are in `README.md`. What only Windows or macOS has is checked there by the program in `checks`, not by `blood test`.
 
 ## core
 
@@ -166,17 +166,17 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 
 | Module | Lines | State |
 |---|---:|---|
-| `cli.rs` | 808 | Done |
+| `cli.rs` | 808 | Open: the test "help and the docs name the values the code uses" leaves out four of the eight checks: "or 50 GiB" in the help of `get --max-size` and in SKILL.md, and the 100 seconds of `wait` in both |
 | `client/changes.rs` | 86 | Done |
 | `client/connect.rs` | 502 | Done |
 | `client/devices.rs` | 196 | Done |
 | `client/doctor/mod.rs` | 251 | Done |
 | `client/doctor/probe.rs` | 70 | Done |
-| `client/engine.rs` | 186 | Done |
+| `client/engine.rs` | 186 | Open: on Windows `engine uninstall` leaves the engine running, where 0.8.1 stops it once the task is gone |
 | `client/files.rs` | 121 | Done |
 | `client/get.rs` | 159 | Done |
 | `client/indexers.rs` | 125 | Done |
-| `client/launch.rs` | 248 | Done; the Windows parts ran in Wine only |
+| `client/launch.rs` | 248 | Open: when `/dev/fd` cannot be listed, descriptors above 1023 stay open, where 0.8.1 goes to the limit, at most 65,536. The test of inherited descriptors allows 60 s, not 5 s. Also: the Windows parts ran in Wine only |
 | `client/mod.rs` | 282 | Done |
 | `client/play.rs` | 452 | Done |
 | `client/pull.rs` | 419 | Done |
@@ -197,10 +197,10 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `completions.rs` | 54 | Done |
 | `main.rs` | 162 | Done; the Windows parts ran in Wine only |
 | `output/format.rs` | 119 | Done |
-| `output/mod.rs` | 368 | Done |
+| `output/mod.rs` | 368 | Open: on Windows, where `TERM` is seldom set, no colour, spinner or bar shows. 0.8.1 shows them unless `TERM` is `dumb`, and asks an older console to take colours |
 | `output/theme.rs` | 44 | Done |
-| `schema.rs` | 232 | Done |
-| `skill.rs` | 647 | Done; the Windows parts ran in Wine only |
+| `schema.rs` | 232 | Open: the test of the flags does not check that the flag with `done` and `metadata` is `--until` |
+| `skill.rs` | 647 | Open: the test of a second install counts the files, where 0.8.1 compares the whole tree. Also: the Windows parts ran in Wine only |
 
 ## tui
 
@@ -230,8 +230,8 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `error.rs` | 82 | Done, in `torrents/torrents.blood` |
 | `lib.rs` | 41 | Done: how a system names files is in `daemon/disk.blood` |
 | `port.rs` | 79 | Done by the engine library, nexxeln/btorrent. Left: a test of Windows that needs a UDP port Windows keeps for itself |
-| `session.rs` | 280 | Done by the engine library, nexxeln/btorrent. It has no upload policy that serves peers, which torrential never uses |
-| `torrent.rs` | 343 | Done by the engine library, nexxeln/btorrent |
+| `session.rs` | 280 | Open: with btorrent at df83b2e the program does not build for macOS or Windows. The patch that mends it is not in btorrent yet. Otherwise done by the engine library, nexxeln/btorrent. It has no upload policy that serves peers, which torrential never uses |
+| `torrent.rs` | 343 | Open: a hybrid torrent added by its magnet can finish before its v2 piece layers arrive, and paused at that moment its torrent file lacks them. Otherwise done by the engine library, nexxeln/btorrent |
 
 ## web
 
@@ -253,7 +253,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `lib/pieces.ts` | 34 | Done |
 | `lib/release.ts` | 74 | Done |
 | `lib/remote.ts` | 238 | Done |
-| `lib/storage.ts` | 127 | Done |
+| `lib/storage.ts` | 127 | Open: with site data blocked in the browser every page is empty, because `js_get` in `wasm/boot.js` lets the error of `localStorage` through |
 | `lib/tv.ts` | 60 | Done |
 | `lib/useLatest.ts` | 22 | Done |
 | `lib/video.ts` | 24 | Done |
@@ -272,7 +272,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `player/Stats.tsx` | 66 | Done |
 | `player/SubtitleLayer.tsx` | 161 | Done |
 | `player/TimeLabel.tsx` | 53 | Done |
-| `player/TitlePlayer.tsx` | 493 | Done |
+| `player/TitlePlayer.tsx` | 493 | Open: a language chosen while another source is fetched is not the one made ready, and choosing the source it is already switching to starts the switch again |
 | `player/TitleScreens.tsx` | 185 | Done |
 | `player/actions.ts` | 117 | Done |
 | `player/audio.ts` | 24 | Done |
@@ -282,14 +282,14 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `player/feedback.ts` | 54 | Done |
 | `player/ffmpeg.ts` | 47 | Done |
 | `player/frame.ts` | 27 | Done |
-| `player/keys.ts` | 144 | Done |
+| `player/keys.ts` | 144 | Open: the three tests of Back and Escape check only the command, not that the player leaves once or whether the browser's own action is stopped |
 | `player/page.ts` | 16 | Done |
 | `player/plan.ts` | 88 | Done |
-| `player/prime.ts` | 59 | Done |
+| `player/prime.ts` | 59 | Open: when the engine refuses the read that readies a source, its own reason shows in place of "Cannot reach the torrential engine." |
 | `player/recovery.ts` | 74 | Done |
 | `player/saving.ts` | 40 | Done |
 | `player/session.ts` | 70 | Done |
-| `player/source.ts` | 414 | Done |
+| `player/source.ts` | 414 | Open: when `appendBuffer` fails for a reason other than room, the browser's message is only the hint, and a stream that fails within 150 ms of a seek keeps its error on the page |
 | `player/switching.ts` | 76 | Done |
 | `player/system.ts` | 90 | Done |
 | `player/thumbnails.ts` | 49 | Done |
@@ -297,7 +297,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `player/tracks.ts` | 216 | Done |
 | `player/video.ts` | 97 | Done |
 | `player/vtt.ts` | 124 | Done |
-| `router.tsx` | 150 | Done |
+| `router.tsx` | 150 | Open: `/watch/<ref>?file=abc` plays file 0, where 0.8.1 lets the engine choose |
 | `search/Recent.tsx` | 131 | Done |
 | `search/ResultRow.tsx` | 155 | Done |
 | `search/SearchField.tsx` | 146 | Done |

@@ -111,6 +111,8 @@ Compare with the Rust version whenever the code has an answer that can be printe
 
 ## Known differences from 0.8.1
 
+These are meant to stay, or wait for Blood or a library. Faults and weaker tests that someone still has to mend are the rows of `PARITY.md` that say Open.
+
 - The core refuses or accepts a few damaged JSON documents that serde did not, all of them documents neither version writes: an enum given by its number, a struct given as an array, an error's `details` with no member, a download with a broken `finished_at` or `error` that its state does not use, a search's `anime` given as null, a key's origin with extra members or as `{"config":null}`.
 - A search sent with `"anime": false` comes back with that member. 0.8.1 left it out. No torrential client sends it, since both versions leave a false one out when they write a search themselves.
 - Unusual addresses read as `std.url` reads them. A `^` in a path is written `%5E`. A `\` straight after the port of a tracker that is not on the web is refused. A host name with capital letters outside ASCII gets another `xn--` name. A path with a part such as `b|` before `..` loses that part.
@@ -126,6 +128,21 @@ Compare with the Rust version whenever the code has an answer that can be printe
 - On Windows, a player that is a console program gets a console window of its own, a file in use can read as "Access is denied.", and an error's code is the most common one of its kind.
 - The engine keeps fewer connections open at once: 97 event streams to the web app at last count, where 0.8.1 kept 700. Up to 64 of those places can be held by devices that are not paired.
 - The web app's page allows WebAssembly: its Content-Security-Policy has `'wasm-unsafe-eval'`, which the original had no need of.
-- Before it migrates a database, the engine copies the file, where 0.8.1 had SQLite write a new one. At each start it runs SQLite's `integrity_check`, where 0.8.1 ran the shorter `quick_check`.
+- Before it migrates a database, the engine copies the file, where 0.8.1 had SQLite write a new one. At each start it reads the whole file as it opens it and checks the tables' rules, where 0.8.1 ran SQLite's `quick_check`.
 - When the note about a file going to the Trash cannot be written because of an invalid argument, the reason given is that the disk cannot move the file in one step. 0.8.1 gave the system's words.
 - The engine's address for `torrential connect` may hold letters from any language, but rare ones are not folded as the original did: `①.com` stays as typed where 0.8.1 read `1.com`, and a broken `xn--` name is tried where 0.8.1 refused it.
+- A DNS server that never answers holds a request past its time limit, and past a cancel, until the system's own lookup gives up. In one try with a limit of 2 s that took 20 s, where 0.8.1 stopped at 2 s.
+- A proxy whose own address starts with `https://` is refused with an error. 0.8.1 could use one.
+- Three kinds of HTTPS server that 0.8.1 reaches are refused: one that speaks TLS 1.3 and takes only the curve P-384, one that speaks TLS 1.3 and first warns about the name, and one that sends a CA certificate whose basicConstraints is not marked critical. A root in the system's store whose authorityKeyIdentifier has no key id is passed over.
+- An expired certificate, or one for another name, is named as such without the dates and names 0.8.1 added.
+- A name with several addresses gets one time limit for all of them when the program connects to an engine. 0.8.1 gave each address its own.
+- An update or a fetched ffmpeg that unpacks to more than 256 MiB or 1 GiB is refused, and so are some damaged archives that 0.8.1 still read. The published checksum refuses a damaged one first. Errors about archives are worded differently.
+- An ffprobe report with bytes that are not UTF-8 in a string, or with `[]` at the top, is called bad. 0.8.1 read it.
+- A release on its trial run does not get environment variables that are not UTF-8. A program that ended with a core dump is described without "(core dumped)".
+- Of two screens of the same size on Linux, the first by name counts. In 0.8.1 it was the first the folder listed.
+- ffmpeg runs in a process group of its own, so a signal to the engine's group does not reach it. It ends when the engine closes its connection, and about 100 ms after the page leaves.
+- When the engine stops while ffmpeg is fetched, the page's connection closes without the message "the ffmpeg fetch stopped before it finished".
+- Without a network, the search for online subtitles answers at once that there are none. 0.8.1 took 8 s to say the same.
+- When a signal ends or suspends the terminal UI, or a part of it crashes, the terminal is put back first. 0.8.1 left it raw, and after a crash in the background it went on drawing.
+- The web app is larger: 1.4 MB of code where 0.8.1 had 0.4 MB, sent as it is.
+- On Windows, `pull` refuses every file name with `\` or `:`. 0.8.1 read `\` as the end of a folder's name, and refused `:` only behind a drive's letter.
