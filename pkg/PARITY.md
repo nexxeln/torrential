@@ -139,7 +139,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `env.rs` | 260 | To do |
 | `env/hooks.rs` | 53 | To do |
 | `exit.rs` | 78 | To do |
-| `ffmpeg/fetch.rs` | 1013 | To do |
+| `ffmpeg/fetch.rs` | 1013 | Done |
 | `ffmpeg/mod.rs` | 245 | Done, without the Windows parts |
 | `folder.rs` | 37 | To do |
 | `folder/unix.rs` | 186 | To do |
