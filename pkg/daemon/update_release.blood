@@ -179,7 +179,7 @@ fn folder_lock(dir: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails 
     loop {
         match (try std.sys.Fs.lock(held, .ExclusiveNonBlocking)) {
             .Ok(_) => return held,
-            .Err(e) => if e.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(100)) } else {
+            .Err(e) => if e.kind is .WouldBlock && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(100)) } else {
                 std.sys.Fs.close_quiet(move held)
                 fail unlocked(dir, e)
             },
@@ -285,7 +285,7 @@ fn serves(mut engine: std.sys.IoChild, paths: daemon.Paths, env: daemon.Env) -> 
         if exit is .Some(exit) { return .Some("does not start an engine (${daemon.process.exit_text(exit)})") }
         let left: Option<daemon.wire.Access> = daemon.wire.Access.read(paths.engine_token()) ?? .None
         if left is .Some(access) { break access.clone() }
-        if std.sys.Clock.now() > deadline { return .Some("does not start an engine within ${TRIAL_WITHIN / SECOND}s") }
+        if std.sys.Clock.now() > deadline || std.tasks.scope_cancelled() { return .Some("does not start an engine within ${TRIAL_WITHIN / SECOND}s") }
         std.sys.Clock.sleep(std.time.millis(100))
     }
     let client = daemon.wire.Client { version: env.version(), wire: core.WIRE_VERSION }

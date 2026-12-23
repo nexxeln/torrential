@@ -320,6 +320,9 @@ fn connected(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connec
     provide { daemon.cast.Lan.Live(client), daemon.cast.Engine.Live(ctx), daemon.Restarts(hub), daemon.update.release.Live(releases, plan.env) } { parts(plan, signals, ctx, conns, move listener, torrents) }
 }
 
+/// How long the engine, as it stops, waits for an update under way to end the release on trial and remove what it wrote.
+const RELEASE_ENDS_WITHIN: u64 = 2 * SECOND
+
 /// Every task of the engine. The process ends here once the engine has: a folder that never answers would hold up its task for
 /// good.
 fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connections, move listener: daemon.http.Listener, torrents: |Hub, std.sync.Channel<()>| -> () from {}) -> u8
@@ -337,6 +340,7 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
     let opened: std.sync.Channel<Option<core.Error>> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move opened)
     let told = std.sys.Signals.poll_fd(signals)
+    let following = std.sync.Atomic.new<bool>(true)
     let code: u8 = 0
     scope {
         let looks = fork { looking(asks, answers) }
@@ -365,7 +369,10 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
         defer fetching.cancel()
         let stopping_it = fork { stop_on_signal(ctx, told) }
         defer stopping_it.cancel()
-        let updating = fork { daemon.switch.follow_updates(plan.env, plan.paths, ctx.news, plan.service) }
+        let updating = fork {
+            let _ = daemon.switch.follow_updates(plan.env, plan.paths, ctx.news, plan.service)
+            following.store(false, .Release)
+        }
         announce(plan, ctx)
         let ended = owner.join_ok()
         // Before the port stops answering, so a stop that finds it refusing waits for the next engine.
@@ -380,6 +387,8 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
         working.join_ok()
         // A release on trial is a program of its own, which would outlive the engine.
         updating.cancel()
+        let until = std.sys.Clock.now() + RELEASE_ENDS_WITHIN
+        while following.load(.Acquire) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
         daemon.log.say("engine stopped")
         if ended == .Restart && plan.service && std.os.target() is .Windows {
             // The next engine takes the state folder once this one has let go of it.
@@ -388,6 +397,7 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
         }
         std.sys.Process.exit(if ended == .Restart && plan.service { daemon.service.RESTART } else { 0 })
     }
+    let _ = std.sync.Atomic.into_inner(move following)
     code
 }
 
