@@ -13,9 +13,9 @@ fn film_there(r: Rig, ctx: Ctx, seed: u8, size: u64) -> (str, str) needs { Serve
     ("/${film.info_hash.id().hex()}/0/film.mkv", text)
 }
 
-/// How many of `wanted` connections to open, each of which takes a file descriptor at both ends here, and which the system may
-/// give this process fewer of.
-fn fitting(wanted: u64) -> u64 needs { std.os.Libc } { std.num.min<u64>(wanted, std.os.nofile_soft_limit().saturating_sub(128) / 2) }
+/// How many of `wanted` connections to open. One takes up to six file descriptors, since both of its ends are in this process,
+/// each may have a poller, and the engine opens the file it sends. The system may give this process fewer than that takes.
+fn fitting(wanted: u64) -> u64 needs { std.os.Libc } { std.num.min<u64>(wanted, std.os.nofile_soft_limit().saturating_sub(128) / 6) }
 
 fn is_prompt(ctx: Ctx, path: str, range: str, expected: str) needs { Served } {
     let asked = std.sys.Clock.now()
