@@ -1,0 +1,75 @@
+/// What searches and downloads leave for later, and the worker that does it.
+namespace search
+
+enum Job {
+    /// Hash the `.torrent` files a search listed and did not wait for.
+    Hash { files: Vec<HashKey> },
+    /// Fetch a page again whose copy is more than a day old.
+    Page { url: std.url.Url, cap: u64, kind: PageKind },
+    /// Read archive.org's list of an item's files.
+    Files { id: str, url: std.url.Url },
+    /// Ask archive.org for an item's servers.
+    Servers { item: archive_org.Item, asked: u64 },
+}
+
+/// Leaves `job` to the worker. False when there will be none.
+fn Search.later(s: Search, job: Job) -> bool { s.jobs.try_send(job.clone()) is .Ok(_) }
+
+/// Does what searches leave for later, until `Search.stop`. The engine runs it beside its searches, for as long as
+/// they may go on. Without it searches still answer, but a title's search waits two seconds for lists of files
+/// that never come, and nothing is hashed or fetched again behind one.
+pub fn Search.work(s: Search) needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let first: Option<Job> = try s.jobs.recv()
+        match first {
+            .Some(job) => if s.jobs.is_closed() { return } else { s.burst(job) },
+            .None => return,
+        }
+    }
+}
+
+/// Ends the worker, and drops what it is doing and has not done.
+pub fn Search.stop(s: Search) { s.jobs.close() }
+
+/// How long the worker waits for more to do before it looks whether all of a burst is done.
+const BURST_LOOK: u64 = 50_000_000
+
+/// Does `first` and whatever comes while anything is being done, all at once.
+fn Search.burst(s: Search, first: Job) needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let busy: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    // A fork cannot own what the loop took, so each takes one job from here.
+    let taken: std.sync.Channel<Job> = std.sync.Channel.new<Job>(0)
+    let _ = taken.send(first.clone())
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        tasks.push(fork { s.do_next(taken, busy) })
+        while busy.load(.SeqCst) > 0 {
+            match s.jobs.recv_timeout(BURST_LOOK) {
+                .Ok(job) => {
+                    let _ = busy.fetch_add(1, .SeqCst)
+                    let _ = taken.send(job.clone())
+                    tasks.push(fork { s.do_next(taken, busy) })
+                }
+                .Err(.Timeout) => {}
+                .Err(.Closed) => {
+                    std.tasks.scope_token().cancel()
+                    break
+                }
+            }
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move taken)
+}
+
+fn Search.do_next(s: Search, taken: std.sync.Channel<Job>, busy: std.sync.Atomic<u64>) needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let job: Option<Job> = try taken.recv()
+    match job {
+        .Some(.Hash { files }) => s.hash_rest(files),
+        .Some(.Page { url, cap, kind }) => s.renew(url, cap, kind),
+        .Some(.Files { id, url }) => s.read_list(id, url),
+        .Some(.Servers { item, asked }) => s.name_servers(item, asked),
+        .None => {}
+    }
+    let _ = busy.fetch_sub(1, .SeqCst)
+}

@@ -1,0 +1,384 @@
+/// How each source is searched: what it is asked, what of its answer is kept, and what is left for later.
+namespace search
+
+/// One query to the sources.
+struct Ctx {
+    terms: Terms
+    adult: bool
+    fresh: bool
+    /// The title a title's search is for, which ranks its releases by the files a play would open.
+    wanted: Option<core.Wanted>
+    /// When the search began.
+    started: u64
+    deadline: u64
+    /// Whether the answer leaves something out that a later one may have, so it is not cached.
+    partial: std.sync.Atomic<bool>
+}
+
+fn Ctx.mark_partial(c: Ctx) { c.partial.store(true, .Relaxed) }
+
+const LISTING_CAP: u64 = 1 << 20
+const TORRENT_CAP: u64 = 2 << 20
+const HASH_REST_WITHIN: u64 = 60_000_000_000
+/// How long before its deadline a search stops waiting for `.torrent` files, and lists the rest as locators.
+const HASHING_ENDS: u64 = 300_000_000
+
+fn Search.ask_source(s: Search, source: Source, c: Ctx) -> Vec<Observation> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let base = source.base
+    match source.adapter {
+        .Archlinux => s.search_archlinux(c, base)?,
+        .Ubuntu => s.search_ubuntu(c, base)?,
+        .Debian => s.search_debian(c, base)?,
+        .ArchiveOrg => s.search_archive_org(c, base)?,
+        .AcademicTorrents => s.search_academic(c, base)?,
+        .Knaben => {
+            let adult = if c.adult { "&xxx" } else { "" }
+            let body = get(c, replace_query(at(base, "v2/search"), .Some("q=${percent(c.terms.text)}&o=seeders&s=100$adult")), 4 << 20)?
+            knaben.parse(body) catch { e => fail Failure.BadResponse(e.why.clone()) }
+        }
+        .Apibay => {
+            let body = get(c, replace_query(at(base, "q.php"), .Some("q=${percent(c.terms.text)}&cat=0")), 4 << 20)?
+            apibay.parse(body) catch { e => fail Failure.BadResponse(e.why.clone()) }
+        }
+        .Nyaa => {
+            let body = get(c, replace_query(base, .Some("page=rss&q=${percent(c.terms.text)}&c=0_0&f=0")), 4 << 20)?
+            nyaa.parse(body) catch { e => fail Failure.BadResponse(e.why.clone()) }
+        }
+        .Torznab => {
+            let reply = fetch_once(Ask { url: torznab.question(base, source.api_key, c.terms.text), cap: 8 << 20, until: c.deadline }) catch { e => fail Failure.of(e) }
+            torznab.parse(reply.body) catch { e => fail Failure.BadResponse(e.why.clone()) }
+        }
+    }
+}
+
+/// The body at `url`, by the search's deadline.
+fn get(c: Ctx, url: std.url.Url, cap: u64) -> Vec<u8> needs { Web, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    fetch(Ask { url: url.clone(), cap, until: c.deadline }) catch { e => fail Failure.of(e) }
+}
+
+// ---- pages kept for a day ----
+
+const REFETCH_AFTER: u64 = 7 * DAY
+const REFRESH_WITHIN: u64 = 30_000_000_000
+
+/// What a page must be to be kept or used.
+@derive(Copy, Eq, Show)
+enum PageKind { Listing, UbuntuIndex, ArchFeed }
+
+fn PageKind.is_good(k: PageKind, body: [u8]) -> bool {
+    match k {
+        .Listing => listing.is_listing(body),
+        .UbuntuIndex => !ubuntu.current_series(std.text.from_utf8_lossy(body)).is_empty(),
+        .ArchFeed => archlinux.is_feed(body),
+    }
+}
+
+fn page_name(url: std.url.Url) -> str { "$PAGES/${std.enc.hex_str(sha1(std.bytes.of_str(url.text)))}" }
+
+/// The page at `url`: as kept while it is a day old at most, and up to a week old while it is fetched again
+/// behind the search.
+fn Search.page(s: Search, c: Ctx, url: std.url.Url, cap: u64, kind: PageKind) -> Vec<u8> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let kept: Option<Kept> = if c.fresh { .None } else { s.stores.get(page_name(url)) }
+    if kept is .Some(k) { if !kind.is_good(k.bytes) { kept = .None } }
+    if kept is .Some(k) {
+        let age = k.age()
+        if age < FRESH_FOR { return k.bytes.clone() }
+        if age < REFETCH_AFTER {
+            s.refresh(url, cap, kind)
+            c.mark_partial()
+            return k.bytes.clone()
+        }
+    }
+    let fetched: Result<Vec<u8>, Failure> = try { get(c, url, cap)? }
+    if fetched is .Ok(body) {
+        if kind.is_good(body) {
+            s.stores.put(page_name(url), body)
+            return body.clone()
+        }
+    }
+    if kept is .Some(k) {
+        c.mark_partial()
+        return k.bytes.clone()
+    }
+    match fetched { .Ok(body) => body.clone(), .Err(why) => fail why.clone() }
+}
+
+/// Leaves `url` to be fetched again, unless it already is.
+fn Search.refresh(s: Search, url: std.url.Url, cap: u64, kind: PageKind) {
+    let first = s.stores.refreshing.with { mut urls =>
+        let first = !urls.contains(url.text)
+        if first { urls.push(url.text.clone()) }
+        first
+    }
+    if first { if !s.later(.Page { url: url.clone(), cap, kind }) { s.refreshed(url) } }
+}
+
+fn Search.refreshed(s: Search, url: std.url.Url) { s.stores.refreshing.with { mut urls => leave_out(mut urls, url.text) } }
+
+fn leave_out(mut all: Vec<str>, one: str) { all.retain { x => x != one } }
+
+fn Search.renew(s: Search, url: std.url.Url, cap: u64, kind: PageKind) needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let body: Option<Vec<u8>> = try fetch(Ask { url: url.clone(), cap, until: std.sys.Clock.now() + REFRESH_WITHIN })
+    if body is .Some(b) { if kind.is_good(b) { s.stores.put(page_name(url), b) } }
+    s.refreshed(url)
+}
+
+// ---- Arch Linux, Ubuntu and Debian ----
+
+fn Search.search_archlinux(s: Search, c: Ctx, base: std.url.Url) -> Vec<Observation> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let body = s.page(c, at(base, "releng/releases/json/"), 2 << 20, .ArchFeed)?
+    let all = archlinux.parse(body, base) catch { e => fail Failure.BadResponse(e.why.clone()) }
+    [o.clone() for o in all if c.terms.covers(o.name)]
+}
+
+/// A directory's page as read: where it is, and the `.torrent` files it lists.
+struct Folder { dir: std.url.Url, entries: Vec<listing.Entry> }
+
+/// A `.torrent` file and the page that lists it.
+struct InFolder { dir: std.url.Url, entry: listing.Entry }
+
+fn Search.search_ubuntu(s: Search, c: Ctx, base: std.url.Url) -> Vec<Observation> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let index = s.page(c, base, LISTING_CAP, .UbuntuIndex)?
+    let series = ubuntu.current_series(std.text.from_utf8_lossy(index))
+    if series.is_empty() { fail Failure.BadResponse("no release directories in the index") }
+    let files: Vec<InFolder> = []
+    for f in s.folders(c, [at(base, "$name/") for name in series])? {
+        for entry in ubuntu.newest_point_releases(f.entries) { files.push(InFolder { dir: f.dir.clone(), entry: entry.clone() }) }
+    }
+    s.resolve(c, files)
+}
+
+const DEBIAN_DIRS: [str; 4] = ["amd64/bt-cd/", "amd64/bt-dvd/", "arm64/bt-cd/", "arm64/bt-dvd/"]
+
+fn Search.search_debian(s: Search, c: Ctx, base: std.url.Url) -> Vec<Observation> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let current = at(base, "debian-cd/current/")
+    let files: Vec<InFolder> = []
+    for f in s.folders(c, [at(current, dir) for dir in DEBIAN_DIRS])? {
+        for entry in f.entries { files.push(InFolder { dir: f.dir.clone(), entry: entry.clone() }) }
+    }
+    s.resolve(c, files)
+}
+
+fn Search.folder(s: Search, c: Ctx, dir: std.url.Url) -> Result<Folder, Failure> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let page: Result<Vec<u8>, Failure> = try { s.page(c, dir, LISTING_CAP, .Listing)? }
+    match page {
+        .Err(e) => .Err(e.clone()),
+        .Ok(body) => {
+            let read: Result<Vec<listing.Entry>, Unread> = try { listing.read(body)? }
+            match read { .Ok(entries) => .Ok(Folder { dir: dir.clone(), entries: entries.clone() }), .Err(e) => .Err(.BadResponse(e.why.clone())) }
+        }
+    }
+}
+
+/// The folders at `dirs`, all asked for at once. Those that failed are left out, unless all did.
+fn Search.folders(s: Search, c: Ctx, dirs: Vec<std.url.Url>) -> Vec<Folder> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let read: Vec<Result<Folder, Failure>> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<Result<Folder, Failure>, std.tasks.NoError>> = []
+        for i in 0..dirs.len() { tasks.push(fork { s.folder(c, dirs[i]) }) }
+        for t in move tasks { read.push(std.tasks.Task.join_ok(move t)) }
+    }
+    let first: Option<Failure> = .None
+    let out: Vec<Folder> = []
+    for r in read {
+        match r {
+            .Ok(f) => out.push(Folder { dir: f.dir.clone(), entries: f.entries.clone() }),
+            .Err(e) => if first.is_none() { first = .Some(e.clone()) },
+        }
+    }
+    if first is .Some(why) {
+        if out.is_empty() { fail why.clone() }
+        c.mark_partial()
+    }
+    out
+}
+
+fn key_of(f: InFolder) -> HashKey { HashKey { url: at(f.dir, f.entry.file).text.clone(), modified: f.entry.modified } }
+
+/// The releases of `files` the search covers, hashed as far as there is time. The rest is hashed behind it, for
+/// the next search.
+fn Search.resolve(s: Search, c: Ctx, files: Vec<InFolder>) -> Vec<Observation> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let covered: Vec<InFolder> = []
+    for f in files { if c.terms.covers(f.entry.name()) { covered.push(InFolder { dir: f.dir.clone(), entry: f.entry.clone() }) } }
+    let out: Vec<Observation> = []
+    scope(max_concurrency = 3) {
+        let tasks: Vec<std.tasks.Task<Option<Observation>, std.tasks.NoError>> = []
+        for i in 0..covered.len() { tasks.push(fork { s.official(c, covered[i]) }) }
+        for t in move tasks { if std.tasks.Task.join_ok(move t) is .Some(o) { out.push(o.clone()) } }
+    }
+    let rest: Vec<HashKey> = []
+    for f in files { if !c.terms.covers(f.entry.name()) && s.stores.hashes.claim(key_of(f)) { rest.push(key_of(f)) } }
+    if !rest.is_empty() { let _ = s.later(.Hash { files: rest }) }
+    out
+}
+
+fn Search.official(s: Search, c: Ctx, f: InFolder) -> Option<Observation> needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    let key = key_of(f)
+    let meta: Option<Metainfo> = s.stores.hashes.get(key)
+    if meta.is_none() { meta = s.hash(key, c.deadline.saturating_sub(HASHING_ENDS)) }
+    if meta.is_none() { c.mark_partial() }
+    listing.official(f.entry, f.dir, at(f.dir, f.entry.file), meta)
+}
+
+/// Fetches and hashes the `.torrent` at `key`, and keeps what it holds.
+fn Search.hash(s: Search, key: HashKey, until: u64) -> Option<Metainfo> needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    let url = parse_url(key.url) ?? return .None
+    let body: Option<Vec<u8>> = try fetch(Ask { url, cap: TORRENT_CAP, until })
+    let read: Option<Metainfo> = try Metainfo.parse(body ?? return .None)
+    if read is .Some(meta) { s.stores.hashes.insert(key, meta) }
+    read
+}
+
+/// Hashes what a search did not wait for.
+fn Search.hash_rest(s: Search, files: Vec<HashKey>) needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() + HASH_REST_WITHIN
+    scope(max_concurrency = 3) {
+        let tasks: Vec<std.tasks.Task<Option<Metainfo>, std.tasks.NoError>> = []
+        for i in 0..files.len() { tasks.push(fork { s.hash(files[i], until) }) }
+        for t in move tasks { let _ = std.tasks.Task.join_ok(move t) }
+    }
+    s.stores.save()
+}
+
+// ---- Academic Torrents ----
+
+const ACADEMIC: str = "academictorrents.xml"
+const ACADEMIC_RESULTS: u64 = 100
+
+/// Academic Torrents publishes its whole catalog as one RSS file and has no search endpoint, so the catalog is
+/// kept on disk for a day and searched locally.
+fn Search.search_academic(s: Search, c: Ctx, base: std.url.Url) -> Vec<Observation> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let left = c.deadline.saturating_sub(std.sys.Clock.now())
+    if !s.stores.loading.acquire_timeout(1, std.time.Duration { ns: left.to_i64() }) { fail Failure.Timeout }
+    let items: Result<Vec<Observation>, Failure> = try { s.academic_items(c, base)? }
+    s.stores.loading.release(1)
+    let all: Vec<Observation> = match items { .Ok(all) => all.clone(), .Err(why) => fail why.clone() }
+    let out: Vec<Observation> = []
+    for o in all { if out.len() < ACADEMIC_RESULTS && c.terms.covers(o.name) { out.push(o.clone()) } }
+    out
+}
+
+fn Search.academic_items(s: Search, c: Ctx, base: std.url.Url) -> Vec<Observation> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let loaded: Option<Loaded> = s.stores.academic.with { mut l => l.clone() }
+    if loaded.is_none() {
+        if s.stores.get(ACADEMIC) is .Some(kept) {
+            let read: Option<Vec<Observation>> = try academic.parse(kept.bytes, base)
+            if read is .Some(items) { loaded = .Some(Loaded { fetched: kept.at, items: items.clone() }) }
+        }
+        let now_loaded = loaded.clone()
+        s.stores.academic.with { mut l => l = now_loaded.clone() }
+    }
+    let now = std.sys.Clock.wall().ns
+    if loaded is .Some(l) { if now >= l.fetched && (now - l.fetched).to_u64() < FRESH_FOR { return l.items.clone() } }
+    let fetched: Result<(Vec<u8>, Vec<Observation>), Failure> = try {
+        let body = get(c, at(base, "database.xml"), 32 << 20)?
+        let items = academic.parse(body, base) catch { e => fail Failure.BadResponse(e.why.clone()) }
+        (body, items)
+    }
+    match fetched {
+        .Ok(got) => {
+            s.stores.put(ACADEMIC, got.0)
+            let fresh = Loaded { fetched: now, items: got.1.clone() }
+            s.stores.academic.with { mut l => l = .Some(fresh.clone()) }
+            got.1.clone()
+        }
+        .Err(why) => match loaded {
+            .Some(stale) => {
+                c.mark_partial()
+                stale.items.clone()
+            }
+            .None => fail why.clone(),
+        },
+    }
+}
+
+// ---- archive.org ----
+
+/// The items of the wanted title, most downloaded first, whose files a title's search reads.
+const FILES_OF: u64 = 12
+/// How long into a title's search those lists may come, most about a second after archive.org's answer. By then a
+/// title play still waits for a lawful catalog, which it does for 2.5 seconds before another index's strong swarm
+/// may go first. A list that comes later serves the next search, and its item ranks without it now.
+const LISTS_BY: u64 = 2_000_000_000
+/// How long one list may take to come, whoever waits for it.
+const LIST_WITHIN: u64 = 10_000_000_000
+/// The lists kept before all are read again.
+const LISTS_KEPT: u64 = 512
+/// What the kept lists may take under the cache folder. Past it the oldest go first.
+const LISTS_BUDGET: u64 = 16 << 20
+/// How often a search looks whether what another task fetches for it has come.
+const LOOK_EVERY: i64 = 10
+
+fn Search.search_archive_org(s: Search, c: Ctx, base: std.url.Url) -> Vec<Observation> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let body = get(c, archive_org.question(base, c.terms.words), 4 << 20)?
+    let items = archive_org.items(body, base) catch { e => fail Failure.BadResponse(e.why.clone()) }
+    let out: Vec<Observation> = [i.observation.clone() for i in items]
+    let wanted: core.Wanted = c.wanted ?? return out
+    let of_title: Vec<u64> = []
+    for i in 0..items.len() {
+        if of_title.len() < FILES_OF && out[i].category == .Some(core.Category.Video) && wanted.fit(out[i].name).is_some() { of_title.push(i) }
+    }
+    // All are asked for before the first is waited for.
+    for i in of_title { s.ask_list(base, items[i].id) }
+    let until = std.num.min<u64>(c.started + LISTS_BY, c.deadline)
+    for i in of_title { out[i].videos = s.files(c, items[i].id, until) }
+    out
+}
+
+fn Search.ask_list(s: Search, base: std.url.Url, id: str) {
+    let ask = s.stores.lists.with { mut lists =>
+        let known = lists.contains(id)
+        if !known {
+            if lists.len() >= LISTS_KEPT { lists.clear() }
+            lists.insert(id.clone(), FileList.Reading)
+        }
+        !known
+    }
+    if ask { if !s.later(.Files { id: id.clone(), url: archive_org.files_url(base, id) }) { s.stores.lists.with { mut lists => lists.insert(id.clone(), FileList.Missing) } } }
+}
+
+/// The video files of the item `id`, from archive.org's list of its files, by `until`. None when the list has not
+/// come by then or will not, and the search is then partial.
+fn Search.files(s: Search, c: Ctx, id: str, until: u64) -> Vec<VideoFile> needs { std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let list: Option<FileList> = s.stores.lists.with { mut lists => lists.get_cloned(id) }
+        match list {
+            .Some(.Read(files)) => return files.clone(),
+            .Some(.Reading) => {
+                if std.sys.Clock.now() >= until { break }
+                let slept: Option<()> = try std.tasks.sleep(std.time.millis(LOOK_EVERY))
+                if slept.is_none() { break }
+            }
+            .Some(.Missing) | .None => {
+                // The next search asks again.
+                s.stores.lists.with { mut lists => let _ = lists.remove(id) }
+                break
+            }
+        }
+    }
+    c.mark_partial()
+    []
+}
+
+fn Search.read_list(s: Search, id: str, url: std.url.Url) needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let list: FileList = match s.list_of(id, url) { .Some(files) => .Read(files.clone()), .None => .Missing }
+    s.stores.lists.with { mut lists => if lists.contains(id) { lists.insert(id.clone(), list.clone()) } }
+}
+
+fn Search.list_of(s: Search, id: str, url: std.url.Url) -> Option<Vec<VideoFile>> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let name = "files/$id.json"
+    if s.stores.get(name) is .Some(kept) {
+        if kept.age() < FRESH_FOR {
+            let files: Option<Vec<VideoFile>> = try archive_org.video_files(kept.bytes)
+            if files.is_some() { return files }
+        }
+    }
+    let fetched: Option<Vec<u8>> = try fetch(Ask { url: url.clone(), cap: 2 << 20, until: std.sys.Clock.now() + LIST_WITHIN })
+    let body: Vec<u8> = fetched ?? return .None
+    let files: Option<Vec<VideoFile>> = try archive_org.video_files(body)
+    if files.is_some() && s.stores.keeps {
+        s.stores.put(name, body)
+        s.stores.store.trim("files", LISTS_BUDGET)
+    }
+    files
+}

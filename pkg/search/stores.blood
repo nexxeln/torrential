@@ -1,0 +1,139 @@
+/// What searches keep between them: hashed `.torrent` files, the official listing pages, the Academic Torrents
+/// catalog, and archive.org's lists of files.
+namespace search
+
+pub struct Stores {
+    /// Files under the cache folder. Without one nothing is written, and `keeps` is false.
+    store: Store
+    keeps: bool
+    hashes: Hashes
+    /// The pages being fetched again behind a search.
+    refreshing: std.sync.Mutex<Vec<str>>
+    academic: std.sync.Mutex<Option<Loaded>>
+    /// Held while the catalog is read or fetched, so searches at once fetch it once.
+    loading: std.sync.Semaphore
+    /// Items' lists of their files, each read once by this engine and shared by the searches that ask while it
+    /// comes, such as a title's two queries. Under the cache folder each is kept for a day, as
+    /// `files/<identifier>.json`, so a later engine has it at once.
+    lists: std.sync.Mutex<std.BTreeMap<str, FileList>>
+}
+
+/// The Academic Torrents catalog and when it was fetched, in nanoseconds since 1970.
+@derive(Eq)
+struct Loaded { fetched: i64, items: Vec<Observation> }
+
+@derive(Eq, Show)
+enum FileList { Reading, Read(Vec<VideoFile>), Missing }
+
+fn Stores.new(dir: Option<str>) -> Stores needs { std.sys.Fs } {
+    let store = Store.new(dir)
+    let known: std.BTreeMap<HashKey, Metainfo> = match dir { .Some(_) => stored_hashes(store), .None => std.BTreeMap.new() }
+    Stores {
+        store, keeps: dir.is_some(), hashes: Hashes.new(move known)
+        refreshing: std.sync.Mutex.new<Vec<str>>([]), academic: std.sync.Mutex.new<Option<Loaded>>(.None), loading: std.sync.Semaphore.new(1)
+        lists: std.sync.Mutex.new<std.BTreeMap<str, FileList>>(std.BTreeMap.new())
+    }
+}
+
+fn Stores.close(move s: Stores) {
+    let Stores { store, hashes, refreshing, academic, loading, lists, .. } = s
+    Store.close(move store)
+    Hashes.close(move hashes)
+    let _ = std.sync.Mutex.into_inner(move refreshing)
+    let _ = std.sync.Mutex.into_inner(move academic)
+    let _ = std.sync.Mutex.into_inner(move lists)
+}
+
+fn Stores.get(s: Stores, name: str) -> Option<Kept> needs { std.sys.Fs } { if s.keeps { s.store.get(name) } else { .None } }
+
+fn Stores.put(s: Stores, name: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } { if s.keeps { let _ = s.store.put(name, bytes) } }
+
+// ---- hashes ----
+
+const HASHES: str = "torrent-hashes.json"
+const HASHES_KEPT: u64 = 256
+
+/// A `.torrent` file by its address and when its listing says it changed.
+@derive(Eq, Ord, Show)
+struct HashKey { url: str, modified: Option<i64> }
+
+struct Hashes {
+    known: std.sync.Mutex<std.BTreeMap<HashKey, Metainfo>>
+    claimed: std.sync.Mutex<std.BTreeMap<HashKey, bool>>
+    unsaved: std.sync.Atomic<bool>
+    saving: std.sync.Semaphore
+}
+
+@derive(Eq, std.Json)
+struct StoredHash { url: str, modified: Option<i64>, hash: core.InfoHash, size: Option<u64>, trackers: Vec<str> }
+
+fn Hashes.new(move known: std.BTreeMap<HashKey, Metainfo>) -> Hashes {
+    Hashes {
+        known: std.sync.Mutex.new<std.BTreeMap<HashKey, Metainfo>>(known), claimed: std.sync.Mutex.new<std.BTreeMap<HashKey, bool>>(std.BTreeMap.new())
+        unsaved: std.sync.Atomic.new<bool>(false), saving: std.sync.Semaphore.new(1)
+    }
+}
+
+fn Hashes.close(move h: Hashes) {
+    let Hashes { known, claimed, .. } = h
+    let _ = std.sync.Mutex.into_inner(move known)
+    let _ = std.sync.Mutex.into_inner(move claimed)
+}
+
+/// Whether the caller is the first to see `key`, whose file no one has hashed, and should.
+fn Hashes.claim(h: Hashes, key: HashKey) -> bool {
+    if h.get(key).is_some() { return false }
+    h.claimed.with { mut claimed =>
+        let first = !claimed.contains(key)
+        if first { claimed.insert(key.clone(), true) }
+        first
+    }
+}
+
+fn Hashes.get(h: Hashes, key: HashKey) -> Option<Metainfo> { h.known.with { mut known => known.get_cloned(key) } }
+
+fn Hashes.insert(h: Hashes, key: HashKey, meta: Metainfo) {
+    h.known.with { mut known =>
+        known.insert(key.clone(), meta.clone())
+        trim_hashes(mut known)
+    }
+    h.unsaved.store(true, .SeqCst)
+}
+
+/// Keeps the files that changed last.
+fn trim_hashes(mut known: std.BTreeMap<HashKey, Metainfo>) {
+    if known.len() <= HASHES_KEPT { return }
+    let keys = known.keys_cloned()
+    keys.sort_by({ a, b => b.modified.cmp(a.modified) })
+    for i in HASHES_KEPT..keys.len() { let _ = known.remove(keys[i]) }
+}
+
+fn stored_hashes(store: Store) -> std.BTreeMap<HashKey, Metainfo> needs { std.sys.Fs } {
+    let known: std.BTreeMap<HashKey, Metainfo> = std.BTreeMap.new()
+    if store.get(HASHES) is .Some(kept) {
+        for s in read_hashes(kept.bytes) { known.insert(HashKey { url: s.url.clone(), modified: s.modified }, Metainfo { hash: s.hash, size: s.size, trackers: s.trackers.clone() }) }
+    }
+    known
+}
+
+fn read_hashes(body: [u8]) -> Vec<StoredHash> {
+    let all: Option<Vec<StoredHash>> = try std.json.decode_bytes<Vec<StoredHash>>(body)
+    all ?? []
+}
+
+/// Writes what was hashed since the last time, with what another engine wrote meanwhile.
+fn Stores.save(s: Stores) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.keeps { return }
+    s.hashes.saving.acquire(1)
+    if s.hashes.unsaved.swap(false, .SeqCst) {
+        let all = stored_hashes(s.store)
+        let hashed: Vec<(HashKey, Metainfo)> = s.hashes.known.with { mut known => known.entries_cloned() }
+        for (key, meta) in hashed { all.insert(key.clone(), meta.clone()) }
+        trim_hashes(mut all)
+        // The map is in the order 0.8.1 writes them: by address, then by time.
+        let rows: Vec<StoredHash> = []
+        all.for_each { key, meta => rows.push(StoredHash { url: key.url.clone(), modified: key.modified, hash: meta.hash, size: meta.size, trackers: meta.trackers.clone() }) }
+        if !s.store.put(HASHES, std.bytes.of_str(std.json.encode_pretty(rows))) { s.hashes.unsaved.store(true, .SeqCst) }
+    }
+    s.hashes.saving.release(1)
+}
