@@ -3,8 +3,21 @@ namespace core
 
 /// The identity torrential uses everywhere: the v1 infohash, or the v2 infohash truncated to 20 bytes,
 /// which is what BitTorrent v2 uses on the DHT and trackers.
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Hash)
 pub struct TorrentId { pub bytes: [u8; 20] }
+
+/// By their bytes, eight at a time.
+impl std.Ord for TorrentId {
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        let (x, y): ([u8], [u8]) = (a.bytes, b.bytes)
+        for at in [0u64, 8] {
+            let (p, q) = (std.bytes.load_u64_be(x, at), std.bytes.load_u64_be(y, at))
+            if p != q { return p.cmp(q) }
+        }
+        std.bytes.load_u32_be(x, 16).cmp(std.bytes.load_u32_be(y, 16))
+    }
+    fn unordered(_: Self) -> bool { false }
+}
 
 pub fn TorrentId.hex(id: TorrentId) -> str { std.enc.hex_str(id.bytes) }
 

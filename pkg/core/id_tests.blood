@@ -109,3 +109,18 @@ test "skips say why in words, which a read leaves out" {
         assert core.json.decode<Skip>(c.1)? == c.0
     }
 }
+
+test "IDs are in the order of their bytes" {
+    let id = id_of(ARCH)
+    assert id.cmp(id) == .Equal
+    for at in 0..20u64 {
+        for (low, high) in [(0u8, 1u8), (127, 128), (1, 255)] {
+            let (a, b) = (id, id)
+            a.bytes[at] = low
+            b.bytes[at] = high
+            // What comes after the first difference does not count.
+            for after in at + 1..20 { a.bytes[after] = 255; b.bytes[after] = 0 }
+            assert a.cmp(b) == .Less && b.cmp(a) == .Greater && a != b
+        }
+    }
+}
