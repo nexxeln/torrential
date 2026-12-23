@@ -69,7 +69,7 @@ crates/daemon/src/daemon/playing.rs::once_an_update_finds_nothing_playing_no_str
 crates/daemon/src/daemon/playing.rs::the_wait_for_quiet_ends_when_the_last_stream_closes = pkg/daemon/streams_tests.blood::an update waits until nothing plays, then no stream starts until it lets go
 crates/daemon/src/daemon/shelf.rs::a_forgotten_video_leaves_its_title_and_the_recent_list = pkg/daemon/store_tests.blood::recent lists the newest video of each title newest first, without a forgotten one
 crates/daemon/src/daemon/shelf.rs::recent_lists_the_newest_video_of_each_title_newest_first = pkg/daemon/store_tests.blood::recent lists the newest video of each title newest first, without a forgotten one
-crates/daemon/src/daemon/store.rs::a_database_from_0_4_0_gains_devices_and_plays_and_keeps_its_downloads = pkg/daemon/store_tests.blood::a database from 0.4.0 gains plays and keeps its downloads
+crates/daemon/src/daemon/store.rs::a_database_from_0_4_0_gains_devices_and_plays_and_keeps_its_downloads = pkg/daemon/store_tests.blood::a database from 0.4.0 gains devices and plays and keeps its downloads
 crates/daemon/src/daemon/store.rs::a_title_link_keeps_whether_it_played_and_goes_with_its_job = pkg/daemon/store_tests.blood::a title link keeps whether it played and goes with its download
 crates/daemon/src/daemon/store.rs::both_hashes_of_a_hybrid_resolve_to_one_job = pkg/daemon/store_tests.blood::both hashes of a hybrid lead to one download
 crates/daemon/src/daemon/store.rs::jobs_round_trip_through_every_intent = pkg/daemon/store_tests.blood::downloads round-trip through every intent
