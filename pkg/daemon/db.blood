@@ -26,7 +26,7 @@ pub fn Db.connect(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { c
 
 fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let existed = std.sys.Fs.exists(path) ?? false
-    let conn = match (try unlocked(path, false)) { .Ok(conn) => move conn, .Err(e) => fail if e is .Busy { sql_error(path, e) } else { corrupt(path, bsqlite.error_text(e)) } }
+    let conn = match (try unlocked(path, false)) { .Ok(conn) => move conn, .Err(e) => fail if e is .Busy { sql_error(path, e) } else { corrupt(path, sqlite_text(e)) } }
     defer bsqlite.Database.close(move conn)
     let mode = first_text(path, mut conn, "PRAGMA journal_mode = WAL")?
     if core.text.ascii_lower(mode) != "wal" {
@@ -176,7 +176,7 @@ fn migrate(path: str, mut conn: bsqlite.Database, steps: Vec<str>) needs { std.s
         .Ok(_) => {}
         .Err(e) => {
             let _ = try conn.exec("ROLLBACK;")
-            fail corrupt(path, "migration failed: ${bsqlite.error_text(e)}")
+            fail corrupt(path, "migration failed: ${sqlite_text(e)}")
         }
     }
 }
@@ -239,11 +239,21 @@ fn give_up(move st: bsqlite.Statement) {
     }
 }
 
+/// What SQLite calls `e`.
+fn sqlite_text(e: bsqlite.Error) -> str {
+    match e {
+        .Corrupt | .Truncated => "database disk image is malformed",
+        .InvalidHeader => "file is not a database",
+        .Io => "disk I/O error",
+        _ => bsqlite.error_text(e),
+    }
+}
+
 pub fn sql_error(path: str, e: bsqlite.Error) -> core.Error {
     match e {
-        .Corrupt | .InvalidHeader => corrupt(path, bsqlite.error_text(e)),
+        .Corrupt | .Truncated | .InvalidHeader => corrupt(path, sqlite_text(e)),
         .Full => core.Error.new(.StorageError, "the disk containing $path is full").hinted("free some space on that disk"),
-        _ => core.Error.new(.StateCorrupt, "$path: ${bsqlite.error_text(e)}")
+        _ => core.Error.new(.StateCorrupt, "$path: ${sqlite_text(e)}")
             .hinted("see ${daemon.files.join(daemon.files.parent(path) ?? "", "engine.log")}"),
     }
 }
