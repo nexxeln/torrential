@@ -98,7 +98,7 @@ test "the reserve is two percent, between two and ten GiB" {
 }
 
 test "a path's name and the folder it is in" {
-    let cases = [("/a/b", "b", "/a"), ("/a", "a", "/"), ("a", "a", ""), ("/a/b/", "b", "/a"), ("/", "", "-"), ("/a/..", "", "/a"), ("//a", "a", "/")]
+    let cases = [("/a/b", "b", "/a"), ("/a", "a", "/"), ("a", "a", ""), ("/a/b/", "b", "/a"), ("/", "", "-"), ("/a/..", "", "/a"), ("//a", "a", "/"), ("/a/b/.", "b", "/a"), ("//", "", "-"), ("./a", "a", ".")]
     for c in cases {
         assert (daemon.files.name(c.0) ?? "") == c.1
         assert (daemon.files.parent(c.0) ?? "-") == c.2

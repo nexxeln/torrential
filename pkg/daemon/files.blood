@@ -26,11 +26,11 @@ pub fn join(dir: str, name: str) -> str {
     if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
 }
 
-/// The path without the slashes at its end.
+/// Where the path ends without the slashes, and the parts that are `.`, at its end.
 fn bare(path: str) -> u64 {
     let end = path.len()
     let bytes: [u8] = path
-    while end > 1 && bytes[end - 1] == 47 { end -= 1 }
+    while end > 1 && (bytes[end - 1] == 47 || bytes[end - 1] == 46 && bytes[end - 2] == 47) { end -= 1 }
     end
 }
 
@@ -52,8 +52,9 @@ pub fn name(path: str) -> Option<str> {
 
 /// The folder `path` is in. None for the root and for nothing, and empty for a bare name.
 pub fn parent(path: str) -> Option<str> {
-    if path.len() == 0 || path == "/" { return .None }
-    match last_slash(path, bare(path)) {
+    let end = bare(path)
+    if end == 0 || path[0..end] == "/" { return .None }
+    match last_slash(path, end) {
         .Some(0) => .Some("/"),
         .Some(i) => .Some(path[0..bare(path[0..i])].clone()),
         .None => .Some(""),
