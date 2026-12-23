@@ -1,0 +1,61 @@
+/// Requests to the engine. Each sends a message once its whole answer is here.
+namespace web.net
+
+struct Request { id: u32, on: web.Msg, abort: web.js.Val, slot: u32, status: u64 }
+
+pub struct Net { requests: Vec<Request>, next: u32 }
+
+/// Where a request is: its response arrived, its body did, or either failed.
+@derive(Copy)
+pub enum Stage { Answered, Read, Broken }
+
+pub fn Net.new() -> Net { Net { requests: [], next: 1 } }
+
+/// Asks the engine for `path`, with `body` as JSON when it is not empty. `on` hears the reply. Answers
+/// a number that `stop` takes.
+pub fn Net.send(mut n: Net, mut slots: web.dom.Slots, path: str, body: str, move on: web.Msg) -> u32 needs { web.js.Js } {
+    let id = n.next
+    n.next += 1
+    let abort = web.js.GLOBAL.get("AbortController").make([]).keep()
+    let options = web.js.object([("signal", abort.get("signal"))])
+    if !body.is_empty() {
+        options.set("method", web.js.text("POST"))
+        options.set("headers", web.js.object([("content-type", web.js.text("application/json"))]))
+        options.set("body", web.js.text(body))
+    }
+    let promise = web.js.GLOBAL.call("fetch", [web.js.text(path), options])
+    let slot = slots.settle(promise, .Net { id, stage: .Answered }, .Net { id, stage: .Broken })
+    n.requests.push(Request { id, on, abort, slot, status: 0 })
+    id
+}
+
+/// Moves a request on. Answers the message it was for and its reply once it has ended.
+pub fn Net.step(mut n: Net, mut slots: web.dom.Slots, id: u32, stage: Stage, value: web.js.Val) -> Option<(web.Msg, web.api.Reply)> needs { web.js.Js } {
+    if n.requests.find_index({ r => r.id == id }) is .Some(at) {
+        if stage is .Answered {
+            n.requests[at].status = value.get("status").number().to_u64()
+            n.requests[at].slot = slots.settle(value.call("text", []), .Net { id, stage: .Read }, .Net { id, stage: .Broken })
+            return .None
+        }
+        if n.requests.try_remove(at) is .Some(r) {
+            r.abort.release()
+            let reply: web.api.Reply = match stage {
+                .Read => .Answer { status: r.status, body: value.to_text() },
+                _ => .Broken,
+            }
+            return .Some((r.on, reply))
+        }
+    }
+    .None
+}
+
+/// Leaves a request. Nothing hears of it again.
+pub fn Net.stop(mut n: Net, mut slots: web.dom.Slots, id: u32) needs { web.js.Js } {
+    if n.requests.find_index({ r => r.id == id }) is .Some(at) {
+        if n.requests.try_remove(at) is .Some(r) {
+            slots.drop(r.slot)
+            let _ = r.abort.call("abort", [])
+            r.abort.release()
+        }
+    }
+}

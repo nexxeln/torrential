@@ -1,0 +1,192 @@
+/// torrential's web app. The page calls `start` once, and `call` for everything the browser says
+/// after that. Each call changes the app's state and draws the page again.
+namespace web
+
+/// Everything that can happen.
+pub enum Msg {
+    /// A request to the engine moved on.
+    Net { id: u32, stage: web.net.Stage },
+    /// The engine answered with the download of the video to play.
+    Played,
+    /// The engine said what is in the video's file.
+    MediaRead,
+    /// The video element is on the page.
+    VideoReady,
+    /// The video element said something.
+    VideoSaid,
+    /// Starts the video.
+    Play,
+    Plays,
+    PlayRefused,
+    Retry,
+    Back,
+    Pressed,
+}
+
+/// The steps between opening a video and having something to play.
+pub enum Stage {
+    Starting,
+    Reading { play: web.api.PlayInfo },
+    Ready { play: web.api.PlayInfo, media: web.api.MediaInfo },
+    Failed { error: web.api.Error, name: Option<str> },
+}
+
+pub struct App {
+    page: web.dom.Mounted
+    slots: web.dom.Slots
+    net: web.net.Net
+    /// The release or download to watch, and its file.
+    target: str
+    file: Option<u64>
+    stage: Stage
+    video: web.video.Video = web.video.Video {}
+    /// The browser refused to start without a click.
+    needs_click: bool = false
+}
+
+@derive(std.Json)
+struct PlayAsk {
+    r#ref: str
+    @std.Json(omit_empty: true) file: Option<u64>
+}
+
+fn begin(mut a: App) needs { web.js.Js } {
+    a.stage = .Starting
+    a.needs_click = false
+    let ask = std.json.encode(PlayAsk { r#ref: a.target.clone(), file: a.file })
+    let _ = a.net.send(mut a.slots, "/api/play", ask, .Played)
+}
+
+fn update(mut a: App, move msg: Msg, value: web.js.Val, move reply: web.api.Reply) needs { web.js.Js } {
+    match move msg {
+        .Net { id, stage } => {
+            if a.net.step(mut a.slots, id, stage, value) is .Some(ended) {
+                let (then, said) = move ended
+                update(mut a, move then, value, move said)
+            }
+        }
+        .Played => match (try reply.read<web.api.PlayInfo>()) {
+            .Ok(play) => {
+                web.js.document().set("title", web.js.text("${web.names.readable(play.name).title} · torrential"))
+                let _ = a.net.send(mut a.slots, "/api/media?id=${play.id}&file=${play.video.index}", "", .MediaRead)
+                a.stage = .Reading { play }
+            }
+            .Err(error) => a.stage = .Failed { error, name: .None },
+        },
+        .MediaRead => {
+            let was = std.mem.replace(mut a.stage, .Starting)
+            if move was is .Reading { play } {
+                a.stage = match (try reply.read<web.api.MediaInfo>()) {
+                    .Ok(media) => .Ready { play, media },
+                    .Err(error) => .Failed { error, name: Option.Some(play.name) },
+                }
+            }
+        }
+        .VideoReady => {
+            a.video.element.release()
+            a.video = web.video.Video { element: value.keep() }
+            if a.stage is .Ready { play, .. } { a.video.element.set("src", web.js.text(play.video.url)) }
+            update(mut a, .Play, value, .Broken)
+        }
+        .Play => {
+            let _ = a.slots.settle(a.video.element.call("play", []), .Plays, .PlayRefused)
+        }
+        .Plays => a.needs_click = false,
+        .PlayRefused => a.needs_click = value.get("name").to_text() == "NotAllowedError",
+        .VideoSaid => a.video.heard(value.get("type").to_text()),
+        .Retry => begin(mut a),
+        .Back => {
+            let history = web.js.GLOBAL.get("history")
+            if history.get("state").get("inApp").truthy() {
+                let _ = history.call("back", [])
+            } else {
+                web.js.GLOBAL.get("location").set("href", web.js.text("/"))
+            }
+        }
+        .Pressed => if value.get("key").to_text() == "Escape" && !(a.stage is .Ready { .. }) {
+            let _ = value.call("preventDefault", [])
+            update(mut a, .Back, value, .Broken)
+        },
+    }
+}
+
+fn view(a: App) -> Vec<web.dom.Node> {
+    let heading: Option<web.chrome.Heading> = .None
+    let inner = match a.stage {
+        .Starting => web.chrome.starting(0, .None, web.dom.none()),
+        .Reading { play } => web.chrome.starting(1, .Some(play.name.clone()), web.chrome.readout(play.job)),
+        .Failed { error, name } => {
+            if name is .Some(n) { heading = .Some(web.chrome.release_heading(n)) }
+            web.chrome.problem("This video cannot start", error, .Retry, .Back)
+        }
+        .Ready { play, .. } => {
+            let v = a.video
+            let starting = !v.started && v.waiting
+            if !starting { heading = .Some(web.chrome.release_heading(play.name)) }
+            let attrs: Vec<web.dom.Attr> = [web.dom.set("playsinline", ""), web.dom.class("absolute inset-0 size-full"), .Ready { message: .VideoReady }]
+            for event in web.video.EVENTS { attrs.push(web.dom.on(event, .VideoSaid)) }
+            let cover = if starting { web.chrome.starting(2, .Some(play.name.clone()), web.chrome.readout(play.job)) } else { web.dom.none() }
+            // Shown while it waits too: iOS buffers nothing until a tap starts the video.
+            let start = if v.paused && a.needs_click {
+                web.dom.el("button", [
+                    web.dom.set("type", "button"),
+                    web.dom.set("aria-label", "Play"),
+                    web.dom.on("click", .Play),
+                    web.dom.class("absolute top-1/2 left-1/2 flex size-20 -translate-1/2 items-center justify-center rounded-full bg-black/55 inset-ring inset-ring-white/20 backdrop-blur-sm hover:bg-black/70"),
+                ], [web.dom.svg(web.icon.play_24(), "size-6 fill-ink")])
+            } else {
+                web.dom.none()
+            }
+            web.dom.div("relative size-full overflow-hidden bg-black select-none", [web.dom.el("video", move attrs, []), cover, start])
+        }
+    }
+    [web.dom.el("main", [web.dom.class("fixed inset-0 bg-black text-soft")], [
+        web.dom.div("relative size-full", [
+            inner,
+            web.dom.div("absolute inset-x-0 top-0 z-10", [web.chrome.top_bar(heading, web.dom.none(), .Back)]),
+        ]),
+    ])]
+}
+
+/// Draws the page, and lets the app hear what drawing told until there is no more to tell.
+fn draw(mut a: App) needs { web.js.Js } {
+    loop {
+        let told: Vec<web.dom.Told> = []
+        let tree = view(a)
+        a.page.show(mut a.slots, move tree, mut told)
+        if told.is_empty() { break }
+        for t in move told { update(mut a, move t.message, t.element, .Broken) }
+    }
+}
+
+/// Starts the app on the page. Answers the handle that `call` takes.
+pub fn start() -> u64 needs { web.js.Js } {
+    let root = web.js.document().call("getElementById", [web.js.text("root")])
+    let here = web.js.GLOBAL.get("location")
+    let path = here.get("pathname").to_text()
+    let asked = web.js.GLOBAL.get("URLSearchParams").make([here.get("search")]).call("get", [web.js.text("file")])
+    let target = if path.starts_with("/watch/") { path[7..path.len()].clone() } else { "" }
+    let a = App {
+        page: web.dom.mount(root),
+        slots: web.dom.Slots.new(),
+        net: web.net.Net.new(),
+        target: web.js.GLOBAL.call("decodeURIComponent", [web.js.text(target)]).to_text(),
+        file: if asked.exists() { .Some(asked.number().to_u64()) } else { .None },
+        stage: .Starting,
+    }
+    let (pressed, _) = a.slots.always(.Pressed)
+    let _ = web.js.GLOBAL.call("addEventListener", [web.js.text("keydown"), pressed])
+    begin(mut a)
+    draw(mut a)
+    std.hot.box_new(move a)
+}
+
+/// Hears a call from the browser: the callback's number, and the array of what it was given.
+pub fn call(app: u64, id: u32, args: u32) needs { web.js.Js } {
+    std.hot.with_box_mut<App, ()>(app) { mut a =>
+        if a.slots.take(id) is .Some(message) {
+            update(mut a, move message, web.js.Val { raw: args }.at(0), .Broken)
+            draw(mut a)
+        }
+    }
+}

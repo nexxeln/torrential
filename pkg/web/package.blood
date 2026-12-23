@@ -1,0 +1,5 @@
+/// The web app: its state, its pages, and the bridge it reaches the browser through.
+Package {
+    name: "web"
+    ffi: Ffi { symbols: ["js_*"] }
+}

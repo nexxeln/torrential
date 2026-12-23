@@ -1,0 +1,366 @@
+/// A page as a tree of nodes. The app draws its whole tree after each change, and `show` makes the
+/// browser's elements match with as few changes as it can. An element keeps its focus, its scroll
+/// position, and what plays in it for as long as a node with its tag and key stays in its place.
+namespace web.dom
+
+/// What an element has or does.
+pub enum Attr {
+    /// An HTML or SVG attribute.
+    Set { name: str, value: str },
+    /// One property of the element's style. The page's policy refuses whole `style` attributes.
+    Style { name: str, value: str },
+    /// A property of the element, such as an input's `value`, set when it differs from the element's own.
+    Text { name: str, value: str },
+    Flag { name: str, on: bool },
+    /// Sends `message` when the element hears `event`.
+    On { event: str, message: web.Msg },
+    /// Sends `message` with the element once it is on the page.
+    Ready { message: web.Msg },
+    /// Sends `message` when the element has left the page.
+    Gone { message: web.Msg },
+    /// Nothing, for an attribute an element has only sometimes.
+    No,
+}
+
+pub struct Node {
+    /// Empty for text, and `NOTHING` for a place where nothing shows.
+    pub tag: str
+    /// Tells children of one parent apart when they move, come, and go.
+    pub key: str = ""
+    pub text: str = ""
+    pub attrs: Vec<Attr> = []
+    pub kids: Vec<Node> = []
+}
+
+const NOTHING: str = "!"
+
+pub fn el(tag: str, move attrs: Vec<Attr>, move kids: Vec<Node>) -> Node {
+    Node { tag: tag.clone(), attrs, kids }
+}
+
+pub fn div(classes: str, move kids: Vec<Node>) -> Node { el("div", [class(classes)], move kids) }
+pub fn txt(move words: str) -> Node { Node { tag: "", text: words } }
+
+/// A place that shows nothing. The nodes after it keep theirs.
+pub fn none() -> Node { Node { tag: NOTHING } }
+
+pub fn Node.keyed(move n: Node, key: str) -> Node {
+    n.key = key.clone()
+    move n
+}
+
+pub fn Node.with(move n: Node, move a: Attr) -> Node {
+    n.attrs.push(move a)
+    move n
+}
+
+pub fn set(name: str, value: str) -> Attr { .Set { name: name.clone(), value: value.clone() } }
+pub fn class(names: str) -> Attr { .Set { name: "class", value: names.clone() } }
+pub fn style(name: str, value: str) -> Attr { .Style { name: name.clone(), value: value.clone() } }
+pub fn on(event: str, move message: web.Msg) -> Attr { .On { event: event.clone(), message } }
+/// The attribute when `there`, and nothing otherwise.
+pub fn set_if(there: bool, name: str, value: str) -> Attr { if there { set(name, value) } else { .No } }
+
+pub fn svg(icon: web.icon.Icon, classes: str) -> Node {
+    let paths: Vec<Node> = []
+    for p in icon.paths {
+        paths.push(if icon.outline {
+            el("path", [set("stroke-linecap", "round"), set("stroke-linejoin", "round"), set("d", p.d)], [])
+        } else {
+            el("path", [set_if(p.even_odd, "fill-rule", "evenodd"), set("d", p.d), set_if(p.even_odd, "clip-rule", "evenodd")], [])
+        })
+    }
+    let fill = if icon.outline { "none" } else { "currentColor" }
+    el("svg", [
+        set("viewBox", icon.box),
+        set("fill", fill),
+        set_if(icon.outline, "stroke-width", "1.5"),
+        set_if(icon.outline, "stroke", "currentColor"),
+        set("aria-hidden", "true"),
+        set("data-slot", "icon"),
+        set_if(!classes.is_empty(), "class", classes),
+    ], move paths)
+}
+
+/// A message waiting for the browser to call back.
+struct Slot {
+    message: Option<web.Msg>
+    /// Counts the messages this slot has held, so a late call for an earlier one finds nothing.
+    turn: u32
+    once: bool
+    /// The number of a slot that ends with this one: the other half of a promise.
+    other: Option<u32> = .None
+}
+
+/// The messages the browser can send, by the number its callbacks carry: a slot's place, and its turn.
+pub struct Slots { slots: Vec<Slot>, free: Vec<u32> }
+
+const PLACES: u32 = 0x10_0000
+const TURNS: u32 = 0x1000
+
+pub fn Slots.new() -> Slots { Slots { slots: [], free: [] } }
+
+fn Slots.add(mut s: Slots, move message: web.Msg, once: bool) -> u32 {
+    if s.free.try_pop() is .Some(at) {
+        let i = at.to_u64()
+        let turn = (s.slots[i].turn + 1) % TURNS
+        s.slots[i] = Slot { message: Option.Some(move message), turn, once }
+        return turn * PLACES + at
+    }
+    s.slots.push(Slot { message: Option.Some(move message), turn: 0, once })
+    (s.slots.len() - 1).to_u32()
+}
+
+fn Slots.place(s: Slots, id: u32) -> Option<u64> {
+    let at = (id % PLACES).to_u64()
+    if at < s.slots.len() && s.slots[at].turn == id / PLACES && s.slots[at].message.is_some() { .Some(at) } else { .None }
+}
+
+/// Forgets a message. A later call for it finds nothing.
+pub fn Slots.drop(mut s: Slots, id: u32) {
+    if s.place(id) is .Some(at) {
+        s.slots[at].message = .None
+        s.free.push(at.to_u32())
+    }
+}
+
+/// The message for a call from the browser. None once whatever listened is gone.
+pub fn Slots.take(mut s: Slots, id: u32) -> Option<web.Msg> {
+    match s.place(id) {
+        .None => .None,
+        .Some(at) => {
+            let message = s.slots[at].message.clone()
+            if s.slots[at].once {
+                let other = s.slots[at].other
+                s.drop(id)
+                if other is .Some(o) { s.drop(o) }
+            }
+            message
+        }
+    }
+}
+
+/// A callback that sends `message` once, and the number that forgets it.
+pub fn Slots.once(mut s: Slots, move message: web.Msg) -> (web.js.Val, u32) needs { web.js.Js } {
+    let id = s.add(move message, true)
+    (web.js.callback(id), id)
+}
+
+/// A callback that sends `message` every time it is called, and the number that forgets it.
+pub fn Slots.always(mut s: Slots, move message: web.Msg) -> (web.js.Val, u32) needs { web.js.Js } {
+    let id = s.add(move message, false)
+    (web.js.callback(id), id)
+}
+
+/// Sends `kept` when `promise` resolves and `broken` when it rejects. Answers the number that forgets both.
+pub fn Slots.settle(mut s: Slots, promise: web.js.Val, move kept: web.Msg, move broken: web.Msg) -> u32 needs { web.js.Js } {
+    let a = s.add(move kept, true)
+    let b = s.add(move broken, true)
+    s.slots[(a % PLACES).to_u64()].other = .Some(b)
+    s.slots[(b % PLACES).to_u64()].other = .Some(a)
+    let _ = promise.call("then", [web.js.callback(a), web.js.callback(b)])
+    a
+}
+
+struct Listener { event: str, slot: u32, callback: web.js.Val }
+
+/// A node on the page.
+pub struct Mounted {
+    tag: str
+    key: str
+    text: str = ""
+    attrs: Vec<Attr> = []
+    pub element: web.js.Val
+    kids: Vec<Mounted> = []
+    listeners: Vec<Listener> = []
+}
+
+/// What drawing asks the app to hear once the page is up to date.
+pub struct Told { pub message: web.Msg, pub element: web.js.Val }
+
+const SVG: str = "http://www.w3.org/2000/svg"
+
+/// Puts a tree that starts empty under `root`, an element already on the page.
+pub fn mount(root: web.js.Val) -> Mounted needs { web.js.Js } {
+    Mounted { tag: "div", key: "", element: root.keep() }
+}
+
+/// Makes the page under `m` read as `kids`.
+pub fn Mounted.show(mut m: Mounted, mut slots: Slots, move kids: Vec<Node>, mut told: Vec<Told>) needs { web.js.Js } {
+    patch_kids(mut m, mut slots, move kids, mut told)
+}
+
+fn create(mut slots: Slots, move node: Node, mut told: Vec<Told>) -> Mounted needs { web.js.Js } {
+    if node.tag == NOTHING { return Mounted { tag: node.tag, key: node.key, element: web.js.UNDEFINED } }
+    let doc = web.js.document()
+    if node.tag.is_empty() {
+        let element = doc.call("createTextNode", [web.js.text(node.text)]).keep()
+        return Mounted { tag: "", key: node.key, text: node.text, element }
+    }
+    let element = if node.tag == "svg" || node.tag == "path" {
+        doc.call("createElementNS", [web.js.text(SVG), web.js.text(node.tag)]).keep()
+    } else {
+        doc.call("createElement", [web.js.text(node.tag)]).keep()
+    }
+    let made = Mounted { tag: node.tag, key: node.key, element }
+    patch_kids(mut made, mut slots, move node.kids, mut told)
+    patch_attrs(mut made, mut slots, move node.attrs)
+    for a in made.attrs {
+        if a is .Ready { message } { told.push(Told { message: message.clone(), element }) }
+    }
+    made
+}
+
+fn discard(mut slots: Slots, move m: Mounted, mut told: Vec<Told>) needs { web.js.Js } {
+    for a in m.attrs {
+        if a is .Gone { message } { told.push(Told { message: message.clone(), element: web.js.UNDEFINED }) }
+    }
+    for l in m.listeners {
+        slots.drop(l.slot)
+        l.callback.release()
+    }
+    for kid in move m.kids { discard(mut slots, move kid, mut told) }
+    m.element.release()
+}
+
+fn patch(mut m: Mounted, mut slots: Slots, move node: Node, mut told: Vec<Told>) needs { web.js.Js } {
+    if node.tag == NOTHING { return }
+    if node.tag.is_empty() {
+        if m.text != node.text { m.element.set("data", web.js.text(node.text)) }
+        m.text = move node.text
+        return
+    }
+    patch_kids(mut m, mut slots, move node.kids, mut told)
+    patch_attrs(mut m, mut slots, move node.attrs)
+}
+
+/// A child without a key takes the place of the one that stood where it stands, and a child with a
+/// key that of the one with its key, when their tags match.
+fn place_before(old: Vec<Option<Mounted>>, i: u64, node: Node) -> Option<u64> {
+    if node.key.is_empty() {
+        if i >= old.len() { return .None }
+        return match old[i] { .Some(o) => if o.key.is_empty() && o.tag == node.tag { .Some(i) } else { .None }, .None => .None }
+    }
+    for j in 0..old.len() {
+        let at = (i + j) % old.len()
+        if old[at] is .Some(o) { if o.key == node.key && o.tag == node.tag { return .Some(at) } }
+    }
+    .None
+}
+
+fn patch_kids(mut m: Mounted, mut slots: Slots, move kids: Vec<Node>, mut told: Vec<Told>) needs { web.js.Js } {
+    if kids.is_empty() && m.kids.is_empty() { return }
+    let old: Vec<Option<Mounted>> = []
+    for kid in move std.mem.take(mut m.kids) { old.push(Option.Some(move kid)) }
+    // What each new child was before, found first so that what goes leaves the page before anything moves.
+    let was: Vec<Option<u64>> = []
+    let stays: Vec<Option<Mounted>> = []
+    for i in 0..kids.len() {
+        let at = place_before(old, i, kids[i])
+        stays.push(match at { .Some(j) => std.mem.take(mut old[j]), .None => .None })
+        was.push(at)
+    }
+    for gone in move old {
+        if move gone is .Some(o) {
+            if o.element.exists() { let _ = m.element.call("removeChild", [o.element]) }
+            discard(mut slots, move o, mut told)
+        }
+    }
+    let i: u64 = 0
+    for kid in move kids {
+        match std.mem.take(mut stays[i]) {
+            .Some(o) => {
+                patch(mut o, mut slots, move kid, mut told)
+                m.kids.push(move o)
+            }
+            .None => m.kids.push(create(mut slots, move kid, mut told)),
+        }
+        i += 1
+    }
+    // From the last child back: one that still stands before all that follow it does not move.
+    let after = web.js.NULL
+    let bound: u64 = 0xFFFF_FFFF
+    while i > 0 {
+        i -= 1
+        let element = m.kids[i].element
+        if !element.exists() { continue }
+        let still = match was[i] { .Some(j) => j < bound, .None => false }
+        if still {
+            bound = was[i] ?? 0
+        } else {
+            let _ = m.element.call("insertBefore", [element, after])
+        }
+        after = element
+    }
+}
+
+fn style_of(m: Mounted, name: str) -> Option<view str> {
+    for a in m.attrs { if a is .Style { name: n, value } { if n == name { return .Some(value) } } }
+    .None
+}
+
+fn attr_of(m: Mounted, name: str) -> Option<view str> {
+    for a in m.attrs { if a is .Set { name: n, value } { if n == name { return .Some(value) } } }
+    .None
+}
+
+fn patch_attrs(mut m: Mounted, mut slots: Slots, move attrs: Vec<Attr>) needs { web.js.Js } {
+    let kept: Vec<Listener> = []
+    for a in attrs {
+        match a {
+            .Set { name, value } => {
+                let same = match attr_of(m, name) { .Some(v) => v == value, .None => false }
+                if !same { let _ = m.element.call("setAttribute", [web.js.text(name), web.js.text(value)]) }
+            }
+            .Style { name, value } => {
+                let same = match style_of(m, name) { .Some(v) => v == value, .None => false }
+                if !same { let _ = m.element.get("style").call("setProperty", [web.js.text(name), web.js.text(value)]) }
+            }
+            .Text { name, value } => {
+                if m.element.get(name).to_text() != value { m.element.set(name, web.js.text(value)) }
+            }
+            .Flag { name, on } => {
+                if m.element.get(name).truthy() != on { m.element.set(name, web.js.bool(on)) }
+            }
+            .On { event, message } => {
+                match m.listeners.find_index({ l => l.event == event }) {
+                    .Some(at) => {
+                        let l = m.listeners[at]
+                        slots.slots[(l.slot % PLACES).to_u64()].message = Option.Some(message.clone())
+                        kept.push(Listener { event: event.clone(), slot: l.slot, callback: l.callback })
+                        let _ = m.listeners.try_remove(at)
+                    }
+                    .None => {
+                        let slot = slots.add(message.clone(), false)
+                        let callback = web.js.callback(slot).keep()
+                        let _ = m.element.call("addEventListener", [web.js.text(event), callback])
+                        kept.push(Listener { event: event.clone(), slot, callback })
+                    }
+                }
+            }
+            .Ready { .. } => {}
+            .Gone { .. } => {}
+            .No => {}
+        }
+    }
+    for l in m.listeners {
+        let _ = m.element.call("removeEventListener", [web.js.text(l.event), l.callback])
+        slots.drop(l.slot)
+        l.callback.release()
+    }
+    for b in m.attrs {
+        match b {
+            .Set { name, .. } => {
+                let still = attrs.any { a => a is .Set { name: n, .. } && n == name }
+                if !still { let _ = m.element.call("removeAttribute", [web.js.text(name)]) }
+            }
+            .Style { name, .. } => {
+                let still = attrs.any { a => a is .Style { name: n, .. } && n == name }
+                if !still { let _ = m.element.get("style").call("removeProperty", [web.js.text(name)]) }
+            }
+            _ => {}
+        }
+    }
+    m.listeners = move kept
+    m.attrs = move attrs
+}

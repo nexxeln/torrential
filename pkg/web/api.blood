@@ -1,0 +1,80 @@
+/// What the engine says over its HTTP API, on this app's own origin.
+namespace web.api
+
+@derive(std.Json)
+pub struct Error {
+    pub code: str
+    pub message: str
+    @std.Json(omit_empty: true) pub hint: Option<str>
+}
+
+@derive(std.Json)
+struct Failure { error: Error }
+
+@derive(std.Json)
+pub struct Progress {
+    pub size: Option<u64>
+    pub verified: u64
+    pub down_rate: u64
+    pub up_rate: u64
+    pub peers: u64
+    pub seeds: u64
+    pub eta: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Job {
+    pub id: str
+    pub name: Option<str>
+    pub state: str
+    @std.Json(omit_empty: true) pub error: Option<Error>
+    @std.Json(omit_empty: true) pub waiting_for: Option<str>
+    pub progress: Progress
+}
+
+@derive(std.Json)
+pub struct File { pub index: u64, pub path: str, pub size: u64 }
+
+@derive(std.Json)
+pub struct Streamed { pub index: u64, pub path: str, pub size: u64, pub url: str, pub offset: u64 }
+
+@derive(std.Json)
+pub struct PlayInfo { pub id: str, pub name: str, pub job: Job, pub files: Vec<File>, pub video: Streamed }
+
+@derive(std.Json)
+pub struct MediaInfo { pub duration: Option<f64>, pub container: str, pub direct: Option<str>, pub ffmpeg: str }
+
+pub fn unreachable() -> Error {
+    Error {
+        code: "engine_unreachable",
+        message: "Cannot reach the torrential engine.",
+        hint: Option.Some("Run torrential web in a terminal to start it, then try again."),
+    }
+}
+
+/// How a request ended.
+pub enum Reply {
+    /// It had an answer, whole.
+    Answer { status: u64, body: str },
+    /// The network failed.
+    Broken,
+}
+
+/// What the reply holds, or the engine's error. The engine names every failure, so a server error
+/// without a name is a proxy in front of an engine that is not running.
+pub fn Reply.read<T: std.Json>(r: Reply) -> T fails { Error } {
+    match r {
+        .Broken => fail unreachable(),
+        .Answer { status, body } => {
+            if status >= 200 && status < 300 {
+                return match (try std.json.decode<T>(body)) { .Ok(v) => v, .Err(_) => fail unreachable() }
+            }
+            match (try std.json.decode<Failure>(body)) {
+                .Ok(f) => fail f.error,
+                .Err(_) => if status >= 500 { fail unreachable() } else {
+                    fail Error { code: "internal", message: "the engine answered $status", hint: .None }
+                },
+            }
+        }
+    }
+}

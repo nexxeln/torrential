@@ -1,0 +1,97 @@
+/// The browser, reached through handles. `boot.js` keeps a table of JavaScript values, and a `Val`
+/// is an index into it. A handle lasts until the callback that made it returns, unless `keep` keeps
+/// it; `release` then lets it go. All the app's logic is on this side of the bridge.
+namespace web.js
+
+pub extern service Js {
+    fn text(bytes: [u8]) -> u32 = "js_text";
+    fn bytes(bytes: [u8]) -> u32 = "js_bytes";
+    fn number(value: f64) -> u32 = "js_number";
+    fn callback(id: u32) -> u32 = "js_callback";
+    fn get(of: u32, key: [u8]) -> u32 = "js_get";
+    fn set(of: u32, key: [u8], value: u32) = "js_set";
+    fn call(of: u32, key: [u8], args: [u32]) -> u32 = "js_call";
+    fn make(of: u32, args: [u32]) -> u32 = "js_make";
+    fn thrown() -> u32 = "js_thrown";
+    fn to_number(of: u32) -> f64 = "js_to_number";
+    fn same(a: u32, b: u32) -> u32 = "js_same";
+    fn truthy(of: u32) -> u32 = "js_truthy";
+    fn measure(of: u32) -> u32 = "js_measure";
+    fn read(mut into: [u8]) = "js_read";
+    fn keep(of: u32) -> u32 = "js_keep";
+    fn release(of: u32) = "js_release";
+}
+
+/// A JavaScript value.
+@derive(Copy, Eq)
+pub struct Val { pub raw: u32 }
+
+pub const UNDEFINED: Val = Val { raw: 0 }
+pub const NULL: Val = Val { raw: 1 }
+pub const FALSE: Val = Val { raw: 2 }
+pub const TRUE: Val = Val { raw: 3 }
+pub const GLOBAL: Val = Val { raw: 4 }
+
+/// What a call answers in place of a handle when it threw. `Js.thrown` then holds the error.
+const THREW: u32 = 0xFFFF_FFFF
+
+/// A JavaScript exception.
+@derive(Copy)
+pub struct Thrown { pub error: Val }
+
+pub fn text(s: str) -> Val needs { Js } { Val { raw: Js.text(s) } }
+pub fn bytes(b: [u8]) -> Val needs { Js } { Val { raw: Js.bytes(b) } }
+pub fn num(n: f64) -> Val needs { Js } { Val { raw: Js.number(n) } }
+pub fn bool(b: bool) -> Val { if b { TRUE } else { FALSE } }
+/// A JavaScript function that calls `web_call` with `id`.
+pub fn callback(id: u32) -> Val needs { Js } { Val { raw: Js.callback(id) } }
+
+pub fn Val.exists(v: Val) -> bool { v.raw > 1 }
+pub fn Val.get(v: Val, key: str) -> Val needs { Js } { Val { raw: Js.get(v.raw, key) } }
+pub fn Val.at(v: Val, i: u64) -> Val needs { Js } { v.get("$i") }
+pub fn Val.set(v: Val, key: str, value: Val) needs { Js } { Js.set(v.raw, key, value.raw) }
+
+pub fn Val.try_call(v: Val, name: str, args: [Val]) -> Val needs { Js } fails { Thrown } {
+    let raw = [a.raw for a in args]
+    let got = Js.call(v.raw, name, raw)
+    if got == THREW { fail Thrown { error: Val { raw: Js.thrown() } } }
+    Val { raw: got }
+}
+
+/// Calls a method and answers undefined when it throws.
+pub fn Val.call(v: Val, name: str, args: [Val]) -> Val needs { Js } {
+    v.try_call(name, args) ?? UNDEFINED
+}
+
+/// `new v(...args)`, or undefined when it throws.
+pub fn Val.make(v: Val, args: [Val]) -> Val needs { Js } {
+    let raw = [a.raw for a in args]
+    let got = Js.make(v.raw, raw)
+    if got == THREW { UNDEFINED } else { Val { raw: got } }
+}
+
+pub fn Val.number(v: Val) -> f64 needs { Js } { Js.to_number(v.raw) }
+pub fn Val.truthy(v: Val) -> bool needs { Js } { Js.truthy(v.raw) != 0 }
+pub fn Val.same(v: Val, other: Val) -> bool needs { Js } { Js.same(v.raw, other.raw) != 0 }
+pub fn Val.keep(v: Val) -> Val needs { Js } { Val { raw: Js.keep(v.raw) } }
+pub fn Val.release(v: Val) needs { Js } { Js.release(v.raw) }
+
+/// The bytes of a string, a buffer, or a view of one.
+pub fn Val.to_bytes(v: Val) -> Vec<u8> needs { Js } {
+    let n = Js.measure(v.raw).to_u64()
+    let out = std.Vec.zeroed_u8(n)
+    if n > 0 { Js.read(mut out) }
+    out
+}
+
+/// A string's text. Anything else reads as JavaScript's `String(v)`.
+pub fn Val.to_text(v: Val) -> str needs { Js } { std.text.from_utf8_lossy(v.to_bytes()) }
+
+pub fn document() -> Val needs { Js } { GLOBAL.get("document") }
+
+/// A plain object with these members.
+pub fn object(members: [(str, Val)]) -> Val needs { Js } {
+    let made = GLOBAL.get("Object").make([])
+    for m in members { made.set(m.0, m.1) }
+    made
+}

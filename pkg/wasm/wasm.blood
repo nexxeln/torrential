@@ -1,0 +1,8 @@
+namespace wasm
+
+@export("web_start") pub fn web_start() -> u64 { provide { web.js.Js } { web.start() } }
+
+@export("web_call") pub fn web_call(app: u64, id: u32, args: u32) -> u32 {
+    provide { web.js.Js } { web.call(app, id, args) }
+    0
+}
