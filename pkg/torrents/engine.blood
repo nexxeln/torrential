@@ -3,6 +3,8 @@ namespace torrents
 
 const BOOTSTRAP_NODES: str = "router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.libtorrent.org:25401"
 const LISTEN_PORT_FILE: str = "listen.port"
+/// The system's number for a network interface that is not there.
+const NO_DEVICE: i32 = 19
 const DHT_STATE_FILE: str = "dht.state"
 const STATS_EVERY: u64 = SECOND / 2
 const SAVE_DHT_EVERY: u64 = 15 * MINUTE
@@ -104,10 +106,13 @@ fn open(settings: btorrent.Settings, dht_state: Option<str>, peers: Vec<std.sys.
     Engine { keeper: move keeper, lanes: move lanes }
 }
 
+/// What of the session's state is kept.
+const NODES: btorrent.StateParts = btorrent.StateParts { settings: false, dht: true, filter: false, extensions: false }
+
 /// The session state saved at `path`, or nothing when it is not there or cannot be read.
 fn saved_nodes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let bytes = match (try std.sys.Fs.read(path)) { .Ok(b) => b, .Err(_) => return [] }
-    match (try btorrent.SessionState.read(bytes, btorrent.StateParts { settings: false, dht: true, filter: false, extensions: false })) {
+    match (try btorrent.SessionState.read(bytes, NODES)) {
         .Ok(_) => bytes,
         .Err(f) => {
             daemon.log.say("starting with an empty DHT table, because the saved one is unreadable: ${unreadable_state(f).line()}")
@@ -281,6 +286,8 @@ fn Keeper.hear(mut k: Keeper, p: btorrent.Posted) needs { Running } {
             // announced nowhere yet.
             k.reannounce = k.reannounce || k.bound.is_some()
         },
+        // `watch_interface` says when the bound interface is missing.
+        .ListenFailed { operation: .SockBindToDevice, error, .. } if k.bound is .Some(_) && error.code == NO_DEVICE => {},
         .ListenFailed { interface, address, transport, operation, error } => {
             daemon.log.say("cannot listen on ${without_port(interface)} port ${address.port()} (${transport_name(transport)}): ${operation.name()}: ${told(error)}")
         },
@@ -524,7 +531,13 @@ fn Keeper.save_dht_state(mut k: Keeper) needs { std.sys.Clock, std.sys.Stdio, st
     k.dht_saved_at = std.sys.Clock.now()
     let path = match k.dht_state { .Some(path) => path.clone(), .None => return }
     let why: Option<str> = match (try k.session.save_state()) {
-        .Ok(bytes) => match (try daemon.files.write_atomic(path, bytes)) { .Ok(_) => .None, .Err(e) => .Some(daemon.files.why(e)) },
+        .Ok(all) => {
+            let nodes: Result<btorrent.SessionState, btorrent.Fault> = try btorrent.SessionState.read(all, NODES)
+            match nodes {
+                .Ok(state) => match (try daemon.files.write_atomic(path, state.write(NODES))) { .Ok(_) => .None, .Err(e) => .Some(daemon.files.why(e)) },
+                .Err(f) => .Some(unreadable_state(f).line()),
+            }
+        },
         .Err(e) => .Some(Trouble.of(e).line()),
     }
     if why is .Some(why) { daemon.log.say("cannot save the DHT table to $path: $why") }

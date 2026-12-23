@@ -768,7 +768,7 @@ fn on_dht(path: str, from: str, body: |mut Keeper| -> () from { body }) needs { 
 
 /// The ID of the DHT node saved at `path`, which comes first in a list of IDs with their addresses.
 fn node_id(path: str) -> Vec<u8> needs { std.sys.Fs } {
-    let read: Option<btorrent.SessionState> = try btorrent.SessionState.read(bytes_at(path), btorrent.StateParts { settings: false, dht: true, filter: false, extensions: false })
+    let read: Option<btorrent.SessionState> = try btorrent.SessionState.read(bytes_at(path), NODES)
     match read { .Some(state) => if state.dht.ids.is_empty() { [] } else { state.dht.ids[0].1.bytes.to_vec() }, .None => [] }
 }
 
@@ -793,6 +793,9 @@ test "a magnet finds its peer through the DHT, whose node keeps its ID" {
                 })
                 let id = node_id(path)
                 expect(id.len() == 20)
+                // As 0.8.1 writes it: the nodes and nothing else of the session.
+                let kept: Option<btorrent.SessionState> = try btorrent.SessionState.read(bytes_at(path), NODES)
+                expect(kept is .Some(state) && state.write(NODES) == bytes_at(path))
                 on_dht(path, from, { mut k => let _ = k.idle(SECOND / 2) })
                 expect(node_id(path) == id)
                 on_dht("$root/state/other.state", from, { mut k => let _ = k.idle(SECOND / 2) })
