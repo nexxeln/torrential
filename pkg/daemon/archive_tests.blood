@@ -1,0 +1,113 @@
+namespace daemon.archive
+
+const MIB: u64 = 1_048_576
+
+/// An archive of `files`, each a path and what it holds.
+fn packed_as(packing: Packing, files: [(str, str)]) -> Vec<u8> fails { tar.Error, zip.Error } {
+    if packing == Packing.Zip {
+        let out = zip.Archive.new()
+        for f in files { out.put(f.0, std.bytes.of_str(f.1), .Deflated)? }
+        return out.to_bytes()
+    }
+    let out: Vec<u8> = []
+    let writer = tar.Writer.new()
+    for f in files { writer.write_entry(tar.Header.file(f.0, f.1.len()), std.bytes.of_str(f.1), mut out)? }
+    writer.finish(mut out)?
+    if packing == Packing.TarXz { xz.compress(out) } else { std.compress.gzip.compress(out) }
+}
+
+/// The files found, each as `path: text`, or why there are none.
+fn found(packed: [u8], packing: Packing, wanted: [str], cap: u64) -> str {
+    match (try files(packed, packing, wanted, 9, cap)) {
+        .Ok(files) => core.text.join(["${f.path}: ${std.text.from_utf8_lossy(f.bytes)}" for f in files], ", "),
+        .Err(e) => "error: ${e.why}",
+    }
+}
+
+const ALL: [Packing; 3] = [Packing.TarGz, Packing.TarXz, Packing.Zip]
+
+test "only the wanted paths come out" {
+    for packing in ALL {
+        let packed = packed_as(packing, [("ffmpeg", "a decoy"), ("b/bin/ffmpeg", "one"), ("b/doc/ffmpeg", "another"), ("b/bin/ffprobe", "two")])?
+        assert found(packed, packing, ["b/bin/ffmpeg", "b/bin/ffprobe"], MIB) == "b/bin/ffmpeg: one, b/bin/ffprobe: two"
+        assert found(packed, packing, ["bin/ffmpeg"], MIB) == ""
+    }
+    assert plain("./a//b/./c/") == "a/b/c" && plain("/a") == "/a" && plain("../a") == "../a"
+}
+
+/// A tarball by hand, with one file at `path`, which `tar` itself refuses to write.
+fn tar_of(path: str, text: str, flag: u8) -> Vec<u8> {
+    let head: Vec<u8> = [0u8 for _ in 0..512]
+    let put: Vec<(u64, str)> = [(0, path.clone()), (100, "0000755\0"), (108, "0000000\0"), (116, "0000000\0"), (124, "${octal(text.len())}\0"), (136, "00000000000\0"), (148, "        "), (257, "ustar\0"), (263, "00")]
+    for p in put {
+        let bytes: [u8] = p.1
+        for i in 0..bytes.len { head[p.0 + i] = bytes[i] }
+    }
+    head[156] = flag
+    let sum: u64 = 0
+    for b in head { sum += b.to_u64() }
+    let digits = octal(sum)
+    let bytes: [u8] = digits[digits.len() - 6..digits.len()]
+    for i in 0..6 { head[148 + i] = bytes[i] }
+    head[154] = 0
+    head.push_bytes(std.bytes.of_str(text))
+    while head.len() % 512 != 0 { head.push(0) }
+    for _ in 0..1024 { head.push(0) }
+    head
+}
+
+/// Eleven octal digits.
+fn octal(n: u64) -> str {
+    let out = ""
+    for i in 0..11 { out.push("${n >> (3 * (10 - i)) & 7}") }
+    out
+}
+
+test "a path that leads out of the archive is no wanted one, and neither is a link" {
+    for path in ["../torrential", "/torrential", "a/../torrential", "torrential/../torrential"] {
+        assert found(std.compress.gzip.compress(tar_of(path, "x", '0')), .TarGz, ["torrential"], MIB) == ""
+        assert found(xz.compress(tar_of(path, "x", '0')), .TarXz, ["torrential"], MIB) == ""
+    }
+    assert found(std.compress.gzip.compress(tar_of("./torrential", "x", '0')), .TarGz, ["torrential"], MIB) == "./torrential: x"
+    assert found(std.compress.gzip.compress(tar_of("torrential", "", '2')), .TarGz, ["torrential"], MIB) == ""
+}
+
+test "an archive that holds more than it may is refused" {
+    let big = std.text.repeat("0", 3 * MIB)
+    for packing in ALL {
+        let packed = packed_as(packing, [("big", big.clone()), ("a", "b")])?
+        assert packed.len() < 64 * 1024
+        assert found(packed, packing, ["a"], 2 * MIB) == "error: it holds more than 2 MiB"
+        assert found(packed, packing, ["a"], 4 * MIB) == "a: b"
+    }
+    // A size no archive has is not believed.
+    let huge = tar_of("a", "b", '0')
+    let size: [u8] = "77777777777"
+    let sum: u64 = 0
+    for i in 0..size.len { sum += (size[i] - huge[124 + i]).to_u64(); huge[124 + i] = size[i] }
+    let old = std.num.parse_u64_radix(std.text.from_utf8_lossy(huge[148..154]), 8)?
+    let digits = octal(old + sum)
+    let bytes: [u8] = digits[5..11]
+    for i in 0..6 { huge[148 + i] = bytes[i] }
+    assert found(std.compress.gzip.compress(huge), .TarGz, ["a"], MIB) == "error: unexpected end of file"
+}
+
+test "fuzz: a damaged archive is refused or gives what it held" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let t = std.Tape.replaying([rng.next() for _ in 0..64])
+    let text = std.text.repeat("torrential ", 40)
+    let packing = ALL[t.pick(3)]
+    let packed = packed_as(packing, [("LICENSE", "MIT"), ("torrential", text.clone())])?
+    for _ in 0..1 + t.pick(3) {
+        match t.pick(3) {
+            0 => packed[t.pick(packed.len())] = t.pick(256).to_u8(),
+            1 => packed = packed[0..1 + t.pick(packed.len())].to_vec(),
+            _ => packed.push(t.pick(256).to_u8()),
+        }
+    }
+    match (try files(packed, packing, ["torrential"], 1, MIB)) {
+        // Each packing has a checksum of what it packs.
+        .Ok(files) => assert files.len() == 0 || files[0].bytes == std.bytes.of_str(text),
+        .Err(e) => assert e.why != "",
+    }
+}

@@ -1,0 +1,130 @@
+/// The files torrential takes out of the archives it downloads: a tarball packed with gzip or xz, or a zip. The caller
+/// names the paths it wants, and nothing here writes to disk, so no path in an archive leads anywhere.
+namespace daemon.archive
+
+/// What an archive is packed as.
+@derive(Copy, Eq, Show)
+pub enum Packing { TarGz, TarXz, Zip }
+
+/// Why an archive cannot be read.
+@derive(Eq, Show)
+pub struct Broken { pub why: str }
+
+/// A file of an archive.
+@derive(Eq, Show)
+pub struct Packed { pub path: str, pub bytes: Vec<u8> }
+
+/// The files in `packed` whose path is one of `wanted`, in the archive's order and up to `most` of them. Fails when the
+/// archive is damaged, or has more than `cap` bytes unpacked.
+pub fn files(packed: [u8], packing: Packing, wanted: [str], most: u64, cap: u64) -> Vec<Packed> fails { Broken } {
+    match packing {
+        .TarGz => in_tar(gunzipped(packed, cap)?, wanted, most)?,
+        .TarXz => in_tar(unxzed(packed, cap)?, wanted, most)?,
+        .Zip => in_zip(packed, wanted, most, cap)?,
+    }
+}
+
+fn broken(why: str) -> Broken { Broken { why: why.clone() } }
+
+fn too_large(cap: u64) -> Broken { Broken { why: "it holds more than ${cap >> 20} MiB" } }
+
+fn gunzipped(packed: [u8], cap: u64) -> Vec<u8> fails { Broken } {
+    try { std.compress.gzip.decompress(packed, cap)? } catch {
+        std.compress.gzip.Error.BadMagic => fail broken("invalid gzip header"),
+        std.compress.gzip.Error.Corrupt => fail broken("corrupt deflate stream"),
+        std.compress.gzip.Error.Truncated => fail broken("unexpected end of file"),
+        std.compress.gzip.Error.ChecksumMismatch => fail broken("corrupt gzip stream does not have a matching checksum"),
+        std.compress.gzip.Error.OutputTooLarge => fail too_large(cap),
+    }
+}
+
+fn unxzed(packed: [u8], cap: u64) -> Vec<u8> fails { Broken } {
+    try { xz.decompress(packed, cap)? } catch {
+        xz.Error.OutputTooLarge => fail too_large(cap),
+        xz.Error.Truncated => fail broken("unexpected end of file"),
+        xz.Error.BadMagic => fail broken("invalid XZ magic bytes"),
+        other => fail Broken { why: "damaged XZ data ($other)" },
+    }
+}
+
+/// `path` without what does not change where it leads: a `.` part, and a slash at its end or next to another.
+fn plain(path: str) -> str {
+    let parts = [part.clone() for part in core.text.split(path, "/") if part != "" && part != "."]
+    let rest = core.text.join(parts, "/")
+    if path.starts_with("/") { "/$rest" } else { rest }
+}
+
+fn is_wanted(path: str, wanted: [str]) -> bool {
+    let at = plain(path)
+    for w in wanted { if at == plain(w) { return true } }
+    false
+}
+
+/// A block of a tar file.
+const BLOCK: u64 = 512
+
+fn in_tar(bytes: Vec<u8>, wanted: [str], most: u64) -> Vec<Packed> fails { Broken } {
+    let found: Vec<Packed> = []
+    let reader = tar.Reader.with_options(tar.Options.raw())
+    let fed: u64 = 0
+    while found.len() < most {
+        let step = try { reader.next()? } catch {
+            tar.Error.Truncated { .. } => fail broken("unexpected end of file"),
+            other => fail Broken { why: "damaged tar header ($other)" },
+        }
+        match step {
+            .Entry { header } => {
+                let from = reader.offset()
+                if header.size > bytes.len() - from { fail broken("unexpected end of file") }
+                if header.kind == tar.Kind.Regular && is_wanted(header.path, wanted) {
+                    found.push(Packed { path: header.path.clone(), bytes: bytes[from..from + header.size].to_vec() })
+                }
+            }
+            .NeedMore => {
+                // The reader need not see what a file holds.
+                let passed = reader.skip_data()
+                if passed > 0 {
+                    fed += passed
+                } else if fed >= bytes.len() {
+                    reader.finish()
+                } else {
+                    let to = std.num.min<u64>(fed + BLOCK, bytes.len())
+                    reader.push(bytes[fed..to])
+                    fed = to
+                }
+            }
+            .End => break,
+            _ => (),
+        }
+    }
+    found
+}
+
+/// The type of a file, in the top half of what Unix writes as a zip entry's attributes, and a link's there.
+const TYPE: u32 = 0o170000
+const LINK: u32 = 0o120000
+
+fn in_zip(packed: [u8], wanted: [str], most: u64, cap: u64) -> Vec<Packed> fails { Broken } {
+    let options = zip.Options { max_archive_bytes: std.u64.MAX, max_entry_bytes: cap, max_inflated_bytes: cap, max_inflate_bytes: cap }
+    let archive = try { zip.Archive.from_bytes_with(packed, options)? } catch { e => fail zip_broken(e, cap) }
+    let found: Vec<Packed> = []
+    let entries = archive.entries()
+    for i in 0..entries.len {
+        if found.len() == most { break }
+        let entry = entries[i]
+        let is_link = (entry.version_made_by >> 8) == 3 && (entry.external_attrs >> 16 & TYPE) == LINK
+        // A path that leaves the archive's own folder is not one of the wanted ones.
+        if is_link || entry.path.ends_with("/") || entry.path.starts_with("./") || !is_wanted(entry.path, wanted) { continue }
+        found.push(Packed { path: entry.path.clone(), bytes: try { archive.bytes_at(i, options)? } catch { e => fail zip_broken(e, cap) } })
+    }
+    found
+}
+
+fn zip_broken(e: zip.Error, cap: u64) -> Broken {
+    match e {
+        .Truncated | .Malformed => broken("invalid Zip archive"),
+        .EntryTooLarge { .. } | .AggregateTooLarge { .. } | .InflatedTooLarge { .. } => too_large(cap),
+        .CrcMismatch => broken("Invalid checksum"),
+        other => Broken { why: "invalid Zip archive ($other)" },
+    }
+}

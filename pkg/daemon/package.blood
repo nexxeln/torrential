@@ -10,6 +10,9 @@ Package {
         Dep { name: "search", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] },
         Dep { name: "fetch", caps: [.Clock, .Env, .Fs, .Net, .Random] },
         Dep { name: "tls", source: .Blood, caps: [.Fs] },
+        Dep { name: "tar", source: .Blood },
+        Dep { name: "xz", source: .Blood },
+        Dep { name: "zip", source: .Blood },
         Dep { name: "host", allow_ffi: true, caps: [.Fs, .Net] },
     ]
     ffi: Ffi {}
