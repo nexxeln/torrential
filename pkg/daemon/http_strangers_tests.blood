@@ -1,0 +1,83 @@
+/// Who may hold a connection from the home network, and which port the engine takes.
+namespace daemon.http
+
+fn neighbour(n: u8) -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr.from_octets([192, 168, 1, n])) }
+
+fn left(s: Strangers) -> u64 { s.open.with { mut o => o.waiting.len() } }
+
+/// Runs `body` with a poller's waker, which stands for every connection's.
+fn with_strangers(body: |Strangers, std.sys.Waker| -> () from { body }) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let waker = poll.waker(std.sys.WAKE_TOKEN)?
+    let s = Strangers.new()
+    body(s, waker)
+    s.close()
+    waker.release()
+}
+
+/// The places in `open` whose connections must close, which it forgets.
+fn closed(s: Strangers, mut open: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..open.len() { if open[i] != 0 && !s.has(open[i]) { out.push(i); open[i] = 0 } }
+    out
+}
+
+fn makes_room(s: Strangers, waker: std.sys.Waker) {
+    let open: Vec<u64> = []
+    for n in 0..64u8 { open.push(s.admit(neighbour(40 + n / 16), waker)) }
+    daemon.expect(closed(s, mut open).is_empty())
+    let phone = s.admit(neighbour(50), waker)
+    // A 65th from another address.
+    daemon.expect(closed(s, mut open) == [0])
+    let more = s.admit(neighbour(43), waker)
+    // A 17th from one address.
+    daemon.expect(closed(s, mut open) == [48])
+    daemon.expect(s.leave(open[5]))
+    open[5] = 0
+    let tv = s.admit(neighbour(51), waker)
+    // A connection that shows a cookie makes room.
+    daemon.expect(closed(s, mut open).is_empty())
+    for id in [phone, more, tv] { daemon.expect(s.leave(id)) }
+    for id in open { if id != 0 { daemon.expect(s.leave(id)) } }
+    daemon.expect(left(s) == 0)
+}
+
+test "a new stranger closes the oldest of its address or else the oldest of all" {
+    provide { std.sys.Host } { with_strangers({ s, waker => makes_room(s, waker) })? }
+}
+
+fn stays_trusted(s: Strangers, waker: std.sys.Waker) {
+    let (phone_ip, tv_ip) = (neighbour(40), neighbour(41))
+    let phone = s.admit(phone_ip, waker)
+    // A cookie shown before any stranger needs the room.
+    daemon.expect(s.leave(phone))
+    let ids: Vec<u64> = []
+    for _ in 0..80u64 { ids.push(s.admit(phone_ip, waker)) }
+    let tv = s.admit(tv_ip, waker)
+    for _ in 0..16u64 { ids.push(s.admit(tv_ip, waker)) }
+    // A grant shown after a 17th stranger from its address took the room.
+    daemon.expect(!s.has(tv) && !s.leave(tv))
+    for id in ids { let _ = s.leave(id) }
+    daemon.expect(left(s) == 0)
+}
+
+test "a trusted connection never closes for strangers, and one already closed stays closed" {
+    provide { std.sys.Host } { with_strangers({ s, waker => stays_trusted(s, waker) })? }
+}
+
+test "a port another engine holds is passed over" {
+    provide { std.sys.Host } {
+        for held in [std.sys.SocketAddr.unspecified(0), std.sys.SocketAddr.localhost(0)] {
+            let other = std.sys.Net.listen(held, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move other)
+            let port = std.sys.Net.local_port(other)?
+            for reach in [daemon.devices.Reach.Loopback, .Network] {
+                let ours = bind([port], reach)?
+                let got = ours.port() ?? 0
+                ours.close()
+                assert got != port && got != 0
+            }
+        }
+    }
+}
