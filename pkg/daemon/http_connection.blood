@@ -56,8 +56,8 @@ pub struct Connection {
     hung: u64
 }
 
-/// Takes a connected socket that does not block, and closes it on failure.
-fn Connection.open(move fd: std.os.Fd, peer: Peer, devices: daemon.devices.Devices, strangers: Strangers) -> Connection
+/// Takes a connected socket that does not block, and closes it on failure. `stranger` is its number among the strangers.
+fn Connection.open(move fd: std.os.Fd, peer: Peer, stranger: Option<u64>, devices: daemon.devices.Devices, strangers: Strangers) -> Connection
     needs { std.sys.Net, std.sys.Poll } fails { Gone } {
     let opened: Option<std.sys.Poller> = try std.sys.Poll.open()
     match move opened {
@@ -76,7 +76,7 @@ fn Connection.open(move fd: std.os.Fd, peer: Peer, devices: daemon.devices.Devic
                 }
                 .Some(waker) => {
                     let hung = devices.bell.hang(waker)
-                    let stranger: Option<u64> = match peer { .Loopback => .None, .Network { remote, .. } => .Some(strangers.admit(remote, waker)) }
+                    if stranger is .Some(id) { strangers.listen(id, waker) }
                     Connection { fd, poll, waker, peer, accepted: peer, pending: std.bytes.Bytes.new(), stranger, hung }
                 }
             }

@@ -120,7 +120,7 @@ fn Doors.move_to(mut d: Doors, reach: daemon.devices.Reach, port: u16, devices: 
 }
 
 /// A connection on its way to its task.
-struct Arrival { fd: std.os.Fd, peer: Peer }
+struct Arrival { fd: std.os.Fd, peer: Peer, stranger: Option<u64> = .None }
 
 /// Takes one connection from socket `v6` or the other, if one is there.
 fn Doors.take(d: Doors, v6: bool) -> Option<Arrival> needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
@@ -196,6 +196,7 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
             for v6 in ready {
                 match move doors.accepted(v6) {
                     .Some(arrival) => {
+                        if arrival.peer is .Network { remote, .. } { arrival.stranger = .Some(ctx.strangers.admit(remote)) }
                         drop(daemon.hand(arrivals, move arrival))
                         number += 1
                         let mine = number
@@ -247,14 +248,14 @@ fn join(move one: Option<Seat>) needs { std.tasks.Tasks } {
 fn serve_next(ctx: daemon.Ctx, floor: Floor, arrivals: std.sync.Channel<Arrival>, number: u64) needs { Serving } {
     match arrivals.try_recv() {
         .Ok(arrival) => {
-            let Arrival { fd, peer } = arrival
-            let opened: Option<Connection> = try Connection.open(move fd, peer, ctx.devices, ctx.strangers)
+            let Arrival { fd, peer, stranger } = arrival
+            let opened: Option<Connection> = try Connection.open(move fd, peer, stranger, ctx.devices, ctx.strangers)
             match move opened {
                 .Some(c) => {
                     let _: Option<()> = try c.serve(ctx)
                     c.close(ctx.devices, ctx.strangers)
                 }
-                .None => {}
+                .None => if stranger is .Some(id) { let _ = ctx.strangers.leave(id) }
             }
         }
         .Err(_) => {}

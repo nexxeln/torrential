@@ -186,10 +186,12 @@ fn searched(client: fetch.Client, ip: std.sys.Ipv4Addr, tv_ip: str, answers: |u1
     }
 }
 
+@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
+@tag("home")
 test "a device that sends the engine to loopback or another host is never followed there" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, host.NetworkCalls } {
         let lan = daemon.names.Names.read().lan
-        if lan.is_empty() { return }
+        assert !lan.is_empty()
         let here = lan[0].text()
         let client = lan_client()
         defer client.close()
@@ -207,10 +209,12 @@ test "a device that sends the engine to loopback or another host is never follow
     }
 }
 
+@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
+@tag("home")
 test "a flood of answers and huge descriptions cannot crowd out a TV or fill the engine" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, host.NetworkCalls } {
         let lan = daemon.names.Names.read().lan
-        if lan.is_empty() { return }
+        assert !lan.is_empty()
         let here = lan[0].text()
         let client = lan_client()
         defer client.close()

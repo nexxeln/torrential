@@ -16,6 +16,13 @@ fn with_strangers(body: |Strangers, std.sys.Waker| -> () from { body }) needs { 
     waker.release()
 }
 
+/// A connection from `ip`, as the accept loop counts it and its task then hears of its end.
+fn entered(s: Strangers, waker: std.sys.Waker, ip: std.sys.IpAddr) -> u64 {
+    let id = s.admit(ip)
+    s.listen(id, waker)
+    id
+}
+
 /// The places in `open` whose connections must close, which it forgets.
 fn closed(s: Strangers, mut open: Vec<u64>) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -25,17 +32,17 @@ fn closed(s: Strangers, mut open: Vec<u64>) -> Vec<u64> {
 
 fn makes_room(s: Strangers, waker: std.sys.Waker) {
     let open: Vec<u64> = []
-    for n in 0..64u8 { open.push(s.admit(neighbour(40 + n / 16), waker)) }
+    for n in 0..64u8 { open.push(entered(s, waker, neighbour(40 + n / 16))) }
     daemon.expect(closed(s, mut open).is_empty())
-    let phone = s.admit(neighbour(50), waker)
+    let phone = entered(s, waker, neighbour(50))
     // A 65th from another address.
     daemon.expect(closed(s, mut open) == [0])
-    let more = s.admit(neighbour(43), waker)
+    let more = entered(s, waker, neighbour(43))
     // A 17th from one address.
     daemon.expect(closed(s, mut open) == [48])
     daemon.expect(s.leave(open[5]))
     open[5] = 0
-    let tv = s.admit(neighbour(51), waker)
+    let tv = entered(s, waker, neighbour(51))
     // A connection that shows a cookie makes room.
     daemon.expect(closed(s, mut open).is_empty())
     for id in [phone, more, tv] { daemon.expect(s.leave(id)) }
@@ -49,13 +56,13 @@ test "a new stranger closes the oldest of its address or else the oldest of all"
 
 fn stays_trusted(s: Strangers, waker: std.sys.Waker) {
     let (phone_ip, tv_ip) = (neighbour(40), neighbour(41))
-    let phone = s.admit(phone_ip, waker)
+    let phone = entered(s, waker, phone_ip)
     // A cookie shown before any stranger needs the room.
     daemon.expect(s.leave(phone))
     let ids: Vec<u64> = []
-    for _ in 0..80u64 { ids.push(s.admit(phone_ip, waker)) }
-    let tv = s.admit(tv_ip, waker)
-    for _ in 0..16u64 { ids.push(s.admit(tv_ip, waker)) }
+    for _ in 0..80u64 { ids.push(entered(s, waker, phone_ip)) }
+    let tv = entered(s, waker, tv_ip)
+    for _ in 0..16u64 { ids.push(entered(s, waker, tv_ip)) }
     // A grant shown after a 17th stranger from its address took the room.
     daemon.expect(!s.has(tv) && !s.leave(tv))
     for id in ids { let _ = s.leave(id) }
