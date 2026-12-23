@@ -3,7 +3,27 @@
 /// it; `release` then lets it go. All the app's logic is on this side of the bridge.
 namespace web.js
 
-pub extern service Js {
+/// What the app asks of the browser. `boot.js` answers it on a page, and tests make one up.
+pub service Js {
+    fn text(bytes: [u8]) -> u32;
+    fn bytes(bytes: [u8]) -> u32;
+    fn number(value: f64) -> u32;
+    fn callback(id: u32) -> u32;
+    fn get(of: u32, key: [u8]) -> u32;
+    fn set(of: u32, key: [u8], value: u32);
+    fn call(of: u32, key: [u8], args: [u32]) -> u32;
+    fn make(of: u32, args: [u32]) -> u32;
+    fn thrown() -> u32;
+    fn to_number(of: u32) -> f64;
+    fn same(a: u32, b: u32) -> u32;
+    fn truthy(of: u32) -> u32;
+    fn measure(of: u32) -> u32;
+    fn read(mut into: [u8]);
+    fn keep(of: u32) -> u32;
+    fn release(of: u32);
+}
+
+pub extern service Bridge {
     fn text(bytes: [u8]) -> u32 = "js_text";
     fn bytes(bytes: [u8]) -> u32 = "js_bytes";
     fn number(value: f64) -> u32 = "js_number";
@@ -22,6 +42,25 @@ pub extern service Js {
     fn release(of: u32) = "js_release";
 }
 
+pub layer Js.Live: Js needs { Bridge } {
+    fn text(bytes: [u8]) -> u32 { Bridge.text(bytes) }
+    fn bytes(bytes: [u8]) -> u32 { Bridge.bytes(bytes) }
+    fn number(value: f64) -> u32 { Bridge.number(value) }
+    fn callback(id: u32) -> u32 { Bridge.callback(id) }
+    fn get(of: u32, key: [u8]) -> u32 { Bridge.get(of, key) }
+    fn set(of: u32, key: [u8], value: u32) { Bridge.set(of, key, value) }
+    fn call(of: u32, key: [u8], args: [u32]) -> u32 { Bridge.call(of, key, args) }
+    fn make(of: u32, args: [u32]) -> u32 { Bridge.make(of, args) }
+    fn thrown() -> u32 { Bridge.thrown() }
+    fn to_number(of: u32) -> f64 { Bridge.to_number(of) }
+    fn same(a: u32, b: u32) -> u32 { Bridge.same(a, b) }
+    fn truthy(of: u32) -> u32 { Bridge.truthy(of) }
+    fn measure(of: u32) -> u32 { Bridge.measure(of) }
+    fn read(mut into: [u8]) { Bridge.read(mut into) }
+    fn keep(of: u32) -> u32 { Bridge.keep(of) }
+    fn release(of: u32) { Bridge.release(of) }
+}
+
 /// A JavaScript value.
 @derive(Copy, Eq)
 pub struct Val { pub raw: u32 }
@@ -32,7 +71,7 @@ pub const FALSE: Val = Val { raw: 2 }
 pub const TRUE: Val = Val { raw: 3 }
 pub const GLOBAL: Val = Val { raw: 4 }
 
-/// What a call answers in place of a handle when it threw. `Js.thrown` then holds the error.
+/// What a read or a call answers in place of a handle when it threw. `Js.thrown` then holds the error.
 const THREW: u32 = 0xFFFF_FFFF
 
 /// A JavaScript exception.
@@ -47,7 +86,11 @@ pub fn bool(b: bool) -> Val { if b { TRUE } else { FALSE } }
 pub fn callback(id: u32) -> Val needs { Js } { Val { raw: Js.callback(id) } }
 
 pub fn Val.exists(v: Val) -> bool { v.raw > 1 }
-pub fn Val.get(v: Val, key: str) -> Val needs { Js } { Val { raw: Js.get(v.raw, key) } }
+/// A member, or undefined when reading it throws, as `localStorage` does where the browser blocks site data.
+pub fn Val.get(v: Val, key: str) -> Val needs { Js } {
+    let got = Js.get(v.raw, key)
+    if got == THREW { UNDEFINED } else { Val { raw: got } }
+}
 pub fn Val.at(v: Val, i: u64) -> Val needs { Js } { v.get("$i") }
 pub fn Val.set(v: Val, key: str, value: Val) needs { Js } { Js.set(v.raw, key, value.raw) }
 

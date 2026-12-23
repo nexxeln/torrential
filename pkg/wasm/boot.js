@@ -62,7 +62,7 @@ const js = {
   js_bytes: (at, length) => hold(bytes(at, length).slice()),
   js_number: hold,
   js_callback: (id) => hold((...args) => run(id, args)),
-  js_get: (of, at, length) => hold(held[of >>> 0]?.[text(at, length)]),
+  js_get: (of, at, length) => attempt(() => held[of >>> 0]?.[text(at, length)]),
   js_set: (of, at, length, value) => void (held[of >>> 0][text(at, length)] = held[value >>> 0]),
   js_call: (of, at, length, args, count) => attempt(() => held[of >>> 0][text(at, length)](...list(args, count))),
   js_make: (of, args, count) => attempt(() => new held[of >>> 0](...list(args, count))),
