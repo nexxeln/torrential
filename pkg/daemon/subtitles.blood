@@ -1,0 +1,15 @@
+/// Subtitles from online sources, for videos whose torrent carries none, which a test stands in for.
+namespace daemon
+
+pub shareable service Subtitles {
+    /// Subtitles for `video`. None when no source answered, so asking again can do better.
+    fn find(video: search.Video) -> Option<search.FoundSubtitles>;
+    /// The bytes of a subtitle `find` returned.
+    fn fetch(subtitle: search.Subtitle) -> Vec<u8> fails { core.Error };
+}
+
+/// The sources config.yaml names.
+pub layer Subtitles.Live(online: search.Online): Subtitles needs { search.Web, std.sys.Clock, std.tasks.Tasks } {
+    fn find(video: search.Video) -> Option<search.FoundSubtitles> { online.find(video) }
+    fn fetch(subtitle: search.Subtitle) -> Vec<u8> fails { core.Error } { online.fetch(subtitle)? }
+}

@@ -156,6 +156,12 @@ pub fn Connection.stay(mut c: Connection, ctx: daemon.Ctx, until: u64) -> Woke n
     }
 }
 
+/// Notices, without waiting, that the client has left or the connection must close.
+pub fn Connection.look(mut c: Connection, ctx: daemon.Ctx) needs { std.sys.Net } fails { Gone } {
+    if c.must_close(ctx) { fail Gone {} }
+    while c.take()? { if c.pending.len() > MAX_HEAD { fail Gone {} } }
+}
+
 /// Waits until `bell`, which hangs on the connection's waker, has rung since the count was `seen`. Gone when the client
 /// leaves first.
 pub fn Connection.attend(mut c: Connection, ctx: daemon.Ctx, bell: daemon.Bell, seen: u64, until: u64) -> bool

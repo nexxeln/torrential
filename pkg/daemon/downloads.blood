@@ -296,6 +296,11 @@ pub fn Ctx.listed(c: Ctx, info: FilesInfo) -> Vec<core.TorrentFile> {
     out
 }
 
+/// Whether bytes `offset..offset + length` of file `index` have all arrived, without asking peers for any of them.
+pub fn Ctx.on_disk(c: Ctx, id: core.TorrentId, index: u32, offset: u64, length: u64) -> bool {
+    match (try c.ask_engine(.Written { id, file: index, offset, length, runs: 1 })) { .Ok(.Runs(runs)) => runs.find_index({ run => !run.is_complete() }).is_none(), _ => false }
+}
+
 /// Which parts of one file are on disk, as `PIECE_RUNS` characters of `0` to `8`.
 pub fn Ctx.pieces(c: Ctx, id: core.TorrentId, index: u32) -> str fails { core.Error } {
     let file = c.stream_file(id, index)?

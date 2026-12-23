@@ -100,8 +100,8 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/libtorrent.rs` | 866 | To do |
 | `daemon/magnet.rs` | 113 | Done |
 | `daemon/media/ffmpeg.rs` | 308 | Done |
-| `daemon/media/mod.rs` | 211 | In part: without what asks the engine |
-| `daemon/media/thumbnail.rs` | 85 | In part: without what asks the engine |
+| `daemon/media/mod.rs` | 211 | Done |
+| `daemon/media/thumbnail.rs` | 85 | Done |
 | `daemon/media/tracks.rs` | 533 | Done |
 | `daemon/metainfo.rs` | 85 | Done |
 | `daemon/mod.rs` | 485 | To do |
@@ -119,7 +119,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/server.rs` | 297 | In part: without titles and indexers |
 | `daemon/shelf.rs` | 278 | Done |
 | `daemon/store.rs` | 907 | Done |
-| `daemon/subtitle_port.rs` | 109 | To do |
+| `daemon/subtitle_port.rs` | 109 | Done |
 | `daemon/switch.rs` | 247 | Done |
 | `daemon/titles/attempt.rs` | 803 | To do |
 | `daemon/titles/catalog_port.rs` | 304 | To do |
@@ -129,11 +129,11 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/web/assets.rs` | 78 | Done |
 | `daemon/web/cast.rs` | 88 | Done |
 | `daemon/web/devices.rs` | 159 | Done |
-| `daemon/web/mod.rs` | 476 | In part: without media, titles, events and ffmpeg |
-| `daemon/web/online.rs` | 145 | To do |
+| `daemon/web/mod.rs` | 476 | In part: without titles |
+| `daemon/web/online.rs` | 145 | Done |
 | `daemon/web/play.rs` | 68 | Done |
 | `daemon/web/titles.rs` | 408 | To do |
-| `daemon/web/watch.rs` | 165 | To do |
+| `daemon/web/watch.rs` | 165 | Done |
 | `daemon/web/wire.rs` | 102 | To do |
 | `disk.rs` | 330 | Done |
 | `env.rs` | 260 | Done |

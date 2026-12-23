@@ -2,7 +2,7 @@
 namespace daemon
 
 bundle Served = {
-    Rigged, Finder, daemon.titles.Catalog, daemon.cast.Engine, daemon.cast.Lan, host.Calls, host.NetworkCalls, search.Web, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    Rigged, Finder, Subtitles, daemon.titles.Catalog, daemon.cast.Engine, daemon.cast.Lan, host.Calls, host.NetworkCalls, search.Web, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots,
 }
 
 /// No TV is ever found, and nothing plays on one.
@@ -52,7 +52,7 @@ fn app() -> Vec<daemon.web.Asset> {
 }
 
 /// The context of an engine whose home is `root`, and the socket it listens on.
-fn context(root: str, hub: std.sync.Shared<Hub>, exposure: Exposure) -> (Ctx, daemon.http.Listener) needs { Served } fails { core.Error } {
+fn context(root: str, hub: std.sync.Shared<Hub>, exposure: Exposure, fetched: daemon.ffmpeg.fetch.Fetch) -> (Ctx, daemon.http.Listener) needs { Served } fails { core.Error } {
     let paths = paths_in(root)?
     let devices = daemon.devices.Devices.open(Db { path: "$root/state.db" }, exposure)?
     errdefer devices.close()
@@ -65,8 +65,8 @@ fn context(root: str, hub: std.sync.Shared<Hub>, exposure: Exposure) -> (Ctx, da
     let machine = Detector.detected(core.Machine { os: .Linux, display: .None, arch: .Some(.X86_64), language: .None }, "$root/downloads")
     (Ctx {
         hub: hub.share(), machine: std.sync.Shared.new(machine), version: "0.1.0", preferred: .Given(core.Preferences {}), http_port: port, assets: app(),
-        media: daemon.media.State.new(),
-        ffmpeg: daemon.ffmpeg.fetch.Ffmpeg.new(.Given(daemon.ffmpeg.Tools {}), "$root/ffmpeg", .Unavailable, fetch.Proxies.none()), titles,
+        media: daemon.media.State.new(), web: daemon.web.State.new(),
+        ffmpeg: daemon.ffmpeg.fetch.Ffmpeg.new(.Given(daemon.ffmpeg.Tools {}), daemon.ffmpeg.fetch.root(root), fetched, fetch.Proxies.none()), titles,
         news: daemon.switch.Board.new(), devices, strangers: daemon.http.Strangers.new(), casts, indexers: daemon.indexers.Indexers.new(paths, env_in(root)),
         over: std.sync.Atomic.new<bool>(false),
     }, listener)
@@ -78,6 +78,12 @@ fn env_in(root: str) -> Env { Env.of([("HOME", "$root/home"), ("TORRENTIAL_HOME"
 fn paths_in(root: str) -> Paths fails { core.Error } { Paths.resolve(env_in(root), 501, .None)? }
 
 /// A web where every request takes too long.
+/// No subtitle source answers.
+layer NoSubtitles: Subtitles {
+    fn find(_video: search.Video) -> Option<search.FoundSubtitles> { .None }
+    fn fetch(_subtitle: search.Subtitle) -> Vec<u8> fails { core.Error } { fail core.Error.internal("this test fetches no subtitle") }
+}
+
 layer NoWeb: search.Web { fn ask(_ask: search.Ask, _at: u64, _events: std.sync.Channel<search.Event>) -> search.Reply fails { search.FetchError } { fail .Timeout(0) } }
 
 fn first_door(reach: daemon.devices.Reach) -> daemon.http.Listener needs { std.sys.Net } fails { core.Error } {
@@ -93,7 +99,7 @@ fn serve(root: str, setting: Setting, swarm: daemon.fake.Swarm, exposure: Exposu
     let _ = Db.connect("$root/state.db")?
     let hub: std.sync.Shared<Hub> = std.sync.Shared.new(Hub.new())
     errdefer let_hub_go(move hub)
-    let (ctx, listener) = context(root, hub, exposure)?
+    let (ctx, listener) = context(root, hub, exposure, setting.fetch)?
     let asks: std.sync.Channel<Asked> = std.sync.Channel.new(0)
     let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
     let doors: std.sync.Channel<daemon.http.Listener> = std.sync.Channel.new(1)
@@ -104,9 +110,11 @@ fn serve(root: str, setting: Setting, swarm: daemon.fake.Swarm, exposure: Exposu
         let owner = fork { own(hub.share(), asks, answers, root, setting) }
         let engine = fork { with_hub(hub.share(), swarm) }
         let web = fork { accept_first(ctx, doors) }
+        let ffmpeg = fork { ctx.ffmpeg.run() }
         body(rig, ctx)
         ctx.end()
         web.join_ok()
+        std.tasks.Task.cancel(move ffmpeg)
         hub.with { h => h.crash() }
         let _ = owner.join_ok()
         engine.join_ok()
@@ -250,7 +258,7 @@ fn lettered(path: str, size: u64) -> str needs { std.sys.Fs } {
 }
 
 test "the app answers for its pages and not for missing scripts" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _r, ctx =>
         let page = asks(ctx, "GET", "/", [], "")
         expect(page.status == 200 && page.body.starts_with("<!doctype html>"))
@@ -266,7 +274,7 @@ test "the app answers for its pages and not for missing scripts" {
 }
 
 test "one player connection gets whole files, ranges and refusals" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { whole_files_and_ranges(r, ctx)? }) })? })? } }
 }
 
@@ -299,7 +307,7 @@ fn whole_files_and_ranges(r: Rig, ctx: Ctx) needs { Served } fails { core.Error 
 }
 
 test "a player gets a range once the engine has its pieces" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { a_range_that_arrives(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -325,7 +333,7 @@ fn a_range_that_arrives(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Serv
 }
 
 test "a player that leaves while its bytes are still to come ends its stream" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { leaves(r, ctx)? }) })? })? } }
 }
 
@@ -341,7 +349,7 @@ fn leaves(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 }
 
 test "a player that asks while an update installs hears to try again" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { updating_meanwhile(r, ctx)? }) })? })? } }
 }
 

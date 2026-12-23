@@ -46,7 +46,7 @@ fn reply_to(ctx: Ctx, request: core.Request) -> core.Response needs { Served } {
 }
 
 test "only the token the engine wrote lets a request from the command line in" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => who_may_ask(ctx) })? })? } }
 }
 
@@ -73,7 +73,7 @@ test "a streaming search sends results as sources answer" {
         daemon.fake.Source { name: "broken", after_ms: 20, failure: .Some(.Http { status: 503 }) }
         daemon.fake.Source { name: "slow", after_ms: 60 }
     ]
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle } {
         searching(daemon.fake.Search.scripted([slow, quick], script.to_vec(), std.BTreeMap.new<str, Vec<u8>>()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { as_sources_answer(r, ctx)? }) })? })?
         } })? }
@@ -105,7 +105,7 @@ fn as_sources_answer(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 }
 
 test "watching every download includes ones started later" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { started_later(r, ctx)? }) })? })? } }
 }
 

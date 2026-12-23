@@ -1,0 +1,62 @@
+namespace daemon.fake
+
+/// How long the made-up subtitles run, and how far apart their lines are, in seconds.
+const RUNTIME: u32 = 600
+const EVERY: u32 = 4
+
+/// Subtitles without the network: every video with a readable name has the same three, two English and one Spanish, whose
+/// lines say when they show.
+pub struct Subtitles { state: std.sync.Mutex<Captions> }
+
+struct Captions { silent: bool = false, asked: Vec<search.Video> = [], fetched: Vec<str> = [] }
+
+pub fn Subtitles.new() -> Subtitles { Subtitles { state: std.sync.Mutex.new<Captions>(Captions {}) } }
+
+pub fn Subtitles.close(move s: Subtitles) { let Subtitles { state } = s; let _ = std.sync.Mutex.into_inner(move state) }
+
+/// Makes every search fail, as when the sources are down.
+pub fn Subtitles.silence(s: Subtitles, silent: bool) { s.state.with { mut x => x.silent = silent } }
+/// The videos searched for, in order.
+pub fn Subtitles.asked(s: Subtitles) -> Vec<search.Video> { s.state.with { mut x => x.asked.clone() } }
+/// The IDs of the subtitles downloaded, in order.
+pub fn Subtitles.fetched(s: Subtitles) -> Vec<str> { s.state.with { mut x => x.fetched.clone() } }
+
+fn Subtitles.answer(s: Subtitles, video: search.Video) -> Option<search.FoundSubtitles> {
+    let silent = s.state.with { mut x => x.asked.push(video.clone()); x.silent }
+    if silent { return .None }
+    if video.titles.is_empty() { return .Some(search.FoundSubtitles {}) }
+    let stem = match core.text.rsplit_once(video.file_name, ".") { .Some(p) => p.0, .None => video.file_name.clone() }
+    .Some(search.FoundSubtitles {
+        title: .Some(video.titles[0].clone()), subtitles: [
+            made_up("fake-eng-1", "eng", "$stem.en.srt", video.hash.is_some())
+            made_up("fake-eng-2", "eng", "Another.Release.en.srt", false)
+            made_up("fake-spa-1", "spa", "$stem.es.srt", false)
+        ]
+    })
+}
+
+fn made_up(id: str, language: str, name: str, exact: bool) -> search.Subtitle {
+    search.Subtitle { id: id.clone(), language: language.clone(), name: .Some(name.clone()), exact, source: "fake", url: "fake:$language" }
+}
+
+fn Subtitles.text(s: Subtitles, subtitle: search.Subtitle) -> Vec<u8> {
+    s.state.with { mut x => x.fetched.push(subtitle.id.clone()) }
+    let says = if subtitle.language == "spa" { "Subtítulo de prueba a los" } else { "Test subtitle at" }
+    let out = ""
+    for n in 0..RUNTIME / EVERY {
+        let start = n * EVERY + 1
+        out.push("${n + 1}\r\n${clock(start)},000 --> ${clock(start + 2)},500\r\n$says ${clock(start)}\r\n\r\n")
+    }
+    let bytes: [u8] = out
+    bytes.to_vec()
+}
+
+fn clock(seconds: u32) -> str { "00:${two(seconds / 60)}:${two(seconds % 60)}" }
+
+fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The made-up subtitles in place of the real ones.
+pub layer Captioned(made: std.sync.Shared<Subtitles>): daemon.Subtitles {
+    fn find(video: search.Video) -> Option<search.FoundSubtitles> { made.with { s => s.answer(video) } }
+    fn fetch(subtitle: search.Subtitle) -> Vec<u8> fails { core.Error } { made.with { s => s.text(subtitle) } }
+}

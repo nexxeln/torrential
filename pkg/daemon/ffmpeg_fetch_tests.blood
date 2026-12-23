@@ -178,6 +178,9 @@ fn xattr(args: Vec<str>) -> bool needs { std.sys.Process } {
     match ran { .Some(ran) => ran.succeeded(), .None => false }
 }
 
+/// Has `f` look at `tools` from now on, as when a person installs ffmpeg while the engine runs.
+pub fn Ffmpeg.given(f: Ffmpeg, tools: daemon.ffmpeg.Tools) { f.state.with { mut s => s.installed = .Given(tools.clone()) } }
+
 bundle Engine = { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls, std.tasks.Tasks }
 
 /// The version of the stand-in build, which names the folder it unpacks into, and where its archive keeps its programs, as
@@ -219,31 +222,36 @@ fn engine<T>(state: str, packed: Vec<u8>, sha256: str, during: |Ffmpeg| -> T) ->
     answer
 }
 
-fn stop(url: str) needs { Engine } {
+pub fn stop(url: str) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let client = daemon.update.release.downloader(fetch.Proxies.none()) ?? return
     let _: Option<fetch.Reply> = try client.fetch(fetch.Request { url: url.replace("ffmpeg.tar.xz", "stop") }, fetch.Limits { cap: 9 })
     client.close()
 }
 
-/// Serves `packed` to every request, in two halves a quarter of a second apart, until one for `/stop` comes, and counts
-/// them.
 fn serve(listener: std.os.Fd, packed: Vec<u8>) -> u64 needs { std.sys.Net, std.sys.Clock } {
-    let asked: u64 = 0
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    hand_out(listener, packed, asked)
+    asked.load(.Acquire)
+}
+
+/// Serves `packed` to every request, in two halves a quarter of a second apart, until one for `/stop` comes, and counts
+/// them in `asked`.
+pub fn hand_out(listener: std.os.Fd, packed: Vec<u8>, asked: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock } {
     loop {
-        let fd = std.sys.Net.accept(listener) ?? return asked
+        let fd = std.sys.Net.accept(listener) ?? return
         let got = std.bytes.Bytes.new()
         while !std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") { if (std.sys.Net.recv_upto(fd, mut got, 4096) ?? 0) == 0 { break } }
         let ends = std.text.from_utf8_lossy(got.view_of()).starts_with("GET /stop")
         let head: str = "HTTP/1.1 200 OK\r\nContent-Length: ${if ends { 0 } else { packed.len() }}\r\nConnection: close\r\n\r\n"
+        if !ends { let _ = asked.fetch_add(1, .AcqRel) }
         send(fd, head)
         if !ends {
-            asked += 1
             send(fd, packed[0..packed.len() / 2])
             std.sys.Clock.sleep(std.time.millis(250))
             send(fd, packed[packed.len() / 2..])
         }
         std.sys.Net.close(move fd) ?? ()
-        if ends { return asked }
+        if ends { return }
     }
 }
 

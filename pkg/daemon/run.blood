@@ -187,14 +187,23 @@ fn with_made_up(plan: Plan, signals: std.sys.SignalWatcher) -> u8 needs { Runnin
     for id in plan.env.dead() { swarm.withhold(id, std.u32.MAX) }
     let library: std.sync.Shared<daemon.fake.Search> = std.sync.Shared.new(daemon.fake.library(daemon.log.now()))
     defer std.sync.Shared.release_with(move library, { move s => s.close() })
-    provide { MadeUp, daemon.fake.Scripts(library) } { engine(plan, signals, { hub => daemon.fake.run(hub, swarm) })? }
+    provide { MadeUp, daemon.fake.Scripts(library) } {
+        // Its subtitles are made up too, unless a test asks for the real ones.
+        if plan.env.live(daemon.hooks.SUBTITLES) {
+            let online = search.Online.new(plan.settings.subtitles)?
+            return provide { daemon.Subtitles.Live(online) } { engine(plan, signals, { hub => daemon.fake.run(hub, swarm) })? }
+        }
+        let captions: std.sync.Shared<daemon.fake.Subtitles> = std.sync.Shared.new(daemon.fake.Subtitles.new())
+        defer std.sync.Shared.release_with(move captions, { move s => s.close() })
+        provide { daemon.fake.Captioned(captions) } { engine(plan, signals, { hub => daemon.fake.run(hub, swarm) })? }
+    }
 }
 
 layer MadeUp: Torrents { fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)? } }
 
 /// Runs every part of the engine until it is asked to stop. `torrents` downloads and answers the orders in the hub until those
 /// end.
-fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub| -> () from {}) -> u8 needs { Running, Disk, Finder, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
+fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub| -> () from {}) -> u8 needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
     let db = Db.connect(plan.paths.database())?
     let store = Store.open(db)?
     let kept: Result<Vec<(core.Release, Option<search.SavedLink>)>, core.Error> = try store.results(daemon.log.now())
@@ -207,7 +216,7 @@ fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub| -> () from
 }
 
 fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, db: Db, hub: std.sync.Shared<Hub>, torrents: |Hub| -> () from {}) -> u8
-    needs { Running, Disk, Finder, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
+    needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
     let devices = daemon.devices.Devices.open(db, plan.settings.exposure)?
     errdefer devices.close()
     let bound: Result<daemon.http.Listener, std.sys.IoError> = try daemon.http.bind(plan.ports, devices.reach().0)
@@ -225,7 +234,7 @@ fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, db: Db, hub: std.sync.S
     let installs = daemon.ffmpeg.fetch.Fetch.from_env(plan.env, plan.settings.fetch_ffmpeg)
     let ctx = Ctx {
         hub: hub.share(), machine: std.sync.Shared.new(Detector.new(plan.config.default_dir)), version: plan.env.version(), preferred: .File(plan.paths.clone()), http_port: port,
-        assets: [daemon.web.Asset { path: f.0.clone(), bytes: f.1.clone() } for f in assets.files()], media: daemon.media.State.new(), titles,
+        assets: [daemon.web.Asset { path: f.0.clone(), bytes: f.1.clone() } for f in assets.files()], media: daemon.media.State.new(), web: daemon.web.State.new(), titles,
         ffmpeg: daemon.ffmpeg.fetch.Ffmpeg.new(.Look(plan.env.clone()), daemon.ffmpeg.fetch.root(plan.paths.state), installs, plan.proxies.clone()),
         news: daemon.switch.Board.new(), devices, strangers: daemon.http.Strangers.new(), casts,
         indexers: daemon.indexers.Indexers.new(plan.paths, plan.env), over: std.sync.Atomic.new<bool>(false),
@@ -240,7 +249,7 @@ fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, db: Db, hub: std.sync.S
 
 /// Runs the engine with what reaches other computers: TVs through `client`, and the releases of torrential.
 fn connected(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, hub: std.sync.Shared<Hub>, client: fetch.Client, move listener: daemon.http.Listener, torrents: |Hub| -> () from {}) -> u8
-    needs { Running, Disk, Finder, Torrents, search.Web, daemon.titles.Catalog } {
+    needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } {
     let releases = daemon.update.release.Releases.from_env(plan.env)
     provide { daemon.cast.Lan.Live(client), daemon.cast.Engine.Live(ctx), daemon.Restarts(hub), daemon.update.release.Live(releases, plan.env) } { parts(plan, signals, ctx, move listener, torrents) }
 }
@@ -248,7 +257,7 @@ fn connected(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, hub: std.sync
 /// Every task of the engine. The process ends here once the engine has: a folder that never answers would hold up its task for
 /// good.
 fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, move listener: daemon.http.Listener, torrents: |Hub| -> () from {}) -> u8
-    needs { Running, Disk, Finder, Torrents, search.Web, daemon.titles.Catalog, daemon.cast.Lan, daemon.cast.Engine, daemon.switch.Running, daemon.switch.Releases } {
+    needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog, daemon.cast.Lan, daemon.cast.Engine, daemon.switch.Running, daemon.switch.Releases } {
     let asks: std.sync.Channel<Asked> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move asks)
     let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)

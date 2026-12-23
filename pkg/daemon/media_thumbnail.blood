@@ -55,3 +55,33 @@ pub fn draw(program: str, path: str, name: str, t: f64) -> Vec<u8> needs { std.s
     if !ran.succeeded() || ran.out.is_empty() || !ran.err.is_empty() { fail none(name, t, "ffmpeg could not read a frame there") }
     ran.out.clone()
 }
+
+/// A JPEG of the frame at `t` seconds of file `index` of a download. Only from bytes already on disk: a picture is never worth
+/// fetching pieces ahead of the ones being watched.
+pub fn jpeg(ctx: daemon.Ctx, id: core.TorrentId, index: u32, t: f64) -> Vec<u8> needs { daemon.media.Reading } fails { core.Error } {
+    let program = ctx.ffmpeg.now()?.ffmpeg
+    let file = ctx.stream_file(id, index)?
+    let name = daemon.media.name(file)
+    // The player reads the file's tracks before it draws a seek bar. Reading them here could fetch pieces.
+    let media = ctx.media.probed(id, index) ?? fail none(name, t, "its tracks have not been read yet")
+    let duration = length(name, t, media)?
+    let slot = slot(t)
+    if ctx.media.thumbnail(id, index, slot) is .Some(kept) { return kept }
+    if !file.complete && !arrived(ctx, id, index, file.size, t / duration) {
+        // A download that finishes leaves the engine a moment before it is marked done.
+        if !ctx.stream_file(id, index)?.complete { fail none(name, t, "that part has not downloaded yet") }
+    }
+    if !ctx.media.take_turn(QUEUE_FOR) { fail busy() }
+    let drawn: Result<Vec<u8>, core.Error> = try draw(program, file.path, name, t)
+    ctx.media.end_turn()
+    let jpeg = drawn?
+    ctx.media.keep_thumbnail(id, index, slot, jpeg)
+    jpeg
+}
+
+/// Whether the stretch of the file around the frame `share` of the way into it has all arrived.
+fn arrived(ctx: daemon.Ctx, id: core.TorrentId, index: u32, size: u64, share: f64) -> bool {
+    if size == 0 { return false }
+    let (from, to) = stretch(size, share)
+    ctx.on_disk(id, index, from, to - from)
+}

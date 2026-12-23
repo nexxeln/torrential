@@ -12,10 +12,12 @@ pub struct Ctx {
     pub http_port: u16
     /// The files of the web app.
     pub assets: Vec<daemon.web.Asset>
-    /// The tracks of the videos the engine has read.
+    /// The tracks and thumbnails of the videos the engine has read.
     pub media: daemon.media.State
     /// The ffmpeg that converts what a screen cannot read.
     pub ffmpeg: daemon.ffmpeg.fetch.Ffmpeg
+    /// What the web app's API remembers between requests.
+    pub web: daemon.web.State
     pub news: daemon.switch.Board
     /// The phones and TVs this machine let in, and the grants casts play from.
     pub devices: daemon.devices.Devices
@@ -70,7 +72,7 @@ pub fn Ctx.ended(c: Ctx) -> bool { c.over.load(.Acquire) }
 
 /// Frees what the engine kept while it ran.
 pub fn Ctx.close(move c: Ctx) needs { std.sys.Fs } {
-    let Ctx { hub, machine, media, ffmpeg, news, devices, strangers, casts, titles, indexers, .. } = c
+    let Ctx { hub, machine, media, web, ffmpeg, news, devices, strangers, casts, titles, indexers, .. } = c
     casts.close()
     titles.close()
     indexers.close()
@@ -79,6 +81,7 @@ pub fn Ctx.close(move c: Ctx) needs { std.sys.Fs } {
     news.close()
     media.close()
     ffmpeg.close()
+    web.close()
     std.sync.Shared.release_with(move machine, { move m => m.close() })
     std.sync.Shared.release_with(move hub, { move h => h.close() })
 }

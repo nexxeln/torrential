@@ -16,6 +16,12 @@ pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.ht
         (.Get, "title/sources") => return sources(mut c, ctx, request, asker)?,
         (.Post, "title/play") => return title_play(mut c, ctx, request, asker)?,
         (.Get, "title/art") => return art(mut c, ctx, request)?,
+        (.Get, "events") => return events(mut c, ctx, request)?,
+        (.Get, "stream") => return stream(mut c, ctx, request)?,
+        (.Get, "subtitles") => return subtitles(mut c, ctx, request)?,
+        (.Get, "subtitles/online/fetch") => return c.whole(ctx, request, VTT, { => try online_vtt(ctx, request) })?,
+        (.Get, "thumbnail") => return c.whole(ctx, request, "image/jpeg", { => try thumbnail(ctx, request) })?,
+        (.Post, "ffmpeg") => return fetch_ffmpeg(mut c, ctx, request)?,
         _ => {}
     }
     // A browser that leaves, or stops a request, closes the connection. The work stops with it.
@@ -43,6 +49,11 @@ fn respond(ctx: daemon.Ctx, request: daemon.http.Request, route: str, asker: dae
         (.Get, "home") => std.json.encode(daemon.titles.home(ctx)?),
         (.Post, "play") => std.json.encode(play(ctx, body<Play>(request)?)?),
         (.Get, "version") => std.json.encode(Version { version: ctx.version.clone(), notice: ctx.news.line() }),
+        (.Get, "media") => {
+            let (id, file) = file_of(request)?
+            std.json.encode(daemon.media.tracks_of(ctx, id, file)?)
+        }
+        (.Get, "subtitles/online") => std.json.encode(online_list(ctx, request)?),
         (.Get, "pieces") => {
             let (id, file) = file_of(request)?
             std.json.encode(FilePieces { pieces: ctx.pieces(id, file)? })

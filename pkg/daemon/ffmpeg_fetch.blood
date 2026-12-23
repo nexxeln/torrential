@@ -130,7 +130,6 @@ pub enum Installed { Look(daemon.Env), Given(daemon.ffmpeg.Tools) }
 
 /// The engine's ffmpeg. Every request that finds none follows the same fetch, which `run` does.
 pub struct Ffmpeg {
-    installed: Installed
     root: str
     fetch: Fetch
     /// Known from the start, because a task cannot read the process's environment.
@@ -141,6 +140,7 @@ pub struct Ffmpeg {
 }
 
 struct State {
+    installed: Installed
     /// What this engine run knows of the fetched build. A fetch sets it as it ends.
     fetched: Fetched = Fetched.Unchecked
     /// The number of the last fetch asked for, and how far it is.
@@ -168,7 +168,7 @@ enum Fetched {
 
 /// `root` is the folder fetched builds go in, and `proxies` are the ones a fetch goes through.
 pub fn Ffmpeg.new(installed: Installed, root: str, fetch: Fetch, proxies: fetch.Proxies) -> Ffmpeg {
-    Ffmpeg { installed: installed.clone(), root: root.clone(), fetch: fetch.clone(), proxies: proxies.clone(), state: std.sync.Mutex.new<State>(State {}), bell: daemon.Bell.new() }
+    Ffmpeg { root: root.clone(), fetch: fetch.clone(), proxies: proxies.clone(), state: std.sync.Mutex.new<State>(State { installed: installed.clone() }), bell: daemon.Bell.new() }
 }
 
 pub fn Ffmpeg.close(move f: Ffmpeg) {
@@ -178,7 +178,7 @@ pub fn Ffmpeg.close(move f: Ffmpeg) {
 }
 
 pub fn Ffmpeg.found(f: Ffmpeg) -> Found needs { std.sys.Fs, std.os.Libc, host.Calls } {
-    let tools = match f.installed { .Look(env) => daemon.ffmpeg.Tools.find(env), .Given(tools) => tools.clone() }
+    let tools = match f.state.with({ mut s => s.installed.clone() }) { .Look(env) => daemon.ffmpeg.Tools.find(env), .Given(tools) => tools }
     if tools.both() is .Some(programs) { return Found.Installed(programs) }
     f.state.with { mut s =>
         if s.fetched is .Unchecked { s.fetched = first_look(f.root, f.fetch) }
