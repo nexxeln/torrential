@@ -1,0 +1,22 @@
+namespace host
+
+test "this machine has a name, and an interface for its loopback address" {
+    provide { NetworkCalls } {
+        assert name() is .Some(_)
+        let loopback = [i for i in interfaces() if i.ip == std.sys.Ipv4Addr.LOCALHOST]
+        assert loopback.len() == 1
+        assert loopback[0].named("lo") && !loopback[0].named("docker") && loopback[0].named("")
+        assert !loopback[0].named("a name longer than any interface has")
+    }
+}
+
+test "the way to this machine is its loopback address, and multicast leaves by it" {
+    provide { std.sys.Net.Live, std.os.Libc, NetworkCalls } {
+        assert facing(std.sys.SocketAddr.localhost(1900))? == std.sys.Ipv4Addr.LOCALHOST
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        multicast_from(fd, std.sys.Ipv4Addr.LOCALHOST, 2)?
+        let elsewhere = try { multicast_from(fd, std.sys.Ipv4Addr.from_octets([203, 0, 113, 9]), 2)?; false } catch { std.sys.IoError { .. } => true }
+        assert elsewhere
+    }
+}

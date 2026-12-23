@@ -6,7 +6,7 @@ Package {
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
         Dep { name: "core" },
-        Dep { name: "host", allow_ffi: true, caps: [.Fs] },
+        Dep { name: "host", allow_ffi: true, caps: [.Fs, .Net] },
     ]
     ffi: Ffi {}
 }
