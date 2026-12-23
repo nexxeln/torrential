@@ -76,7 +76,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 
 | Module | Lines | State |
 |---|---:|---|
-| `config.rs` | 1466 | To do |
+| `config.rs` | 1466 | Done |
 | `daemon/admission.rs` | 397 | To do |
 | `daemon/book.rs` | 450 | To do |
 | `daemon/cast/didl.rs` | 107 | Done |

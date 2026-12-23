@@ -1,0 +1,366 @@
+// The inputs are mostly from the tests of granit-parser 2.0.0 and serde-saphyr 2.0.0 (LICENSE-yaml.md), and the
+// answers are those 0.8.1's code gave for them.
+namespace daemon.config
+
+/// One text for each thing 0.8.1 says about a file, and the ones that look wrong but are read.
+test "a file is read or refused as 0.8.1 does it, in its words and at its lines" {
+    let cases = [
+        ("updates: !off x\nplayer: !!binary none\n<<: [*zz, *zz]\n", "2: !!binary scalar is not valid UTF-8 so cannot be stored into string."),
+        ("preferences:\n  max_size: JACKETT_KEY\n  \n  playback: !!binary &a hevc\n  language: *a\n# c\nupdates: !!value notify\nplayer: *a\nsubtitles: *a\ncatalog:\n  online: !!bool y\n  endpoint: 8GB\n# c\n: ffmpeg: *a \nplays: &b\n  max: !e!x 8GBalog: *b\n\t\npublic_address: &c hi\n", "5: !!binary scalar is not valid UTF-8 so cannot be stored into string. (defined at line 4, column 25) (used at line 5, column 13)"),
+        ("!include [child.yaml]", "1: !include currently only supports the scalar form: !include <path>"),
+        ("{-", "1: \"-\" is only valid inside a block"),
+        ("-\t-\n", "1: '-' must be followed by a valid YAML whitespace"),
+        ("[:[:]]", "1: ':' may not precede any of `[{` in flow mapping"),
+        ("&a{*a}", "1: Recursive reference not allowed here"),
+        ("<<: !!int null\nkept: 1\n", "1: YAML merge value must be mapping or sequence of mappings"),
+        ("sources:\n  \u{feff}", "2: a BOM must not appear inside a document"),
+        ("|\n\t", "1: a block scalar content cannot start with a tab"),
+        ("?\t-\n", "1: block sequence entries are not allowed in this context"),
+        ("player: !time wg0\n", "1: cannot deserialize tagged scalar into string"),
+        ("plays: \nserver: &b !!bool y\ntorrent_interface: *b\npublic_address: *a\n", "3: cannot deserialize tagged scalar into string (defined at line 2, column 19) (used at line 3, column 20)"),
+        ("~\t#...\n|\n ~\t- ", "1: comment intercepting the multiline text"),
+        ("%YAML 1.1#...", "1: comments must be separated from other tokens by whitespace"),
+        ("%X", "1: did not find expected <document start>"),
+        ("downloads:\n  dir: hi\n", "2: downloads.dir \"hi\" must be an absolute path or start with ~/"),
+        ("player: /a\n!foo player: &a\n\nplayer: /a\n", "duplicate field `player`"),
+        ("subtitles:\n  <<: {? !seq [] : 1, ? [] : 2}", "2: duplicate mapping key not allowed here"),
+        ("subtitles:\n  <<: {?  : 1, ? ~ : 2}", "2: duplicate mapping key: ~ not allowed here"),
+        ("%YAML 1.2\n%YAML 1.2\n---\n", "2: duplicate version directive"),
+        ("preferences: !Screen\n  screen: {tv-4k:, ~}\n  language: &d {}\nupdates: {off: }\nffmpeg:\n  fetch: on\nplays: *zz\n\ntorrent_interface: 8GB\npublic_address: k3y\n\n", "2: expected end of mapping after enum variant value"),
+        ("-", "1: expected mapping start"),
+        ("updates:  &c auto\ncatalog: *c\n", "2: expected mapping start (defined at line 1, column 14) (used at line 2, column 10)"),
+        ("sources:\n  torznab: '.nan'\n", "2: expected sequence start"),
+        ("catalog: &b\n  online: no\nsources: !a%21#b\n  torznab: *b\ndownloads:\n\n", "4: expected sequence start (defined at line 2, column 3) (used at line 4, column 12)"),
+        ("updates:\n  {}", "2: expected string key for externally tagged enum"),
+        ("<<:\n  dir: &a {}\n  # c\nupdates: *a \n<<: *a\n\".inf\": &a none\nserver: no\n", "4: expected string key for externally tagged enum (defined at line 2, column 11) (used at line 4, column 10)"),
+        ("{}:", "1: expected string scalar"),
+        ("downloads:\n\ncatalog: &a\n  endpoint: k3y\nserver: *a\n", "5: expected string scalar (defined at line 4, column 3) (used at line 5, column 9)"),
+        ("updates:\n  -", "2: externally tagged enum expected scalar or mapping"),
+        ("downloads:\n  dir: wg0\n<<: &b [[Null,]]\nupdates: *b \ncatalog:\n\n.#\n.. x\n", "4: externally tagged enum expected scalar or mapping (defined at line 3, column 8) (used at line 4, column 10)"),
+        ("[foo\n: bar]\n", "2: illegal placement of ':' indicator"),
+        ("plays:\n  max: !!binary https://a.b\n", "2: invalid !!binary base64"),
+        ("preferences: &a\n\nupdates: {off: }\n# c\nsubtitles:\n\ncatalog:\n\nffmpeg:\n  fetch: true\nserver: !!binary &c no\ntorrent_interface: *c\npublic_address: &d https://a.b\n", "12: invalid !!binary base64 (defined at line 11, column 21) (used at line 12, column 20)"),
+        ("server: none\n", "1: invalid boolean"),
+        ("updates: notify\nplayer: &a mpv\nserver: *a\n", "3: invalid boolean (defined at line 2, column 12) (used at line 3, column 9)"),
+        ("... value", "1: invalid content after document end marker"),
+        ("%TAG !e! `bad\n", "1: invalid global tag character"),
+        ("sources:\n  '\n", "3: invalid indentation in multiline quoted scalar"),
+        ("\"foo\" l", "1: invalid trailing content after double-quoted scalar"),
+        ("'foo' trailing\n", "1: invalid trailing content after single-quoted scalar"),
+        ("downloads: &c\n\nsources: &d\n !str disabled: !!binary L2E=\nupdates: *c\nffmpeg: &d [,]\nserver: !!bool y\n<<: *d\n", "4: invalid type: integer `47`, expected a string"),
+        ("sources:\n  disabled: [mpv, wg0, /a]\n  torznab: &a !!binary L2E=\npreferences:\n  playback: hevc-hdr\n\"@x\": {<<: '0o17'}\nsubtitles: &b\n  online: !!bool y\n", "3: invalid type: integer `47`, expected struct Torznab"),
+        ("[a] ? b\n", "1: mapping keys are not allowed in this context"),
+        ("!!null ~\nserver: true\n", "2: mapping values are not allowed in this context"),
+        ("[}", "1: mismatched bracket '[' closed by '}'"),
+        ("{]", "1: mismatched bracket '{' closed by ']'"),
+        ("]", "1: misplaced bracket"),
+        ("%YAML 1.2\n---\n%YAML 1.2\n---\n", "3: missing explicit document end marker before directive"),
+        ("sources:\n  torznab:\n    - api_key: ~/x\n", "3: missing field `name`"),
+        ("downloads: &c\n\nsources:\n  torznab:\n    - *c\nsubtitles:\n\n# c\nffmpeg:\n\nplays:\n  max: none\n<<: [*c, *c]\npublic_address: ~/x\n", "5: missing field `name` (defined at line 1, column 14) (used at line 5, column 7)"),
+        ("?", "1: null is not allowed here"),
+        ("catalog:\n\n\nsubtitles: &c\n\nsources:\n  disabled:\n    -   *c \n    - wg0\n    - /a\n", "8: null is not allowed here (defined at line 4, column 14) (used at line 8, column 9)"),
+        ("---\n---\n", "2: only single YAML document expected but multiple found"),
+        ("[-]", "1: plain scalar cannot start with '-' followed by ,[]{}"),
+        ("player: y\n", "1: player \"y\" is not iina, mpv, vlc, or an absolute path"),
+        ("plays:\n  max: hi\n", "2: plays.max \"hi\" is not a size; use a form like 20GiB, or none"),
+        ("preferences:\n  language: /a\n", "2: preferences.language \"/a\" is not a language torrential knows; use a form like hi or Hindi"),
+        ("preferences:\n  max_size: mpv\n\t\n", "2: preferences.max_size \"mpv\" is not a size; use a form like 8GB, or none"),
+        ("public_address: /a\n", "1: public_address \"/a\" is not an address such as https://tv.example.com or http://box.tailnet.ts.net:47919"),
+        ("*b", "1: reference to unknown value"),
+        ("%FOO a a a a a a a a a a a a a a a a a\n---\nserver: true", "1: reserved directive exceeds the configured limit of 16 parameters"),
+        ("? # c0\n{trailing_comments}  key\n: value\n", "2: simple key expected ':'"),
+        ("<<: \"...\n\t0&a~", "2: tab cannot be used as indentation"),
+        ("?\n\tfoo\n", "2: tabs disallowed in this context"),
+        ("? &a{\n\tx", "2: tabs disallowed within this context (block indentation)"),
+        ("updates:\n  !Int 7", "2: tagged enum `Int` does not match target enum `Policy`"),
+        ("downloads:\n  dir: !<!off> &d 8GB\n\t\npreferences:\n  screen: *d\nupdates: *d\ncatalog:\n\nffmpeg:\n\n\nplays:\n  max: ~/x\n", "5: tagged enum `off` does not match target enum `Screen` (defined at line 2, column 19) (used at line 5, column 11)"),
+        ("downloads:\n\nsources:\n  torznab:\n    - name: 8GB\n\t\n      url: k3y\n      api_key_env: none\n", "8: the \"8GB\" indexer takes its API key from none, which is not set for the engine; write the key as api_key instead"),
+        ("---\nffmpeg:\n\nupdates: !Policy auto\nsources:\n  torznab:\n    - &a\n      name: >\n        8GB\n\n      url: https://a.b\n      api_key_env: >+\n        8GB\n\n# c\n    - name: wg0\n      url: JACKETT_KEY\n      api_key: ~/x\n      api_key_env: https://a.b\n      <<: [*a, *a]\n  # c\ntorrent_interface: /a\n", "13: the \"8GB\\n\" indexer takes its API key from 8GB\n\n, which is not set for the engine; write the key as api_key instead"),
+        ("downloads:\n\nsources:\n  torznab:\n    - name: hi\n      url: mpv\n      api_key: wg0\n      api_key_env: JACKETT_KEY\n", "7: the \"hi\" indexer has both api_key and api_key_env; keep one"),
+        ("sources:\n  torznab:\n    - name: k3y\n      url: k3y\n      api_key_env: |2\n        ~/x\n\nupdates: !off x\nsubtitles:\n\ncatalog:\n  online: on\n  endpoint: wg0\nffmpeg: &a\n\nplays:\n\nserver: !!bool y\n<<: *a\n", "6: the \"k3y\" indexer takes its API key from ~/x\n, which is not set for the engine; write the key as api_key instead"),
+        ("%TAG !t! tag:test,2024:\n%TAG !t! tag:other,2024:\n---\n", "2: the TAG directive must only be given at most once per handle in the same document"),
+        ("!e!keep", "1: the handle wasn't declared"),
+        ("torrent_interface: /a\n", "1: torrent_interface \"/a\" is not a network interface name; use one like wg0"),
+        ("[", "1: unclosed bracket '['"),
+        ("{", "1: unclosed bracket '{'"),
+        ("'", "1: unclosed quote"),
+        ("sources:\n  ,", "2: unexpected EOF while parsing a block mapping"),
+        (",", "1: unexpected EOF while parsing a block sequence"),
+        ("{,}", "1: unexpected EOF while parsing an implicit flow mapping"),
+        ("sources:\n  %X", "2: unexpected character: `%'"),
+        ("[>", "1: unexpected character: `>'"),
+        ("@", "1: unexpected character: `@'"),
+        ("\u{8}", "1: unexpected character: `\\u{8}'"),
+        ("`", "1: unexpected character: ``'"),
+        ("[|", "1: unexpected character: `|'"),
+        ("updates: {off: \ncatalog:\n  online: no\nplays:\n\ntorrent_interf\n\u{85}\nace: wg0\n", "2: unexpected value for unit enum variant"),
+        ("b:", "1: unknown field `b`, expected one of downloads, sources, preferences, updates, player, subtitles, catalog, ffmpeg, plays, server, torrent_interface, public_address"),
+        ("updates:\n  x", "2: unknown variant `x`, expected one of notify, auto, off"),
+        ("%YAML 9.9\n--- a\n", "1: unsupported YAML major version"),
+        ("!map", "1: unsupported tag `!map`"),
+        ("? - [? 1*a%+]x", "1: while parsing a block collection, did not find expected '-' indicator"),
+        ("sources:\n  {}0", "2: while parsing a block mapping, did not find expected key"),
+        ("{{?{separator}}}", "1: while parsing a flow mapping, did not find expected ',' or '}'"),
+        ("{{outer: [pré,\r\n  {indicator}text]}}\n", "2: while parsing a flow sequence, expected ',' or ']'"),
+        ("\"\\xG0\"\n", "1: while parsing a quoted scalar, did not find expected hexadecimal number"),
+        ("\"\\uD800\\uGGGG\"\n", "1: while parsing a quoted scalar, did not find expected hexadecimal number for low surrogate"),
+        ("\"\\uD834\"", "1: while parsing a quoted scalar, found high surrogate without following low surrogate"),
+        ("\"\\U00110000\"\n", "1: while parsing a quoted scalar, found invalid Unicode character escape code"),
+        ("\"\\uD800\\u0041\"\n", "1: while parsing a quoted scalar, found invalid low surrogate"),
+        ("---\n\"\\.\"\n", "2: while parsing a quoted scalar, found unknown escape character"),
+        ("\"\\uDD1E\"", "1: while parsing a quoted scalar, found unpaired low surrogate"),
+        ("%TAG !e tag:e/\n---\nx\n", "1: while parsing a tag directive, did not find expected '!'"),
+        ("!<", "1: while parsing a tag, did not find expected tag URI"),
+        ("!!bad%80 foo\n", "1: while parsing a tag, found an incorrect leading UTF-8 byte"),
+        ("!!bad%C2%41 foo\n", "1: while parsing a tag, found an incorrect trailing UTF-8 byte"),
+        ("!!bad%F4%90%80%80 foo\n", "1: while parsing a tag, found an invalid UTF-8 codepoint"),
+        ("!!bad%zz foo\n", "1: while parsing a tag, found an invalid escape sequence"),
+        ("%TAG !e! tag:{}\n---\n", "1: while scanning TAG, did not find expected whitespace or line break"),
+        ("%YAML 1\n", "1: while scanning a YAML directive, did not find expected digit or '.' character"),
+        ("%YAML .2\n", "1: while scanning a YAML directive, did not find expected version number"),
+        ("%YAML 1234567890.2\n", "1: while scanning a YAML directive, found extremely long version number"),
+        ("| \"\"", "1: while scanning a block scalar, did not find expected comment or line break"),
+        ("|0\n", "1: while scanning a block scalar, found an indentation indicator equal to 0"),
+        ("%\n", "1: while scanning a directive, could not find expected directive name"),
+        ("%YAML 1.1 1.2\n---\n", "1: while scanning a directive, did not find expected comment or line break"),
+        ("%YA\u{7}ML 1.2\n---\nx\n", "1: while scanning a directive, found unexpected non-alphabetical character"),
+        ("?\na\n\t-", "2: while scanning a plain scalar, found a tab"),
+        ("---\n'\n...\n'\n", "2: while scanning a quoted scalar, found unexpected document indicator"),
+        ("%TAG bad! tag:example.com,2024:\n", "1: while scanning a tag, did not find expected '!'"),
+        ("!{}", "1: while scanning a tag, did not find expected whitespace or line break"),
+        ("!<tag:yaml.org,2002:str foo\n", "1: while scanning a verbatim tag, did not find the expected '>'"),
+        ("&\n", "1: while scanning an anchor or alias, did not find expected alphabetic or numeric character"),
+        ("|2\nx\n", "2: wrongly indented line in block scalar"),
+        ("subtitles: &s\n  online: false\nffmpeg: *s\n", "3: unknown field `online`, expected one of fetch (defined at line 2, column 3) (used at line 3, column 9)"),
+        ("sources:\n  disabled: [nyaa, apibay\n", "2: unclosed bracket '['"),
+        ("server: true\n...\n]\n", "read"),
+        ("player: \"a\u{85}b\"\n", "1: player \"a\\u{85}b\" is not iina, mpv, vlc, or an absolute path"),
+        ("updates: {}\n", "1: expected string key for externally tagged enum"),
+        ("downloads: &d [*d]\n", "1: expected mapping start"),
+        ("player: &a mpv\ndownloads:\n  dir: *a\n", "3: downloads.dir \"mpv\" must be an absolute path or start with ~/"),
+        ("sources:\n  torznab:\n    - name: j\n      api_key: k\n      api_key_env: K\n", "5: missing field `url`"),
+        ("sources:\n  torznab: &t\n    - *t\n", "3: Recursive reference not allowed here"),
+        ("a: &a\n  b:\n    <<: *a\n", "1: unknown field `a`, expected one of downloads, sources, preferences, updates, player, subtitles, catalog, ffmpeg, plays, server, torrent_interface, public_address"),
+        ("subtitles:\n  <<: {online: false}\n  online: true\n", "read"),
+        ("subtitles:\n  online: true\n  <<: {online: maybe}\n", "read"),
+        ("server: 1\n", "1: invalid boolean"),
+        ("server: !!int 1\n", "1: invalid boolean"),
+        ("server: 'true'\n", "read"),
+        ("server: \"yes\"\n", "read"),
+        ("updates: ~\nserver: ~\nplayer: null\n", "read"),
+        ("preferences: ~\nsources:\n", "read"),
+        ("x: 1e999\n", "1: unknown field `x`, expected one of downloads, sources, preferences, updates, player, subtitles, catalog, ffmpeg, plays, server, torrent_interface, public_address"),
+        ("player: !!str\n", "1: player \"\" is not iina, mpv, vlc, or an absolute path"),
+        ("updates: !auto\n", "read"),
+        ("updates: !off x\n", "read"),
+        ("updates: !!str off\n", "read"),
+        ("updates: OFF\n", "1: unknown variant `OFF`, expected one of notify, auto, off"),
+        ("plays:\n  max: &m 5GiB\npreferences:\n  max_size: *m\n", "read"),
+        ("---\nserver: true\n...\n", "read"),
+        ("server: true\n---\n", "2: only single YAML document expected but multiple found"),
+        ("server: true\n...\n---\nx: 1\n", "4: only single YAML document expected but multiple found"),
+        ("\u{feff}server: true\n", "read"),
+        ("server: true\r\nplayer: mpv\r\nx: 1\r\n", "3: unknown field `x`, expected one of downloads, sources, preferences, updates, player, subtitles, catalog, ffmpeg, plays, server, torrent_interface, public_address"),
+        ("server: true\rx: 1\r", "2: unknown field `x`, expected one of downloads, sources, preferences, updates, player, subtitles, catalog, ffmpeg, plays, server, torrent_interface, public_address"),
+        ("# only a comment\n", "read"),
+        ("", "read"),
+        ("~", "read"),
+        ("[]", "1: expected mapping start"),
+        ("null\n", "read"),
+        ("{}", "read"),
+        ("{server: true, player: mpv}", "read"),
+        ("\"server\": true\n", "read"),
+        ("? server\n: true\n", "read"),
+        ("server : true\n", "read"),
+        ("server:true\n", "1: expected mapping start"),
+        ("? !!binary c2VydmVy\n: true\n", "read"),
+        ("1: 2\n", "1: unknown field `1`, expected one of downloads, sources, preferences, updates, player, subtitles, catalog, ffmpeg, plays, server, torrent_interface, public_address"),
+        ("0x1: 1\n1: 2\n", "1: unknown field `0x1`, expected one of downloads, sources, preferences, updates, player, subtitles, catalog, ffmpeg, plays, server, torrent_interface, public_address"),
+        ("{1: a, 0b1: b}\n", "1: unknown field `1`, expected one of downloads, sources, preferences, updates, player, subtitles, catalog, ffmpeg, plays, server, torrent_interface, public_address"),
+        ("preferences:\n  1: a\n  0x1: b\n", "2: unknown field `1`, expected one of screen, max_size, playback, language"),
+        ("torrent_interface: !!int 1\n", "1: cannot deserialize tagged scalar into string"),
+        ("torrent_interface: 5\n", "read"),
+        ("torrent_interface: ! 5\n", "read"),
+        ("sources:\n  disabled:\n    - [a, 'b', \"c\", ]", "3: expected string scalar"),
+    ]
+    for c in cases { assert wrong(c.0) == c.1 }
+}
+
+test "a text is what 0.8.1 took it for" {
+    let cases = [
+        ("!", ""),
+        ("&a value", "value"),
+        ("&a !!str value", "value"),
+        ("!!str &a value", "value"),
+        ("--- #comment", "---"),
+        ("a\n       b", "a b"),
+        ("\"x\"\n", "x"),
+        ("|\n        value\n", "value\n"),
+        ("# first\n      # second\n      value\n", "value"),
+        ("!foo%20bar value\n", "value"),
+        ("'foo''bar'\n", "foo'bar"),
+        ("\"foo\\nbar\"\n", "foo\nbar"),
+        ("! foo\n", "foo"),
+        ("|\n", ""),
+        ("|-\n", ""),
+        ("|+\n", ""),
+        ("|+\n\n", "\n"),
+        ("|+\n   ", "\n"),
+        ("|1\n      ...\n", " ...\n"),
+        ("|2\n      x\n", "x\n"),
+        ("|2\n      # comment\n", "# comment\n"),
+        ("\"one\n      ---\n      two\"\n", "one --- two"),
+        ("text\n        ---\n", "text ---"),
+        ("text\n        ...\n", "text ..."),
+        ("α\n      β\n      xyz\n", "α β xyz"),
+        ("value # note", "value"),
+        ("value#not", "value#not"),
+        ("a\n          b\n", "a b"),
+        ("aaaa\n\n      bbbb\n", "aaaa\nbbbb"),
+        ("\"a \n      b\"\n", "a b"),
+        ("'a  \n        b'\n", "a b"),
+        ("! true", "true"),
+        ("! |\n        123", "123\n"),
+        ("!%61bc 1\n", "1"),
+        ("b\n          - c", "b - c"),
+        ("\"first\\\n      \"\n", "first"),
+        ("\"first\n      \"\n", "first "),
+        ("'first\n\n\n      last'\n", "first\n\nlast"),
+        ("\"\\uD834\\uDD1E\"", "𝄞"),
+        ("\t# é 中\t\r\n      next", "next"),
+        ("#é\r      next", "next"),
+        ("|-\n        line 1\n        line 2\n", "line 1\nline 2"),
+        (">\n        line 1\n        line 2\n", "line 1 line 2\n"),
+        ("  para1\n  \n        para2\n", "para1\npara2"),
+        ("clean\n      \ttext", "clean text"),
+        ("\"\\0\\a\\b\\t\\n\\v\\f\\r\\e\\ \\\"\\/\\\\\\N\\_\\L\\P\\x41\\u00e9\\U0001F600\"", "\u{0}\u{7}\u{8}\t\n\u{b}\u{c}\r\u{1b} \"/\\\u{85}\u{a0}\u{2028}\u{2029}Aé😀"),
+        ("\"a\\\tb\"", "a\tb"),
+        ("\"trail \\\n         \\  lead\"", "trail   lead"),
+        ("!!binary aGk=", "hi"),
+        ("!!binary |\n        aG\n        k=\n", "hi"),
+        ("!!binary \"\"", ""),
+        ("!!str null", "null"),
+        ("'~'", "~"),
+        ("\"\"", ""),
+        ("''", ""),
+        (".inf", ".inf"),
+        ("1_000", "1_000"),
+        ("0x1F", "0x1F"),
+        ("2026-01-01", "2026-01-01"),
+        ("yes", "yes"),
+        ("a:b", "a:b"),
+        ("-a", "-a"),
+        ("-1", "-1"),
+        ("?a", "?a"),
+        (":a", ":a"),
+        ("a,b[c]{d}", "a,b[c]{d}"),
+        ("http://a.b/c?d#e", "http://a.b/c?d#e"),
+        ("a%a", "a%a"),
+        (">\n        folded\n        text\n\n        next\n          * more\n          * lines\n\n        last\n", "folded text\nnext\n  * more\n  * lines\n\nlast\n"),
+        (">-\n        a\n\n\n        b\n\n", "a\n\nb"),
+        (">+\n        a\n\n        b\n\n", "a\nb\n\n"),
+        ("|\n        a\n         b\n\n        c\n\n\n", "a\n b\n\nc\n"),
+        (">2\n         a\n        b\n", "   a\n  b\n"),
+        ("|+2\n        a\n", "  a\n"),
+        ("|-2 # c\n        a\n", "  a"),
+        (">\n\n        a\n        b\n", "\na b\n"),
+        ("|\n        \ta\n", "\ta\n"),
+    ]
+    for c in cases {
+        let found = of("sources:\n  disabled:\n    - ${c.0}")?.search.disabled
+        assert found.len() == 1 && found[0] == c.1
+    }
+}
+
+/// What `server` is in `text`, or what is wrong. This reads one block, so it passes over all others.
+fn served(text: str) -> str {
+    let read: Result<bool, daemon.yaml.Problem> = try { read_server(text)? }
+    match read { .Ok(on) => "$on", .Err(p) => match p.line { .Some(line) => "$line: ${p.message}", .None => p.message.clone() } }
+}
+
+fn breached(what: str) -> str { "YAML document too large or too complex: limits breached: $what" }
+
+test "a file nests 64 deep and no further" {
+    assert served("x: ${"[".repeat(63)}${"]".repeat(63)}\nserver: true") == "true"
+    assert served("x: ${"[".repeat(64)}${"]".repeat(64)}\nserver: true") == "1: ${breached("Depth { depth: 65 }")}"
+    assert served("x: ${"[".repeat(300)}") == "1: recursion limit exceeded"
+    assert wrong("[".repeat(256)) == "1: recursion limit exceeded"
+    assert wrong("? ".repeat(100000)) == "1: ${breached("Depth { depth: 65 }")}"
+    assert wrong("- ".repeat(100000)) == "1: expected mapping start"
+    assert served("{\"\":[".repeat(8000)) == "1: recursion limit exceeded"
+}
+
+fn aliased(times: u64) -> str { "z: &a 1\ny: [${"*a, ".repeat(times)}]\nserver: true" }
+
+test "aliases have limits" {
+    assert served(aliased(99)) == "true"
+    assert served(aliased(100)) == "3: ${breached("AliasAnchorRatio { aliases: 100, anchors: 1 }")}"
+    assert served(aliased(50001)) == "2: ${breached("Aliases { aliases: 50001 }")}"
+    assert served("y: [${"&a 1, ".repeat(50001)}]") == "1: ${breached("Anchors { anchors: 50001 }")}"
+    assert served("y: [${"1, ".repeat(250000)}]\nserver: true") == "1: YAML document too large or too complex: limits breached: Nodes { nodes: 250001 }"
+    assert served("y: [${"{<<: {}}, ".repeat(10001)}]") == "1: ${breached("MergeKeys { merge_keys: 10001 }")}"
+}
+
+/// Each line names the one above it nine times, in lists or in merges.
+fn bomb(first: str, open: str, close: str) -> str {
+    let out = "a: &a $first\n"
+    let names = "abcdefghi"
+    for i in 1..names.len() { out.push("${names[i..i + 1]}: &${names[i..i + 1]} $open${"*${names[i - 1..i]},".repeat(9)}$close\n") }
+    out
+}
+
+test "a file that grows as it is read is refused in time" {
+    let took = provide { std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        assert served(bomb("[x]", "[", "]")) == "7: YAML document too large or too complex: limits breached: Nodes { nodes: 250001 } (defined at line 6, column 7) (used at line 7, column 8)"
+        assert served(bomb("{k: 1}", "{<<: [", "]}")) == "7: YAML document too large or too complex: limits breached: Nodes { nodes: 250001 } (defined at line 1, column 11) (used at line 7, column 13)"
+        assert served("a: ${"x".repeat(1 << 20)}\nserver: true") == "true"
+        assert served("a: \"${"\n".repeat(1 << 18)}\"\nserver: true") == "true"
+        assert served("a:\n${"  # c\n".repeat(1 << 16)}  b: ${" ".repeat(1 << 18)}c\nserver: true") == "true"
+        std.sys.Clock.now() - started
+    }
+    assert took < 20_000_000_000
+}
+
+test "what names itself is refused, not followed" {
+    let named = "Recursive reference not allowed here"
+    assert served("server: &a [*a]") == "1: expected string scalar"
+    assert served("a: &a [*a]\nserver: true") == "1: Recursive reference not allowed here"
+    assert served("a: &a {b: {c: [*a]}}\nserver: *a") == "1: Recursive reference not allowed here"
+    assert served("a: &a\n  b:\n    <<: *a\nserver: true") == "3: Recursive reference not allowed here"
+    assert served("&a server: true\n<<: *a") == "1: YAML merge value must be mapping or sequence of mappings"
+    assert wrong("sources: &s\n  torznab: *s\n") == "2: Recursive reference not allowed here"
+    assert wrong("&a {*a : 1}") == "1: $named"
+}
+
+fn noise(mut rng: std.rand.Rng) -> str {
+    let parts = [
+        "\n", "\n", "\n  ", "\n    ", "\n- ", "\n---\n", "\n...\n", " ", "\t", "\r", ": ", ":", "- ", "? ", ",", "[", "]", "{", "}", "'", "\"", "#", " #",
+        "&a ", "*a", "&b ", "*b", "<<: *a", "<<: ", "!", "!!str ", "!!binary ", "!<x> ", "!off ", "|", ">", "|2-\n", "%YAML 1.2\n", "%TAG ! !x\n", "\\", "\\x4", "\\ud83d",
+        "server", "sources: ", "torznab: ", "name: ", "url: ", "preferences: ", "screen: ", "updates: ", "disabled: ", "true", "~", "0x1", "1e999", "a", "é", "😀", "\u{feff}", "\u{85}", "\u{2028}", "\u{0}",
+    ]
+    let out = ""
+    for _ in 0..rng.below(60) { out.push(parts[rng.below(parts.len())]) }
+    out
+}
+
+test "fuzz: any text is read, or refused at one of its lines" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..500 {
+        let text = noise(mut rng)
+        let lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n").len()
+        let read: Result<Config, daemon.yaml.Problem> = try { parse(text, ada())? }
+        if read is .Err(p) { assert !p.message.is_empty() && (p.line ?? 1) >= 1 && (p.line ?? 1) <= lines }
+        let _ = served(text)
+        let _: Result<Indexers, daemon.yaml.Problem> = try { read_indexers(text)? }
+        let _: Result<core.Preferences, daemon.yaml.Problem> = try { read_preferences(text)? }
+    }
+}
+
+test "fuzz: quoted text comes back whole" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let text = noise(mut rng).replace("\n", "").replace("\r", "").replace("\t", "").replace("\u{0}", "").replace("\u{feff}", "")
+        assert of("sources:\n  disabled: ['${text.replace("'", "''")}']")?.search.disabled == [text]
+    }
+}

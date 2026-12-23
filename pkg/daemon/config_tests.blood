@@ -237,6 +237,7 @@ test "a bad file is an error that names the line" {
     let indexer = "sources:\n  torznab:\n    - name: j\n      url: http://x/api\n"
     assert wrong("downloads:\n  dir: /Users/ada\nsources:\n  disable: [nyaa]\n") == "4: unknown field `disable`, expected one of disabled, torznab"
     assert wrong("sources:\n  disabled: [nyaa]\n  disabled: [apibay]\n") == "3: duplicate mapping key: disabled not allowed here"
+    assert wrong("sources:\n  disabled: [nyaa, apibay\n") == "2: unclosed bracket '['"
     assert wrong("sources:\n  torznab: 3\n") == "2: expected sequence start"
     assert wrong("downloads:\n  dir: isos\n") == "2: downloads.dir \"isos\" must be an absolute path or start with ~/"
     assert wrong("$indexer      api_key_env: NOPE\n") == "5: the \"j\" indexer takes its API key from NOPE, which is not set for the engine; write the key as api_key instead"
