@@ -34,8 +34,9 @@ pub shareable service Lan {
     fn facing(ip: std.sys.Ipv4Addr) -> std.sys.Ipv4Addr fails { std.sys.IoError };
 }
 
-/// A client for `Lan.Live`: it uses no proxy, and says nothing of who asks.
-pub fn lan_client() -> fetch.Client { fetch.Client.new(fetch.Options { agent: "", roots: tls.TrustStore.new() }) }
+/// A client for `Lan.Live`: it uses no proxy, says nothing of who asks, and asks a TV that allows it everything on
+/// one connection.
+pub fn lan_client() -> fetch.Client { fetch.Client.new(fetch.Options { agent: "", roots: tls.TrustStore.new(), reuse_for_all: true }) }
 
 pub layer Lan.Live(client: fetch.Client): Lan
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, host.NetworkCalls } {
