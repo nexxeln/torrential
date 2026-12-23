@@ -76,6 +76,13 @@ pub fn engine_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -
     }
 }
 
+/// A reply that lists the downloads, read only as far as counting them takes.
+@derive(core.Wire)
+struct Listed { jobs: Vec<Counted> }
+
+@derive(core.Wire)
+struct Counted { id: core.TorrentId }
+
 fn engine_report(paths: daemon.Paths, env: daemon.Env) -> EngineReport needs { std.sys.Host } fails { core.Error } {
     let chosen = Remotes.using(paths)?
     let found: Option<Conn> = match chosen { .Some(chosen) => .Some(remote(chosen, env)?), .None => running(paths, env)? }
@@ -86,7 +93,7 @@ fn engine_report(paths: daemon.Paths, env: daemon.Env) -> EngineReport needs { s
     let this_version = env.version()
     match found {
         .Some(conn) => {
-            let answered: Option<core.Response> = try conn.ask(.Status { refs: [] })
+            let listed: Option<Listed> = try conn.answer<Listed>(.Status { refs: [] })
             EngineReport {
                 engine: "running",
                 pid: .Some(conn.pid),
@@ -94,7 +101,7 @@ fn engine_report(paths: daemon.Paths, env: daemon.Env) -> EngineReport needs { s
                 address: .Some(conn.engine.address().text()),
                 device: match chosen { .Some(chosen) => .Some(chosen.device.clone()), .None => .None },
                 log,
-                downloads: match answered { .Some(.Jobs { jobs }) => .Some(jobs.len()), _ => .None },
+                downloads: match listed { .Some(all) => .Some(all.jobs.len()), .None => .None },
                 notice: if local { why_other(.Some(conn.engine_version.clone()), service_binary, this_version) } else { .None },
                 this_version,
                 service_binary,

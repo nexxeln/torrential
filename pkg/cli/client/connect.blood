@@ -97,10 +97,15 @@ pub fn Conn.follow(c: Conn, request: core.Request) -> daemon.wire.Reader needs {
 
 /// Sends `request` and reads its reply within the request's limit. An error the engine answers fails.
 pub fn Conn.ask(c: Conn, request: core.Request) -> core.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    match c.answer<core.Response>(request)? { .Error { error } => fail error.clone(), other => other }
+}
+
+/// The same, with the reply read as a `T`, which may be an error of the engine's too.
+fn Conn.answer<T: core.Wire>(c: Conn, request: core.Request) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
     let reader = c.follow(request)?
-    let read: Result<Option<core.Response>, daemon.wire.Failed> = try { reader.frame<core.Response>()? }
+    let read: Result<Option<T>, daemon.wire.Failed> = try { reader.frame<T>()? }
     reader.close()
-    c.replied(move read)?
+    match move read { .Ok(.Some(reply)) => reply, .Ok(.None) => fail c.engine.lost(cut()), .Err(e) => fail c.engine.lost(e) }
 }
 
 fn Conn.replied(c: Conn, move read: Result<Option<core.Response>, daemon.wire.Failed>) -> core.Response fails { core.Error } {
