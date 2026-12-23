@@ -10,3 +10,4 @@
 
 # Blood build state
 .blood/
+/pkg/assets/built

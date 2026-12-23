@@ -1,0 +1,8 @@
+/// The built web app, which the program carries.
+Package {
+    name: "assets"
+    ffi: Ffi {
+        symbols: ["torrential_file_*"]
+        common: Link { c_sources: ["files.c"] }
+    }
+}

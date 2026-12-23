@@ -1,0 +1,17 @@
+/// The files the program carries.
+namespace assets
+
+pub shareable extern service Carried {
+    fn count() -> u32 = "torrential_file_count";
+    fn len(at: u32, of_path: u32) -> u64 = "torrential_file_len";
+    fn copy(at: u32, of_path: u32, mut out: [u8]) = "torrential_file_copy";
+}
+
+fn part(at: u32, of_path: u32) -> Vec<u8> needs { Carried } {
+    let out: Vec<u8> = Vec.filled(Carried.len(at, of_path), 0)
+    if !out.is_empty() { Carried.copy(at, of_path, mut out) }
+    out
+}
+
+/// Every file with its path in the built web app, such as `/index.html`, in the order of their paths.
+pub fn files() -> Vec<(str, Vec<u8>)> needs { Carried } { [(std.text.from_utf8_lossy(part(at, 1)), part(at, 0)) for at in 0u32..Carried.count()] }
