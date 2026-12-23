@@ -175,6 +175,24 @@ test "a stop that an older torrential sends for its own version leaves a newer e
     }
 }
 
+/// Being held and let go on ends every wait of the engine early, the one for a signal too.
+test "an engine that was held and let go on still stops on a signal" {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() || std.os.target() is .Windows { return }
+        let home = Home.new()?
+        defer (move home).close()
+        assert home.say("status")?.code == 0
+        let pid = home.pid()?
+        let (stop, go_on): (i32, i32) = if std.os.macos() { (17, 19) } else { (19, 18) }
+        std.sys.Process.kill(pid.to_u64(), stop) ?? ()
+        std.sys.Clock.sleep(std.time.millis(300))
+        std.sys.Process.kill(pid.to_u64(), go_on) ?? ()
+        std.sys.Clock.sleep(std.time.millis(300))
+        std.sys.Process.kill(pid.to_u64(), 15) ?? ()
+        assert gone(pid)
+    }
+}
+
 test "a newer client uses an engine that plays a film and switches it once the film ends" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }

@@ -466,7 +466,9 @@ fn stop_on_signal(ctx: Ctx, told: Option<std.os.BorrowedFd>) needs { std.sys.Pol
         defer std.sys.Poll.close(mut poll) catch { _ => {} }
         std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
         let events: Vec<std.sys.PollEvent> = []
-        std.sys.Poll.wait(mut poll, mut events, .None)? > 0
+        // A debugger that attaches, or a laptop that wakes, ends a wait early with nothing to read.
+        while std.sys.Poll.wait(mut poll, mut events, .None)? == 0 {}
+        true
     }
     if caught != Result.Ok(true) { return }
     daemon.log.say("stopping on a signal")
