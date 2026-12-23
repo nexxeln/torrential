@@ -67,9 +67,24 @@ pub fn temporary_folder(env: daemon.Env) -> str {
 
 /// `name` in the folder `dir`. An absolute `name` stands by itself.
 pub fn join(dir: str, name: str) -> str {
-    if std.os.target() is .Windows { return std.path.join_in(.Windows, dir, name) }
+    if std.os.target() is .Windows { return joined_on_windows(dir, name) }
     if name.starts_with("/") || dir.len() == 0 { return name.clone() }
     if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// `name` in `dir`, as Rust's `Path::join` has it: Windows takes a path that starts with \\?\ as it stands, without / or `..`,
+/// so there each part of `name` is added on its own.
+fn joined_on_windows(dir: str, name: str) -> str {
+    if !dir.starts_with("\\\\?\\") || name.is_empty() || std.path.OsPath.from_str(name).is_absolute_in(.Windows) { return std.path.join_in(.Windows, dir, name) }
+    let out = dir.clone()
+    for part in core.text.split(name.replace("/", "\\"), "\\") {
+        match part {
+            "" | "." => {},
+            ".." => out = std.path.parent_in(.Windows, out) ?? out.clone(),
+            _ => out = std.path.join_in(.Windows, out, part),
+        }
+    }
+    out
 }
 
 /// Where the path ends without the slashes, and the parts that are `.`, at its end.
