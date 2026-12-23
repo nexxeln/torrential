@@ -1,0 +1,156 @@
+/// Films and shows: the home screen with what to go on with and the saved titles, a search for titles by name,
+/// and one title's screen with its seasons and episodes.
+namespace tui.titles
+
+/// Something asked of the engine: on its way, here, or failed.
+@derive(Eq, Show)
+pub enum Load<T> { Loading, Ready(T), Failed(core.Error) }
+
+/// A search for films and shows by name.
+@derive(Eq, Show)
+pub struct Found {
+    pub id: u64
+    pub words: str
+    pub titles: Load<Vec<core.TitleCard>>
+}
+
+/// A row the cursor rests on.
+@derive(Eq, Show)
+pub enum Pick {
+    /// A film or an episode to go on with. Enter plays it.
+    Continue(core.VideoRef),
+    /// A saved title. Enter opens it.
+    Saved(core.TitleId),
+    /// A title the search found. Enter opens it.
+    Found(core.TitleId),
+    /// The open title's Play row, which plays what comes next as `torrential play <title id>` does.
+    Next,
+    Episode(core.Episode),
+}
+
+/// The screen of one film or series.
+@derive(Eq, Show)
+pub struct Opened {
+    pub card: core.TitleCard
+    pub page: Load<core.TitlePage> = .Loading
+    pub cursor: Pick = .Next
+    pub scroll: u16 = 0
+}
+
+/// The last play from these screens, while it starts or after it failed. One that plays is gone, and a toast
+/// says so.
+@derive(Eq, Show)
+pub enum Play {
+    /// What is starting, and the step it waits on.
+    Starting { name: str, step: str },
+    /// Why it did not play and what to do, in place of the list until Esc or a search. It scrolls on its own,
+    /// since none of its rows takes the cursor.
+    Failed { error: core.Error, scroll: u16 },
+}
+
+pub struct Titles {
+    pub query: tui.Input = tui.Input {}
+    /// Keys type into the search box.
+    pub typing: bool = true
+    pub home: Load<core.Home> = .Loading
+    /// The last search. While there is one, it shows in place of the home lists.
+    pub found: Option<Found> = .None
+    pub cursor: Option<Pick> = .None
+    pub scroll: u16 = 0
+    /// The title screen, over the home lists or the search.
+    pub open: Option<Opened> = .None
+    pub play: Option<Play> = .None
+    pub next_search: u64 = 1
+    /// The last request for the home lists, and for the open title's page. Only the answer to the last one is
+    /// used: an earlier one may answer later.
+    pub home_ask: u64 = 0
+    pub title_ask: u64 = 0
+}
+
+/// The rows the cursor moves over, top to bottom.
+pub fn Titles.picks(t: Titles) -> Vec<Pick> {
+    if t.open is .Some(open) {
+        let out: Vec<Pick> = [.Next]
+        if open.page is .Ready(page) { for e in episodes(page) { out.push(.Episode(e.episode)) } }
+        return out
+    }
+    if t.found is .Some(found) { return if found.titles is .Ready(cards) { [.Found(card.id.clone()) for card in cards] } else { [] } }
+    let .Ready(home) = t.home else { return [] }
+    let out: Vec<Pick> = [.Continue(c.video.clone()) for c in home.going_on]
+    for card in home.saved { out.push(.Saved(card.id.clone())) }
+    out
+}
+
+pub fn Titles.card(t: Titles, pick: Pick) -> Option<core.TitleCard> {
+    match pick {
+        .Continue(video) => {
+            if t.home is .Ready(home) { for c in home.going_on { if c.video == video { return .Some(c.title.clone()) } } }
+            .None
+        }
+        .Saved(id) => if t.home is .Ready(home) { card_of(home.saved, id) } else { .None },
+        .Found(id) => {
+            if t.found is .Some(found) { if found.titles is .Ready(cards) { return card_of(cards, id) } }
+            .None
+        }
+        .Next | .Episode(_) => match t.open { .Some(open) => .Some(open.card.clone()), .None => .None },
+    }
+}
+
+fn card_of(cards: Vec<core.TitleCard>, id: core.TitleId) -> Option<core.TitleCard> {
+    for card in cards { if card.id == id { return .Some(card.clone()) } }
+    .None
+}
+
+/// Whether a play failed and its note shows.
+pub fn Titles.play_failed(t: Titles) -> bool { t.play is .Some(.Failed { .. }) }
+
+/// How far down the rows that show are scrolled: a failed play's, the open title's, or the home lists' and the
+/// search's.
+pub fn Titles.scrolled(t: Titles) -> u16 {
+    if t.play is .Some(.Failed { scroll, .. }) { return scroll }
+    match t.open { .Some(open) => open.scroll, .None => t.scroll }
+}
+
+pub fn Titles.scroll_to(mut t: Titles, to: u16) {
+    if t.play is .Some(.Failed { error, .. }) {
+        t.play = .Some(.Failed { error: error.clone(), scroll: to })
+        return
+    }
+    match t.open.take() {
+        .Some(open) => {
+            open.scroll = to
+            t.open = .Some(move open)
+        }
+        .None => t.scroll = to,
+    }
+}
+
+pub fn Titles.spinning(t: Titles) -> bool {
+    if t.play is .Some(.Starting { .. }) { return true }
+    if t.found is .Some(found) { if found.titles is .Loading { return true } }
+    if t.open is .Some(open) { if open.page is .Loading { return true } }
+    false
+}
+
+/// A series' episodes in the order a person watches them: each season in turn, specials last. A film has none.
+pub fn episodes(page: core.TitlePage) -> Vec<core.EpisodeInfo> {
+    let order = [i for i in 0..page.details.seasons.len()]
+    order.sort_by { a, b =>
+        let (x, y) = (page.details.seasons[a].number, page.details.seasons[b].number)
+        if (x == 0) != (y == 0) { if x == 0 { .Greater } else { .Less } } else { x.cmp(y) }
+    }
+    let out: Vec<core.EpisodeInfo> = []
+    for i in order { for e in page.details.seasons[i].episodes { out.push(e.clone()) } }
+    out
+}
+
+/// Seconds into a video as a clock, as `34:10` or `1:02:05`.
+pub fn clock(seconds: f64) -> str { core.units.clock(whole_seconds(seconds)) }
+
+/// The whole seconds in `seconds`, or none for a time no clock shows. Like Rust's `Duration`, it first rounds to
+/// a nanosecond.
+pub fn whole_seconds(seconds: f64) -> u64 {
+    if !(seconds >= 0.0 && seconds < 18446744073709551616.0) { return 0 }
+    let whole = seconds.to_u64()
+    if seconds - whole.to_f64() > 0.9999999995 { whole + 1 } else { whole }
+}

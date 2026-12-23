@@ -1,0 +1,278 @@
+/// What each key and answer does to the films and shows.
+namespace tui
+
+/// What a play's step says it waits on, or None for a step that changes nothing a person sees.
+fn step_text(step: core.AttemptEvent) -> Option<str> {
+    match step {
+        .Resolved { video, title, .. } => .Some("Finding sources of ${core.title_name(title, video.episode)}"),
+        .Searched { found, .. } => .Some("Found ${core.units.count(found.to_u64(), "source")}"),
+        .Trying { rank, of, release } => .Some("Trying $rank of $of: ${core.text.sanitize(release.name)}"),
+        .Check { check } => .Some(match check {
+            .FileList => "Waiting for its file list",
+            .Start => "Starting the download",
+            .FirstBytes => "Waiting for the first bytes of the video",
+        }),
+        .Playing { .. } => .Some("Opening the player"),
+        .Skipped { .. } | .Failed { .. } => .None,
+    }
+}
+
+fn State.ask_home(mut s: State) -> Effect {
+    s.titles.home_ask += 1
+    .Home { ask: s.titles.home_ask }
+}
+
+fn State.titles_key(mut s: State, key: Key) -> Vec<Effect> {
+    if s.titles.typing { return s.titles_query_key(key) }
+    if key.ctrl || key.alt { return [] }
+    let failed = s.titles.play_failed()
+    match key.code {
+        .Char('q') => s.quit = true,
+        .Char('?') => s.help = !s.help,
+        .Esc if s.help => s.help = false,
+        .Char('/') | .Tab | .BackTab => s.type_titles(),
+        .Char('d') => return s.show_downloads(),
+        .Char('U') => return s.act(.Upgrade),
+        .Down | .Char('j') => s.move_pick(.Down),
+        .Up | .Char('k') => s.move_pick(.Up),
+        .PageDown => s.move_pick(.PageDown),
+        .PageUp => s.move_pick(.PageUp),
+        .Home | .Char('g') => s.move_pick(.First),
+        .End | .Char('G') => s.move_pick(.Last),
+        .Esc => return s.back_titles(),
+        _ if failed => {}
+        .Enter => return s.enter_pick(),
+        .Char('P') => return s.play_pick(),
+        .Right | .Char('l') => return s.open_pick(),
+        .Left | .Char('h') if s.titles.open.is_some() => return s.close_title(),
+        _ => {}
+    }
+    []
+}
+
+/// Esc clears the words in the search box, and in an empty box steps out of it: back to the title it was opened
+/// over, or from a search to the home lists.
+fn State.titles_query_key(mut s: State, key: Key) -> Vec<Effect> {
+    match key.code {
+        .Enter => return s.find_titles(),
+        .Esc if s.help => s.help = false,
+        .Esc if !s.titles.query.text.is_empty() => s.titles.query = Input {},
+        .Esc if s.titles.open.is_none() && s.titles.found.is_some() => {
+            s.titles.typing = false
+            return s.back_titles()
+        }
+        .Esc | .Down | .Tab | .BackTab => s.titles.typing = false,
+        _ => s.titles.query.edit(key),
+    }
+    []
+}
+
+fn State.type_titles(mut s: State) {
+    s.titles.typing = true
+    s.titles.query.caret = std.text.char_count(s.titles.query.text)
+}
+
+/// Shows the films and shows, and asks the engine again for what to go on with.
+fn State.show_titles(mut s: State) -> Vec<Effect> {
+    s.page = .Titles
+    s.help = false
+    s.toast = .None
+    [s.ask_home()]
+}
+
+fn State.show_downloads(mut s: State) -> Vec<Effect> {
+    s.page = .Downloads
+    s.help = false
+    let effects = s.act(.Downloads)
+    s.say(.Info, "Press ${if s.focus == .Query { "esc" } else { "t" }} for films and shows.")
+    effects
+}
+
+fn State.find_titles(mut s: State) -> Vec<Effect> {
+    let words = core.text.sanitize(std.text.trim(s.titles.query.text))
+    if s.titles.play_failed() { s.titles.play = .None }
+    s.titles.typing = false
+    s.titles.open = .None
+    s.titles.scroll = 0
+    s.titles.cursor = .None
+    if words.is_empty() {
+        s.titles.found = .None
+        s.titles.query = Input {}
+        return []
+    }
+    let id = s.titles.next_search
+    s.titles.next_search += 1
+    s.titles.query = Input.of(words)
+    s.titles.found = .Some(tui.titles.Found { id, words: words.clone(), titles: .Loading })
+    [.FindTitles { search: id, words }]
+}
+
+/// Esc: away with a failed play's note, from a title to the list it opened from, from a search to the home
+/// lists, and from the home lists into the search box.
+fn State.back_titles(mut s: State) -> Vec<Effect> {
+    if s.titles.play_failed() {
+        s.titles.play = .None
+        return []
+    }
+    if s.titles.open.is_some() { return s.close_title() }
+    if s.titles.found.is_some() {
+        s.titles.found = .None
+        s.titles.query = Input {}
+        s.titles.cursor = .None
+        s.titles.scroll = 0
+    } else {
+        s.type_titles()
+    }
+    []
+}
+
+fn State.close_title(mut s: State) -> Vec<Effect> {
+    s.titles.open = .None
+    [s.ask_home()]
+}
+
+/// Moves the cursor, or scrolls a failed play's note, which has no row for it to rest on.
+fn State.move_pick(mut s: State, m: Move) {
+    let page = std.num.max(tui.layout.list_height(s).to_i64() - 2, 1)
+    let delta = m.by(page)
+    if s.titles.play_failed() {
+        s.titles.scroll_to(std.num.min(moved(s.titles.scrolled().to_u64(), delta), 65535).to_u16())
+        return
+    }
+    let picks = s.titles.picks()
+    if picks.is_empty() { return }
+    let at: Option<u64> = match s.pick() { .Some(pick) => try picks.index_of(pick), .None => .None }
+    let to: u64 = match at { .Some(at) => std.num.min(moved(at, delta), picks.len() - 1), .None => 0 }
+    s.set_pick(picks[to].clone())
+}
+
+/// Where the cursor is on the titles screen that shows.
+pub fn State.pick(s: State) -> Option<tui.titles.Pick> {
+    match s.titles.open { .Some(open) => .Some(open.cursor.clone()), .None => s.titles.cursor.clone() }
+}
+
+fn State.set_pick(mut s: State, move pick: tui.titles.Pick) {
+    match s.titles.open.take() {
+        .Some(open) => {
+            open.cursor = move pick
+            s.titles.open = .Some(move open)
+        }
+        .None => s.titles.cursor = .Some(move pick),
+    }
+}
+
+fn State.enter_pick(mut s: State) -> Vec<Effect> {
+    match s.pick() {
+        .Some(.Saved(_)) | .Some(.Found(_)) => s.open_pick(),
+        .Some(_) => s.play_pick(),
+        .None => [],
+    }
+}
+
+fn State.open_pick(mut s: State) -> Vec<Effect> {
+    let .Some(pick) = s.pick() else { return [] }
+    if pick is .Next | .Episode(_) { return [] }
+    let .Some(card) = s.titles.card(pick) else { return [] }
+    let id = card.id.clone()
+    s.titles.open = .Some(tui.titles.Opened { card: move card })
+    s.titles.title_ask += 1
+    [.Title { ask: s.titles.title_ask, id }]
+}
+
+/// A title alone plays what comes next, as `torrential play <title id>` does.
+fn State.play_pick(mut s: State) -> Vec<Effect> {
+    let .Some(pick) = s.pick() else { return [] }
+    let .Some(card) = s.titles.card(pick) else { return [] }
+    let episode: Option<core.Episode> = match pick {
+        .Continue(video) => video.episode,
+        .Saved(_) | .Found(_) | .Next => .None,
+        .Episode(episode) => .Some(episode),
+    }
+    let shown = episode
+    if s.titles.open is .Some(open) {
+        if open.page is .Ready(page) {
+            if pick is .Next { if page.next is .Some(next) { shown = next.video.episode } }
+            if pick is .Episode(wanted) {
+                let episodes = tui.titles.episodes(page)
+                let at = episodes.find_index({ e => e.episode == wanted })
+                if at is .Some(at) {
+                    if !episodes[at].aired_by(s.clock) {
+                        s.say(.Info, "${wanted.text()} has not aired yet.")
+                        return []
+                    }
+                }
+            }
+        }
+    }
+    if s.titles.play is .Some(.Starting { name, .. }) {
+        s.say(.Info, "Still starting $name.")
+        return []
+    }
+    s.titles.play = .Some(.Starting { name: core.title_name(card, shown), step: "Looking up the title" })
+    [.PlayTitle(core.VideoRef { title: card.id.clone(), episode })]
+}
+
+fn loaded<T>(move result: Result<T, core.Error>) -> tui.titles.Load<T> {
+    match move result { .Ok(v) => .Ready(move v), .Err(error) => .Failed(move error) }
+}
+
+/// The first lists take the cursor out of the search box, unless a person has started to type.
+fn State.home_arrived(mut s: State, ask: u64, move result: Result<core.Home, core.Error>) {
+    if ask != s.titles.home_ask { return }
+    s.titles.home = loaded(move result)
+    let untouched = !s.touched && s.titles.typing && s.titles.query.text.is_empty() && s.titles.found.is_none()
+    if untouched && !s.titles.picks().is_empty() { s.titles.typing = false }
+}
+
+fn State.titles_found(mut s: State, search: u64, move result: Result<Vec<core.TitleCard>, core.Error>) {
+    let .Some(found) = s.titles.found.take() else { return }
+    if found.id == search { found.titles = loaded(move result) }
+    s.titles.found = .Some(move found)
+}
+
+fn State.title_arrived(mut s: State, ask: u64, move result: Result<core.TitlePage, core.Error>) {
+    if ask != s.titles.title_ask { return }
+    let .Some(open) = s.titles.open.take() else { return }
+    open.page = loaded(move result)
+    if open.page is .Ready(page) { open.card = page.details.card.clone() }
+    s.titles.open = .Some(move open)
+}
+
+fn State.play_step(mut s: State, step: core.AttemptEvent) {
+    let .Some(text) = step_text(step) else { return }
+    if s.titles.play is .Some(.Starting { name, .. }) { s.titles.play = .Some(.Starting { name: name.clone(), step: text }) }
+}
+
+fn State.title_played(mut s: State, move result: Result<(str, core.TitlePlayed), core.Error>) {
+    s.titles.play = .None
+    match move result {
+        .Ok(p) => match p.1.resume_at {
+            .Some(at) => s.say(.Success, "Resuming ${p.1.name} at ${tui.titles.clock(at)} in ${p.0}"),
+            .None => s.say(.Success, "Playing ${p.1.name} in ${p.0}"),
+        },
+        .Err(error) => {
+            s.say(.Error, "Playback failed: ${error.message}")
+            s.titles.play = .Some(.Failed { error: move error, scroll: 0 })
+        }
+    }
+}
+
+/// Keeps the cursor on a row that shows, and that row inside the list.
+fn State.settle_titles(mut s: State) {
+    let picks = s.titles.picks()
+    let on_a_row = match s.pick() { .Some(pick) => picks.contains(pick), .None => false }
+    if !on_a_row {
+        if s.titles.open.is_some() {
+            s.set_pick(.Next)
+        } else {
+            s.titles.cursor = if picks.is_empty() { .None } else { .Some(picks[0].clone()) }
+        }
+    }
+    let .Some(screen) = tui.layout.screen(s.size) else { return }
+    let lines = tui.titles.lines(s, screen)
+    let pick = s.pick()
+    let at: Option<(u16, u16)> = .None
+    if pick.is_some() { if lines.find_index({ l => l.pick == pick }) is .Some(i) { at = .Some((i.to_u16(), 1)) } }
+    let to = tui.layout.settle(lines.len().to_u16(), at, s.titles.scrolled().to_i32(), screen.list.height)
+    s.titles.scroll_to(to)
+}

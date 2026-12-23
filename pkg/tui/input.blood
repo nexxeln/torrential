@@ -1,0 +1,55 @@
+namespace tui
+
+/// Where the character `at` of `text` starts, or the end.
+fn byte_of(text: str, at: u64) -> u64 {
+    let i: u64 = 0
+    let n = at
+    while n > 0 && i < text.len() {
+        i += std.text.scalar_len(std.text.byte(text, i))
+        n -= 1
+    }
+    i
+}
+
+/// Where in `text` the caret is.
+pub fn Input.caret_byte(input: Input) -> u64 { byte_of(input.text, input.caret) }
+
+/// Takes out the characters from `from` to `to`.
+fn Input.cut(mut input: Input, from: u64, to: u64) {
+    let (a, b) = (byte_of(input.text, from), byte_of(input.text, to))
+    input.text = "${input.text[0..a]}${input.text[b..input.text.len()]}"
+}
+
+/// Applies a key typed into a search box: text, the caret, and the readline keys.
+pub fn Input.edit(mut input: Input, key: Key) {
+    let len = std.text.char_count(input.text)
+    match key.code {
+        .Char('u') if key.ctrl => input = Input {},
+        .Char('a') if key.ctrl => input.caret = 0,
+        .Char('e') if key.ctrl => input.caret = len,
+        .Char('k') if key.ctrl => input.cut(input.caret, len),
+        .Char('w') if key.ctrl => {
+            let at = input.caret_byte()
+            while at > 0 && std.text.byte(input.text, at - 1) == ' ' { at -= 1 }
+            while at > 0 && std.text.byte(input.text, at - 1) != ' ' { at -= 1 }
+            let cut = std.text.char_count(input.text[0..at])
+            input.cut(cut, input.caret)
+            input.caret = cut
+        }
+        .Left => input.caret = input.caret.saturating_sub(1),
+        .Right => input.caret = std.num.min(input.caret + 1, len),
+        .Home => input.caret = 0,
+        .End => input.caret = len,
+        .Backspace if input.caret > 0 => {
+            input.caret -= 1
+            input.cut(input.caret, input.caret + 1)
+        }
+        .Delete if input.caret < len => input.cut(input.caret, input.caret + 1),
+        .Char(c) if !key.ctrl && !key.alt => {
+            let at = input.caret_byte()
+            input.text = "${input.text[0..at]}${std.text.from_scalar(c)}${input.text[at..input.text.len()]}"
+            input.caret += 1
+        }
+        _ => {}
+    }
+}

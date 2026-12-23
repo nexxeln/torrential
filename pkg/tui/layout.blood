@@ -1,0 +1,184 @@
+/// Where things go: the parts of the screen, and the rows of the downloads page.
+namespace tui.layout
+
+pub const MIN_WIDTH: u16 = 30
+pub const MIN_HEIGHT: u16 = 10
+const WIDE: u16 = 60
+const MAX_CONTENT: u16 = 100
+const CONTEXT: i32 = 2
+
+pub const MASTHEAD: u16 = 0
+pub const SEARCH: u16 = 2
+const LIST_TOP: u16 = 4
+
+/// The columns things start in. `margin` is where the words in the margin end, on a screen wide enough for one.
+@derive(Copy, Eq, Show)
+pub struct Indent { pub margin: Option<u16>, pub mark: u16, pub content: u16, pub detail: u16 }
+
+const WITH_MARGIN: Indent = Indent { margin: .Some(10), mark: 12, content: 14, detail: 16 }
+const NARROW: Indent = Indent { margin: .None, mark: 0, content: 2, detail: 4 }
+
+pub fn Indent.narrow(i: Indent) -> bool { i.margin.is_none() }
+
+@derive(Copy, Eq, Show)
+pub struct Screen { pub right: u16, pub list: tui.draw.Rect, pub footer: u16, pub at: Indent }
+
+pub fn Screen.narrow(s: Screen) -> bool { s.at.narrow() }
+
+/// None for a terminal too small to draw on.
+pub fn screen(size: (u16, u16)) -> Option<Screen> {
+    let (w, h) = size
+    if w < MIN_WIDTH || h < MIN_HEIGHT { return .None }
+    let at = if w < WIDE { NARROW } else { WITH_MARGIN }
+    let right: u16 = if w < WIDE { w - 1 } else { std.num.min(w - 2, WITH_MARGIN.content + MAX_CONTENT) }
+    .Some(Screen { right, list: tui.draw.Rect { x: 0, y: LIST_TOP, width: right, height: h - LIST_TOP - 2 }, footer: h - 1, at })
+}
+
+/// `a - b`, or 0 below it.
+pub fn less(a: u16, b: u16) -> u16 { if a > b { a - b } else { 0 } }
+
+fn narrow(s: tui.State) -> bool { match screen(s.size) { .Some(screen) => screen.narrow(), .None => false } }
+
+pub fn list_height(s: tui.State) -> u16 { match screen(s.size) { .Some(screen) => screen.list.height, .None => 0 } }
+
+/// A row of the downloads page, or a few that belong together.
+@derive(Eq, Show)
+pub enum Block {
+    Label(str),
+    Download(core.TorrentId),
+    DownloadDetail(core.TorrentId),
+    Folded(str),
+    Gap,
+    Ranking,
+    Heads,
+    Result(core.ReleaseId),
+    ResultDetail(core.ReleaseId),
+    Empty,
+}
+
+@derive(Eq, Show)
+pub struct Placed { pub block: Block, pub top: u16, pub height: u16 }
+
+pub fn expanded(s: tui.State, item: tui.Item) -> bool {
+    s.cursor == Option.Some(item) && !s.collapsed && s.focus != .Query && s.ranking.is_none()
+}
+
+fn push(mut out: Vec<Placed>, move block: Block, height: u16) {
+    let top = total(out)
+    out.push(Placed { block: move block, top, height })
+}
+
+/// Every row of the downloads page, top to bottom, in a list `viewport` rows high.
+pub fn blocks(s: tui.State, viewport: u16) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    if !s.downloads.is_empty() {
+        let labels = narrow(s)
+        let last = ""
+        for i in s.download_rows() {
+            let id = s.downloads[i].id
+            let word = tui.label(s.downloads[i].status)
+            if labels && last != word { push(mut out, .Label(word.clone()), 1) }
+            last = word
+            push(mut out, .Download(id), 1)
+            if expanded(s, .Download(id)) || s.confirm == Option.Some(id) {
+                push(mut out, .DownloadDetail(id), download_detail_height(s, s.downloads[i], viewport))
+            }
+        }
+        if !s.in_downloads() {
+            for fold in ["paused", "done"] {
+                if s.downloads.find_index({ j => tui.label(j.status) == fold }).is_some() { push(mut out, .Folded(fold.clone()), 1) }
+            }
+        }
+        push(mut out, .Gap, 1)
+    }
+    if s.ranking.is_some() {
+        push(mut out, .Ranking, 1 + tui.ROWS.len().to_u16())
+        push(mut out, .Gap, 1)
+    }
+    let results = s.result_ids()
+    if results.is_empty() {
+        if empty_message(s) { push(mut out, .Empty, 2) }
+        return out
+    }
+    push(mut out, .Heads, 1)
+    for id in results {
+        push(mut out, .Result(id), 1)
+        if expanded(s, .Result(id)) { push(mut out, .ResultDetail(id), result_detail_height(s, id, viewport)) }
+    }
+    out
+}
+
+/// Whether a list without results says why.
+fn empty_message(s: tui.State) -> bool {
+    match s.search {
+        .None => s.engine is .Unreachable(_),
+        .Some(search) => s.filtering() || !(search.phase is .Running(_)),
+    }
+}
+
+/// Whether the cursor is among the files of download `id`.
+pub fn in_files(s: tui.State, id: core.TorrentId) -> bool { s.focus == .Files && s.cursor == Option.Some(tui.Item.Download(id)) }
+
+/// How many of a download's files show, and whether a row counts the rest.
+pub fn download_file_rows(s: tui.State, job: core.Job, viewport: u16) -> (u64, bool) {
+    let n = match s.download_files.get_view(job.id) { .Some(f) => f.picked().len(), .None => 0 }
+    if n <= 1 { return (0, false) }
+    if in_files(s, job.id) {
+        let fixed = 5 + error_lines(job) + confirm_lines(s, job)
+        return (std.num.min(n, std.num.max(less(viewport, fixed), 1).to_u64()), false)
+    }
+    let cap: u64 = if viewport >= 24 { 8 } else if viewport >= 16 { 5 } else { 3 }
+    (std.num.min(n, cap), n > cap)
+}
+
+fn confirm_lines(s: tui.State, job: core.Job) -> u16 { if s.confirm != Option.Some(job.id) { 0 } else if narrow(s) { 2 } else { 1 } }
+
+fn error_lines(job: core.Job) -> u16 { match job.status { .Error { error } => if error.hint.is_some() { 2 } else { 1 }, _ => 0 } }
+
+fn download_detail_height(s: tui.State, job: core.Job, viewport: u16) -> u16 {
+    let (files, more) = download_file_rows(s, job, viewport)
+    2 + error_lines(job) + confirm_lines(s, job) + files.to_u16() + (if more { 1 } else { 0 })
+}
+
+/// How many rows of a file tree of `nodes` show.
+pub fn tree_rows(nodes: u64, viewport: u16) -> u64 { std.num.min(nodes, std.num.max(less(viewport, 5), 1).to_u64()) }
+
+fn result_detail_height(s: tui.State, id: core.ReleaseId, viewport: u16) -> u16 {
+    if s.focus != .Files { return if narrow(s) { 2 } else { 1 } }
+    if s.files.get_view(id) is .Some(files) {
+        if files is .Ready(tree) { return tree_rows(tree.visible().len(), viewport).to_u16() + 2 }
+    }
+    2
+}
+
+/// The top row and the height of an item with its detail.
+pub fn span(placed: Vec<Placed>, item: tui.Item) -> Option<(u16, u16)> {
+    let row: Block = match item { .Download(id) => .Download(id), .Result(id) => .Result(id) }
+    let at = match placed.find_index({ b => b.block == row }) { .Some(at) => at, .None => return .None }
+    let height = placed[at].height
+    if at + 1 < placed.len() && placed[at + 1].block is .DownloadDetail(_) | .ResultDetail(_) { height += placed[at + 1].height }
+    .Some((placed[at].top, height))
+}
+
+pub fn ranking_span(placed: Vec<Placed>) -> Option<(u16, u16)> {
+    for b in placed { if b.block is .Ranking { return .Some((b.top, b.height)) } }
+    .None
+}
+
+pub fn total(placed: Vec<Placed>) -> u16 { if placed.is_empty() { 0 } else { placed[placed.len() - 1].top + placed[placed.len() - 1].height } }
+
+/// The scroll that keeps `lines`, the cursor's top row and height, in view with some context around them, in a
+/// list `total` rows long.
+pub fn settle(total: u16, lines: Option<(u16, u16)>, scroll: i32, viewport: u16) -> u16 {
+    let rows = viewport.to_i32()
+    let most = std.num.max(total.to_i32() - rows, 0)
+    let to = std.num.clamp(scroll, 0, most)
+    if lines is .Some(l) {
+        let context = std.num.min(CONTEXT, std.num.max(rows - l.1.to_i32(), 0) / 2)
+        let top = l.0.to_i32()
+        let bottom = top + l.1.to_i32()
+        if bottom + context > to + rows { to = bottom + context - rows }
+        if top - context < to { to = top - context }
+    }
+    std.num.clamp(to, 0, most).to_u16()
+}
