@@ -69,6 +69,14 @@ pub fn Feed.over<T: std.Portable>(f: Feed<T>) {
     f.bell.ring()
 }
 
+/// What a feed has now.
+pub enum Fed<T> { Item(T), Nothing, Over }
+
+/// The next item if it is there, without waiting.
+pub fn Feed.poll<T: std.Portable>(f: Feed<T>) -> Fed<T> {
+    match f.items.try_recv() { .Ok(item) => Fed.Item(move item), .Err(e) => if e is .Closed { Fed.Over } else { Fed.Nothing } }
+}
+
 /// The next item, once it is there. None after the last, or when the task is cancelled.
 pub fn Feed.next<T: std.Portable>(f: Feed<T>) -> Option<T> {
     loop {

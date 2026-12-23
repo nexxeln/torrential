@@ -1,0 +1,51 @@
+/// The search for torrents, which a test stands in for.
+namespace daemon
+
+/// What a search ranks for: the machine as it is detected by then, and a client's preferences and player.
+pub struct Ranks { pub machine: std.sync.Shared<Detector>, pub preferences: core.Preferences, pub player: core.Player }
+
+pub fn Ranks.profile(r: Ranks) -> core.Profile { r.machine.with { m => m.profile(r.preferences, r.player) } }
+
+pub fn Ranks.release(move r: Ranks) { let Ranks { machine, .. } = r; std.sync.Shared.release_with(move machine, { move m => m.close() }) }
+
+pub shareable service Finder {
+    /// Searches every source, and puts what is found so far in `heard` as each answers but the last. Ends soon after its
+    /// task is cancelled.
+    fn search(query: core.SearchQuery, ranks: Ranks, heard: std.sync.Shared<Feed<search.Progress>>) -> core.SearchResult fails { core.Error };
+    fn fetch_torrent(url: str) -> Vec<u8> fails { core.Error };
+    /// The results found lately whose IDs start with `prefix`.
+    fn find(prefix: core.HexPrefix) -> Vec<core.Release>;
+    fn torrent_url(release: core.Release) -> Option<str> fails { core.Error };
+    fn saved_link(id: core.ReleaseId) -> Option<search.SavedLink>;
+    fn restore(saved: Vec<search.Remembered>);
+    /// Searches the indexers `config` names from now on. A made-up search has none to change.
+    fn reconfigure(_config: search.SearchConfig) fails { core.Error } {}
+}
+
+layer Ranking(ranks: Ranks, heard: std.sync.Shared<Feed<search.Progress>>): search.Watch {
+    fn rank_for(_asked: core.Profile) -> core.Profile { ranks.profile() }
+    fn progress(p: search.Progress) { heard.with { h => h.push(p.clone()) } }
+}
+
+/// The search over the sources config.yaml names.
+pub layer Finder.Live(searches: std.sync.Shared<search.Search>): Finder needs { search.Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn search(query: core.SearchQuery, ranks: Ranks, heard: std.sync.Shared<Feed<search.Progress>>) -> core.SearchResult fails { core.Error } {
+        let found: Result<core.SearchResult, core.Error> = provide { Ranking(ranks, heard) } { searches.with { s => try s.search(query) } }
+        found?
+    }
+    fn fetch_torrent(url: str) -> Vec<u8> fails { core.Error } {
+        let fetched: Result<Vec<u8>, core.Error> = searches.with { s => try s.fetch_torrent(url) }
+        fetched?
+    }
+    fn find(prefix: core.HexPrefix) -> Vec<core.Release> { searches.with { s => s.cache.find(prefix) } }
+    fn torrent_url(release: core.Release) -> Option<str> fails { core.Error } {
+        let url: Result<Option<str>, core.Error> = searches.with { s => try s.torrent_url(release) }
+        url?
+    }
+    fn saved_link(id: core.ReleaseId) -> Option<search.SavedLink> { searches.with { s => s.cache.saved_link(id) } }
+    fn restore(saved: Vec<search.Remembered>) { searches.with { s => s.cache.restore(saved) } }
+    fn reconfigure(config: search.SearchConfig) fails { core.Error } {
+        let took: Result<(), core.Error> = searches.with { s => try s.reconfigure(config) }
+        took?
+    }
+}

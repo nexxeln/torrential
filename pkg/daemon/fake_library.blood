@@ -1,0 +1,155 @@
+/// The made-up library of the test engine: what its search finds, what its peers have, and the downloads it starts with.
+namespace daemon.fake
+
+const DAY: i64 = 86_400
+
+fn id_of(short: str) -> core.InfoHash {
+    let hex = "$short${"5d3b8e2f1c4a".repeat(3)}"
+    match core.TorrentId.of_hex(hex[0..40]) { .Some(id) => .V1(id.bytes), .None => .V1([0; 20]) }
+}
+
+fn torrent(short: str, name: str, files: Vec<(str, u64)>) -> TorrentFile {
+    TorrentFile { info_hash: id_of(short), name: name.clone(), files: [File { path: f.0.clone(), size: f.1 } for f in files] }
+}
+
+struct Listing { torrent: TorrentFile, title: str, source: str, flags: Vec<core.Flag>, seeders: Option<u32>, age_days: i64, category: core.Category }
+
+fn night() -> Vec<Listing> {
+    [
+        Listing {
+            torrent: torrent("4c1e9a", "night_of_the_living_dead", [("night_of_the_living_dead.mp4", 783286272), ("night_of_the_living_dead.ogv", 426770432), ("night_of_the_living_dead_512kb.mp4", 222298112), ("night_of_the_living_dead.srt", 50176), ("night_of_the_living_dead_meta.xml", 3072)])
+            title: "Night of the Living Dead (1968)", source: "archive.org", flags: [.PublicDomain], seeders: .None, age_days: 3300, category: .Video
+        }
+        Listing {
+            torrent: torrent("b7f20d", "night_of_the_living_dead_1968_dvd", [("Night.mp4", 596399542), ("Night.asr.srt", 52633), ("Night.gif", 325837), ("VTS_01_1.mp4", 1072064102), ("VTS_01_1_512Kb.mp4", 211078758), ("VTS_01_2.mp4", 1035573657), ("VTS_01_2_512Kb.mp4", 204157747), ("VTS_01_3.mp4", 432640819), ("VTS_01_3_512Kb.mp4", 86402662), ("night_of_the_living_dead_files.xml", 10035), ("extras/night_of_the_living_dead_meta.xml", 4300), ("extras/setup.exe", 2202009)])
+            title: "Night of the Living Dead (1968) [DVD]", source: "archive.org", flags: [.PublicDomain], seeders: .None, age_days: 4400, category: .Video
+        }
+        Listing {
+            torrent: torrent("e3a915", "Night.of.the.Living.Dead.1968.1080p.BluRay.x264", [("Night.of.the.Living.Dead.1968.1080p.BluRay.x264.mkv", 8375186227), ("Night.of.the.Living.Dead.1968.1080p.BluRay.x264.srt", 62464), ("Night.of.the.Living.Dead.1968.1080p.BluRay.x264.nfo", 2458)])
+            title: "Night.of.the.Living.Dead.1968.1080p.BluRay.x264", source: "knaben", flags: [.Trusted], seeders: .Some(214), age_days: 1100, category: .Video
+        }
+        Listing {
+            torrent: torrent("09cd47", "Night of the Living Dead 4K Restoration", [("Night of the Living Dead 4K Restoration.mkv", 22870444441), ("Restoration notes.pdf", 1887437)])
+            title: "Night of the Living Dead 4K Restoration", source: "knaben", flags: [.Official], seeders: .Some(88), age_days: 700, category: .Video
+        }
+        Listing {
+            torrent: torrent("f61b2e", "Night.of.the.Living.Dead.2025.CAM.x264", [("Night.of.the.Living.Dead.2025.CAM.x264.mkv", 1503238553), ("Sample.mkv", 19084083)])
+            title: "Night.of.the.Living.Dead.2025.CAM.x264", source: "torrents-csv", flags: [.Cam], seeders: .Some(41), age_days: 60, category: .Video
+        }
+        Listing {
+            torrent: torrent("7a0c3f", "night_of_the_living_dead_colorized", [("night_of_the_living_dead_colorized.mp4", 769654784), ("night_of_the_living_dead_colorized.srt", 49049)])
+            title: "Night of the Living Dead (1968) colorized", source: "archive.org", flags: [.PublicDomain], seeders: .None, age_days: 2200, category: .Video
+        }
+        Listing {
+            torrent: torrent("c48e01", "Night of the Living Dead score", [("01 Main title.flac", 43201331), ("02 The cemetery.flac", 40579891), ("03 The farmhouse.flac", 54525952), ("04 Dawn.flac", 47080653), ("cover.jpg", 1258291)])
+            title: "Night of the Living Dead, original score FLAC", source: "knaben", flags: [.CreativeCommons], seeders: .Some(12), age_days: 1500, category: .Audio
+        }
+        Listing {
+            torrent: torrent("2d9b6a", "Night of the Living Dead 1968 720p WEB", [("Night of the Living Dead 1968 720p WEB.mkv", 2254857830), ("English.srt", 53555)])
+            title: "Night of the Living Dead 1968 720p WEB", source: "torrents-csv", flags: [], seeders: .Some(0), age_days: 1800, category: .Video
+        }
+    ]
+}
+
+/// A Linux ISO every fake search knows, and the source that lists it in the fake engine.
+struct Iso { id: str, name: str, size: u64, seeders: u32, source: str }
+
+fn both() -> Vec<Iso> {
+    [
+        Iso { id: "9b521219bc48550140a666f74a29048ed78e933b", name: "archlinux-2026.10.01-x86_64.iso", size: 1_640_497_152, seeders: 412, source: "archlinux.org" }
+        Iso { id: "e3a1f06d2b1c8a4f5e6d7c8b9a0f1e2d3c4b5a69", name: "ubuntu-24.04.5-desktop-amd64.iso", size: 6_345_887_744, seeders: 1873, source: "knaben" }
+    ]
+}
+
+/// This ISO as `source` lists it. Arch's own site lists Arch's ISO as official.
+fn Iso.listed_by(i: Iso, source: str) -> core.Release {
+    core.Release {
+        id: .Torrent(core.TorrentId.of_hex(i.id) ?? core.TorrentId { bytes: [0; 20] }), name: i.name.clone(), size: .Some(i.size), seeders: .Some(i.seeders),
+        category: .Some(.Software), flags: if source == "archlinux.org" { [.Official] } else { [] }, sources: [source.clone()],
+        magnet: .Some("magnet:?xt=urn:btih:${i.id}&dn=${i.name}&xl=${i.size}"),
+    }
+}
+
+/// The Linux ISOs as the one source `fake` lists them, for a test that searches only them.
+pub fn isos() -> Vec<core.Release> { [i.listed_by("fake") for i in both()] }
+
+fn torrent_url(t: TorrentFile) -> str { "https://archive.org/download/${t.name}/${t.name}_archive.torrent" }
+
+fn TorrentFile.size(t: TorrentFile) -> u64 { let all: u64 = 0; for f in t.files { all += f.size }; all }
+
+/// The search of the test engine.
+pub fn library(now: i64) -> Search {
+    let catalog = [i.listed_by(i.source) for i in both()]
+    let torrents: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    for l in night() {
+        let archive = l.source == "archive.org"
+        let url = torrent_url(l.torrent)
+        if archive { let _ = torrents.insert(url.clone(), l.torrent.bytes()) }
+        catalog.push(core.Release {
+            id: .Torrent(l.torrent.info_hash.id()), name: l.title.clone(), size: .Some(l.torrent.size()), seeders: l.seeders,
+            leechers: match l.seeders { .Some(n) => .Some(n / 3), .None => .None }, published: .Some(now - l.age_days * DAY), category: .Some(l.category),
+            flags: l.flags.clone(), sources: [l.source.clone()], magnet: .Some("magnet:?xt=urn:btih:${l.torrent.info_hash.id().hex()}&dn=${l.torrent.name}"),
+            torrent_url: if archive { .Some(url) } else { .None }, info_url: if archive { .Some("https://archive.org/details/${l.torrent.name}") } else { .None },
+        })
+    }
+    Search.scripted(catalog, [
+        Source { name: "archlinux.org", after_ms: 200 }
+        Source { name: "archive.org", after_ms: 450 }
+        Source { name: "apibay", after_ms: 600, failure: .Some(.Http { status: 503 }) }
+        Source { name: "knaben", after_ms: 800 }
+        Source { name: "torrents-csv", after_ms: 1150 }
+        Source { name: "nyaa", after_ms: 1500, failure: .Some(.Timeout) }
+    ], torrents)
+}
+
+/// The peers of the test engine, which have everything its search finds.
+pub fn peers(rate: u64) -> Swarm {
+    let swarm = Swarm.inventive(rate)
+    for l in night() { swarm.publish(l.torrent) }
+    swarm
+}
+
+struct Seed { torrent: TorrentFile, intent: daemon.Intent, done_percent: u64, added_days_ago: i64 }
+
+/// Puts the downloads a test engine starts with in `store`, in the folder `downloads`.
+pub fn seed(mut store: daemon.Store, downloads: str, now: i64) needs { std.sys.Fs } fails { core.Error } {
+    let stopped = core.Error.new(.StorageError, "cannot write openwebtext-2019/urlsf_subset07.tar: permission denied")
+        .hinted("check that the download folder is writable, then press p to resume")
+    let seeds: Vec<Seed> = [
+        Seed {
+            torrent: torrent("6f2c81", "wikipedia-en-2026-09-text", [("enwiki-20260901-pages-articles-multistream.xml.bz2", 23514217267), ("enwiki-20260901-pages-articles-multistream-index.txt.bz2", 266338304), ("enwiki-20260901-abstract.xml.gz", 1181116006)])
+            intent: .Running, done_percent: 23, added_days_ago: 0
+        }
+        Seed {
+            torrent: torrent("a90d44", "openwebtext-2019", [("urlsf_subset05.tar", 3328599654), ("urlsf_subset06.tar", 3306087219), ("urlsf_subset07.tar", 3341789593), ("urlsf_subset08.tar", 3298538701)])
+            intent: .Failed { error: stopped.clone() }, done_percent: 37, added_days_ago: 1
+        }
+        Seed {
+            torrent: torrent("91fd3b", "stackexchange", [("stackoverflow.com-Posts.7z", 22978867609), ("stackoverflow.com-Comments.7z", 6657199308), ("stackoverflow.com-Votes.7z", 1503238553), ("stackoverflow.com-Users.7z", 966367641), ("stackoverflow.com-Badges.7z", 429496729), ("math.stackexchange.com.7z", 3435973836), ("superuser.com.7z", 1717986918), ("askubuntu.com.7z", 1395864371), ("serverfault.com.7z", 1288490188), ("unix.stackexchange.com.7z", 858993459), ("Readme.txt", 2150)])
+            intent: .Paused, done_percent: 34, added_days_ago: 3
+        }
+        Seed {
+            torrent: torrent("5e02c8", "big_buck_bunny_1080p_h264.mov", [("big_buck_bunny_1080p_h264.mov", 725106140)])
+            intent: .Done { finished_at: now - 5 * DAY }, done_percent: 100, added_days_ago: 5
+        }
+        Seed {
+            torrent: torrent("c7b9e3", "archlinux-2026.09.01-x86_64.iso", [("archlinux-2026.09.01-x86_64.iso", 1438646272)])
+            intent: .Done { finished_at: now - 30 * DAY }, done_percent: 100, added_days_ago: 31
+        }
+    ]
+    for s in seeds {
+        let arrived = s.torrent.size() / 100 * s.done_percent
+        let metainfo = s.torrent.metainfo()?
+        let landing = land(metainfo, Vec.filled(metainfo.files.len(), true), arrived, 0)
+        let id = s.torrent.info_hash.id()
+        let added_at = now - s.added_days_ago * DAY - 3600
+        let record = daemon.JobRecord {
+            id, info_hash: s.torrent.info_hash, name: .Some(s.torrent.name.clone()), dir: downloads.clone(), selection: .All, cap: daemon.admission.Cap.of(.None, .None),
+            magnet: .None, added_at, intent: s.intent.clone(), verified: landing.verified, piece_map: landing.piece_map, files_verified: .Some(landing.files.clone()),
+            title: .None, home: .Folder,
+        }
+        store.insert(record, .Some(s.torrent.bytes()), added_at)?
+        let resume: [u8] = "$arrived"
+        store.save_resume(id, resume.to_vec(), record.verified, record.piece_map, record.files_verified, added_at)?
+    }
+}

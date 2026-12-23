@@ -1,0 +1,150 @@
+namespace daemon.fake
+
+const MS: u64 = 1_000_000
+
+/// A search that answers from a fixed catalog, each source after its own delay.
+pub struct Search { state: std.sync.Mutex<Scripted> }
+
+struct Scripted {
+    catalog: Vec<core.Release>
+    torrents: std.BTreeMap<str, Vec<u8>>
+    delay_ms: u64 = 0
+    script: Vec<Source>
+    recent: Vec<core.Release> = []
+    searches: u64 = 0
+    /// The `.torrent` files fetched, by URL, in order.
+    fetched: Vec<str> = []
+    /// The profile the last answer was ranked for.
+    ranked_for: Option<core.Profile> = .None
+}
+
+/// A source of the script, and when it answers or fails.
+@derive(Eq, Show)
+pub struct Source { pub name: str, pub after_ms: u64, pub failure: Option<core.Outcome> = .None }
+
+/// Answers `catalog` as the sources of `script` list it.
+pub fn Search.scripted(catalog: Vec<core.Release>, script: Vec<Source>, torrents: std.BTreeMap<str, Vec<u8>>) -> Search {
+    let sorted = script.clone()
+    sorted.sort_by { a, b => a.after_ms.cmp(b.after_ms) }
+    Search { state: std.sync.Mutex.new<Scripted>(Scripted { catalog: catalog.clone(), torrents: torrents.clone(), script: sorted }) }
+}
+
+/// Answers `catalog` at once, from the one source `fake`.
+pub fn Search.new(catalog: Vec<core.Release>) -> Search { Search.scripted(catalog, [Source { name: "fake", after_ms: 0 }], std.BTreeMap.new<str, Vec<u8>>()) }
+
+pub fn Search.close(move s: Search) { let Search { state } = s; let _ = std.sync.Mutex.into_inner(move state) }
+
+pub fn Search.searches(s: Search) -> u64 { s.state.with { mut x => x.searches } }
+pub fn Search.fetched(s: Search) -> Vec<str> { s.state.with { mut x => x.fetched.clone() } }
+pub fn Search.ranked_for(s: Search) -> Option<core.Profile> { s.state.with { mut x => x.ranked_for.clone() } }
+pub fn Search.serve_torrent(s: Search, url: str, bytes: Vec<u8>) { s.state.with { mut x => let _ = x.torrents.insert(url.clone(), bytes.clone()) } }
+pub fn Search.set_delay(s: Search, ms: u64) { s.state.with { mut x => x.delay_ms = ms } }
+
+fn Search.remember(s: Search, result: core.SearchResult) -> core.SearchResult {
+    s.state.with { mut x =>
+        let recent = result.releases.clone()
+        for r in x.recent { if result.releases.find_index({ n => n.id == r.id }).is_none() { recent.push(r.clone()) } }
+        x.recent = recent
+        x.ranked_for = .Some(result.query.profile.clone())
+    }
+    result.clone()
+}
+
+/// `r` as a search for `query` finds it. A title's search keeps its releases in the catalog's order, each with what of it it
+/// holds and how its swarm stands, and drops a dead swarm as the real search does.
+fn found(r: core.Release, query: core.SearchQuery, words: Vec<str>) -> Option<core.Release> {
+    match query.wanted {
+        .Some(wanted) => {
+            let span = wanted.fit(r.name)?.span
+            let lawful = r.sources.find_index({ s => search.lawful(s) }).is_some()
+            let swarm = search.swarm(r.seeders, lawful)?
+            .Some(core.Release { span: .Some(span), swarm: .Some(swarm), ..r.clone() })
+        }
+        .None => {
+            let name = core.text.lower(r.name)
+            for w in words { if !name.contains(w) { return .None } }
+            .Some(r.clone())
+        }
+    }
+}
+
+fn listed_by(r: core.Release, source: Source) -> bool { !r.sources.is_empty() && r.sources[0] == source.name }
+
+fn compose(catalog: Vec<core.Release>, answered: [Source], query: core.SearchQuery, profile: core.Profile, elapsed_ms: u64) -> core.SearchResult {
+    let words = [core.text.lower(w) for w in core.text.split_space(query.text)]
+    let sources: Vec<core.SourceReport> = []
+    let matching: Vec<core.Release> = []
+    for source in answered {
+        let results: u32 = 0
+        for r in catalog { if listed_by(r, source) && found(r, query, words).is_some() { results += 1 } }
+        let outcome: core.Outcome = match source.failure { .Some(f) => f.clone(), .None => .Ok { results } }
+        sources.push(core.SourceReport { source: source.name.clone(), outcome, elapsed_ms: source.after_ms.to_u32() })
+    }
+    for r in catalog {
+        let listed = false
+        for source in answered { if source.failure.is_none() && listed_by(r, source) { listed = true } }
+        if listed { if found(r, query, words) is .Some(r) { matching.push(r) } }
+    }
+    let total = matching.len().to_u32()
+    matching.truncate(query.limit.to_u64())
+    core.SearchResult { query: core.SearchQuery { profile: profile.clone(), ..query.clone() }, releases: matching, total, hidden_adult: 0, sources, elapsed_ms: elapsed_ms.to_u32() }
+}
+
+/// Waits until `at` on the clock, or until the task is cancelled.
+fn wait_until(at: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let now = std.sys.Clock.now()
+    if at > now { std.tasks.sleep(std.time.nanos(at - now)) ?? () }
+}
+
+fn Search.fetch(s: Search, url: str) -> Option<Vec<u8>> {
+    s.state.with { mut x =>
+        x.fetched.push(url.clone())
+        x.torrents.get_cloned(url)
+    }
+}
+
+fn Search.find(s: Search, prefix: core.HexPrefix) -> Vec<core.Release> {
+    s.state.with { mut x => [r.clone() for r in x.recent if prefix.matches(r.id)] }
+}
+
+fn Search.restore(s: Search, saved: Vec<search.Remembered>) {
+    s.state.with { mut x =>
+        for one in saved { if x.recent.find_index({ r => r.id == one.release.id }).is_none() { x.recent.push(one.release.clone()) } }
+    }
+}
+
+/// Answers `query` as the script has it, and puts what is found so far in `heard` after each source but the last.
+fn Search.answer(s: Search, query: core.SearchQuery, ranks: daemon.Ranks, heard: std.sync.Shared<daemon.Feed<search.Progress>>) -> core.SearchResult
+    needs { std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let (catalog, script, delay) = s.state.with { mut x => x.searches += 1; (x.catalog.clone(), x.script.clone(), x.delay_ms) }
+    wait_until(std.sys.Clock.now() + delay * MS)
+    let started = std.sys.Clock.now()
+    for answered in 1..script.len() {
+        wait_until(started + script[answered - 1].after_ms * MS)
+        if std.tasks.scope_cancelled() { fail core.Error.internal("the search was given up") }
+        let so_far = s.remember(compose(catalog, script[0..answered], query, ranks.profile(), delay + (std.sys.Clock.now() - started) / MS))
+        let pending = [script[i].name.clone() for i in answered..script.len()]
+        heard.with { h => h.push(search.Progress { result: so_far.clone(), pending: pending.clone() }) }
+    }
+    if script.len() > 0 { wait_until(started + script[script.len() - 1].after_ms * MS) }
+    if std.tasks.scope_cancelled() { fail core.Error.internal("the search was given up") }
+    s.remember(compose(catalog, script[0..script.len()], query, ranks.profile(), delay + (std.sys.Clock.now() - started) / MS))
+}
+
+/// The made-up search in place of the real one.
+pub layer Scripts(made_up: std.sync.Shared<Search>): daemon.Finder needs { std.sys.Clock, std.tasks.Tasks } {
+    fn search(query: core.SearchQuery, ranks: daemon.Ranks, heard: std.sync.Shared<daemon.Feed<search.Progress>>) -> core.SearchResult fails { core.Error } {
+        let answered: Result<core.SearchResult, core.Error> = made_up.with { s => try s.answer(query, ranks, heard) }
+        answered?
+    }
+    fn fetch_torrent(url: str) -> Vec<u8> fails { core.Error } {
+        let bytes: Option<Vec<u8>> = made_up.with { s => s.fetch(url) }
+        bytes ?? fail core.Error.new(.FetchFailed, "could not fetch the .torrent file: HTTP 404").hinted("try the magnet link instead")
+    }
+    fn find(prefix: core.HexPrefix) -> Vec<core.Release> { made_up.with { s => s.find(prefix) } }
+    fn torrent_url(release: core.Release) -> Option<str> fails { core.Error } { release.torrent_url.clone() }
+    fn saved_link(_id: core.ReleaseId) -> Option<search.SavedLink> { .None }
+    fn restore(saved: Vec<search.Remembered>) {
+        made_up.with { s => s.restore(saved) }
+    }
+}
