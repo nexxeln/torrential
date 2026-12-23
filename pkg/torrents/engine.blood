@@ -321,7 +321,15 @@ fn Keeper.hear_of(mut k: Keeper, id: core.TorrentId, alert: btorrent.Alert) need
         .MetadataReceived { .. } => k.metadata(id),
         .MetadataFailed { error, .. } => daemon.log.say("${short(id)} sent metadata that failed its hash check: ${told(error)}"),
         .TorrentFinished { .. } => k.report_if_finished(id),
-        .TorrentPaused { .. } => if k.torrents[i].own_pause_pending { k.torrents[i].own_pause_pending = false } else { k.report_paused(id) },
+        .TorrentPaused { .. } => if k.torrents[i].own_pause_pending { k.torrents[i].own_pause_pending = false } else {
+            k.report_paused(id)
+            // The library says no more of a check that an error stopped, and whoever asked for it still waits.
+            if k.torrents[i].check is .Hashing { started: true, .. } && (try k.status(id)) is .Ok(s) && s.error is .Some(_) {
+                k.torrents[i].check = .Hashing { hold: false, started: true }
+                k.events.push(.Activity { id, activity: .Downloading })
+                k.checked(id)
+            }
+        },
         .TorrentChecked { .. } => k.checked(id),
         .StateChanged { to, .. } => k.state_changed(id, to),
         .SaveResumeData { data, .. } => {
@@ -334,33 +342,15 @@ fn Keeper.hear_of(mut k: Keeper, id: core.TorrentId, alert: btorrent.Alert) need
             k.events.push(.Failed { id, error: core.Error.new(.StorageError, "could not save the resume data: ${told(error)}").hinted(retry).then(retry) })
         },
         .TorrentError { path, error, .. } => k.stop_with(id, storage_error(id, k.place(id, path), error)),
-        .FileError { path, operation, error, .. } => k.file_error(id, path, operation, error),
-        .FilePrio { operation, error, .. } => match error {
-            // The library stops for this error without saying which file it is about, and leaves the torrent running.
-            .Some(e) => {
-                k.file_error(id, k.place(id, .None) ?? k.whereabouts(id), operation, e)
-                if (try k.do_pause(id)) is .Err(e) { daemon.log.say("${short(id)} ${e.line()}") }
-            },
-            .None => {
-                k.torrents[i].unconfirmed -= std.num.min<u32>(k.torrents[i].unconfirmed, 1)
-                k.report_if_finished(id)
-            },
+        .FileError { path, operation, error, .. } => {
+            daemon.log.say("${short(id)} ${operation.name()} failed on $path: ${told(error)}")
+            k.stop_with(id, storage_error(id, .Some(path.clone()), error))
+        },
+        .FilePrio { .. } => {
+            k.torrents[i].unconfirmed -= std.num.min<u32>(k.torrents[i].unconfirmed, 1)
+            k.report_if_finished(id)
         },
         _ => {},
-    }
-}
-
-fn Keeper.file_error(mut k: Keeper, id: core.TorrentId, path: str, operation: btorrent.Operation, error: btorrent.Fault) needs { std.sys.Clock, std.sys.Stdio } {
-    daemon.log.say("${short(id)} ${operation.name()} failed on $path: ${told(error)}")
-    k.stop_with(id, storage_error(id, .Some(path.clone()), error))
-}
-
-/// The torrent's only file, or the folder its files are in.
-fn Keeper.whereabouts(k: Keeper, id: core.TorrentId) -> str {
-    let s = match (try k.status(id)) { .Ok(s) => s, .Err(_) => return "" }
-    match (try k.session.layout(s.torrent)) {
-        .Ok(l) => if l.files.len() == 1 { daemon.files.join(s.save_path, l.files[0].path) } else { s.save_path.clone() },
-        .Err(_) => s.save_path.clone(),
     }
 }
 

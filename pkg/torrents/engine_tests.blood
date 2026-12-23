@@ -779,6 +779,22 @@ test "a file that cannot be written stops its torrent and says which file" {
     }
 }
 
+test "a check that cannot read a file ends all the same" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "blocked", three(), .V1)
+            folder("$root/dl/blocked/a.bin")
+            started("$root/state", [], { mut k =>
+                k.does(.Add(f.order("$root/dl", [true, true, true])))
+                let _ = k.until({ e => is_paused(e) })
+                k.does(.Recheck(f.id))
+                let seen = k.until({ e => is_checked(e) })
+                expect(seen[seen.len() - 1] is .Checked { damaged_pieces, verified: 0, .. } && damaged_pieces > 0)
+            })
+        })?
+    }
+}
+
 /// A symbolic link as a torrent lists it.
 fn link(path: str, to: str) -> str {
     let parts = ""
