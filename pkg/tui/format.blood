@@ -139,9 +139,13 @@ pub fn seeds(n: Option<u32>) -> str {
             std.text.push_u64_pad_start(mut out, (n % 1000).to_u64(), 3, std.text.Char('0'))
             out
         }
-        .Some(n) => "${(n.to_u64() + 500) / 1000}k",
+        .Some(n) => thousands(n),
     }
 }
+
+/// Wraps round to `0k` for the last 500 numbers, as 0.8.1 does.
+@overflow(wrap)
+fn thousands(n: u32) -> str { "${(n + 500) / 1000}k" }
 
 /// `label: a, b, c`, then the same with fewer items from the end, then the label alone.
 pub fn shortenings(text: str) -> Vec<str> {
@@ -175,7 +179,10 @@ pub fn home_path(path: str, home: Option<str>) -> str {
 /// What of `path` is below `folder`, compared folder by folder as Rust's `Path::strip_prefix` does: repeated
 /// slashes and `.` say nothing, except a `.` that starts a relative path.
 fn under(path: str, folder: str) -> Option<str> {
-    if folder.is_empty() { return .Some(path.clone()) }
+    if folder.is_empty() {
+        let rest = rest_of(path, 0)
+        return .Some(if rest.is_empty() && path.starts_with("/") { "/" } else { rest })
+    }
     if path.starts_with("/") != folder.starts_with("/") { return .None }
     let at = next_part(path, 0)
     let of = next_part(folder, 0)

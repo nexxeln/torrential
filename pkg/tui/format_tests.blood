@@ -86,8 +86,13 @@ test "home becomes a tilde" {
     assert home_path("/Users/ada/", home) == "~"
     assert home_path("/Users/ada", .None) == "/Users/ada"
     assert home_path("/Users/ada/東京", home) == "~/東京"
+    assert home_path("/data/x/./", .Some("")) == "~//data/x" && home_path("/", .Some("")) == "~//"
 }
 
 test "percent rounds down" {
     assert [percent(999, 1000), percent(1000, 1000), percent(0, 0)] == ["99%", "100%", "100%"]
+}
+
+test "seeders past the last thousand wrap round, as they always did" {
+    assert seeds(.Some(4_294_966_795)) == "4294967k" && seeds(.Some(4_294_966_796)) == "0k"
 }
