@@ -55,9 +55,9 @@ test "only a process a test started reads test settings" {
     assert held("30s", "HOME", "/") == 0
     // An engine on the public network is no test engine.
     assert held("30s", daemon.hooks.NETWORK, "public") == 0
-    assert held("30s", daemon.hooks.NETWORK, "loopback") == 30_000
+    assert held("30s", daemon.hooks.NETWORK, "loopback") == 30 * SECOND
     // And a minute at most.
-    assert held("2h", daemon.hooks.ENGINE, "fake") == 60_000
+    assert held("2h", daemon.hooks.ENGINE, "fake") == 60 * SECOND
     assert Env.of([(daemon.hooks.VERSION, "0.1.0")]).version() == VERSION
     assert Env.of([(daemon.hooks.VERSION, "0.1.0"), (daemon.hooks.ENGINE, "fake")]).version() == "0.1.0"
 }
