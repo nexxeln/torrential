@@ -14,30 +14,65 @@ const MAX_BODY: u64 = 64 * 1024
 /// 'wasm-unsafe-eval' allows, and nothing else.
 const APP_POLICY: str = "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n"
 
-/// Answers requests until the client closes the connection or an answer ends it.
-fn Connection.serve(mut c: Connection, ctx: daemon.Ctx) needs { Serving } fails { Gone } {
+/// What a connection does once its worker has done what it can.
+@derive(Copy, Eq, Show)
+enum Pause {
+    /// Waits in the hall for bytes from the client, or to send more with `writing`, until `until`.
+    Wait { writing: bool, until: u64 },
+    /// Goes to the herald, who sends the events it follows.
+    Follow,
+    /// Closes.
+    Over,
+}
+
+/// Goes on with the answer in progress and answers the requests that have arrived, until there is something to wait for.
+fn Connection.go(mut c: Connection, ctx: daemon.Ctx) -> Pause needs { Serving } fails { Gone } {
+    if c.must_close(ctx) { fail Gone {} }
     loop {
-        let by = std.sys.Clock.now() + REQUEST_WAIT
-        let keep = match c.read_head(ctx, by)? {
-            .Nothing => return,
-            .Refused(status) => c.empty(ctx, status, "", false)?,
-            .Head(request) => {
-                let r = request
-                c.one(ctx, mut r, by)?
+        if !c.flush()? { return .Wait { writing: true, until: NEVER } }
+        if c.follows is .Some(_) { return .Follow }
+        if c.sending is .Some(_) { if c.send_on(ctx)? is .Some(pause) { return pause } }
+        if c.dropping is .Some(left) {
+            if std.sys.Clock.now() >= left.1 || c.drop_body(mut left.0)? { return .Over }
+            c.dropping = .Some(left)
+            return .Wait { writing: false, until: left.1 }
+        }
+        if c.answering {
+            c.answering = false
+            c.asker = .None
+            if !c.keep { return .Over }
+            c.by = std.sys.Clock.now() + REQUEST_WAIT
+        }
+        let request: Request = match std.mem.replace<Option<Request>>(mut c.asked, .None) {
+            .Some(request) => request,
+            .None => match c.read_head()? {
+                .Nothing => return c.until_by(),
+                .Refused(status) => { c.keep = c.empty(ctx, status, "", false)?; c.answering = true; continue },
+                .Head(request) => if c.admit(ctx, request)? { request } else { continue },
+            },
+        }
+        // Read before any refusal, since closing on an unread body resets the connection before the browser reads the answer.
+        match c.read_body(request.length)? {
+            .None => { c.asked = .Some(request); return c.until_by() },
+            .Some(body) => {
+                c.answering = true
+                c.keep = c.one(ctx, Request { body, ..request })?
             }
         }
-        if !keep { return }
     }
 }
 
-/// Reads the rest of `request` and answers it. False when the connection is to close.
-fn Connection.one(mut c: Connection, ctx: daemon.Ctx, mut request: Request, by: u64) -> bool needs { Serving } fails { Gone } {
+/// Waits for the rest of a request until its time is up.
+fn Connection.until_by(c: Connection) -> Pause needs { std.sys.Clock } { if std.sys.Clock.now() >= c.by { .Over } else { .Wait { writing: false, until: c.by } } }
+
+/// Whether to read the body of `request` and answer it. It has been refused otherwise.
+fn Connection.admit(mut c: Connection, ctx: daemon.Ctx, request: Request) -> bool needs { Serving } fails { Gone } {
     c.peer = c.accepted.of_request(request, ctx.devices.addressing())
     let peer = c.peer
     // No token from an address that offered too many that opened nothing is checked.
     if (request.cookie.is_some() || request.bearer.is_some()) && ctx.devices.spent(peer.ip(), daemon.log.now()) {
         let _ = c.empty(ctx, "429 Too Many Requests", "Retry-After: 60\r\n", false)?
-        c.linger(ctx, request.length)?
+        c.linger(request.length)
         return false
     }
     // This user's torrential may name every file of a large torrent.
@@ -45,7 +80,7 @@ fn Connection.one(mut c: Connection, ctx: daemon.Ctx, mut request: Request, by: 
     let most = if request.path == daemon.wire.PATH && known is .Ok(_) { core.MAX_FRAME } else { MAX_BODY }
     if request.length > most {
         let _ = c.empty(ctx, "413 Content Too Large", "", false)?
-        c.linger(ctx, request.length)?
+        c.linger(request.length)
         return false
     }
     // Before the body, so strangers that come while a slow body arrives cannot close a paired device's connection.
@@ -53,11 +88,15 @@ fn Connection.one(mut c: Connection, ctx: daemon.Ctx, mut request: Request, by: 
     if trusted {
         if c.stranger is .Some(id) {
             c.stranger = .None
-            if !ctx.strangers.leave(id) { return false }
+            if !ctx.strangers.leave(id) { fail Gone {} }
         }
     }
-    // Read before any refusal, since closing on an unread body resets the connection before the browser reads the answer.
-    request.body = c.read_body(ctx, request.length, by)?
+    true
+}
+
+/// Answers `request`, whose body is there. False when the connection is to close.
+fn Connection.one(mut c: Connection, ctx: daemon.Ctx, request: Request) -> bool needs { Serving } fails { Gone } {
+    let peer = c.peer
     // Asked again, since a device may have been removed, or a cast dropped, while the body arrived.
     let asked = asked_by(ctx, peer, request)
     let missed = match asked {
@@ -70,9 +109,7 @@ fn Connection.one(mut c: Connection, ctx: daemon.Ctx, mut request: Request, by: 
         .Ok(asker) => {
             // A removed device or a dropped cast loses what it was still receiving.
             c.asker = .Some(asker.clone())
-            let keep = c.answer(ctx, request, asker)?
-            c.asker = .None
-            keep
+            c.answer(ctx, request, asker)?
         }
     }
 }
@@ -127,5 +164,5 @@ fn Connection.refuse(mut c: Connection, ctx: daemon.Ctx, refusal: Refusal) needs
     }
     let head: [u8] = "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${text.len()}\r\n${NOSNIFF}Connection: close\r\n\r\n"
     let body: [u8] = text
-    c.write(ctx, head, body)?
+    c.finish(ctx, head, body)?
 }

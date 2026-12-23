@@ -17,22 +17,14 @@ fn events(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.R
         .Err(e) => c.failure(ctx, request, e)?,
         .Ok(started) => {
             let (events, first) = started
-            let sent: Result<bool, daemon.http.Gone> = try events_on(mut c, ctx, request, mut events, first)
-            events.end(ctx)
-            sent?
+            c.follow(ctx, move events, .ServerSent)
+            c.begin(ctx, "text/event-stream", request)?
+            c.tell(ctx, first)?
         }
     }
 }
 
-fn events_on(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, mut events: daemon.server.JobEvents, first: core.Event) -> bool
-    needs { daemon.http.Serving } fails { daemon.http.Gone } {
-    c.begin(ctx, "text/event-stream", request)?
-    c.chunk(ctx, server_sent(first))?
-    while events.next(mut c, ctx)? is .Some(event) { c.chunk(ctx, server_sent(event))? }
-    c.end(ctx)?
-}
-
-fn server_sent(event: core.Event) -> Vec<u8> {
+pub fn server_sent(event: core.Event) -> Vec<u8> {
     let text: [u8] = "data: ${std.json.encode(event)}\n\n"
     text.to_vec()
 }
@@ -204,7 +196,7 @@ fn fetch_ffmpeg(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.
             let last: FfmpegLine = match fetching {
                 .Here => .Ready,
                 .Running(number) => {
-                    let hung = c.hang(ctx.ffmpeg.bell)
+                    let hung = c.hang(ctx, ctx.ffmpeg.bell)?
                     let ended: Result<FfmpegLine, daemon.http.Gone> = try c.follow_fetch(ctx, number)
                     ctx.ffmpeg.bell.take_down(hung)
                     ended?

@@ -29,10 +29,7 @@ pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, http: daemon.http.
         .Ok(.Shutdown { asked }) => if asked { handle(ctx, .Shutdown { asked }) } else { make_way(ctx, version) },
         _ if speaks != core.WIRE_VERSION => .Error { error: other_protocol(speaks) },
         .Err(e) => .Error { error: core.Error.internal("the engine cannot read the request: ${core.codec.why(e, http.body)}") },
-        .Ok(.Watch { refs }) => {
-            watch(mut c, ctx, refs)?
-            return c.end(ctx)?
-        }
+        .Ok(.Watch { refs }) => return watch(mut c, ctx, refs)?,
         .Ok(.Search { query, stream }) => if stream { stream_search(mut c, ctx, query)? } else { handle(ctx, .Search { query: query.clone(), stream }) },
         .Ok(.PlayTitle { title }) => title_frames(mut c, ctx, title, .Plays)?,
         .Ok(.GetTitle { title }) => title_frames(mut c, ctx, title, .Folder(.None))?,
@@ -176,21 +173,18 @@ fn make_way(ctx: daemon.Ctx, client: str) -> core.Response needs { std.sys.Clock
 }
 
 /// Sends the downloads `refs` names, then each change to them, until the client goes away.
-fn watch(mut c: daemon.http.Connection, ctx: daemon.Ctx, refs: Vec<str>) needs { daemon.http.Serving } fails { daemon.http.Gone } {
+fn watch(mut c: daemon.http.Connection, ctx: daemon.Ctx, refs: Vec<str>) -> bool needs { daemon.http.Serving } fails { daemon.http.Gone } {
     match (try JobEvents.start(ctx, refs)) {
-        .Err(error) => c.frame(ctx, core.Response.Error { error })?,
+        .Err(error) => {
+            c.frame(ctx, core.Response.Error { error })?
+            c.end(ctx)?
+        }
         .Ok(started) => {
             let (events, first) = started
-            let sent: Result<(), daemon.http.Gone> = try watch_on(mut c, ctx, mut events, first)
-            events.end(ctx)
-            sent?
+            c.follow(ctx, move events, .Frames)
+            c.tell(ctx, first)?
         }
     }
-}
-
-fn watch_on(mut c: daemon.http.Connection, ctx: daemon.Ctx, mut events: JobEvents, first: core.Event) needs { daemon.http.Serving } fails { daemon.http.Gone } {
-    c.frame(ctx, first)?
-    while events.next(mut c, ctx)? is .Some(event) { c.frame(ctx, event)? }
 }
 
 /// The events of some downloads: a snapshot of them, then each change, with a heartbeat while nothing changes.
@@ -211,32 +205,35 @@ pub fn JobEvents.start(ctx: daemon.Ctx, refs: Vec<str>) -> (JobEvents, core.Even
 
 pub fn JobEvents.end(e: JobEvents, ctx: daemon.Ctx) { ctx.hub.with { h => h.updates.leave(e.seat) } }
 
-/// The next event, or None once the engine stops.
-pub fn JobEvents.next(mut e: JobEvents, mut c: daemon.http.Connection, ctx: daemon.Ctx) -> Option<core.Event>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { daemon.http.Gone } {
+/// What a follower is told next.
+pub enum Told {
+    Event(core.Event),
+    /// Nothing until a change, or until the time of the next heartbeat.
+    Quiet(u64),
+    /// The engine stops.
+    Over,
+}
+
+/// What comes next, without waiting.
+pub fn JobEvents.next(mut e: JobEvents, ctx: daemon.Ctx) -> Told needs { std.sys.Clock } {
     let event: core.Event = loop {
-        let (seen, next): (u64, Option<daemon.Next>) = ctx.hub.with { h => (h.updates.bell.count(), h.updates.poll(e.seat)) }
+        let next: Option<daemon.Next> = ctx.hub.with { h => h.updates.poll(e.seat) }
         match next {
             .Some(.Update(.Job(job))) => if e.follows(job.id) { break .Job { job } },
             .Some(.Update(.Removed(id))) => if e.follows(id) { break .Removed { id: id.hex() } },
             .Some(.Missed) => {
                 let refs: Vec<str> = match e.followed { .Some(ids) => [id.hex() for id in ids], .None => [] }
-                match (try ctx.jobs(refs)) { .Ok(jobs) => break .Snapshot { jobs }, .Err(_) => return .None }
+                match (try ctx.jobs(refs)) { .Ok(jobs) => break .Snapshot { jobs }, .Err(_) => return .Over }
             }
-            .Some(.Over) => return .None,
+            .Some(.Over) => return .Over,
             .Some(.Quiet) | .None => {
-                let rung: Result<bool, daemon.http.Gone> = ctx.hub.with { h =>
-                    let hung = c.hang(h.updates.bell)
-                    let rung: Result<bool, daemon.http.Gone> = try c.attend(ctx, h.updates.bell, seen, e.beat)
-                    h.updates.bell.take_down(hung)
-                    rung
-                }
-                if !rung? { break .Heartbeat { at: daemon.log.now() } }
+                if std.sys.Clock.now() < e.beat { return .Quiet(e.beat) }
+                break .Heartbeat { at: daemon.log.now() }
             }
         }
     }
     e.beat = std.sys.Clock.now() + HEARTBEAT
-    .Some(event)
+    .Event(event)
 }
 
 fn JobEvents.follows(e: JobEvents, id: core.TorrentId) -> bool { match e.followed { .Some(ids) => ids.contains(id), .None => true } }

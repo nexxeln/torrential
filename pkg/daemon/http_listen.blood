@@ -10,8 +10,12 @@ const RETRY: u64 = 2 * daemon.SECOND
 /// tries again.
 const BACKOFF: u64 = daemon.SECOND
 const BACKLOG: i32 = 1024
-/// Tasks that the engine itself, its searches and its casts need, which connections leave free.
+/// Tasks that the engine itself, its searches and its casts need, which answers leave free.
 const TASKS_KEPT: u64 = 60
+/// The tasks an answer may take: its worker, and the one that does the work while the worker watches the client.
+const TASKS_EACH: u64 = 2
+/// How many connections the engine takes before it looks after those it has.
+const TAKEN_AT_ONCE: u64 = 64
 const V4: std.sys.Token = std.sys.Token { raw: 1 }
 const V6: std.sys.Token = std.sys.Token { raw: 2 }
 
@@ -52,8 +56,11 @@ fn listener(reach: daemon.devices.Reach, port: u16) -> Listener needs { std.sys.
 
 /// What the accept loop listens on. Each vector holds one socket at most: `v4` always one but while it moves, and `v6` one for
 /// IPv6 alone beside it on the home network, so a device on a tailnet reaches the engine at its IPv6 address there too. One
-/// socket for both would let macOS hand it the port while another program holds IPv4.
-struct Doors { poll: std.sys.Poller, events: Vec<std.sys.PollEvent> = [], v4: Vec<Listener>, v6: Vec<std.os.Fd>, watching: bool = false }
+/// socket for both would let macOS hand it the port while another program holds IPv4. The connections that wait in the hall share
+/// its poller, and it takes no more until `tired` after it failed to take one.
+struct Doors { poll: std.sys.Poller, events: Vec<std.sys.PollEvent> = [], v4: Vec<Listener>, v6: Vec<std.os.Fd>, watching: bool = false, tired: u64 = 0 }
+
+fn Doors.is_shut(d: Doors) -> bool { d.v4.is_empty_linear() }
 
 fn Doors.reach(d: Doors) -> daemon.devices.Reach { if d.v4.is_empty_linear() { .Loopback } else { d.v4[0].reach } }
 
@@ -89,38 +96,35 @@ fn Doors.add_v6(mut d: Doors, port: u16) needs { std.sys.Net, std.os.Libc } {
 }
 
 /// Listens on `port` where `reach` says in place of what it listened on. Linux refuses every address while 127.0.0.1 holds the
-/// port, so the old socket closes first. When the home network cannot be had, 127.0.0.1 can, and `devices` records why.
-fn Doors.move_to(mut d: Doors, reach: daemon.devices.Reach, port: u16, devices: daemon.devices.Devices)
-    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+/// port, so the old socket closes first. When the home network cannot be had, 127.0.0.1 can, and `devices` records why. False
+/// when neither can, and then the engine listens nowhere.
+fn Doors.move_to(mut d: Doors, reach: daemon.devices.Reach, port: u16, devices: daemon.devices.Devices) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
     d.shut()
-    loop {
-        let opened: Result<Listener, std.sys.IoError> = try listener(reach, port)
-        match move opened {
-            .Ok(l) => {
-                let _ = devices.refused(.None)
-                daemon.log.say(match reach { .Network => "listening on the home network on port $port", .Loopback => "listening on 127.0.0.1 only on port $port" })
-                d.v4.push_linear(move l)
-                break
+    let opened: Result<Listener, std.sys.IoError> = try listener(reach, port)
+    match move opened {
+        .Ok(l) => {
+            let _ = devices.refused(.None)
+            daemon.log.say(match reach { .Network => "listening on the home network on port $port", .Loopback => "listening on 127.0.0.1 only on port $port" })
+            d.v4.push_linear(move l)
+        }
+        .Err(e) => {
+            // The engine tries the home network again every few seconds, so each new reason is logged once.
+            if reach == .Loopback || devices.refused(.Some(daemon.devices.cannot(e))) {
+                daemon.log.say("cannot listen on ${if reach == .Network { "every address" } else { "127.0.0.1" }} on port $port: ${daemon.files.why(e)}")
             }
-            .Err(e) => {
-                // The engine tries the home network again every few seconds, so each new reason is logged once.
-                if reach == .Loopback || devices.refused(.Some(daemon.devices.cannot(e))) {
-                    daemon.log.say("cannot listen on ${if reach == .Network { "every address" } else { "127.0.0.1" }} on port $port: ${daemon.files.why(e)}")
-                }
+            if reach == .Network {
+                let instead: Option<Listener> = try listener(.Loopback, port)
+                match move instead { .Some(l) => d.v4.push_linear(move l), .None => {} }
             }
         }
-        if reach == .Network {
-            let instead: Option<Listener> = try listener(.Loopback, port)
-            match move instead { .Some(l) => { d.v4.push_linear(move l); break }, .None => {} }
-        }
-        let slept: Option<()> = try std.tasks.sleep(std.time.seconds(1))
-        if slept.is_none() { return }
     }
     d.add_v6(port)
+    !d.v4.is_empty_linear()
 }
 
-/// A connection on its way to its task.
-struct Arrival { fd: std.os.Fd, peer: Peer, stranger: Option<u64> = .None }
+/// A connection the system has taken.
+struct Arrival { fd: std.os.Fd, peer: Peer }
 
 /// Takes one connection from socket `v6` or the other, if one is there.
 fn Doors.take(d: Doors, v6: bool) -> Option<Arrival> needs { host.NetworkCalls, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
@@ -133,18 +137,12 @@ fn Doors.take(d: Doors, v6: bool) -> Option<Arrival> needs { host.NetworkCalls, 
     }
 }
 
-fn drop(move a: Option<Arrival>) needs { std.sys.Net } {
-    match move a { .Some(a) => { let Arrival { fd, .. } = a; std.sys.Net.close_quiet(move fd) }, .None => {} }
-}
-
-/// Which connections' tasks are done, and wakes the accept loop as each is.
-struct Floor { done: std.sync.Mutex<Vec<u64>>, bell: daemon.Bell }
-
+/// A task that serves connections.
 linear struct Seat { number: u64, task: std.tasks.Task<(), std.tasks.NoError> }
 
 /// Serves connections until `ctx.end`, and keeps the listening socket where the devices say the engine should
 /// listen, trying the home network again every few seconds while another program holds the port. Connections already open stay
-/// open. While as many are open as the engine has tasks for, more wait in the system's queue.
+/// open. While the engine answers as many requests as it has tasks for, more wait their turn.
 pub fn accept(ctx: daemon.Ctx, move first: Listener) needs { Serving } {
     let opened: Option<std.sys.Poller> = try std.sys.Poll.open()
     match move opened {
@@ -165,59 +163,96 @@ pub fn accept(ctx: daemon.Ctx, move first: Listener) needs { Serving } {
 }
 
 fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Serving } {
-    let floor = Floor { done: std.sync.Mutex.new<Vec<u64>>([]), bell: daemon.Bell.new() }
-    let arrivals: std.sync.Channel<Arrival> = std.sync.Channel.unbounded<Arrival>()
-    let (on_devices, on_floor) = (ctx.devices.bell.hang(waker), floor.bell.hang(waker))
-    let most = std.num.max<u64>(std.tasks.Tasks.carrier_limit().saturating_sub(TASKS_KEPT) / 2, 8)
+    let hall = Hall.new()
+    let rows = Rows.new()
+    let (on_devices, on_hall) = (ctx.devices.bell.hang(waker), hall.bell.hang(waker))
     doors.add_v6(ctx.http_port)
+    let most = std.num.max<u64>(std.tasks.Tasks.carrier_limit().saturating_sub(TASKS_KEPT) / TASKS_EACH, 8)
     scope {
         let seats: Vec<Seat> = []
-        let number: u64 = 0
-        let (retry, seen): (u64, u64) = (0, ctx.devices.reach().1)
+        let (number, heralded): (u64, bool) = (0, false)
+        let (retry, seen, checked): (u64, u64, u64) = (0, ctx.devices.reach().1, ctx.devices.bell.count())
         while !std.tasks.scope_cancelled() && !ctx.ended() {
-            let ended = floor.done.with({ mut d => std.mem.replace<Vec<u64>>(mut d, []) })
+            let ended = hall.done.with({ mut d => std.mem.replace<Vec<u64>>(mut d, []) })
             for done in ended {
                 let at: Option<u64> = seats.find_index { x => x.number == done }
                 if at is .Some(i) { join(try seats.remove(i)) }
             }
+            // Those that came while every worker was busy.
+            let wanted = if ended.is_empty() { 0 } else { std.num.min<u64>(hall.ready.len(), most.saturating_sub(seats.len())) }
+            while move hall.back.try_recv() is .Ok(back) {
+                let Back { c, pause } = back
+                match pause {
+                    .Wait { writing, until } => rows.sit(mut doors.poll, ctx, move c, writing, until),
+                    .Over => c.close(ctx),
+                    .Follow => {
+                        hand_on(hall.following, move c, { move c => c.close(ctx) })
+                        hall.streams.ring()
+                        if !heralded {
+                            heralded = true
+                            seats.push(Seat { number: 0, task: fork { herald(ctx, hall) } })
+                        }
+                    }
+                }
+            }
+            let rung = ctx.devices.bell.count()
+            if rung != checked { checked = rung; rows.sweep(mut doors.poll, ctx) }
             let (want, changes) = ctx.devices.reach()
             if changes != seen { seen = changes; retry = 0 }
             if doors.reach() != want && std.sys.Clock.now() >= retry {
-                doors.move_to(want, ctx.http_port, ctx.devices)
-                retry = std.sys.Clock.now() + RETRY
+                let listens = doors.move_to(want, ctx.http_port, ctx.devices)
+                retry = std.sys.Clock.now() + if listens { RETRY } else { daemon.SECOND }
             }
-            let full = seats.len() >= most
-            doors.watch(!full)
             let now = std.sys.Clock.now()
-            let within = if doors.reach() != want { retry.saturating_sub(now) } else { LONGEST_WAIT }
-            let _: Option<u64> = try std.sys.Poll.wait(mut doors.poll, mut doors.events, .Some(within))
-            if full { continue }
-            let ready: Vec<bool> = [e.token == V6 for e in doors.events if e.token != std.sys.WAKE_TOKEN]
-            for v6 in ready {
-                match move doors.accepted(v6) {
-                    .Some(arrival) => {
-                        if arrival.peer is .Network { remote, .. } { arrival.stranger = .Some(ctx.strangers.admit(remote)) }
-                        drop(daemon.hand(arrivals, move arrival))
-                        number += 1
-                        let mine = number
-                        seats.push(Seat { number: mine, task: fork { serve_next(ctx, floor, arrivals, mine) } })
-                    }
+            let within = if doors.reach() != want || doors.is_shut() { retry.saturating_sub(now) } else { LONGEST_WAIT }
+            doors.watch(now >= doors.tired)
+            if now < doors.tired { within = std.num.min<u64>(within, doors.tired - now) }
+            let _: Option<u64> = try std.sys.Poll.wait_timers(mut doors.poll, mut rows.timers, mut doors.events, .Some(within))
+            let events = std.mem.replace<Vec<std.sys.PollEvent>>(mut doors.events, [])
+            for e in events {
+                if e.token == V4 || e.token == V6 { doors.let_in(ctx, mut rows, e.token == V6); continue }
+                match move rows.ready(mut doors.poll, ctx, e) {
+                    .Some(c) => { hand_on(hall.ready, move c, { move c => c.close(ctx) }); wanted += 1 },
                     .None => {}
                 }
+            }
+            doors.events = events
+            for _ in 0..wanted {
+                if seats.len() >= most { break }
+                number += 1
+                let mine = number
+                seats.push(Seat { number: mine, task: fork { work(ctx, hall, mine) } })
             }
         }
         for one in move seats { join(.Some(one)) }
     }
     ctx.devices.bell.take_down(on_devices)
-    floor.bell.take_down(on_floor)
-    arrivals.close_drain({ move a => let Arrival { fd, .. } = a; std.sys.Net.close_quiet(move fd) })
-    let Floor { done, bell } = floor
-    let _ = std.sync.Mutex.into_inner(move done)
-    bell.close()
+    hall.bell.take_down(on_hall)
+    rows.close(ctx)
+    hall.close(ctx)
+}
+/// Takes the connections that have come, which wait for their first request.
+fn Doors.let_in(mut d: Doors, ctx: daemon.Ctx, mut rows: Rows, v6: bool) needs { Serving } {
+    let strangers = false
+    for _ in 0..TAKEN_AT_ONCE {
+        match move d.accepted(v6) {
+            .Some(arrival) => {
+                let Arrival { fd, peer } = arrival
+                let stranger: Option<u64> = if peer is .Network { remote, .. } { .Some(ctx.strangers.admit(remote)) } else { .None }
+                strangers = strangers || stranger.is_some()
+                let by = std.sys.Clock.now() + REQUEST_WAIT
+                let c = Connection.new(move fd, peer, stranger, by)
+                rows.sit(mut d.poll, ctx, move c, false, by)
+            }
+            .None => break,
+        }
+    }
+    // Each may have taken the place of another.
+    if strangers { rows.sweep(mut d.poll, ctx) }
 }
 
 /// The next connection, and None when there is none or it cannot be taken.
-fn Doors.accepted(d: Doors, v6: bool) -> Option<Arrival> needs { host.NetworkCalls, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn Doors.accepted(mut d: Doors, v6: bool) -> Option<Arrival> needs { host.NetworkCalls, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
     let taken: Result<Option<Arrival>, std.sys.IoError> = try d.take(v6)
     match move taken {
         .Ok(arrival) => arrival,
@@ -227,7 +262,7 @@ fn Doors.accepted(d: Doors, v6: bool) -> Option<Arrival> needs { host.NetworkCal
             if !left {
                 // Out of file descriptors or memory, which connections give back as they end.
                 daemon.log.say("cannot take a connection: ${daemon.files.why(e)}")
-                let _: Option<()> = try std.tasks.sleep(std.time.nanos(BACKOFF))
+                d.tired = std.sys.Clock.now() + BACKOFF
             }
             .None
         }
@@ -242,24 +277,4 @@ fn join(move one: Option<Seat>) needs { std.tasks.Tasks } {
         }
         .None => {}
     }
-}
-
-/// Serves the connection that waits the longest.
-fn serve_next(ctx: daemon.Ctx, floor: Floor, arrivals: std.sync.Channel<Arrival>, number: u64) needs { Serving } {
-    match arrivals.try_recv() {
-        .Ok(arrival) => {
-            let Arrival { fd, peer, stranger } = arrival
-            let opened: Option<Connection> = try Connection.open(move fd, peer, stranger, ctx.devices, ctx.strangers)
-            match move opened {
-                .Some(c) => {
-                    let _: Option<()> = try c.serve(ctx)
-                    c.close(ctx.devices, ctx.strangers)
-                }
-                .None => if stranger is .Some(id) { let _ = ctx.strangers.leave(id) }
-            }
-        }
-        .Err(_) => {}
-    }
-    floor.done.with { mut d => d.push(number) }
-    floor.bell.ring()
 }

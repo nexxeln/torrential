@@ -5,7 +5,8 @@ namespace daemon.http
 /// cancelled when the client leaves first.
 pub fn Connection.steps<S: std.Portable, T: std.Portable>(mut c: Connection, ctx: daemon.Ctx, feed: std.sync.Shared<daemon.Feed<S>>, work: || -> T from {}, frame: |S| -> Vec<u8>) -> T
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Gone } {
-    let hung = feed.with { f => c.hang(f.bell) }
+    let hung: Result<u64, Gone> = feed.with { f => try c.hang(ctx, f.bell) }
+    let hung = hung?
     let done: Option<T> = .None
     scope {
         let task = fork {
