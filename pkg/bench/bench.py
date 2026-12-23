@@ -59,6 +59,12 @@ ROWS = [
     ("watch", "still after a jump s", "Film stood still in 15 s after one jump, s", LEVEL),
     ("watch", "still after two jumps s", "Film stood still in 15 s after two jumps in a row, s", LEVEL),
     ("watch", "still s", "Film stood still, all three together, s", LEVEL),
+    ("watch-512", "jump s", "One jump, while 64 Mbit/s come in, pieces of 512 KiB, s", HALF),
+    ("watch-512", "second jump s", "The second of two jumps in a row, while 64 Mbit/s come in, pieces of 512 KiB, s", HALF),
+    ("watch-512", "still at the start s", "Film stood still in its first 45 s, pieces of 512 KiB, s", LEVEL),
+    ("watch-512", "still after a jump s", "Film stood still in 15 s after one jump, pieces of 512 KiB, s", LEVEL),
+    ("watch-512", "still after two jumps s", "Film stood still in 15 s after two jumps in a row, pieces of 512 KiB, s", LEVEL),
+    ("watch-512", "still s", "Film stood still, all three together, pieces of 512 KiB, s", LEVEL),
     ("full-tcp-1", "MiB/s", "4 GiB from 1 peer over TCP, MiB/s", LEVEL),
     ("full-tcp-5", "MiB/s", "4 GiB from 5 peers over TCP, MiB/s", LEVEL),
     ("full-tcp-50", "MiB/s", "4 GiB from 50 peers over TCP, MiB/s", LEVEL),
@@ -413,7 +419,7 @@ def play(bench, way):
         bench.turns(f"play-{way}", once)
 
 
-def watch(bench):
+def watch(bench, part, piece):
     """A film of 40 Mbit/s read at its own pace, while 5 peers send 64 Mbit/s together."""
     pace = 5_000_000
 
@@ -448,9 +454,9 @@ def watch(bench):
             return r
 
     size = 2 * GIB
-    [torrent] = make([FILM], size, 2 * MIB)
+    [torrent] = make([FILM], size, piece)
     with Seeds([torrent], "mixed", 5, 8_000_000 // 5) as seeds:
-        bench.turns("watch", once)
+        bench.turns(part, once)
 
 
 def full(bench, way, count, size=4 * GIB, folder=RAM, part=None):
@@ -588,7 +594,8 @@ PARTS = {
     "play-mixed": lambda b: play(b, "mixed"),
     "play-both": lambda b: play(b, "both"),
     "play-tcp": lambda b: play(b, "tcp"),
-    "watch": watch,
+    "watch": lambda b: watch(b, "watch", 2 * MIB),
+    "watch-512": lambda b: watch(b, "watch-512", MIB // 2),
     "slow-5": lambda b: slow(b, 5),
     "slow-50": lambda b: slow(b, 50),
     "twenty": twenty,
