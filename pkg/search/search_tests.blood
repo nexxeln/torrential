@@ -441,3 +441,245 @@ test "the academic catalog survives a restart" {
         assert down.hits("/academictorrents/") == 0
     }
 }
+
+/// Keeps what a search tells of itself.
+layer Noted(seen: std.sync.Shared<std.sync.Mutex<Vec<Progress>>>): Watch {
+    fn rank_for(asked: core.Profile) -> core.Profile { asked.clone() }
+    fn progress(p: Progress) { std.sync.Shared.with_mutex(seen, |mut all: Vec<Progress>| { all.push(p.clone()) }) }
+}
+
+/// What `search` answers while `site` serves, and what it tells before that.
+fn Site.watched(s: Site, search: Search, q: core.SearchQuery) -> (Result<core.SearchResult, core.Error>, Vec<Progress>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let seen = std.sync.Shared.new_mutex<Vec<Progress>>([])
+    let out: Result<core.SearchResult, core.Error> = .Err(core.Error.internal(""))
+    s.stopped.store(false, .SeqCst)
+    provide { Web.Live(tls.TrustStore.new(), fetch.Proxies.none()), Noted(seen) } {
+        scope {
+            let serving = fork { s.serve() }
+            out = try { search.search(q)? }
+            s.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+    let told: Vec<Progress> = std.sync.Shared.with_mutex(seen, |mut all: Vec<Progress>| { all.clone() })
+    std.sync.Shared.release_mutex(move seen)
+    (out, told)
+}
+
+test "progress shows each answer and the final ranking is unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = Site.open([
+            at_path("/knaben/", file("knaben/v2-search-ubuntu.json")?), at_path("/apibay/", after(300, file("apibay/q.php-ubuntu.json")?)),
+            at_path("/nyaa/", after(600, status(404))),
+        ])?
+        defer site.close()
+        let sources: Vec<str> = ["knaben", "apibay", "nyaa"]
+        let q = asking("ubuntu", sources)
+        q.limit = 200
+        let streamed = Search.new(site.config(sources), ResultCache.new())?
+        defer shut(move streamed)
+        let plain = Search.new(site.config(sources), ResultCache.new())?
+        defer shut(move plain)
+
+        let (got, updates) = site.watched(streamed, q)
+        let last = got?
+        let whole = site.search(plain, q)?
+
+        assert updates.len() == 2
+        assert outcomes(updates[0].result) == [("knaben", .Ok { results: 98 })]
+        assert updates[0].result.total == 97 && updates[0].pending == ["apibay", "nyaa"]
+        assert outcomes(updates[1].result) == [("knaben", .Ok { results: 98 }), ("apibay", .Ok { results: 100 })]
+        assert updates[1].result.total == 158 && updates[1].pending == ["nyaa"]
+        assert outcomes(last)[2] == ("nyaa", .Http { status: 404 })
+        assert last.releases == whole.releases
+        assert last.releases == updates[1].result.releases
+    }
+}
+
+fn apibay_row(hash: str, name: str, seeders: u32, size: u64) -> str {
+    "{\"id\":\"1\",\"name\":\"$name\",\"info_hash\":\"${std.text.repeat(hash, 40)}\",\"leechers\":\"1\",\"seeders\":\"$seeders\",\"size\":\"$size\",\"num_files\":\"1\",\"username\":\"u\",\"added\":\"1600000000\",\"status\":\"member\",\"category\":\"207\",\"imdb\":\"\"}"
+}
+
+test "a title searches each of its queries, and reports each source that lists video once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bluray = apibay_row("a", "Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP", 40, 6_000_000_000)
+        let dated = "[$bluray,${apibay_row("b", "Night of the Living Dead (1990) 1080p BluRay", 90, 9_000_000_000)}]"
+        let yearless = "[$bluray,${apibay_row("c", "Night.of.the.Living.Dead.720p.WEB.x264", 12, 2_000_000_000)}]"
+        let with_year = "/apibay/q.php?q=night%20of%20the%20living%20dead%201968&"
+        let without = "/apibay/q.php?q=night%20of%20the%20living%20dead&"
+        let site = Site.open([
+            at_path(with_year, ok(std.bytes.of_str(dated))), at_path(without, after(300, ok(std.bytes.of_str(yearless)))),
+            at_path("/knaben/", status(404)), at_path("/ubuntu/", status(404)), at_path("/academictorrents/", status(404)),
+        ])?
+        defer site.close()
+        let sources: Vec<str> = ["knaben", "apibay", "ubuntu", "academictorrents"]
+        let q = asking("night of the living dead", sources)
+        q.wanted = .Some(core.Wanted { name: "Night of the Living Dead", year: .Some(1968), episode: .None, namesakes: .Leading, runtime_s: .Some(96 * 60), season_episodes: .None })
+        let search = Search.new(site.config(sources), ResultCache.new())?
+        defer shut(move search)
+
+        let (got, updates) = site.watched(search, q)
+        let result = got?
+
+        assert [(r.name.clone(), match r.span { .Some(s) => s.text(), .None => "" }) for r in result.releases]
+            == [("Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP", "film"), ("Night.of.the.Living.Dead.720p.WEB.x264", "film")]
+        assert outcomes(result) == [("knaben", .Http { status: 404 }), ("apibay", .Ok { results: 4 })]
+        assert updates[updates.len() - 1].pending == ["apibay"]
+        assert site.hits(with_year) == 1
+        assert site.hits(without) == 1
+        assert site.hits("/knaben/") == 2
+        // They hold no films.
+        assert (site.hits("/ubuntu/"), site.hits("/academictorrents/")) == (0, 0)
+    }
+}
+
+test "a disabled source is neither searched nor nameable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = Site.open([at_path("/apibay/", file("apibay/q.php-ubuntu.json")?)])?
+        defer site.close()
+        let config = SearchConfig { disabled: ["knaben", "nyaa"], ..site.config(["apibay"]) }
+        let search = Search.new(config, ResultCache.new())?
+        defer shut(move search)
+
+        let named = trouble(site.search(search, asking("ubuntu", ["apibay", "knaben"])))
+        let unknown: Result<(), core.Error> = try { shut(Search.new(SearchConfig { disabled: ["1337x"], ..config }, ResultCache.new())?) }
+
+        assert [s.name.clone() for s in search.sources()] == ["archlinux", "ubuntu", "debian", "archive.org", "academictorrents", "apibay"]
+        assert named.code == core.ErrorCode.Usage && named.message == "source \"knaben\" is disabled"
+        assert site.hits("/apibay/") == 0
+        assert unknown is .Err(e) && e.message == "sources.disabled lists an unknown source \"1337x\""
+    }
+}
+
+/// What `search` answers for the `.torrent` at each of `urls`, while `site` serves.
+fn Site.torrents(s: Site, search: Search, urls: Vec<str>) -> Vec<Result<Vec<u8>, core.Error>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let out: Vec<Result<Vec<u8>, core.Error>> = []
+    s.stopped.store(false, .SeqCst)
+    provide { Web.Live(tls.TrustStore.new(), fetch.Proxies.none()) } {
+        scope {
+            let serving = fork { s.serve() }
+            for url in urls { out.push(try { search.fetch_torrent(url)? }) }
+            s.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+    out
+}
+
+test "a torrent fetch failure never quotes the link" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let huge = Canned { status: 200, body: std.bytes.of_str(std.text.repeat("d", 17 << 20)), sized: false }
+        let site = Site.open([at_path("/dl/ok", file(IMAGE_FILE)?), at_path("/dl/huge", huge)])?
+        defer site.close()
+        let search = Search.new(SearchConfig {}, ResultCache.new())?
+        defer shut(move search)
+        let key = "?jackett_apikey=k3y"
+        let got = site.torrents(search, ["${site.base()}/dl/ok$key", "${site.base()}/dl/gone$key", "${site.base()}/dl/huge$key", "http://127.0.0.1:9/dl?apikey=k3y", "ftp://k3y/"])
+
+        assert got[0].clone()? == std.slice.to_vec(fixture(IMAGE_FILE)?.view_of())
+        assert got[1] is .Err(missing) && missing.code == core.ErrorCode.FetchFailed && missing.message == "could not fetch the .torrent file: HTTP 404"
+        assert got[2] is .Err(huge) && huge.message == "could not fetch the .torrent file: larger than 16 MiB"
+        assert got[3] is .Err(refused) && refused.message.starts_with("could not fetch the .torrent file: ")
+        assert got[4] is .Err(other) && other.message == "a .torrent URL must start with http:// or https://"
+        for i in 1..5u64 { if got[i] is .Err(e) { assert !std.json.encode(e).contains("k3y") } }
+    }
+}
+
+test "restored results resolve without replacing fresh links" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = Site.open([at_path("/torznab/api", file("torznab/jackett-ubuntu.xml")?)])?
+        defer site.close()
+        let search = Search.new(indexer(site, "jackett", .Some("k3y")), ResultCache.new())?
+        defer shut(move search)
+        let locator = locator_in(site.search(search, asking("ubuntu", ["jackett"]))?)?
+        let older = core.Release { id: .Torrent(core.TorrentId.parse("9b521219bc48550140a666f74a29048ed78e933b")?), name: "archlinux-2026.10.01-x86_64.iso", ..locator.clone() }
+
+        search.cache.restore([Remembered { release: locator.clone(), saved: .None }, Remembered { release: older, saved: .None }])
+
+        assert search.cache.find(core.HexPrefix.parse(locator.id.text())?)[0].torrent_url == .Some(PRIVATE_LINK)
+        assert [r.name.clone() for r in search.cache.find(core.HexPrefix.parse("9b5212")?)] == ["archlinux-2026.10.01-x86_64.iso"]
+    }
+}
+
+/// The link the next engine downloads `locator` from, when it was saved as `saved`.
+fn next_link(config: SearchConfig, locator: core.Release, saved: Option<SavedLink>) -> Option<str> needs { std.sys.Fs } fails { core.Error } {
+    let cache = ResultCache.new()
+    cache.restore([Remembered { release: locator.clone(), saved: saved.clone() }])
+    let search = Search.new(config, move cache)?
+    defer shut(move search)
+    let found = search.cache.find(core.HexPrefix.parse(locator.id.text())?)
+    search.torrent_url(found[0])?
+}
+
+test "a private link is saved without its key and takes the current one back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = Site.open([at_path("/torznab/api", file("torznab/jackett-ubuntu.xml")?)])?
+        defer site.close()
+        let search = Search.new(indexer(site, "jackett", .Some("k3y")), ResultCache.new())?
+        defer shut(move search)
+        // What an engine writes down is the release as it is shown, which carries no private link.
+        let locator = locator_in(site.search(search, asking("ubuntu", ["jackett"]))?)?
+        let saved = search.cache.saved_link(locator.id)
+
+        let rotated = next_link(indexer(site, "jackett", .Some("n3w")), locator, saved)?
+        let keyless: Result<Option<str>, core.Error> = try { next_link(indexer(site, "jackett", .None), locator, saved)? }
+        let gone: Result<Option<str>, core.Error> = try { next_link(SearchConfig {}, locator, saved)? }
+
+        assert saved == .Some(SavedLink { source: "jackett", url: "http://127.0.0.1:9117/dl/privatehd/?path=def&file=ubuntu", key_params: ["jackett_apikey"] })
+        assert rotated == .Some("http://127.0.0.1:9117/dl/privatehd/?path=def&file=ubuntu&jackett_apikey=n3w")
+        assert keyless is .Err(a) && a.message == "this result's .torrent link needs an API key for the jackett indexer, which has none"
+        assert gone is .Err(b) && b.message == "this result's .torrent link needs an API key for the jackett indexer, which is not configured"
+    }
+}
+
+test "rejects unknown sources and queries without words" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = Site.open([])?
+        defer site.close()
+        let search = Search.new(SearchConfig {}, ResultCache.new())?
+        defer shut(move search)
+        let got = site.searches(search, [asking("ubuntu", ["1337x"]), core.SearchQuery.new(" -- ")])
+        let unknown = trouble(got[0])
+        let empty = trouble(got[1])
+        assert unknown.code == core.ErrorCode.Usage && unknown.message == "unknown source \"1337x\""
+        assert unknown.hint == .Some("available sources: archlinux, ubuntu, debian, archive.org, academictorrents, knaben, apibay, nyaa")
+        assert empty.code == core.ErrorCode.Usage && empty.message == "a search needs at least one word"
+    }
+}
+
+test "answers expire after five minutes" {
+    let cache = ResultCache.new()
+    defer ResultCache.close(move cache)
+    let key = AnswerKey { source: "knaben", scope: "https://api.knaben.org/", text: "ubuntu", adult: false, title: false }
+    cache.store(key, [row(h(0xab), "Ubuntu 24.04")], 1000)
+    let hit = cache.answer(key, 1000 + 299 * SECOND)
+    assert hit is .Some(rows) && rows[0].name == "Ubuntu 24.04"
+    assert cache.answer(key, 1000 + 301 * SECOND) is .None
+    assert cache.answer(AnswerKey { adult: true, ..key }, 1000) is .None
+}
+
+test "a full cache drops what is old, or else the oldest, and forgets the first releases" {
+    let cache = ResultCache.new()
+    defer ResultCache.close(move cache)
+    let key = AnswerKey { source: "s", scope: "", text: "", adult: false, title: false }
+    for i in 0..MAX_ANSWERS + 3 { cache.store(AnswerKey { text: "$i", ..key.clone() }, [], i) }
+    assert cache.answer(AnswerKey { text: "2", ..key.clone() }, 1000) is .None
+    assert cache.answer(AnswerKey { text: "3", ..key.clone() }, 1000) is .Some(_)
+    cache.store(AnswerKey { text: "late", ..key.clone() }, [], TTL * 2)
+    assert cache.answer(AnswerKey { text: "late", ..key.clone() }, TTL * 2) is .Some(_)
+    assert cache.state.with({ mut s => s.answers.len() }) == 1
+
+    let all: Vec<Remembered> = []
+    for i in 0..MAX_RECENT + 2 {
+        let bytes = [0u8; 20]
+        bytes[0] = (i >> 8).to_u8()
+        bytes[1] = (i & 0xFF).to_u8()
+        all.push(Remembered { release: core.Release { id: .Torrent(core.TorrentId { bytes }), name: "$i" }, saved: .None })
+    }
+    cache.remember(all)
+    assert cache.state.with({ mut s => s.recent.len() }) == MAX_RECENT
+    assert cache.find(core.HexPrefix.parse("0001")?).is_empty()
+    assert [r.name.clone() for r in cache.find(core.HexPrefix.parse("0002")?)] == ["2"]
+}
