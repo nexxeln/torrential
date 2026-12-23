@@ -109,13 +109,14 @@ fn Doors.move_to(mut d: Doors, reach: daemon.devices.Reach, port: u16, devices: 
             d.v4.push_linear(move l)
         }
         .Err(e) => {
-            // The engine tries the home network again every few seconds, so each new reason is logged once.
-            if reach == .Loopback || devices.refused(.Some(daemon.devices.cannot(e))) {
-                daemon.log.say("cannot listen on ${if reach == .Network { "every address" } else { "127.0.0.1" }} on port $port: ${daemon.files.why(e)}")
-            }
+            // Before `devices` says why, so whoever reads that finds 127.0.0.1 answering.
             if reach == .Network {
                 let instead: Option<Listener> = try listener(.Loopback, port)
                 match move instead { .Some(l) => d.v4.push_linear(move l), .None => {} }
+            }
+            // The engine tries the home network again every few seconds, so each new reason is logged once.
+            if reach == .Loopback || devices.refused(.Some(daemon.devices.cannot(e))) {
+                daemon.log.say("cannot listen on ${if reach == .Network { "every address" } else { "127.0.0.1" }} on port $port: ${daemon.files.why(e)}")
             }
         }
     }
@@ -199,7 +200,7 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
             if rung != checked { checked = rung; rows.sweep(mut doors.poll, ctx) }
             let (want, changes) = ctx.devices.reach()
             if changes != seen { seen = changes; retry = 0 }
-            if doors.reach() != want && std.sys.Clock.now() >= retry {
+            if (doors.reach() != want || doors.is_shut()) && std.sys.Clock.now() >= retry {
                 let listens = doors.move_to(want, ctx.http_port, ctx.devices)
                 retry = std.sys.Clock.now() + if listens { RETRY } else { daemon.SECOND }
             }
