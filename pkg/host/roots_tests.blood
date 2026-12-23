@@ -65,3 +65,27 @@ test "the certificates of a file and of folders count together, each once" {
         assert (Places { file: .Some("$root/none"), folders: [] }).certificates().is_empty()
     }
 }
+
+/// A machine that trusts the certificates 7 and 8, the latter by a PEM text when `pem` says so.
+layer Machine(pem: bool): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if pem { .Pem { bytes: std.bytes.Bytes.from_vec(as_bytes("${block(7)}${block(8)}")) } } else { .Der { certs: [[7, 1, 2], [8, 1, 2]], ca_only: true, denied: [[9, 1, 2]] } }
+    }
+}
+
+test "trackers are checked against the named certificates and always the machine's" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("trackers")?
+        defer dir.close()?
+        let file = "${dir.path()}/bundle"
+        std.sys.Fs.write(file, as_bytes(block(3)))?
+        provide { Machine(true) } {
+            provide { TrackerRoots(.Some(file.clone()), .None) } { assert std.sys.TlsRoots.system_roots()? == std.sys.RootSource.Der { certs: [[3, 1, 2], [7, 1, 2], [8, 1, 2]] } }
+            provide { TrackerRoots(.Some("$file.gone"), .None) } { assert std.sys.TlsRoots.system_roots()? == std.sys.RootSource.Der { certs: [[7, 1, 2], [8, 1, 2]] } }
+            provide { TrackerRoots(.None, .None) } { assert std.sys.TlsRoots.system_roots()? is .Pem { .. } }
+        }
+        provide { Machine(false) } {
+            provide { TrackerRoots(.Some(file.clone()), .None) } { assert std.sys.TlsRoots.system_roots()? == std.sys.RootSource.Der { certs: [[3, 1, 2], [7, 1, 2], [8, 1, 2]], ca_only: true, denied: [[9, 1, 2]] } }
+        }
+    }
+}

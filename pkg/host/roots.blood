@@ -135,6 +135,34 @@ fn unpacked(text: [u8]) -> Option<Vec<u8>> {
 /// Whether 0.8.1 reads the certificates itself. On macOS and Windows it leaves them, and the two variables, to the system.
 pub fn reads_roots() -> bool { !(std.os.target() is .MacOs | .Windows) }
 
+/// What HTTPS trackers and web seeds are checked against: the certificates `file` and `folders` name, and beside them always those
+/// this machine trusts. libtorrent in 0.8.1 reads `SSL_CERT_FILE` and `SSL_CERT_DIR` that way, on every system.
+pub layer TrackerRoots(file: Option<str>, folders: Option<str>): std.sys.TlsRoots needs { std.sys.Fs, std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let named = match Places.named(file, folders) { .Some(p) => p.certificates(), .None => return std.sys.TlsRoots.system_roots()? }
+        let machine: Result<std.sys.RootSource, std.sys.IoError> = try std.sys.TlsRoots.system_roots()
+        match machine {
+            .Ok(all) => beside(named, all),
+            .Err(e) => if named.is_empty() { fail e } else { .Der { certs: named } },
+        }
+    }
+}
+
+/// `named` and those of `machine`.
+fn beside(named: Vec<Vec<u8>>, machine: std.sys.RootSource) -> std.sys.RootSource {
+    let certs = named.clone()
+    match machine {
+        .Pem { bytes } => {
+            let _ = any_in(std.slice.to_vec(bytes.view_of()), { der => certs.push(der.clone()); false })
+            .Der { certs }
+        },
+        .Der { certs: more, ca_only, denied } => {
+            for der in more { certs.push(der.clone()) }
+            .Der { certs, ca_only, denied: denied.clone() }
+        },
+    }
+}
+
 /// The certificates this machine trusts, or those `file` and `folders` name, which are `SSL_CERT_FILE` and `SSL_CERT_DIR`.
 pub layer Roots(file: Option<str>, folders: Option<str>): std.sys.TlsRoots needs { std.sys.Fs, std.sys.TlsRoots } {
     fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
