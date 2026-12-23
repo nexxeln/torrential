@@ -10,6 +10,14 @@ test "widths follow the terminal, not the number of characters" {
     assert cluster_width("ｶﾞ") == 2
 }
 
+test "a box drawing takes one cell, as the table says" {
+    for c in 0x2500..0x2580u32 {
+        let symbol = ""
+        std.text.push_scalar(mut symbol, c)
+        assert cluster_width(symbol) == 1 && width(symbol) == 1
+    }
+}
+
 test "what is drawn as one stays together" {
     assert clusters("ae\u{301}👨\u{200d}👩🇯🇵🇫🇷\r\nक्ष") == ["a", "e\u{301}", "👨\u{200d}👩", "🇯🇵", "🇫🇷", "\r\n", "क्ष"]
 }

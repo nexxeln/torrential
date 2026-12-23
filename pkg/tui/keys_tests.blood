@@ -11,9 +11,7 @@ fn loading(state: State, short: str) -> bool {
 
 /// The row of the screen that the cursor is on.
 fn screen_row(state: State) -> i32 {
-    let placed = tui.layout.blocks(state, tui.layout.list_height(state))
-    let .Some(item) = state.cursor else { return -1 }
-    match tui.layout.span(placed, item) { .Some(at) => at.0.to_i32() - state.scroll.to_i32(), .None => -1 }
+    match tui.layout.measure(state, tui.layout.list_height(state), state.cursor).item { .Some(at) => at.0.to_i32() - state.scroll.to_i32(), .None => -1 }
 }
 
 /// The groups of downloads that show as one row each.

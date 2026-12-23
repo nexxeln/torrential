@@ -63,49 +63,88 @@ pub fn expanded(s: tui.State, item: tui.Item) -> bool {
     s.cursor == Option.Some(item) && !s.collapsed && s.focus != .Query && s.ranking.is_none()
 }
 
-fn push(mut out: Vec<Placed>, move block: Block, height: u16) {
-    let top = total(out)
-    out.push(Placed { block: move block, top, height })
+/// The rows of the downloads page, top to bottom.
+pub struct Sheet {
+    /// Every row, where they are asked for.
+    pub placed: Vec<Placed> = []
+    pub total: u16 = 0
+    /// The top row and the height of the item looked for, with its detail.
+    pub item: Option<(u16, u16)> = .None
+    /// The same of the ranking panel.
+    pub ranking: Option<(u16, u16)> = .None
+    listed: bool
 }
 
-/// Every row of the downloads page, top to bottom, in a list `viewport` rows high.
+/// Adds a row. `here` is whether it is the item looked for.
+fn Sheet.push(mut p: Sheet, move block: Block, height: u16, here: bool) {
+    let top = p.total
+    p.total += height
+    if here { p.item = .Some((top, height)) }
+    if p.listed { p.placed.push(Placed { block: move block, top, height }) }
+}
+
+/// Adds the detail of the row before it.
+fn Sheet.push_detail(mut p: Sheet, move block: Block, height: u16, here: bool) {
+    let top = p.total
+    p.push(move block, height, false)
+    if here { if p.item is .Some(at) { p.item = .Some((at.0, top + height - at.0)) } }
+}
+
+/// Every row of the downloads page, in a list `viewport` rows high.
 pub fn blocks(s: tui.State, viewport: u16) -> Vec<Placed> {
-    let out: Vec<Placed> = []
+    let Sheet { placed, .. } = sheet(s, viewport, .None, true)
+    placed
+}
+
+/// Where `of` is on the page, without a list of its rows.
+pub fn measure(s: tui.State, viewport: u16, of: Option<tui.Item>) -> Sheet { sheet(s, viewport, of, false) }
+
+fn sheet(s: tui.State, viewport: u16, of: Option<tui.Item>, listed: bool) -> Sheet {
+    let p = Sheet { listed }
+    // By their place, which is quicker to compare than their IDs.
+    let wanted: Option<u64> = if of is .Some(.Download(id)) { s.job(id) } else { .None }
+    let opened: Option<u64> = if s.cursor is .Some(.Download(id)) { if expanded(s, .Download(id)) { s.job(id) } else { .None } } else { .None }
+    let asked: Option<u64> = if s.confirm is .Some(id) { s.job(id) } else { .None }
     if !s.downloads.is_empty() {
         let labels = narrow(s)
         let last = ""
         for i in s.download_rows() {
             let id = s.downloads[i].id
-            let word = tui.label(s.downloads[i].status)
-            if labels && last != word { push(mut out, .Label(word.clone()), 1) }
-            last = word
-            push(mut out, .Download(id), 1)
-            if expanded(s, .Download(id)) || s.confirm == Option.Some(id) {
-                push(mut out, .DownloadDetail(id), download_detail_height(s, s.downloads[i], viewport))
+            if labels {
+                let word = tui.label(s.downloads[i].status)
+                if last != word { p.push(.Label(word.clone()), 1, false) }
+                last = word
+            }
+            let at = Option.Some(i)
+            p.push(.Download(id), 1, wanted == at)
+            if opened == at || asked == at {
+                p.push_detail(.DownloadDetail(id), download_detail_height(s, s.downloads[i], viewport), wanted == at)
             }
         }
         if !s.in_downloads() {
             for fold in ["paused", "done"] {
-                if s.downloads.find_index({ j => tui.label(j.status) == fold }).is_some() { push(mut out, .Folded(fold.clone()), 1) }
+                if s.downloads.find_index({ j => tui.label(j.status) == fold }).is_some() { p.push(.Folded(fold.clone()), 1, false) }
             }
         }
-        push(mut out, .Gap, 1)
+        p.push(.Gap, 1, false)
     }
     if s.ranking.is_some() {
-        push(mut out, .Ranking, 1 + tui.ROWS.len().to_u16())
-        push(mut out, .Gap, 1)
+        p.ranking = .Some((p.total, 1 + tui.ROWS.len().to_u16()))
+        p.push(.Ranking, 1 + tui.ROWS.len().to_u16(), false)
+        p.push(.Gap, 1, false)
     }
     let results = s.result_ids()
     if results.is_empty() {
-        if empty_message(s) { push(mut out, .Empty, 2) }
-        return out
+        if empty_message(s) { p.push(.Empty, 2, false) }
+        return p
     }
-    push(mut out, .Heads, 1)
+    p.push(.Heads, 1, false)
     for id in results {
-        push(mut out, .Result(id), 1)
-        if expanded(s, .Result(id)) { push(mut out, .ResultDetail(id), result_detail_height(s, id, viewport)) }
+        let here = of == Option.Some(tui.Item.Result(id))
+        p.push(.Result(id), 1, here)
+        if expanded(s, .Result(id)) { p.push_detail(.ResultDetail(id), result_detail_height(s, id, viewport), here) }
     }
-    out
+    p
 }
 
 /// Whether a list without results says why.
@@ -149,20 +188,6 @@ fn result_detail_height(s: tui.State, id: core.ReleaseId, viewport: u16) -> u16 
         if files is .Ready(tree) { return tree_rows(tree.visible().len(), viewport).to_u16() + 2 }
     }
     2
-}
-
-/// The top row and the height of an item with its detail.
-pub fn span(placed: Vec<Placed>, item: tui.Item) -> Option<(u16, u16)> {
-    let row: Block = match item { .Download(id) => .Download(id), .Result(id) => .Result(id) }
-    let at = match placed.find_index({ b => b.block == row }) { .Some(at) => at, .None => return .None }
-    let height = placed[at].height
-    if at + 1 < placed.len() && placed[at + 1].block is .DownloadDetail(_) | .ResultDetail(_) { height += placed[at + 1].height }
-    .Some((placed[at].top, height))
-}
-
-pub fn ranking_span(placed: Vec<Placed>) -> Option<(u16, u16)> {
-    for b in placed { if b.block is .Ranking { return .Some((b.top, b.height)) } }
-    .None
 }
 
 pub fn total(placed: Vec<Placed>) -> u16 { if placed.is_empty() { 0 } else { placed[placed.len() - 1].top + placed[placed.len() - 1].height } }

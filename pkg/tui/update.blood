@@ -128,7 +128,7 @@ fn State.prefetch_due(mut s: State) -> Vec<Effect> {
 fn State.anchor(s: State) -> Option<(Item, i32)> {
     if s.ranking.is_some() { return .None }
     let .Some(item) = s.cursor else { return .None }
-    match tui.layout.span(tui.layout.blocks(s, tui.layout.list_height(s)), item) {
+    match tui.layout.measure(s, tui.layout.list_height(s), .Some(item)).item {
         .Some(at) => .Some((item, at.0.to_i32() - s.scroll.to_i32())),
         .None => .None,
     }
@@ -146,14 +146,12 @@ fn State.settle(mut s: State, before: Option<(Item, i32)>) {
             }
         }
     }
-    let placed = tui.layout.blocks(s, viewport)
+    let page = tui.layout.measure(s, viewport, s.cursor)
     let scroll = s.scroll.to_i32()
-    let lines: Option<(u16, u16)> = match s.cursor { .Some(item) => tui.layout.span(placed, item), .None => .None }
     if before is .Some(b) {
-        if lines is .Some(l) && s.cursor == Option.Some(b.0) { scroll = l.0.to_i32() - b.1 }
+        if page.item is .Some(l) && s.cursor == Option.Some(b.0) { scroll = l.0.to_i32() - b.1 }
     }
-    if s.ranking.is_some() { lines = tui.layout.ranking_span(placed) }
-    s.scroll = tui.layout.settle(tui.layout.total(placed), lines, scroll, viewport)
+    s.scroll = tui.layout.settle(page.total, if s.ranking.is_some() { page.ranking } else { page.item }, scroll, viewport)
 }
 
 fn State.key(mut s: State, key: Key) -> Vec<Effect> {
@@ -416,12 +414,16 @@ fn State.move_cursor(mut s: State, m: Move) -> Vec<Effect> {
 fn State.page_from(s: State, items: Vec<Item>, at: u64, down: bool) -> u64 {
     let viewport = tui.layout.list_height(s)
     let placed = tui.layout.blocks(s, viewport)
-    let from = match tui.layout.span(placed, items[at]) { .Some(l) => l.0.to_i32(), .None => return at }
+    let from = match tui.layout.measure(s, viewport, .Some(items[at])).item { .Some(l) => l.0.to_i32(), .None => return at }
     let page = std.num.max(viewport.to_i32() - 2, 1)
     let target = if down { from + page } else { from - page }
     let found: u64 = if down { at } else { 0 }
-    for i in 0..items.len() {
-        let top = match tui.layout.span(placed, items[i]) { .Some(l) => l.0.to_i32(), .None => continue }
+    // The rows have the items in their order, and leave out those that are folded away.
+    let i: u64 = 0
+    for b in placed {
+        let item: Item = match b.block { .Download(id) => .Download(id), .Result(id) => .Result(id), _ => continue }
+        while items[i] != item { i += 1 }
+        let top = b.top.to_i32()
         if down && top <= target { found = i }
         if !down && top >= target {
             found = i
@@ -610,7 +612,7 @@ fn State.watch(mut s: State, move event: core.Event) -> Vec<Effect> {
         .Snapshot { jobs } => {
             let back = !(s.engine is .Ready)
             s.engine = .Ready
-            for job in jobs { s.note_arrival(job) }
+            s.note_arrivals(jobs)
             s.downloads = move jobs
             s.resort()
             for id in s.pending.keys() { if s.job(id).is_none() { s.pending.remove(id) } }

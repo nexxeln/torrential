@@ -63,11 +63,13 @@ pub fn Buffer.write(mut b: Buffer, x: u16, y: u16, text: str, max: u64, style: S
     let at = y.to_u64() * b.width.to_u64() + x.to_u64()
     let from: u64 = 0
     while from < text.len() {
-        let end = next_cluster(text, from)
+        // Most text is ASCII, where each character is a cluster and takes a cell.
+        let plain = printable(text.byte(from)) && (from + 1 == text.len() || text.byte(from + 1) < 0x80)
+        let end = if plain { from + 1 } else { next_cluster(text, from) }
         let symbol: view str = text[from..end]
         from = end
-        if holds_control(symbol) { continue }
-        let cells = cluster_width(symbol)
+        if !plain && holds_control(symbol) { continue }
+        let cells = if plain { 1 } else { cluster_width(symbol) }
         if cells == 0 { continue }
         if cells > room { break }
         room -= cells
@@ -78,6 +80,8 @@ pub fn Buffer.write(mut b: Buffer, x: u16, y: u16, text: str, max: u64, style: S
         at += cells
     }
 }
+
+fn printable(b: u8) -> bool { b >= 0x20 && b < 0x7f }
 
 fn holds_control(s: str) -> bool {
     for c in s.chars() { if core.text.is_control(c) { return true } }

@@ -140,87 +140,96 @@ fn search_status(s: tui.State, short: bool) -> Vec<(str, tui.draw.Style)> {
     }
 }
 
-/// The word of the group each row is in, for the margin when the group's first row is scrolled away.
-fn name_rows(mut group: Vec<str>, p: tui.layout.Placed, word: str) {
-    for row in p.top..p.top + p.height { group[row.to_u64()] = word.clone() }
+/// The word of the group `block` is in, for the margin. `last` is that of the block before it, and `i` is where the
+/// block's download is.
+fn group_word(s: tui.State, block: tui.layout.Block, last: str, i: u64) -> str {
+    match block {
+        .Label(word) | .Folded(word) => word.clone(),
+        .Download(id) => if s.confirm == Option.Some(id) { "remove?" } else { tui.label(s.downloads[i].status) },
+        .DownloadDetail(id) => if tui.layout.in_files(s, id) { "files" } else { last.clone() },
+        .ResultDetail(_) => if s.focus == .Files { "files" } else { last.clone() },
+        .Gap => "",
+        .Ranking => "ranking",
+        .Heads => "results",
+        .Result(_) | .Empty => last.clone(),
+    }
 }
 
-/// The downloads page. It is drawn whole on a sheet, and the part that shows is copied.
+/// The downloads page. The blocks that show, even in part, are drawn whole on a sheet, and the rows that show move to
+/// the screen.
 fn list(mut buf: tui.draw.Buffer, s: tui.State, screen: tui.layout.Screen) {
     let at = screen.at
     let area = screen.list
     let placed = tui.layout.blocks(s, area.height)
     let content = tui.layout.total(placed)
-    let total = std.num.max(content, area.height)
-    let sheet = paper(area.width, total)
-    rule(mut sheet, at, 0, total)
-    let group: Vec<str> = std.Vec.filled(total.to_u64(), "")
+    let scroll = std.num.min(s.scroll, tui.layout.less(content, area.height))
+    let end = scroll + area.height
+    // The sheet holds the rows of the page from `top` to `bottom`.
+    let (top, bottom) = (scroll, end)
+    for p in placed {
+        if p.top >= end || p.top + p.height <= scroll { continue }
+        top = std.num.min(top, p.top)
+        bottom = std.num.max(bottom, p.top + p.height)
+    }
+    let sheet = paper(area.width, bottom - top)
+    rule(mut sheet, at, 0, bottom - top)
+    // The group of the first row that shows, for the margin when the group's own first row does not show.
+    let above = ""
     let last = ""
-    let right = screen.right
+    // Where the download of the block is. The blocks have the downloads in their order.
+    let i: u64 = 0
     let grid = Grid.of(screen)
     let columns = Columns.of(screen, any_quality(s))
     for p in placed {
-        let y = p.top
-        match p.block {
-            .Label(word) => {
-                let color = if word == "error" { tui.theme.ERROR } else { tui.theme.PENCIL }
-                put(mut sheet, at.content, y, right - at.content, word, fg(color))
-                last = word.clone()
-            }
-            .Download(id) => {
-                let i = match s.job(id) { .Some(i) => i, .None => continue }
-                let word = if s.confirm == Option.Some(id) { "remove?" } else { tui.label(s.downloads[i].status) }
-                if last != word {
-                    let color = if word == "remove?" || word == "error" { tui.theme.ERROR } else { tui.theme.PENCIL }
-                    margin(mut sheet, at, y, word, fg(color))
-                }
-                last = word
-                download_row(mut sheet, s, s.downloads[i], grid, y)
-            }
-            .DownloadDetail(id) => {
-                if tui.layout.in_files(s, id) { last = "files" }
-                if s.job(id) is .Some(i) { download_detail(mut sheet, s, s.downloads[i], grid, y, area.height) }
-            }
-            .Folded(word) => {
-                last = word.clone()
-                let n: u64 = 0
-                for j in s.downloads { if tui.label(j.status) == word { n += 1 } }
-                let counted = core.units.count(n, "download")
-                margin(mut sheet, at, y, word, fg(tui.theme.PENCIL))
-                put(mut sheet, at.content, y, right - at.content, if at.narrow() { "$word · $counted" } else { counted }, fg(tui.theme.PENCIL))
-            }
-            .Gap => last = "",
-            .Ranking => {
-                last = "ranking"
-                if s.ranking is .Some(ranking) { ranking_rows(mut sheet, s, ranking, screen, y) }
-            }
-            .Heads => {
-                last = "results"
-                heads(mut sheet, s, columns, y)
-            }
-            .Result(id) => if s.release(id) is .Some(release) { result_row(mut sheet, s, release, columns, y) },
-            .ResultDetail(id) => {
-                if s.focus == .Files { last = "files" }
-                result_detail(mut sheet, s, id, columns, y, p.height)
-            }
-            .Empty => empty(mut sheet, s, screen, y),
-        }
-        name_rows(mut group, p, last)
+        if p.top >= end { break }
+        if p.block is .Download(id) { while s.downloads[i].id != id { i += 1 } }
+        let before = last
+        last = group_word(s, p.block, before, i)
+        if p.top + p.height <= scroll { continue }
+        if p.top <= scroll { above = last.clone() }
+        draw_block(mut sheet, s, p, screen, grid, columns, p.top - top, if before == last { "" } else { last }, i)
     }
-    let scroll = std.num.min(s.scroll, total - area.height)
     for row in 0..area.height {
         for x in 0..area.width {
-            let from = sheet.at(x, scroll + row)
+            let from = sheet.at(x, scroll - top + row)
             let to = buf.at(x, area.y + row)
-            buf.cells[to] = sheet.cells[from].clone()
+            std.mem.swap(mut buf.cells[to], mut sheet.cells[from])
         }
     }
     if scroll > 0 {
-        let word: view str = group[scroll.to_u64()]
-        if !word.is_empty() && blank_margin(buf, at, area.y) { margin(mut buf, at, area.y, word, fg(tui.theme.PENCIL)) }
+        if !above.is_empty() && blank_margin(buf, at, area.y) { margin(mut buf, at, area.y, above, fg(tui.theme.PENCIL)) }
         arrow(mut buf, at, area.y, "↑")
     }
-    if scroll + area.height < content { arrow(mut buf, at, area.bottom() - 1, "↓") }
+    if end < content { arrow(mut buf, at, area.bottom() - 1, "↓") }
+}
+
+/// Draws the block `p` from row `y` on. `word` names its group where a new one starts, and `i` is where its download is.
+fn draw_block(
+    mut buf: tui.draw.Buffer, s: tui.State, p: tui.layout.Placed, screen: tui.layout.Screen, grid: Grid, columns: Columns, y: u16, word: str, i: u64,
+) {
+    let at = screen.at
+    let room = screen.right - at.content
+    match p.block {
+        .Label(word) => { let _ = put(mut buf, at.content, y, room, word, fg(if word == "error" { tui.theme.ERROR } else { tui.theme.PENCIL })) }
+        .Download(_) => {
+            if !word.is_empty() { margin(mut buf, at, y, word, fg(if word == "remove?" || word == "error" { tui.theme.ERROR } else { tui.theme.PENCIL })) }
+            download_row(mut buf, s, s.downloads[i], grid, y)
+        }
+        .DownloadDetail(_) => download_detail(mut buf, s, s.downloads[i], grid, y, screen.list.height),
+        .Folded(word) => {
+            let n: u64 = 0
+            for j in s.downloads { if tui.label(j.status) == word { n += 1 } }
+            let counted = core.units.count(n, "download")
+            margin(mut buf, at, y, word, fg(tui.theme.PENCIL))
+            let _ = put(mut buf, at.content, y, room, if at.narrow() { "$word · $counted" } else { counted }, fg(tui.theme.PENCIL))
+        }
+        .Gap => {}
+        .Ranking => if s.ranking is .Some(ranking) { ranking_rows(mut buf, s, ranking, screen, y) },
+        .Heads => heads(mut buf, s, columns, y),
+        .Result(id) => if s.release(id) is .Some(release) { result_row(mut buf, s, release, columns, y) },
+        .ResultDetail(id) => result_detail(mut buf, s, id, columns, y, p.height),
+        .Empty => empty(mut buf, s, screen, y),
+    }
 }
 
 fn blank_margin(buf: tui.draw.Buffer, at: tui.layout.Indent, y: u16) -> bool {

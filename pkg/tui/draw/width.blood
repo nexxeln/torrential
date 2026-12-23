@@ -204,13 +204,16 @@ pub fn width(s: str) -> u64 {
 }
 
 /// The cells one character takes on its own.
-pub fn char_width(c: u32) -> u64 { step(c, DEFAULT).0.to_u64() }
+pub fn char_width(c: u32) -> u64 { if c <= 0xa0 { 1 } else { step(c, DEFAULT).0.to_u64() } }
 
 /// The cells a grapheme cluster takes in a cell buffer. Terminals draw the halfwidth katakana sound marks in a
 /// cell of their own, though Unicode gives them no width.
 pub fn cluster_width(s: str) -> u64 {
-    if s.len() == 1 { return 1 }
+    if s.len() == 1 || is_box(s) { return 1 }
     let marks: u64 = 0
     for c in s.chars() { if c == 0xff9e || c == 0xff9f { marks += 1 } }
     width(s) + marks
 }
+
+/// Whether `s` is one of the box drawings from U+2500 to U+257F, which rules and shares are drawn with.
+fn is_box(s: str) -> bool { s.len() == 3 && s.byte(0) == 0xe2 && (s.byte(1) == 0x94 || s.byte(1) == 0x95) }

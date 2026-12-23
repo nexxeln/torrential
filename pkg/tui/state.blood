@@ -223,6 +223,13 @@ pub fn State.note_arrival(mut s: State, job: core.Job) {
     if job.progress.down_rate > 0 || !was_downloading { s.arrived.insert(job.id, s.now) }
 }
 
+/// The same for all the downloads at once.
+pub fn State.note_arrivals(mut s: State, jobs: Vec<core.Job>) {
+    let were: Set<core.TorrentId> = Set.new()
+    for j in s.downloads { if j.status is .Downloading { were.insert(j.id) } }
+    for j in jobs { if j.progress.down_rate > 0 || !were.contains(j.id) { s.arrived.insert(j.id, s.now) } }
+}
+
 /// Where a search result is in the search's `releases`.
 pub fn Search.release(s: Search, id: core.ReleaseId) -> Option<u64> { s.releases.find_index({ r => r.id == id }) }
 
@@ -306,10 +313,17 @@ pub fn State.rate(s: State) -> u64 {
 
 /// Puts the downloads in order: by group, and in each group the newest first.
 pub fn State.resort(mut s: State) {
-    s.downloads.sort_by { a, b =>
-        let groups = group(a.status).cmp(group(b.status))
-        if groups == .Equal { b.added_at.cmp(a.added_at) } else { groups }
+    for i in 1..s.downloads.len() {
+        if ordered(s.downloads[i - 1], s.downloads[i]) == .Greater {
+            s.downloads.sort_by { a, b => ordered(a, b) }
+            return
+        }
     }
+}
+
+fn ordered(a: core.Job, b: core.Job) -> Ordering {
+    let groups = group(a.status).cmp(group(b.status))
+    if groups == .Equal { b.added_at.cmp(a.added_at) } else { groups }
 }
 
 pub fn State.spinning(s: State) -> bool {
