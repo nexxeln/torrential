@@ -4,6 +4,7 @@ import concurrent.futures
 import hashlib
 import http.client
 import http.server
+import itertools
 import json
 import os
 import shutil
@@ -21,8 +22,8 @@ RAM = WORK / "ram"
 DATA = RAM / "data"
 FILM = "Film.2024.1080p.mp4"
 MIB, GIB = 1 << 20, 1 << 30
-SEEDERS = 7000
-SITE = 48400
+# Below the ports Linux gives to outgoing connections, or a client that waits for the engine can connect to itself.
+SEEDERS, ENGINE, SITE = 7000, 8000, 9000
 
 # What a figure has to be against 0.8.1's: at most this share of it, or at least this many times it.
 THIRD, HALF, LEVEL = ("a third", 1 / 3), ("half", 1 / 2), ("no slower", -1)
@@ -146,7 +147,7 @@ def memory(pid):
 
 
 class Engine:
-    def __init__(self, program, peers="", home="home", keep=False, folder=RAM, port=48300, settings="", **more):
+    def __init__(self, program, peers="", home="home", keep=False, folder=RAM, port=ENGINE, settings="", **more):
         self.program, self.port = str(program), port
         self.home, self.downloads = folder / home, folder / home / "dl"
         if not keep:
@@ -163,13 +164,15 @@ class Engine:
 
     def start(self):
         began = time.perf_counter()
-        self.process = subprocess.Popen([self.program, "engine", "run"], env=self.env, cwd=self.home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log = self.home / "log"
+        with open(log, "w") as f:
+            self.process = subprocess.Popen([self.program, "engine", "run"], env=self.env, cwd=self.home, stdout=f, stderr=f)
         while True:
             try:
                 self.jobs()
                 break
             except OSError:
-                assert self.process.poll() is None and time.perf_counter() - began < 30, "the engine does not start"
+                assert self.process.poll() is None and time.perf_counter() - began < 30, f"{self.program} does not start in {self.home}: {log.read_text()[-2000:]}"
                 time.sleep(0.001)
         self.up = (time.perf_counter() - began) * 1000
         self.samples, self.watching = [], True
@@ -306,21 +309,22 @@ def launch(bench):
     site = http.server.ThreadingHTTPServer(("127.0.0.1", SITE), Sources)
     threading.Thread(target=site.serve_forever, daemon=True).start()
 
-    def prepare(name, count, port):
-        with Engine(bench.programs[name], seeds.peers(2), f"home-{name}-{count}", port=port, **SOURCES) as e:
+    # A home remembers the port of its first engine.
+    homes = {(name, count): ENGINE + k for k, (name, count) in enumerate(itertools.product(bench.programs, (0, 200, 1000)))}
+
+    def prepare(name, count):
+        with Engine(bench.programs[name], seeds.peers(2), f"home-{name}-{count}", port=homes[name, count], **SOURCES) as e:
             for t in torrents[:count]:
                 e.get(t)
             e.finish(count, 0.5)
 
     with Seeds(torrents, "both", 2) as seeds, concurrent.futures.ThreadPoolExecutor() as all_at_once:
-        homes = [(name, count) for name in bench.programs for count in (0, 200, 1000)]
-        for made in [all_at_once.submit(prepare, *home, 48300 + k) for k, home in enumerate(homes)]:
-            made.result()
+        list(all_at_once.map(lambda home: prepare(*home), homes))
 
     def once(name, program):
         r = {}
         for count, tag in ((0, ""), (200, ", 200"), (1000, ", 1,000")):
-            with Engine(program, "", f"home-{name}-{count}", keep=True, **SOURCES) as e:
+            with Engine(program, "", f"home-{name}-{count}", keep=True, port=homes[name, count], **SOURCES) as e:
                 assert len(e.jobs()) == count
                 r["engine up ms" + tag] = e.up
                 r["status ms" + tag] = median_ms(lambda: e.run("status"))
@@ -518,7 +522,7 @@ def leak(bench):
 
     torrents = make([f"part{k:03}.bin" for k in range(8)], 64 * MIB, MIB)
     with Seeds(torrents, "tcp", 5) as seeds:
-        loops = [threading.Thread(target=loop, args=(name, program, 48300 + k)) for k, (name, program) in enumerate(bench.programs.items())]
+        loops = [threading.Thread(target=loop, args=(name, program, ENGINE + k)) for k, (name, program) in enumerate(bench.programs.items())]
         for t in loops:
             t.start()
         for t in loops:
