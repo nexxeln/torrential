@@ -73,4 +73,4 @@ Compare with the Rust version whenever the code has an answer that can be printe
 - In the web app, a sentence that begins with a letter whose capital is several letters, such as `ß`, keeps that letter small. The original wrote `SS`.
 - The web app's requests hold their JSON members in another order, and write a whole number of seconds as `400.0`.
 - The web app refuses an answer of the engine that lacks a field or holds an unknown word. The original checked nothing. The engine writes neither.
-- The web app needs a browser with WebAssembly and its SIMD instructions. The styles already need a newer one, for cascade layers, so no TV that showed the original properly is lost.
+- In Chromium 94, which TVs of 2023 have, the web app stays blank: the browser refuses WebAssembly under the page's policy. The original opened there without its styles, as that browser has no cascade layers. In Chromium 108, which TVs of 2024 have, both work.
