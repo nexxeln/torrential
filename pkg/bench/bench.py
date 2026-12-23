@@ -69,6 +69,7 @@ ROWS = [
     ("full-utp-5", "MiB/s", "256 MiB from 5 peers over uTP, MiB/s", LEVEL),
     ("disk", "MiB/s", "4 GiB from 5 peers over TCP to the disk, MiB/s", LEVEL),
     ("twenty", "s", "20 torrents of 160 MiB at once, s", LEVEL),
+    ("web", "s", "1 GiB from a web seed, s", LEVEL),
     ("full-tcp-5", "verify MiB/s", "Checking 4 GiB again, MiB/s", LEVEL),
     ("disk", "verify MiB/s", "Checking 4 GiB again on the disk, MiB/s", LEVEL),
     ("CPU", None, None, None),
@@ -87,6 +88,7 @@ ROWS = [
     ("full-utp-5", "cpu s", "5 peers over uTP, s per GiB", HALF),
     ("disk", "cpu s", "5 peers over TCP to the disk, s per GiB", HALF),
     ("twenty", "cpu s", "20 torrents at once, s per GiB", HALF),
+    ("web", "cpu s", "1 GiB from a web seed, s per GiB", HALF),
     ("full-tcp-5", "verify cpu s", "Checking 4 GiB again, s per GiB", HALF),
     ("launch", "search cpu ms", "One search, in the engine, ms", HALF),
     ("launch", "jobs cpu ms, 1,000", "One listing of 1,000, in the engine, ms", HALF),
@@ -106,6 +108,7 @@ for figure, title in (("memory MB", "Memory"), ("changed MB", "Memory it changed
         ("full-mixed-5", "peak ", "", "1 GiB from 5 peers over uTP and over TCP, peak MB"),
         ("full-both-50", "peak ", "", "256 MiB from 50 peers that offer both, peak MB"),
         ("twenty", "peak ", "", "20 torrents at once, peak MB"),
+        ("web", "peak ", "", "1 GiB from a web seed, peak MB"),
         ("full-tcp-5", "verify peak ", "", "Checking 4 GiB again, peak MB"),
         ("full-tcp-50", "after ", "", "60 s after a 4 GiB download, MB"),
         ("leak", "", "", "60 s after downloading and removing for 30 minutes, MB"),
@@ -301,6 +304,25 @@ class Sources(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class WebSeed(http.server.BaseHTTPRequestHandler):
+    """The film from a web server, as fast as it can."""
+
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def do_GET(self):
+        with open(DATA / FILM, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            asked = (self.headers.get("Range") or "bytes=0-").removeprefix("bytes=").split("-")
+            at, last = int(asked[0]), min(int(asked[1] or size - 1), size - 1)
+            self.wfile.write(b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: %d\r\nContent-Range: bytes %d-%d/%d\r\n\r\n" % (last - at + 1, at, last, size))
+            while at <= last:
+                at += os.sendfile(self.connection.fileno(), f.fileno(), at, last - at + 1)
+
+    def log_message(self, *_):
+        pass
+
+
 SOURCES = {
     "settings": 'sources:\n  disabled: ["archlinux", "ubuntu", "debian", "archive.org", "academictorrents", "nyaa"]\n',
     "TORRENTIAL_TEST_ENDPOINTS": ",".join(f"{n}=http://127.0.0.1:{SITE}/{n}/" for n in Sources.answers),
@@ -357,6 +379,8 @@ def launch(bench):
         return r
 
     bench.turns("launch", once)
+    site.shutdown()
+    site.server_close()
 
 
 def play(bench, way):
@@ -468,6 +492,34 @@ def full(bench, way, count, size=4 * GIB, folder=RAM, part=None):
         bench.turns(part or f"full-{way}-{count}", once)
 
 
+def web(bench):
+    """One film from a web seed alone."""
+    [torrent] = make([FILM], GIB, 2 * MIB)
+    bytes = torrent.read_bytes()
+    url = f"http://127.0.0.1:{SITE}/{FILM}".encode()
+    torrent.write_bytes(bytes[:-1] + b"8:url-list%d:%se" % (len(url), url))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", SITE), WebSeed)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    right = digest(DATA / FILM)
+
+    def once(_, program):
+        with Engine(program) as e:
+            time.sleep(0.5)
+            e.memory()
+            c, began = e.cpu(), time.perf_counter()
+            e.get(torrent)
+            e.first_piece()
+            r = {"first piece s": time.perf_counter() - began}
+            e.finish()
+            r.update({"s": time.perf_counter() - began, "cpu s": e.cpu() - c, **e.memory(peak=True)})
+            assert digest(e.downloads / FILM) == right, "wrong bytes"
+            return r
+
+    bench.turns("web", once)
+    server.shutdown()
+    server.server_close()
+
+
 def slow(bench, count):
     """One film from peers that send 5 MB/s together."""
 
@@ -549,6 +601,7 @@ PARTS = {
     "full-both-5": lambda b: full(b, "both", 5, 256 * MIB),
     "full-both-50": lambda b: full(b, "both", 50, 256 * MIB),
     "full-utp-5": lambda b: full(b, "utp", 5, 256 * MIB),
+    "web": web,
     "leak": leak,
 }
 
