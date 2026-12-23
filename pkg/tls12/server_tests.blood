@@ -46,6 +46,9 @@ priv enum Twist {
     NoChangeCipherSpec
     BadChangeCipherSpec
     ChangeCipherSpecTwice
+    LongChangeCipherSpec
+    PartBeforeChange
+    EmptyFinished
     FinishedBent
     FinishedShort
     FinishedPlain
@@ -345,9 +348,12 @@ priv fn server_second(mut srv: Server, mut rx: std.bytes.Bytes, mut out: std.byt
         tls.push_plain_record(.Handshake, TLS12, message, mut out)
         return .Some(keys)
     }
+    if t is .PartBeforeChange { tls.push_plain_record(.Handshake, TLS12, [FINISHED, 0], mut out) }
+    if t is .LongChangeCipherSpec { tls.push_plain_record(.ChangeCipherSpec, TLS12, [1, 1], mut out) }
     if t is .BadChangeCipherSpec { tls.push_plain_record(.ChangeCipherSpec, TLS12, [2], mut out) }
     else if !(t is .NoChangeCipherSpec) { tls.push_plain_record(.ChangeCipherSpec, TLS12, [1], mut out) }
     if t is .ChangeCipherSpecTwice { half_seal(mut keys.write, .ChangeCipherSpec, [1], mut out) ?? () }
+    if t is .EmptyFinished { half_seal(mut keys.write, .Handshake, "", mut out) ?? () }
     if t is .DataBeforeFinished { half_seal(mut keys.write, .ApplicationData, "early", mut out) ?? () }
     half_seal(mut keys.write, .Handshake, message, mut out) ?? ()
     if t is .FinishedRecordBent { out.set(out.len() - 1, out.byte(out.len() - 1) ^ 1) }

@@ -119,7 +119,6 @@ pub struct BadConfig {}
 /// answer, and protocol names of 1 to 255 bytes.
 priv fn config_fits(cfg: Config) -> bool {
     if cfg.server_name is tls.ServerName.Dns { name } {
-        if name.len() > 253 { return false }
         let same: bool = try { tls.ServerName.parse(name)? == cfg.server_name } catch { tls.BadServerName {} => false }
         if !same { return false }
     }

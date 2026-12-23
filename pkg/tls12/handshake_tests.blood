@@ -11,7 +11,7 @@ priv fn lets_in(move scene: Scene) -> Option<Peer> {
             let heard = std.bytes.Bytes.new()
             let good: Result<bool, Error> = try {
                 session.seal("ping", mut wire)?
-                (try { half_open(mut server.read, .ApplicationData, wire.view_range(5, wire.len()), mut heard)? } catch { Broken { .. } => () })
+                half_open(mut server.read, .ApplicationData, wire.view_range(5, wire.len()), mut heard) ?? ()
                 wire.clear()
                 half_seal(mut server.write, .ApplicationData, "pong", mut wire) ?? ()
                 let answered = session.open(mut wire, mut heard, mut last)?
@@ -180,6 +180,9 @@ test "a message out of its turn is refused" {
 test "a change of keys at another time, or none, is refused" {
     assert refusal(Scene { twist: .EarlyChangeCipherSpec }) == broke(.BadChangeCipherSpec, .ServerHello)
     assert refusal(Scene { twist: .BadChangeCipherSpec }) == broke(.BadChangeCipherSpec, .ChangeCipherSpec)
+    assert refusal(Scene { twist: .LongChangeCipherSpec }) == broke(.BadChangeCipherSpec, .ChangeCipherSpec)
+    assert refusal(Scene { twist: .PartBeforeChange }) == broke(.KeyBoundary, .ChangeCipherSpec)
+    assert refusal(Scene { twist: .EmptyFinished }) == broke(.BadRecord, .Finished)
     assert refusal(Scene { twist: .ChangeCipherSpecTwice }) == broke(.BadChangeCipherSpec, .Finished)
     assert refusal(Scene { twist: .FinishedPlain }) == broke(.UnexpectedMessage, .ChangeCipherSpec)
     assert refusal(Scene { twist: .NoChangeCipherSpec }) is .Some(Error.Protocol { at: .ChangeCipherSpec, .. })
@@ -196,18 +199,42 @@ test "a Finished that does not match the handshake is refused" {
 test "an alert ends the handshake, whatever it says" {
     assert refusal(Scene { twist: .FatalAlert }) == .Some(Error.Alert { code: 40, at: .ServerHello })
     for code in [0u8, 40u8, 70u8, 86u8, 112u8] {
-        let hs = Handshake.client(config(Scene {}), CLIENT_SEED, at_unix(1_800_000_000)) ?? return
-        let rx = std.bytes.Bytes.new()
-        let tx = std.bytes.Bytes.new()
-        rx.push_bytes([21, 3, 1, 0, 2, 2, code])
-        let got: Result<Progress, Error> = try { hs.step(mut rx, mut tx)? }
-        match got {
-            .Err(error) => assert error == Error.Alert { code, at: .ServerHello }
-            .Ok(.NeedMore { hs }) => { let _ = hs.abort(); assert false }
-            .Ok(.Established { session, .. }) => { session.abort(); assert false }
-            .Ok(.Newer) => assert false
-        }
+        assert first_answer([21, 3, 1, 0, 2, 2, code]) == .Some(Error.Alert { code, at: .ServerHello })
     }
+    // A warning that is not the one let through.
+    assert first_answer([21, 3, 1, 0, 2, 1, 90]) == .Some(Error.Alert { code: 90, at: .ServerHello })
+}
+
+/// Why the client refuses `records` as the first thing it hears.
+priv fn first_answer(records: Vec<u8>) -> Option<Error> {
+    let hs = Handshake.client(config(Scene {}), CLIENT_SEED, at_unix(1_800_000_000)) ?? return .None
+    let rx = std.bytes.Bytes.from_vec(records.clone())
+    let tx = std.bytes.Bytes.new()
+    let got: Result<Progress, Error> = try { hs.step(mut rx, mut tx)? }
+    match got {
+        .Err(error) => .Some(error)
+        .Ok(.NeedMore { hs }) => { let _ = hs.abort(); .None }
+        .Ok(.Established { session, .. }) => { session.abort(); .None }
+        .Ok(.Newer) => .None
+    }
+}
+
+test "an alert that is not one is refused" {
+    let bad = broke(.Decode, .ServerHello)
+    assert first_answer([21, 3, 1, 0, 1, 2]) == bad
+    assert first_answer([21, 3, 1, 0, 3, 1, 112, 0]) == bad
+    assert first_answer([21, 3, 1, 0, 2, 3, 112]) == bad
+    // Between the pieces of a message.
+    assert first_answer([22, 3, 1, 0, 2, 2, 0, 21, 3, 1, 0, 2, 2, 40]) == broke(.UnexpectedMessage, .ServerHello)
+}
+
+test "a server may warn about the name only so often" {
+    let warning: Vec<u8> = [21, 3, 1, 0, 2, 1, 112]
+    let some: Vec<u8> = []
+    for _ in 0..MAX_WARNINGS { some.push_bytes(warning) }
+    assert first_answer(some) is .None
+    some.push_bytes(warning)
+    assert first_answer(some) == .Some(Error.Alert { code: 112, at: .ServerHello })
 }
 
 test "a refusal tells the server why" {
