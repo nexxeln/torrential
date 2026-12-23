@@ -148,9 +148,13 @@ priv fn open_direct(client: Client, place: Place, found: Vec<std.sys.SocketAddr>
         let speaks: Spoken = if place.secure { spoken_by(client, name) } else { .Old }
         let race = Race { order: by_turns(found), paired: speaks == .Unknown }
         let won: Result<Option<std.os.Fd>, Error> = try { race_on(client, mut race, mut o, until)? }
-        let Race { dials, pair, .. } = race
+        let Race { dials, pairs, .. } = race
         close_dials(move dials)
-        let lines = Lines { dialled: pair }
+        let lines = Lines {}
+        for pair in move pairs {
+            let Dial { fd, .. } = pair
+            lines.dialled.push(fd)
+        }
         let ended: Result<Option<Stream>, Error> = match move won {
             .Err(e) => .Err(e)
             .Ok(.None) => .Ok(.None)

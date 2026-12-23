@@ -1,0 +1,63 @@
+/// Times the search for "ubuntu" at a server that `samples.replay` runs, with new connections and an empty cache each time.
+namespace samples.bench
+
+struct Timed { source: str, taken: Vec<u32> }
+
+fn median(taken: Vec<u32>) -> u32 {
+    let sorted = taken.clone()
+    sorted.sort()
+    if sorted.is_empty() { 0 } else { sorted[sorted.len() / 2] }
+}
+
+fn row(name: str, results: str, taken: Vec<u32>) needs { std.sys.Stdio } {
+    let sorted = taken.clone()
+    sorted.sort()
+    if sorted.is_empty() { return }
+    samples.say("${samples.left(name, 18)} ${samples.right(results, 8)} ${samples.right("${median(taken)}", 6)} ms (${sorted[0]} to ${sorted[sorted.len() - 1]})")
+}
+
+pub fn run(folder: str, runs: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let pem = std.sys.Fs.read(samples.replay.roots_in(folder)) ?? return absent(folder)
+    let roots = tls.TrustStore.from_pem(pem) ?? return absent(folder)
+    let endpoints: Map<str, str> = Map.new()
+    for line in core.text.split(std.sys.Fs.read_text(samples.replay.endpoints_in(folder)) ?? return absent(folder), "\n") {
+        if core.text.split_once(line, " ") is .Some(cut) { let _ = endpoints.insert(cut.0, cut.1) }
+    }
+    let whole: Vec<u32> = []
+    let total: u64 = 0
+    let sources: Vec<Timed> = []
+    for _ in 0..runs {
+        let got: Result<core.SearchResult, core.Error> = try {
+            provide { search.Web.Live(roots, fetch.Proxies.none()) } {
+                let s = search.Search.new(search.SearchConfig { endpoints: endpoints.clone() }, search.ResultCache.new())?
+                let got: Result<core.SearchResult, core.Error> = try { samples.searched(s, core.SearchQuery.new("ubuntu"))? }
+                search.ResultCache.close(search.Search.close(move s))
+                match got { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+            }
+        }
+        match got {
+            .Err(e) => {
+                samples.complain(e.line())
+                return 1
+            }
+            .Ok(r) => {
+                whole.push(r.elapsed_ms)
+                total = r.total.to_u64()
+                for report in r.sources {
+                    match sources.find_index({ s => s.source == report.source }) {
+                        .Some(at) => sources[at].taken.push(report.elapsed_ms),
+                        .None => sources.push(Timed { source: report.source.clone(), taken: [report.elapsed_ms] }),
+                    }
+                }
+            }
+        }
+    }
+    for s in sources { row(s.source, "", s.taken) }
+    row("search", "$total", whole)
+    0
+}
+
+fn absent(folder: str) -> u8 needs { std.sys.Stdio } {
+    samples.complain("no server left its address in $folder; run samples replay $folder first")
+    1
+}

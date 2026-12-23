@@ -93,14 +93,14 @@ priv struct Dial { priv fd: std.os.Fd, priv token: u64 }
 /// and the ones still trying then go on.
 priv struct Race {
     priv order: Vec<std.sys.SocketAddr>
-    /// Whether a second connection to the first address is dialled right after the first.
+    /// Whether every address is dialled twice, one right after the other.
     priv paired: bool = false
     priv next: u64 = 0
     priv next_at: u64 = 0
     priv last: Error = unreachable("no address")
     priv dials: Vec<Dial> = []
-    /// That second connection, which may still be on its way.
-    priv pair: Vec<std.os.Fd> = []
+    /// The second connections, which may still be on their way. Once the race is won only the winner's is left.
+    priv pairs: Vec<Dial> = []
 }
 
 priv fn close_dials(move dials: Vec<Dial>) needs { std.sys.Net } {
@@ -117,9 +117,9 @@ priv fn dial(found: Vec<std.sys.SocketAddr>, until: u64) -> std.os.Fd needs { st
     let race = Race { order: by_turns(found) }
     let events: Vec<std.sys.PollEvent> = []
     let won: Result<Option<std.os.Fd>, Error> = try { race_dials(mut race, mut poll, mut events, until)? }
-    let Race { dials, pair, .. } = race
+    let Race { dials, pairs, .. } = race
     close_dials(move dials)
-    for left in move pair { std.sys.Net.close(move left) ?? () }
+    close_dials(move pairs)
     match move won { .Ok(.Some(fd)) => fd, .Ok(.None) => fail unreachable("no address"), .Err(e) => fail e }
 }
 
@@ -132,9 +132,9 @@ priv fn race_dials(mut r: Race, mut poll: std.sys.Poller, mut events: Vec<std.sy
             let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try { std.sys.Net.connect_start(r.order[r.next])? }
             r.next += 1
             r.next_at = std.sys.Clock.now() + HEAD_START_NS
-            if r.paired && token == 0 && started is .Ok(_) {
-                let second: Result<std.os.TcpConnectStart, std.sys.IoError> = try { std.sys.Net.connect_start(r.order[0])? }
-                match move second { .Ok(.Connected { fd }) | .Ok(.InProgress { fd }) => r.pair.push(fd), .Err(_) => () }
+            if r.paired && started is .Ok(_) {
+                let second: Result<std.os.TcpConnectStart, std.sys.IoError> = try { std.sys.Net.connect_start(r.order[token])? }
+                match move second { .Ok(.Connected { fd }) | .Ok(.InProgress { fd }) => r.pairs.push(Dial { fd, token }), .Err(_) => () }
             }
             match move started {
                 .Ok(.Connected { fd }) => return won_by(mut r, move fd, token)
@@ -177,9 +177,9 @@ priv fn race_dials(mut r: Race, mut poll: std.sys.Poller, mut events: Vec<std.sy
     }
 }
 
-/// The dial that won. The second connection is of use only beside the first.
+/// The dial that won.
 priv fn won_by(mut r: Race, move fd: std.os.Fd, token: u64) -> Option<std.os.Fd> needs { std.sys.Net } {
-    if token != 0 { for left in move std.mem.replace<Vec<std.os.Fd>>(mut r.pair, []) { std.sys.Net.close(move left) ?? () } }
+    for one in move std.mem.replace<Vec<Dial>>(mut r.pairs, []) { if one.token == token { r.pairs.push(one) } else { close_dials([one]) } }
     .Some(fd)
 }
 

@@ -21,7 +21,7 @@ blood check && blood test core
 | `tls12` | A TLS 1.2 client, for the servers that have no 1.3. |
 | `fetch` | The HTTP client. |
 | `search` | Search sources, the title catalogue, subtitles, ranking. |
-| `samples` | Programs that ask the live services: what each source answers, what a title's search keeps, and recording fixtures. |
+| `samples` | Programs that ask the live services: what each source answers, what a title's search keeps, and recording fixtures. `replay` and `bench` time a search without the network. |
 | `tui` | The terminal UI. |
 | `web`, `wasm` | The web app, and its WebAssembly build. |
 

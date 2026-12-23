@@ -1,7 +1,7 @@
 /// The program: `blood run samples.main -- <name> [arguments]`.
 namespace samples
 
-const USAGE: str = "usage: samples live\n       samples record <source> <query words...>\n       samples record_catalog [part of a fixture's name...]\n       samples title_sources <tt0063350 | tt1748166:1:2> [--screen 1080p|2160p] [--language en] [--prefer hi]"
+const USAGE: str = "usage: samples live\n       samples record <source> <query words...>\n       samples record_catalog [part of a fixture's name...]\n       samples title_sources <tt0063350 | tt1748166:1:2> [--screen 1080p|2160p] [--language en] [--prefer hi]\n       samples replay <folder> [milliseconds for each answer]\n       samples bench <folder> [runs]"
 
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { std.tasks.PoolTasks, search.Web.Live(roots(), fetch.Proxies.from_env()) } {
@@ -12,8 +12,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
 fn wrong() -> u8 needs { std.sys.Stdio } { complain(USAGE); 2 }
 
-fn program(name: str, args: Vec<str>) -> u8 needs { search.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+/// The number at `args[1]`, or `usual` without one.
+fn count_of(args: Vec<str>, usual: u64) -> Option<u64> { if args.len() < 2 { .Some(usual) } else { try std.text.parse_u64(args[1]) } }
+
+fn program(name: str, args: Vec<str>) -> u8 needs { search.Web, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     match name {
+        "replay" => if args.is_empty() { wrong() } else { samples.replay.run(args[0], count_of(args, 50) ?? return wrong()) },
+        "bench" => if args.is_empty() { wrong() } else { samples.bench.run(args[0], count_of(args, 20) ?? return wrong()) },
         "live" => match (try samples.live.run()) {
             .Ok(good) => if good { 0 } else { 1 },
             .Err(e) => { complain(e.line()); 1 }
