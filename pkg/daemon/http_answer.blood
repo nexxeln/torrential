@@ -148,7 +148,10 @@ fn Connection.answer(mut c: Connection, ctx: daemon.Ctx, request: Request, asker
                 // Browsers cap a cookie at 400 days, so each visit starts the 400 days again.
                 if asker is .Device { .. } && request.cookie is .Some(token) { headers.push(daemon.web.set_cookie(token, ctx.devices.addressing().exposure.secure(request.host()))) }
             }
-            c.send(ctx, "200 OK", found.content_type, headers, ctx.assets[found.at].read(), request)?
+            let (bytes, packed) = ctx.assets[found.at].read(request.unpacks)
+            if packed { headers.push("Content-Encoding: gzip\r\n") }
+            headers.push("Vary: Accept-Encoding\r\n")
+            c.send(ctx, "200 OK", found.content_type, headers, bytes, request)?
         }
         .None => c.empty(ctx, "404 Not Found", "", request.keep_alive)?,
     }

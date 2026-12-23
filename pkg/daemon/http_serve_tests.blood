@@ -411,3 +411,16 @@ fn between_two_reads(r: Rig, ctx: Ctx) needs { Served } {
     behind_a_player(r, ctx, 101, made(102, "film", [("film.mkv", 40 * GI)])).close()
     for _ in 0..30u64 { expect(ctx.hub.with { h => rates(h.jobs()) } == [65_536, 8 * MI]); nap(100) }
 }
+
+test "a file the program holds packed goes out packed only to a browser that unpacks it" {
+    let text: [u8] = "let film = 1; ".repeat(40)
+    let script = text.to_vec()
+    let packed: Vec<u8> = []
+    let _ = std.compress.gzip.compress_level_into(script, 6, mut packed)
+    assert daemon.web.fitting(packed.clone(), true, true) == (packed.clone(), true)
+    assert daemon.web.fitting(packed.clone(), true, false) == (script.clone(), false)
+    assert daemon.web.fitting(script.clone(), false, true) == (script.clone(), false)
+    for (header, takes) in [("gzip", true), ("gzip, deflate, br, zstd", true), ("deflate,gzip;q=0.5", true), ("gzip;q=0, br", false), ("gzip; q=0.000", false), ("br", false), ("", false)] {
+        assert daemon.http.unpacks(header) == takes
+    }
+}

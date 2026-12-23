@@ -8,16 +8,19 @@ struct file {
     const char *path;
     const unsigned char *bytes;
     size_t len;
+    uint32_t packed;
 };
 
 #if __has_include("built/table.h")
 #include "built/table.h"
 #else
-static const struct file files[] = {{0, 0, 0}};
+static const struct file files[] = {{0, 0, 0, 0}};
 static const uint32_t count = 0;
 #endif
 
 uint32_t torrential_file_count(void) { return count; }
+
+uint32_t torrential_file_packed(uint32_t at) { return files[at].packed; }
 
 uint64_t torrential_file_len(uint32_t at, uint32_t of_path) { return of_path ? __builtin_strlen(files[at].path) : files[at].len; }
 

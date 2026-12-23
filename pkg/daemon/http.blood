@@ -23,6 +23,8 @@ pub struct Request {
     pub cookie: Option<str> = .None
     /// The token in an `Authorization: Bearer` header, which this user's torrential sends.
     bearer: Option<str> = .None
+    /// Whether the client takes an answer packed with gzip.
+    unpacks: bool = false
     /// The User-Agent, lowercased.
     pub agent: Option<str> = .None
     /// The last address in `X-Forwarded-For`, which a reverse proxy adds: the one that connected to it. Unspecified when the
@@ -151,7 +153,7 @@ fn head(bytes: [u8]) -> Head {
     if l.header("transfer-encoding").is_some() { return .Refused("411 Length Required") }
     let connection = l.header("connection") ?? ""
     .Whole(Request {
-        method, path, query, range: l.header("range"), from, cookie: cookie(l.header("cookie") ?? ""), bearer: bearer(l.header("authorization") ?? ""),
+        method, path, query, range: l.header("range"), from, cookie: cookie(l.header("cookie") ?? ""), bearer: bearer(l.header("authorization") ?? ""), unpacks: unpacks(l.header("accept-encoding") ?? ""),
         agent: l.header("user-agent"), forwarded: forwarded(l.header("x-forwarded-for")),
         keep_alive: if l.minor == 1 { connection != "close" } else { connection == "keep-alive" }, chunks: l.minor == 1, length,
     }, l.length)
@@ -165,6 +167,16 @@ fn cookie(header: str) -> Option<str> {
 }
 
 fn bearer(header: str) -> Option<str> { .Some(core.text.trim(core.text.after(header, "bearer ")?)) }
+
+const ZERO: [str; 4] = ["q=0", "q=0.0", "q=0.00", "q=0.000"]
+
+/// Whether an `Accept-Encoding` header takes gzip. A quality of zero refuses it.
+fn unpacks(header: str) -> bool {
+    core.text.split(header, ",").any({ one =>
+        let (name, weight) = core.text.split_once(one, ";") ?? (one.clone(), "")
+        core.text.trim(name) == "gzip" && !ZERO.any({ z => z == core.text.trim(weight) })
+    })
+}
 
 fn forwarded(header: Option<str>) -> Option<std.sys.IpAddr> {
     let list = core.text.split(header?, ",")
