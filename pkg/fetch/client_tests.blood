@@ -246,9 +246,10 @@ test "a kept connection grows old" {
     }
 }
 
-test "a cancelled task does not write" {
+test "a cancelled task neither writes nor reads, even what is there" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let (near, far) = joined()?
+        far.write("there", NEVER) ?? ()
         let wrote: Result<(), Error> = scope {
             std.tasks.scope_token().cancel()
             let wrote: Result<(), Error> = try { near.write("x", NEVER)? }
@@ -279,7 +280,7 @@ test "an address that says nothing costs the next one a head start, and all of t
         let dead: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip("127.0.0.1", 1)?
         let queued: std.os.Fd = dial([silent], NEVER)?
         defer std.sys.Net.close_quiet(move queued)
-        let trials: Vec<(Vec<std.sys.SocketAddr>, u64, u64)> = [([silent, alive], 300, 900), ([silent, dead, alive], 300, 900), ([dead, alive], 0, 250)]
+        let trials: Vec<(Vec<std.sys.SocketAddr>, u64, u64)> = [([silent, alive], 300, 900), ([silent, dead, alive], 300, 560), ([dead, alive], 0, 250)]
         for (order, least, most) in trials {
             let from: u64 = std.sys.Clock.now()
             std.sys.Net.close_quiet(move dial(order, NEVER)?)

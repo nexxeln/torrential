@@ -1,0 +1,98 @@
+/// A whole fetch over TLS 1.2, recorded with Python's ssl on OpenSSL. `std.sys.Random.Fixed` makes the
+/// client send the very bytes it sent then, so the recorded answers fit.
+namespace fetch
+
+/// The authority behind the recorded certificate, which is for example.test.
+priv const RECORDED_ROOT: str = "3082017f30820125a003020102021421d35c1cee3c1e6e0621553c62c3c78575969dfe300a06082a8648ce3d04030230153113301106035504030c0a496e7465726f70204341301e170d3236313232333032323435395a170d3436313231383032323435395a30153113301106035504030c0a496e7465726f702043413059301306072a8648ce3d020106082a8648ce3d03010703420004a1860c5aae95a71f6cbe3e247b19b3d42d634ff8d95d4374ba2f0fcc53ce60f5ec2af620699d9b0c5375d48f0c6be6133dcb4d4a0c0960e178a5ab6a93cf21dca3533051301d0603551d0e041604145864b346dc0293d0179b1b728eb64e5a6774e788301f0603551d230418301680145864b346dc0293d0179b1b728eb64e5a6774e788300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020348003045022064391aeb8f998c219c5cb67e25b0cddb4c85daa63b4ba7c700ebf640b690b084022100c5b3c47c4cf2287189ca7145f521dfab7c937915f352857be7c3529215f83a6c"
+
+/// What the client said and what the server answered, by turns.
+priv fn recorded() -> Vec<(str, str)> {
+    [
+        ("16030100ec010000e80303e36369bbbc6e8dd2fa39e43723b78cae2a89653211ef81fe35c3c422c3f81463201d3c42bd960e9ef71f1001bd006ad75f6e65311e0445beb97c0d792bdbbe95bb0014130113021303c02bc02ccca9c02fc030cca800ff0100008b00000011000f00000c6578616d706c652e7465737400170000000a00080006001d00170018000b00020100000d001a00180403050308070804080508060809080a080b040105010601002b00050403040303003300260024001d00205a2d6d0605f6462d13329d91d4f5aa3eed141659fb1d0810a25b703abf9758650010000b000908687474702f312e31", "160303005d020000590303621b36a5dfcd8d6985af716b7ab8f7f18c72a643566535d99953fbaf658b213b20e39826553f9fa899aca3fd70d84e3ffaf108b494985bcd426569efe2e19e2745c02c000011ff01000100000b0004030001020017000016030301be0b0001ba0001b70001b4308201b030820156a003020102021474c1cc18c5947d0e011b985c17314c824b81516d300a06082a8648ce3d04030230153113301106035504030c0a496e7465726f70204341301e170d3236313232333032323435395a170d3436313231383032323435395a300f310d300b06035504030c04703235363059301306072a8648ce3d020106082a8648ce3d0301070342000436f8fa509261e619664e3a252f4a88257753cc8ddb6084db0c3fbe5682ab0a0ab92c6eead95887d561277dcd626ab4c1b87f0e4b91f26609fd45932db7cf4810a3818930818630170603551d110410300e820c6578616d706c652e7465737430090603551d1304023000300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301301d0603551d0e041604141b038e86275e917842abaddedc0957423a0de7e0301f0603551d230418301680145864b346dc0293d0179b1b728eb64e5a6774e788300a06082a8648ce3d0403020348003045022100ad9b17fde732f081cbfbe1abfda5c5ec9ea0ac6bcfbdb20e85ffffe9f062dfa402202342d1137fb0848d79028d3e56872ed2ae55afa75d9f86f32ebb1573bc145da516030300720c00006e03001d20648dfaa47942211a34b98af89f46f79725fc3f686eedd2c4203af0fe59e6bd4404030046304402200dd5b1134c0958c4b846f85796fc9d3fe3d860846cc6a639c5178275252917b402205bc9ba3e8cfc6f9fa5932d092170d12fa324c5f3cd546bc07cb560acfbf7e4a216030300040e000000")
+        ("160303002510000021207ec9b2a5570d6b9e1d5ef01b06cc412028a963bc01a1599eebdd09683c937b2f14030300010116030300280000000000000000b37639b51a448f60c4bff115e81ffb6d082a0f8f4ceae87746cfe0d98267219c", "1403030001011603030028bbbf7f1131618b887187de079e73e1a6ba09df09070cc46acd97a6571a81d3a3a34e90fa8a61c55e")
+        ("170303007c00000000000000011eb72ab99a97a338a211ac646d950c81a0ffd943fe66b1b390cea9d68f8380f9fc144ffb79b4b9d4e65c008c616fdb6953f1714ce5a4d4ac6879d195e3c76d51476bf56320b3588d7cd84f89bc8382127d4ed24408b410442c46dd94dd6feecbe943c1ed9a4e1208e68f26c90302615f3a9c273e", "1703030043bbbf7f1131618b89127aec3cc6feff31d23f0e1d6e2c6997517b759675d3d0adb3fd7cbaabf1a4a63c24b1a3e9bfe243ba9de7a9518dbddc28740230658bbc5c813177")
+    ]
+}
+
+/// The time the recording was made, and one long after its certificate ended.
+priv layer InDecember: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_798_000_000_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer In2060: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 2_840_000_000_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// Gives the recorded answers as long as the client says what it said then, and answers how many
+/// turns that were. With `bend` a byte that turn's answer sealed is another.
+priv fn replay(listener: std.os.Fd, bend: Option<u64>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.Malformed } {
+    let stream: Stream = stream_of(accept_soon(listener, NEVER) ?? fail Error.Timeout)?
+    defer stream.close()
+    let good: u64 = 0
+    for (said, answer) in recorded() {
+        let expected: Vec<u8> = std.enc.hex_decode_vec(said)?
+        let got = std.bytes.Bytes.new()
+        while got.len() < expected.len() { if !stream.read(mut got, NEVER)? { return good } }
+        if !std.slice.eq(got.view_of(), expected) { return good }
+        let bytes: Vec<u8> = std.enc.hex_decode_vec(answer)?
+        if bend == .Some(good) { bytes[20] ^= 1 }
+        stream.write(bytes, NEVER)?
+        good += 1
+    }
+    good
+}
+
+/// The fetch of the recording, with what came of it and how many turns it took.
+priv fn refetch(root: str, host: str, bend: Option<u64>) -> (str, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.DnsTable, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, tls.CertRejected } {
+    let roots = tls.TrustStore.new()
+    if !root.is_empty() { roots.insert_der(std.enc.hex_decode_vec(root)?)? }
+    std.sys.DnsTable.set(host, ["127.0.0.1"])
+    let (listener, port) = listen_at("127.0.0.1")?
+    let client: Client = test_client(roots)
+    let out: (str, u64) = scope {
+        let server = fork { replay(listener, bend) ?? 99 }
+        let got: Result<Reply, Error> = try { client.fetch(Request { url: "https://$host:$port/ok", headers: [Header { name: "host", value: "example.test" }] }, Limits { cap: 1000 })? }
+        client.close()
+        (told(got), std.tasks.Task.join_ok(move server))
+    }
+    std.sys.Net.close(move listener) ?? ()
+    out
+}
+
+test "a server that chooses TLS 1.2 is fetched from over TLS 1.2" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { InDecember, std.sys.Random.Fixed, std.sys.Dns.Memory } {
+            assert refetch(RECORDED_ROOT, "example.test", .None)? == ("200 hello", 3)
+        }
+    }
+}
+
+test "over TLS 1.2 too, a certificate that is not good gets no request" {
+    let why: str = "connect error sending request: client error (Connect): invalid peer certificate: "
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { InDecember, std.sys.Random.Fixed, std.sys.Dns.Memory } {
+            assert refetch("", "example.test", .None)? == ("${why}UnknownIssuer", 1)
+        }
+        provide { In2060, std.sys.Random.Fixed, std.sys.Dns.Memory } {
+            assert refetch(RECORDED_ROOT, "example.test", .None)? == ("${why}certificate expired", 1)
+        }
+    }
+}
+
+test "over TLS 1.2 too, a bent answer is an error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { InDecember, std.sys.Random.Fixed, std.sys.Dns.Memory } {
+            let (finished, turns) = refetch(RECORDED_ROOT, "example.test", .Some(1))?
+            assert finished.starts_with("connect ") && turns == 2
+            let (answer, turns) = refetch(RECORDED_ROOT, "example.test", .Some(2))?
+            assert answer.starts_with("connect ") && turns == 3
+        }
+    }
+}
