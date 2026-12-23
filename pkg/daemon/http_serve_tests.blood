@@ -373,3 +373,41 @@ test "a path is its file or a page of the app" {
     assert app_file(files, "/assets/index-old.js") == "none"
     assert app_file(files, "/assets/x") == "none"
 }
+
+/// Gets a disc and `film`, and has a player read `film` far ahead of what has arrived.
+fn behind_a_player(r: Rig, ctx: Ctx, disc: u8, film: daemon.fake.TorrentFile) -> Page needs { Served } {
+    let iso = made(disc, "iso", [("disc.iso", 40 * GI)])
+    ctx.hub.with { h =>
+        went(try { let _ = r.get(h, by_file(iso), [])?; let _ = r.get(h, by_file(film), [])? })
+        let _ = h.until("both at full speed", { jobs => rates(jobs) == [8 * MI, 8 * MI] })
+    }
+    let p = Page.to(ctx, LOCAL)
+    p.send("GET", "/${film.info_hash.id().hex()}/0/film.mkv", ["Range: bytes=40000000000-40000000099"], "")
+    ctx.hub.with { h => let _ = h.until("the iso down to 64 KiB/s", { jobs => rates(jobs) == [65_536, 8 * MI] }) }
+    p
+}
+
+test "over HTTP, the other downloads trickle while a film is behind its player" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+        provide { Disk.Fake(plenty()) } { rigged(8 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => behind_until_paused(r, ctx) })? })? } }
+}
+
+fn behind_until_paused(r: Rig, ctx: Ctx) needs { Served } {
+    let film = made(100, "film", [("film.mkv", 40 * GI)])
+    let p = behind_a_player(r, ctx, 99, film)
+    ctx.hub.with { h =>
+        went(try { let _ = h.pause([named(film)])? })
+        let _ = h.until("the iso back at full speed", { jobs => rates(jobs)[0] == 8 * MI })
+    }
+    p.close()
+}
+
+test "over HTTP, the other downloads keep trickling between ffprobe's read of a film and its player's" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+        provide { Disk.Fake(plenty()) } { rigged(8 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => between_two_reads(r, ctx) })? })? } }
+}
+
+fn between_two_reads(r: Rig, ctx: Ctx) needs { Served } {
+    behind_a_player(r, ctx, 101, made(102, "film", [("film.mkv", 40 * GI)])).close()
+    for _ in 0..30u64 { expect(ctx.hub.with { h => rates(h.jobs()) } == [65_536, 8 * MI]); nap(100) }
+}

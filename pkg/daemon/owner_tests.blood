@@ -1155,7 +1155,8 @@ fn case_the_engine_answers_while_a_download_folder_keeps_a_get_waiti(root: str, 
         FakeDisk.stall(r.downloads())
         get_behind_a_prompt(r, h, film)
         FakeDisk.let_go(r.downloads())
-        let _ = h.until("it answers", { _jobs => let done: Option<core.GetReply> = try r.get(h, by_magnet(film), []); done.is_some() })
+        let again: Result<core.GetReply, core.Error> = try r.get(h, by_magnet(film), [])
+        expect(again is .Ok(reply) && reply.outcome == core.GetOutcome.Started)
         expect(h.jobs().len() == 1)
     })
 }

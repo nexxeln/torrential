@@ -155,3 +155,20 @@ fn picks_the_video(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } 
     // A torrent with nothing to play starts no download.
     expect(ctx.hub.with { h => h.jobs().len() } == 1)
 }
+
+test "over HTTP, a play too large to get is refused before any play leaves for it" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting { plays_max: 3 * GI }, swarm, Exposure {}, { r, ctx => too_large(r, ctx, swarm) })? })? } }
+}
+
+fn too_large(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } {
+    let older = made(0xb5, "older", [("older.mp4", 2 * GI)])
+    swarm.publish(older)
+    let _ = starts(ctx, older, .None)
+    let _ = ctx.hub.with { h => h.until_all(["done"]) }
+    let huge = made(0xb6, "huge", [("huge.mkv", 60 * GI)])
+    swarm.publish(huge)
+    expect(refused_as(posted(ctx, "/api/play", "{\"ref\":\"${magnet_to(huge)}\"}")).starts_with("413 too_large: "))
+    alike(ctx.hub.with { h => h.names() }, ["older"])
+    expect(there(r.folder_of(older)))
+}

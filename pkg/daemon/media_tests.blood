@@ -186,6 +186,7 @@ test "what is kept makes room by dropping the oldest" {
     kept.put(1, "a")
     kept.put(2, "b")
     kept.put(1, "c")
+    assert [kept.get(n) ?? "-" for n in [1u32, 2]] == ["c", "b"]
     kept.put(3, "d")
     assert [kept.get(n) ?? "-" for n in [1u32, 2, 3]] == ["-", "b", "d"]
 }

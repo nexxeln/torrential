@@ -206,19 +206,45 @@ fn from_0_4_0(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error 
         // The plays came with a later version, so what one download keeps is written as that version did.
         let wrote = try old.conn.execute("INSERT INTO jobs (id, info_hash, name, dir, selection, max_size, intent, added_at, max_size_from_setup) VALUES (?1, ?2, 'job 1', x'2f646c', ?3, 7, 'running', 100, 1)", [hex(id_of(1)), text(std.json.encode(stored_job(1).info_hash)), text(std.json.encode(stored_job(1).selection))])
         expect(wrote is .Ok(_))
+        old.cache_metainfo(id_of(1), b("torrent"), 100)?
     }
     let store = open_at(path)?
     defer Store.close(move store)
     expect(run(path, "PRAGMA user_version")? == 9)
+    expect(store.jobs()?[0].metainfo == Option.Some(b("torrent")))
     let kept = stored_job(1)
     kept.magnet = .None
     expect(store.jobs()?[0].record == kept)
     let folder = host.Identity { device: 1, inode: 9 }
     store.insert(a_play(3, 200_000, false, folder), .None, 200)?
     expect(store.jobs()?[1].record == a_play(3, 200_000, false, folder))
+    let play = PlayName.new(id_of(3), 0)
+    let key = store.remove(Tombstone { id: id_of(3), name: .None, path: .None, removed_at: 300 }, .Some(Doomed { play: play.clone(), folder, bytes: 300 }))? ?? 0
+    expect(store.deletions()? == [Recorded { key, job: id_of(3), play, folder, bytes: 300 }])
 }
 
-test "a database from 0.4.0 gains plays and keeps its downloads" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => from_0_4_0(path)?; assert std.sys.Fs.exists("${path[0..path.len() - 3]}.v6.bak")? })? } }
+/// Pairs a phone in the database at `path`, and looks for it with devices opened again.
+fn a_phone_pairs(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, host.NetworkCalls } fails { core.Error } {
+    // It has a public address, so it offers a code on a machine with no network.
+    let exposure = Exposure { public_address: PublicAddress.parse("https://tv.example.com") }
+    let paired: Vec<core.Device> = []
+    {
+        let d = daemon.devices.Devices.open(Db.connect(path)?, exposure)?
+        defer d.close()
+        let code = match d.add(47919, 1_800_000_000)?.offer { .Some(o) => o.code.clone(), .None => "" }
+        let phone = std.sys.IpAddr.parse("192.168.1.40") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+        let got: Option<(core.Device, str)> = try d.pair(code, .Some("iPhone"), phone, 1_800_000_000)
+        if got is .Some(p) { paired.push(p.0.clone()) }
+    }
+    expect(paired.len() == 1)
+    let d = daemon.devices.Devices.open(Db.connect(path)?, exposure)?
+    defer d.close()
+    expect(d.list(47919).devices == paired)
+}
+
+test "a database from 0.4.0 gains devices and plays and keeps its downloads" {
+    provide { std.sys.Host, host.NetworkCalls } { with_db({ path => from_0_4_0(path)?; assert std.sys.Fs.exists("${path[0..path.len() - 3]}.v6.bak")?; a_phone_pairs(path)? })? }
+}
 
 fn stop_at(video: str, position: f64, duration: Option<f64>, at: i64) -> core.Watched fails { core.Error } { core.Watched { video: core.VideoRef.parse(video)?, position, duration, at } }
 
@@ -289,6 +315,18 @@ fn library(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     defer Shelf.close(move shelf)
     // The library outlives the engine.
     expect(shelf.saved()?.len() == 1)
+    let conn = (Db { path: path.clone() }).open()?
+    // The table refuses such a kind, so one without its checks takes its place.
+    let changed: Option<()> = try {
+        let _ = conn.exec_params("DROP TABLE library", [])?
+        let _ = conn.exec_params("CREATE TABLE library (title TEXT, kind TEXT, name TEXT, year INTEGER, rating REAL, saved_at INTEGER)", [])?
+        let _ = conn.exec_params("INSERT INTO library VALUES ('tt9999901', 'opera', 'Harbor Lights', 2019, NULL, 20)", [])?
+    }
+    bsqlite.Database.close(move conn)
+    expect(changed.is_some())
+    // An unknown kind is not a series.
+    let read: Result<Vec<core.TitleCard>, core.Error> = try shelf.saved()
+    expect(read is .Err(e) && e.code == core.ErrorCode.StateCorrupt && e.message.contains("opera"))
 }
 
 test "the library keeps each saved title card until it is unsaved" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => library(path)? })? } }

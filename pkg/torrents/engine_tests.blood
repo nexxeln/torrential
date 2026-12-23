@@ -63,9 +63,11 @@ fn Fixture.intact(f: Fixture, dir: str, n: u64) -> bool needs { std.sys.Fs } {
 }
 
 /// Seeds `add` from a session that uploads, without the pieces `lacks`, until `over`. Sends the port once it seeds, or
-/// closes `ports` when it cannot.
-fn serve(add: btorrent.AddTorrent, lacks: Vec<u32>, ports: std.sync.Channel<u16>, over: std.sync.Atomic<bool>) needs { Running } {
-    if (try seed(add, lacks, uploading(), ports, over)) is .Err(_) { ports.close() }
+/// closes `ports` when it cannot. It uploads at most `rate` bytes a second, or as fast as it can with 0.
+fn serve(add: btorrent.AddTorrent, lacks: Vec<u32>, rate: i64, ports: std.sync.Channel<u16>, over: std.sync.Atomic<bool>) needs { Running } {
+    let settings = uploading()
+    settings.upload_rate_limit = rate
+    if (try seed(add, lacks, settings, ports, over)) is .Err(_) { ports.close() }
 }
 
 /// What a session that seeds is set to.
@@ -80,6 +82,10 @@ fn seed(add: btorrent.AddTorrent, lacks: Vec<u32>, settings: btorrent.Settings, 
         let work = fork { lanes.run() }
         defer work.join_ok()
         defer session.stop()
+        // A peer on this machine is outside the session's own limits unless every address is under them, as in 0.8.1.
+        let everyone = btorrent.policy.IpFilter.new()
+        let _ = everyone.add_rule(.V4(std.sys.Ipv4Addr.UNSPECIFIED), .V4(std.sys.Ipv4Addr { addr: 0xffff_ffff }), 1)
+        session.set_peer_class_filter(move everyone)
         let p = add.clone()
         if p.metainfo is .Some(m) {
             let have = btorrent.Bitfield.full(m.layout.pieces().to_u64())
@@ -94,12 +100,15 @@ fn seed(add: btorrent.AddTorrent, lacks: Vec<u32>, settings: btorrent.Settings, 
 }
 
 /// Runs `body` with the address of a session that seeds `f` without the pieces `lacks`.
-fn seeded(f: Fixture, lacks: Vec<u32>, body: |std.sys.SocketAddr| -> () from { body }) needs { Running } {
+fn seeded(f: Fixture, lacks: Vec<u32>, body: |std.sys.SocketAddr| -> () from { body }) needs { Running } { seeded_at(0, f, lacks, { peer => body(peer) }) }
+
+/// Like `seeded`, from a session that uploads at most `rate` bytes a second.
+fn seeded_at(rate: i64, f: Fixture, lacks: Vec<u32>, body: |std.sys.SocketAddr| -> () from { body }) needs { Running } {
     let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move ports)
     let over = std.sync.Atomic.new(false)
     scope {
-        let work = fork { serve(f.add, lacks, ports, over) }
+        let work = fork { serve(f.add, lacks, rate, ports, over) }
         defer work.join_ok()
         defer over.store(true, .Release)
         match (try ports.recv()) { .Ok(port) => body(std.sys.SocketAddr.localhost(port)), .Err(_) => expect(false) }
@@ -234,6 +243,12 @@ test "a magnet fetches its file list and only the selected files" {
     }
 }
 
+/// What the bencoded dictionary `file` has at `key`, as it is written.
+fn value_of(file: [u8], key: str) -> Option<Vec<u8>> {
+    let doc: Option<btorrent.codec.Doc> = try btorrent.codec.Node.parse(file, btorrent.codec.Limits {})
+    match doc { .Some(d) => match d.get(key) { .Some(v) => .Some(v.raw().to_vec()), .None => .None }, .None => .None }
+}
+
 test "a hybrid torrent downloads by its magnet, and pad files are not listed" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
@@ -244,12 +259,18 @@ test "a hybrid torrent downloads by its magnet, and pad files are not listed" {
             seeded(f, [], { peer => started("$root/state", [peer], { mut k =>
                 k.does(.Add(daemon.AddTorrent { id: f.id, source: .Magnet(f.magnet()), save_path: "$root/dl", wanted: .None, resume_data: .None, paused: false }))
                 for e in k.until({ e => is_metadata(e) }) {
-                    if e is .Metadata { metainfo: m, .. } { expect(m.info_hash == whole.info_hash && m.files == whole.files) }
+                    if e is .Metadata { metainfo: m, .. } {
+                        expect(m.info_hash == whole.info_hash && m.files == whole.files)
+                        // A peer sends the info dictionary alone.
+                        expect(value_of(m.bytes, "info") == value_of(f.bytes, "info") && value_of(m.bytes, "piece layers").is_none())
+                    }
                 }
                 k.does(.Select { id: f.id, wanted: [true, true, true] })
                 let _ = k.until({ e => is_finished(e) })
                 k.settle(f.id)
                 for n in 0u64..3 { expect(f.intact("$root/dl", n)) }
+                let now = match (try k.torrent_file(f.id)) { .Ok(bytes) => bytes, .Err(_) => [] }
+                for key in ["info", "piece layers"] { expect(value_of(f.bytes, key).is_some() && value_of(now, key) == value_of(f.bytes, key)) }
                 // The numbers of the files leave the pad files out.
                 expect(k.ask(.Written { id: f.id, file: 1, offset: 0, length: 30_000, runs: 2 }) == .Runs([core.Slice.of(1, 1), core.Slice.of(1, 1)]))
                 expect(k.refuses(.WantRange { id: f.id, file: 3, offset: 0, length: 1 }) != "")
@@ -268,6 +289,7 @@ test "without a selection nothing downloads until files are selected" {
                 // The library counts it as finished, and the engine does not say so.
                 expect(!k.idle(SECOND / 2).any({ e => is_finished(e) }))
                 expect(k.ask(.FileProgress(f.id)) == .Progress([0, 0, 0]))
+                expect((try k.status(f.id)) is .Ok(s) && s.total_payload_download == 0)
                 k.does(.Select { id: f.id, wanted: [false, false, true] })
                 let _ = k.until({ e => is_finished(e) })
                 k.settle(f.id)
@@ -322,6 +344,47 @@ test "pieces no connected peer has are missing without a source" {
     }
 }
 
+/// The pieces `id` lacks, and how many of those no peer has.
+fn Keeper.lacks(k: Keeper, id: core.TorrentId) -> (u32, u32) {
+    let at = match k.at(id) { .Some(i) => i, .None => return (std.u32.MAX, std.u32.MAX) }
+    let count: Option<daemon.Missing> = match (try k.status(id)) { .Ok(s) => k.missing(at, s), .Err(_) => .None }
+    match count { .Some(m) => (m.pieces, m.unavailable), .None => (std.u32.MAX, std.u32.MAX) }
+}
+
+/// The torrent cut into `n` slices, each as its verified and its selected pieces.
+fn Keeper.slices(k: Keeper, id: core.TorrentId, n: u32) -> Vec<(u32, u32)> {
+    let counts: Option<Vec<(u32, u32)>> = try { [(c.verified, c.selected) for c in k.session.piece_slices(k.known(id)?, n)?] }
+    counts ?? []
+}
+
+test "a seeder that joins later brings the pieces nobody had, and every slice fills" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "sources", [("a.bin", 16 * PIECE), ("b.bin", 16 * PIECE), ("c.bin", 32 * PIECE)], .V1)
+            let lacks: Vec<u32> = [n.to_u32() for n in 16u64..64]
+            seeded(f, lacks, { partial => seeded_at(128 * 1024, f, [], { slow => started("$root/state", [partial], { mut k =>
+                k.does(.Add(f.order("$root/dl", [true, false, true])))
+                let end = std.sys.Clock.now() + PATIENCE
+                while k.lacks(f.id) != (32, 32) && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
+                // The only peer has none of c.bin.
+                expect(k.lacks(f.id) == (32, 32))
+                let joined: Option<()> = try { k.session.connect_peer(k.known(f.id)?, slow)? }
+                expect(joined.is_some())
+                while k.lacks(f.id).1 != 0 && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
+                let (missing, unavailable) = k.lacks(f.id)
+                expect(missing > 0 && unavailable == 0)
+                let _ = k.until({ e => is_finished(e) })
+                expect(k.lacks(f.id) == (0, 0))
+                expect(k.slices(f.id, 64) == [if n >= 16 && n < 32 { (0u32, 0u32) } else { (1, 1) } for n in 0u64..64])
+                // Uneven runs of 21, 21, and 22 pieces.
+                expect(k.slices(f.id, 3) == [(16, 16), (10, 10), (22, 22)])
+                // Each piece covers two slices.
+                expect(k.slices(f.id, 128) == [if n >= 32 && n < 64 { (0u32, 0u32) } else { (1, 1) } for n in 0u64..128])
+            }) }) })
+        })?
+    }
+}
+
 test "slices fill as pieces arrive, and skipped files stay unwanted" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
@@ -363,7 +426,7 @@ test "a check finds a damaged piece, and downloading repairs it" {
                 // Removing a torrent keeps its files.
                 k.does(.Remove(f.id))
                 let _ = k.until({ e => is_removed(e) })
-                expect(f.intact("$root/dl", 1))
+                expect(bytes_at("$root/dl/recheck/a.bin") == hurt && f.intact("$root/dl", 1))
                 expect(k.refuses(.Pause(f.id)) == "unknown torrent: ${f.id.hex()}")
             })
             seeded(f, [], { peer => started("$root/state", [peer], { mut k =>
@@ -600,6 +663,70 @@ test "a wanted range arrives, and written pieces are counted" {
                 expect(k.refuses(.Written { id: f.id, file: 1, offset: size, length: 1, runs: 1 }) == past)
             }) })
         })?
+    }
+}
+
+test "a wanted range is written before most of the file, and then the rest comes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "film", [("a.bin", 32 * PIECE), ("film.mkv", 128 * PIECE), ("z.bin", 32 * PIECE)], .V1)
+            let (size, offset, length) = (128 * PIECE, 1_300_000u64, 100_000u64)
+            seeded_at(256 * 1024, f, [], { peer => started("$root/state", [peer], { mut k =>
+                k.does(.Add(f.order("$root/dl", [false, true, false])))
+                // Nothing has arrived yet.
+                expect(k.ask(.WantRange { id: f.id, file: 1, offset, length }) == .Have(0))
+                let end = std.sys.Clock.now() + PATIENCE
+                let here = false
+                while !here && std.sys.Clock.now() < end {
+                    let _ = k.idle(SECOND / 20)
+                    here = k.ask(.WantRange { id: f.id, file: 1, offset, length }) == .Have(length)
+                }
+                expect(here && k.has(f.id) < size / 2)
+                let disk = bytes_at("$root/dl/film/film.mkv")
+                expect(disk[offset..offset + length] == f.contents[1][offset..offset + length])
+                let counts: Option<Vec<(u32, u32)>> = try { [(c.verified, c.selected) for c in k.session.written_pieces(k.known(f.id)?, 1, 0, size, 200)?] }
+                let runs = counts ?? []
+                expect(runs.len() == 200)
+                for n in 0..runs.len() {
+                    let (written, pieces) = runs[n]
+                    // A run is shorter than a piece.
+                    expect(pieces == 1 || pieces == 2)
+                    let (from, to) = (n * size / 200, (n + 1) * size / 200)
+                    if written == pieces { expect(disk[from..to] == f.contents[1][from..to]) }
+                }
+                let _ = k.until({ e => is_finished(e) })
+                k.settle(f.id)
+                let halves: Option<Vec<(u32, u32)>> = try { [(c.verified, c.selected) for c in k.session.written_pieces(k.known(f.id)?, 1, 0, size, 2)?] }
+                expect(halves == .Some([(64, 64), (64, 64)]))
+            }) })
+        })?
+    }
+}
+
+/// The first failure to listen that a session says of `interfaces`, and the port it listens on.
+fn cannot_listen(interfaces: str) -> (str, u16) needs { Running } fails { btorrent.Error } {
+    let settings = uploading()
+    settings.listen_interfaces = interfaces.clone()
+    let (session, lanes) = btorrent.start(btorrent.Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer session.stop()
+        let end = std.sys.Clock.now() + 10 * SECOND
+        let said = ""
+        while said == "" && std.sys.Clock.now() < end {
+            for p in session.wait_alerts(100_000_000)? {
+                if p.alert is .ListenFailed { address, operation, error, .. } && said == "" { said = "${address.port()} ${operation.name()} ${error.category}" }
+            }
+        }
+        (said, session.listen_port())
+    }
+}
+
+test "an address this computer does not have cannot be listened on, and the library says so" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        assert cannot_listen("192.0.2.1:6881")? == ("6881 sock_bind system", 0)
     }
 }
 

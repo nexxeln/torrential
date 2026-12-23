@@ -90,7 +90,8 @@ test "the plays folder holds 20 GiB unless config.yaml says otherwise" {
 test "torrent_interface names one interface" {
     assert of("torrent_interface: wg0\n")?.torrent_interface == Option.Some("wg0")
     assert wrong("updates: auto\ntorrent_interface: wg0,eth0\n") == "2: torrent_interface \"wg0,eth0\" is not a network interface name; use one like wg0"
-    assert !is_interface_name("") && !is_interface_name("..") && !is_interface_name("a234567890123456") && is_interface_name("a23456789012345")
+    for good in ["wg0", "tun0", "wg-mullvad", "proton_0", "en0.100", "fifteen-chars-x"] { assert is_interface_name(good) }
+    for bad in ["", ".", "..", "wg0,eth0", "wg0:6881", "wg 0", "wg0/1", "sixteen-chars-xx", "wé0"] { assert !is_interface_name(bad) }
 }
 
 test "bad preferences name the line" {

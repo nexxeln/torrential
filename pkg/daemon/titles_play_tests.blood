@@ -472,7 +472,7 @@ test "title play: replace plays another source and then pauses the one that stal
     }
 }
 
-const NIGHT_LINK: str = "https://index.example/night.torrent"
+const NIGHT_LINK: str = "https://archive.org/download/night_of_the_living_dead/night_of_the_living_dead_archive.torrent"
 
 fn linked_pair() -> Vec<daemon.fake.TorrentFile> {
     [made(0xe3, "night_of_the_living_dead", [("night_of_the_living_dead.mp4", 700 * MI)]), made(0xe4, "Night.of.the.Living.Dead.1968.720p.x264", [("Night.1968.720p.mp4", 2 * GI)])]
