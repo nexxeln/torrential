@@ -1,0 +1,324 @@
+/// The player's settings: subtitles and their timing and look, the audio track, the way to its other sources, and the
+/// speed. Up and Down move through a page's rows, Right or Enter opens a row that leads on, Left or Backspace goes back
+/// a page, and Escape or a remote's Back goes back or closes.
+namespace web
+
+const ITEMS: str = "[data-item]:not(:disabled)"
+const ROW: str = "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm text-ink hover:bg-white/10 focus-visible:bg-white/10 focus-visible:outline-none disabled:text-pencil disabled:hover:bg-transparent pointer-coarse:min-h-11 tv:focus:bg-white/25"
+
+pub fn audio_label(track: web.api.AudioTrack) -> str needs { web.Browser } {
+    if track.language is .Some(tag) { if web.language.code(tag) is .Some(language) { return web.language.name(language) } }
+    match track.title { .Some(t) => t.clone(), .None => "Track ${track.stream}" }
+}
+
+fn audio_detail(track: web.api.AudioTrack) -> str {
+    let layout = match track.channels { 1 => "mono", 2 => "stereo", 6 => "5.1", 8 => "7.1", _ => "${track.channels} channels" }
+    let title: Option<str> = .None
+    if track.language is .Some(tag) { if web.language.code(tag).is_some() { title = track.title.clone() } }
+    web.text.joined([title.filter { t => !t.is_empty() }, .Some(std.text.upper(track.codec)), .Some(layout)], " · ")
+}
+
+/// `0.3 s later`, `2.5 s earlier`, or `In sync`.
+pub fn offset_text(seconds: f64) -> str {
+    if seconds == 0.0 { return "In sync" }
+    "${web.text.fixed(std.f64.abs(seconds), 1)} s ${if seconds > 0.0 { "later" } else { "earlier" }}"
+}
+
+fn speed_word(speed: f64) -> str { if speed == 1.0 { "Normal" } else { "${web.text.number(speed)}×" } }
+
+fn menu_items(menu: web.js.Val) -> Vec<web.js.Val> needs { Page } {
+    let all = menu.call("querySelectorAll", [web.js.text(ITEMS)])
+    [all.at(i) for i in 0..all.get("length").number().to_u64()]
+}
+
+/// A page of the menu came up: its choice in effect takes focus, or its first row.
+fn menu_focus(menu: web.js.Val) needs { Page } {
+    let items = menu_items(menu)
+    for item in items {
+        if item.call("getAttribute", [web.js.text("aria-checked")]).to_text() == "true" {
+            let _ = item.call("focus", [])
+            return
+        }
+    }
+    if !items.is_empty() { let _ = items[0].call("focus", []) }
+}
+
+/// Goes up a page, or closes the menu from its first one.
+fn App.menu_up(mut a: App) needs { Page } {
+    a.quiet = false
+    if a.stage.menu.len() > 1 { let _ = a.stage.menu.try_pop() } else { a.menu_close() }
+}
+
+fn App.menu_key(mut a: App, ev: web.js.Val) needs { Page } {
+    a.quiet = true
+    let press = web.keys.Press.of(ev)
+    if press.key != "Backspace" && press.is_back() {
+        swallow(ev)
+        a.menu_up()
+        return
+    }
+    let items = menu_items(ev.get("currentTarget"))
+    let focused = web.js.document().get("activeElement")
+    let slides = focused.get("tagName").to_text() == "INPUT"
+    let n = items.len()
+    let at = items.find_index { i => i.same(focused) }
+    match press.key {
+        "ArrowDown" | "ArrowUp" => {
+            swallow(ev)
+            if n == 0 { return }
+            // The original counts a row it does not find as the one before the first.
+            let to = match at {
+                .Some(i) => if press.key == "ArrowDown" { (i + 1) % n } else { (i + n - 1) % n },
+                .None => if press.key == "ArrowDown" { 0 } else { (n + n - 2) % n },
+            }
+            let _ = items[to].call("focus", [])
+        }
+        "Home" | "End" => {
+            swallow(ev)
+            if n > 0 { let _ = items[if press.key == "Home" { 0 } else { n - 1 }].call("focus", []) }
+        }
+        "ArrowRight" => {
+            if slides || !focused.call("hasAttribute", [web.js.text("data-leads")]).truthy() { return }
+            swallow(ev)
+            let _ = focused.call("click", [])
+        }
+        "ArrowLeft" | "Backspace" => {
+            if slides || a.stage.menu.len() < 2 { return }
+            swallow(ev)
+            a.menu_up()
+        }
+        _ => {}
+    }
+}
+
+/// A click outside the menu closes it, before what it landed on hears it.
+pub fn App.menu_outside(mut a: App, ev: web.js.Val) needs { Page } {
+    if a.stage.menu.is_empty() || ev.get("target").within("[data-menu-root]") { return }
+    a.menu_close()
+}
+
+/// A row that leads to another page.
+fn menu_link(label: str, value: str, move message: Msg) -> web.dom.Node {
+    press(ROW, move message, [set("role", "menuitem"), set("data-item", ""), set("data-leads", "")], [
+        say("span", "flex-1", label.clone()),
+        if value.is_empty() { none() } else { say("span", "max-w-36 truncate text-soft", value.clone()) },
+        svg(web.icon.chevron_right_16(), "size-4 shrink-0 fill-pencil"),
+    ])
+}
+
+/// One of a set of choices, with a tick on the one in effect.
+fn menu_choice(checked: bool, barred: bool, label: str, detail: str, move mark: web.dom.Node, move message: Msg) -> web.dom.Node {
+    press("group/choice $ROW items-start", move message, [set("role", "menuitemradio"), set("aria-checked", word(checked)), set("data-item", ""), disabled(barred)], [
+        svg(web.icon.check_16(), "size-4 h-lh shrink-0 fill-action group-aria-[checked=false]/choice:invisible"),
+        div("min-w-0 flex-1", [
+            div("flex items-center gap-2", [say("div", "min-w-0 flex-1 truncate", label.clone()), move mark]),
+            if detail.is_empty() { none() } else { say("div", "truncate text-xs text-pencil", detail.clone()) },
+        ]),
+    ])
+}
+
+fn menu_section(title: str, move kids: Vec<web.dom.Node>) -> web.dom.Node {
+    let _ = try kids.insert(0, say("div", "px-2.5 pt-1.5 pb-1 text-xs font-medium text-pencil", title.clone()))
+    el("div", "mt-1 border-t border-white/8 pt-1", [set("role", "group"), set("aria-label", title)], move kids)
+}
+
+/// A quiet line: what is loading, or that there is nothing.
+fn menu_note(words: str) -> web.dom.Node { say("p", "px-2.5 py-1.5 text-xs text-pretty text-pencil", words.clone()) }
+
+/// A small button inside a row, such as the minus and plus of a stepper. `pressed` is empty for one that is no choice.
+fn menu_button(label: str, pressed: str, move message: Msg, move shows: web.dom.Node) -> web.dom.Node {
+    press("flex h-7 min-w-7 items-center justify-center rounded-md px-2 text-sm font-medium text-ink inset-ring inset-ring-white/10 hover:bg-white/10 focus-visible:bg-white/15 focus-visible:outline-none aria-pressed:bg-white/15 aria-pressed:inset-ring-white/25 pointer-coarse:h-11 pointer-coarse:min-w-11 tv:focus:bg-white/30", move message, [
+        set("data-item", ""), set("aria-label", label), set("title", label), set_if(!pressed.is_empty(), "aria-pressed", pressed),
+    ], [move shows])
+}
+
+/// A labelled row holding small controls.
+fn menu_row(label: str, move kids: Vec<web.dom.Node>) -> web.dom.Node {
+    el("div", "flex items-center gap-2 px-2.5 py-1.5 text-sm text-ink", [set("role", "group"), set("aria-label", label)], [
+        say("span", "flex-1", label.clone()), div("flex items-center gap-1", move kids),
+    ])
+}
+
+/// An input that slides between `least` and `most`.
+fn range(name: str, label: str, classes: str, bounds: (f64, f64, f64), value: f64, level: f64, move moved: Msg) -> web.dom.Node {
+    el("input", classes, [
+        set("type", "range"), set("name", name), set("aria-label", label), set("min", web.text.number(bounds.0)), set("max", web.text.number(bounds.1)),
+        set("step", web.text.number(bounds.2)), .Text { name: "value", value: web.text.number(value) }, on("input", move moved), style("--level", percentage(level)),
+    ], [])
+}
+
+fn App.track_row(a: App, t: web.tracks.Track) -> web.dom.Node {
+    let mark = none()
+    if t.is_online() {
+        mark = el("span", "shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium whitespace-nowrap text-soft inset-ring inset-ring-white/10 data-exact:text-action data-exact:inset-ring-action/30", [set_if(t.exact, "data-exact", "")], [
+            txt(if t.exact { "Online · exact" } else { "Online" }),
+        ])
+    }
+    let shows = match a.stage.subtitles.chosen() { .Some(c) => c.key == t.key, .None => false }
+    menu_choice(shows, t.source.is_none(), t.label, t.detail, move mark, a.on_stage(.Pick { key: t.key.clone() })).keyed(t.key)
+}
+
+/// What was found online, by language.
+struct Languages {
+    /// One track per language: the one in use if it is in that language, else the language's best.
+    near: Vec<web.tracks.Track> = []
+    /// Languages the person has not asked for.
+    far: Vec<web.tracks.Track> = []
+    /// Every track in the language of the online one in use.
+    versions: Vec<web.tracks.Track> = []
+}
+
+fn App.languages(a: App) -> Languages needs { Page } {
+    let found = a.stage.subtitles.found()
+    let chosen = a.stage.subtitles.chosen()
+    let best: Vec<web.tracks.Track> = []
+    for t in found { if !best.any({ b => b.tag == t.tag }) { best.push(t.clone()) } }
+    let wanted = web.language.preferred(web.storage.preferences().subtitles)
+    wanted.push("en")
+    let out = Languages {}
+    for t in in_order(move best, { t => t.label.clone() }, "") {
+        let used = match chosen { .Some(c) => c.tag == t.tag, .None => false }
+        let own: Option<str> = match t.tag { .Some(tag) => web.language.code(tag), .None => .None }
+        let shows = t.clone()
+        if used && chosen is .Some(c) { if c.is_online() { shows = c.clone() } }
+        if used || wanted.contains(own ?? "") { out.near.push(shows) } else { out.far.push(shows) }
+    }
+    if chosen is .Some(c) { if c.is_online() { for t in found { if t.tag == c.tag { out.versions.push(t.clone()) } } } }
+    out
+}
+
+fn App.settings_view(a: App) -> web.dom.Node needs { Page } {
+    let depth = a.stage.menu.len()
+    if depth == 0 { return none() }
+    let page = a.stage.menu[depth - 1]
+    let chosen = a.stage.subtitles.chosen()
+    let kids: Vec<web.dom.Node> = []
+    let title = ""
+    let name = ""
+    match page {
+        .Main => {
+            name = "main"
+            title = "Settings"
+            kids = [
+                menu_link("Subtitles", match chosen { .Some(c) => c.label, .None => "Off" }, a.on_stage(.Open(.Subtitles))),
+                a.audio_link(),
+                match a.player.current {
+                    .Some(c) => match c.started.release { .Some(r) => menu_link("Source", web.release.source_name(r), a.on_stage(.OpenSources)), .None => none() },
+                    .None => none(),
+                },
+                menu_link("Speed", speed_word(a.stage.seen.speed), a.on_stage(.Open(.Speed))),
+                menu_link("Subtitle style", "", a.on_stage(.Open(.Style))),
+            ]
+        }
+        .Subtitles => {
+            name = "subtitles"
+            title = "Subtitles"
+            kids = [menu_choice(chosen.is_none(), false, "Off", "", none(), a.on_stage(.Pick { key: "" }))]
+            for t in a.stage.subtitles.local { kids.push(a.track_row(t)) }
+            kids.push(a.online_section())
+            kids.push(a.timing_section())
+        }
+        .Languages => {
+            name = "languages"
+            title = "Languages"
+            for t in a.languages().far { kids.push(a.track_row(t)) }
+        }
+        .Versions => {
+            name = "versions"
+            title = "${match chosen { .Some(c) => c.label, .None => "Online" }} versions"
+            for t in a.languages().versions { kids.push(a.track_row(t)) }
+            kids.push(menu_note("A version made for another release can run early or late. Shift its timing with G and H.").keyed("note"))
+        }
+        .Style => {
+            name = "style"
+            title = "Subtitle style"
+            kids = a.style_rows()
+        }
+        .Audio => {
+            name = "audio"
+            title = "Audio"
+            let heard = a.stage.heard()
+            for t in a.stage.media.audio {
+                kids.push(menu_choice(heard == Option.Some(t.stream), false, audio_label(t), audio_detail(t), none(), a.on_stage(.Hear { stream: t.stream })).keyed("${t.stream}"))
+            }
+        }
+        .Speed => {
+            name = "speed"
+            title = "Speed"
+            for speed in SPEEDS { kids.push(menu_choice(speed == a.stage.seen.speed, false, speed_word(speed), "", none(), a.on_stage(.Speed(speed)))) }
+        }
+    }
+    let leads = depth > 1
+    let _ = try kids.insert(0, if leads {
+        press("$ROW font-medium", a.on_stage(.MenuBack), [set("role", "menuitem"), set("data-back", "")], [svg(web.icon.chevron_left_16(), "size-4 shrink-0 fill-soft"), txt(title.clone())])
+    } else {
+        say("div", "px-2.5 pt-2 pb-1.5 text-xs font-medium text-pencil", title.clone())
+    })
+    el("div", "absolute right-(--edge-right) bottom-full z-20 mb-3 sm:right-0 max-h-[min(78vh,--spacing(144))] w-80 max-w-[calc(100vw-(--spacing(6)))] animate-pop overflow-x-hidden overflow-y-auto overscroll-contain rounded-2xl bg-neutral-900/85 p-1.5 inset-ring inset-ring-white/10 backdrop-blur-xl motion-reduce:animate-none", [
+        set("role", "menu"), set("aria-label", title), on("keydown", a.on_stage(.MenuKey)),
+    ], [
+        el("div", "animate-page motion-reduce:animate-none", [style("--page-from", if leads { "10px" } else { "-10px" }), .Ready { message: a.on_stage(.MenuShown) }], move kids).keyed(name),
+    ])
+}
+
+fn App.audio_link(a: App) -> web.dom.Node needs { Page } {
+    let tracks = a.stage.media.audio
+    if tracks.len() < 2 { return none() }
+    let heard = a.stage.heard()
+    let i = tracks.find_index { t => heard == Option.Some(t.stream) }
+    menu_link("Audio", audio_label(tracks[i ?? 0]), a.on_stage(.Open(.Audio)))
+}
+
+fn App.online_section(a: App) -> web.dom.Node needs { Page } {
+    let kids: Vec<web.dom.Node> = [match a.stage.subtitles.lookup {
+        .Looking => menu_note("Looking for subtitles online."),
+        .Nothing => menu_note("No subtitles were found online for this video."),
+        .Failed => menu_note("The online lookup did not answer."),
+        .Found(_) => none(),
+    }]
+    let sorted = a.languages()
+    for t in sorted.near { kids.push(a.track_row(t)) }
+    if sorted.versions.len() > 1 {
+        kids.push(menu_link("Other ${sorted.versions[0].label} versions", "${sorted.versions.len() - 1}", a.on_stage(.Open(.Versions))).keyed("versions"))
+    }
+    if !sorted.far.is_empty() {
+        kids.push(menu_link(if sorted.near.is_empty() { "Languages" } else { "More languages" }, "${sorted.far.len()}", a.on_stage(.Open(.Languages))).keyed("more"))
+    }
+    menu_section("Found online", move kids)
+}
+
+fn App.timing_section(a: App) -> web.dom.Node {
+    let first = if a.stage.subtitles.chosen().is_none() { menu_note("Turn a subtitle on to shift its timing.") } else {
+        menu_row(offset_text(a.stage.offset), [
+            menu_button("Show subtitles 0.1 s earlier (G)", "", a.on_stage(.Shift(-0.1)), svg(web.icon.minus_16(), "size-4 fill-ink")),
+            menu_button("Show subtitles 0.1 s later (H)", "", a.on_stage(.Shift(0.1)), svg(web.icon.plus_16(), "size-4 fill-ink")),
+            if a.stage.offset == 0.0 { none() } else { menu_button("Put subtitles back in sync", "", a.on_stage(.InSync), txt("Reset")) },
+        ])
+    }
+    menu_section("Timing and look", [move first, menu_link("Style", "", a.on_stage(.Open(.Style)))])
+}
+
+fn App.style_rows(a: App) -> Vec<web.dom.Node> {
+    let now = a.stage.style
+    let sizes: Vec<web.dom.Node> = []
+    for s in [("S", "Small", 0.8f64), ("M", "Medium", 1.0f64), ("L", "Large", 1.3f64), ("XL", "Extra large", 1.65f64)] {
+        sizes.push(menu_button("${s.1} subtitles", word(now.scale == s.2), a.on_stage(.Scale(s.2)), txt(s.0.clone())))
+    }
+    let backings: Vec<web.dom.Node> = []
+    for b in [("Shadow", web.storage.Backing.Shadow), ("Outline", web.storage.Backing.Outline), ("Box", web.storage.Backing.Box)] {
+        backings.push(menu_button("${b.0} behind subtitles", word(now.backing == b.1), a.on_stage(.Backing(b.1)), txt(b.0.clone())))
+    }
+    [
+        menu_row("Size", move sizes),
+        menu_row("Background", move backings),
+        menu_row("Height", [
+            range("subtitle-height", "Subtitle height above the bottom edge", "slider w-32", (2.0, 40.0, 1.0), now.lift, (now.lift - 2.0) / 38.0 * 100.0, a.on_stage(.Lift)).with(set("data-item", "")),
+        ]),
+    ]
+}
+
+test "an offset reads as how far the lines are from the sound" {
+    assert offset_text(0.0) == "In sync"
+    assert offset_text(0.3) == "0.3 s later"
+    assert offset_text(-2.5) == "2.5 s earlier"
+}

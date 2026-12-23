@@ -1,0 +1,223 @@
+/// The subtitle tracks of one video, and which one shows.
+namespace web.tracks
+
+@derive(Eq, Show)
+pub enum Source {
+    /// A subtitle file of the torrent.
+    File { index: u32 },
+    /// A text track inside the video file.
+    Embedded { stream: u32 },
+    /// A subtitle the engine found on a subtitle site.
+    Online { id: str },
+}
+
+@derive(Eq, Show)
+pub struct Track {
+    /// Stable for one video file. Names the track in the offset memory.
+    pub key: str
+    pub label: str
+    pub detail: str
+    /// ISO 639-1, when the track's language is one the browser can name.
+    pub language: Option<str>
+    /// The track's own language tag, which tells regional forms apart.
+    pub tag: Option<str>
+    /// Online tracks made for this exact file fit its timing. Tracks of the torrent always do.
+    pub exact: bool
+    /// None for picture subtitles, which cannot be drawn as text.
+    pub source: Option<Source>
+}
+
+pub fn Track.is_online(t: Track) -> bool { t.source is .Some(.Online { .. }) }
+
+/// Tracks of the torrent: its subtitle files, then the video's own tracks.
+pub fn local(files: Vec<web.api.Streamed>, embedded: Vec<web.api.SubtitleTrack>) -> Vec<Track> needs { web.Browser } {
+    let out: Vec<Track> = []
+    for f in files {
+        let language = web.language.in_path(f.path)
+        let name = web.release.file_name(f.path)
+        out.push(Track {
+            key: "file:${f.index}",
+            label: match language { .Some(l) => web.language.name(l), .None => name.clone() },
+            detail: if language.is_some() { name } else { "A file in this torrent" },
+            language: language.clone(), tag: language, exact: true, source: .Some(.File { index: f.index }),
+        })
+    }
+    for t in embedded {
+        let language: Option<str> = match t.language { .Some(tag) => web.language.code(tag), .None => .None }
+        let named: Option<str> = match language { .Some(l) => .Some(web.language.name(l)), .None => .None }
+        let title: Option<str> = if t.title == named { .None } else { t.title.clone() }
+        let forced: Option<str> = if t.forced { .Some("forced") } else { .None }
+        let notes = web.text.joined([.Some("In the video file"), title, forced], " · ")
+        out.push(Track {
+            key: "embedded:${t.stream}",
+            label: match named { .Some(n) => n, .None => match t.title { .Some(n) => n.clone(), .None => "Track ${t.stream}" } },
+            detail: if t.text { notes } else { "Picture subtitles, not shown here" },
+            language, tag: t.language.clone(), exact: true,
+            source: if t.text { .Some(.Embedded { stream: t.stream }) } else { .None },
+        })
+    }
+    out
+}
+
+/// What the online lookup found, exact matches before the rest, in the engine's order otherwise.
+pub fn online(found: Vec<web.api.OnlineSubtitle>) -> Vec<Track> needs { web.Browser } {
+    let out: Vec<Track> = []
+    for exact in [true, false] {
+        for s in found {
+            if s.exact != exact { continue }
+            out.push(Track {
+                key: "online:${s.id}", label: web.language.label(s.language), detail: (s.name ?? "").clone(), language: web.language.code(s.language),
+                tag: .Some(s.language.clone()), exact, source: .Some(.Online { id: s.id.clone() }),
+            })
+        }
+    }
+    out
+}
+
+/// What the online lookup has found so far.
+pub enum Lookup {
+    Looking,
+    /// Best first within each language, exact matches before the rest.
+    Found(Vec<Track>),
+    Nothing,
+    Failed,
+}
+
+/// The exact match to show in place of `showing`, an online track timed for another release, or None to keep it. A
+/// track the person `picked` from the menu stays.
+pub fn upgrade(showing: Option<Track>, picked: str, found: Vec<Track>) -> Option<Track> {
+    if showing is .Some(s) {
+        if s.exact || s.key == picked { return .None }
+        return found.find { t => t.exact && t.tag == s.tag }
+    }
+    .None
+}
+
+fn best_in(tracks: Vec<Track>, languages: Vec<str>) -> Option<Track> {
+    for l in languages {
+        for t in tracks { if t.source.is_some() && t.language is .Some(own) && own == l { return .Some(t.clone()) } }
+    }
+    .None
+}
+
+/// The tracks of one video and which one shows. The online lookup runs beside playback and never holds it up. When
+/// the person has subtitles on in a language the torrent lacks, the best online track in that language turns on by
+/// itself once it is found, and gives way to one timed for this exact file when the engine finds that later.
+pub struct Subtitles {
+    pub local: Vec<Track> = []
+    pub lookup: Lookup = .Looking
+    /// The key of the track showing. Empty for none.
+    pub key: str = ""
+    /// The language the person has subtitles on in. Empty for off.
+    wanted: str = ""
+    /// The person has chosen in this session, so nothing turns on by itself any more.
+    decided: bool = false
+    /// The track the person last picked from the menu.
+    picked: str = ""
+    last: str = ""
+}
+
+fn one(language: str) -> Vec<str> { if language.is_empty() { [] } else { [language.clone()] } }
+
+pub fn Subtitles.new(move local: Vec<Track>, wanted: str) -> Subtitles {
+    let key = match best_in(local, one(wanted)) { .Some(t) => t.key, .None => "" }
+    Subtitles { local, wanted: wanted.clone(), last: key.clone(), key }
+}
+
+pub fn Subtitles.found(s: Subtitles) -> Vec<Track> { match s.lookup { .Found(all) => all.clone(), _ => [] } }
+
+pub fn Subtitles.chosen(s: Subtitles) -> Option<Track> {
+    if s.key.is_empty() { return .None }
+    for t in s.local { if t.key == s.key { return .Some(t.clone()) } }
+    if s.lookup is .Found(all) { for t in all { if t.key == s.key { return .Some(t.clone()) } } }
+    .None
+}
+
+/// Takes what the lookup found, and what that turns on.
+pub fn Subtitles.heard(mut s: Subtitles, move found: Vec<Track>) {
+    if !s.decided && s.key.is_empty() { if best_in(found, one(s.wanted)) is .Some(t) { s.turn(t.key) } }
+    s.lookup = .Found(found)
+    s.better()
+}
+
+fn Subtitles.turn(mut s: Subtitles, key: str) {
+    s.key = key.clone()
+    s.last = key.clone()
+}
+
+/// A track that turned on by itself gives way to an exact one.
+fn Subtitles.better(mut s: Subtitles) {
+    let found = s.found()
+    let showing = found.find { t => t.key == s.key }
+    if upgrade(showing, s.picked, found) is .Some(t) { s.turn(t.key) }
+}
+
+/// Shows a track, or none with an empty key. Remembers the language.
+fn Subtitles.show(mut s: Subtitles, key: str) needs { web.js.Js } {
+    s.decided = true
+    if !key.is_empty() { s.last = key.clone() }
+    s.key = key.clone()
+    let language: Option<str> = match s.chosen() { .Some(t) => t.language, .None => .None }
+    if key.is_empty() || language.is_some() {
+        s.wanted = (language ?? "").clone()
+        let p = web.storage.preferences()
+        p.subtitles = language
+        web.storage.save_preferences(p)
+    }
+}
+
+/// The person picks a track, or turns subtitles off with an empty key.
+pub fn Subtitles.choose(mut s: Subtitles, key: str) needs { web.js.Js } {
+    if !key.is_empty() { s.picked = key.clone() }
+    s.show(key)
+}
+
+/// Turns subtitles off, or on: the track last shown, else one in a preferred language from the torrent, else the best
+/// online one. False when there is nothing to turn on.
+pub fn Subtitles.toggle(mut s: Subtitles) -> bool needs { web.js.Js } {
+    if !s.key.is_empty() {
+        s.show("")
+        return true
+    }
+    let found = s.found()
+    let languages = web.language.preferred(if s.wanted.is_empty() { .None } else { .Some(s.wanted.clone()) })
+    let last = s.last.clone()
+    let pick: Option<Track> = .None
+    for t in s.local { if pick.is_none() && t.key == last && t.source.is_some() { pick = .Some(t.clone()) } }
+    for t in found { if pick.is_none() && t.key == last { pick = .Some(t.clone()) } }
+    if pick.is_none() { pick = best_in(s.local, languages) }
+    if pick.is_none() { pick = best_in(found, languages) }
+    for t in s.local { if pick.is_none() && t.source.is_some() { pick = .Some(t.clone()) } }
+    match pick {
+        .Some(t) => {
+            s.show(t.key)
+            s.better()
+            true
+        }
+        .None => false,
+    }
+}
+
+/// An online subtitle the engine listed for Sintel's sintel-2048-surround.mp4.
+fn listed(id: str, tag: str, exact: bool) -> Track {
+    Track { key: "online:$id", label: tag.clone(), detail: "", language: .None, tag: .Some(tag.clone()), exact, source: .Some(.Online { id: id.clone() }) }
+}
+
+fn key_of(t: Option<Track>) -> str { match t { .Some(t) => t.key.clone(), .None => "none" } }
+
+test "an exact match replaces a track the player picked by itself and leaves one the person picked" {
+    let by_name = listed("6738585", "spa", false)
+    let by_hash: Vec<Track> = [listed("3871796", "eng", true), listed("3861485", "spa", true), by_name.clone()]
+    assert key_of(upgrade(.Some(by_name.clone()), "", by_hash)) == "online:3861485"
+    assert key_of(upgrade(.Some(by_name.clone()), "online:3871796", by_hash)) == "online:3861485"
+    assert upgrade(.Some(by_name), "online:6738585", by_hash).is_none()
+}
+
+test "only an exact match in the same language replaces a track" {
+    let by_name = listed("6738585", "spa", false)
+    let by_hash: Vec<Track> = [listed("3871796", "eng", true), listed("3861485", "spa", true), by_name.clone()]
+    assert upgrade(.Some(by_name.clone()), "", [listed("3871796", "eng", true), by_name.clone()]).is_none()
+    assert upgrade(.Some(by_hash[1].clone()), "", by_hash).is_none()
+    assert upgrade(.None, "", by_hash).is_none()
+    assert (upgrade(.Some(by_name), "", by_hash) is .Some(t)) && t.tag == Option.Some("spa")
+}

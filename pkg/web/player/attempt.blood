@@ -1,0 +1,76 @@
+/// What the engine says while it finds a source of a film or an episode that plays.
+namespace web
+
+/// A source the engine passed over, with its name when the engine had named it.
+pub struct Passed { release: str, name: str, reason: core.Skip }
+
+/// The source under test, and what is being checked about it.
+struct Trying { rank: u32, of: u32, release: core.Release, check: Option<core.Check> }
+
+/// What the engine has said so far about one title play.
+pub struct Attempt {
+    /// The film or episode, which the engine chooses for a series.
+    video: str = ""
+    title: Option<core.TitleCard> = .None
+    episode: Option<core.EpisodeInfo> = .None
+    /// How many sources the search found, once it has.
+    found: Option<u32> = .None
+    trying: Option<Trying> = .None
+    /// Oldest first.
+    passed: Vec<Passed> = []
+    /// Every release the engine has named, by ID.
+    named: Vec<(str, str)> = []
+}
+
+/// The source that plays: a release of a film or an episode, or for a torrent's file, only its download.
+pub struct Started {
+    video: str
+    release: Option<core.Release>
+    play: web.api.PlayInfo
+    /// Seconds to start at, or None for the beginning.
+    resume_at: Option<f64>
+    /// The languages its audio should be in, best first, by ISO 639 code. Empty when they are not known.
+    hears: Vec<str>
+}
+
+/// How a start ended: what started, or why nothing did.
+pub enum Ended { Playing(Started), Failed { error: web.api.Error, tried: Vec<Passed> } }
+
+/// What a list may call the source that plays: the release it was found as, or the download it is now.
+fn Started.ids(s: Started) -> Vec<str> { [match s.release { .Some(r) => r.id.text(), .None => "" }, s.play.id.clone()] }
+
+fn Attempt.pass(a: Attempt, release: core.ReleaseId, reason: core.Skip) -> Passed {
+    let id = release.text()
+    let name: str = match (a.named.find { n => n.0 == id }) { .Some(n) => n.1, .None => "" }
+    Passed { release: id, name, reason: reason.clone() }
+}
+
+/// Takes one line of the engine's stream. The last one says how it ended.
+pub fn Attempt.heard(mut a: Attempt, message: web.api.PlayMessage) -> Option<Ended> {
+    match message {
+        .Resolved { video, title, episode } => {
+            a.video = video.text()
+            a.title = .Some(title.clone())
+            a.episode = episode.clone()
+        }
+        .Searched { found, .. } => a.found = .Some(found),
+        .Trying { rank, of, release } => {
+            a.named.push((release.id.text(), release.name.clone()))
+            a.trying = .Some(Trying { rank, of, release: release.clone(), check: .None })
+        }
+        .Check { check } => if a.trying is .Some(t) {
+            let now = t.clone()
+            now.check = .Some(check)
+            a.trying = .Some(now)
+        },
+        .Skipped { release, reason } => {
+            a.trying = .None
+            a.passed.push(a.pass(release, reason))
+        }
+        .Playing { video, release, play, resume_at, hears } => return .Some(.Playing(Started {
+            video: video.text(), release: .Some(release.clone()), play: play.clone(), resume_at, hears: [l.code() for l in hears],
+        })),
+        .Failed { error, tried } => return .Some(.Failed { error: error.clone(), tried: [a.pass(t.release, t.reason) for t in tried] }),
+    }
+    .None
+}

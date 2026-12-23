@@ -1,0 +1,236 @@
+/// The player page: the screens before a video plays, and the picture with everything over it.
+namespace web
+
+/// The title's picture behind the screens before playback, dark enough for text at any point of it.
+fn App.player_backdrop(a: App) -> web.dom.Node {
+    let id = match a.route { .Play { video, .. } => title_of(video), _ => "" }
+    let src = match a.player_page() { .Some(p) => if p.details.art.background { web.api.art_url(id, .Background) } else { "" }, .None => web.api.art_url(id, .Background) }
+    el("div", "absolute inset-0 overflow-hidden bg-radial-[at_15%_95%] from-raised to-black to-70%", [set("aria-hidden", "true")], [
+        div("absolute inset-0 opacity-40", [picture(a, src, "size-full object-cover", none())]),
+        div("absolute inset-0 bg-linear-to-t from-black via-black/55 to-black/25", []),
+        div("absolute inset-0 bg-linear-to-r from-black/80 via-black/30 to-transparent", []),
+    ])
+}
+
+/// What plays: the title, and under it an episode's number and name or a film's year.
+fn App.naming_view(a: App) -> web.dom.Node {
+    let name = a.player_name()
+    if name.is_empty() { return none() }
+    let detail = a.player_detail()
+    div("flex flex-col gap-2", [
+        say("h1", "text-3xl font-semibold tracking-tight text-balance text-ink sm:text-4xl", name),
+        if detail.is_empty() { none() } else { say("p", "text-base text-soft", detail) },
+    ])
+}
+
+/// A release in a few words: its quality, size, and swarm.
+fn about(r: core.Release) -> str {
+    let q = r.quality()
+    web.text.joined([
+        match q.resolution { .Some(x) => .Some(web.release.resolution(x)), .None => .None },
+        match q.codec { .Some(c) => .Some(codec_name(c)), .None => .None },
+        if q.hdr { .Some("HDR") } else { .None },
+        match r.size { .Some(s) => .Some(web.format.bytes(s.to_f64())), .None => .None },
+        match r.seeders { .Some(n) => .Some(web.format.count(n.to_u64(), "seeder")), .None => .None },
+        r.sources.get_cloned(0),
+    ], " · ")
+}
+
+fn passed_view(title: str, passed: Vec<Passed>) -> web.dom.Node {
+    if passed.is_empty() { return none() }
+    let rows: Vec<web.dom.Node> = []
+    for p in passed {
+        let named = say("p", "truncate text-soft", "Source ${p.release[0..std.num.min<u64>(SHORT_ID, p.release.len())]}")
+        if !p.name.is_empty() {
+            let own = web.release.readable(p.name)
+            named = el("p", "truncate text-soft", [set("title", p.name)], [txt("${own.title} "), say("span", "text-pencil", own.tags)])
+        }
+        rows.push(box("li", "flex min-w-0 flex-col text-sm", [move named, say("p", "text-pretty text-pencil", web.words.skipped(p.reason))]).keyed(p.release))
+    }
+    el("section", "flex flex-col gap-2", [set("aria-label", title)], [
+        say("h2", "text-sm font-medium text-pencil", title.clone()), el("ul", "flex flex-col gap-2", [set("role", "list")], move rows),
+    ])
+}
+
+const LOW: str = "absolute inset-0 flex items-end overflow-y-auto pt-20 pr-[max(--spacing(6),7vw,env(safe-area-inset-right))] pb-[max(--spacing(8),11vh)] pl-[max(--spacing(6),7vw,env(safe-area-inset-left))]"
+const COLUMN: str = "flex w-full max-w-xl animate-appear flex-col gap-8 motion-reduce:animate-none"
+
+/// The screen before the first frame of a title: what plays, and what the engine is doing toward it: 0 finding sources,
+/// 1 trying them, 2 reading the video, 3 buffering. `state` is how the download that plays is doing.
+fn App.title_starting(a: App, step: u64, move state: Option<web.dom.Node>) -> web.dom.Node {
+    let heard = a.player.coming[0].attempt
+    let title = "Trying sources"
+    let detail: Vec<web.dom.Node> = []
+    if heard.trying is .Some(t) {
+        title = if step >= 2 { "Playing source ${t.rank} of ${t.of}" } else { "Trying source ${t.rank} of ${t.of}" }
+        detail.push(say("span", "text-soft", about(t.release)))
+        if t.check is .Some(c) { detail.push(say("span", "block", web.words.check(c))) }
+    }
+    let steps: Vec<Step> = [
+        Step {
+            title: match heard.found { .None => "Finding sources", .Some(n) => if n == 1 { "Found 1 source" } else { "Found $n sources" } },
+            detail: [txt("Searching the indexes for this title's torrents.")],
+        },
+        Step { title, detail },
+    ]
+    steps.append_move(reading())
+    div("absolute inset-0", [
+        a.player_backdrop(),
+        div(LOW, [div(COLUMN, [
+            a.naming_view(), steps_view(move steps, step),
+            match move state { .Some(node) => div("min-h-5 text-sm text-soft", [move node]), .None => none() },
+            passed_view("Passed over", heard.passed),
+        ])]),
+    ])
+}
+
+/// No source of a title played. Says why in the engine's words, and what each source did.
+fn App.title_failed(a: App, error: web.api.Error) -> web.dom.Node {
+    let video: str = match a.route { .Play { video, .. } => video, _ => "" }
+    let what = if a.player_kind() is .Episode { "episode" } else { "film" }
+    // A source that started and then failed, such as on ffmpeg, failed for the reason above, not those of the sources
+    // passed over before it.
+    let tried: Vec<Passed> = if a.player.coming[0].begun.is_some() { [] } else { a.player.coming[0].attempt.passed.clone() }
+    let look = button_class(.Secondary, .Medium)
+    el("div", "absolute inset-0", [set("role", "alert")], [
+        a.player_backdrop(),
+        div(LOW, [div(COLUMN, [
+            a.naming_view(),
+            div("flex flex-col gap-2", [
+                say("h2", "text-lg font-medium text-balance text-ink", "This $what cannot play right now"),
+                say("p", "text-base text-pretty text-soft sm:text-sm", web.format.sentence(error.message)),
+                hint_of(error, "text-base text-pretty text-pencil sm:text-sm"),
+            ]),
+            passed_view("Tried", tried),
+            div("flex flex-wrap gap-2", [
+                button(.Primary, .Medium, "Try again", .Player(.Retry)).with(focused(a.tv)),
+                if a.player.source.is_some() {
+                    link_to(web.route.play(video, .None), true, look, [], [txt("Let torrential choose")])
+                } else {
+                    link(web.route.title(title_of(video), .None, .Some(a.player.coming[0].attempt.video.clone())), look, [], [txt("Choose a source")])
+                },
+                button(.Quiet, .Medium, "Back", .Player(.Back)),
+            ]),
+        ])]),
+    ])
+}
+
+/// Before there is something to play.
+fn App.opening_view(a: App) -> web.dom.Node {
+    let torrent = a.player_kind() is .Torrent
+    let job = a.playing_job()
+    let fetching: Option<web.dom.Node> = .None
+    if a.player.phase is .Reading { if a.player.fetching is .Some(f) { fetching = .Some(ffmpeg_view(f)) } }
+    let heading: (str, str) = ("", "")
+    let shows = none()
+    if a.route is .Watch { .. } {
+        let name: str = match a.playing() { .Some(p) => p.name.clone(), .None => match job { .Some(j) => (j.name ?? "").clone(), .None => "" } }
+        if a.player.phase is .Failed(error) {
+            if !name.is_empty() { heading = release_heading(name, "") }
+            shows = a.problem("This video cannot start", .Some(error.clone()), none(), "", [], .Player(.Retry))
+        } else {
+            let state = match fetching { .Some(f) => f.clone(), .None => match job { .Some(j) => readout(j), .None => none() } }
+            let step: u64 = if a.player.phase is .Starting { 0 } else if fetching.is_some() { 2 } else { 1 }
+            shows = starting_view(step, name, move state)
+        }
+    } else if a.player.phase is .Failed(error) {
+        shows = a.title_failed(error)
+    } else {
+        let step: u64 = if a.player.phase is .Reading { 2 } else if a.player.coming[0].attempt.found.is_none() { 0 } else { 1 }
+        shows = a.title_starting(step, match move fetching { .Some(f) => .Some(f), .None => match job { .Some(j) => .Some(readout(j)), .None => .None } })
+    }
+    div("relative size-full", [move shows, div("absolute inset-x-0 top-0 z-10", [top_bar(heading, .None, .Player(.Back))])]).keyed("opening")
+}
+
+const FADES: str = "transition-opacity duration-300 data-hidden:pointer-events-none data-hidden:opacity-0 motion-reduce:transition-none"
+
+fn App.stage_view(a: App) -> web.dom.Node needs { Page } {
+    let seen = a.stage.seen
+    let stuck = a.stage_stuck()
+    let starting = !stuck && !seen.started && seen.waiting
+    let shows = !stuck && !starting && (a.stage.awake || a.stage.on_controls || seen.paused || !a.stage.menu.is_empty() || a.stage.sources || a.cast_open() || a.stage.scrub.is_some())
+    let hidden = !(shows || stuck || starting)
+    // The shortcuts dialog, or on a TV a panel, covers the bars, so a remote cannot reach them.
+    let overlaid = a.stage.sheet || (a.stage.files || a.stage.sources) && a.tv
+    let torrent = a.player_kind() is .Torrent
+    let poster: str = match a.player.current { .Some(c) => c.poster, .None => "" }
+    let state = a.playing_readout()
+    let cover = none()
+    if starting {
+        if torrent {
+            cover = starting_view(2, match a.playing() { .Some(p) => p.name, .None => "" }, state.clone())
+        } else if poster.is_empty() {
+            cover = a.title_starting(3, .Some(state.clone()))
+        }
+    }
+    let kids: Vec<web.dom.Node> = [
+        el("div", "absolute inset-0", [on("pointerup", a.on_stage(.Up)), on("click", a.on_stage(.Clicked)), on("wheel", a.on_stage(.Wheel))], []),
+        lines_view(a, shows),
+        move cover,
+        if stuck { none() } else { a.buffering_view() },
+        a.feedback_view(),
+        // Shown while it waits too: iOS buffers nothing until a tap starts the video.
+        if !stuck && seen.paused && a.stage.needs_click {
+            press("absolute top-1/2 left-1/2 flex size-20 -translate-1/2 items-center justify-center rounded-full bg-black/55 inset-ring inset-ring-white/20 backdrop-blur-sm hover:bg-black/70", a.on_stage(.Start), [
+                set("aria-label", "Play"), focused(a.tv),
+            ], [svg(web.icon.play_24(), "size-6 fill-ink")])
+        } else { none() },
+        if !stuck && seen.ended { a.ended_view() } else { none() },
+        el("div", "absolute inset-x-0 top-0 z-10 $FADES", [set_if(hidden, "data-hidden", ""), set_if(hidden || overlaid, "inert", "")], [
+            top_bar(if starting { ("", "") } else { a.heading() }, if starting { .None } else { .Some(state) }, .Player(.Back)),
+        ]),
+        a.stats_view(),
+        if torrent { none() } else { a.source_notice() },
+    ]
+    kids.append_move(a.problems())
+    kids.append_move([
+        a.hint_view(stuck),
+        el("div", "absolute inset-x-0 bottom-0 z-10 bg-linear-to-t from-black/85 via-black/45 to-transparent pt-20 $FADES", [
+            set_if(!shows, "data-hidden", ""), set_if(!shows || overlaid, "inert", ""), on("pointerenter", a.on_stage(.OnControls)), on("pointerleave", a.on_stage(.OffControls)),
+        ], [
+            if a.stage.resumed {
+                div("flex pr-(--edge-right) pb-1 pl-(--edge-left)", [
+                    div("flex animate-appear items-center gap-1 rounded-lg bg-black/60 py-1 pr-1 pl-3 text-sm text-ink tabular-nums motion-reduce:animate-none", [
+                        txt("Resumed from ${web.format.clock(a.stage.start)}"), button(.Quiet, .Small, "Start over", a.on_stage(.StartOver)),
+                    ]),
+                ])
+            } else { none() },
+            a.controls_view(),
+        ]),
+        a.files_panel(), a.sources_panel(), a.shortcuts_view(),
+    ])
+    el("div", "absolute inset-0 touch-manipulation data-idle:cursor-none", [set_if(hidden, "data-idle", ""), set("data-player", ""), on("pointermove", a.on_stage(.Wake))], move kids)
+        .keyed("${a.stage.id}:${a.stage.file}")
+}
+
+/// An online track timed for another release can be early or late, which this says once, with the fix at hand.
+fn App.hint_view(a: App, stuck: bool) -> web.dom.Node {
+    if a.stage.hint.is_empty() || stuck || !a.stage.menu.is_empty() { return none() }
+    let small = "size-8 *:[svg]:size-4"
+    el("div", "absolute right-(--edge-right) bottom-28 z-10 flex animate-appear items-center gap-3 rounded-xl bg-black/70 py-2 pr-2 pl-4 text-sm text-ink backdrop-blur-md motion-reduce:animate-none", [
+        set("role", "group"), set("aria-label", "Subtitle timing"),
+    ], [
+        div("flex flex-col", [
+            say("p", "font-medium tabular-nums", if a.stage.offset == 0.0 { "Out of sync?" } else { "Subtitles ${offset_text(a.stage.offset)}" }),
+            say("p", "text-xs text-ink/65", "Shift them with G and H, or here."),
+        ]),
+        div("flex items-center gap-1", [
+            control("Show subtitles 0.1 s earlier (G)", web.icon.minus_16(), small, a.on_stage(.Shift(-0.1)), []),
+            control("Show subtitles 0.1 s later (H)", web.icon.plus_16(), small, a.on_stage(.Shift(0.1)), []),
+        ]),
+    ])
+}
+
+pub fn player_view(a: App) -> web.dom.Node needs { Page } {
+    let shows = if a.player.current is .Some(current) {
+        let video: Vec<web.dom.Attr> = [on(event, a.on_stage(.Video)) for event in VIDEO_EVENTS]
+        video.append_move([set("playsinline", ""), set_if(!current.poster.is_empty(), "poster", current.poster), .Ready { message: a.on_stage(.Shown(.Video)) }])
+        el("div", "relative size-full overflow-hidden bg-black select-none", [.Ready { message: a.on_stage(.Shown(.Frame)) }], [
+            el("video", "absolute inset-0 size-full", move video, []),
+            if a.player.video.exists() { a.stage_view() } else { none() },
+        ]).keyed("playback")
+    } else {
+        a.opening_view()
+    }
+    box("main", "fixed inset-0 bg-black text-soft", [move shows])
+}

@@ -1,0 +1,71 @@
+/// What the system knows of the player: its media keys and now-playing controls, and the lock that keeps the screen awake.
+namespace web
+
+const ACTIONS: [str; 7] = ["play", "pause", "seekbackward", "seekforward", "seekto", "previoustrack", "nexttrack"]
+
+fn media_session() -> web.js.Val needs { Page } { web.js.GLOBAL.get("navigator").get("mediaSession") }
+
+/// Tells the system what plays, and which of its media keys do something.
+fn App.session_settle(mut a: App) needs { Page } {
+    let session = media_session()
+    if !session.exists() { return }
+    session.set("playbackState", web.js.text(if a.stage.seen.paused { "paused" } else { "playing" }))
+    let (title, album) = a.now_playing()
+    let others: [bool; 2] = [a.neighbor(false).is_some(), a.neighbor(true).is_some()]
+    let key = "$title\n$album\n${word(others[0])} ${word(others[1])}"
+    if key == a.stage.session { return }
+    a.session_over()
+    a.stage.session = key
+    session.set("metadata", web.js.GLOBAL.get("MediaMetadata").make([web.js.object([("title", web.js.text(title)), ("album", web.js.text(album))])]))
+    for i in 0..ACTIONS.len {
+        if i >= 5 && !others[i - 5] { continue }
+        let (callback, slot) = a.slots.always(a.on_stage(.Media { action: ACTIONS[i] }))
+        a.stage.session_slots.push(slot)
+        let _ = session.call("setActionHandler", [web.js.text(ACTIONS[i]), callback])
+    }
+}
+
+fn App.session_over(mut a: App) needs { Page } {
+    if a.stage.session.is_empty() { return }
+    let session = media_session()
+    session.set("metadata", web.js.NULL)
+    for action in ACTIONS { let _ = session.call("setActionHandler", [web.js.text(action), web.js.NULL]) }
+    for slot in a.stage.session_slots.clone() { a.slots.drop(slot) }
+    a.stage.session_slots = []
+    a.stage.session = ""
+}
+
+fn App.session_heard(mut a: App, action: str, details: web.js.Val) needs { Page } {
+    a.quiet = true
+    let offset = details.get("seekOffset")
+    let by = if offset.exists() { offset.number() } else { 10.0 }
+    match action {
+        "play" => a.play(),
+        "pause" => { let _ = a.player.video.call("pause", []) }
+        "seekbackward" => a.seek_by(-by),
+        "seekforward" => a.seek_by(by),
+        "seekto" => if details.get("seekTime").exists() { a.seek_to(details.get("seekTime").number()) },
+        "previoustrack" => if a.neighbor(false) is .Some(other) { navigate(mut a, other.1, true) },
+        _ => if a.neighbor(true) is .Some(other) { navigate(mut a, other.1, true) },
+    }
+}
+
+/// Keeps the screen awake while the video plays. The lock is given back on pause and when the tab hides.
+fn App.lock_take(mut a: App) needs { Page } {
+    let locks = web.js.GLOBAL.get("navigator").get("wakeLock")
+    if !locks.exists() || web.js.document().get("visibilityState").to_text() != "visible" { return }
+    let _ = a.slots.settle(locks.call("request", [web.js.text("screen")]), a.on_stage(.Locked), .Idle)
+}
+
+fn App.lock_heard(mut a: App, lock: web.js.Val) needs { Page } {
+    a.quiet = true
+    a.lock_drop()
+    if a.stage.awaked { a.stage.lock = lock.keep() } else { let _ = lock.call("release", []) }
+}
+
+fn App.lock_drop(mut a: App) needs { Page } {
+    if !a.stage.lock.exists() { return }
+    let _ = a.stage.lock.call("release", [])
+    a.stage.lock.release()
+    a.stage.lock = web.js.UNDEFINED
+}

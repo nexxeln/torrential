@@ -44,6 +44,18 @@ pub enum Msg {
     Torrents(TorrentsMsg),
     Downloads(DownloadsMsg),
     Devices(DevicesMsg),
+    Player(PlayerMsg),
+    /// Something about the video that plays, the `n`th on screen.
+    Stage { n: u32, m: StageMsg },
+    Source(SourceMsg),
+    /// A key was pressed anywhere, before whatever has focus hears it.
+    AnyKey,
+    /// The screen is full, or no longer.
+    Filled,
+    /// The page was hidden or shown.
+    Seen,
+    /// The page goes away.
+    Leaving,
 }
 
 /// A `setTimeout` or `setInterval` under way.
@@ -86,6 +98,9 @@ pub struct App {
     torrents: TorrentsPage = TorrentsPage {}
     downloads: DownloadsPage = DownloadsPage {}
     devices: DevicesPage = DevicesPage {}
+    player: Player = Player {}
+    stage: Stage = Stage {}
+    remux: Remux = Remux {}
 }
 
 /// Asks the engine something the page needs, which ends with the page.
@@ -122,15 +137,17 @@ pub fn App.then(mut a: App, move on: Msg) { a.later.push(move on) }
 
 pub fn name_tab(name: str) needs { Page } { web.js.document().set("title", web.js.text(name)) }
 
+/// A phone or TV that was removed on the engine's machine goes to the page that pairs it again.
+pub fn leave_if_unpaired(status: u64) needs { Page } {
+    if status == 401 { let _ = web.js.GLOBAL.get("location").call("assign", [web.js.text("/pair")]) }
+}
+
 fn update(mut a: App, move msg: Msg, ev: web.js.Val, move reply: web.api.Reply) needs { Page } {
     match move msg {
         .Net { id, stage } => {
             for next in move a.net.step(mut a.slots, id, stage, ev) {
                 let (then, said) = move next
-                // A phone or TV that was removed on the engine's machine goes to the page that pairs it again.
-                if said is .Answer { status, .. } && status == 401 {
-                    let _ = web.js.GLOBAL.get("location").call("assign", [web.js.text("/pair")])
-                }
+                if said is .Answer { status, .. } { leave_if_unpaired(status) }
                 update(mut a, move then, ev, move said)
             }
         }
@@ -150,6 +167,7 @@ fn update(mut a: App, move msg: Msg, ev: web.js.Val, move reply: web.api.Reply) 
         }
         .Choose { owner, id } => match owner {
             .Cast => a.remote_chose(id),
+            .Player => a.player_chose(id),
             _ => {}
         },
         .Remote(m) => a.remote_heard(m, ev),
@@ -169,6 +187,13 @@ fn update(mut a: App, move msg: Msg, ev: web.js.Val, move reply: web.api.Reply) 
         .Torrents(m) => a.torrents_heard(move m, ev),
         .Downloads(m) => a.downloads_heard(move m, reply),
         .Devices(m) => a.devices_heard(move m, reply),
+        .Player(m) => a.player_heard(move m, ev, reply),
+        .Stage { n, m } => if n == a.stage.n { a.stage_heard(move m, ev, reply) } else { a.quiet = true },
+        .Source(m) => a.source_heard(m, ev),
+        .AnyKey => a.stage_any_key(),
+        .Filled => a.stage_filled(),
+        .Seen => a.stage_visibility(),
+        .Leaving => a.stage_hidden(),
     }
 }
 
@@ -180,13 +205,17 @@ fn key(mut a: App, ev: web.js.Val) needs { Page } {
             slash(ev)
             a.torrents_key(ev)
         }
+        .Play { .. } | .Watch { .. } => a.player_key(ev),
         _ => {}
     }
 }
 
 fn clicked(mut a: App, ev: web.js.Val) needs { Page } {
     a.quiet = true
+    let cast = a.cast_open()
     a.picker_outside(ev)
+    a.stage.cast_closed = cast && !a.cast_open()
+    a.menu_outside(ev)
     a.remotes_outside(ev)
 }
 
@@ -259,6 +288,7 @@ fn arrive(mut a: App) needs { Page } {
     match a.route {
         .Devices => a.devices_leave(),
         .Torrents { .. } => a.torrents_leave(),
+        .Play { .. } | .Watch { .. } => a.player_leave(),
         _ => {}
     }
     let was_live = a.jobs.link == Link.Live
@@ -291,6 +321,7 @@ fn mounted(mut a: App) needs { Page } {
         .Torrents { .. } => a.torrents_mounted(),
         .Downloads => a.downloads_mounted(),
         .Devices => a.devices_mounted(),
+        .Play { .. } | .Watch { .. } => a.player_mounted(),
         _ => {}
     }
     a.remote_arrived()
@@ -303,13 +334,16 @@ fn view(a: App) -> Vec<web.dom.Node> needs { Page } {
         .Torrents { query, everything } => torrents_view(a, query, everything),
         .Downloads => downloads_view(a),
         .Devices => devices_view(a),
+        .Play { .. } | .Watch { .. } => player_view(a),
         _ => box("main", "mx-auto flex min-h-dvh max-w-4xl flex-col items-start justify-center gap-2 px-page", [
             say("h1", "text-lg font-medium text-ink", "There is no page here"),
             link("/", "relative hit-area rounded-sm text-sm text-action hover:text-ink", [], [txt("Go to search")]),
         ]),
     }
     let bar = remotes_view(a)
-    [page.keyed(a.route.place()), bar.0, bar.1]
+    // Try again starts a title's page over.
+    let round = if a.route is .Play { .. } { " ${a.player.round}" } else { "" }
+    [page.keyed("${a.route.place()}$round"), bar.0, bar.1]
 }
 
 /// Puts what depends on the page in step with it before it is drawn.
@@ -318,6 +352,7 @@ fn settle(mut a: App) needs { Page } {
         .Title { .. } => a.title_settle(),
         .Torrents { .. } => a.torrents_settle(),
         .Downloads => a.downloads_settle(),
+        .Play { .. } | .Watch { .. } => a.player_settle(),
         _ => {}
     }
     a.remotes_settle()
@@ -373,6 +408,12 @@ pub fn start() -> u64 needs { web.js.Js } {
         a.hear("popstate", .Moved, false)
         a.hear("keydown", .Key, false)
         a.hear("click", .Click, true)
+        a.hear("keydown", .AnyKey, true)
+        a.hear("pagehide", .Leaving, false)
+        for (event, message) in [("fullscreenchange", Msg.Filled), ("visibilitychange", Msg.Seen)] {
+            let (callback, _) = a.slots.always(message.clone())
+            let _ = document.call("addEventListener", [web.js.text(event), callback])
+        }
         let (resized, _) = a.slots.always(.Resized)
         let _ = web.js.GLOBAL.call("matchMedia", [web.js.text(NARROW)]).call("addEventListener", [web.js.text("change"), resized])
         a.remote_start()

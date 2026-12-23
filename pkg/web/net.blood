@@ -21,6 +21,7 @@ struct Request {
     slot: u32
     status: u64
     want: As
+    stays: bool
     /// Reads the body of a stream.
     reader: web.js.Val = web.js.UNDEFINED
     /// The start of a line whose end has not arrived.
@@ -44,6 +45,8 @@ pub struct Ask {
     pub scope: u32 = 0
     /// Goes on after the page is gone.
     pub keepalive: bool = false
+    /// A refusal for want of pairing stays with this request, and the page stays where it is.
+    pub stays: bool = false
 }
 
 /// Asks the engine. `on` hears each `Reply`. Answers a number that `stop` takes.
@@ -60,7 +63,7 @@ pub fn Net.send(mut n: Net, mut slots: web.dom.Slots, ask: Ask, move on: web.Msg
     if ask.keepalive { options.set("keepalive", web.js.TRUE) }
     let promise = web.js.GLOBAL.call("fetch", [web.js.text(ask.path), options])
     let slot = slots.settle(promise, .Net { id, stage: .Answered }, .Net { id, stage: .Broken })
-    n.requests.push(Request { id, scope: ask.scope, on, abort, slot, status: 0, want: ask.want })
+    n.requests.push(Request { id, scope: ask.scope, on, abort, slot, status: 0, want: ask.want, stays: ask.stays })
     id
 }
 
@@ -107,7 +110,7 @@ pub fn Net.step(mut n: Net, mut slots: web.dom.Slots, id: u32, stage: Stage, val
             }
             out.push((on, .End))
         }
-        .Read => out.push((on, .Answer { status: n.requests[at].status, body: value.to_text() })),
+        .Read => out.push((on, if n.requests[at].stays { .Broken } else { .Answer { status: n.requests[at].status, body: value.to_text() } })),
         .Broken => out.push((on, .Broken)),
     }
     if n.requests.try_remove(at) is .Some(r) { r.close() }

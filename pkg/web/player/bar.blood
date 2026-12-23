@@ -1,0 +1,281 @@
+/// The timeline. From dim to bright it shows what has not downloaded, what the torrent has on disk, what the browser has
+/// buffered, and what has played. The playhead is drawn before every repaint straight to the page.
+namespace web
+
+const PIECES_MS: f64 = 1000.0
+/// The pointer rests this long before a frame is asked for, so sweeping the bar asks for none.
+const REST_MS: f64 = 120.0
+const FRAMES_KEPT: u64 = 80
+
+struct Range { from: f64, to: f64, color: str }
+
+/// A horizontal gradient that paints each range, in percent, and nothing between them.
+fn paint(ranges: Vec<Range>) -> str {
+    if ranges.is_empty() { return "none" }
+    let stops: Vec<str> = []
+    let cursor = 0.0
+    for r in ranges {
+        stops.push("transparent ${percentage(cursor)} ${percentage(r.from)}")
+        stops.push("${r.color} ${percentage(r.from)} ${percentage(r.to)}")
+        cursor = r.to
+    }
+    stops.push("transparent ${percentage(cursor)} 100%")
+    "linear-gradient(to right, ${core.text.join(stops, ", ")})"
+}
+
+fn downloaded_paint(downloaded: Vec<f64>) -> str {
+    let ranges: Vec<Range> = []
+    let run = 100.0 / downloaded.len().to_f64()
+    for i in 0..downloaded.len() {
+        if downloaded[i] <= 0.0 { continue }
+        let color = "rgb(255 255 255 / ${web.text.fixed(0.1 + downloaded[i] * 0.22, 2)})"
+        let (from, to) = (i.to_f64() * run, (i + 1).to_f64() * run)
+        let n = ranges.len()
+        if n > 0 && ranges[n - 1].color == color && apart(ranges[n - 1].to, from) < 0.001 { ranges[n - 1].to = to } else { ranges.push(Range { from, to, color }) }
+    }
+    paint(ranges)
+}
+
+/// A mask that cuts a thin gap into the bar where each chapter after the first begins. Empty for no cut.
+fn chapter_mask(chapters: Vec<web.api.Chapter>, duration: f64) -> str {
+    let stops: Vec<str> = []
+    for c in chapters {
+        let at = c.start / duration * 100.0
+        if at <= 0.2 || at >= 99.8 { continue }
+        let p = percentage(at)
+        for stop in ["#000 calc($p - 1.5px)", "transparent calc($p - 1.5px)", "transparent calc($p + 1.5px)", "#000 calc($p + 1.5px)"] { stops.push(stop.clone()) }
+    }
+    if stops.is_empty() { "" } else { "linear-gradient(to right, #000 0, ${core.text.join(stops, ", ")}, #000 100%)" }
+}
+
+fn clamp(x: f64) -> f64 { std.f64.min(1.0, std.f64.max(0.0, x)) }
+
+fn App.bar_frame(mut a: App, time: f64) needs { Page } {
+    let length = a.stage.length() ?? 0.0
+    let shown = if a.stage.remaining && length > 0.0 { "−${web.format.clock(std.f64.max(0.0, length - time))}" } else { web.format.clock(time) }
+    if shown != a.stage.drawn_clock {
+        a.stage.drawn_clock = shown.clone()
+        for part in [Part.Clock, Part.ClockToo] { if a.player.parts[part.at()].exists() { a.player.parts[part.at()].set("textContent", web.js.text(shown)) } }
+    }
+    let bar = a.player.parts[Part.Bar.at()]
+    if length <= 0.0 || !bar.exists() { return }
+    let fraction = clamp(time / length)
+    if apart(fraction, a.stage.drawn_at) > 0.00002 {
+        a.stage.drawn_at = fraction
+        a.player.parts[Part.Played.at()].get("style").set("scale", web.js.text("${web.text.number(fraction)} 1"))
+        a.player.parts[Part.Thumb.at()].get("style").set("left", web.js.text(percentage(fraction * 100.0)))
+    }
+    let ranges: Vec<Range> = []
+    for r in buffered(a.player.video) {
+        let edge = [web.text.round(clamp(x / length) * 100.0 * 20.0) / 20.0 for x in [r.0, r.1]]
+        ranges.push(Range { from: edge[0], to: edge[1], color: "rgb(255 255 255 / 0.5)" })
+    }
+    let painted = paint(ranges)
+    if painted != a.stage.drawn_buffered {
+        a.stage.drawn_buffered = painted.clone()
+        a.player.parts[Part.Buffered.at()].get("style").set("background", web.js.text(painted))
+    }
+    let second = std.f64.floor(time)
+    if second != a.stage.drawn_second {
+        a.stage.drawn_second = second
+        let _ = bar.call("setAttribute", [web.js.text("aria-valuenow"), web.js.text(web.text.number(second))])
+        let _ = bar.call("setAttribute", [web.js.text("aria-valuetext"), web.js.text("${web.format.clock(time)} of ${web.format.clock(length)}")])
+    }
+}
+
+fn App.bar_under(a: App, ev: web.js.Val) -> f64 needs { Page } {
+    let b = rect(a.player.parts[Part.Bar.at()])
+    clamp((ev.get("clientX").number() - b.left) / (b.right - b.left))
+}
+
+fn App.bar_down(mut a: App, ev: web.js.Val) needs { Page } {
+    let length = a.stage.length() ?? 0.0
+    if length <= 0.0 || ev.get("button").number() != 0.0 { return }
+    let _ = ev.get("currentTarget").call("setPointerCapture", [ev.get("pointerId")])
+    let at = a.bar_under(ev)
+    a.stage.pointed = .Some(at)
+    a.stage.scrub = .Some(at * length)
+}
+
+fn App.bar_move(mut a: App, ev: web.js.Val) needs { Page } {
+    let at = a.bar_under(ev)
+    a.stage.pointed = .Some(at)
+    if a.stage.scrub.is_some() { a.stage.scrub = .Some(at * (a.stage.length() ?? 0.0)) }
+}
+
+fn App.bar_up(mut a: App, ev: web.js.Val) needs { Page } {
+    if a.stage.scrub.is_none() { return }
+    a.stage.scrub = .None
+    a.seek_to(a.bar_under(ev) * (a.stage.length() ?? 0.0))
+    if !is_mouse(ev) { a.stage.pointed = .None }
+}
+
+/// Asks the engine for the file's own piece map about once a second while the download runs. The job's torrent-wide map
+/// serves while the engine does not answer.
+fn App.pieces_settle(mut a: App) needs { Page } {
+    let polls = !(a.playing_job() is .Some(j) && j.status is .Done { .. })
+    if polls == a.stage.polling { return }
+    a.stage.polling = polls
+    if polls {
+        a.pieces_ask()
+    } else {
+        a.stop(a.stage.pieces_request)
+        a.clear(a.stage.pieces_timer)
+        a.stage.pieces_timer = .None
+    }
+}
+
+fn App.pieces_ask(mut a: App) needs { Page } {
+    a.stage.pieces_request = a.ask("/api/pieces?id=${a.stage.id}&file=${a.stage.file}", a.on_stage(.Pieces))
+}
+
+fn App.pieces_heard(mut a: App, reply: web.api.Reply) needs { Page } {
+    let had = a.stage.pieces.clone()
+    a.stage.pieces = match (try reply.read<web.api.FilePieces>()) { .Ok(p) => .Some(web.pieces.of_map(p.pieces)), .Err(_) => .None }
+    a.quiet = a.stage.pieces == had
+    a.stage.pieces_timer = a.after(PIECES_MS, a.on_stage(.PiecesAgain))
+}
+
+fn App.downloaded(a: App) -> Vec<f64> {
+    let play = match a.playing() { .Some(p) => p, .None => return [1.0] }
+    let job = match a.playing_job() { .Some(j) => j, .None => return [1.0] }
+    if job.status is .Done { .. } { return [1.0 for _ in 0..web.api.PIECE_RUNS] }
+    if a.stage.pieces is .Some(own) { return own.clone() }
+    web.pieces.coarse(job, play.video.size.to_f64(), play.video.offset.to_f64(), play.total_size.to_f64())
+}
+
+fn App.bar_view(a: App) -> web.dom.Node needs { Page } {
+    let length = a.stage.length() ?? 0.0
+    let downloaded = a.downloaded()
+    let mask = if length > 0.0 { chapter_mask(a.stage.media.chapters, length) } else { "" }
+    let hung: Vec<web.dom.Node> = []
+    let over = none()
+    if a.stage.pointed is .Some(at) {
+        over = el("div", "absolute inset-y-0 left-0 w-(--at) bg-white/25", [style("--at", percentage(at * 100.0))], [])
+        if length > 0.0 { hung.push(a.preview(at, at * length)) }
+    }
+    let events = [("pointerdown", StageMsg.BarDown), ("pointermove", StageMsg.BarMove), ("pointerup", StageMsg.BarUp), ("pointercancel", StageMsg.BarCancel), ("pointerleave", StageMsg.BarLeave)]
+    let attrs: Vec<web.dom.Attr> = [on(e.0, a.on_stage(e.1.clone())) for e in events]
+    attrs.append_move([
+        set("role", "slider"), set("tabindex", "0"), set("aria-label", "Seek"), set("aria-orientation", "horizontal"),
+        set("aria-valuemin", "0"), set("aria-valuemax", web.text.number(web.text.round(length))), set("aria-disabled", word(length <= 0.0)),
+        set_if(a.stage.scrub.is_some(), "data-dragging", ""), .Ready { message: a.on_stage(.Shown(.Bar)) },
+    ])
+    let track: Vec<web.dom.Attr> = if mask.is_empty() { [] } else { [style("mask-image", mask), style("-webkit-mask-image", mask)] }
+    let kids: Vec<web.dom.Node> = [
+        el("div", "absolute inset-x-0 top-1/2 h-1 -translate-y-1/2 overflow-hidden rounded-full bg-black/35 transition-[height] duration-150 group-hover/seek:h-1.75 group-focus-visible/seek:h-1.75 group-data-dragging/seek:h-1.75 motion-reduce:transition-none pointer-coarse:h-1.5", move track, [
+            div("absolute inset-0 bg-white/15", []),
+            el("div", "absolute inset-0", [style("background", downloaded_paint(downloaded))], []),
+            el("div", "absolute inset-0", [.Ready { message: a.on_stage(.Shown(.Buffered)) }], []),
+            over,
+            el("div", "absolute inset-0 origin-left scale-x-0 bg-action", [.Ready { message: a.on_stage(.Shown(.Played)) }], []),
+        ]),
+        el("div", "pointer-events-none absolute top-1/2 size-3.5 -translate-1/2 scale-0 rounded-full bg-ink ring-1 ring-black/20 transition-transform duration-150 group-hover/seek:scale-100 group-focus-visible/seek:scale-100 group-data-dragging/seek:scale-110 motion-reduce:transition-none pointer-coarse:scale-100 tv:group-focus/seek:scale-100", [.Ready { message: a.on_stage(.Shown(.Thumb)) }], []),
+    ]
+    kids.append_move(hung)
+    el("div", "group/seek relative h-6 cursor-pointer touch-none rounded-sm aria-disabled:cursor-default pointer-coarse:h-11", move attrs, move kids)
+}
+
+/// What is under the pointer: the time, the chapter, and the picture where the file has it.
+fn App.preview(a: App, at: f64, time: f64) -> web.dom.Node {
+    let chapter: str = match (a.stage.media.chapters.find { c => c.start <= time && time < c.end }) { .Some(c) => (c.title ?? "").clone(), .None => "" }
+    let aspect = 16.0 / 9.0
+    if a.stage.media.video is .Some(v) { if v.height > 0 { aspect = v.width.to_f64() / v.height.to_f64() } }
+    el("div", "pointer-events-none absolute bottom-full left-[clamp(var(--half),var(--at),100%-var(--half))] flex -translate-x-1/2 flex-col items-center gap-1.5 pb-1 [--half:--spacing(26)]", [style("--at", percentage(at * 100.0))], [
+        if a.stage.thumb.shown.is_empty() { none() } else {
+            el("img", "w-52 rounded-lg bg-black object-cover ring-1 ring-white/25", [set("src", a.stage.thumb.shown), set("alt", ""), style("aspect-ratio", web.text.number(aspect))], [])
+        },
+        div("flex max-w-52 flex-col items-center text-center text-over-video", [
+            if chapter.is_empty() { none() } else { say("div", "max-w-full truncate text-xs font-medium text-ink/85", chapter) },
+            say("div", "text-sm font-semibold text-ink tabular-nums", web.format.clock(time)),
+        ]),
+    ])
+}
+
+/// The picture over the bar. It is only ever a loaded image, so nothing broken can show.
+pub struct Thumbing {
+    /// The thumbnail wanted, by its URL.
+    key: str = ""
+    /// The picture to show. The last one stays while the next one loads, so moving along the bar does not flicker.
+    shown: str = ""
+    timer: Option<Timer> = .None
+    abort: web.js.Val = web.js.UNDEFINED
+    picture: web.js.Val = web.js.UNDEFINED
+}
+
+/// Wants the picture under the pointer. The engine draws the frame at the ten seconds below, and only where the file
+/// around it is on disk.
+fn App.thumb_settle(mut a: App) needs { Page } {
+    let length = a.stage.length() ?? 0.0
+    let key = ""
+    if a.stage.pointed is .Some(at) && length > 0.0 && a.stage.converts() && a.playing() is .Some(play) {
+        let time = at * length
+        let size = play.video.size.to_f64()
+        // What the engine asks for each side of a frame, and a run of the map for its rounding.
+        let margin = std.f64.max(web.api.THUMBNAIL_MARGIN_BYTES / size, web.api.THUMBNAIL_MARGIN_SHARE) + 1.0 / web.api.PIECE_RUNS.to_f64()
+        if web.pieces.is_downloaded(a.downloaded(), std.f64.floor(time / 10.0) * 10.0 / length, margin) {
+            key = web.api.thumbnail_url(a.stage.id, a.stage.file, time)
+        }
+    }
+    if key == a.stage.thumb.key { return }
+    a.thumb_drop()
+    a.stage.thumb.key = key.clone()
+    if key.is_empty() {
+        a.stage.thumb.shown = ""
+        return
+    }
+    if (a.player.frames.find { f => f.0 == key }) is .Some(f) { a.stage.thumb.shown = f.1 } else {
+        a.stage.thumb.timer = a.after(REST_MS, a.on_stage(.Rested { key }))
+    }
+}
+
+fn App.thumb_drop(mut a: App) needs { Page } {
+    a.clear(a.stage.thumb.timer)
+    a.stage.thumb.timer = .None
+    if a.stage.thumb.abort.exists() {
+        let _ = a.stage.thumb.abort.call("abort", [])
+        a.stage.thumb.abort.release()
+        a.stage.thumb.abort = web.js.UNDEFINED
+    }
+    if a.stage.thumb.picture.exists() { a.stage.thumb.picture.release() }
+    a.stage.thumb.picture = web.js.UNDEFINED
+}
+
+fn App.thumb_ask(mut a: App, key: str) needs { Page } {
+    let abort = web.js.GLOBAL.get("AbortController").make([]).keep()
+    a.stage.thumb.abort = abort
+    a.thumb_waits(web.js.GLOBAL.call("fetch", [web.js.text(key), web.js.object([("signal", abort.get("signal"))])]), key, 0)
+}
+
+fn App.thumb_waits(mut a: App, promise: web.js.Val, key: str, step: u32) needs { Page } {
+    let _ = a.slots.settle(promise, a.on_stage(.Framed { key: key.clone(), step }), .Idle)
+}
+
+/// The engine answered, then its picture arrived, then the browser decoded it.
+fn App.thumb_heard(mut a: App, key: str, step: u32, ev: web.js.Val) needs { Page } {
+    a.quiet = true
+    if key != a.stage.thumb.key { return }
+    match step {
+        0 => if ev.get("ok").truthy() { a.thumb_waits(ev.call("blob", []), key, 1) },
+        1 => {
+            a.stage.thumb.picture = ev.keep()
+            a.thumb_waits(web.js.GLOBAL.call("createImageBitmap", [ev]), key, 2)
+        }
+        _ => {
+            let url = web.js.GLOBAL.get("URL").call("createObjectURL", [a.stage.thumb.picture]).to_text()
+            a.player.frames.push((key.clone(), url.clone()))
+            if a.player.frames.len() > FRAMES_KEPT {
+                let _ = web.js.GLOBAL.get("URL").call("revokeObjectURL", [web.js.text(a.player.frames[0].1)])
+                a.player.frames.drop_front(1)
+            }
+            a.stage.thumb.shown = url
+            a.quiet = false
+        }
+    }
+}
+
+test "ranges paint in percent, and nothing between them" {
+    assert paint([]) == "none"
+    assert paint([Range { from: 0.0, to: 12.5, color: "red" }, Range { from: 50.0, to: 75.0, color: "blue" }]) == "linear-gradient(to right, transparent 0% 0%, red 0% 12.5%, transparent 12.5% 50%, blue 50% 75%, transparent 75% 100%)"
+    assert downloaded_paint([1.0, 1.0, 0.0, 0.5]) == "linear-gradient(to right, transparent 0% 0%, rgb(255 255 255 / 0.32) 0% 50%, transparent 50% 75%, rgb(255 255 255 / 0.21) 75% 100%, transparent 100% 100%)"
+}

@@ -1,0 +1,542 @@
+/// Feeds a file to the video element: the browser reads it by itself, or the engine sends it as fragmented MP4 from
+/// any time, with the file's own timestamps, and this appends it to a Media Source buffer. A seek outside the buffer
+/// drops what is buffered and asks for a stream from the new time.
+namespace web
+
+/// Seconds buffered ahead of the playhead before reading the stream pauses.
+const BUFFER_AHEAD: f64 = 60.0
+const LEAST_AHEAD: f64 = 8.0
+/// Seconds kept behind the playhead for short seeks back.
+const BUFFER_BEHIND: f64 = 45.0
+/// A seek this close past the buffered end waits for the running stream instead of starting another.
+const NEARLY: f64 = 10.0
+/// Rapid seeks, as from a held arrow key, settle for this long before a stream starts.
+const SETTLE_MS: f64 = 150.0
+/// A gap this short before the first data is one a playing element crosses by itself.
+const TINY_GAP: f64 = 0.1
+/// A seek whose data is buffered completes well within this.
+const SEEK_STUCK_MS: f64 = 800.0
+const SEEK_NUDGES: u64 = 3
+/// With no stream running, a wait this long for buffered data will not end.
+const STUCK_MS: f64 = 3000.0
+/// A stream that ends this close to the stated duration reached the end of the file.
+const TAIL: f64 = 3.0
+
+/// What the running stream does next, or waits for.
+@derive(Copy, Eq)
+enum Feeding {
+    Rest,
+    /// The last stream's removal ends first, as it cannot be aborted.
+    Begin { clear: bool },
+    /// The buffer is emptying.
+    Cleared,
+    Ask,
+    /// The response is on its way.
+    Asked,
+    /// The engine refused, and says why.
+    Refused { status: u64 },
+    /// Reads on once less than `ahead` is buffered.
+    Room,
+    Reading,
+    /// A chunk waits for the buffer.
+    Append,
+    Appending,
+    /// The buffer was full, and playback has to use some.
+    Making,
+    Rested,
+    Trimmed,
+    Ending,
+}
+
+@derive(Copy)
+pub enum SourceMsg {
+    /// The Media Source takes a buffer now.
+    Opened,
+    /// The buffer finished an append or a removal.
+    Fed,
+    /// A wait ended.
+    Nap,
+    Answered { turn: u32 },
+    Told { turn: u32 },
+    Chunk { turn: u32 },
+    Broke { turn: u32 },
+    /// Seeks stopped coming.
+    Settled,
+    /// A failure that waited for what is buffered to play.
+    Short,
+    /// A seek should have ended by now.
+    Unstick,
+}
+
+pub struct Remux {
+    /// The Media Source. Undefined when the browser reads the file itself, or nothing plays.
+    media: web.js.Val = web.js.UNDEFINED
+    buffer: web.js.Val = web.js.UNDEFINED
+    kind: str = ""
+    convert: bool = false
+    audio: Option<u32> = .None
+    /// Seconds, when the file states it.
+    duration: f64 = 0.0
+    slots: Vec<u32> = []
+    step: Feeding = .Rest
+    /// Counts streams. Work belonging to an older one ends when a newer one starts.
+    turn: u32 = 0
+    abort: web.js.Val = web.js.UNDEFINED
+    reader: web.js.Val = web.js.UNDEFINED
+    chunk: web.js.Val = web.js.UNDEFINED
+    /// Times the chunk was refused for a full buffer.
+    tries: u64 = 0
+    /// What a promise under way sends.
+    waits: Option<u32> = .None
+    nap: Option<Timer> = .None
+    /// Where the running stream began, and whether it reached the end of the file.
+    from: f64 = 0.0
+    ended: bool = false
+    /// Where the last stream stopped short of the end, to tell a retry that makes no progress.
+    short_at: Option<f64> = .None
+    ahead: f64 = BUFFER_AHEAD
+    settle: Option<Timer> = .None
+    failed: bool = false
+    /// Where playback begins, until the element has metadata and holds that time itself.
+    beginning: Option<f64> = .None
+    /// The buffer is being emptied for a new stream. The element's own seeks in that moment are not the person's.
+    clearing: bool = false
+    /// A seek the person made while the buffer was being emptied, to go to once it is.
+    redirect: Option<f64> = .None
+    removing: bool = false
+    unstick: Option<Timer> = .None
+    nudges: u64 = 0
+    /// Why no more video will come, reported once playback has used what is buffered.
+    shortfall: Option<web.api.Error> = .None
+}
+
+/// The ranges of seconds an element has buffered.
+pub fn buffered(video: web.js.Val) -> Vec<(f64, f64)> needs { Page } {
+    let ranges = video.get("buffered")
+    let out: Vec<(f64, f64)> = []
+    for i in 0..ranges.get("length").number().to_u64() {
+        let at = [web.js.num(i.to_f64())]
+        out.push((ranges.call("start", at).number(), ranges.call("end", at).number()))
+    }
+    out
+}
+
+/// Seconds buffered ahead of the playhead, in the range it is in or the first that starts just after it.
+pub fn ahead_around(video: web.js.Val) -> Option<f64> needs { Page } {
+    let time = playhead(video)
+    for r in buffered(video) { if time >= r.0 - 0.5 && time < r.1 { return .Some(r.1 - time) } }
+    .None
+}
+
+fn playhead(video: web.js.Val) -> f64 needs { Page } { video.get("currentTime").number() }
+fn seek(video: web.js.Val, to: f64) needs { Page } { video.set("currentTime", web.js.num(to)) }
+
+fn range_at(video: web.js.Val, time: f64) -> Option<(f64, f64)> needs { Page } {
+    for r in buffered(video) { if time >= r.0 - 0.1 && time < r.1 { return .Some(r) } }
+    .None
+}
+
+fn ahead_now(video: web.js.Val) -> f64 needs { Page } {
+    let time = playhead(video)
+    match range_at(video, time) { .Some(r) => r.1 - time, .None => 0.0 }
+}
+
+/// What the browser says went wrong with the element.
+pub fn media_error(video: web.js.Val) -> web.api.Error needs { Page } {
+    let error = video.get("error")
+    let code = if error.exists() { error.get("code").number().to_u64() } else { 0 }
+    web.api.Error {
+        code: "media_error_$code",
+        message: match code {
+            1 => "Playback was stopped.",
+            2 => "The connection to the engine was lost while reading the video.",
+            3 => "The browser could not decode this video.",
+            4 => "The browser cannot play this file.",
+            _ => "The video stopped with an unknown error.",
+        },
+    }
+}
+
+/// Starts the element on the file from `at` seconds. Setting the time before the element has metadata shows the
+/// right position at once where the browser keeps it, and WebKit forgets it, so it is set again when the metadata
+/// arrives.
+fn App.source_open(mut a: App, at: f64) needs { Page } {
+    let video = a.player.video
+    let plan = a.stage.plan.clone()
+    if plan is .Remux { kind, convert } {
+        let media = media_source().make([]).keep()
+        // A managed source only opens when remote playback is ruled out.
+        video.set("disableRemotePlayback", web.js.TRUE)
+        let url = web.js.GLOBAL.get("URL").call("createObjectURL", [media])
+        video.set("src", url)
+        a.remux = Remux {
+            media, kind, convert, audio: a.stage.heard(), duration: a.stage.media.duration ?? 0.0, from: at, beginning: .Some(at), turn: a.remux.turn + 1,
+        }
+        a.source_hear(media, "sourceopen", .Opened)
+    } else {
+        // A file the browser reads itself can go to an AirPlay screen. A Media Source cannot.
+        video.set("disableRemotePlayback", web.js.FALSE)
+        video.set("src", web.js.text(a.stage.url))
+    }
+    a.stage.begins = .Some(at)
+    if at > 0.0 { seek(video, at) }
+}
+
+fn App.source_hear(mut a: App, of: web.js.Val, event: str, on: SourceMsg) needs { Page } {
+    let (callback, slot) = a.slots.always(.Source(on))
+    let _ = of.call("addEventListener", [web.js.text(event), callback])
+    a.remux.slots.push(slot)
+}
+
+/// Takes the file away from the element.
+fn App.source_close(mut a: App) needs { Page } {
+    if a.remux.media.exists() {
+        a.source_drop()
+        a.clear(a.remux.settle)
+        a.clear(a.remux.unstick)
+        for slot in a.remux.slots.clone() { a.slots.drop(slot) }
+        a.remux.media.release()
+        if a.remux.buffer.exists() { a.remux.buffer.release() }
+        a.remux = Remux { turn: a.remux.turn }
+    }
+    let video = a.player.video
+    let _ = video.call("removeAttribute", [web.js.text("src")])
+    let _ = video.call("load", [])
+}
+
+/// Leaves the running stream.
+fn App.source_drop(mut a: App) needs { Page } {
+    a.remux.turn += 1
+    a.remux.step = .Rest
+    a.clear(a.remux.nap)
+    a.remux.nap = .None
+    if a.remux.waits is .Some(slot) { a.slots.drop(slot) }
+    a.remux.waits = .None
+    if a.remux.abort.exists() {
+        let _ = a.remux.abort.call("abort", [])
+        a.remux.abort.release()
+    }
+    for held in [a.remux.reader, a.remux.chunk] { if held.exists() { held.release() } }
+    a.remux.abort = web.js.UNDEFINED
+    a.remux.reader = web.js.UNDEFINED
+    a.remux.chunk = web.js.UNDEFINED
+}
+
+/// The source cannot go on.
+fn App.source_fail(mut a: App, error: web.api.Error) needs { Page } {
+    if a.remux.media.exists() {
+        a.remux.failed = true
+        a.source_drop()
+    }
+    a.stage.failure = .Some(error.clone())
+    a.quiet = false
+}
+
+/// Asks for the file from `at` and appends it until the response ends or a newer stream replaces this one.
+fn App.source_load(mut a: App, at: f64, clear: bool) needs { Page } {
+    a.source_drop()
+    a.remux.from = at
+    a.remux.ended = false
+    a.remux.step = .Begin { clear }
+    a.source_go()
+}
+
+fn App.source_nap(mut a: App, ms: f64) needs { Page } { a.remux.nap = a.after(ms, .Source(.Nap)) }
+
+fn App.source_waits(mut a: App, promise: web.js.Val, move on: SourceMsg) needs { Page } {
+    a.remux.waits = .Some(a.slots.settle(promise, .Source(on), .Source(.Broke { turn: a.remux.turn })))
+}
+
+/// Removes what is buffered from `from` to `to`.
+fn App.source_remove(mut a: App, from: f64, to: f64) needs { Page } {
+    if to <= from || a.remux.media.get("readyState").to_text() == "closed" { return }
+    let _ = a.remux.buffer.call("remove", [web.js.num(from), web.js.num(to)])
+    a.remux.removing = true
+}
+
+/// Goes on with the stream until something has to be waited for.
+fn App.source_go(mut a: App) needs { Page } {
+    let video = a.player.video
+    let buffer = a.remux.buffer
+    loop {
+        if a.remux.removing && !buffer.get("updating").truthy() {
+            a.remux.removing = false
+            a.remux.clearing = false
+        }
+        match a.remux.step {
+            .Begin { clear } => {
+                if a.remux.removing { return }
+                // Dropping a stream mid-fragment leaves the parser inside it; abort() returns it to the start.
+                if a.remux.media.get("readyState").to_text() == "open" { let _ = buffer.call("abort", []) }
+                if clear {
+                    a.remux.clearing = true
+                    a.remux.redirect = .None
+                    a.source_remove(0.0, std.f64.INFINITY)
+                    a.remux.step = .Cleared
+                } else {
+                    a.remux.step = .Ask
+                }
+            }
+            .Cleared => {
+                if a.remux.removing { return }
+                a.remux.clearing = false
+                if a.remux.redirect is .Some(to) {
+                    a.source_load(to, true)
+                    return
+                }
+                // The element can lose its place while the buffer empties. This stream is for `from`.
+                if a.remux.beginning.is_none() && apart(playhead(video), a.remux.from) > 0.5 { seek(video, a.remux.from) }
+                a.remux.step = .Ask
+            }
+            .Ask => {
+                let abort = web.js.GLOBAL.get("AbortController").make([]).keep()
+                a.remux.abort = abort
+                let url = web.api.stream_url(a.stage.id, a.stage.file, a.remux.from, a.remux.audio, a.remux.convert)
+                a.remux.step = .Asked
+                a.source_waits(web.js.GLOBAL.call("fetch", [web.js.text(url), web.js.object([("signal", abort.get("signal"))])]), .Answered { turn: a.remux.turn })
+                return
+            }
+            .Room => {
+                if ahead_now(video) > a.remux.ahead {
+                    a.source_nap(250.0)
+                    return
+                }
+                a.remux.step = .Reading
+                a.source_waits(a.remux.reader.call("read", []), .Chunk { turn: a.remux.turn })
+                return
+            }
+            .Append => {
+                if buffer.get("updating").truthy() { return }
+                match (try buffer.try_call("appendBuffer", [a.remux.chunk])) {
+                    .Ok(_) => a.remux.step = .Appending,
+                    .Err(thrown) => {
+                        if thrown.error.get("name").to_text() != "QuotaExceededError" || a.remux.tries >= 20 {
+                            a.source_fail(broke(thrown.error))
+                            return
+                        }
+                        // The buffer holds less of a high-bitrate video than BUFFER_AHEAD seconds. Keep less, and wait for
+                        // playback to use some.
+                        a.remux.ahead = std.f64.max(LEAST_AHEAD, std.f64.min(a.remux.ahead, ahead_now(video)) * 0.7)
+                        a.source_remove(0.0, std.f64.max(0.0, playhead(video) - 5.0))
+                        a.remux.step = .Making
+                    }
+                }
+            }
+            .Appending => {
+                if buffer.get("updating").truthy() { return }
+                a.remux.chunk.release()
+                a.remux.chunk = web.js.UNDEFINED
+                a.source_skip_gap()
+                let ranges = buffered(video)
+                let time = playhead(video)
+                if !ranges.is_empty() && ranges[0].0 < time - BUFFER_BEHIND * 2.0 { a.source_remove(0.0, time - BUFFER_BEHIND) }
+                a.remux.step = .Trimmed
+            }
+            .Making => {
+                if a.remux.removing { return }
+                if ahead_now(video) > a.remux.ahead {
+                    a.source_nap(250.0)
+                    return
+                }
+                a.remux.step = .Rested
+                if a.remux.tries > 2 {
+                    a.source_nap(1000.0)
+                    return
+                }
+            }
+            .Rested => {
+                a.remux.tries += 1
+                a.remux.step = .Append
+            }
+            .Trimmed => {
+                if a.remux.removing { return }
+                a.remux.step = .Room
+            }
+            .Ending => {
+                if buffer.get("updating").truthy() { return }
+                a.remux.step = .Rest
+                if a.remux.media.get("readyState").to_text() == "open" { let _ = a.remux.media.call("endOfStream", []) }
+            }
+            .Rest | .Asked | .Refused { .. } | .Reading => return,
+        }
+    }
+}
+
+fn broke(error: web.js.Val) -> web.api.Error needs { Page } {
+    web.api.Error { code: web.api.STREAM_FAILED, message: "The video stream from the engine stopped.", hint: .Some(error.to_text()) }
+}
+
+fn App.source_heard(mut a: App, m: SourceMsg, ev: web.js.Val) needs { Page } {
+    a.quiet = true
+    let turn = a.remux.turn
+    let video = a.player.video
+    match m {
+        .Opened => {
+            if a.remux.buffer.exists() { return }
+            let media = a.remux.media
+            let _ = web.js.GLOBAL.get("URL").call("revokeObjectURL", [video.get("src")])
+            if a.remux.duration > 0.0 { media.set("duration", web.js.num(a.remux.duration)) }
+            let buffer = media.call("addSourceBuffer", [web.js.text(a.remux.kind)])
+            if !buffer.exists() { return }
+            a.remux.buffer = buffer.keep()
+            a.source_hear(buffer, "updateend", .Fed)
+            a.source_load(a.remux.from, true)
+        }
+        .Fed => a.source_go(),
+        .Nap => a.source_go(),
+        .Answered { turn: t } => {
+            if t != turn { return }
+            let status = ev.get("status").number().to_u64()
+            let body = ev.get("body")
+            if status >= 200 && status < 300 && body.exists() {
+                a.remux.reader = body.call("getReader", []).keep()
+                a.remux.step = .Room
+                a.source_go()
+                return
+            }
+            leave_if_unpaired(status)
+            a.remux.step = .Refused { status }
+            a.source_waits(ev.call("text", []), .Told { turn })
+        }
+        .Told { turn: t } => {
+            if t != turn { return }
+            if a.remux.step is .Refused { status } { a.source_fail(web.api.error_of(status, ev.to_text())) }
+        }
+        .Chunk { turn: t } => {
+            if t != turn { return }
+            if ev.get("done").truthy() {
+                a.source_finish()
+                return
+            }
+            a.remux.chunk = ev.get("value").keep()
+            a.remux.tries = 0
+            a.remux.step = .Append
+            a.source_go()
+        }
+        .Broke { turn: t } => if t == turn { a.source_fail(broke(ev)) },
+        .Settled => if !a.source_covers(playhead(video)) {
+            a.remux.failed = false
+            a.remux.short_at = .None
+            a.remux.shortfall = .None
+            a.source_load(playhead(video), true)
+        },
+        .Short => if a.remux.shortfall is .Some(error) { if video.get("readyState").number() < 3.0 { a.source_fail(error) } },
+        .Unstick => {
+            if !video.get("seeking").truthy() || a.remux.nudges >= SEEK_NUDGES {
+                a.remux.nudges = 0
+                return
+            }
+            // WebKit can leave a seek pending although the data for it has arrived. One made again a hair later
+            // completes it.
+            let time = playhead(video)
+            for r in buffered(video) {
+                if r.0 <= time && time < r.1 - 0.2 {
+                    a.remux.nudges += 1
+                    seek(video, time + 0.01)
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// The response ended: at the end of the file, or short of it when ffmpeg stopped early.
+fn App.source_finish(mut a: App) needs { Page } {
+    let ranges = buffered(a.player.video)
+    let at = a.remux.from
+    // A stream with no data, as from a seek to the last frames, still reached the time it began at.
+    let end = std.f64.max(at, if ranges.is_empty() { 0.0 } else { ranges[ranges.len() - 1].1 })
+    if a.stage.media.duration is .Some(duration) && end < duration - TAIL {
+        let further = match a.remux.short_at { .Some(short) => end > short + 1.0, .None => true }
+        if further {
+            // Ask for the rest once. Fragments carry real timestamps, so they join what is buffered.
+            a.remux.short_at = .Some(end)
+            a.source_load(std.f64.max(at, end - 0.5), false)
+            return
+        }
+        if end < duration - std.f64.max(60.0, duration * 0.02) {
+            a.remux.shortfall = .Some(web.api.Error {
+                code: web.api.STREAM_ENDED_EARLY,
+                message: "The video stream stopped before the end of the file.",
+                hint: .Some("The file may be damaged, or ffmpeg cannot read past this point."),
+            })
+            a.source_short()
+            return
+        }
+    }
+    a.remux.ended = true
+    a.remux.step = .Ending
+    a.source_go()
+}
+
+/// What is buffered still plays. The failure shows once the playhead has nothing left ahead of it, or cannot use
+/// what is there: no more data will come to complete a seek that hangs.
+fn App.source_short(mut a: App) needs { Page } {
+    if a.remux.shortfall is .Some(error) {
+        if ahead_now(a.player.video) < 0.5 {
+            a.source_fail(error.clone())
+            return
+        }
+        a.clear(a.remux.settle)
+        a.remux.settle = a.after(STUCK_MS, .Source(.Short))
+    }
+}
+
+/// Data starts a moment after the time asked for when no frame sits exactly there, and the playhead has to step onto
+/// it. A gap of a few hundredths is different: a playing element crosses it by itself, and seeking then can stall
+/// WebKit, while a paused one waits at it forever.
+fn App.source_skip_gap(a: App) needs { Page } {
+    if a.remux.beginning.is_some() { return }
+    let video = a.player.video
+    let time = playhead(video)
+    let least = if video.get("paused").truthy() { 0.0 } else { TINY_GAP }
+    for r in buffered(video) {
+        if r.0 <= time && time < r.1 { return }
+        let gap = r.0 - time
+        if gap > least && gap < 1.5 && r.1 - r.0 > 0.2 {
+            seek(video, r.0 + 0.01)
+            return
+        }
+    }
+}
+
+/// `time` is buffered, or the running stream is about to deliver it.
+fn App.source_covers(a: App, time: f64) -> bool needs { Page } {
+    let video = a.player.video
+    if range_at(video, time).is_some() { return true }
+    let start = a.remux.from
+    let reached = match range_at(video, start + 0.5) { .Some(r) => r.1, .None => start }
+    !a.remux.ended && time >= start - 0.5 && time <= reached + NEARLY
+}
+
+/// The element seeks, because the person asked or by itself.
+fn App.source_seeking(mut a: App) needs { Page } {
+    if a.remux.failed || !a.remux.buffer.exists() { return }
+    a.clear(a.remux.settle)
+    a.remux.settle = .None
+    let target = playhead(a.player.video)
+    a.clear(a.remux.unstick)
+    a.remux.unstick = a.after(SEEK_STUCK_MS, .Source(.Unstick))
+    if a.remux.clearing {
+        // WebKit reports time zero while the buffer empties under a seek. Any other time is a new seek to honour.
+        if target != 0.0 { a.remux.redirect = .Some(target) }
+        return
+    }
+    if a.remux.beginning is .Some(at) {
+        // Before metadata, WebKit reports time zero for the place it was told to begin. That is not a seek.
+        if target == 0.0 || apart(target, at) < 0.5 { return }
+        a.remux.beginning = .None
+    }
+    if a.source_covers(target) { return }
+    a.remux.settle = a.after(SETTLE_MS, .Source(.Settled))
+}
+
+/// The element knows its file now.
+fn App.source_measured(mut a: App) needs { Page } {
+    if a.stage.begins is .Some(at) {
+        let video = a.player.video
+        if at > 0.0 && apart(playhead(video), at) > 0.25 { seek(video, at) }
+        a.stage.begins = .None
+        a.remux.beginning = .None
+    }
+}

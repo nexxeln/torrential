@@ -219,13 +219,13 @@ pub struct Viewer {
 pub struct PlayTitle {
     /// `tt0063350`, `tt0903747:3:5`, or a series for its next episode.
     pub video: str
-    @std.Json(omit_empty: true) pub viewer: Option<Viewer> = .None
     /// Play only this release.
     @std.Json(omit_empty: true) pub source: Option<str> = .None
     /// The download that stalled.
     @std.Json(omit_empty: true) pub replace: Option<str> = .None
     /// The download the person switches away from to `source`, which stops once the new one plays.
     @std.Json(omit_empty: true) pub leaving: Option<str> = .None
+    @std.Json(omit_empty: true) pub viewer: Option<Viewer> = .None
 }
 
 /// One line of a title play's stream. The last is `Playing` or `Failed`.

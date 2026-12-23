@@ -1,0 +1,65 @@
+/// The lines of one subtitle track, loaded as the engine sends them.
+namespace web.cues
+
+pub struct CueTrack {
+    pub cues: Vec<web.vtt.Cue> = []
+    pub parser: web.vtt.Parser = web.vtt.Parser {}
+    pub request: u32 = 0
+    /// Counts loads, so what a left one still says is not heard.
+    pub turn: u32 = 0
+    /// The stream of a track inside the video file.
+    pub embedded: Option<u32> = .None
+    /// Where the running load began, and the start of the last line it read.
+    pub from: f64 = 0.0
+    pub reached: f64 = 0.0
+}
+
+/// Takes lines as they arrive. One read again after a seek takes the place of itself.
+pub fn CueTrack.take(mut t: CueTrack, move fresh: Vec<web.vtt.Cue>) {
+    for cue in move fresh {
+        t.reached = std.f64.max(t.reached, cue.start)
+        match (t.cues.find_index { c => c.start == cue.start && c.text == cue.text }) {
+            .Some(i) => t.cues[i] = move cue,
+            .None => t.cues.push(move cue),
+        }
+    }
+}
+
+/// The lines on screen at some moment from `from` to `to`, such as the next few seconds.
+pub fn CueTrack.during(t: CueTrack, from: f64, to: f64) -> Vec<web.vtt.Cue> { [c.clone() for c in t.cues if c.start < to && c.end > from] }
+
+/// The lines to show at `time`, earliest first.
+pub fn CueTrack.at(t: CueTrack, time: f64) -> Vec<web.vtt.Cue> {
+    let out: Vec<web.vtt.Cue> = []
+    for c in t.cues {
+        if c.start > time || time >= c.end { continue }
+        let i = out.len()
+        while i > 0 && out[i - 1].start > c.start { i -= 1 }
+        let _ = try out.insert(i, c.clone())
+    }
+    out
+}
+
+pub fn same(a: Vec<web.vtt.Cue>, b: Vec<web.vtt.Cue>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].start != b[i].start || a[i].text != b[i].text { return false } }
+    true
+}
+
+/// The text track of an iPhone's own full screen, and the lines it holds.
+pub struct Native { pub track: web.js.Val = web.js.UNDEFINED, pub shown: Vec<(str, web.js.Val)> = [] }
+
+fn line(start: f64, end: f64, text: str) -> web.vtt.Cue {
+    web.vtt.Cue { start, end, lines: [[web.vtt.Span { text: text.clone(), italic: false, bold: false, underline: false }]], place: .Bottom, text: text.clone() }
+}
+
+test "lines show from their start until their end, earliest first" {
+    let t = CueTrack {}
+    t.take([line(5.0, 9.0, "b"), line(1.0, 6.0, "a")])
+    t.take([line(5.0, 9.0, "b")])
+    assert t.cues.len() == 2 && t.reached == 5.0
+    assert [c.text.clone() for c in t.at(5.5)] == ["a", "b"]
+    assert [c.text.clone() for c in t.at(6.0)] == ["b"]
+    assert t.at(9.0).is_empty()
+    assert t.during(8.0, 18.0).len() == 1
+}

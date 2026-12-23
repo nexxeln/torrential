@@ -1,0 +1,202 @@
+/// Subtitles in the player: finding them, reading their lines, and drawing them over the picture.
+namespace web
+
+/// How long the page waits to ask again while the engine has searched without the file's hash, which it has once both
+/// ends of the file have downloaded.
+const LOOK_AGAIN_MS: f64 = 10000.0
+/// A seek this far past the last line read asks for the track again from there.
+const FAR: f64 = 60.0
+/// Seconds of lines the native track holds ahead of the playhead, so each starts on time between events.
+const NATIVE_AHEAD: f64 = 10.0
+
+fn App.stage_online(mut a: App) needs { Page } {
+    a.stage.online_request = a.ask("/api/subtitles/online?id=${a.stage.id}&file=${a.stage.file}", a.on_stage(.Online))
+}
+
+fn App.stage_online_heard(mut a: App, reply: web.api.Reply) needs { Page } {
+    match (try reply.read<web.api.OnlineSubtitles>()) {
+        .Ok(found) => {
+            if found.subtitles.is_empty() {
+                a.stage.subtitles.lookup = .Nothing
+            } else {
+                a.stage.subtitles.heard(web.tracks.online(found.subtitles))
+            }
+            if !found.hashed { let _ = a.after(LOOK_AGAIN_MS, a.on_stage(.OnlineAgain)) }
+        }
+        .Err(_) => if !(a.stage.subtitles.lookup is .Found(_)) { a.stage.subtitles.lookup = .Failed },
+    }
+}
+
+/// Reads the lines of the track that shows, and says which one it is when that changes.
+fn App.stage_subtitles(mut a: App) needs { Page } {
+    let chosen = a.stage.subtitles.chosen()
+    let key: str = match chosen { .Some(t) => t.key.clone(), .None => "" }
+    if key != a.stage.cues_for {
+        a.stage.cues_for = key.clone()
+        a.stage.offset = if key.is_empty() { 0.0 } else { web.storage.subtitle_offset(a.stage.id, a.stage.file, key) }
+        a.cues_drop()
+        if chosen is .Some(t) { if t.source is .Some(source) {
+            if source is .Embedded { stream } { a.stage.cues.embedded = .Some(stream) }
+            a.cues_load(source, if source is .Embedded { .. } { playhead(a.player.video) } else { 0.0 })
+        } }
+        a.native_again()
+    }
+    if a.stage.announced is .Some(said) && said == key { return }
+    let first = a.stage.announced.is_none()
+    a.stage.announced = .Some(key.clone())
+    a.stage.hint = ""
+    let says: str = "Subtitles off"
+    if chosen is .Some(t) {
+        let online = if !t.is_online() { "" } else if t.exact { ", timed for this file" } else { ", found online" }
+        says = "Subtitles: ${t.label}$online"
+        // A track already shifted on an earlier visit needs no telling.
+        if t.is_online() && !t.exact && a.stage.offset == 0.0 {
+            a.stage.hint = key.clone()
+            a.stage.hint_until = web.Browser.steady() + HINT_MS
+        }
+    }
+    if !first { a.stage_note(says, .None) }
+}
+
+/// An embedded track is read out of the video from the playhead on, and again from the new place after a far seek. It
+/// starts where the video's own stream starts and not earlier: a reader behind the video waits for pieces the video
+/// does not need, and its lines come late. Files and online subtitles arrive whole.
+fn App.cues_load(mut a: App, source: web.tracks.Source, at: f64) needs { Page } {
+    a.stop(a.stage.cues.request)
+    a.stage.cues.turn += 1
+    a.stage.cues.parser = web.vtt.Parser {}
+    a.stage.cues.from = at
+    a.stage.cues.reached = at
+    let path = match source {
+        .File { index } => web.api.subtitle_file_url(a.stage.id, index),
+        .Online { id } => web.api.online_subtitle_url(a.stage.id, a.stage.file, id),
+        .Embedded { stream } => web.api.embedded_subtitle_url(a.stage.id, a.stage.file, stream, at),
+    }
+    let on = a.on_stage(.Cues { turn: a.stage.cues.turn })
+    a.stage.cues.request = a.net.send(mut a.slots, web.net.Ask { path, want: .Pieces, scope: a.scope, stays: true }, move on)
+}
+
+fn App.cues_heard(mut a: App, turn: u32, reply: web.api.Reply) needs { Page } {
+    if turn != a.stage.cues.turn { return }
+    match reply {
+        .Text(text) => a.stage.cues.take(a.stage.cues.parser.feed(text)),
+        .End => if a.stage.cues.parser.finish() is .Some(last) { a.stage.cues.take([last]) },
+        _ => {}
+    }
+}
+
+fn App.cues_follow(mut a: App) needs { Page } {
+    if a.stage.cues.embedded is .Some(stream) {
+        let time = playhead(a.player.video)
+        if time < a.stage.cues.from - 1.0 || time > a.stage.cues.reached + FAR { a.cues_load(.Embedded { stream }, time) }
+    }
+}
+
+fn App.cues_drop(mut a: App) needs { Page } {
+    a.stop(a.stage.cues.request)
+    a.stage.cues = web.cues.CueTrack { turn: a.stage.cues.turn + 1 }
+}
+
+/// Safari on iPhone plays full screen in its own player, which covers the page and these lines with it. While it does,
+/// the same lines, shifted alike, go to a text track that player draws. A track cannot be removed, so one is kept.
+fn App.native_begin(mut a: App) needs { Page } {
+    if !a.player.native.exists() {
+        a.player.native = a.player.video.call("addTextTrack", [web.js.text("subtitles"), web.js.text("Subtitles")]).keep()
+    }
+    a.stage.native.track = a.player.native
+    a.player.native.set("mode", web.js.text("showing"))
+    a.native_sync()
+}
+
+fn App.native_over(mut a: App) needs { Page } {
+    if !a.stage.native.track.exists() { return }
+    a.native_again()
+    a.stage.native.track.set("mode", web.js.text("disabled"))
+    a.stage.native.track = web.js.UNDEFINED
+}
+
+/// Starts the native track over, for another track or another shift.
+fn App.native_again(mut a: App) needs { Page } {
+    for line in a.stage.native.shown {
+        let _ = a.stage.native.track.call("removeCue", [line.1])
+        line.1.release()
+    }
+    a.stage.native.shown = []
+    a.native_sync()
+}
+
+fn App.native_sync(mut a: App) needs { Page } {
+    let native = a.stage.native.track
+    if !native.exists() { return }
+    let shift = a.stage.offset
+    let from = playhead(a.player.video) - shift
+    let wanted = a.stage.cues.during(from, from + NATIVE_AHEAD)
+    let kept: Vec<(str, web.js.Val)> = []
+    for line in a.stage.native.shown.clone() {
+        if wanted.any({ c => cue_key(c) == line.0 }) {
+            kept.push(line.clone())
+        } else {
+            let _ = native.call("removeCue", [line.1])
+            line.1.release()
+        }
+    }
+    for c in wanted {
+        let key = cue_key(c)
+        if kept.any({ line => line.0 == key }) { continue }
+        let line = web.js.GLOBAL.get("VTTCue").make([web.js.num(c.start + shift), web.js.num(c.end + shift), web.js.text(c.markup())]).keep()
+        match c.place {
+            .Top => line.set("line", web.js.num(0.0)),
+            .Middle => {
+                line.set("snapToLines", web.js.FALSE)
+                line.set("line", web.js.num(50.0))
+            }
+            .Bottom => {}
+        }
+        let _ = native.call("addCue", [line])
+        kept.push((key, line))
+    }
+    a.stage.native.shown = kept
+}
+
+fn cue_key(c: web.vtt.Cue) -> str { "${web.text.number(c.start)}:${c.text}" }
+
+/// The subtitle lines over the picture. `lifted` moves them up clear of the controls.
+fn lines_view(a: App, lifted: bool) -> web.dom.Node {
+    let style_of = a.stage.style
+    let lines = a.stage.lines.clone()
+    // Shown while the style is being changed and no line is on screen, so there is something to judge by.
+    let n = a.stage.menu.len()
+    if lines.is_empty() && n > 0 && a.stage.menu[n - 1] == Setting.Style {
+        lines.push(web.vtt.Cue {
+            start: 0.0, end: 0.0, place: .Bottom, text: "sample",
+            lines: [[web.vtt.Span { text: "Subtitles look like this.", italic: false, bold: false, underline: false }]],
+        })
+    }
+    if lines.is_empty() { return none() }
+    let backing = match style_of.backing { .Shadow => " text-over-video", .Outline => " text-outlined", .Box => "" }
+    let stack = "absolute inset-x-[6%] flex flex-col items-center gap-[0.15em] text-center$backing"
+    let boxed = style_of.backing == web.storage.Backing.Box
+    el("div", "group/subtitles pointer-events-none absolute inset-0 text-[calc(clamp(1.125rem,min(2.6vw,4.6vh),3.25rem)*var(--scale))]/[1.3] font-medium text-white", [
+        set_if(lifted, "data-lifted", ""), set("data-subtitles", ""), style("--scale", web.text.number(style_of.scale)), style("--lift", percentage(style_of.lift)),
+    ], [
+        lines_at(lines, .Top, "$stack top-[5%] transition-[top] duration-200 group-data-lifted/subtitles:top-20 motion-reduce:transition-none", boxed),
+        lines_at(lines, .Middle, "$stack top-1/2 -translate-y-1/2", boxed),
+        lines_at(lines, .Bottom, "$stack bottom-(--lift) transition-[bottom] duration-200 group-data-lifted/subtitles:bottom-[max(var(--lift),--spacing(30))] motion-reduce:transition-none", boxed),
+    ])
+}
+
+fn lines_at(all: Vec<web.vtt.Cue>, place: web.vtt.Place, classes: str, boxed: bool) -> web.dom.Node {
+    let kids: Vec<web.dom.Node> = []
+    for c in all {
+        if c.place != place { continue }
+        for i in 0..c.lines.len() {
+            let runs: Vec<web.dom.Node> = []
+            for s in c.lines[i] {
+                let looks = web.text.joined([if s.italic { .Some("italic") } else { .None }, if s.bold { .Some("font-bold") } else { .None }, if s.underline { .Some("underline") } else { .None }], " ")
+                runs.push(if looks.is_empty() { txt(s.text.clone()) } else { say("span", looks, s.text.clone()) })
+            }
+            kids.push(box("p", "", [box("span", if boxed { "rounded-[0.18em] bg-black/75 box-decoration-clone px-[0.35em] py-[0.08em]" } else { "" }, move runs)]).keyed("${cue_key(c)} $i"))
+        }
+    }
+    if kids.is_empty() { none() } else { div(classes, move kids) }
+}

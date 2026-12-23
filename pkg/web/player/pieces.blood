@@ -1,0 +1,65 @@
+/// Which parts of the playing file have downloaded.
+namespace web.pieces
+
+/// How much of each equal run of the file is on disk, from 0 to 1, in file order.
+pub fn of_map(map: str) -> Vec<f64> { [eighths(map, i) for i in 0..map.len()] }
+
+fn eighths(map: str, i: u64) -> f64 {
+    let b = std.text.byte(map, i)
+    if web.text.is_digit(b) { (b - '0').to_f64() / 8.0 } else { 0.0 }
+}
+
+/// A run of a file, as fractions of its length, and the share of it that has downloaded.
+@derive(Copy, Eq, Show)
+pub struct Arrived { pub from: f64, pub to: f64, pub share: f64 }
+
+/// Which parts of `file` are on disk, read from the job's piece map. The map covers the whole torrent in equal runs,
+/// so a small file inside a large torrent reads coarsely.
+pub fn arrived(job: core.Job, size: f64, offset: f64, total: f64) -> Vec<Arrived> {
+    if job.status is .Done { .. } { return [Arrived { from: 0.0, to: 1.0, share: 1.0 }] }
+    let map = match job.progress.piece_map { .Some(m) => m.text(), .None => "" }
+    if map.is_empty() || total <= 0.0 || size <= 0.0 { return [] }
+    let run = total / map.len().to_f64()
+    let runs: Vec<Arrived> = []
+    for i in 0..map.len() {
+        let from = std.f64.max(0.0, (i.to_f64() * run - offset) / size)
+        let to = std.f64.min(1.0, ((i + 1).to_f64() * run - offset) / size)
+        if to <= 0.0 || from >= 1.0 { continue }
+        let share = eighths(map, i)
+        let n = runs.len()
+        if n > 0 && runs[n - 1].share == share { runs[n - 1].to = to } else { runs.push(Arrived { from, to, share }) }
+    }
+    [r for r in runs if r.share > 0.0]
+}
+
+/// The torrent-wide map, read for this file: coarse for a small file in a large torrent, but always there.
+pub fn coarse(job: core.Job, size: f64, offset: f64, total: f64) -> Vec<f64> {
+    let runs = arrived(job, size, offset, total)
+    let out: Vec<f64> = []
+    for i in 0..web.api.PIECE_RUNS {
+        let middle = (i.to_f64() + 0.5) / web.api.PIECE_RUNS.to_f64()
+        out.push(match (runs.find { r => r.from <= middle && middle < r.to }) { .Some(r) => r.share, .None => 0.0 })
+    }
+    out
+}
+
+/// The bytes within `margin` of `fraction` of the file are all on disk. Both are shares of the file's length.
+pub fn is_downloaded(downloaded: Vec<f64>, fraction: f64, margin: f64) -> bool {
+    let n = downloaded.len()
+    if n == 0 { return true }
+    let run = [std.num.min<u64>(n - 1, std.f64.max(0.0, std.f64.floor(share * n.to_f64())).to_u64()) for share in [fraction - margin, fraction + margin]]
+    for at in run[0]..run[1] + 1 { if downloaded[at] < 1.0 { return false } }
+    true
+}
+
+test "a map reads as shares of its runs" {
+    assert of_map("08x4") == [0.0, 1.0, 0.0, 0.5]
+}
+
+test "a part is downloaded when every run it touches is" {
+    let half: Vec<f64> = [1.0, 1.0, 0.5, 1.0]
+    assert is_downloaded(half, 0.2, 0.1)
+    assert !is_downloaded(half, 0.4, 0.2)
+    assert !is_downloaded(half, 0.9, 0.3)
+    assert is_downloaded(half, 1.2, 0.1)
+}
