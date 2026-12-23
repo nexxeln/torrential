@@ -117,7 +117,7 @@ fn counting(lower: Vec<str>, i: u64) -> Option<u32> {
 /// but for the first year in it, as in `(Howard Hawks, 1940)`. A batch's episodes in either, as in
 /// `(01-28)`, stay. Also whether the name starts with a `[Group]`.
 fn tokens(name: str) -> (Vec<str>, bool) {
-    let grouped = std.text.trim(name).starts_with("[")
+    let grouped = core.text.trim(name).starts_with("[")
     let spaced = ""
     let held = ""
     let depth: u64 = 0

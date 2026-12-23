@@ -10,6 +10,16 @@ test "text folds whitespace and keeps unicode letters" {
     assert core.text.sanitize("  Сериал\n\n2024   1080p  ") == "Сериал 2024 1080p"
 }
 
+test "text trims every kind of whitespace, as Rust does" {
+    for space in ["", " ", "\t\n\u{b}\u{c}\r", "\u{85}\u{a0}\u{1680}", "\u{2003}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"] {
+        assert core.text.trim("${space}a\u{a0}é$space") == "a\u{a0}é"
+        assert core.text.trim_end("${space}é$space") == "${space}é"
+        assert core.text.trim(space) == ""
+    }
+    // Neither of these is whitespace.
+    assert core.text.trim("\u{200b}a\u{feff}") == "\u{200b}a\u{feff}"
+}
+
 test "text truncates with an ellipsis" {
     assert core.text.truncate("archlinux-2026.10.01", 9) == "archlinu…"
     assert core.text.truncate("short", 9) == "short"

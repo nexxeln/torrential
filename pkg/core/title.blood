@@ -285,7 +285,7 @@ fn bracketed_country(release: str) -> Option<Country> {
         let close = std.text.skip_bytes(release, from, { b => b != ')' && b != ']' && b != '(' && b != '[' })
         if close >= release.len() { return .None }
         if std.text.byte(release, close) == ')' || std.text.byte(release, close) == ']' {
-            let country = Country.of_code(std.text.trim(release[from..close]))
+            let country = Country.of_code(core.text.trim(release[from..close]))
             if country.is_some() { return country }
         }
         from = close

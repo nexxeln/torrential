@@ -6,10 +6,10 @@ const KIB: f64 = 1024.0
 /// Parses `8GiB`, `1.5 GB`, `700MB`, or a plain byte count. IEC units (KiB, MiB, GiB, TiB) are powers
 /// of 1024. SI units (KB, MB, GB, TB) are powers of 1000.
 pub fn parse_size(input: str) -> Option<u64> {
-    let s = std.text.trim(input)
+    let s = core.text.trim(input)
     let split = std.text.skip_bytes(s, 0, { b => b >= '0' && b <= '9' || b == '.' })
     let number = match core.text.parse_decimal(s[0..split]) { .Some(n) => n, .None => return .None }
-    let unit = core.text.ascii_lower(std.text.trim(s[split..s.len()]))
+    let unit = core.text.ascii_lower(core.text.trim(s[split..s.len()]))
     let multiplier = match unit {
         "" | "b" => 1.0,
         "kb" | "k" => 1e3,

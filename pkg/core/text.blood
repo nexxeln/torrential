@@ -213,6 +213,17 @@ pub fn trim(s: str) -> str {
     match from { .Some(at) => s[at..to].clone(), .None => "" }
 }
 
+/// `s` without the whitespace at its end.
+pub fn trim_end(s: str) -> view str {
+    let to = s.len()
+    while to > 0 {
+        let at = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.Char(std.text.scalar_at(s, at))) { break }
+        to = at
+    }
+    s[0..to]
+}
+
 /// The parts of `s` between its runs of whitespace.
 pub fn split_space(s: str) -> Vec<str> {
     let out: Vec<str> = []

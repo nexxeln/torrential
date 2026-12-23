@@ -8,7 +8,7 @@ pub struct ApiKey { priv key: str }
 
 /// None for an empty key.
 pub fn ApiKey.new(key: str) -> Option<ApiKey> {
-    let key = std.text.trim(key).clone()
+    let key = core.text.trim(key)
     if key.is_empty() { .None } else { .Some(ApiKey { key }) }
 }
 

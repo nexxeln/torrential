@@ -37,7 +37,7 @@ pub fn Container.of_path(path: str) -> Option<Container> {
 
 /// The container a MIME type names, in any case.
 pub fn Container.of_mime(mime: str) -> Option<Container> {
-    let mime = core.text.ascii_lower(std.text.trim(mime))
+    let mime = core.text.ascii_lower(core.text.trim(mime))
     for c in CONTAINERS { if core.text.has(c.mimes(), mime) { return .Some(c) } }
     .None
 }

@@ -147,7 +147,7 @@ pub fn Language.from_locale(locale: str) -> Option<Language> {
 
 /// The language a person names by its code or its English name, in any case: `ml` or `Malayalam`.
 pub fn Language.of(text: str) -> Option<Language> {
-    let text = core.text.lower(std.text.trim(text))
+    let text = core.text.lower(core.text.trim(text))
     for code in CODES {
         if named_language(code) is .Some(l) { if code == text || core.text.lower(l.0) == text { return .Some(Language { code: code.clone() }) } }
     }
@@ -278,7 +278,7 @@ fn spaced_words(name: str) -> Vec<Word> {
 }
 
 /// Whether this continues a list the word before is in, as `English` does in `Hindi + English`.
-fn Word.joined(w: Word) -> bool { core.text.has(["+", "&", ",", "/", "-", "|"], std.text.trim(w.before)) }
+fn Word.joined(w: Word) -> bool { core.text.has(["+", "&", ",", "/", "-", "|"], core.text.trim(w.before)) }
 
 /// `subs`, `subtitles`, and what an index left of it where it cut the name.
 fn is_subtitle(word: str) -> bool {
@@ -299,7 +299,7 @@ fn subtitled(words: Vec<Word>) -> Vec<bool> {
                 out[at] = true
             }
         }
-        if i + 1 < words.len() && core.text.has(["(", "[", ":"], std.text.trim(words[i + 1].before)) {
+        if i + 1 < words.len() && core.text.has(["(", "[", ":"], core.text.trim(words[i + 1].before)) {
             let at = i + 1
             while at < words.len() && (at == i + 1 || words[at].joined() || words[at].before == " ") && marked(words[at].text, true).is_some() {
                 out[at] = true

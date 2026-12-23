@@ -24,7 +24,7 @@ pub enum Target {
 /// then any other existing file. `cwd` resolves relative paths, and `is_file` says whether a path names a
 /// file.
 pub fn Target.parse(input: str, cwd: str, is_file: |str| -> bool) -> Target fails { Error } {
-    let input: str = std.text.trim(input).clone()
+    let input: str = core.text.trim(input)
     let lower = core.text.ascii_lower(input)
     if lower.starts_with("magnet:?") { return .Magnet(input) }
     if lower.starts_with("http://") || lower.starts_with("https://") { return .TorrentUrl(input) }
