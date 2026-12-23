@@ -10,7 +10,7 @@ test "wait times out with exit 8 while the download runs" {
         assert (get.code, get.err) == (0, "")
         assert get.out.starts_with("started 9b5212") && get.out.ends_with("next:  torrential wait 9b5212\n")
         let wait = home.say("wait 9b5212 --timeout 1s")?
-        assert wait.code == 8
+        assert (wait.code, wait.err) == (8, "")
         let said = lines(wait.out)
         assert said[0] == "ELAPSED\tID\tSTATE\tPROGRESS\tSIZE\tDOWN\tPEERS\tETA\tNAME"
         assert said[1].starts_with("0s\t9b5212\t")

@@ -12,8 +12,9 @@ const MAC: str = r#"{"os": "macos", "display": {"width": 3024, "height": 1964, "
 
 fn asked_for() -> bool needs { std.sys.Env } { std.sys.Env.var(PROGRAM).is_some() }
 
-/// A home whose engine sees only the variables a test sets.
-struct Home { program: str, dir: str, vars: Map<str, str>, temp: std.r#test.TempDir }
+/// A home whose engine sees only the variables a test sets. `program` is what it runs, and `built` the program under test,
+/// which stops the engine at the end.
+struct Home { program: str, built: str, dir: str, vars: Map<str, str>, temp: std.r#test.TempDir }
 
 @derive(Eq, Show)
 struct Run { code: u8, out: str, err: str }
@@ -25,7 +26,8 @@ fn Home.new() -> Home needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError 
     let vars: Map<str, str> = Map.new()
     for p in [("HOME", dir.clone()), ("TORRENTIAL_HOME", "$dir/th"), (daemon.hooks.NETWORK, "loopback"), (daemon.hooks.MACHINE, MAC.clone())] { let _ = vars.insert(p.0.clone(), p.1.clone()) }
     for name in ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"] { if std.sys.Env.var(name) is .Some(v) { let _ = vars.insert(name.clone(), v) } }
-    Home { program: std.sys.Env.var(PROGRAM) ?? "", dir, vars, temp }
+    let built = std.sys.Env.var(PROGRAM) ?? ""
+    Home { program: built.clone(), built, dir, vars, temp }
 }
 
 /// A home whose engine is the made-up one, sending at `rate`.
@@ -37,7 +39,7 @@ fn Home.fake(rate: str) -> Home needs { std.sys.Env, std.sys.Fs } fails { std.sy
 }
 
 fn Home.close(move h: Home) needs { std.sys.Fs, std.sys.Process } {
-    let _: Option<Run> = try h.run(["daemon", "stop"])
+    let _ = told(h.command_of(h.built, ["daemon", "stop"]))
     let Home { temp, .. } = h
     temp.close_quiet()
 }

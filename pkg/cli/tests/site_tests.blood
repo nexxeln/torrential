@@ -44,13 +44,19 @@ struct Site {
     /// What was asked, in order: paths, or for an engine the operations.
     asked: std.sync.Mutex<Vec<str>>
     stopped: std.sync.Atomic<bool>
+    /// The first request whose path ends with this waits until `Site.open_gate`. Others are answered meanwhile.
+    gate: str = ""
+    held: std.sync.Atomic<bool>
+    opened: std.sync.Atomic<bool>
 }
+
+fn Site.open_gate(s: Site) { s.opened.store(true, .SeqCst) }
 
 fn Site.open(acts: Acts) -> Site needs { std.sys.Net } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
     let port = std.sys.Net.local_port(listener) ?? 0
     std.sys.Net.set_nonblocking(listener, true) ?? ()
-    Site { listener: std.sync.Mutex.new<Option<std.os.Fd>>(.Some(listener)), port, acts: acts.clone(), asked: std.sync.Mutex.new<Vec<str>>([]), stopped: std.sync.Atomic.new<bool>(false) }
+    Site { listener: std.sync.Mutex.new<Option<std.os.Fd>>(.Some(listener)), port, acts: acts.clone(), asked: std.sync.Mutex.new<Vec<str>>([]), stopped: std.sync.Atomic.new<bool>(false), held: std.sync.Atomic.new<bool>(false), opened: std.sync.Atomic.new<bool>(false) }
 }
 
 /// A web server whose routes `answers` gives, once its address is known.
@@ -94,7 +100,7 @@ fn Site.heard(s: Site, prefix: str) -> Vec<str> {
     [p.clone() for p in all if p.starts_with(prefix)]
 }
 
-struct Visit { fd: std.os.Fd, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64 = 0, due: u64 = 0, answered: bool = false, last: bool = false, done: bool = false }
+struct Visit { fd: std.os.Fd, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64 = 0, due: u64 = 0, answered: bool = false, gated: bool = false, last: bool = false, done: bool = false }
 
 /// Answers until `Site.stop`, or until an engine's last answer.
 fn Site.serve(s: Site) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
@@ -140,6 +146,9 @@ fn Site.go_on(s: Site, mut v: Visit) needs { std.sys.Net, std.sys.Clock } {
         }
         return
     }
+    if v.gated {
+        if s.opened.load(.SeqCst) || s.stopped.load(.SeqCst) { v.gated = false } else { return }
+    }
     if std.sys.Clock.now() < v.due { return }
     while v.sent < v.tx.len() {
         match (try std.sys.Net.send_from(v.fd, v.tx, v.sent)) {
@@ -160,6 +169,7 @@ fn Site.answer(s: Site, mut v: Visit, head: str, body: str) needs { std.sys.Cloc
         .Web(routes) => {
             let words = core.text.split(head, " ")
             let path = if words.len() > 1 { words[1].clone() } else { "/" }
+            if s.gate != "" && path.ends_with(s.gate) { v.gated = !s.held.swap(true, .SeqCst) }
             let turn: u64 = 0
             let found: Option<u64> = routes.find_index({ r => core.text.ascii_lower(path).starts_with(core.text.ascii_lower(r.prefix)) })
             s.asked.with { mut asked =>
