@@ -28,6 +28,7 @@ runs:
         PATH=/usr/bin:/bin:/usr/sbin:/sbin sh "$RUNNER_TEMP/blood-install.sh" --version "$version"
         "$HOME/.blood/bin/blood" --version
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" pkg fetch
     # wasm-opt, which makes the web app small.
     - shell: bash
       run: npm install --global binaryen@134.0.0
