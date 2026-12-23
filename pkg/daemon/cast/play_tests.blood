@@ -66,6 +66,17 @@ fn seen(what: str, done: |Screen| -> bool) needs { Stage } fails { core.Error } 
 
 fn kept() -> str needs { Stage } { match Stage.desk().watched { .Some(w) => "${decimal(w.position)} of ${decimal(w.duration ?? 0.0)}", .None => "nothing" } }
 
+/// Waits until an ended cast has let everything go, for ten seconds at most, and says when it leaves the list. It shows
+/// that it ended a moment before that.
+fn leaves(c: Casts, number: u64) -> u64 fails { core.Error } {
+    for _ in 0..500u64 {
+        let at: Option<u64> = c.state.with { mut s => match s.cast(number) { .Some(i) => s.casts[i].leaves, .None => .None } }
+        if at is .Some(at) { return at }
+        nap(20)
+    }
+    fail core.Error.internal("the cast never got a time to leave the list")
+}
+
 /// Moves the clock ahead and wakes whatever waits for a time.
 fn pass(c: Casts, seconds: u64) needs { Stage } {
     Stage.pass(seconds)
@@ -106,6 +117,7 @@ test "a cast plays a download on the TV through its grant, and the grant ends wi
             check(14, late == .Err(core.Error.new(.Usage, "9000 is not a time in this video")))?
 
             let _ = until(c, "half an hour in", { cast => cast.position == Option.Some(1_800.0) })?
+            let before = std.sys.Clock.now()
             let stopped = c.control(.None, .Stop)?
             check(15, stopped.state == core.CastState.Ended { error: .None } && Stage.screen().actions[Stage.screen().actions.len() - 1].0 == "Stop")?
             check(16, kept() == "1800 of 5760")?
@@ -113,11 +125,13 @@ test "a cast plays a download on the TV through its grant, and the grant ends wi
             check(17, gone == .Err(nothing_plays()))?
             // An ended cast stays listed for a minute, and by then its grant is long gone.
             let _ = until(c, "its end", { cast => c.served(path).is_none() && cast.ended() })?
+            let at = leaves(c, number)?
+            check(20, at >= before + 60 * SECOND && at <= std.sys.Clock.now() + 60 * SECOND)?
             pass(c, 59)
             nap(50)
             check(18, c.list().casts.len() == 1)?
             pass(c, 2)
-            nap(100)
+            for _ in 0..500u64 { if c.view(number).is_some() { nap(20) } }
             check(19, c.list().casts.is_empty() && c.view(number).is_none())?
         } })?
     } } }
