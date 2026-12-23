@@ -129,3 +129,7 @@ test "a file is written whole, keeps its permissions, and a private one is for i
         assert said == "No such file or directory (os error 2)"
     }
 }
+
+test "a program that is not one is described as the system does" {
+    if !(std.os.target() is .Windows) { assert daemon.files.why(std.sys.io_of(8, "mpv")) == "Exec format error (os error 8)" }
+}

@@ -51,7 +51,7 @@ priv fn undecodable(why: str) -> Error { Error.Decode { fault: fault_of(DECODING
 priv fn io_text(e: std.sys.IoError) -> str {
     let code: Option<i32> = io_code(e)
     match code {
-        .Some(n) => "${e.kind.message()} (os error $n)"
+        .Some(n) => "${core.system.message(n)} (os error $n)"
         .None => e.kind.message()
     }
 }

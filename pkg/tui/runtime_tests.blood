@@ -129,7 +129,7 @@ test "starts the new version once an update is installed" {
 test "a terminal that fails ends the UI with what the system said" {
     provide { std.sys.Host, std.tasks.PoolTasks, tui.term.Bell } {
         let d = played_out([("no such words", "q")], .None)
-        assert d.ended == "restored Connection timed out (os error 110)"
+        assert d.ended == "restored Operation timed out (os error 110)"
     }
 }
 

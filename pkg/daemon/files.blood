@@ -18,7 +18,7 @@ pub fn why(e: std.sys.IoError) -> str {
         .Other { code } => code,
         .UnexpectedEof => return "failed to fill whole buffer",
     }
-    "${(std.os.Errno { code }).message()} (os error $code)"
+    "${core.system.message(code)} (os error $code)"
 }
 
 /// The same as Windows says it, with its own code: `The system cannot find the file specified. (os error 2)`. Blood keeps the

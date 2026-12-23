@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Random]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
+        Dep { name: "core" }
         Dep { name: "tls12", caps: [.Fs] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "brotli", source: .Blood }

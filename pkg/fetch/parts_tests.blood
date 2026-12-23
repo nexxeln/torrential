@@ -155,3 +155,11 @@ test "brotli is unpacked once it is whole, up to the cap" {
     assert packed_with("br", packed[0..packed.len() - 1], 1000, 600) == "reached unexpected EOF"
     assert packed_with("br", [0u8; 40000], 1000, 10) == "${Error.TooLarge { cap: 10 }}"
 }
+
+test "a name nobody knows is described as 0.8.1 does" {
+    if std.os.target() is .Linux {
+        for (e, said) in [(std.sys.DnsError.NotFound { host: "nas" }, "Name does not resolve"), (std.sys.DnsError.TemporaryFailure { host: "nas" }, "Try again")] {
+            assert unresolved(e) is .Connect { fault } && fault.cause == "failed to lookup address information: $said"
+        }
+    }
+}

@@ -56,12 +56,13 @@ priv fn addresses(host: str, port: u16, only_public: bool) -> Vec<std.sys.Socket
 }
 
 priv fn unresolved(e: std.sys.DnsError) -> Error {
+    // musl's words, as `core.system` has them, and elsewhere macOS's.
+    let musl: bool = std.os.target() is .Linux
     let said: str = match e {
-        std.sys.DnsError.NotFound { .. } => "Name or service not known"
-        std.sys.DnsError.TemporaryFailure { .. } => "Temporary failure in name resolution"
-        std.sys.DnsError.ServerFailure { .. } => "Non-recoverable failure in name resolution"
-        std.sys.DnsError.OutOfMemory { .. } => "Memory allocation failure"
-        std.sys.DnsError.InvalidHost { .. } => "Name or service not known"
+        std.sys.DnsError.NotFound { .. } | std.sys.DnsError.InvalidHost { .. } => if musl { "Name does not resolve" } else { "nodename nor servname provided, or not known" }
+        std.sys.DnsError.TemporaryFailure { .. } => if musl { "Try again" } else { "Temporary failure in name resolution" }
+        std.sys.DnsError.ServerFailure { .. } => if musl { "Non-recoverable error" } else { "Non-recoverable failure in name resolution" }
+        std.sys.DnsError.OutOfMemory { .. } => if musl { "Out of memory" } else { "Memory allocation failure" }
         std.sys.DnsError.Platform { code, .. } => "error $code"
     }
     let cause: str = "failed to lookup address information: $said"

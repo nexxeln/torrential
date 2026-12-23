@@ -151,3 +151,9 @@ test "whitespace of any script is trimmed" {
     let cases = [("  a b\n", "a b"), ("\u{a0}\u{3000}Ünï \u{2003}", "Ünï"), ("\u{200b}x\u{b}", "\u{200b}x"), (" \t", ""), ("", "")]
     for c in cases { assert core.text.trim(c.0) == c.1 }
 }
+
+test "the system's errors read as musl says them on Linux" {
+    if std.os.target() is .Linux {
+        assert [system.message(c) for c in [2i32, 5, 8, 13, 24, 40, 101, 110, 113, 134]] == ["No such file or directory", "I/O error", "Exec format error", "Permission denied", "No file descriptors available", "Symbolic link loop", "Network unreachable", "Operation timed out", "Host is unreachable", "No error information"]
+    } else { assert system.message(2) == "No such file or directory" }
+}

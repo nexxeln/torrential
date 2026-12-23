@@ -70,7 +70,7 @@ pub fn run(colors: ColorMode, home: Option<str>)
 }
 
 /// What the system said, as Rust writes it: `Input/output error (os error 5)`.
-fn why(e: std.os.Errno) -> str { "${e.message()} (os error ${e.code})" }
+fn why(e: std.os.Errno) -> str { "${core.system.message(e.code)} (os error ${e.code})" }
 
 /// Where the threads that ask the engine leave what it answered.
 struct Post { mail: std.sync.Sink<Msg>, bell: u64 }
