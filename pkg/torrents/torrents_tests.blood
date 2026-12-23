@@ -1,0 +1,176 @@
+/// Reading torrents, the words for what is refused, and the settings. No network but this machine's list of interfaces.
+namespace torrents
+
+fn restarts() -> Vec<u64> {
+    let w = DhtWatch {}
+    let out: Vec<u64> = []
+    for n in 0u64..26 { if w.restart(0, n * MINUTE) { out.push(n * 60) } }
+    out
+}
+
+test "an empty DHT restarts after two minutes, then waits twice as long" {
+    // After 2, then 4, then 8 more minutes.
+    assert restarts() == [120, 360, 840]
+    let w = DhtWatch {}
+    assert !w.restart(0, 0)
+    // A node ends the wait.
+    assert !w.restart(5, 100 * SECOND)
+    assert !w.restart(0, 130 * SECOND)
+    // The next empty spell waits 2 minutes again.
+    assert w.restart(0, 250 * SECOND)
+    let longest = DhtWatch { wait: DHT_EMPTY_MOST }
+    assert !longest.restart(0, 0)
+    assert longest.restart(0, 1800 * SECOND)
+    assert longest.wait == DHT_EMPTY_MOST
+}
+
+fn system(code: i32, message: str) -> btorrent.Fault { btorrent.Fault { category: "system", code, message: message.clone() } }
+
+test "a full disk is disk full, and other failures are storage errors" {
+    let id = core.TorrentId { bytes: [0xab; 20] }
+    let full = storage_error(id, .Some("/dl/set/a.bin"), system(std.os.ENOSPC, "No space left on device"))
+    assert full.code == core.ErrorCode.DiskFull
+    assert full.message == "the disk is full (/dl/set/a.bin)"
+    assert full.hint == .Some("free some space, then run torrential resume ababab")
+    assert storage_error(id, .None, system(EDQUOT, "Disk quota exceeded")).message == "the disk is full"
+    let denied = storage_error(id, .None, system(std.os.EACCES, "Permission denied"))
+    assert denied.code == core.ErrorCode.StorageError
+    assert denied.message == "Permission denied"
+    assert denied.hint == .Some("check the download folder, then run torrential resume ababab")
+    // The same number in another category is another error.
+    assert storage_error(id, .None, btorrent.Fault { category: "libtorrent", code: std.os.ENOSPC, message: "x" }).code == core.ErrorCode.StorageError
+}
+
+test "a version is the start of our peer IDs" {
+    assert peer_id_prefix("TO", "0.1.0") == "-TO0100-"
+    assert peer_id_prefix("TO", "1.12.40-beta") == "-TO1CZ0-"
+    assert peer_id_prefix("TO", "0.8.1") == "-TO0810-"
+}
+
+fn text(s: str) -> Vec<u8> { let b: [u8] = s; b.to_vec() }
+
+/// `s` as a bencoded string.
+fn bencoded(s: str) -> str { "${s.len()}:$s" }
+
+/// A v1 torrent that lists `files`, each written as bencode, with `pieces` piece hashes of nothing in particular.
+fn listing_file(name: str, files: str, pieces: u64, after: str) -> Vec<u8> {
+    let hashes = ""
+    for _ in 0..pieces { hashes = "${hashes}aaaaaaaaaaaaaaaaaaaa" }
+    text("d4:infod$files${bencoded("name")}${bencoded(name)}${bencoded("piece length")}i16384e${bencoded("pieces")}${bencoded(hashes)}e${after}e")
+}
+
+fn file_entry(path: str, size: u64) -> str {
+    let parts = ""
+    for p in core.text.split(path, "/") { parts = "$parts${bencoded(p)}" }
+    "d${bencoded("length")}i${size}e${bencoded("path")}l${parts}ee"
+}
+
+test "torrent files list paths inside the torrent's folder" {
+    let set = parse(listing_file("set", "5:filesl${file_entry("a.bin", 20000)}${file_entry("docs/b.txt", 5000)}e", 2, ""))?
+    assert set.name == "set"
+    assert !set.single_file
+    assert set.files == [daemon.MetaFile { path: "a.bin", size: 20000 }, daemon.MetaFile { path: "docs/b.txt", size: 5000 }]
+    let iso = parse(listing_file("one.iso", "${bencoded("length")}i30000e", 2, ""))?
+    assert iso.single_file
+    assert iso.name == "one.iso"
+    assert iso.files == [daemon.MetaFile { path: "one.iso", size: 30000 }]
+}
+
+test "a torrent file lists its web seeds as written" {
+    let seeds = "8:url-listl29:https://archive.org/download/9:/6/items/e"
+    let plain = parse(listing_file("item", "${bencoded("length")}i20000e", 2, ""))?
+    let listed = parse(listing_file("item", "${bencoded("length")}i20000e", 2, seeds))?
+    assert listed.web_seeds == ["https://archive.org/download/", "/6/items/"]
+    assert listed.info_hash == plain.info_hash
+    assert plain.web_seeds.is_empty()
+}
+
+fn refusal<T>(r: Result<T, Trouble>) -> str { match r { .Ok(_) => "accepted", .Err(t) => t.line() } }
+
+test "malformed inputs are invalid input" {
+    let bad: Result<daemon.Metainfo, core.Error> = try parse(b"d4:infoi1ee")
+    assert bad is .Err(_)
+    if bad is .Err(e) {
+        assert e.code == core.ErrorCode.InvalidTorrent
+        assert e.message == "not a torrent file: metainfo: missing or invalid 'info' section in torrent file"
+    }
+    assert refusal(try read_magnet("https://example.com/a.torrent")).starts_with("invalid input: magnet: ")
+    assert refusal(try read_resume(b"not bencode")).starts_with("invalid input: resume data: ")
+    let state = try btorrent.SessionState.read(b"not bencode", btorrent.StateParts {})
+    assert state is .Err(_)
+    // As 0.8.1 said it.
+    if state is .Err(f) { assert unreadable_state(f).line() == "invalid input: session state: expected value (list, dict, int or string) in bencoded string [bdecode:4]" }
+}
+
+test "an error is said as 0.8.1 said it" {
+    let id = core.TorrentId { bytes: [7; 20] }
+    let unknown = Trouble.of(btorrent.Error.unknown_torrent()).about(id)
+    assert unknown.line() == "unknown torrent: 0707070707070707070707070707070707070707"
+    assert unknown.error().code == core.ErrorCode.Internal
+    assert Trouble.invalid("no").error().code == core.ErrorCode.InvalidTorrent
+    assert Trouble.invalid("no").error().message == "no"
+    assert told(system(13, "Permission denied")) == "Permission denied (system 13)"
+}
+
+test "fuzz: damaged torrent files are read or refused" (seed: u64) {
+    let whole = listing_file("set", "5:filesl${file_entry("a.bin", 20000)}${file_entry("docs/b.txt", 5000)}e", 2, "8:url-listl4:/6/ae")
+    let rng = std.rand.seeded(seed)
+    for _ in 0u64..500 {
+        let bytes = whole.clone()
+        for _ in 0..rng.below(4) + 1 { bytes[rng.below(bytes.len())] = rng.below(256).to_u8() }
+        match (try parse(bytes)) { .Ok(m) => { assert m.bytes == bytes }, .Err(e) => { assert e.code == core.ErrorCode.InvalidTorrent } }
+    }
+}
+
+test "a file peers sent has its piece hashes sorted, and each once" {
+    let layers: Vec<([u8; 32], Vec<u8>)> = [([98; 32], text("BB")), ([97; 32], text("A")), ([98; 32], text("BB"))]
+    let a = "a".repeat(32)
+    let b = "b".repeat(32)
+    assert made_file(b"de", .Some(layers)) == text("d4:infode12:piece layersd32:${a}1:A32:${b}2:BBee")
+    assert made_file(b"de", .None) == text("d4:infodee")
+}
+
+test "public sessions use every way to find peers, and bound and local ones do not" {
+    let public = settings_for(.Public, 6881, .None)
+    assert public.listen_interfaces == "0.0.0.0:6881,[::]:6881"
+    assert public.enable_dht && public.enable_lsd && public.enable_upnp && public.enable_natpmp
+    assert public.user_agent == "torrential/0.8.1"
+    let bound = settings_for(.Public, 6881, .Some("wg0"))
+    assert bound.listen_interfaces == "wg0:6881"
+    assert bound.outgoing_interfaces == "wg0"
+    assert bound.enable_dht && !bound.enable_lsd && !bound.enable_upnp && !bound.enable_natpmp
+    let local = settings_for(.Loopback { peers: [] }, 6881, .None)
+    assert local.listen_interfaces == "127.0.0.1:6881"
+    assert !local.enable_dht && !local.enable_lsd && !local.enable_upnp && !local.enable_natpmp
+    // Nothing is uploaded, wherever the peers are.
+    for s in [public, bound, local] { assert s.choking_algorithm == btorrent.ChokingAlgorithm.FixedSlots && s.unchoke_slots_limit == 0 && s.allowed_fast_set_size == 0 }
+}
+
+test "an interface is up when it has an address peers can reach" {
+    provide { host.NetworkCalls } {
+        assert interface_up(if std.os.macos() { "lo0" } else { "lo" })
+        assert !interface_up("tr-missing0")
+        assert !interface_up("")
+        assert !interface_up("a-name-longer-than-15-bytes")
+    }
+}
+
+test "the listen port is kept, and one that cannot be read is chosen again" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("port")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("listen.port")?
+        let ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+        let first = listen_port(path, ip)?
+        assert first > 0
+        assert std.sys.Fs.read_text(path)? == "$first\n"
+        assert listen_port(path, ip)? == first
+        std.sys.Fs.write(path, text(" 6881 \n"))?
+        assert listen_port(path, ip)? == 6881
+        for bad in ["0", "65536", "-1", "port", ""] {
+            std.sys.Fs.write(path, text(bad))?
+            let again = listen_port(path, ip)?
+            assert std.sys.Fs.read_text(path)? == "$again\n"
+        }
+    }
+}
