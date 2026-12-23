@@ -278,3 +278,65 @@ test "a folder no one may write is refused before the download" {
         host.set_mode("$home/bin", 0o755)?
     }
 }
+
+/// What `put_release` says of release 0.1.1 where the installed torrential says it is `installed`, asked by `engines` at
+/// once, when each is told `yes` times that the release is wanted; and what the server was asked for.
+fn put(home: str, installed: str, yes: u64, engines: u64) -> (Vec<str>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    daemon.files.make_folders("$home/bin", 0o755)?
+    script("$home/bin/torrential", "#!/bin/sh\necho torrential $installed\n")?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let packed = tarball([("torrential", release(port, "$home/stop", 0))]) ?? []
+    let world = World { sum: daemon.files.sha256(packed), packed, status: core.Response.Jobs { jobs: [] }, stop: "$home/stop" }
+    let releases = Releases { base: "http://127.0.0.1:$port", proxies: fetch.Proxies.none() }
+    let answer = scope {
+        let server = fork { serve(listener, world) }
+        let said = std.tasks.for_n_bounded<str>(engines, engines, |_| put_once(releases, home, yes))
+        let _: Result<Result<fetch.Reply, fetch.Error>, core.Error> = try { releases.get("${releases.base}/stop", .Stop, fetch.Limits { cap: 9 })? }
+        (said, std.tasks.Task.join_ok(move server))
+    }
+    std.sys.Net.close(move listener)?
+    answer
+}
+
+fn put_once(releases: Releases, home: str, yes: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls } {
+    let env = daemon.Env.of([("HOME", home.clone()), (daemon.hooks.NETWORK, "loopback")])
+    let asked: u64 = 0
+    let version = daemon.update.Version.parse("0.1.1") ?? return "no version"
+    match (try put_release(releases, env, version, "$home/bin/torrential", "x86_64-unknown-linux-musl", || { asked += 1; asked <= yes })) {
+        .Ok(.Installed) => "installed",
+        .Ok(.Current { version }) => "current ${version.text()}",
+        .Ok(.NotWanted) => "not wanted",
+        .Ok(.Refused { error }) | .Err(error) => error.message.clone(),
+    }
+}
+
+test "a release is installed once, over no newer one, and only while it is wanted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
+        let download = "GET /download/v0.1.1/torrential-x86_64-unknown-linux-musl.tar.gz"
+        let engine = "POST /engine"
+        let all: Vec<str> = [download.clone(), "$download.sha256", engine.clone(), engine.clone(), engine.clone()]
+        let cases: Vec<(str, u64, u64, Vec<str>, Vec<str>, str)> = [
+            ("0.1.0", 2, 1, ["installed"], all.clone(), "0.1.1"),
+            // The installed one is as new, or newer.
+            ("0.1.1", 2, 1, ["current 0.1.1"], [], "0.1.1"),
+            ("0.2.0", 2, 1, ["current 0.2.0"], [], "0.2.0"),
+            // The person changed their mind before the download, or while it came.
+            ("0.1.0", 0, 1, ["not wanted"], [], "0.1.0"),
+            ("0.1.0", 1, 1, ["not wanted"], all.clone(), "0.1.0"),
+            // Two engines share the executable: one waits for the other, and finds the release installed.
+            ("0.1.0", 2, 2, ["current 0.1.1", "installed"], all, "0.1.1"),
+        ]
+        for case in cases {
+            let dir = std.r#test.TempDir.with_prefix("put")?
+            defer dir.close()?
+            let (said, asked) = put(dir.path(), case.0, case.1, case.2)?
+            said.sort()
+            assert said == case.3
+            assert [core.text.split(line, "?")[0].clone() for line in asked] == case.4
+            assert version_of("${dir.path()}/bin/torrential") == .Some(version(case.5)?) && in_bin(dir.path())? == ["torrential"]
+        }
+    }
+}
