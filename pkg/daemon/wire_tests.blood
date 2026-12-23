@@ -152,7 +152,7 @@ test "an engine that says nothing is late, and one that is not there refuses" {
             }
         })?
         assert quiet.0 == "late"
-        assert told(try ask(Access { port: 1, token: "" }, Client { version: "1", wire: 12 }, core.Request.Hello)) == "other: Connection refused (os error 111)"
+        assert told(try ask(Access { port: 1, token: "" }, Client { version: "1", wire: 12 }, core.Request.Hello)) == "other: Connection refused (os error ${std.os.ECONNREFUSED})"
     }
 }
 

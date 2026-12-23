@@ -111,7 +111,9 @@ test "a manager that fails says what it said, and finds this person's systemd" {
         stand_in(home, "systemctl", "echo; echo \"no bus at $$XDG_RUNTIME_DIR\" >&2; exit 1")?
         let env = daemon.Env.of([("HOME", home.clone()), (daemon.hooks.ENGINE, "fake"), (daemon.hooks.SERVICE_BIN, "$home/bin")])
         let failed: Result<str, core.Error> = try { output(env, "systemctl", ["--user", "daemon-reload"])? }
-        assert failed is .Err(e) && e.message == "systemctl --user daemon-reload failed: no bus at /run/user/${host.uid()}"
+        // Only Linux has systemd, so only there is the folder filled in.
+        let bus = if std.os.linux() { " /run/user/${host.uid()}" } else { "" }
+        assert failed is .Err(e) && e.message == "systemctl --user daemon-reload failed: no bus at$bus"
         let missing: Result<str, core.Error> = try { output(env, "launchctl", [])? }
         assert missing is .Err(e) && e.message == "cannot run launchctl: No such file or directory (os error 2)"
     }

@@ -121,7 +121,8 @@ test "the first runnable mpv on PATH is found, then VLC, then the desktop's open
         let nothing: [u8] = ""
         std.sys.Fs.write("$root/c/xdg-open", nothing.to_vec())?
         host.set_mode("$root/c/xdg-open", 0o755)?
-        assert find(.None, env) == Option.Some(Player { kind: .Opener, program: "$root/c/xdg-open" })
+        // macOS has no such program, and `torrential play` says so there.
+        assert find(.None, env) == (if std.os.macos() { Option<Player>.None } else { Option.Some(Player { kind: .Opener, program: "$root/c/xdg-open" }) })
         std.sys.Fs.write("$root/b/vlc", nothing.to_vec())?
         host.set_mode("$root/b/vlc", 0o755)?
         assert find(.None, env) == Option.Some(Player { kind: .Vlc, program: "$root/b/vlc" })
