@@ -38,7 +38,7 @@ fn settled() needs { std.sys.Clock } { nap(300) }
 fn titles_of(jobs: Vec<core.Job>) -> Vec<str> { [match j.title { .Some(l) => l.title.text(), .None => "none" } for j in jobs] }
 
 /// Every file, folder and link below `root`, relative to it and sorted.
-fn tree(root: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } {
+fn tree(root: str) -> Vec<str> needs { host.FolderCalls, std.sys.Fs, std.os.Libc } {
     let found: Vec<str> = []
     let folders: Vec<str> = [""]
     loop {
@@ -56,7 +56,7 @@ fn tree(root: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } {
 }
 
 /// Everything below `root` with what it holds: a file's text, a link's target, `/` for a folder.
-fn contents(root: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } {
+fn contents(root: str) -> Vec<str> needs { host.FolderCalls, std.sys.Fs, std.os.Libc } {
     let out: Vec<str> = []
     for name in tree(root) {
         let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat("$root/$name")
