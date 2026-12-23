@@ -2,7 +2,7 @@ namespace daemon.http
 
 /// All that answering a request takes.
 pub bundle Serving = {
-    daemon.Disk, daemon.Finder, daemon.Subtitles, daemon.Torrents, daemon.cast.Lan, daemon.cast.Engine, daemon.titles.Catalog, host.Calls, host.NetworkCalls, search.Web, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    daemon.Disk, daemon.Finder, daemon.Subtitles, daemon.Torrents, daemon.cast.Lan, daemon.cast.Engine, daemon.titles.Catalog, host.Calls, host.NetworkCalls, assets.Carried, search.Web, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll,
     std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
 }
 
@@ -111,7 +111,7 @@ fn Connection.answer(mut c: Connection, ctx: daemon.Ctx, request: Request, asker
                 // Browsers cap a cookie at 400 days, so each visit starts the 400 days again.
                 if asker is .Device { .. } && request.cookie is .Some(token) { headers.push(daemon.web.set_cookie(token, ctx.devices.addressing().exposure.secure(request.host()))) }
             }
-            c.send(ctx, "200 OK", found.content_type, headers, ctx.assets[found.at].bytes, request)?
+            c.send(ctx, "200 OK", found.content_type, headers, ctx.assets[found.at].read(), request)?
         }
         .None => c.empty(ctx, "404 Not Found", "", request.keep_alive)?,
     }

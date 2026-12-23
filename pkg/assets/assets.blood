@@ -13,5 +13,8 @@ fn part(at: u32, of_path: u32) -> Vec<u8> needs { Carried } {
     out
 }
 
-/// Every file with its path in the built web app, such as `/index.html`, in the order of their paths.
-pub fn files() -> Vec<(str, Vec<u8>)> needs { Carried } { [(std.text.from_utf8_lossy(part(at, 1)), part(at, 0)) for at in 0u32..Carried.count()] }
+/// The path of every file in the built web app, such as `/index.html`, in order. `read` takes a file's place in this list.
+pub fn paths() -> Vec<str> needs { Carried } { [std.text.from_utf8_lossy(part(at, 1)) for at in 0u32..Carried.count()] }
+
+/// A copy of the file at `at`. The program's own copy costs no memory until it is read.
+pub fn read(at: u32) -> Vec<u8> needs { Carried } { part(at, 0) }

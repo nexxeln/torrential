@@ -112,7 +112,7 @@ fn web_plays(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Share
 }
 
 test "title web: a title plays from the first of its sources that starts, and the rest are cleaned up" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_plays(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -131,7 +131,7 @@ fn web_gone_before(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync
 // It waits a minute for the file list of a download that is gone, as 0.8.1 does.
 @timeout(ms: 120000)
 test "title web: a play whose download goes before its video is served fails with the sources it tried" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_gone_before(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -160,7 +160,7 @@ fn web_closed(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shar
 }
 
 test "title web: closing the connection while a source sends nothing pauses its download and keeps what it wrote" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_closed(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -208,7 +208,7 @@ fn web_places(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shar
 }
 
 test "title web: where a person stopped shows on every connection and decides what comes next" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_places(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -249,7 +249,7 @@ fn web_kept_home(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.S
 }
 
 test "title web: home answers at once from the details kept here when the catalog never does" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Unanswered, NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Unanswered, NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_kept_home(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -270,7 +270,7 @@ fn web_no_such_time(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.syn
 }
 
 test "title web: a position or duration no video can have is refused and nothing is saved" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_no_such_time(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -290,7 +290,7 @@ fn web_listed_only(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync
 }
 
 test "title web: a position is saved only for a film or an aired episode the catalog lists" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_listed_only(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -333,7 +333,7 @@ fn web_from_the_catalog(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std
 }
 
 test "title web: titles, their pictures and their sources come from the catalog and the search" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_from_the_catalog(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -360,7 +360,7 @@ fn web_matroska(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Sh
 }
 
 test "title web: without ffmpeg the browser passes over a Matroska film that a media player plays" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(at_once([listing_of(matroska_film(), "archive.org", .None)], ["archive.org"]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_matroska(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -377,7 +377,7 @@ fn web_part_of_a_screen(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std
 }
 
 test "title web: a screen measured in part or without pixels is refused" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_part_of_a_screen(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -411,7 +411,7 @@ fn web_failed_last(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync
 }
 
 test "title web: a play tries a title's sources in the order listed, and the list then puts those that failed last with why" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_failed_last(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -441,7 +441,7 @@ fn web_same_page(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.S
 }
 
 test "title web: the web app and the socket read the same title page" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_same_page(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -463,7 +463,7 @@ fn web_lookups_off(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync
 }
 
 test "title web: with title lookups off a title search says so, and a torrent search still works" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles } {
         let titles: std.sync.Shared<search.Catalog> = std.sync.Shared.new(search.Catalog.new(search.CatalogConfig { online: false })?)
         defer std.sync.Shared.release_with(move titles, { move t => t.close() })
         provide { daemon.titles.Catalog.Live(titles) } {
@@ -508,7 +508,7 @@ fn web_own_panel(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.S
 }
 
 test "title web: this machine ranks for its own panel and its browser for what it decodes, whatever config.yaml says" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting { display: .Some(PANEL), preferences: core.Preferences { playback: .Some(.HevcHdr) } }, swarm, Exposure {}, { r, ctx => went(try { web_own_panel(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -540,7 +540,7 @@ fn web_paired_screen(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sy
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "title web: a paired device ranks for the screen it reports, and config.yaml only for this machine" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting { display: .Some(PANEL), preferences: core.Preferences { screen: .Some(.Tv4k), playback: .Some(.H264) } }, swarm, Exposure {}, { r, ctx => went(try { web_paired_screen(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -558,7 +558,7 @@ fn web_no_display(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.
 }
 
 test "title web: a browser on a machine without a display ranks for the screen it measured and how it decodes" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_no_display(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -574,7 +574,7 @@ fn web_old_tab(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Sha
 }
 
 test "title web: a tab opened before an update ranks for what it decodes on this machine's screen" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting { display: .Some(PANEL), preferences: core.Preferences { playback: .Some(.Hevc) } }, swarm, Exposure {}, { r, ctx => went(try { web_old_tab(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -618,7 +618,7 @@ fn web_here_or_converted(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: st
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "title web: a download here plays first only where the browser decodes it or ffmpeg converts it" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_here_or_converted(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -637,7 +637,7 @@ fn web_can_fetch(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.S
 }
 
 test "title web: a download here plays first where the ffmpeg that converts it can still be fetched" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting { fetch: .Build(nowhere_build()) }, swarm, Exposure {}, { r, ctx => went(try { web_can_fetch(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -653,7 +653,7 @@ fn web_cannot_fetch(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.syn
 }
 
 test "title web: a download here waits where config.yaml turns off fetching the ffmpeg that converts it" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting { fetch: .Off(nowhere_build()) }, swarm, Exposure {}, { r, ctx => went(try { web_cannot_fetch(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -692,7 +692,7 @@ fn web_switched(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Sh
 
 @timeout(ms: 90000)
 test "title web: a source switched to plays next time too, and the one left stops soon" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(10 * MI, { root, swarm => serve(root, Setting { timing: WHOLE_BUDGET }, swarm, Exposure {}, { r, ctx => went(try { web_switched(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -705,7 +705,7 @@ fn web_hears_own(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.S
 }
 
 test "title web: a play says to hear a film in its own language" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_hears_own(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -718,7 +718,7 @@ fn web_hears_chosen(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.syn
 }
 
 test "title web: a play says to hear the chosen language before the film's own" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting { preferences: core.Preferences { language: core.Language.of("Hindi") } }, swarm, Exposure {}, { r, ctx => went(try { web_hears_chosen(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -760,7 +760,7 @@ fn web_follows(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Sha
 }
 
 test "title web: a player torrential play opened is followed through its socket until it quits" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_follows(r, ctx, swarm, made_up)? }) })? })?
         } })?
@@ -782,7 +782,7 @@ layer Counted(asked: std.sync.Shared<std.sync.Atomic<u64>>): daemon.titles.Catal
 test "title web: opening a title's page looks up its languages for the play it leads to" {
     let asked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new(std.sync.Atomic.new<u64>(0))
     defer std.sync.Shared.release(move asked)
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Counted(asked), NoSearch, NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Counted(asked), NoSearch, NoSubtitles } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx =>
             expect(gets(ctx, "/api/title?id=tt0063350").status == 200)
             let deadline = std.sys.Clock.now() + 5 * SECOND
@@ -802,7 +802,7 @@ fn web_fetch_begins(ctx: Ctx, swarm: daemon.fake.Swarm, asked: std.sync.Atomic<u
 }
 
 test "title web: a play whose file the browser cannot read starts the ffmpeg fetch as it starts" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(at_once([listing_of(matroska_film(), "knaben", .Some(40))], ["knaben"]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => stocked("$root/depot", "true", { build, asked => went(try {
                 serve(root, Setting { fetch: .Build(build.clone()) }, swarm, Exposure {}, { _, ctx => web_fetch_begins(ctx, swarm, asked) })?
@@ -886,7 +886,7 @@ fn with_indexer(port: u16, body: |std.sync.Shared<search.Search>| -> () from { b
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "title web: a phone and a TV on the home network each get the copy for their screen" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, daemon.fake.Films(true), NoSubtitles } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close(move listener) ?? ()
         let port = std.sys.Net.local_port(listener)?

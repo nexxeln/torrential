@@ -9,7 +9,7 @@ fn refused_as(a: Answered) -> str {
 fn reads(got: str, wanted: str) needs { std.sys.Clock, std.sys.Stdio } { if got != wanted { daemon.log.say("got $got, not $wanted") }; expect(got == wanted) }
 
 test "other websites cannot use the engine through the browser" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => other_websites(ctx) })? })? } }
 }
 
@@ -36,7 +36,7 @@ fn other_websites(ctx: Ctx) needs { Served } {
 }
 
 test "a get starts no work, since a browser without fetch metadata sends one from any website" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(daemon.fake.Search.new([]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => a_get_starts_nothing(ctx, made_up) })? })?
         } })?
@@ -62,7 +62,7 @@ fn a_get_starts_nothing(ctx: Ctx, made_up: std.sync.Shared<daemon.fake.Search>) 
 }
 
 test "a search takes a JSON post, so another website cannot start one" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(daemon.fake.Search.new(daemon.fake.isos()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => only_posted_searches(ctx, made_up) })? })?
         } })?
@@ -84,7 +84,7 @@ test "a search tells each source's results as they come, with names made safe" {
     let slow = core.Release { id: .Torrent(core.TorrentId { bytes: [0xaa; 20] }), name: "dead \u{1b}[31mred", sources: ["slow"], ..daemon.fake.isos()[0].clone() }
     let quick = core.Release { id: .Torrent(core.TorrentId { bytes: [0xbb; 20] }), name: "dead fast", sources: ["quick"], ..daemon.fake.isos()[0].clone() }
     let script = [daemon.fake.Source { name: "quick", after_ms: 0 }, daemon.fake.Source { name: "slow", after_ms: 60 }]
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(daemon.fake.Search.scripted([slow, quick], script.to_vec(), std.BTreeMap.new<str, Vec<u8>>()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => names_as_they_come(ctx) })? })?
         } })?
@@ -111,7 +111,7 @@ fn names_as_they_come(ctx: Ctx) needs { Served } {
 }
 
 test "play picks the video and its subtitles and says where they are" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(daemon.fake.Search.new([]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { picks_the_video(r, ctx, swarm)? }) })? })?
         } })?

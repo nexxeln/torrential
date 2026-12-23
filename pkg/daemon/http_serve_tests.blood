@@ -2,7 +2,7 @@
 namespace daemon
 
 bundle Served = {
-    Rigged, Finder, Subtitles, daemon.titles.Catalog, daemon.cast.Lan, host.Calls, host.NetworkCalls, search.Web, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots,
+    Rigged, Finder, Subtitles, daemon.titles.Catalog, daemon.cast.Lan, host.Calls, host.NetworkCalls, assets.Carried, search.Web, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots,
 }
 
 /// No TV is ever found.
@@ -28,7 +28,7 @@ layer NoSearch: Finder {
 fn app() -> Vec<daemon.web.Asset> {
     let page: [u8] = "<!doctype html><title>torrential</title>"
     let script: [u8] = "js"
-    [daemon.web.Asset { path: "/index.html", bytes: page.to_vec() }, daemon.web.Asset { path: "/assets/index-a1b2.js", bytes: script.to_vec() }]
+    [daemon.web.Asset { path: "/index.html", content: .Held(page.to_vec()) }, daemon.web.Asset { path: "/assets/index-a1b2.js", content: .Held(script.to_vec()) }]
 }
 
 /// The context of an engine whose home is `root`, and the socket it listens on.
@@ -247,7 +247,7 @@ fn lettered(path: str, size: u64) -> str needs { std.sys.Fs } {
 }
 
 test "the app answers for its pages and not for missing scripts" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _r, ctx =>
         let page = asks(ctx, "GET", "/", [], "")
         expect(page.status == 200 && page.body.starts_with("<!doctype html>"))
@@ -263,7 +263,7 @@ test "the app answers for its pages and not for missing scripts" {
 }
 
 test "one player connection gets whole files, ranges and refusals" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { whole_files_and_ranges(r, ctx)? }) })? })? } }
 }
 
@@ -296,7 +296,7 @@ fn whole_files_and_ranges(r: Rig, ctx: Ctx) needs { Served } fails { core.Error 
 }
 
 test "a player gets a range once the engine has its pieces" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { a_range_that_arrives(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -322,7 +322,7 @@ fn a_range_that_arrives(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Serv
 }
 
 test "a player that leaves while its bytes are still to come ends its stream" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { leaves(r, ctx)? }) })? })? } }
 }
 
@@ -338,7 +338,7 @@ fn leaves(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 }
 
 test "a player that asks while an update installs hears to try again" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { updating_meanwhile(r, ctx)? }) })? })? } }
 }
 

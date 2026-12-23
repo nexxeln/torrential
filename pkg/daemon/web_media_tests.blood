@@ -75,7 +75,7 @@ fn says(text: str, parts: Vec<str>) -> bool needs { std.sys.Clock, std.sys.Stdio
 }
 
 test "without ffmpeg a file goes by its name and its header" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => filmed(try { by_name_and_header(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -103,7 +103,7 @@ fn by_name_and_header(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served
 }
 
 test "the player gets a file's tracks once and a stream of what ffmpeg writes" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => filmed(try { tracks_and_stream(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -161,7 +161,7 @@ fn pid_in(path: str) -> u32 needs { std.sys.Fs, std.sys.Clock } {
 }
 
 test "ffmpeg stops when the player stops reading" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => filmed(try { stops_with_the_player(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -182,7 +182,7 @@ fn stops_with_the_player(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Ser
 }
 
 test "ffmpeg waits while the player takes nothing, and stops once it leaves" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => filmed(try { waits_for_the_player(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -205,7 +205,7 @@ fn waits_for_the_player(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Serv
 }
 
 test "ffprobe stops when the page that asked for the tracks leaves" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => filmed(try { stops_probing(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -222,7 +222,7 @@ fn stops_probing(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } fa
 }
 
 test "a file ffmpeg cannot read is an error and not an empty video" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => filmed(try { unreadable(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -243,7 +243,7 @@ fn unreadable(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } fails
 }
 
 test "a finished file has every part without asking the engine" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => filmed(try { every_part(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -258,7 +258,7 @@ fn every_part(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } fails
 }
 
 test "the player sees which parts of a file have arrived and gets pictures only of those" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => filmed(try { parts_and_pictures(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -331,7 +331,7 @@ fn captioned(move made_up: daemon.fake.Subtitles, body: |std.sync.Shared<daemon.
 }
 
 test "a video without subtitles gets them from online sources" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSearch } {
         captioned(daemon.fake.Subtitles.new(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Captioned(made_up) } {
             rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => filmed(try { from_online(r, ctx, swarm, made_up)? }) })? })?
         } })? }
@@ -447,7 +447,7 @@ fn there_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
 fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { (std.sys.Fs.lstat(path)?.mode & 0o7777).to_u32() }
 
 test "the first file to convert fetches ffmpeg once for everyone who asks" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
         rigged(100 * GI, { root, swarm => stocked("$root/depot", "printf 'ftyp'; printf 'moof'", { build, asked => went(try { serve(root, Setting { fetch: .Build(build.clone()) }, swarm, Exposure {}, { r, ctx => filmed(try { once_for_everyone(r, ctx, swarm, build, asked)? }) })? }) })? })? } }
 }
 
@@ -490,7 +490,7 @@ fn once_for_everyone(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, build: daemon.f
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 test "a paired device may fetch ffmpeg and a stranger may not" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
         rigged(0, { root, swarm => stocked("$root/depot", "true", { build, asked => went(try { serve(root, Setting { fetch: .Build(build.clone()) }, swarm, Exposure {}, { _, ctx => went(try { a_device_may(ctx, asked)? }) })? }) })? })? } }
 }
 
@@ -511,7 +511,7 @@ fn a_device_may(ctx: Ctx, asked: std.sync.Atomic<u64>) needs { Served } fails { 
 }
 
 test "a download that is not the pinned build leaves nothing behind" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
         rigged(0, { root, swarm => stocked("$root/depot", "true", { build, asked =>
             let pinned = daemon.ffmpeg.fetch.Build { sha256: "0".repeat(64), ..build.clone() }
             went(try {
@@ -534,7 +534,7 @@ fn not_pinned(r: Rig, ctx: Ctx, asked: std.sync.Atomic<u64>) needs { Served } {
 }
 
 test "a fetched ffmpeg that changed on disk is fetched again" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
         rigged(0, { root, swarm => stocked("$root/depot", "true", { build, asked => went(try { changes(root, swarm, build, asked)? }) })? })? } }
 }
 
@@ -562,7 +562,7 @@ fn fetches(root: str, swarm: daemon.fake.Swarm, build: daemon.ffmpeg.fetch.Build
 }
 
 test "a build that does not run here is fetched once for each engine run" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
         rigged(0, { root, swarm => stocked("$root/depot", "echo 'error while loading shared libraries: libmvec.so.1' >&2; exit 127", { build, asked =>
             // A new engine run tries once more.
             for run in 1..3 { went(try { serve(root, Setting { fetch: .Build(build.clone()) }, swarm, Exposure {}, { r, ctx => does_not_run(r, ctx, asked, run) })? }) }
@@ -578,7 +578,7 @@ fn does_not_run(r: Rig, ctx: Ctx, asked: std.sync.Atomic<u64>, run: u64) needs {
 }
 
 test "ffmpeg is not fetched into a folder other users can change" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } { provide { Disk.Fake(plenty()) } {
         rigged(0, { root, swarm => stocked("$root/depot", "true", { build, asked => went(try { serve(root, Setting { fetch: .Build(build.clone()) }, swarm, Exposure {}, { r, ctx => filmed(try { not_shared(r, ctx, asked)? }) })? }) })? })? } }
 }
 
@@ -599,7 +599,7 @@ fn not_shared(r: Rig, ctx: Ctx, asked: std.sync.Atomic<u64>) needs { Served } fa
 }
 
 test "a page follows downloads through its events and changes them" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => follows_and_changes(ctx, swarm) })? })? } }
 }
 
@@ -725,7 +725,7 @@ fn generated(dir: str, tools: daemon.ffmpeg.Tools) -> Option<Vec<u8>> needs { st
 @skip("needs an ffmpeg on the PATH that encodes H.264 and AC-3; remove this line to run it")
 @tag("ffmpeg")
 test "a Matroska film plays from any second with its own timestamps" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm =>
             let tools = daemon.ffmpeg.Tools.find(Env.from_process())
             let film = generated("$root/making", tools) ?? { daemon.log.say("this machine's ffmpeg does not make the test film"); expect(false); [] }

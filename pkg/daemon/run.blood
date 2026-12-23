@@ -239,7 +239,7 @@ fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, db: Db, hub: std.sync.S
     let installs = daemon.ffmpeg.fetch.Fetch.from_env(plan.env, plan.settings.fetch_ffmpeg)
     let ctx = Ctx {
         hub: hub.share(), machine: std.sync.Shared.new(Detector.new(plan.config.default_dir)), version: plan.env.version(), preferred: .File(plan.paths.clone()), http_port: port,
-        assets: [daemon.web.Asset { path: f.0.clone(), bytes: f.1.clone() } for f in assets.files()], media: daemon.media.State.new(), web: daemon.web.State.new(), titles,
+        assets: daemon.web.carried(), media: daemon.media.State.new(), web: daemon.web.State.new(), titles,
         ffmpeg: daemon.ffmpeg.fetch.Ffmpeg.new(.Look(plan.env.clone()), daemon.ffmpeg.fetch.root(plan.paths.state), installs, plan.proxies.clone()),
         news: daemon.switch.Board.new(), devices, strangers: daemon.http.Strangers.new(), casts,
         indexers: daemon.indexers.Indexers.new(plan.paths, plan.env), over: std.sync.Atomic.new<bool>(false),

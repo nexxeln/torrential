@@ -25,7 +25,18 @@ const TYPES: [(str, str); 15] = [
 ]
 
 /// A file of the web app, at its path on the engine's port.
-pub struct Asset { pub path: str, pub bytes: Vec<u8> }
+pub struct Asset { pub path: str, pub content: Content }
+
+/// Where a file's bytes are: in the program, at this place in `assets.paths`, or here.
+pub enum Content { Carried(u32), Held(Vec<u8>) }
+
+pub fn Asset.read(a: Asset) -> Vec<u8> needs { assets.Carried } { match a.content { .Carried(at) => assets.read(at), .Held(bytes) => bytes.clone() } }
+
+/// The files the program carries.
+pub fn carried() -> Vec<Asset> needs { assets.Carried } {
+    let paths = assets.paths()
+    [Asset { path: paths[at].clone(), content: .Carried(at.to_u32()) } for at in 0..paths.len()]
+}
 
 /// Where in the files one is, and how it goes to a browser.
 @derive(Eq, Show)
