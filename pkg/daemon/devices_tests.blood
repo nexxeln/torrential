@@ -1,0 +1,411 @@
+namespace daemon.devices
+
+const PORT: u16 = 47919
+const TAILNET: str = "http://box.tail1234.ts.net:47919"
+const NOW: i64 = 1_800_000_000
+const IPHONE: str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
+
+fn ip(text: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(text) ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+fn phone() -> std.sys.IpAddr { ip("192.168.1.40") }
+fn film() -> core.TorrentId { core.TorrentId { bytes: [7; 20] } }
+
+/// How far a test has moved the clock ahead.
+shareable service Skew {
+    fn ahead() -> u64;
+    fn pass(seconds: u64);
+}
+
+layer Skew.Mem: Skew {
+    let by: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn ahead() -> u64 { by.load(.Acquire) }
+    fn pass(seconds: u64) { let _ = by.fetch_add(seconds * SECOND, .AcqRel) }
+}
+
+/// The real clock, as far ahead as the test moved it.
+layer Ahead: std.sys.Clock needs { std.sys.Clock, Skew } {
+    fn now() -> u64 { std.sys.Clock.now() + Skew.ahead() }
+    ..
+}
+
+/// Moves the clock, and lets what waits for a time look again.
+fn pass(d: Devices, seconds: u64) needs { Skew } {
+    Skew.pass(seconds)
+    d.bell.ring()
+}
+
+fn state_db(dir: str) -> daemon.Db needs { std.sys.Fs } fails { core.Error } { daemon.Db.connect("$dir/state.db")? }
+
+/// The devices in `dir`'s database. It has a public address, so it offers a code on a machine with no network.
+fn at_home(dir: str) -> Devices needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } {
+    Devices.open(state_db(dir)?, daemon.Exposure { public_address: daemon.PublicAddress.parse("https://tv.example.com") })?
+}
+
+fn code(d: Devices) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Process, host.NetworkCalls } fails { core.Error } {
+    match d.add(PORT, NOW)?.offer { .Some(o) => o.code.clone(), .None => "" }
+}
+
+/// "paired", or why not.
+fn tried(d: Devices, code: str, agent: Option<str>, now: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let got: Result<(core.Device, str), Refused> = try { d.pair(code, agent, phone(), now)? }
+    match got { .Ok(_) => "paired", .Err(r) => "$r".replace("Refused.", "") }
+}
+
+test "a phone pairs with the code, and its cookie lets it in from then on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        let offer = d.add(PORT, NOW)?.offer ?? fail std.NotFound {}
+        assert offer.code.len() == 6 && core.text.is_digits(offer.code)
+        assert offer.url == "${offer.address}/pair#${offer.code}" && offer.expires_at == NOW + 600
+        let typed = "${offer.code[0..3]} ${offer.code[3..6]}"
+        let (device, token) = d.pair(typed, .Some(IPHONE), phone(), NOW + 10)?
+        assert device.name == "iPhone" && device.added_at == NOW + 10 && device.seen_at == NOW + 10
+        assert device.id.len() == 8 && token.len() == 64 && device.seen_from == Option.Some("192.168.1.40")
+        let seen = core.Device { seen_at: NOW + 20, seen_from: .Some("100.101.3.4"), ..device.clone() }
+        assert d.holder(token, ip("100.101.3.4"), NOW + 20) == Option.Some(seen.clone())
+        // A code lets one device in.
+        assert d.list(PORT).offer.is_none()
+        assert tried(d, offer.code, .Some(IPHONE), NOW + 30) == "NoOffer"
+
+        // Pairing and the last address outlive the engine.
+        let again = at_home(dir.path())?
+        defer again.close()
+        assert again.device(device.id) == Option.Some(seen)
+        assert again.holder(token, phone(), NOW + 90) is .Some(h) && h.id == device.id
+        assert d.holder("0".repeat(64), phone(), NOW).is_none() && d.holder("not a token", phone(), NOW).is_none()
+    } }
+}
+
+test "the database keeps only a hash of the token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        let (_, token) = d.pair(code(d)?, .Some(IPHONE), phone(), NOW)?
+        let raw = Token.parse(token) ?? fail std.NotFound {}
+        let conn = state_db(dir.path())?.open()?
+        defer bsqlite.Database.close(move conn)
+        let rows = conn.query("SELECT token_hash FROM devices")?
+        let hash = std.crypto.sha256(raw.bytes)
+        let kept: [u8] = rows.rows[0].vals[0].as_blob() ?? []
+        assert kept == hash[0..32]
+        for file in ["state.db", "state.db-wal"] {
+            let bytes = std.sys.Fs.read("${dir.path()}/$file") ?? []
+            // Neither the token's bytes nor its hex are anywhere in it.
+            let hex: [u8] = token
+            assert !holds(bytes, raw.bytes) && !holds(bytes, hex)
+            if file == "state.db-wal" { assert holds(bytes, hash) }
+        }
+    } }
+}
+
+fn holds(bytes: [u8], part: [u8]) -> bool {
+    let at: u64 = 0
+    while at + part.len <= bytes.len {
+        if bytes[at] == part[0] && bytes[at..at + part.len] == part { return true }
+        at += 1
+    }
+    false
+}
+
+test "a code stops working after ten minutes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        let first = code(d)?
+        pass(d, 599)
+        assert d.list(PORT).offer is .Some(_)
+        pass(d, 1)
+        assert tried(d, first, .Some(IPHONE), NOW + 600) == "NoOffer"
+        assert d.list(PORT).offer.is_none()
+    } }
+}
+
+test "a code closes ten minutes after it opens, even when the clock is set back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        scope {
+            let token = std.tasks.scope_token()
+            let keeper = fork { d.keep_time() }
+            defer { std.tasks.Task.join_ok(move keeper) }
+            defer token.cancel()
+            // The machine's clock ran an hour fast when the code opened, and was put right after.
+            let fast = std.sys.Clock.wall().ns / 1_000_000_000 + 3600
+            let done: Result<core.DeviceList, core.Error> = try { d.add(PORT, fast)? }
+            assert done is .Ok(_)
+            pass(d, 599)
+            let (reach, seen) = d.reach()
+            assert reach == Reach.Network
+            // The engine stops listening on the network, with nobody asking for the list.
+            let (reach, _) = d.reach_after(seen)
+            assert reach == Reach.Loopback && d.list(PORT).offer.is_none()
+            d.closed()
+        }
+    } }
+}
+
+test "five wrong codes close the offer, so guessing six digits fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        let right = code(d)?
+        let n = ((core.text.parse_u32(right) ?? 0) + 1) % 1_000_000
+        let wrong = "${"0".repeat(6 - "$n".len())}$n"
+        for _ in 0..4u64 { assert tried(d, wrong, .Some(IPHONE), NOW) == "WrongCode" }
+        assert tried(d, "", .Some(IPHONE), NOW) == "Burned"
+        // The right code no longer works either.
+        assert tried(d, right, .Some(IPHONE), NOW) == "NoOffer"
+    } }
+}
+
+test "one address gets ten pairing tries a minute" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        for _ in 0..10u64 { assert tried(d, "123456", .None, NOW) == "NoOffer" }
+        let right = code(d)?
+        // Even with the right code.
+        assert tried(d, right, .None, NOW) == "TooManyTries"
+        // The count starts again each minute.
+        assert tried(d, right, .None, NOW - NOW % 60 + 60) == "paired"
+    } }
+}
+
+test "an address that offers thirty tokens that open nothing gets none checked until the minute ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        for _ in 0..30u64 { d.missed(phone(), NOW) }
+        assert !d.spent(phone(), NOW)
+        d.missed(phone(), NOW)
+        assert d.spent(phone(), NOW)
+        assert !d.spent(ip("192.168.1.41"), NOW) && !d.spent(phone(), NOW - NOW % 60 + 60)
+    } }
+}
+
+test "the engine listens on the network while a device is paired, a code is open or a cast plays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        let reach = { let (reach, _) = d.reach(); reach }
+        assert reach == Reach.Loopback
+        let _ = code(d)?
+        let (reach, _) = d.reach()
+        assert reach == Reach.Network
+        pass(d, 601)
+        d.expire()
+        let (reach, _) = d.reach()
+        assert reach == Reach.Loopback
+
+        let (device, _) = d.pair(code(d)?, .Some(IPHONE), phone(), NOW)?
+        pass(d, 601)
+        d.expire()
+        let (reach, _) = d.reach()
+        assert reach == Reach.Network
+        let _ = d.remove(device.id, PORT)?
+        let (reach, _) = d.reach()
+        assert reach == Reach.Loopback
+
+        let grant = d.grant(film(), 0, "Sintel.mkv")?
+        let (reach, _) = d.reach()
+        d.release(move grant)
+        assert reach == Reach.Network
+        let (reach, changes) = d.reach()
+        assert reach == Reach.Loopback && changes == 6
+    } }
+}
+
+test "a removed device is locked out, and its open requests end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        let (device, token) = d.pair(code(d)?, .Some(IPHONE), phone(), NOW)?
+        let asker = Asker.Device { id: device.id.clone() }
+        let done = std.sync.Atomic.new<bool>(false)
+        let (early, left): (bool, Result<core.DeviceList, core.Error>) = scope {
+            let waiting = fork {
+                d.revoked(asker)
+                done.store(true, .Release)
+            }
+            std.tasks.sleep(std.time.millis(50)) ?? ()
+            let early = done.load(.Acquire)
+            let left: Result<core.DeviceList, core.Error> = try { d.remove(device.id, PORT)? }
+            std.tasks.Task.join_ok(move waiting)
+            (early, left)
+        }
+        // A paired device keeps its requests.
+        assert !early && done.load(.Acquire) && left?.devices.is_empty()
+        let again = at_home(dir.path())?
+        defer again.close()
+        assert d.holder(token, phone(), NOW).is_none() && again.holder(token, phone(), NOW).is_none()
+        let error: Result<core.DeviceList, core.Error> = try { d.remove(device.id, PORT)? }
+        assert error == .Err(core.Error.new(.NotFound, "no device has the ID ${device.id}").hinted("run torrential devices to list them"))
+    } }
+}
+
+test "a grant serves its one path until it is released" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        let grant = d.grant(film(), 2, "Big Buck Bunny.mp4")?
+        let path = grant.path()
+        let token = grant.token()
+        let granted = d.granted(path)
+        let others = [
+            "/cast/$token/other.mp4", "/cast/$token/", "/cast/$token", "/cast/$token/Big%20Buck%20Bunny.mp4/",
+            "/cast/$token/../Big%20Buck%20Bunny.mp4", "/cast/${token.upper()}/Big%20Buck%20Bunny.mp4",
+            "/cast/${token[0..63]}${if token.ends_with("0") { "1" } else { "0" }}/Big%20Buck%20Bunny.mp4", "/${film().hex()}/2/Big%20Buck%20Bunny.mp4",
+        ]
+        let leaks = [other.clone() for other in others if d.granted(other) is .Some(_)]
+        let asker = match granted { .Some(granted) => Asker.Cast { granted }, .None => Asker.Local }
+        scope {
+            let waiting = fork { d.revoked(asker) }
+            d.release(move grant)
+            // Releasing it ends the cast's requests.
+            std.tasks.Task.join_ok(move waiting)
+        }
+        assert path == "/cast/$token/Big%20Buck%20Bunny.mp4" && leaks == []
+        assert granted is .Some(g) && g.id == film() && g.index == 2
+        assert d.granted(path).is_none()
+    } }
+}
+
+test "a device is named by what its browser runs on" {
+    let cases = [
+        (IPHONE, "iPhone"),
+        ("Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)", "iPad"),
+        ("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36", "Android"),
+        ("Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 Chrome/94 Safari/537.36 WebAppManager", "LG TV"),
+        ("Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.5) AppleWebKit/537.36 SamsungBrowser/4.0 TV Safari/537.36", "Samsung TV"),
+        ("Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7233) AppleWebKit/537.36 Chrome/112 Safari/537.36", "Fire TV"),
+        ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15", "Mac"),
+        ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537.36", "Windows PC"),
+        ("curl/8.7.1", "Browser"),
+    ]
+    for c in cases { assert device_name(.Some(c.0.clone())) == c.1 }
+    assert device_name(.None) == "Browser"
+}
+
+test "a second iPhone is named iPhone 2" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        let _ = d.pair(code(d)?, .Some(IPHONE), phone(), NOW)?
+        let (device, _) = d.pair(code(d)?, .Some(IPHONE), ip("192.168.1.41"), NOW)?
+        assert device.name == "iPhone 2"
+        assert d.list(PORT).devices.len() == 2
+    } }
+}
+
+/// What an offer says, for a machine with a tailnet and the address `lan` at home.
+fn offered(server: bool, lan: str, public: Option<str>) -> Vec<str> {
+    let tailnet = std.sys.Ipv4Addr.from_octets([100, 101, 102, 103])
+    let lan = std.sys.Ipv4Addr.parse(lan) ?? std.sys.Ipv4Addr.UNSPECIFIED
+    let key = std.crypto.SipKey.from_bytes([7; 16])
+    let state = State {
+        paired: [], grants: std.Map.new<Key, Grant>(), tries: Tries { by: std.SecureMap.with_key<str, Count>(key) }, misses: Tries { by: std.SecureMap.with_key<str, Count>(key) },
+        offer: .Some(Offer { code: "482913", expires_at: NOW + 600, deadline: 600 }),
+        names: daemon.names.Names { local: .Some("box.local"), lan: [tailnet, lan] },
+        tailnet: .Some(daemon.names.Tailnet { name: .Some("box.tail1234.ts.net"), ip: std.sys.IpAddr.V4(tailnet) }),
+        exposure: daemon.Exposure { server, public_address: match public { .Some(p) => daemon.PublicAddress.parse(p), .None => .None } },
+    }
+    match state.offered(PORT, 0) { .Some(o) => [o.url.clone(), o.address.clone(), o.lan_address ?? "", o.tailnet_address ?? ""], .None => [] }
+}
+
+test "an offer leads with the public address, then a server's tailnet, then the .local name or a public IP" {
+    assert offered(false, "192.168.1.23", .None) == ["http://box.local:47919/pair#482913", "http://box.local:47919", "http://192.168.1.23:47919", TAILNET.clone()]
+    assert offered(true, "192.168.1.23", .None) == ["$TAILNET/pair#482913", TAILNET.clone(), "http://192.168.1.23:47919", TAILNET.clone()]
+    assert offered(false, "203.0.113.7", .None) == ["http://203.0.113.7:47919/pair#482913", "http://203.0.113.7:47919", "http://203.0.113.7:47919", TAILNET.clone()]
+    assert offered(true, "203.0.113.7", .Some("https://tv.example.com")) == ["https://tv.example.com/pair#482913", "https://tv.example.com", "http://203.0.113.7:47919", TAILNET.clone()]
+}
+
+test "each refusal has its status and its sentence" {
+    let failed = Refused.Failed { error: core.Error.internal("x") }
+    let statuses = [r.status() for r in [Refused.TooManyTries, Refused.NoOffer, Refused.WrongCode, Refused.Burned, failed.clone()]]
+    assert statuses == ["429 Too Many Requests", "410 Gone", "400 Bad Request", "410 Gone", "500 Internal Server Error"]
+    assert Refused.WrongCode.error() == core.Error.new(.NotPaired, "that is not the code torrential shows, so check it and enter it again")
+    assert failed.error() == core.Error.internal("x")
+}
+
+test "why the engine cannot listen shows while devices should reach it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        assert d.refused(.Some("address in use")) && !d.refused(.Some("address in use"))
+        assert d.list(PORT).unreachable.is_none()
+        let _ = code(d)?
+        assert d.list(PORT).unreachable == Option.Some("no phone or TV can reach this computer yet, because torrential cannot listen on the home network on port 47919 (address in use) and keeps trying")
+        assert d.refused(.None) && d.list(PORT).unreachable.is_none()
+    } }
+}
+
+test "many tasks at once pair one device with one code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Skew.Mem } { provide { Ahead } {
+        let dir = std.r#test.TempDir.with_prefix("devices")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        let right = code(d)?
+        let outcomes = scope {
+            let tasks = [fork { tried(d, right, .Some(IPHONE), NOW) } for _ in 0..8u64]
+            let outcomes: Vec<str> = []
+            for t in move tasks { outcomes.push(std.tasks.Task.join_ok(move t)) }
+            outcomes
+        }
+        assert [o.clone() for o in outcomes if o == "paired"].len() == 1
+        assert [o.clone() for o in outcomes if o == "NoOffer"].len() == 7
+        assert d.is_local(d.local_token()) && !d.is_local("0".repeat(64)) && !d.is_local("")
+    } }
+}
+
+/// Rust's words, from `std::io::Error::from_raw_os_error(code).kind()` on Linux.
+test "why the engine cannot listen is said as 0.8.1 says it" {
+    if !(std.os.target() is .Linux) { return }
+    let cases: Vec<(i32, str)> = [
+        (1, "permission denied"), (4, "operation interrupted"), (12, "out of memory"), (13, "permission denied"), (16, "resource busy"),
+        (22, "invalid input parameter"), (23, "too many open files"), (24, "too many open files"), (38, "unsupported"), (95, "unsupported"),
+        (97, "uncategorized error"), (98, "address in use"), (99, "address not available"), (101, "network unreachable"),
+        (103, "connection aborted"), (105, "uncategorized error"), (110, "timed out"), (113, "host unreachable"),
+    ]
+    for c in cases { assert cannot(std.sys.io_of(c.0, "")) == c.1 }
+}
+
+test "a token reads as Rust reads its pairs, where a plus may lead" {
+    assert Token.parse("+f".repeat(32)) is .Some(t) && t.hex() == "0f".repeat(32)
+}
+
+test "fuzz: only 64 characters of hex are a token, and it writes itself back" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let letters = ["0", "9", "a", "f", "A", "F", "+", "-", "g", " ", "é"]
+    for _ in 0..500 {
+        let text = ""
+        for _ in 0..rng.below(4) + 62 { text.push(letters[rng.below(if rng.below(40) == 0 { 11 } else { 6 })]) }
+        let read = Token.parse(text)
+        if read is .Some(t) { assert text.len() == 64 && (t.hex() == core.text.ascii_lower(text) || text.contains("+")) }
+        if text.len() != 64 || text.contains("g") || text.contains(" ") || text.contains("-") { assert read.is_none() }
+    }
+}

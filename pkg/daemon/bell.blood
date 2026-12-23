@@ -1,0 +1,64 @@
+/// Tells tasks that what they watch has changed. What changed is kept elsewhere, under a lock: a task reads the
+/// count, looks, and waits for a later count.
+namespace daemon
+
+pub struct Bell { state: std.sync.Mutex<BellState> }
+
+struct BellState { count: u64, waiting: Vec<Waiter>, next: u64 }
+
+struct Waiter { id: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
+
+pub fn Bell.new() -> Bell { Bell { state: std.sync.Mutex.new<BellState>(BellState { count: 0, waiting: [], next: 0 }) } }
+
+pub fn Bell.close(move b: Bell) {
+    let Bell { state } = b
+    let BellState { waiting, .. } = std.sync.Mutex.into_inner(move state)
+    wake(move waiting)
+}
+
+/// How often it has rung.
+pub fn Bell.count(b: Bell) -> u64 { b.state.with { mut s => s.count } }
+
+pub fn Bell.ring(b: Bell) {
+    wake(b.state.with { mut s =>
+        s.count += 1
+        std.mem.replace<Vec<Waiter>>(mut s.waiting, [])
+    })
+}
+
+fn wake(move waiting: Vec<Waiter>) {
+    for one in move waiting {
+        let Waiter { flag, .. } = one
+        flag.with { f => f.notify_all() }
+        std.sync.Shared.release(move flag)
+    }
+}
+
+/// Waits until it has rung since the count was `seen`, for `within` nanoseconds at most when given. False when it
+/// has not by then, or the task is cancelled.
+pub fn Bell.wait(b: Bell, seen: u64, within: Option<u64>) -> bool {
+    let mine: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new(std.sync.WaitFlag.new())
+    // The number this waiter has, or 0 when it need not wait.
+    let id: u64 = b.state.with { mut s =>
+        if s.count == seen {
+            s.next += 1
+            s.waiting.push(Waiter { id: s.next, flag: mine.share() })
+            s.next
+        } else { 0 }
+    }
+    let rang: bool = id == 0 || mine.with { f => f.wait_cancel(within) }
+    if !rang { wake(b.leave(id)) }
+    std.sync.Shared.release(move mine)
+    rang
+}
+
+/// Takes a waiter off the list, if it is still there.
+fn Bell.leave(b: Bell, id: u64) -> Vec<Waiter> {
+    b.state.with { mut s =>
+        let kept: Vec<Waiter> = []
+        let gone: Vec<Waiter> = []
+        for one in move std.mem.replace<Vec<Waiter>>(mut s.waiting, []) { if one.id == id { gone.push(one) } else { kept.push(one) } }
+        for one in move kept { s.waiting.push(one) }
+        gone
+    }
+}

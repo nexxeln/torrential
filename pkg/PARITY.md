@@ -87,7 +87,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/ctx.rs` | 57 | To do |
 | `daemon/db.rs` | 300 | To do |
 | `daemon/detector.rs` | 75 | To do |
-| `daemon/devices/mod.rs` | 679 | To do |
+| `daemon/devices/mod.rs` | 679 | Done |
 | `daemon/downloads.rs` | 487 | To do |
 | `daemon/engine_port.rs` | 241 | To do |
 | `daemon/fake/engine.rs` | 589 | To do |
