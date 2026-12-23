@@ -94,7 +94,7 @@ def main():
     run(program, home, logs[2], real, download)
     keys = {}
     for log in logs:
-        for name in re.findall(r"^IN: (\S+)", pathlib.Path(log).read_text(errors="replace"), re.M): keys[cc.key(name)] = None
+        for name in re.findall(r"^IN: (\S+)", pathlib.Path(log).read_text(errors="replace"), re.M): keys[f"{cc.key(name)}:{cc.plain(name)}"] = None
     (HERE / "functions").write_text("\n".join(keys) + "\n")
     shutil.rmtree(work)
     print(f"{len(keys)} functions")

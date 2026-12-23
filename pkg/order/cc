@@ -7,15 +7,26 @@ others for size, and has the linker put the functions an engine runs first in th
 Linux loads a program in runs of pages, so functions spread over the whole file bring most of it into memory. Together
 they take about 2 MB. `functions` lists them in the order an engine first runs them; record.py writes a new one.
 
-Both name a function by the CRC-32 of its name without the hash of its contents, so they still serve after a change. An
-old list costs speed or memory and nothing else."""
+Both name functions by the CRC-32 of their names, so they still serve after a change: `fast` by the plain name, and
+`functions` as KEY:PLAIN, where the plain name serves once KEY is gone. An old list costs speed or memory and nothing
+else."""
 import os, pathlib, re, subprocess, sys, tempfile, zlib
 
 CLANG = os.environ.get("ORDER_CC") or "clang"
 
+# A generic function with more copies than this is a small helper of the library.
+MANY = 16
+
 
 def key(symbol):
+    """Of a function's name without the hash of its contents."""
     return "%08x" % zlib.crc32(re.sub(r"\$[0-9a-f]{32}$", "", symbol).encode())
+
+
+def plain(symbol):
+    """Of the name in the source alone. It also drops the hash of what a function was made for, which changes with the code
+    around it, so all copies of a generic function share this one."""
+    return key(re.sub(r"_[0-9a-f]{16,}(?=$|[$.])", "_", re.sub(r"\$[0-9a-f]{32}$", "", symbol)))
 
 
 def listed(name):
@@ -31,7 +42,7 @@ def tuned(path, folder):
     def define(line):
         name = re.search(r'@"?([^"(]+)"?\(', line[0])
         head, attributes = line[0].rsplit(")", 1)
-        if not name or key(name[1]) not in fast:
+        if not name or plain(name[1]) not in fast:
             return head + ")" + re.sub(r" align (16|32|64)\b", "", attributes)
         used.update(re.findall(r"#(\d+)", attributes))
         return head + ")" + re.sub(r"#(\d+)", r"#9\g<1>", re.sub(r"\b(cold|minsize|optsize) ", "", attributes))
@@ -57,12 +68,15 @@ def main():
         os.execvp(CLANG, [CLANG, *args])
     nm = subprocess.run([CLANG, "-print-prog-name=llvm-nm"], capture_output=True, text=True, check=True).stdout.strip()
     names = subprocess.run([nm, "--defined-only", "--format=just-symbols", *objects], capture_output=True, text=True, check=True).stdout.split("\n")
-    known = {}
+    known, copies = {}, {}
     for name in dict.fromkeys(n for n in names if n and not n.endswith(":")):
         known.setdefault(key(name), []).append(name)
-    wanted = listed("functions")
-    found = [name for k in wanted for name in known.get(k, [])]
-    print(f"order: {len(found)} functions first, for a list of {len(wanted)}", file=sys.stderr)
+        copies.setdefault(plain(name), []).append(name)
+    wanted = [entry.split(":") for entry in listed("functions")]
+    stale = [p for k, p in wanted if k not in known]
+    found = [name for k, p in wanted for name in known.get(k) or (copies.get(p, []) if len(copies.get(p, [])) <= MANY else [])]
+    found = list(dict.fromkeys(found))
+    print(f"order: {len(found)} functions first, for a list of {len(wanted)}, {len(stale)} of them by their plain name", file=sys.stderr)
     with tempfile.NamedTemporaryFile("w", suffix=".order") as order:
         order.write("\n".join(found) + "\n")
         order.flush()
