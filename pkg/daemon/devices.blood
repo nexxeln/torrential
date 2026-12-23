@@ -399,14 +399,24 @@ fn draw_code() -> str needs { std.sys.Random } fails { core.Error } {
 pub fn Devices.keep_time(d: Devices) needs { std.sys.Clock } {
     loop {
         let rung = d.bell.count()
+        d.time_offer()
+        if !d.bell.wait(rung, .None) { return }
+    }
+}
+
+/// When the open offer closes, or None when none is open.
+fn Devices.deadline(d: Devices) -> Option<u64> { d.state.with { mut s => match s.offer { .Some(o) => .Some(o.deadline), .None => .None } } }
+
+/// Whether there is an offer for `time_offer` to close.
+pub fn Devices.offers(d: Devices) -> bool { d.deadline().is_some() }
+
+/// Closes the open offer at its deadline, unless a device takes it first. Returns once none is open.
+pub fn Devices.time_offer(d: Devices) needs { std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let rung = d.bell.count()
         let now = std.sys.Clock.now()
-        let deadline: Option<u64> = d.state.with { mut s => match s.offer { .Some(o) => .Some(o.deadline), .None => .None } }
-        if deadline is .Some(at) && at <= now {
-            d.expire()
-            continue
-        }
-        let _ = d.bell.wait(rung, match deadline { .Some(at) => .Some(at - now), .None => .None })
-        if std.tasks.scope_cancelled() { return }
+        let at = d.deadline() ?? return
+        if at <= now { d.expire() } else { let _ = d.bell.wait(rung, .Some(at - now)) }
     }
 }
 

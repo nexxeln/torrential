@@ -371,18 +371,8 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
         // One that cannot start ends the process before anyone hears of it.
         let _: Option<()> = try up.recv()
         let web = fork { serve_first(ctx, doors) }
-        let detecting = fork { ctx.machine.with { m => m.run(plan.env) } }
-        defer detecting.cancel()
-        let timing = fork { ctx.devices.keep_time() }
-        defer timing.cancel()
-        let casting = fork { ctx.casts.run(ctx.devices) }
-        defer casting.cancel()
-        let keeping = fork { ctx.titles.run() }
-        defer keeping.cancel()
-        let fetching = fork { ctx.ffmpeg.run() }
-        defer fetching.cancel()
-        let stopping_it = fork { stop_on_signal(ctx, told) }
-        defer stopping_it.cancel()
+        let minding = fork { mind(ctx, plan.env, told) }
+        defer minding.cancel()
         let updating = fork {
             let _ = daemon.switch.follow_updates(plan.env, plan.paths, ctx.news, plan.service)
             following.store(false, .Release)
@@ -450,28 +440,4 @@ fn owning(hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std
     }
     hub.with { h => h.owner_over() }
     ended
-}
-
-/// Stops the engine once the system tells of a signal through `told`. Windows tells a watcher only when it asks.
-fn stop_on_signal(ctx: Ctx, told: Option<std.os.BorrowedFd>) needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    if std.os.target() is .Windows {
-        if provide { std.sys.Signals.Live } { daemon.process.asked_on_console() } {
-            daemon.log.say("stopping on a signal")
-            let _: Option<()> = try ctx.shutdown()
-        }
-        return
-    }
-    let fd = told ?? return
-    let caught: Result<bool, std.sys.IoError> = try {
-        let poll = std.sys.Poll.open()?
-        defer std.sys.Poll.close(mut poll) catch { _ => {} }
-        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
-        let events: Vec<std.sys.PollEvent> = []
-        // A debugger that attaches, or a laptop that wakes, ends a wait early with nothing to read.
-        while std.sys.Poll.wait(mut poll, mut events, .None)? == 0 {}
-        true
-    }
-    if caught != Result.Ok(true) { return }
-    daemon.log.say("stopping on a signal")
-    let _: Option<()> = try ctx.shutdown()
 }

@@ -356,9 +356,22 @@ fn nothing_plays() -> core.Error { core.Error.new(.NotFound, "no cast is playing
 /// One task of `Casts.run`.
 linear struct Running { number: u64, task: std.tasks.Task<(), std.tasks.NoError> }
 
-/// Plays the casts that `start` adds, each in a task of its own, until the task is cancelled. The engine runs this in
-/// a task of its own.
+/// Plays the casts that `start` adds, until the task is cancelled.
 pub fn Casts.run(c: Casts, d: daemon.devices.Devices)
+    needs { Engine, Lan, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        let rung = c.bell.count()
+        c.play_waiting(d)
+        if !c.bell.wait(rung, .None) { return }
+    }
+}
+
+/// Whether there is anything for `play_waiting` to do.
+pub fn Casts.wanted(c: Casts) -> bool { c.state.with { mut s => !s.waiting.is_empty() || !s.over.is_empty() || s.casts.any { p => p.leaves.is_some() } } }
+
+/// Plays the casts that wait, each in a task of its own, and those that `start` adds meanwhile. Returns once every one has ended
+/// and left the list. One task may do this at a time.
+pub fn Casts.play_waiting(c: Casts, d: daemon.devices.Devices)
     needs { Engine, Lan, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let running: Vec<Running> = []
@@ -376,7 +389,7 @@ pub fn Casts.run(c: Casts, d: daemon.devices.Devices)
                 let at: Option<u64> = running.find_index { r => r.number == number }
                 if at is .Some(i) { join(try running.remove(i)) }
             }
-            if std.tasks.scope_cancelled() { break }
+            if running.is_empty() && soon.is_none() || std.tasks.scope_cancelled() { break }
             let _ = c.bell.wait(rung, match soon { .Some(at) => .Some(at.saturating_sub(now)), .None => .None })
         }
         for one in move running { join(.Some(one)) }

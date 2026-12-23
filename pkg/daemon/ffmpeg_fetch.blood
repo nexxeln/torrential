@@ -240,29 +240,41 @@ pub fn Ffmpeg.stage(f: Ffmpeg, number: u64) -> Stage {
     f.state.with { mut s => if s.ended >= number { s.how.clone() } else { Stage.Downloading { done: s.done, size } } }
 }
 
-/// Fetches ffmpeg each time `fetch` asks, until the task is cancelled. The engine runs this in a task of its own.
+/// Fetches ffmpeg each time `fetch` asks, until the task is cancelled.
 pub fn Ffmpeg.run(f: Ffmpeg)
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls } {
     loop {
         let rung = f.bell.count()
-        let number = f.state.with { mut s => if s.fetched is .Running { s.number } else { 0 } }
-        if number > 0 && f.fetch is .Build(build) {
-            let fetched: Result<daemon.ffmpeg.Programs, Failure> = try {
-                fetch(build, f.root, f.proxies, |done| f.reached(done))?
-            }
-            let (now, stage) = match move fetched {
-                .Ok(programs) => (Fetched.Ready(programs), Stage.Ready),
-                .Err(.Again(error)) => (Fetched.Absent, Stage.Failed(error)),
-                .Err(.Refused(error)) | .Err(.Blocked(error)) => (Fetched.Refused(error.clone()), Stage.Failed(error)),
-            }
-            f.state.with { mut s =>
-                s.fetched = now.clone()
-                s.ended = number
-                s.how = stage.clone()
-            }
-            f.bell.ring()
-        }
+        f.fetch_asked()
         if !f.bell.wait(rung, .None) { return }
+    }
+}
+
+/// The number of the fetch someone asked for and that has not ended, or 0.
+fn Ffmpeg.running(f: Ffmpeg) -> u64 { f.state.with { mut s => if s.fetched is .Running { s.number } else { 0 } } }
+
+/// Whether there is a fetch for `fetch_asked` to do.
+pub fn Ffmpeg.wanted(f: Ffmpeg) -> bool { f.fetch is .Build(_) && f.running() > 0 }
+
+/// Does the fetch that was asked for, if any. One task may do this at a time.
+pub fn Ffmpeg.fetch_asked(f: Ffmpeg)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls } {
+    let number = f.running()
+    if number > 0 && f.fetch is .Build(build) {
+        let fetched: Result<daemon.ffmpeg.Programs, Failure> = try {
+            fetch(build, f.root, f.proxies, |done| f.reached(done))?
+        }
+        let (now, stage) = match move fetched {
+            .Ok(programs) => (Fetched.Ready(programs), Stage.Ready),
+            .Err(.Again(error)) => (Fetched.Absent, Stage.Failed(error)),
+            .Err(.Refused(error)) | .Err(.Blocked(error)) => (Fetched.Refused(error.clone()), Stage.Failed(error)),
+        }
+        f.state.with { mut s =>
+            s.fetched = now.clone()
+            s.ended = number
+            s.how = stage.clone()
+        }
+        f.bell.ring()
     }
 }
 

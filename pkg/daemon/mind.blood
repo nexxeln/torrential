@@ -1,0 +1,123 @@
+/// The parts of the engine that seldom have anything to do. A task that waits holds a thread, so one task waits for all of them.
+namespace daemon
+
+bundle Minding = {
+    Disk, daemon.titles.Catalog, daemon.cast.Lan, daemon.cast.Engine, host.Calls, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+    std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks,
+}
+
+/// What has a turn in a task of its own once there is something to do for it, one turn at a time.
+@derive(Copy, Eq)
+enum Part {
+    /// Measuring the room on the downloads disk.
+    Room,
+    /// Closing a pairing code at its deadline.
+    Offer,
+    Casts,
+    /// What requests leave for later.
+    Titles,
+    /// Fetching ffmpeg.
+    Ffmpeg,
+}
+
+const PARTS: [Part; 5] = [.Room, .Offer, .Casts, .Titles, .Ffmpeg]
+
+linear struct Turn { part: Part, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// What `told` becomes readable under.
+const SIGNAL: std.sys.Token = std.sys.Token { raw: 0 }
+
+/// Detects the machine, gives each part its turns, and stops the engine once the system tells of a signal, until the task is
+/// cancelled. It hears of a signal through `told`, but Windows tells only a watcher that asks.
+fn mind(ctx: Ctx, env: Env, told: Option<std.os.BorrowedFd>) needs { Minding } {
+    let minded: Result<(), std.sys.IoError> = try {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) catch { _ => {} }
+        let waker = poll.waker(std.sys.WAKE_TOKEN)?
+        defer waker.release()
+        if told is .Some(fd) && !(std.os.target() is .Windows) { std.sys.Poll.register_fd(mut poll, fd, SIGNAL, std.sys.Interest.of(.Readable))? }
+        let hung = (ctx.machine.with({ m => m.bell.hang(waker) }), ctx.devices.bell.hang(waker), ctx.casts.bell.hang(waker), ctx.titles.bell.hang(waker), ctx.ffmpeg.bell.hang(waker))
+        give_turns(ctx, env, told, mut poll, waker)
+        ctx.machine.with { m => m.bell.take_down(hung.0) }
+        ctx.devices.bell.take_down(hung.1)
+        ctx.casts.bell.take_down(hung.2)
+        ctx.titles.bell.take_down(hung.3)
+        ctx.ffmpeg.bell.take_down(hung.4)
+    }
+    if minded is .Err(e) { daemon.log.say("cannot cast, fetch ffmpeg or measure the disk: ${daemon.files.why(e)}") }
+}
+
+fn give_turns(ctx: Ctx, env: Env, told: Option<std.os.BorrowedFd>, mut poll: std.sys.Poller, waker: std.sys.Waker) needs { Minding } {
+    let over: std.sync.Mutex<Vec<Part>> = std.sync.Mutex.new<Vec<Part>>([])
+    let events: Vec<std.sys.PollEvent> = []
+    scope {
+        let detecting = fork { ctx.machine.with { m => m.detect(env) } }
+        defer std.tasks.Task.join_ok(move detecting)
+        let stopping: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        if std.os.target() is .Windows { stopping.push(fork { if (provide { std.sys.Signals.Live } { daemon.process.asked_on_console() }) { stop_on_signal(ctx) } }) }
+        let turns: Vec<Turn> = []
+        while !std.tasks.scope_cancelled() {
+            for part in over.with({ mut o => std.mem.replace<Vec<Part>>(mut o, []) }) {
+                let at: Option<u64> = turns.find_index { t => t.part == part }
+                if at is .Some(i) { finish(try turns.remove(i)) }
+            }
+            for i in 0..PARTS.len {
+                let part = PARTS[i]
+                if part.waits(ctx) && !turns.any({ t => t.part == part }) {
+                    turns.push(Turn { part, task: fork { give_turn(ctx, PARTS[i], over, waker) } })
+                }
+            }
+            // A debugger that attaches, or a laptop that wakes, ends a wait early with nothing to read.
+            let woken: Option<u64> = try std.sys.Poll.wait(mut poll, mut events, .None)
+            if told is .Some(fd) && stopping.is_empty() && (woken ?? 0) > 0 && events.any({ e => e.token == SIGNAL }) {
+                let _ = try std.sys.Poll.deregister_fd(mut poll, fd)
+                // It waits until every download is saved, and the parts go on until then.
+                stopping.push(fork { stop_on_signal(ctx) })
+            }
+        }
+        for one in move turns { finish(.Some(one)) }
+        for one in move stopping { std.tasks.Task.join_ok(move one) }
+    }
+    let _ = std.sync.Mutex.into_inner(move over)
+}
+
+fn give_turn(ctx: Ctx, part: Part, over: std.sync.Mutex<Vec<Part>>, waker: std.sys.Waker) needs { Minding } {
+    part.turn(ctx)
+    over.with { mut o => o.push(part) }
+    waker.wake()
+}
+
+fn stop_on_signal(ctx: Ctx) needs { std.sys.Clock, std.sys.Stdio } {
+    daemon.log.say("stopping on a signal")
+    let _: Option<()> = try ctx.shutdown()
+}
+
+fn finish(move one: Option<Turn>) needs { std.tasks.Tasks } {
+    match move one {
+        .Some(one) => {
+            let Turn { task, .. } = one
+            std.tasks.Task.join_ok(move task)
+        }
+        .None => {}
+    }
+}
+
+fn Part.waits(p: Part, ctx: Ctx) -> bool {
+    match p {
+        .Room => ctx.machine.with { m => m.asked() },
+        .Offer => ctx.devices.offers(),
+        .Casts => ctx.casts.wanted(),
+        .Titles => ctx.titles.behind(),
+        .Ffmpeg => ctx.ffmpeg.wanted(),
+    }
+}
+
+fn Part.turn(p: Part, ctx: Ctx) needs { Minding } {
+    match p {
+        .Room => ctx.machine.with { m => m.measure() },
+        .Offer => ctx.devices.time_offer(),
+        .Casts => ctx.casts.play_waiting(ctx.devices),
+        .Titles => ctx.titles.catch_up(),
+        .Ffmpeg => ctx.ffmpeg.fetch_asked(),
+    }
+}

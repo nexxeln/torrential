@@ -16,7 +16,7 @@ struct Detected {
     measuring: bool
 }
 
-/// Knows nothing until `run` runs.
+/// Knows nothing until `run` runs, or `detect` and `measure`.
 pub fn Detector.new(downloads: str) -> Detector {
     Detector { downloads: downloads.clone(), state: std.sync.Mutex.new<Detected>(Detected { measuring: true }), bell: Bell.new() }
 }
@@ -33,19 +33,22 @@ pub fn Detector.close(move d: Detector) {
     bell.close()
 }
 
-/// Detects the machine, and measures the room each time `profile` asks, until the task is cancelled. The engine runs
-/// this in a task of its own. The first look in ~/Downloads waits as long as the person takes to answer a macOS
-/// prompt, and the machine is detected meanwhile.
+/// Detects the machine, and measures the room each time `profile` asks, until the task is cancelled.
 pub fn Detector.run(d: Detector, env: Env)
     needs { Disk, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let detecting = fork { d.detect(env) }
-        d.measure()
+        loop {
+            let rung = d.bell.count()
+            if d.asked() { d.measure() }
+            if !d.bell.wait(rung, .None) { break }
+        }
         std.tasks.Task.join_ok(move detecting)
     }
 }
 
-fn Detector.detect(d: Detector, env: Env) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// Detects the machine. The engine runs this in a task of its own.
+pub fn Detector.detect(d: Detector, env: Env) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     match (try daemon.machine.detect(env)) {
         .Ok(machine) => {
             daemon.log.say("ranking for ${(core.Profile { detected: .Some(machine.clone()) }).describe()}")
@@ -55,17 +58,16 @@ fn Detector.detect(d: Detector, env: Env) needs { std.sys.Clock, std.sys.Fs, std
     }
 }
 
-fn Detector.measure(d: Detector) needs { Disk } {
-    loop {
-        let rung = d.bell.count()
-        if (d.state.with { mut s => s.measuring }) {
-            let bytes = room(d.downloads)
-            d.state.with { mut s =>
-                s.room = bytes
-                s.measuring = false
-            }
-        }
-        if !d.bell.wait(rung, .None) { return }
+/// Whether someone waits for the room to be measured.
+pub fn Detector.asked(d: Detector) -> bool { d.state.with { mut s => s.measuring } }
+
+/// Measures the room for the next one who asks. The engine runs this in a task of its own: the first look in ~/Downloads waits as
+/// long as the person takes to answer a macOS prompt.
+pub fn Detector.measure(d: Detector) needs { Disk } {
+    let bytes = room(d.downloads)
+    d.state.with { mut s =>
+        s.room = bytes
+        s.measuring = false
     }
 }
 

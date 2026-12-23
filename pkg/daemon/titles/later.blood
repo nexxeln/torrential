@@ -2,7 +2,8 @@
 namespace daemon.titles
 
 /// What is asked of `Titles.run`: the jobs no task has taken yet, each under its number, and the numbers of those that are done.
-struct Later { waiting: Vec<(u64, Job)> = [], over: Vec<u64> = [], last: u64 = 0 }
+/// Jobs up to `begun` have a task.
+struct Later { waiting: Vec<(u64, Job)> = [], over: Vec<u64> = [], last: u64 = 0, begun: u64 = 0 }
 
 enum Job {
     /// Look up the languages of the title a person looks at, so the play it leads to has them.
@@ -22,25 +23,34 @@ fn Titles.put_off(t: Titles, job: Job) {
     t.bell.ring()
 }
 
-/// Does what requests leave for later, each in a task of its own, until the task is cancelled. The engine runs this in a task of
-/// its own.
+/// Does what requests leave for later, until the task is cancelled.
 pub fn Titles.run(t: Titles) needs { host.Calls, Catalog, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    loop {
+        let rung = t.bell.count()
+        t.catch_up()
+        if !t.bell.wait(rung, .None) { return }
+    }
+}
+
+/// Whether a job waits for `catch_up`.
+pub fn Titles.behind(t: Titles) -> bool { t.later.with { mut l => l.last > l.begun } }
+
+/// Does what requests left for later, each in a task of its own, and what they leave meanwhile. Returns once all of it is done.
+/// One task may do this at a time.
+pub fn Titles.catch_up(t: Titles) needs { host.Calls, Catalog, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     scope {
         let running: Vec<Running> = []
-        let started: u64 = 0
         loop {
             let rung = t.bell.count()
-            let (last, over) = t.later.with { mut l => (l.last, std.mem.replace<Vec<u64>>(mut l.over, [])) }
-            while started < last {
-                started += 1
-                let number = started
+            let (begun, last, over) = t.later.with { mut l => (std.mem.replace<u64>(mut l.begun, l.last), l.last, std.mem.replace<Vec<u64>>(mut l.over, [])) }
+            for number in begun + 1..last + 1 {
                 running.push(Running { number, task: fork { t.work(number) } })
             }
             for number in over {
                 let at: Option<u64> = running.find_index { r => r.number == number }
                 if at is .Some(i) { join(try running.remove(i)) }
             }
-            if std.tasks.scope_cancelled() { break }
+            if running.is_empty() || std.tasks.scope_cancelled() { break }
             let _ = t.bell.wait(rung, .None)
         }
         for one in move running { join(.Some(one)) }
