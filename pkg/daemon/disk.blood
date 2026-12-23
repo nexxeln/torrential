@@ -17,6 +17,14 @@ pub shareable service Disk {
     /// What is at `path`, without following a link, or None when nothing is there.
     fn entry(path: str) -> Option<host.Entry> fails { std.sys.IoError };
     fn is_link(path: str) -> bool;
+    /// Opens the folder at `path`, following any link on the way.
+    fn open_folder(path: str) -> host.Folder fails { std.sys.IoError };
+    /// Moves `name` in `from` to `to` in `into` in one step that never replaces what is there: it fails with `Exists`
+    /// when `to` is taken, and with `Invalid` when the disk has no such step.
+    fn move_new(from: host.Folder, name: str, into: host.Folder, to: str) fails { std.sys.IoError };
+    /// Runs between the check that the file at `path` is the one to move to the Trash and the move, so a test can
+    /// change the file in between.
+    fn trashing(path: str);
     /// How `path` is named on this disk, where a name can differ from the one the torrent lists.
     fn on_disk(path: str) -> str;
 }
@@ -44,13 +52,29 @@ fn plain(path: str) -> str {
     out
 }
 
-pub layer Disk.Real(plain_names: bool): Disk needs { host.Calls, std.os.Libc } {
+/// The disks of this machine. `trash_pause` is how many nanoseconds to wait before a file moves to the Trash, for a
+/// person testing the engine to change the file by hand.
+pub layer Disk.Real(plain_names: bool, trash_pause: u64): Disk needs { host.Disk, std.os.Libc, std.sys.Clock } {
     fn space(path: str) -> Space fails { std.sys.IoError } { real_space(path)? }
     fn lineage(path: str) -> Vec<host.Identity> fails { std.sys.IoError } { host.lineage(path)? }
     fn identity(path: str) -> host.Identity fails { std.sys.IoError } { host.identity(path)? }
     fn entry(path: str) -> Option<host.Entry> fails { std.sys.IoError } { host.entry(path)? }
     fn is_link(path: str) -> bool { host.links(path) }
+    fn open_folder(path: str) -> host.Folder fails { std.sys.IoError } { host.Folder.open(path)? }
+    fn move_new(from: host.Folder, name: str, into: host.Folder, to: str) fails { std.sys.IoError } { move_in_one_step(from, name, into, to)? }
+    fn trashing(path: str) { if trash_pause > 0 { std.sys.Clock.sleep(std.time.Duration { ns: trash_pause.to_i64() }) } }
     fn on_disk(path: str) -> str { if plain_names { plain(path) } else { path.clone() } }
+}
+
+/// Linux says a disk has no such step with an invalid argument, and other systems in other words.
+fn move_in_one_step(from: host.Folder, name: str, into: host.Folder, to: str) needs { host.FolderCalls } fails { std.sys.IoError } {
+    try { from.rename_new(name, into, to)? } catch {
+        std.sys.IoError { kind: .Other { code }, path } => {
+            let none = if std.os.linux() { code == 38 || code == 95 } else { code == 45 || code == 78 || code == 102 }
+            fail if none { std.sys.io(.Invalid, path) } else { std.sys.io_of(code, path) }
+        },
+        _ => ?,
+    }
 }
 
 fn real_space(path: str) -> Space needs { host.Calls, std.os.Libc } fails { std.sys.IoError } {

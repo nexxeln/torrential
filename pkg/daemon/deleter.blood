@@ -1,0 +1,542 @@
+/// The one place torrential takes away what a download wrote. A play's folder is deleted through the plays folder as
+/// the engine opened it when it started. The files of a download in a folder the person chose go to the Trash, and
+/// only while each is still the file it was when the person asked. Nothing here deletes by a path, so a link, or a
+/// folder put in place of another, cannot send a deletion anywhere else.
+namespace daemon
+
+const MOVED: str = "the plays folder was moved or replaced since the engine started"
+
+/// The plays folder as the engine opened it when it started.
+linear struct Root { path: str, folder: host.Folder, identity: host.Identity }
+
+/// Why something stays as it is.
+struct Refused { why: str }
+
+/// What removing a download leaves to delete.
+@derive(Eq, Show)
+pub enum Doom {
+    /// A play's folder, and everything in it, when it is still the folder made for the play.
+    Play { dir: str, folder: host.Identity, bytes: u64 },
+    /// The files a download wrote into a folder the person chose, as paths inside it.
+    Files { dir: str, files: Vec<str> },
+}
+
+@derive(Eq, Show)
+pub struct Report {
+    pub deleted: Vec<str> = []
+    pub trashed: Vec<(str, Trashed)> = []
+    /// What it left, and why.
+    pub kept: Vec<(str, str)> = []
+}
+
+/// A file as it was when the person asked to delete it: the folder it is in, and the file.
+@derive(Copy, Eq, Show)
+pub struct Pin { folder: host.Identity, file: host.Identity }
+
+/// A file to delete as it was then, or why it stays.
+@derive(Eq, Show)
+pub struct Pinned { path: str, pin: Result<Pin, str> }
+
+/// What the downloads on the list, and those the engine has yet to let go of, write: every folder each is in, up to the
+/// root of the disk, and its files.
+pub struct InUse { folders: std.Set<host.Identity> = std.Set.new(), files: std.Set<host.Identity> = std.Set.new() }
+
+/// What the downloads that write `targets` in `dir` have in use.
+fn in_use(dir: str, targets: Vec<str>) -> Result<InUse, str> needs { Disk } {
+    let out = InUse {}
+    match (try Disk.lineage(dir)) { .Ok(all) => for id in all { let _ = out.folders.insert(id) }, .Err(e) => return .Err(daemon.files.why(e)) }
+    for target in targets {
+        let id: Option<host.Identity> = try Disk.identity(target)
+        if id is .Some(id) { let _ = out.files.insert(id) }
+    }
+    .Ok(out)
+}
+
+/// Adds what `other` found.
+pub fn InUse.merge(mut u: InUse, other: InUse) {
+    for id in other.folders.items_view() { let _ = u.folders.insert(id) }
+    for id in other.files.items_view() { let _ = u.files.insert(id) }
+}
+
+/// One deletion and the download whose engine handle has to close first.
+struct Pending {
+    job: core.TorrentId
+    what: What
+    /// Run before, so its outcome is no longer news for an `rm`.
+    ran: bool
+    /// What it kept the last time it failed, so each failure is said once.
+    failed: Option<Vec<(str, str)>>
+}
+
+enum What {
+    /// A play's folder, on record from the download's removal on. `name` is None when the download's folder is not one
+    /// directly in the plays folder.
+    Play { key: Option<i64>, name: Option<PlayName>, dir: str, folder: host.Identity, bytes: u64 },
+    /// Files in a folder the person chose. Only in memory, so a stop before they go leaves them where they are.
+    Files { dir: str, files: Vec<Pinned> },
+}
+
+/// What a play's folder still to delete takes up on disk.
+fn What.bytes(w: What) -> u64 { match w { .Play { bytes, .. } => bytes, .Files { .. } => 0 } }
+
+pub enum Outcome {
+    Done(Report),
+    /// It is tried again at the next run, with these files when it was moving some to the Trash.
+    Again { report: Report, files: Vec<Pinned> },
+    /// Not done, and never tried again while the engine runs.
+    Refused(Report),
+}
+
+/// Deletes what removing a download leaves to delete once the engine lets go of the download, and keeps what is not
+/// done on record until it is.
+pub linear struct Deleter {
+    plays: Result<Root, str>
+    trash: Trash
+    pending: Vec<Pending>
+}
+
+/// Opens the plays folder at `path`, making it if it is not there. A link is refused.
+fn Root.open(path: str) -> Root needs { std.os.Libc, std.sys.Fs } fails { Refused } {
+    match (try daemon.files.make_folders(path, 0o777)) { .Ok(_) => {}, .Err(e) => fail unusable(path, daemon.files.why(e)) }
+    let folder = match (try host.Folder.open_nofollow(path)) {
+        .Ok(f) => move f,
+        .Err(e) => fail unusable(path, if host.is_link(e) { "it is a link, and torrential deletes plays only in a folder of its own" } else { daemon.files.why(e) }),
+    }
+    match (try folder.identity()) {
+        .Ok(identity) => Root { path: path.clone(), folder: move folder, identity },
+        .Err(e) => { host.Folder.close(move folder); fail unusable(path, daemon.files.why(e)) },
+    }
+}
+
+fn unusable(path: str, why: str) -> Refused { Refused { why: "torrential cannot use the plays folder $path: $why" } }
+
+/// Fails once the path no longer names the folder opened.
+fn Root.intact(r: Root) needs { std.os.Libc } fails { Refused } {
+    let now: Option<host.Identity> = try identity_nofollow(r.path)
+    if now != Option.Some(r.identity) { fail Refused { why: MOVED } }
+}
+
+fn identity_nofollow(path: str) -> host.Identity needs { std.os.Libc } fails { std.sys.IoError } {
+    let folder = host.Folder.open_nofollow(path)?
+    defer host.Folder.close(move folder)
+    folder.identity()?
+}
+
+/// The name of the play's folder at `dir`, when `dir` is a folder directly in the plays folder.
+fn Root.name(r: Root, dir: str) -> Option<PlayName> {
+    if daemon.files.parent(dir) != Option.Some(r.path.clone()) { return .None }
+    match daemon.files.name(dir) { .Some(name) => PlayName.parse(name), .None => .None }
+}
+
+/// Opens the plays folder at `plays` and picks up the deletions a stop cut short. When the folder there is not the one
+/// the engine used before, the plays it had stay where they are, stopped, as downloads in a folder the person chose.
+/// When it cannot be used, its plays stop and say why.
+pub fn Deleter.open(plays: str, trash: Trash, mut store: Store) -> Deleter needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { core.Error } {
+    let root: Result<Root, str> = match (try Root.open(plays)) { .Ok(r) => .Ok(move r), .Err(e) => .Err(e.why.clone()) }
+    let d = Deleter { plays: move root, trash: trash.clone(), pending: [] }
+    match (try d.pick_up(plays, mut store)) { .Ok(_) => move d, .Err(e) => { d.close(); fail e } }
+}
+
+fn Deleter.pick_up(mut d: Deleter, plays: str, mut store: Store) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { core.Error } {
+    let stopped = core.Error.new(.PathConflict, "the plays folder it was in was moved or replaced, so torrential stopped it")
+        .hinted("resume it to go on downloading where it was, or remove it")
+    match d.plays {
+        .Err(why) => {
+            daemon.log.say(why)
+            store.stop_plays(core.Error.new(.PathConflict, "$why, so torrential stopped it").hinted("make the plays folder a folder of its own again and resume it, or remove it"))?
+        },
+        .Ok(root) => {
+            let used = store.plays_folder()?
+            if used != Option.Some(root.identity) {
+                if used.is_some() {
+                    daemon.log.say("the plays folder $plays is not the one the engine used before, so torrential deletes none of the plays it had there, and they stay, stopped, as downloads in a folder you chose")
+                }
+                store.use_plays_folder(root.identity, stopped)?
+            }
+        },
+    }
+    for r in store.deletions()? {
+        let what: What = .Play { key: .Some(r.key), name: .Some(r.play.clone()), dir: daemon.files.join(plays, r.play.text()), folder: r.folder, bytes: r.bytes }
+        d.pending.push(Pending { job: r.job, what, ran: true, failed: .None })
+    }
+}
+
+pub fn Deleter.close(move d: Deleter) needs { std.os.Libc } {
+    let Deleter { plays, .. } = move d
+    match move plays { .Ok(root) => { let Root { folder, .. } = move root; host.Folder.close(move folder) }, .Err(_) => {} }
+}
+
+/// Whether plays may be deleted now, or why not.
+pub fn Deleter.refusal(d: Deleter) -> Option<str> needs { std.os.Libc } {
+    match d.plays {
+        .Err(why) => .Some(why.clone()),
+        .Ok(root) => match (try root.intact()) { .Ok(_) => .None, .Err(e) => .Some(e.why.clone()) },
+    }
+}
+
+/// Makes a new, empty folder for a play of `id`, and answers where it is and which it is.
+pub fn Deleter.make_play(d: Deleter, id: core.TorrentId) -> (str, host.Identity) needs { std.os.Libc } fails { core.Error } {
+    match d.plays {
+        .Err(why) => fail no_play(why),
+        .Ok(root) => {
+            match (try root.intact()) {
+                .Ok(_) => {},
+                .Err(e) => fail no_play(e.why).hinted("put the folder back, or stop the engine and play again to use the folder there now"),
+            }
+            let n: u32 = 0
+            loop {
+                let name = PlayName.new(id, n).text()
+                n += 1
+                match (try root.folder.make(name, 0o755)) {
+                    .Ok(_) => {},
+                    .Err(e) => { if e.kind == std.sys.IoKind.Exists { continue }; fail unmade(root.path, e) },
+                }
+                match (try identity_in(root.folder, name)) {
+                    .Ok(identity) => return (daemon.files.join(root.path, name), identity),
+                    .Err(e) => { let _: Option<()> = try root.folder.remove_folder(name); fail unmade(root.path, e) },
+                }
+            }
+        },
+    }
+}
+
+fn no_play(why: str) -> core.Error { core.Error.new(.StorageError, "no play can start, for $why") }
+
+fn unmade(path: str, e: std.sys.IoError) -> core.Error { core.Error.new(.StorageError, "cannot make a folder in $path: ${daemon.files.why(e)}") }
+
+fn identity_in(folder: host.Folder, name: str) -> host.Identity needs { std.os.Libc } fails { std.sys.IoError } {
+    let made = folder.open_in(name)?
+    defer host.Folder.close(move made)
+    made.identity()?
+}
+
+/// Removes the folder made for a play that did not start. Nothing is in it.
+pub fn Deleter.unmake_play(d: Deleter, dir: str) needs { std.os.Libc } {
+    if d.plays is .Ok(root) {
+        if root.name(dir) is .Some(name) { let _: Option<()> = try root.folder.remove_folder(name.text()) }
+    }
+}
+
+/// Refuses a folder for a download the person chose when it is the plays folder or inside it, whatever names or links
+/// lead there. `lineage` is the folder's lineage.
+pub fn Deleter.outside_plays(d: Deleter, dir: str, lineage: Option<Vec<host.Identity>>) fails { core.Error } {
+    if d.plays is .Ok(root) && lineage is .Some(all) && all.contains(root.identity) {
+        fail core.Error.new(.PathConflict, "$dir is inside ${root.path}, the folder torrential keeps plays in").hinted("choose another folder with --dir")
+    }
+}
+
+/// Takes a download off record, and puts on record what of it to delete, both or neither. It is deleted once the engine
+/// lets go of the download. The files of a download in a folder the person chose are looked at in that folder.
+pub fn Deleter.remove(mut d: Deleter, mut store: Store, gone: Tombstone, move doom: Option<Doom>, mut reach: Reach) needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
+    let what: What = match move doom {
+        .None => { let _ = store.remove(gone, .None)?; return },
+        .Some(.Play { dir, folder, bytes }) => {
+            let name: Option<PlayName> = match d.plays { .Ok(root) => root.name(dir), .Err(_) => .None }
+            let doomed: Option<Doomed> = match name { .Some(play) => .Some(Doomed { play: play.clone(), folder, bytes }), .None => .None }
+            .Play { key: store.remove(gone, doomed)?, name, dir, folder, bytes }
+        },
+        .Some(.Files { dir, files }) => {
+            let files: Vec<Pinned> = match reach.ask(dir, .Pin(files))? { .Pin(p) => p, _ => fail core.Error.internal("a look in $dir answered something else") }
+            let _ = store.remove(gone, .None)?
+            .Files { dir, files }
+        },
+    }
+    d.pending.push(Pending { job: gone.id, what, ran: false, failed: .None })
+}
+
+/// Whether a deletion of a download not in `draining` is waiting to run.
+pub fn Deleter.ready(d: Deleter, draining: std.BTreeSet<core.TorrentId>) -> bool {
+    for p in d.pending { if !draining.contains(p.job) { return true } }
+    false
+}
+
+/// The folder of a deletion still waiting for `job`.
+pub fn Deleter.waiting_in(d: Deleter, job: core.TorrentId) -> Option<str> {
+    for p in d.pending { if p.job == job && !p.ran { return .Some(match p.what { .Play { dir, .. } => dir.clone(), .Files { dir, .. } => dir.clone() }) } }
+    .None
+}
+
+/// What the plays folders still to delete take up on disk.
+pub fn Deleter.play_bytes(d: Deleter) -> u64 {
+    let total: u64 = 0
+    for p in d.pending { total += p.what.bytes() }
+    total
+}
+
+/// Runs each deletion whose download is not in `draining`. `in_use` is what other downloads write, or why that is not
+/// known. What fails is tried again at the next run. Answers what each deletion run for the first time did, for the `rm`
+/// that asked for it.
+pub fn Deleter.run(mut d: Deleter, draining: std.BTreeSet<core.TorrentId>, in_use: Result<InUse, str>, mut store: Store, mut reach: Reach) -> Vec<(core.TorrentId, Report)>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let reports: Vec<(core.TorrentId, Report)> = []
+    let all: Vec<Pending> = []
+    std.mem.swap(mut all, mut d.pending)
+    for p in move all {
+        if draining.contains(p.job) { d.pending.push(p); continue }
+        let before = p.what.bytes()
+        let (report, again) = match d.step(mut p.what, in_use, mut reach) {
+            .Done(report) => (report, false),
+            .Refused(report) => (report, false),
+            .Again { report, files } => {
+                if p.what is .Files { dir, .. } { p.what = .Files { dir: dir.clone(), files } }
+                (report, true)
+            },
+        }
+        for path in report.deleted { daemon.log.say("deleted $path") }
+        for t in report.trashed {
+            let unchecked = match t.1 { .Moved => "", .Unchecked => ", which torrential cannot look in to check it took that file" }
+            daemon.log.say("moved ${t.0} to the Trash$unchecked")
+        }
+        if p.failed != Option.Some(report.kept.clone()) { for k in report.kept { daemon.log.say("kept ${k.0}, for ${k.1}") } }
+        if again { p.failed = .Some(report.kept.clone()) }
+        if !p.ran { reports.push((p.job, report)) }
+        let key: Option<i64> = match p.what { .Play { key, .. } => key, .Files { .. } => .None }
+        if again {
+            let left = p.what.bytes()
+            if key is .Some(key) && left != before {
+                match (try store.left_to_delete(key, left)) { .Ok(_) => {}, .Err(e) => daemon.log.say("cannot note what a deletion left: ${e.message}") }
+            }
+            p.ran = true
+            d.pending.push(p)
+        } else if key is .Some(key) {
+            // It runs again at the next start, and finds done what is done.
+            match (try store.deleted(key)) { .Ok(_) => {}, .Err(e) => daemon.log.say("cannot note that a deletion is done: ${e.message}") }
+        }
+    }
+    reports
+}
+
+fn again(move report: Report) -> Outcome { .Again { report, files: [] } }
+
+fn only_kept(dir: str, why: str) -> Report { Report { kept: [(dir.clone(), why.clone())] } }
+
+fn Deleter.step(d: Deleter, mut what: What, in_use: Result<InUse, str>, mut reach: Reach) -> Outcome needs { std.os.Libc, std.sys.Clock } {
+    match what {
+        .Play { name: .None, dir, .. } => .Refused(only_kept(dir, "it is not a folder directly in the plays folder")),
+        .Play { key, name: .Some(name), dir, folder, bytes } => {
+            let (outcome, left) = d.delete_play(name, dir, folder, bytes, in_use)
+            what = .Play { key, name: .Some(name.clone()), dir: dir.clone(), folder, bytes: left }
+            outcome
+        },
+        .Files { dir, files } => {
+            let known: Result<InUse, str> = match in_use { .Ok(u) => .Ok(u.clone()), .Err(why) => .Err(why.clone()) }
+            match (try reach.ask(dir, .Discard { trash: d.trash.clone(), files: files.clone(), in_use: known })) {
+                .Ok(.Discard(outcome)) => outcome,
+                .Ok(_) => .Again { report: Report {}, files: files.clone() },
+                .Err(e) => .Again { report: Report { kept: [(daemon.files.join(dir, f.path), e.message.clone()) for f in files] }, files: files.clone() },
+            }
+        },
+    }
+}
+
+/// Deletes the play's folder `name`, and answers what it still takes up.
+fn Deleter.delete_play(d: Deleter, name: PlayName, dir: str, made: host.Identity, bytes: u64, in_use: Result<InUse, str>) -> (Outcome, u64) needs { std.os.Libc } {
+    match d.plays { .Ok(root) => root.delete_play(name, dir, made, bytes, in_use), .Err(why) => (again(only_kept(dir, why)), bytes) }
+}
+
+fn Root.delete_play(root: Root, name: PlayName, dir: str, made: host.Identity, bytes: u64, in_use: Result<InUse, str>) -> (Outcome, u64) needs { std.os.Libc } {
+    match (try root.intact()) { .Ok(_) => {}, .Err(e) => return (again(only_kept(dir, e.why)), bytes) }
+    let known = match in_use { .Ok(known) => known, .Err(why) => return (again(only_kept(dir, why)), bytes) }
+    let folder = match (try root.folder.open_in(name.text())) {
+        .Ok(f) => move f,
+        .Err(e) => return (
+            if e.kind == std.sys.IoKind.NotFound { .Done(Report {}) }
+            else if host.is_link(e) { .Refused(only_kept(dir, "it is a link or a file, not a folder")) }
+            else { again(only_kept(dir, "it cannot be opened: ${daemon.files.why(e)}")) }, bytes),
+    }
+    let refused: Option<Outcome> = match (try folder.identity()) {
+        .Ok(id) => if id != made { .Some(.Refused(only_kept(dir, "it is not the folder torrential made for the play"))) }
+            else if known.folders.contains(id) { .Some(again(only_kept(dir, "another download uses it"))) }
+            else { .None },
+        .Err(e) => .Some(again(only_kept(dir, "it cannot be read: ${daemon.files.why(e)}"))),
+    }
+    if refused is .Some(_) { host.Folder.close(move folder); return (refused ?? again(Report {}), bytes) }
+    let left = empty(folder, known.files, made.device)
+    host.Folder.close(move folder)
+    if left.why.is_none() {
+        let gone: Option<()> = try root.folder.remove_folder(name.text())
+        if gone.is_some() { return (.Done(Report { deleted: [dir.clone()] }), 0) }
+    }
+    // What could not be measured may take up anything, so the estimate stays.
+    (again(only_kept(dir, "${left.why ?? "it could not be deleted"}, so torrential tries again")), left.bytes ?? bytes)
+}
+
+/// Moves to the Trash each of `files` in `dir` that is still the file it was when the person asked to delete it, and that
+/// no other download uses. Those another program has open are tried again.
+fn discard(trash: Trash, dir: str, files: Vec<Pinned>, in_use: Result<InUse, str>) -> Outcome needs { Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
+    let known = match in_use {
+        .Ok(known) => known,
+        .Err(why) => return .Again { report: Report { kept: [(daemon.files.join(dir, f.path), why.clone()) for f in files] }, files: files.clone() },
+    }
+    // The download's folder itself may be a link, as ~/Downloads often is.
+    let folder = match (try Disk.open_folder(dir)) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound { return .Done(Report {}) }
+            let why = "the download's folder cannot be opened: ${daemon.files.why(e)}"
+            return .Refused(Report { kept: [(daemon.files.join(dir, f.path), why.clone()) for f in files] })
+        },
+    }
+    defer host.Folder.close(move folder)
+    let report = Report {}
+    // Files another program has open, tried again at the next run.
+    let busy: Vec<Pinned> = []
+    for f in files {
+        let path = daemon.files.join(dir, f.path)
+        let pin = match f.pin { .Ok(pin) => pin, .Err(why) => { report.kept.push((path, why.clone())); continue } }
+        match (try discard_one(trash, folder, f.path, path, pin, known)) {
+            .Ok(.Some(how)) => report.trashed.push((path, how)),
+            .Ok(.None) => {},
+            .Err(.For(why)) => report.kept.push((path, why.clone())),
+            .Err(.Busy(why)) => { report.kept.push((path, why.clone())); busy.push(f.clone()) },
+        }
+    }
+    for f in files { prune(folder, f.path) }
+    if busy.is_empty() { .Done(report) } else { .Again { report, files: busy } }
+}
+
+/// Moves one file to the Trash. None when it is gone already.
+fn discard_one(trash: Trash, folder: host.Folder, file: str, path: str, pin: Pin, known: InUse) -> Option<Trashed> needs { Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } fails { Stays } {
+    let last = daemon.files.name(file) ?? ""
+    let parent = match (try open_parent(folder, file)) {
+        .Ok(found) => match move found { .Some(parent) => move parent, .None => return .None },
+        .Err(e) => fail Stays.For(e.why.clone()),
+    }
+    defer host.Folder.close(move parent)
+    let at: Option<host.Identity> = try parent.identity()
+    if at != Option.Some(pin.folder) { fail Stays.For("the folder it is in was moved or replaced after you asked to delete it") }
+    let entry = match (try parent.entry(last)) {
+        .Ok(entry) => entry,
+        .Err(e) => { if e.kind == std.sys.IoKind.NotFound { return .None }; fail Stays.For("it cannot be read: ${daemon.files.why(e)}") },
+    }
+    if entry.identity != pin.file { fail Stays.For(REPLACED) }
+    if known.files.contains(entry.identity) { fail Stays.For("another download uses it") }
+    Disk.trashing(path)
+    .Some(trash.put(parent, last, path, pin.file)?)
+}
+
+/// Each of `files` in `dir` as it is now, or why it stays. Files not there are left out.
+fn pinned(dir: str, files: Vec<str>) -> Vec<Pinned> needs { Disk, std.os.Libc } {
+    let folder = match (try Disk.open_folder(dir)) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound { return [] }
+            return [Pinned { path: f.clone(), pin: .Err("the download's folder cannot be opened: ${daemon.files.why(e)}") } for f in files]
+        },
+    }
+    defer host.Folder.close(move folder)
+    let out: Vec<Pinned> = []
+    for file in files {
+        match (try pin_of(folder, file)) {
+            .Ok(.Some(pin)) => out.push(Pinned { path: file.clone(), pin: .Ok(pin) }),
+            .Ok(.None) => {},
+            .Err(e) => out.push(Pinned { path: file.clone(), pin: .Err(e.why.clone()) }),
+        }
+    }
+    out
+}
+
+fn pin_of(folder: host.Folder, file: str) -> Option<Pin> needs { std.os.Libc } fails { Refused } {
+    let parent = match move open_parent(folder, file)? { .Some(parent) => move parent, .None => return .None }
+    defer host.Folder.close(move parent)
+    let entry = match (try parent.entry(daemon.files.name(file) ?? "")) {
+        .Ok(entry) => entry,
+        .Err(e) => { if e.kind == std.sys.IoKind.NotFound { return .None }; fail Refused { why: "it cannot be read: ${daemon.files.why(e)}" } },
+    }
+    if entry.kind != host.Kind.File { fail Refused { why: "it is not a regular file" } }
+    match (try parent.identity()) {
+        .Ok(id) => .Some(Pin { folder: id, file: entry.identity }),
+        .Err(e) => fail Refused { why: "it cannot be read: ${daemon.files.why(e)}" },
+    }
+}
+
+/// What deleting everything in a folder left: what it takes up on disk, unless part of it could not be measured, and why.
+struct Left { bytes: Option<u64>, why: Option<str> }
+
+fn Left.fail_for(mut l: Left, why: str) { if l.why.is_none() { l.why = .Some(why.clone()) } }
+
+fn Left.unmeasured(mut l: Left, why: str) { l.bytes = .None; l.fail_for(why) }
+
+fn Left.count(mut l: Left, bytes: Option<u64>) { l.bytes = match l.bytes { .Some(a) => match bytes { .Some(b) => .Some(a + b), .None => .None }, .None => .None } }
+
+/// Deletes everything in `folder` on the disk `device` without following a link, and keeps the files `keep` names. It never
+/// goes into another disk mounted inside.
+fn empty(folder: host.Folder, keep: std.Set<host.Identity>, device: u64) -> Left needs { std.os.Libc } {
+    let left = Left { bytes: .Some(0), why: .None }
+    let names = match (try folder.names()) { .Ok(names) => names, .Err(_) => { left.unmeasured("it cannot be read"); return left } }
+    for name in names {
+        let entry = match (try folder.entry(name)) {
+            .Ok(entry) => entry,
+            .Err(e) => { if e.kind != std.sys.IoKind.NotFound { left.unmeasured("a file in it cannot be read") }; continue },
+        }
+        let directory = entry.kind == host.Kind.Folder
+        if entry.identity.device != device || folder.mount_root(name) {
+            left.fail_for(if directory { "a folder in it is on another disk" } else { "a file in it is on another disk" })
+        } else if directory {
+            match (try folder.open_in(name)) {
+                .Ok(inner) => {
+                    let inside = empty(inner, keep, device)
+                    host.Folder.close(move inner)
+                    left.count(inside.bytes)
+                    if inside.why is .Some(why) { left.fail_for(why); continue }
+                },
+                .Err(_) => { left.unmeasured("a folder in it cannot be opened"); continue },
+            }
+            let gone: Option<()> = try folder.remove_folder(name)
+            if gone.is_none() { left.fail_for("a folder in it could not be deleted") }
+        } else if keep.contains(entry.identity) {
+            left.count(.Some(entry.bytes))
+            left.fail_for("another download uses a file in it")
+        } else {
+            let gone: Option<()> = try folder.remove_file(name)
+            if gone.is_none() { left.count(.Some(entry.bytes)); left.fail_for("a file in it could not be deleted") }
+        }
+    }
+    left
+}
+
+const LEAVES: str = "its path leaves the download's folder"
+
+/// Opens the folder that holds `inside` below `folder`, going down one folder at a time without following a link. None when
+/// a folder on the way is missing.
+fn open_parent(folder: host.Folder, inside: str) -> Option<host.Folder> needs { std.os.Libc } fails { Refused } {
+    let parts: Vec<str> = []
+    let first = true
+    for part in core.text.split(inside, "/") {
+        if part == ".." || first && (part == "." || part == "") { fail Refused { why: LEAVES } }
+        first = false
+        if part != "" && part != "." { parts.push(part.clone()) }
+    }
+    let at = match (try folder.again()) { .Ok(f) => move f, .Err(_) => fail Refused { why: "the download's folder cannot be opened" } }
+    for i in 0..parts.len() - 1 {
+        match (try at.open_in(parts[i])) {
+            .Ok(next) => { let next = move next; std.mem.swap(mut at, mut next); host.Folder.close(move next) },
+            .Err(e) => {
+                host.Folder.close(move at)
+                if e.kind == std.sys.IoKind.NotFound { return .None }
+                fail Refused { why: if host.is_link(e) { "a folder on its path is a link" } else { "a folder on its path cannot be opened" } }
+            },
+        }
+    }
+    .Some(move at)
+}
+
+/// Removes the folders on the way to `inside` below `folder` that are left empty, deepest first.
+fn prune(folder: host.Folder, inside: str) needs { std.os.Libc } {
+    let at = daemon.files.parent(inside) ?? ""
+    while at != "" {
+        let name = match daemon.files.name(at) { .Some(name) => name, .None => return }
+        let gone: Option<bool> = try removed_in(folder, at, name)
+        if gone != Option.Some(true) { return }
+        at = daemon.files.parent(at) ?? ""
+    }
+}
+
+/// Removes the empty folder `name` at `path` below `folder`, never through a link. Answers whether it was there.
+fn removed_in(folder: host.Folder, path: str, name: str) -> bool needs { std.os.Libc } fails { Refused, std.sys.IoError } {
+    let parent = match move open_parent(folder, path)? { .Some(parent) => move parent, .None => return false }
+    defer host.Folder.close(move parent)
+    parent.remove_folder(name)?
+    true
+}

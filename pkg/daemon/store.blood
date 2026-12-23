@@ -356,6 +356,29 @@ pub fn Store.alias_owners(mut s: Store, info_hash: core.InfoHash) -> Vec<core.To
     owners
 }
 
+/// Keeps what a search found for a week, with the link of a release that has one.
+pub fn Store.record_results(mut s: Store, found: Vec<(core.Release, Option<search.SavedLink>)>, now: i64) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx =>
+        for f in found {
+            let link: bsqlite.OwnedVal = match f.1 { .Some(link) => text(std.json.encode(link)), .None => .Null }
+            put(mut tx, "INSERT OR REPLACE INTO results (id, release, seen_at, link) VALUES (?1, ?2, ?3, ?4)", [text(f.0.id.text()), text(std.json.encode(f.0)), .Int(now), link])?
+        }
+        put(mut tx, "DELETE FROM results WHERE seen_at < ?1", [.Int(now - RESULTS_SECS)])?
+    })? })?
+}
+
+/// What searches found within the last week, the latest first.
+pub fn Store.results(mut s: Store, now: i64) -> Vec<(core.Release, Option<search.SavedLink>)> needs { std.sys.Fs } fails { core.Error } {
+    let out: Vec<(core.Release, Option<search.SavedLink>)> = []
+    for r in rows(s.path, mut s.conn, "SELECT release, link FROM results WHERE seen_at >= ?1 ORDER BY seen_at DESC", [.Int(now - RESULTS_SECS)])? {
+        let release = json_of<core.Release>(r.text(0))
+        let link = json_of<search.SavedLink>(r.text(1))
+        if link.is_none() && !r.is_null(1) { fail corrupt(s.path, "a search result is unreadable") }
+        match release { .Some(release) => out.push((release, link)), .None => fail corrupt(s.path, "a search result is unreadable") }
+    }
+    out
+}
+
 fn alias_keys(h: core.InfoHash) -> Vec<str> {
     let keys: Vec<str> = []
     if h.v1() is .Some(v1) { keys.push(std.enc.hex_str(v1)) }

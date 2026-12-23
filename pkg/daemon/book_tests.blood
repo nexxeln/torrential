@@ -19,7 +19,7 @@ const MIB: u64 = 1_048_576
 fn plain_disk() -> Space { Space { device: 1, total: 100, free: 100 } }
 
 test "a download waiting for its interface shows why, and no stale rate" {
-    provide { std.sys.Clock.Live, std.os.Libc, host.Calls } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
         provide { Disk.Fake(plain_disk()) } {
             let job = job_of(1, 0, .Running, .InEngine(.Downloading))
             job.sample(Stats { down_rate: 6 * MIB, peers: 13 }, 0)
@@ -35,7 +35,7 @@ test "a download waiting for its interface shows why, and no stale rate" {
 }
 
 test "an eta waits until the rate has held for ten seconds" {
-    provide { std.sys.Clock.Live, std.os.Libc, host.Calls } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
         provide { Disk.Fake(plain_disk()) } {
             let job = job_of(1, 0, .Running, .InEngine(.Downloading))
             job.metainfo = a_film([("film.mp4", 600 * MIB)], "film.mp4")
@@ -52,7 +52,7 @@ test "an eta waits until the rate has held for ten seconds" {
 }
 
 test "the path is the file when one file is picked" {
-    provide { std.sys.Clock.Live, std.os.Libc, host.Calls } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
         provide { Disk.Fake(plain_disk()) } {
             let job = job_of(1, 0, .Running, .Absent)
             job.metainfo = a_film([("bbb.mp4", 1), ("bbb.mov", 1)], "Big Buck Bunny")

@@ -11,7 +11,7 @@ fn plan_for(size: u64) -> Plan needs { daemon.Disk } fails { core.Error } { plan
 fn said<T>(r: Result<T, core.Error>) -> core.Error { match r { .Ok(_) => core.Error.internal("it worked"), .Err(e) => e.clone() } }
 
 test "admits what fits above the reserve" {
-    provide { std.sys.Clock.Live, std.os.Libc, host.Calls } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
         provide { daemon.Disk.Fake(ROOM) } {
             let plan = plan_for(17 * GIB)?
             assert plan.selected_size == 18 * GIB
@@ -46,14 +46,14 @@ test "a refusal names a cap from setup and the download it stopped" {
 }
 
 test "links below the download folder are found though the folder itself may be one" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, host.Calls } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, host.Disk } {
         let tmp = std.r#test.TempDir.with_prefix("links")?
         defer tmp.close()?
         links_found(tmp.path())?
     }
 }
 
-fn links_found(tmp: str) needs { std.sys.Fs, std.os.Libc, host.Calls } fails { core.Error, std.sys.IoError } {
+fn links_found(tmp: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, host.Disk } fails { core.Error, std.sys.IoError } {
     let real = "$tmp/disk/Downloads"
     let outside = "$tmp/outside"
     let dir = "$tmp/Downloads"
@@ -61,7 +61,7 @@ fn links_found(tmp: str) needs { std.sys.Fs, std.os.Libc, host.Calls } fails { c
     std.sys.Fs.make_dir_all(outside)?
     std.sys.Fs.symlink(real, dir)?
     let set = (daemon.fake.TorrentFile { info_hash: .V1([8; 20]), name: "set", files: [daemon.fake.File { path: "a.bin", size: 5 }, daemon.fake.File { path: "docs/b.txt", size: 5 }, daemon.fake.File { path: "link", size: 0 }] }).metainfo()?
-    provide { daemon.Disk.Real(false) } {
+    provide { daemon.Disk.Real(false, 0) } {
         let all: Vec<bool> = [true, true, true]
         let last: Vec<bool> = [false, false, true]
         assert links(set, dir, all).is_empty()
@@ -86,7 +86,7 @@ fn links_found(tmp: str) needs { std.sys.Fs, std.os.Libc, host.Calls } fails { c
 }
 
 test "existing regular files are reused but directories conflict" {
-    provide { std.sys.Clock.Live, std.os.Libc, host.Calls } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
         provide { daemon.Disk.Fake(ROOM) } {
             daemon.FakeDisk.file("/dl/set/a.bin", GIB / 2)
             daemon.FakeDisk.file("/dl/set/b.bin", GIB)

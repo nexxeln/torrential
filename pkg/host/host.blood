@@ -7,6 +7,7 @@ pub shareable extern service Calls {
     fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
     fn statfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statfs";
     fn statvfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statvfs";
+    fn realpath(@ptr path: [u8], @ptr mut out: [u8]) -> i64 = "realpath";
 }
 
 /// `path` as C reads it. A path cannot hold a zero byte.
@@ -25,6 +26,20 @@ pub fn uid() -> u32 needs { Calls } { Calls.geteuid() }
 /// Sets the permission bits of the file or folder at `path`.
 pub fn set_mode(path: str, mode: u32) needs { Calls } fails { std.sys.IoError } {
     try { let _ = Calls.chmod(terminated(path)?, mode)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
+}
+
+/// `path` with every link on the way followed, or None when something on it is not there.
+pub fn real_path(path: str) -> Option<str> needs { Calls } {
+    // The longest path the system writes there, on Linux and on macOS.
+    let out: [u8; 4096] = [0; 4096]
+    let name: Option<Vec<u8>> = try terminated(path)
+    match name {
+        .Some(name) => if Calls.realpath(name, mut out) == 0 { return .None },
+        .None => return .None,
+    }
+    let end: u64 = 0
+    while end < 4096 && out[end] != 0 { end += 1 }
+    .Some(std.text.from_utf8_lossy(out[0..end]))
 }
 
 /// The type of the file system `path` is on, when it is one that works over a network, where SQLite's

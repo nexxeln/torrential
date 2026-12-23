@@ -1,0 +1,265 @@
+namespace daemon
+
+bundle Sys = { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, host.Disk }
+
+/// Folders of its own for one test, and the parts of the engine a deletion goes through.
+linear struct Place { root: str, store: Store, reach: Reach }
+
+fn Place.close(move p: Place) needs { std.sys.Fs } {
+    let Place { store, reach, .. } = move p
+    Store.close(move store)
+    Reach.close(move reach)
+}
+
+fn a_tomb(n: u8) -> Tombstone { Tombstone { id: id_of(n), name: .None, path: .None, removed_at: 1 } }
+
+fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    daemon.files.make_folders(daemon.files.parent(path) ?? "/", 0o755)?
+    std.sys.Fs.write(path, b(text))?
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { _ => "(nothing)" } }
+
+fn there(path: str) -> bool needs { std.os.Libc } { let e: Option<Option<host.Entry>> = try host.entry(path); e is .Some(.Some(_)) }
+
+fn there_not(path: str) -> bool needs { std.os.Libc } { !there(path) }
+
+fn names_in(dir: str) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    let all: Option<Vec<Vec<u8>>> = try listed_in(dir)
+    if all is .Some(all) { for n in all { out.push(std.text.from_utf8_lossy(n)) } }
+    out.sort()
+    out
+}
+
+fn listed_in(dir: str) -> Vec<Vec<u8>> needs { std.os.Libc } fails { std.sys.IoError } {
+    let folder = host.Folder.open(dir)?
+    defer host.Folder.close(move folder)
+    folder.names()?
+}
+
+/// Runs `body` in a place of its own, where every folder answers.
+fn in_place(root: str, body: |mut Place| -> () from { body }) needs { Sys, FakeDisk, Disk, std.tasks.Tasks } fails { core.Error, std.sys.IoError } {
+    let asks: std.sync.Channel<Asked> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move asks)
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move answers)
+    scope {
+        let run = fork { looking(asks, answers) }
+        defer run.join_ok()
+        let store = Store.open(Db.connect("$root/state.db")?)?
+        let p = Place { root: root.clone(), store: move store, reach: Reach.new(asks, answers, [root.clone()]) }
+        defer Place.close(move p)
+        body(mut p)
+    }
+}
+
+fn opened_deleter(mut p: Place, plays: str) -> Deleter needs { Sys } fails { core.Error } { Deleter.open("${p.root}/$plays", .At("${p.root}/trash"), mut p.store)? }
+
+fn ran(mut d: Deleter, mut p: Place, used: InUse) -> Vec<Report> needs { Sys } {
+    let none: std.BTreeSet<core.TorrentId> = std.BTreeSet.new()
+    [r.1.clone() for r in d.run(none, .Ok(used.clone()), mut p.store, mut p.reach)]
+}
+
+fn play_folder(mut p: Place) needs { Sys } fails { core.Error, std.sys.IoError } {
+    let d = opened_deleter(mut p, "plays")?
+    defer Deleter.close(move d)
+    let root = p.root.clone()
+    write("$root/outside/films/keep.mp4", "keep")?
+    write("$root/outside/keep.mp4", "keep")?
+    let (folder, made) = d.make_play(id_of(1))?
+    expect(folder == "$root/plays/0101010101010101-0")
+    expect(d.make_play(id_of(1))?.0 == "$root/plays/0101010101010101-1")
+    write("$folder/Film/film.mp4", "film")?
+    std.sys.Fs.symlink("$root/outside/keep.mp4", "$folder/Film/film.srt")?
+    std.sys.Fs.symlink("$root/outside/films", "$folder/Film/extras")?
+    d.remove(mut p.store, a_tomb(1), .Some(.Play { dir: folder.clone(), folder: made, bytes: 4 }), mut p.reach)?
+    expect(d.play_bytes() == 4)
+    expect(ran(mut d, mut p, InUse {}) == [Report { deleted: [folder.clone()] }])
+    expect(there_not(folder))
+    expect(read("$root/outside/keep.mp4") == "keep")
+    expect(read("$root/outside/films/keep.mp4") == "keep")
+    expect(d.play_bytes() == 0 && p.store.deletions()?.is_empty())
+}
+
+test "a play folder goes and a link inside it is removed without touching what it points to" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("deleter")?
+        defer tmp.close()?
+        provide { Disk.Fake(plain_disk()) } { in_place(host.real_path(tmp.path()) ?? "", { mut p => let done: Option<()> = try play_folder(mut p); expect(done.is_some()) })? }
+    }
+}
+
+fn replaced_before_a_start(mut p: Place) needs { Sys } fails { core.Error, std.sys.IoError } {
+    let root = p.root.clone()
+    let first = opened_deleter(mut p, "plays")?
+    let made = try first.make_play(id_of(1))
+    Deleter.close(move first)
+    let (folder, identity) = match move made { .Ok(m) => m, .Err(e) => fail e }
+    write("$folder/film.mp4", "film")?
+    let _ = p.store.remove(a_tomb(1), .Some(Doomed { play: PlayName.new(id_of(1), 0), folder: identity, bytes: 4 }))?
+    std.sys.Fs.rename(folder, "$root/plays/moved")?
+    write("$folder/notes.txt", "the person's own notes")?
+    let d = opened_deleter(mut p, "plays")?
+    defer Deleter.close(move d)
+    expect(ran(mut d, mut p, InUse {}).is_empty())
+    expect(read("$folder/notes.txt") == "the person's own notes")
+    expect(read("$root/plays/moved/film.mp4") == "film")
+    // It is not tried again.
+    expect(p.store.deletions()?.is_empty())
+}
+
+test "a play folder on record that was replaced before a start is left alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("deleter")?
+        defer tmp.close()?
+        provide { Disk.Fake(plain_disk()) } { in_place(host.real_path(tmp.path()) ?? "", { mut p => let done: Option<()> = try replaced_before_a_start(mut p); expect(done.is_some()) })? }
+    }
+}
+
+fn unmeasured(mut p: Place) needs { Sys } fails { core.Error, std.sys.IoError } {
+    if host.uid() == 0 { return }
+    let d = opened_deleter(mut p, "plays")?
+    defer Deleter.close(move d)
+    let (folder, made) = d.make_play(id_of(1))?
+    write("$folder/Film/film.mp4", "film")?
+    write("$folder/film.srt", "subtitles")?
+    host.set_mode("$folder/Film", 0o000)?
+    let took: u64 = 3_221_225_472
+    d.remove(mut p.store, a_tomb(1), .Some(.Play { dir: folder.clone(), folder: made, bytes: took }), mut p.reach)?
+    let _ = ran(mut d, mut p, InUse {})
+    let again = opened_deleter(mut p, "plays")?
+    let restarted = again.play_bytes()
+    Deleter.close(move again)
+    host.set_mode("$folder/Film", 0o755)?
+    expect(d.play_bytes() == took && restarted == took)
+}
+
+test "a play folder left that cannot be measured counts what it took up even after a restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("deleter")?
+        defer tmp.close()?
+        provide { Disk.Fake(plain_disk()) } { in_place(host.real_path(tmp.path()) ?? "", { mut p => let done: Option<()> = try unmeasured(mut p); expect(done.is_some()) })? }
+    }
+}
+
+fn linked_plays(mut p: Place) needs { Sys } fails { core.Error, std.sys.IoError } {
+    let root = p.root.clone()
+    write("$root/disk/plays/0101010101010101-0/film.mp4", "film")?
+    daemon.files.make_folders("$root/data", 0o755)?
+    std.sys.Fs.symlink("$root/disk/plays", "$root/data/plays")?
+    let d = opened_deleter(mut p, "data/plays")?
+    defer Deleter.close(move d)
+    let refused = match (try d.make_play(id_of(2))) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    expect(refused == "no play can start, for torrential cannot use the plays folder $root/data/plays: it is a link, and torrential deletes plays only in a folder of its own")
+    let dir = "$root/data/plays/0101010101010101-0"
+    d.remove(mut p.store, a_tomb(1), .Some(.Play { dir: dir.clone(), folder: host.Identity { device: 1, inode: 1 }, bytes: 4 }), mut p.reach)?
+    expect(ran(mut d, mut p, InUse {}) == [Report { kept: [(dir, "it is not a folder directly in the plays folder")] }])
+    expect(read("$root/disk/plays/0101010101010101-0/film.mp4") == "film")
+}
+
+test "a plays folder that is a link is never used" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("deleter")?
+        defer tmp.close()?
+        provide { Disk.Fake(plain_disk()) } { in_place(host.real_path(tmp.path()) ?? "", { mut p => let done: Option<()> = try linked_plays(mut p); expect(done.is_some()) })? }
+    }
+}
+
+fn chosen_folder(mut p: Place) needs { Sys, Disk } fails { core.Error, std.sys.IoError } {
+    let root = p.root.clone()
+    let dir = "$root/Downloads"
+    let outside = "$root/outside"
+    write("$dir/Set/a.mkv", "a")?
+    write("$dir/Set/docs/b.txt", "b")?
+    write("$dir/Set/shared.nfo", "s")?
+    write("$dir/mine.txt", "mine")?
+    write("$outside/c.srt", "keep")?
+    write("$outside/extras/d.txt", "keep")?
+    std.sys.Fs.symlink("$outside/c.srt", "$dir/Set/c.srt")?
+    std.sys.Fs.symlink("$outside/extras", "$dir/Set/extras")?
+    let used = match in_use("$root/Other", ["$dir/Set/shared.nfo"]) { .Ok(u) => u, .Err(_) => InUse {} }
+    let d = opened_deleter(mut p, "plays")?
+    defer Deleter.close(move d)
+    let all: Vec<str> = ["Set/a.mkv", "Set/docs/b.txt", "Set/c.srt", "Set/extras/d.txt", "Set/shared.nfo", "Set/gone.mkv", "../mine.txt"]
+    d.remove(mut p.store, a_tomb(1), .Some(.Files { dir: dir.clone(), files: all }), mut p.reach)?
+    expect(ran(mut d, mut p, used) == [Report {
+        trashed: [("$dir/Set/a.mkv", Trashed.Moved), ("$dir/Set/docs/b.txt", Trashed.Moved)],
+        kept: [
+            ("$dir/Set/c.srt", "it is not a regular file"),
+            ("$dir/Set/extras/d.txt", "a folder on its path is a link"),
+            ("$dir/Set/shared.nfo", "another download uses it"),
+            ("$dir/../mine.txt", "its path leaves the download's folder"),
+        ],
+    }])
+    expect(read("$root/trash/files/b.txt") == "b")
+    // A folder it left empty goes, and one with something left in it stays.
+    expect(there_not("$dir/Set/docs") && there("$dir/Set"))
+    expect(read("$outside/c.srt") == "keep" && read("$outside/extras/d.txt") == "keep")
+    expect(read("$dir/mine.txt") == "mine" && read("$dir/Set/shared.nfo") == "s")
+}
+
+test "files in a chosen folder go to the trash but links and what another download uses stay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("deleter")?
+        defer tmp.close()?
+        provide { Disk.Fake(plain_disk()) } { in_place(host.real_path(tmp.path()) ?? "", { mut p => let done: Option<()> = try chosen_folder(mut p); expect(done.is_some()) })? }
+    }
+}
+
+fn stopped_answering(mut p: Place) needs { Sys, FakeDisk } fails { core.Error, std.sys.IoError } {
+    let dir = "${p.root}/downloads"
+    write("$dir/Set/a.mkv", "a")?
+    let d = opened_deleter(mut p, "plays")?
+    defer Deleter.close(move d)
+    d.remove(mut p.store, a_tomb(1), .Some(.Files { dir: dir.clone(), files: ["Set/a.mkv"] }), mut p.reach)?
+    FakeDisk.stall(dir)
+    let first = ran(mut d, mut p, InUse {})
+    let still = there("$dir/Set/a.mkv")
+    // Another folder answers while this one does not, but nothing that shares its answer does.
+    let other = p.reach.reached("${p.root}/plays")
+    FakeDisk.let_go(dir)
+    expect(first == [Report { kept: [("$dir/Set/a.mkv", "torrential is waiting for access to $dir")] }])
+    expect(still && !other)
+    let deadline = std.sys.Clock.now() + 5 * SECOND
+    while !p.reach.catch_up(std.sys.Clock.now()) {
+        expect(std.sys.Clock.now() < deadline)
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    // The rm heard already.
+    expect(ran(mut d, mut p, InUse {}).is_empty())
+    expect(there_not("$dir/Set/a.mkv"))
+}
+
+test "files in a folder that stops answering stay until it answers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("deleter")?
+        defer tmp.close()?
+        provide { Disk.Fake(plain_disk()) } { in_place(host.real_path(tmp.path()) ?? "", { mut p => let done: Option<()> = try stopped_answering(mut p); expect(done.is_some()) })? }
+    }
+}
+
+fn saved_in_between(mut p: Place) needs { Sys, FakeDisk } fails { core.Error, std.sys.IoError } {
+    let dir = "${p.root}/downloads"
+    write("$dir/notes.txt", "the download's notes")?
+    let d = opened_deleter(mut p, "plays")?
+    defer Deleter.close(move d)
+    d.remove(mut p.store, a_tomb(1), .Some(.Files { dir: dir.clone(), files: ["notes.txt"] }), mut p.reach)?
+    FakeDisk.save_before_trash("$dir/notes.txt", "the person's own notes")
+    expect(ran(mut d, mut p, InUse {}) == [Report { kept: [("$dir/notes.txt", "it was replaced after you asked to delete it")] }])
+    expect(read("$dir/notes.txt") == "the person's own notes")
+    expect(names_in("${p.root}/trash/files").is_empty() && names_in("${p.root}/trash/info").is_empty())
+}
+
+test "a file saved just before it moves to the trash goes back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("deleter")?
+        defer tmp.close()?
+        provide { Disk.Fake(plain_disk()) } { in_place(host.real_path(tmp.path()) ?? "", { mut p => let done: Option<()> = try saved_in_between(mut p); expect(done.is_some()) })? }
+    }
+}
+
+test "a play folder name is always one part of a path" {
+    assert PlayName.parse("abababababababab-0").is_some()
+    for name in ["abababababababab", "abababababababab-", "ABABABABABABABAB-0", "abab-0", "..", "a/b-0", "notes.txt"] { assert PlayName.parse(name).is_none() }
+}

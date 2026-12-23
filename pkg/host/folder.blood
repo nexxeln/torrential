@@ -84,6 +84,14 @@ pub fn Folder.identity(f: Folder) -> Identity needs { std.os.Libc } fails { std.
     try { identity_of(f.fd.borrow().fstat()?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
 }
 
+/// The user this folder belongs to, and its permission bits.
+pub fn Folder.owner(f: Folder) -> (u32, u32) needs { std.os.Libc } fails { std.sys.IoError } {
+    try {
+        let st = f.fd.borrow().fstat()?
+        (std.sys.stat_uid(st), std.sys.stat_mode(st).to_u32() & 0xFFF)
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+}
+
 /// `name` in this folder, without following a link.
 pub fn Folder.entry(f: Folder, name: [u8]) -> Entry needs { std.os.Libc } fails { std.sys.IoError } {
     try { entry_of(f.fd.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }

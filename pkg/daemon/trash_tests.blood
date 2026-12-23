@@ -1,0 +1,120 @@
+namespace daemon
+
+/// A Downloads folder, and a trash whose `files` already has a `film.mkv`, left there without its note.
+fn left_in_trash(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write("$root/trash/files/film.mkv", "left there")?
+    daemon.files.make_folders("$root/trash/info", 0o755)?
+    daemon.files.make_folders("$root/Downloads", 0o755)?
+}
+
+/// Moves `name` in `dir` to `trash`, as the file `file`.
+fn trashed(trash: Trash, dir: str, name: str, file: host.Identity) -> Result<Trashed, Stays> needs { Sys, Disk } fails { std.sys.IoError } {
+    let folder = host.Folder.open(dir)?
+    defer host.Folder.close(move folder)
+    try trash.put(folder, name, "$dir/$name", file)
+}
+
+fn with_folder(body: |str| -> () from { body } fails E) needs { std.sys.Fs, std.sys.Env, host.Calls } fails { E, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("trash")?
+    defer { let _ = try tmp.close() }
+    body(host.real_path(tmp.path()) ?? "")?
+}
+
+fn without_its_note(root: str) needs { Sys, Disk } fails { std.sys.IoError } {
+    left_in_trash(root)?
+    let film = "$root/Downloads/film.mkv"
+    write(film, "film")?
+    assert trashed(.At("$root/trash"), "$root/Downloads", "film.mkv", host.identity(film)?)? == Result.Ok(Trashed.Moved)
+    assert read("$root/trash/files/film.mkv") == "left there" && read("$root/trash/files/film.2.mkv") == "film"
+    assert names_in("$root/trash/info") == ["film.2.mkv.trashinfo"]
+    assert there_not(film)
+}
+
+test "a file left in the trash without its note is never replaced" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk } { provide { Disk.Fake(plain_disk()) } { with_folder({ root => without_its_note(root)? })? } }
+}
+
+fn no_rename(root: str) needs { Sys, Disk } fails { std.sys.IoError } {
+    left_in_trash(root)?
+    let film = "$root/Downloads/film.mkv"
+    write(film, "the download's film")?
+    let why = trashed(.At("$root/trash"), "$root/Downloads", "film.mkv", host.identity(film)?)?
+    assert why == Result.Err(Stays.For("the disk it is on cannot move it to the Trash in one step that never replaces another file"))
+    assert read(film) == "the download's film"
+    assert names_in("$root/trash/files") == ["film.mkv"] && read("$root/trash/files/film.mkv") == "left there"
+    assert names_in("$root/trash/info").is_empty()
+}
+
+test "a file stays where it is on a disk with no rename that never replaces" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk } { provide { Disk.Fake(plain_disk()) } { FakeDisk.no_safe_move(); with_folder({ root => no_rename(root)? })? } }
+}
+
+fn put_in_place(root: str) needs { Sys, Disk } fails { std.sys.IoError } {
+    left_in_trash(root)?
+    let film = "$root/Downloads/film.mkv"
+    write(film, "the download's film")?
+    let checked = host.identity(film)?
+    // An editor saves by writing a new file and renaming it over the old one.
+    write("$root/Downloads/.film.mkv.tmp", "the person's own film")?
+    std.sys.Fs.rename("$root/Downloads/.film.mkv.tmp", film)?
+    assert trashed(.At("$root/trash"), "$root/Downloads", "film.mkv", checked)? == Result.Err(Stays.For("it was replaced after you asked to delete it"))
+    assert read(film) == "the person's own film"
+    assert names_in("$root/trash/files") == ["film.mkv"] && names_in("$root/trash/info").is_empty()
+}
+
+test "a file put in place of the one checked goes back where it was" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk } { provide { Disk.Fake(plain_disk()) } { with_folder({ root => put_in_place(root)? })? } }
+}
+
+fn says_it_took(root: str) needs { Sys, Disk } fails { std.sys.IoError } {
+    write("$root/Downloads/film.mkv", "the download's film")?
+    let file = host.identity("$root/Downloads/film.mkv")?
+    daemon.files.make_folders("$root/Trash", 0o755)?
+    // The Trash moves the file, as Finder does.
+    std.sys.Fs.rename("$root/Downloads/film.mkv", "$root/Trash/film.mkv")?
+    write("$root/Trash/other.mkv", "the person's own film")?
+    let folder = host.Folder.open("$root/Downloads")?
+    let got = [try in_trash(at, folder, "film.mkv", file) for at in [Option.Some("$root/Trash/film.mkv"), .None, .Some("$root/Locked/film.mkv"), .Some("$root/Trash/other.mkv")]]
+    host.Folder.close(move folder)
+    assert got == [Result.Ok(Trashed.Moved), .Ok(.Unchecked), .Ok(.Unchecked), .Err(Stays.For("it was replaced after you asked to delete it"))]
+    assert read("$root/Downloads/film.mkv") == "the person's own film"
+    assert names_in("$root/Trash") == ["film.mkv"]
+}
+
+test "a file the trash says it took is trashed even where torrential cannot look" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk } { provide { Disk.Fake(plain_disk()) } { with_folder({ root => says_it_took(root)? })? } }
+}
+
+fn two_of_a_name(root: str) needs { Sys, Disk } fails { std.sys.IoError } {
+    let film = "$root/Downloads/a film.mkv"
+    for text in ["first", "second"] {
+        write(film, text)?
+        assert trashed(.At("$root/trash"), "$root/Downloads", "a film.mkv", host.identity(film)?)? == Result.Ok(Trashed.Moved)
+        assert there_not(film)
+    }
+    assert read("$root/trash/files/a film.mkv") == "first" && read("$root/trash/files/a film.2.mkv") == "second"
+    let info = core.text.split(read("$root/trash/info/a film.2.mkv.trashinfo"), "\n")
+    assert info[0] == "[Trash Info]" && info[1] == "Path=$root/Downloads/a%20film.mkv"
+    assert info[2].starts_with("DeletionDate=20") && info[2].len() == "DeletionDate=2026-12-23T12:00:00".len()
+}
+
+test "a file goes to a freedesktop trash under a name no other file there has" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk } { provide { Disk.Fake(plain_disk()) } { with_folder({ root => two_of_a_name(root)? })? } }
+}
+
+fn home_trash(root: str) needs { Sys, Disk } fails { std.sys.IoError } {
+    write("$root/Downloads/disc.iso", "disc")?
+    let took = trashed(.Freedesktop { home: "$root/share/Trash" }, "$root/Downloads", "disc.iso", host.identity("$root/Downloads/disc.iso")?)?
+    assert took == Result.Ok(Trashed.Moved)
+    assert read("$root/share/Trash/files/disc.iso") == "disc"
+}
+
+test "the home trash takes a file on its disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk } { provide { Disk.Fake(plain_disk()) } { with_folder({ root => home_trash(root)? })? } }
+}
+
+test "a name is numbered before its extension" {
+    assert numbered("a.mkv", 1) == "a.mkv" && numbered("a.mkv", 2) == "a.2.mkv" && numbered("notes", 3) == "notes.3"
+    assert numbered(".hidden", 2) == ".hidden.2" && numbered("a.b.c", 2) == "a.b.2.c"
+    assert escaped("/é a/b(1)'~*!.mkv") == "/%C3%A9%20a/b(1)'~*!.mkv"
+}
