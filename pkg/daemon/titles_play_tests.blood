@@ -92,8 +92,12 @@ fn Ctx.here_for(ctx: Ctx, r: Rig, t: daemon.fake.TorrentFile, title: str) -> u64
 
 fn Ctx.all_are(ctx: Ctx, wanted: Vec<str>) -> Vec<core.Job> needs { std.sys.Clock, std.sys.Stdio } { ctx.hub.with { h => h.until_all(wanted) } }
 
-/// Each download's ID and state.
-fn Ctx.stand(ctx: Ctx) -> Vec<str> fails { core.Error } { ["${short(j.id)} ${j.status.name()}" for j in ctx.jobs([])?] }
+/// Each download's ID and state, sorted by ID.
+fn Ctx.stand(ctx: Ctx) -> Vec<str> fails { core.Error } {
+    let all = ["${short(j.id)} ${j.status.name()}" for j in ctx.jobs([])?]
+    all.sort()
+    all
+}
 
 /// What the engine answers the command line's `request`, after any steps.
 fn final_reply(ctx: Ctx, request: core.Request) -> core.Response needs { Served } {

@@ -111,15 +111,9 @@ struct Measured {
     decoders: Option<core.Decoders> = .None
 }
 
-fn number(x: f64) -> str {
-    let text = ""
-    std.text.push_f64_shortest_compact(mut text, x)
-    text
-}
-
 fn Measured.viewer(m: Measured) -> core.Viewer fails { core.Error } {
     if m.width == 0 || m.height == 0 { fail usage("a ${m.width}x${m.height} screen has no pixels") }
-    if !(std.f64.is_finite(m.scale) && m.scale > 0.0) { fail usage("scale ${number(m.scale)} is not a number of device pixels to a CSS pixel") }
+    if !(std.f64.is_finite(m.scale) && m.scale > 0.0) { fail usage("scale ${daemon.media.decimal(m.scale)} is not a number of device pixels to a CSS pixel") }
     core.Viewer { decoders: m.decoders, ..core.Viewer.measured(m.width, m.height, m.scale, m.playback) }
 }
 
@@ -287,10 +281,10 @@ fn forget(ctx: daemon.Ctx, asked: Forget) -> str needs { std.sys.Fs } fails { co
 /// Fails with `usage` unless a video can stop at `position` and run for `duration`: both are finite, neither is negative or over
 /// 1,000 hours, and the position is not past the duration.
 fn check_times(position: f64, duration: Option<f64>) fails { core.Error } {
-    if !(position >= 0.0 && position <= LONGEST) { fail usage("position ${number(position)} is not a time in a video") }
+    if !(position >= 0.0 && position <= LONGEST) { fail usage("position ${daemon.media.decimal(position)} is not a time in a video") }
     let length = duration ?? return
-    if !(length > 0.0 && length <= LONGEST) { fail usage("duration ${number(length)} is not the length of a video") }
-    if position > length { fail usage("position ${number(position)} is past the end of a video ${number(length)} seconds long") }
+    if !(length > 0.0 && length <= LONGEST) { fail usage("duration ${daemon.media.decimal(length)} is not the length of a video") }
+    if position > length { fail usage("position ${daemon.media.decimal(position)} is past the end of a video ${daemon.media.decimal(length)} seconds long") }
 }
 
 @derive(std.Json)
