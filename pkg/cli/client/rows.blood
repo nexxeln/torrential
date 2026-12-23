@@ -2,7 +2,7 @@
 namespace cli.client
 
 /// The short ID of each of `ids`, long enough to tell them apart.
-pub fn short_ids(ids: Vec<core.TorrentId>) -> Vec<str> { [core.shortest_unique_prefix(id, ids, core.SHORT_ID) for id in ids] }
+pub fn short_ids(ids: Vec<core.TorrentId>) -> Vec<str> { core.shortest_unique_prefixes(ids, core.SHORT_ID) }
 
 /// The short ID of each search result. Torrents and locators are told apart by the `u`, so each kind is short among
 /// its own.
@@ -10,10 +10,16 @@ pub fn release_ids(releases: Vec<core.Release>) -> Vec<str> {
     let torrents: Vec<core.TorrentId> = []
     let locators: Vec<core.TorrentId> = []
     for r in releases { match r.id { .Torrent(id) => torrents.push(id), .Locator(bytes) => locators.push(core.TorrentId { bytes }) } }
-    [match r.id {
-        .Torrent(id) => core.shortest_unique_prefix(id, torrents, core.SHORT_ID),
-        .Locator(bytes) => "u${core.shortest_unique_prefix(core.TorrentId { bytes }, locators, core.SHORT_ID)}",
-    } for r in releases]
+    let (of_torrents, of_locators) = (short_ids(torrents), short_ids(locators))
+    let (torrent, locator) = (0u64, 0u64)
+    let out: Vec<str> = []
+    for r in releases {
+        match r.id {
+            .Torrent(_) => { out.push(of_torrents[torrent].clone()); torrent += 1 }
+            .Locator(_) => { out.push("u${of_locators[locator]}"); locator += 1 }
+        }
+    }
+    out
 }
 
 pub fn short_ref(id: str) -> str {

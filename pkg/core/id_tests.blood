@@ -21,6 +21,26 @@ test "v2 IDs truncate to twenty bytes" {
     assert InfoHash.Hybrid { v1, v2 }.id().hex() == std.text.repeat("01", 20)
 }
 
+test "the short IDs of many are those each has among the others" {
+    let ids: Vec<TorrentId> = []
+    let state: u64 = 7
+    for i in 0..300u64 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let id = id_of(ARCH)
+        // Few values in the first bytes, so that many begin alike, and some are the same.
+        for at in 0..4u64 { id.bytes[at] = (state >> (at * 9 + 20) & 0x11).to_u8() }
+        id.bytes[19] = (state >> 60).to_u8()
+        ids.push(id)
+        if i % 50 == 0 { ids.push(id) }
+    }
+    for min in [1u64, 6, 64] {
+        let short = shortest_unique_prefixes(ids, min)
+        assert short.len() == ids.len()
+        for i in 0..ids.len() { assert short[i] == shortest_unique_prefix(ids[i], ids, min) }
+    }
+    assert shortest_unique_prefixes([], 6).is_empty()
+}
+
 test "the shortest unique prefix grows past collisions" {
     let a = id_of("9b5212${std.text.repeat("0", 34)}")
     let b = id_of("9b5212f${std.text.repeat("0", 33)}")

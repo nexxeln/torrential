@@ -34,8 +34,9 @@ pub fn prefix(prefix: core.HexPrefix, jobs: Vec<(core.TorrentId, Option<str>)>, 
     }
     if found.len() == 1 { return found[0].named.clone() }
     let ids: Vec<core.TorrentId> = [torrent_id(f.id) for f in found]
+    let short = core.shortest_unique_prefixes(ids, 6)
     let candidates: Vec<core.Candidate> = [core.Candidate {
-        id: "${if found[i].id is .Locator(_) { "u" } else { "" }}${core.shortest_unique_prefix(ids[i], ids, 6)}",
+        id: "${if found[i].id is .Locator(_) { "u" } else { "" }}${short[i]}",
         name: found[i].name.clone(),
         kind: found[i].kind,
     } for i in 0..found.len()]

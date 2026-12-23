@@ -4,7 +4,10 @@ namespace cli.client
 pub fn changes_doc(action: core.JobAction, changes: Vec<core.Change>) -> cli.output.Doc {
     let full: Vec<core.TorrentId> = []
     for c in changes { if core.TorrentId.of_hex(c.id) is .Some(id) { full.push(id) } }
-    let ids = [match core.TorrentId.of_hex(c.id) { .Some(id) => core.shortest_unique_prefix(id, full, core.SHORT_ID), .None => short_ref(c.id) } for c in changes]
+    let short = short_ids(full)
+    let ids: Vec<str> = []
+    let at: u64 = 0
+    for c in changes { if core.TorrentId.of_hex(c.id).is_some() { ids.push(short[at].clone()); at += 1 } else { ids.push(short_ref(c.id)) } }
     let removing = action == .Remove
     let rows: Vec<Vec<cli.output.Cell>> = []
     let follow: Vec<str> = []

@@ -204,17 +204,35 @@ pub const SHORT_ID: u64 = 6
 
 /// The shortest prefix of `id`, at least `min` characters, that no ID in `others` shares.
 pub fn shortest_unique_prefix(id: TorrentId, others: [TorrentId], min: u64) -> str {
-    let hex = id.hex()
     let shared: u64 = 0
-    for other in others {
-        if other == id { continue }
-        let theirs = other.hex()
-        let n: u64 = 0
-        while n < 40 && std.text.byte(hex, n) == std.text.byte(theirs, n) { n += 1 }
-        if n > shared { shared = n }
+    for other in others { if other != id { shared = std.num.max<u64>(shared, shared_digits(id, other)) } }
+    prefix_past(id, shared, min)
+}
+
+/// The shortest prefix of each of `ids`, at least `min` characters, that no other of them shares.
+pub fn shortest_unique_prefixes(ids: [TorrentId], min: u64) -> Vec<str> {
+    let order: Vec<u64> = [i for i in 0..ids.len]
+    order.sort_by { a, b => ids[a].cmp(ids[b]) }
+    let shared: Vec<u64> = [0 for _ in 0..ids.len]
+    // In order, the IDs that share the most with one are the nearest before and after it that differ.
+    let first: u64 = 0
+    let before: u64 = 0
+    for next in 1..order.len() + 1 {
+        if next < order.len() && ids[order[next]] == ids[order[first]] { continue }
+        let after = if next < order.len() { shared_digits(ids[order[first]], ids[order[next]]) } else { 0 }
+        for i in first..next { shared[order[i]] = std.num.max<u64>(before, after) }
+        first = next
+        before = after
     }
-    let len = std.num.min<u64>(std.num.max<u64>(shared + 1, min), 40)
-    hex[0..len].clone()
+    [prefix_past(ids[i], shared[i], min) for i in 0..ids.len]
+}
+
+fn prefix_past(id: TorrentId, shared: u64, min: u64) -> str { id.hex()[0..std.num.min<u64>(std.num.max<u64>(shared + 1, min), 40)].clone() }
+
+/// How many hex digits `a` and `b` begin with alike.
+fn shared_digits(a: TorrentId, b: TorrentId) -> u64 {
+    for i in 0..20u64 { if a.bytes[i] != b.bytes[i] { return if a.bytes[i] >> 4 == b.bytes[i] >> 4 { i * 2 + 1 } else { i * 2 } } }
+    40
 }
 
 pub fn invalid_ref(input: str, why: str) -> Error {
