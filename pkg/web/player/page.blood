@@ -48,7 +48,6 @@ struct Coming {
     begun: Option<Started> = .None
     /// What the engine first said of the file, while it fetches the ffmpeg that converts it.
     media: Option<web.api.MediaInfo> = .None
-    hears: Vec<str> = []
     fetched: bool = false
 }
 
@@ -75,10 +74,12 @@ struct Prime {
     reader: web.js.Val = web.js.UNDEFINED
     timer: Option<Timer> = .None
     media: Option<web.api.MediaInfo> = .None
+    /// The audio stream it is asked with.
+    audio: Option<u32> = .None
 }
 
 @derive(Copy, Eq)
-pub enum Primed { Answered, Refused(u64), Chunk, Broke, Slow }
+pub enum Primed { Answered, Chunk, Broke, Slow }
 
 pub enum PlayerMsg {
     Began { turn: u32 },
@@ -190,7 +191,7 @@ fn App.errand_start(mut a: App, errand: Errand) -> u32 needs { Page } {
     let i = errand.at()
     a.stop(a.player.coming[i].request)
     let turn = a.player.coming[i].turn + 1
-    a.player.coming[i] = Coming { turn, hears: a.hears() }
+    a.player.coming[i] = Coming { turn }
     turn
 }
 
@@ -227,6 +228,12 @@ fn App.hears(a: App) -> Vec<str> {
     out
 }
 
+/// The languages to hear in what an errand brings. One the person chooses while it is on its way counts.
+fn App.errand_hears(a: App, errand: Errand) -> Vec<str> {
+    if errand != Errand.Open { return a.hears() }
+    match a.player.coming[errand.at()].begun { .Some(s) => s.hears.clone(), .None => [] }
+}
+
 /// Reads the video that started.
 fn App.errand_read(mut a: App, errand: Errand) needs { Page } {
     let i = errand.at()
@@ -253,7 +260,6 @@ fn App.errand_ended(mut a: App, errand: Errand, move ended: Ended) needs { Page 
             if errand == Errand.Open {
                 a.player.begun = .Some(started.clone())
                 a.player.phase = .Reading
-                a.player.coming[i].hears = started.hears.clone()
             }
             a.player.coming[i].begun = .Some(started)
             a.errand_read(errand)
@@ -305,7 +311,7 @@ fn App.errand_heard_media(mut a: App, errand: Errand, reply: web.api.Reply) need
     let i = errand.at()
     match (try reply.read<web.api.MediaInfo>()) {
         .Ok(media) => {
-            let wanted = web.audio.spoken(media.audio, a.player.coming[i].hears)
+            let wanted = web.audio.spoken(media.audio, a.errand_hears(errand))
             if a.player.coming[i].media.is_none() && media.ffmpeg == web.api.Readiness.Fetch && web.plan.of(media, wanted, true) is .NoFfmpeg {
                 a.player.coming[i].media = .Some(media)
                 let ask = web.net.Ask { path: "/api/ffmpeg", body: "{}", want: .Lines, scope: a.scope }
@@ -361,7 +367,8 @@ fn App.errand_ready(mut a: App, errand: Errand, media: web.api.MediaInfo) needs 
             a.player_tell(.Playing)
         }
         .Switch => {
-            let plan = web.plan.of(media, web.plan.starting_audio(media, a.player.coming[errand.at()].hears), true)
+            let audio = web.plan.starting_audio(media, a.hears())
+            let plan = web.plan.of(media, audio, true)
             if plan.is_blocked() {
                 a.player_turn(.Failed(web.api.Error {
                     code: "media_error_4",
@@ -369,7 +376,7 @@ fn App.errand_ready(mut a: App, errand: Errand, media: web.api.MediaInfo) needs 
                 }))
                 return
             }
-            a.player.prime = Prime { media: .Some(media.clone()), timer: a.after(WITHIN_MS, .Player(.Prime { turn: a.player.coming[2].turn, step: .Slow })) }
+            a.player.prime = Prime { media: .Some(media.clone()), audio, timer: a.after(WITHIN_MS, .Player(.Prime { turn: a.player.coming[2].turn, step: .Slow })) }
             a.prime_ask()
         }
     }
@@ -422,7 +429,7 @@ fn App.prime_ask(mut a: App) needs { Page } {
     let abort = web.js.GLOBAL.get("AbortController").make([]).keep()
     a.player.prime.abort = abort
     let options = web.js.object([("signal", abort.get("signal"))])
-    let audio = web.plan.starting_audio(media, a.player.coming[2].hears)
+    let audio = a.player.prime.audio
     let file = started.play.video
     let url = file.url
     if web.plan.of(media, audio, true) is .Remux { convert, .. } {
@@ -468,10 +475,9 @@ fn App.prime_heard(mut a: App, step: Primed, ev: web.js.Val) needs { Page } {
                 a.prime_waits(a.player.prime.reader.call("read", []), .Chunk)
             } else {
                 leave_if_unpaired(status)
-                a.prime_waits(ev.call("text", []), .Refused(status))
+                a.player_turn(.Failed(web.api.unreachable()))
             }
         }
-        .Refused(status) => a.player_turn(.Failed(web.api.error_of(status, ev.to_text()))),
         .Chunk => {
             if !ev.get("done").truthy() {
                 a.player.prime.got += ev.get("value").get("length").number()
@@ -520,7 +526,7 @@ fn App.player_tell(mut a: App, event: web.recovery.Event) needs { Page } {
 pub fn App.player_turn(mut a: App, event: web.switching.Event) needs { Page } {
     let was = a.player.switching.clone()
     let next = web.switching.change(was, event)
-    if next == was && !(event is .Choose { .. }) { return }
+    if next == was { return }
     a.quiet = false
     a.player.switching = next.clone()
     if was is .Finding { .. } { a.errand_stop(.Switch) }

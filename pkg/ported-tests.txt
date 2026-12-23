@@ -210,4 +210,4 @@ web/src/lib/format.test.ts::sizes, ages, percents and clocks read as the shared 
 web/src/lib/release.test.ts::is nothing for a download without a video = pkg/web/release_tests.blood::savedVideo is nothing for a download without a video
 web/src/lib/release.test.ts::is served at the file route under its own name = pkg/web/release_tests.blood::savedVideo is served at the file route under its own name
 web/src/lib/release.test.ts::is the largest video the download kept, not a sample or a skipped file = pkg/web/release_tests.blood::savedVideo is the largest video the download kept, not a sample or a skipped file
-web/src/player/keys.test.ts::Back on an LG remote leaves the starting player once and keeps the TV browser from going back as well = pkg/web/player/keys.blood::Back on an LG remote leaves the starting player once
+web/src/player/keys.test.ts::Back on an LG remote leaves the starting player once and keeps the TV browser from going back as well = pkg/web/player/keys_tests.blood::Back on an LG remote leaves the starting player once and keeps the TV browser from going back as well

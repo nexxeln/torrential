@@ -363,6 +363,9 @@ fn App.source_go(mut a: App) needs { Page } {
 }
 
 fn broke(error: web.js.Val) -> web.api.Error needs { Page } {
+    // What the browser itself refuses, such as data it cannot read, it says in its own words.
+    let (code, message) = (error.get("code"), error.get("message"))
+    if code != web.js.UNDEFINED && message != web.js.UNDEFINED { return web.api.Error { code: code.to_text(), message: message.to_text() } }
     web.api.Error { code: web.api.STREAM_FAILED, message: "The video stream from the engine stopped.", hint: .Some(error.to_text()) }
 }
 
@@ -418,6 +421,10 @@ fn App.source_heard(mut a: App, m: SourceMsg, ev: web.js.Val) needs { Page } {
             a.remux.failed = false
             a.remux.short_at = .None
             a.remux.shortfall = .None
+            if a.stage.failure.is_some() {
+                a.stage.failure = .None
+                a.quiet = false
+            }
             a.source_load(playhead(video), true)
         },
         .Short => if a.remux.shortfall is .Some(error) { if video.get("readyState").number() < 3.0 { a.source_fail(error) } },

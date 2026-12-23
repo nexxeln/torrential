@@ -167,15 +167,3 @@ pub fn command(p: Press) -> Option<Command> needs { web.Browser } {
     if p.code.len() == 4 && p.code.starts_with("Key") && placed >= 'A' && placed <= 'Z' && one { return letter(placed + 32, p.shift) }
     named(p.key, p.shift)
 }
-
-test "Back on an LG remote leaves the starting player once" {
-    provide { web.Browser.Fixed } { assert command(Press { key: "Unidentified", key_code: 461 }) == .Some(.Leave) }
-}
-
-test "Escape leaves the starting player the same way" {
-    provide { web.Browser.Fixed } { assert command(Press { key: "Escape" }) == .Some(.Leave) }
-}
-
-test "Escape with Command held is left to the browser" {
-    provide { web.Browser.Fixed } { assert command(Press { key: "Escape", held: true }) == .None }
-}

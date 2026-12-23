@@ -427,6 +427,7 @@ pub fn App.stage_settle(mut a: App) needs { Page } {
     }
     a.stage_subtitles()
     a.pieces_settle()
+    a.thumb_settle()
     a.session_settle()
     let playing = !a.stage.seen.paused && !a.stage.seen.ended
     if playing != a.stage.awaked {

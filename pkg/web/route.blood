@@ -68,7 +68,11 @@ pub fn parse(path: str, search: str) -> Route {
         "play" => if n == 2 && is_video(parts[1]) { return .Play { video: parts[1].clone(), source: get.first("source") } },
         "torrents" => if n == 1 { return .Torrents { query: get.first("q") ?? "", everything: get.first("all").is_some() } },
         "watch" => if n == 2 {
-            let file: Option<u32> = match get.first("file") { .Some(f) => .Some(core.text.parse_u32(web.text.trim(f)) ?? 0), .None => .None }
+            // Without a number the engine chooses. An empty one reads as 0, as in JavaScript.
+            let file: Option<u32> = match get.first("file") {
+                .Some(f) => if web.text.trim(f).is_empty() { .Some(0) } else { core.text.parse_u32(web.text.trim(f)) },
+                .None => .None,
+            }
             return .Watch { target: parts[1].clone(), file }
         },
         "downloads" => if n == 1 { return .Downloads },
@@ -150,6 +154,8 @@ test "addresses name their pages" {
     assert parse("/play/night", "") == Route.Missing
     assert parse("/torrents", "?q=sintel&all=1") == Route.Torrents { query: "sintel", everything: true }
     assert parse("/watch/magnet%3A%3Fxt=1", "?file=4") == Route.Watch { target: "magnet:?xt=1", file: .Some(4) }
+    assert parse("/watch/ab", "?file=abc") == Route.Watch { target: "ab", file: .None }
+    assert parse("/watch/ab", "?file=") == Route.Watch { target: "ab", file: .Some(0) }
     assert parse("/watch/%zz", "") == Route.Watch { target: "%zz", file: .None }
     assert parse("/downloads/", "") == Route.Downloads
     assert parse("/devices/x", "") == Route.Missing

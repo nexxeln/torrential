@@ -25,8 +25,6 @@ pub fn unreachable() -> Error {
     }
 }
 
-pub fn of_core(e: core.Error) -> Error { Error { code: e.code.word(), message: e.message.clone(), hint: e.hint.clone() } }
-
 struct Failure { error: Error }
 impl web.wire.Wire for Failure { fn of(v: std.json.Value) -> Failure fails { std.json.Bad } { Failure { error: web.wire.need(v, "error")? } } }
 
