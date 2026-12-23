@@ -51,8 +51,8 @@ test "units write sizes as the shared vectors say" {
 
 test "units write ages as the shared vectors say" {
     let cases: Vec<(u64, str)> = [
-        (0, "now"), (59, "now"), (60, "1m"), (119, "1m"), (3599, "59m"), (3600, "1h"), (86399, "23h"), (86400, "1d"),
-        (5097600, "59d"), (5184000, "60d"), (31449600, "364d"), (31536000, "1y"), (94608000, "3y"),
+        (0, "now"), (30, "now"), (59, "now"), (60, "1m"), (119, "1m"), (3599, "59m"), (3600, "1h"), (7199, "1h"), (86399, "23h"), (86400, "1d"), (172800, "2d"),
+        (5097600, "59d"), (5184000, "60d"), (31449600, "364d"), (31536000, "1y"), (63072000, "2y"), (94608000, "3y"),
     ]
     for c in cases { assert core.units.age(c.0) == c.1 }
     assert core.units.ago(59) == "just now"
@@ -96,6 +96,13 @@ test "units format durations compactly" {
     assert core.units.duration(273600) == "3d4h"
     assert core.units.clock(5772) == "1:36:12"
     assert core.units.clock(245) == "4:05"
+}
+
+test "units write clocks as the shared vectors say" {
+    let cases: Vec<(u64, str)> = [
+        (0, "0:00"), (7, "0:07"), (247, "4:07"), (3599, "59:59"), (3600, "1:00:00"), (3847, "1:04:07"), (36000, "10:00:00"),
+    ]
+    for c in cases { assert core.units.clock(c.0) == c.1 }
 }
 
 test "units write a time in UTC" {

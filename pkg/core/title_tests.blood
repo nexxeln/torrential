@@ -71,7 +71,10 @@ test "a span reads and writes its text" {
     let json = std.json.encode(all)
     assert json == "[\"film\",\"s3e5\",\"s3\",\"s1-5\",\"complete\"]"
     assert std.json.decode<Vec<Span>>(json)? == all
-    for bad in ["", "s", "e5", "s3e", "s1-", "3", "season 3", "s+3"] { assert Span.of_text(bad).is_none() }
+    for bad in ["", "s", "e5", "s3e", "s1-", "3", "season 3", "s+3"] {
+        assert Span.of_text(bad).is_none()
+        match (try Span.parse(bad)) { .Ok(_) => assert false, .Err(e) => assert e.code == ErrorCode.Usage }
+    }
 }
 
 test "a pack keeps its season, and a file with several episodes reads as each" {

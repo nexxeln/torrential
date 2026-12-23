@@ -137,8 +137,8 @@ test "a raw search result writes no span or wanted title, and a title's sources 
     let rest = "\"total\":1,\"hidden_adult\":0,\"sources\":[],\"elapsed_ms\":0}"
     assert both_ways(raw, "{\"query\":$query},\"releases\":[$release}],$rest")?
     raw.releases[0].span = .Some(.Film)
-    raw.query.wanted = .Some(Wanted { name: "Night", year: .Some(1968), episode: .None, namesakes: .Leading, season_episodes: .None })
-    let wanted = "{\"name\":\"Night\",\"year\":1968,\"episode\":null,\"namesakes\":\"leading\",\"runtime_s\":null,\"season_episodes\":null,\"countries\":[]}"
+    raw.query.wanted = .Some(Wanted { name: "Night of the Living Dead", year: .Some(1968), episode: .None, namesakes: .Leading, season_episodes: .None })
+    let wanted = "{\"name\":\"Night of the Living Dead\",\"year\":1968,\"episode\":null,\"namesakes\":\"leading\",\"runtime_s\":null,\"season_episodes\":null,\"countries\":[]}"
     assert both_ways(raw, "{\"query\":$query,\"wanted\":$wanted},\"releases\":[$release,\"span\":\"film\"}],$rest")?
 }
 
@@ -172,6 +172,16 @@ test "each step of a play writes the JSON the web app reads" {
     for s in steps { assert both_ways(s.0, s.1)? }
     let checks: Vec<Check> = [.FileList, .Start, .FirstBytes]
     assert std.json.encode(checks) == "[\"file_list\",\"start\",\"first_bytes\"]"
+    let skips: Vec<(Skip, str)> = [
+        (.NoFileList { waited_s: 20 }, "{\"reason\":\"no_file_list\",\"waited_s\":20,\"text\":\"no peer sent its file list in 20s\"}"),
+        (.NoVideo, "{\"reason\":\"no_video\",\"text\":\"none of its files is the video\"}"),
+        (.Unplayable { container: "avi" }, "{\"reason\":\"unplayable\",\"container\":\"avi\",\"text\":\"its .avi file needs ffmpeg, which is not installed\"}"),
+        (.TooLarge { error: Error.new(.DiskFull, "not enough space") }, "{\"reason\":\"too_large\",\"error\":{\"code\":\"disk_full\",\"message\":\"not enough space\"},\"text\":\"not enough space\"}"),
+        (.NoData { waited_s: 30 }, "{\"reason\":\"no_data\",\"waited_s\":30,\"text\":\"no data arrived in 30s\"}"),
+        (.Stalled, "{\"reason\":\"stalled\",\"text\":\"it stalled\"}"),
+        (.Failed { error: Error.new(.StorageError, "cannot write") }, "{\"reason\":\"failed\",\"error\":{\"code\":\"storage_error\",\"message\":\"cannot write\"},\"text\":\"cannot write\"}"),
+    ]
+    for s in skips { assert both_ways(s.0, s.1)? }
 }
 
 test "the containers a TV plays read and write as their names" {

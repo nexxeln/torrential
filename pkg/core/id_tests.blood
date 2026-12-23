@@ -49,7 +49,10 @@ test "error codes write as their documented names" {
     assert words[0] == "usage"
     assert words[12] == "sandbox_network_blocked"
     assert words[26] == "internal"
-    for c in ERROR_CODES { assert core.codec.of_word<ErrorCode>(c.word()) == Option.Some(c) }
+    for c in ERROR_CODES {
+        assert core.codec.of_word<ErrorCode>(c.word()) == Option.Some(c)
+        assert std.json.encode(c) == "\"${c.word()}\""
+    }
 }
 
 test "errors write with optional parts left out" {

@@ -69,7 +69,9 @@ test "a profile describes what ranking used and what overrode it" {
     assert set.overrides() == Option.Some("screen tv-4k, max_size 8GB")
     assert set.describe_arch() == "this Mac: arm64"
     assert Profile { detected: .Some(server()) }.describe() == "this computer: no screen, x86_64"
+    assert Profile { detected: .Some(server()) }.overrides().is_none()
     assert Profile {}.describe() == "this machine, not detected yet"
+    assert Profile {}.overrides().is_none()
 }
 
 test "a profile's JSON carries each value with its source and reads back" {
