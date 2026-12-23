@@ -18,7 +18,7 @@ test "a process is alive until it is asked to stop and gone" {
 }
 
 test "this process hears that it is asked to stop" {
-    provide { std.sys.SystemProcess, std.sys.Signals.Live } {
+    provide { std.sys.SystemProcess, std.sys.Signals.Live, host.Calls } {
         let watcher = watch()?
         defer std.sys.Signals.close(move watcher)?
         interrupt(std.sys.Process.pid())

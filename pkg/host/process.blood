@@ -25,6 +25,12 @@ pub fn send_interrupt(pid: u32) -> bool needs { Calls } {
     false
 }
 
+/// Has this process hear Ctrl-C on Windows. One that was started to ignore it, as a process in a group of its own is, does so
+/// until it says otherwise.
+pub fn hear_interrupts() needs { Calls } {
+    if std.os.target() is .Windows { let _ = Calls.SetConsoleCtrlHandler(0, 0) }
+}
+
 /// The person's download folder as Windows keeps it, which they can move.
 pub fn downloads_folder() -> Option<str> needs { Calls } {
     let out: Vec<u16> = Vec.filled(1024, 0)

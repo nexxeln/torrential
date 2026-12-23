@@ -31,7 +31,8 @@ pub fn interrupt(pid: u32) needs { std.sys.Process } {
 ///
 /// On Windows it is Ctrl-C or Ctrl-Break on its console, its console closing, or the person logging off or the system
 /// shutting down.
-pub fn watch() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+pub fn watch() -> std.sys.SignalWatcher needs { host.Calls, std.sys.Signals } fails { std.sys.IoError } {
+    host.hear_interrupts()
     std.sys.Signals.open(if std.os.target() is .Windows { [.Term, .Int, .Hup, .Quit] } else { [.Term, .Int] })?
 }
 
@@ -41,9 +42,11 @@ pub fn asked_to_stop(watcher: std.sys.SignalWatcher) needs { std.sys.Signals } f
     while std.sys.Signals.wait(watcher, .None)? is .None {}
 }
 
-/// Waits until this process is asked to stop through its console on Windows. Answers false when the task ends first.
-pub fn asked_on_console() -> bool needs { std.sys.Signals } {
+/// Waits until this process is asked to stop through its console on Windows. Answers false when the task ends first. It says in
+/// `listening` once it hears, and what was asked before then only an earlier watcher knows.
+pub fn asked_on_console(listening: std.sync.Channel<()>) -> bool needs { host.Calls, std.sys.Signals } {
     let opened: Option<std.sys.SignalWatcher> = try watch()
+    let _ = listening.try_send(())
     match move opened {
         .Some(watcher) => {
             defer std.sys.Signals.close(move watcher) catch { _ => {} }

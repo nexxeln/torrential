@@ -41,13 +41,16 @@ fn fail_start(paths: Option<Paths>, error: core.Error) -> u8 needs { std.sys.Clo
 
 fn serve_home(env: Env, paths: Paths, service: bool, http_port: Option<u16>, server: bool) -> u8 needs { Running } fails { Startup } {
     let settings = try { load(env, paths, server)? } catch { e => fail Startup.Failed(e) }
+    // Before any task starts, or the signal would end the process instead, and before the lock tells anyone whom to ask to stop.
+    let signals = match move (try daemon.process.watch()) { .Ok(w) => move w, .Err(e) => fail Startup.Failed(core.Error.internal("cannot watch for signals: ${daemon.files.why(e)}")) }
+    defer std.sys.Signals.close(move signals) catch { _ => {} }
     let lock: Result<Option<std.os.Fd>, core.Error> = try own_home(paths.lock())
     let held: std.os.Fd = match move lock {
         .Ok(.Some(fd)) => fd,
         .Ok(.None) => fail Startup.AlreadyRunning("another engine owns ${paths.state}"),
         .Err(e) => fail Startup.Failed(e),
     }
-    let code: Result<u8, core.Error> = try serve_owned(env, paths, settings, service, http_port, held.borrow().raw_fd())
+    let code: Result<u8, core.Error> = try serve_owned(env, paths, settings, service, http_port, held.borrow().raw_fd(), signals)
     std.sys.Fs.close_quiet(move held)
     match code { .Ok(code) => code, .Err(e) => fail Startup.Failed(e) }
 }
@@ -129,7 +132,7 @@ fn Plan.close(move p: Plan) {
 }
 
 /// Runs the engine of the home it owns, and answers the exit status.
-fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: bool, http_port: Option<u16>, lock: i32) -> u8 needs { Running } fails { core.Error } {
+fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: bool, http_port: Option<u16>, lock: i32, signals: std.sys.SignalWatcher) -> u8 needs { Running } fails { core.Error } {
     persist("remove ${paths.startup_error()}", try daemon.files.remove(paths.startup_error()))
     if std.os.target() is .Windows { if (try env.installed()) is .Ok(exe) { daemon.update.release.remove_set_aside(exe) } }
     prepare_runtime(paths.runtime)?
@@ -139,9 +142,6 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
         .Err(e) => daemon.log.say("cannot add a login service: ${e.message}"),
     }
     let made_up = env.fake_engine()
-    // Before any task starts, or the signal would end the process instead.
-    let signals = match (try daemon.process.watch()) { .Ok(w) => w, .Err(e) => fail core.Error.internal("cannot watch for signals: ${daemon.files.why(e)}") }
-    defer std.sys.Signals.close(move signals) catch { _ => {} }
     let fresh = !(std.sys.Fs.exists(paths.database()) ?? false)
     let (db, read) = if made_up { provide { MadeUp } { open_state(paths.database())? } } else { open_state(paths.database())? }
     let downloads = settings.downloads_dir(paths)
@@ -367,6 +367,8 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
     let opened: std.sync.Channel<Option<core.Error>> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move opened)
     let told = std.sys.Signals.poll_fd(signals)
+    let listening: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move listening)
     let following = std.sync.Atomic.new<bool>(true)
     let code: u8 = 0
     scope {
@@ -386,13 +388,14 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
         let web = fork { serve_first(ctx, doors) }
         let naming = fork { ctx.devices.learn_names() }
         defer naming.cancel()
-        let minding = fork { mind(ctx, plan.env, told) }
+        let minding = fork { mind(ctx, plan.env, told, listening) }
         defer minding.cancel()
         let updating = fork {
             let _ = daemon.switch.follow_updates(plan.env, plan.paths, ctx.news, plan.service)
             following.store(false, .Release)
         }
         announce(plan, ctx)
+        if std.os.target() is .Windows { stop_if_asked_early(ctx, signals, listening) }
         let ended = owner.join_ok()
         // Before the port stops answering, so a stop that finds it refusing waits for the next engine.
         if ended == .Restart && plan.service { daemon.service.leave_switching(plan.paths, daemon.log.now()) }
@@ -418,6 +421,13 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
     }
     let _ = std.sync.Atomic.into_inner(move following)
     code
+}
+
+/// Stops the engine if its console asked it to before the task that listens on Windows did.
+fn stop_if_asked_early(ctx: Ctx, signals: std.sys.SignalWatcher, listening: std.sync.Channel<()>) needs { std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    let _: Option<()> = try listening.recv()
+    let early: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(signals)
+    if (early ?? .None).is_some() { stop_on_signal(ctx) }
 }
 
 fn announce(plan: Plan, ctx: Ctx) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
