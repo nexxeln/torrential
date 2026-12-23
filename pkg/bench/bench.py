@@ -221,7 +221,10 @@ class Engine:
         return body, took
 
     def jobs(self):
-        return json.loads(self.ask("/api/jobs").read())["jobs"]
+        jobs = json.loads(self.ask("/api/jobs").read())["jobs"]
+        for j in jobs:
+            assert j["state"] != "error", f"{self.program}: {json.dumps(j)}"
+        return jobs
 
     def run(self, *arguments):
         r = subprocess.run([self.program, *arguments, "--json"], env=self.env, cwd=self.home, capture_output=True, text=True, timeout=900)
@@ -235,10 +238,13 @@ class Engine:
         while not verified(self.jobs()[0]):
             time.sleep(0.01)
 
-    def finish(self, count=1, every=0.05):
-        until = time.time() + 1200
-        while sum(finished(j) for j in self.jobs()) < count:
-            assert time.time() < until, "not finished in 20 minutes"
+    def finish(self, count=1, every=0.05, within=1200):
+        until = time.time() + within
+        while True:
+            jobs = self.jobs()
+            if sum(finished(j) for j in jobs) >= count:
+                return
+            assert time.time() < until, f"{self.program} did not finish {count} downloads in {within} s: {json.dumps(jobs)[:2000]}"
             time.sleep(every)
 
 
@@ -505,9 +511,9 @@ def leak(bench):
             rounds, by, until = 0, {}, time.time() + bench.minutes * 60
             while time.time() < until:
                 id = e.get(torrents[rounds % len(torrents)])
-                e.finish()
+                e.finish(within=120)
                 e.run("rm", id, "--delete")
-                shutil.rmtree(e.home / ".local", ignore_errors=True)
+                shutil.rmtree(e.home / "t/state/trash")
                 rounds += 1
                 by.setdefault(int((until - time.time()) // 300), []).append(memory(e.process.pid)["changed MB"])
             time.sleep(60)
