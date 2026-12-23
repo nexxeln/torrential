@@ -14,7 +14,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "btorrent", source: .Git { url: "https://github.com/nexxeln/btorrent.git", rev: "6b708f7f5209abcc0adca5285742209575eddb22" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true },
+        Dep { name: "btorrent", source: .Git { url: "https://github.com/nexxeln/btorrent.git", rev: "b00ee60fbcbe171df7053bed279e9695739cb89e" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true },
         Dep { name: "core" },
         Dep { name: "daemon", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true },
         Dep { name: "host", allow_ffi: true, caps: [.Fs, .Net] },
