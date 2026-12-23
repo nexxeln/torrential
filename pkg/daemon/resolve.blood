@@ -1,0 +1,53 @@
+/// Finding the download, or the search result, that the start of an ID names.
+namespace daemon.resolve
+
+pub enum Named {
+    Job(core.TorrentId),
+    Release(core.Release),
+}
+
+@derive(Copy, Eq, Show)
+pub enum Scope { Downloads, DownloadsAndResults }
+
+struct Match { id: core.ReleaseId, named: Named, name: str, kind: core.CandidateKind }
+
+pub fn prefix(prefix: core.HexPrefix, jobs: Vec<(core.TorrentId, Option<str>)>, results: Vec<core.Release>, scope: Scope, command: str) -> Named fails { core.Error } {
+    let found: Vec<Match> = []
+    for job in jobs {
+        let id: core.ReleaseId = .Torrent(job.0)
+        if prefix.matches(id) { found.push(Match { id, named: .Job(job.0), name: match job.1 { .Some(name) => name.clone(), .None => "?" }, kind: .Download }) }
+    }
+    if scope == Scope.DownloadsAndResults {
+        for release in results {
+            if !prefix.matches(release.id) { continue }
+            let known = false
+            for f in found { known = known || f.id == release.id }
+            if !known { found.push(Match { id: release.id, named: .Release(release.clone()), name: release.name.clone(), kind: .SearchResult }) }
+        }
+    }
+    let typed = if prefix.locator { "u${prefix.hex}" } else { prefix.hex.clone() }
+    if found.is_empty() {
+        match scope {
+            .Downloads => fail no_download(typed),
+            .DownloadsAndResults => fail core.Error.new(.NotFound, "no download or recent search result matches $typed").hinted("run torrential search <words> to find it, or pass a magnet link"),
+        }
+    }
+    if found.len() == 1 { return found[0].named.clone() }
+    let ids: Vec<core.TorrentId> = [torrent_id(f.id) for f in found]
+    let candidates: Vec<core.Candidate> = [core.Candidate {
+        id: "${if found[i].id is .Locator(_) { "u" } else { "" }}${core.shortest_unique_prefix(ids[i], ids, 6)}",
+        name: found[i].name.clone(),
+        kind: found[i].kind,
+    } for i in 0..found.len()]
+    let first = candidates[0].id.clone()
+    fail core.Error.new(.AmbiguousRef, "$typed matches ${core.units.count(found.len(), "torrent")}")
+        .detailed(core.Details { candidates: .Some(candidates) })
+        .hinted("use a longer prefix, such as: torrential $command $first")
+}
+
+fn torrent_id(id: core.ReleaseId) -> core.TorrentId { match id { .Torrent(t) => t, .Locator(l) => core.TorrentId { bytes: l } } }
+
+/// The error for a reference that names no download.
+pub fn no_download(reference: str) -> core.Error {
+    core.Error.new(.NotFound, "no download matches $reference").hinted("run torrential status to list downloads").then("torrential status")
+}

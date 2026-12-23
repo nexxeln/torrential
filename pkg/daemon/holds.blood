@@ -1,0 +1,104 @@
+/// Title plays' holds on the downloads they test, and what each download is owed once no play tests it.
+namespace daemon
+
+/// The downloads title plays are testing or have yet to put back. Only in memory: after a restart no play is running, so
+/// nothing is under test and every download stays as it is.
+struct Holds { tests: std.BTreeMap<core.TorrentId, UnderTest> = std.BTreeMap.new() }
+
+/// A download title plays are testing, or one the last of them gave up and that is not yet put back.
+struct UnderTest {
+    /// The plays testing it. Empty once the last has given up.
+    holds: std.BTreeSet<u64>
+    before: Before
+}
+
+/// What a download was before the first title play to test it reached it.
+@derive(Eq, Show)
+enum Before {
+    /// Not on this machine. The play made it.
+    Absent,
+    Paused,
+    Failed(core.Error),
+    /// Running or done, which a play leaves as it is.
+    Kept,
+}
+
+/// What a download no title play tests any more is still owed.
+@derive(Eq, Show)
+enum PutBack {
+    Nothing,
+    /// Nothing until the engine has stopped writing it, which shows what it left on disk.
+    Wait,
+    Pause,
+    Fail(core.Error),
+    /// Takes it off the list. Nothing of it is on disk.
+    Remove,
+}
+
+/// What a download has on disk.
+@derive(Copy, Eq, Show)
+enum OnDisk {
+    /// The engine may still write it.
+    Unsettled,
+    Nothing,
+    Something,
+}
+
+/// `hold` tests `id`, which was `before` when the first play reached it.
+fn Holds.test(mut h: Holds, id: core.TorrentId, hold: u64, before: Before) {
+    let t = h.tests.remove(id) ?? UnderTest { holds: std.BTreeSet.new(), before: before.clone() }
+    let _ = t.holds.insert(hold)
+    h.tests.insert(id, t)
+}
+
+/// The person took `id` over, so whatever it was before, it stays theirs.
+fn Holds.adopt(mut h: Holds, id: core.TorrentId) {
+    if h.tests.remove(id) is .Some(t) { h.tests.insert(id, UnderTest { holds: t.holds, before: .Kept }) }
+}
+
+/// `id` is owed nothing more: it played, it is gone, or it was put back.
+fn Holds.end(mut h: Holds, id: core.TorrentId) { let _ = h.tests.remove(id) }
+
+/// Gives up `hold` on every download it tests.
+fn Holds.release(mut h: Holds, hold: u64) {
+    for id in h.ids() {
+        if h.tests.remove(id) is .Some(t) {
+            let _ = t.holds.remove(hold)
+            h.tests.insert(id, t)
+        }
+    }
+}
+
+fn Holds.testing(h: Holds, id: core.TorrentId) -> bool { h.tests.contains(id) }
+
+fn Holds.ids(h: Holds) -> Vec<core.TorrentId> { h.tests.keys_cloned() }
+
+/// What `id` was before, once no play tests it, or None while one still does.
+fn Holds.given_up(h: Holds, id: core.TorrentId) -> Option<Before> {
+    match h.tests.get_view(id) { .Some(t) => if t.holds.is_empty() { .Some(t.before.clone()) } else { .None }, .None => .None }
+}
+
+/// How to put `job` back as it was before a play tested it. No file is ever deleted. A download that was here stays, paused
+/// or stopped again if the play resumed it. A download the play made stays once it is finished or has played. Otherwise it
+/// is stopped, and it leaves the list only when nothing of it is on disk, so no file is left without a download to show for
+/// it. None when that depends on what is on disk.
+fn Before.put_back(b: Before, job: JobEntry) -> Option<PutBack> {
+    let finished = job.record.intent is .Done { .. } || job.observed is .InEngine(.Finishing { .. })
+    let running = job.record.intent is .Running
+    let kept = match job.record.title { .Some(linked) => linked.played, .None => true }
+    match b {
+        .Kept => .Some(.Nothing),
+        .Paused => .Some(if running { .Pause } else { .Nothing }),
+        .Failed(error) => .Some(if running { .Fail(error.clone()) } else { .Nothing }),
+        .Absent => if finished || kept { .Some(.Nothing) } else { .None },
+    }
+}
+
+/// What a download a play made is owed, from what it has on disk.
+fn made_by_a_play(on_disk: OnDisk, running: bool) -> PutBack {
+    match on_disk {
+        .Nothing => .Remove,
+        .Unsettled => if running { .Pause } else { .Wait },
+        .Something => if running { .Pause } else { .Nothing },
+    }
+}

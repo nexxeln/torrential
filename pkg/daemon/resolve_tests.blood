@@ -1,0 +1,25 @@
+namespace daemon.resolve
+
+fn tid(start: str) -> core.TorrentId { core.TorrentId.of_hex("$start${"0".repeat(40 - start.len())}") ?? core.TorrentId { bytes: [0; 20] } }
+
+fn release(id: core.TorrentId, name: str) -> core.Release { core.Release { id: .Torrent(id), name: name.clone(), sources: ["knaben"] } }
+
+test "a unique prefix names a download before a result with the same ID" {
+    let jobs: Vec<(core.TorrentId, Option<str>)> = [(tid("9b5212"), .Some("arch"))]
+    let results: Vec<core.Release> = [release(tid("9b5212"), "arch"), release(tid("51e0c7"), "older arch")]
+    assert match prefix(core.HexPrefix.parse("9b52")?, jobs, results, .DownloadsAndResults, "get")? { .Job(id) => id == tid("9b5212"), _ => false }
+    let p = core.HexPrefix.parse("51e0")?
+    assert match prefix(p, jobs, results, .DownloadsAndResults, "get")? { .Release(r) => r == results[1], _ => false }
+    assert match (try prefix(p, jobs, results, .Downloads, "pause")) { .Ok(_) => false, .Err(e) => e.code == core.ErrorCode.NotFound }
+}
+
+test "ambiguity lists candidates with a longer prefix" {
+    let results: Vec<core.Release> = [release(tid("e3a1f0"), "ubuntu-24.04.5-desktop-amd64.iso"), release(tid("e3a1c4"), "Ubuntu repack")]
+    let p = core.HexPrefix.parse("e3a1")?
+    let e: core.Error = match (try prefix(p, [], results, .DownloadsAndResults, "get")) { .Ok(_) => core.Error.internal("it named one"), .Err(e) => e }
+    assert e.code == core.ErrorCode.AmbiguousRef
+    assert e.message == "e3a1 matches 2 torrents"
+    assert e.hint == Option.Some("use a longer prefix, such as: torrential get e3a1f0")
+    let c = match e.details { .Some(d) => d.candidates ?? [], .None => [] }
+    assert [(x.id.clone(), x.kind) for x in c] == [("e3a1f0", core.CandidateKind.SearchResult), ("e3a1c4", core.CandidateKind.SearchResult)]
+}

@@ -1,0 +1,419 @@
+/// The test engine, which a test setting starts in place of the real one: its torrents arrive at a set rate without any
+/// peer.
+namespace daemon.fake
+
+/// The peers of the test engine. A test and the engine share it.
+pub struct Swarm { state: std.sync.Mutex<SwarmState> }
+
+struct SwarmState {
+    published: std.BTreeMap<core.TorrentId, TorrentFile> = std.BTreeMap.new()
+    invent_from_magnets: bool = false
+    rate: u64 = 0
+    damaged: std.BTreeMap<core.TorrentId, u32> = std.BTreeMap.new()
+    unavailable: std.BTreeMap<core.TorrentId, u32> = std.BTreeMap.new()
+    /// The torrents whose saves fail, with the error and how many did.
+    unsaved: std.BTreeMap<core.TorrentId, (core.Error, u32)> = std.BTreeMap.new()
+    /// The torrents the engine was asked to download in playing order.
+    streamed: std.BTreeSet<core.TorrentId> = std.BTreeSet.new()
+    /// The file ranges the engine was asked to fetch first, as (file, offset, length).
+    wanted: std.BTreeMap<core.TorrentId, Vec<(u32, u64, u64)>> = std.BTreeMap.new()
+    /// The network interface torrents are bound to, and whether it is up, until the engine says so.
+    interface: Option<(str, bool)> = .None
+    /// The kind of event to keep back, and those kept.
+    holding: Option<Kind> = .None
+    held: Vec<daemon.EngineEvent> = []
+}
+
+/// The events a test can keep back.
+@derive(Copy, Eq, Show)
+pub enum Kind { Any, Metadata, Finished, Paused, ResumeData, Removed }
+
+fn Kind.is(k: Kind, e: daemon.EngineEvent) -> bool {
+    match k {
+        .Any => true,
+        .Metadata => e is .Metadata { .. },
+        .Finished => e is .Finished { .. },
+        .Paused => e is .Paused { .. },
+        .ResumeData => e is .ResumeData { .. },
+        .Removed => e is .Removed { .. },
+    }
+}
+
+/// A swarm that sends `rate` bytes a second.
+pub fn Swarm.new(rate: u64) -> Swarm { Swarm { state: std.sync.Mutex.new<SwarmState>(SwarmState { rate }) } }
+
+/// A swarm that also has every torrent a magnet link names, as one file.
+pub fn Swarm.inventive(rate: u64) -> Swarm { Swarm { state: std.sync.Mutex.new<SwarmState>(SwarmState { rate, invent_from_magnets: true }) } }
+
+pub fn Swarm.close(move s: Swarm) { let Swarm { state } = s; let _ = std.sync.Mutex.into_inner(move state) }
+
+pub fn Swarm.publish(s: Swarm, t: TorrentFile) { s.state.with { mut x => x.published.insert(t.info_hash.id(), t.clone()) } }
+
+pub fn Swarm.set_rate(s: Swarm, rate: u64) { s.state.with { mut x => x.rate = rate } }
+
+/// Takes the network interface torrents are bound to down, or brings it back.
+pub fn Swarm.interface(s: Swarm, name: str, up: bool) { s.state.with { mut x => x.interface = .Some((name.clone(), up)) } }
+
+pub fn Swarm.damage(s: Swarm, id: core.TorrentId, pieces: u32) { s.state.with { mut x => x.damaged.insert(id, pieces) } }
+
+pub fn Swarm.withhold(s: Swarm, id: core.TorrentId, pieces: u32) { s.state.with { mut x => x.unavailable.insert(id, pieces) } }
+
+pub fn Swarm.refuse_saves(s: Swarm, id: core.TorrentId, error: core.Error) { s.state.with { mut x => x.unsaved.insert(id, (error.clone(), 0)) } }
+
+pub fn Swarm.refused_saves(s: Swarm, id: core.TorrentId) -> u32 { s.state.with { mut x => match x.unsaved.get_cloned(id) { .Some(u) => u.1, .None => 0 } } }
+
+/// Whether the engine was asked to download `id` in playing order.
+pub fn Swarm.streamed(s: Swarm, id: core.TorrentId) -> bool { s.state.with { mut x => x.streamed.contains(id) } }
+
+/// The file ranges the engine was asked to fetch first for `id`, as (file, offset, length).
+pub fn Swarm.wanted(s: Swarm, id: core.TorrentId) -> Vec<(u32, u64, u64)> { s.state.with { mut x => x.wanted.get_cloned(id) ?? [] } }
+
+/// Keeps back the engine's events of `kind` until `let_go`.
+pub fn Swarm.hold(s: Swarm, kind: Kind) { s.state.with { mut x => x.holding = .Some(kind) } }
+
+pub fn Swarm.held(s: Swarm) -> u64 { s.state.with { mut x => x.held.len() } }
+
+pub fn Swarm.let_go(s: Swarm) { s.state.with { mut x => x.holding = .None } }
+
+/// The events of `came` to pass on now, after those kept back earlier once nothing is kept back any more.
+fn SwarmState.pass(mut x: SwarmState, came: Vec<daemon.EngineEvent>) -> Vec<daemon.EngineEvent> {
+    let out: Vec<daemon.EngineEvent> = []
+    match x.holding {
+        .None => {
+            for e in x.held { out.push(e.clone()) }
+            x.held = []
+            for e in came { out.push(e.clone()) }
+        },
+        .Some(kind) => for e in came { if kind.is(e) { x.held.push(e.clone()) } else { out.push(e.clone()) } },
+    }
+    out
+}
+
+fn SwarmState.metadata(x: SwarmState, id: core.TorrentId, magnet: Option<str>) -> Option<daemon.Metainfo> {
+    if x.published.get_cloned(id) is .Some(t) { let m: Option<daemon.Metainfo> = try t.metainfo(); return m }
+    if !x.invent_from_magnets { return .None }
+    let read: Option<daemon.Magnet> = match magnet { .Some(uri) => try daemon.Magnet.parse(uri), .None => .None }
+    let m = match read { .Some(m) => m, .None => return .None }
+    let name = match m.name { .Some(name) => name.clone(), .None => id.hex() }
+    let made: Option<daemon.Metainfo> = try TorrentFile { info_hash: m.info_hash, name: name.clone(), files: [File { path: name, size: m.exact_length ?? 1_073_741_824 }] }.metainfo()
+    made
+}
+
+struct Torrent {
+    id: core.TorrentId
+    magnet: Option<str>
+    metainfo: Option<daemon.Metainfo>
+    wanted: Option<Vec<bool>>
+    arrived: f64
+    saved: f64
+    paused: bool
+    finished: bool = false
+    downloading: bool = false
+    limit: Option<u32> = .None
+}
+
+struct Engine { torrents: Vec<Torrent>, events: Vec<daemon.EngineEvent>, last_poll: u64, last_stats: u64 }
+
+const STATS_EVERY: u64 = 100_000_000
+const POLL: u64 = 20_000_000
+
+/// Runs the test engine until `hub` takes no more orders.
+pub fn run(hub: daemon.Hub, swarm: Swarm) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let e = Engine { torrents: [], events: [], last_poll: now, last_stats: now }
+    loop {
+        let within = if e.events.is_empty() { POLL } else { 0 }
+        loop {
+            match hub.engine.recv_timeout(within) {
+                .Ok(l) => { let said: Result<daemon.Said, core.Error> = try e.act(l.order, swarm); l.done(said, hub) },
+                .Err(.Closed) => return,
+                .Err(.Timeout) => break,
+            }
+            within = 0
+        }
+        e.poll(swarm, std.sys.Clock.now())
+        let came = std.mem.replace<Vec<daemon.EngineEvent>>(mut e.events, [])
+        let passed: Vec<daemon.EngineEvent> = swarm.state.with { mut x => x.pass(came) }
+        for event in passed { hub.happened(event) }
+    }
+}
+
+fn Engine.at(e: Engine, id: core.TorrentId) -> u64 fails { core.Error } {
+    for i in 0..e.torrents.len() { if e.torrents[i].id == id { return i } }
+    fail core.Error.internal("the engine has no torrent ${id.hex()}")
+}
+
+fn Torrent.stop_downloading(mut t: Torrent) { t.finished = false; t.downloading = false }
+
+fn Torrent.landing(t: Torrent, swarm: Swarm) -> Option<Landing> {
+    let unavailable: u32 = swarm.state.with { mut x => x.unavailable.get_cloned(t.id) ?? 0 }
+    match (t.metainfo, t.wanted) { (.Some(m), .Some(wanted)) => .Some(land(m, wanted, t.arrived.to_u64(), unavailable)), _ => .None }
+}
+
+/// How much of each of `runs` equal runs of a byte range of a file has arrived.
+fn Torrent.runs(t: Torrent, swarm: Swarm, file: u32, offset: u64, length: u64, runs: u32) -> Vec<core.Slice> fails { core.Error } {
+    let m = match t.metainfo { .Some(m) => m, .None => fail core.Error.internal("${t.id.hex()} has no file list") }
+    let n = file.to_u64()
+    let size = if n < m.files.len() { m.files[n].size } else { 0 }
+    if length == 0 || offset >= size { fail core.Error.internal("byte range $offset+$length is outside file $file of ${t.id.hex()}") }
+    let start = begins(m, n) + offset
+    let span = std.num.min<u64>(length, size - offset)
+    let piece = piece_size(m.total())
+    let have: Vec<bool> = match t.landing(swarm) { .Some(l) => l.have, .None => [] }
+    let out: Vec<core.Slice> = []
+    let all = runs.to_u64()
+    for r in 0..all {
+        let begin = start + r * span / all
+        let end = std.num.max<u64>(begin + 1, start + (r + 1) * span / all)
+        let arrived: u32 = 0
+        let pieces: u32 = 0
+        for p in begin / piece..div_ceil(end, piece) {
+            pieces += 1
+            if p < have.len() && have[p] { arrived += 1 }
+        }
+        out.push(core.Slice.of(arrived, pieces))
+    }
+    out
+}
+
+/// How many bytes of a file from `offset` on, up to `length`, have arrived without a gap.
+fn Torrent.has(t: Torrent, swarm: Swarm, file: u32, offset: u64, length: u64) -> u64 fails { core.Error } {
+    let _ = t.runs(swarm, file, offset, length, 1)?
+    let m = match t.metainfo { .Some(m) => m, .None => return 0 }
+    let start = begins(m, file.to_u64()) + offset
+    let end = start + std.num.min<u64>(length, m.files[file.to_u64()].size - offset)
+    let piece = piece_size(m.total())
+    let have: Vec<bool> = match t.landing(swarm) { .Some(l) => l.have, .None => [] }
+    let at = start
+    while at < end && at / piece < have.len() && have[at / piece] { at = (at / piece + 1) * piece }
+    std.num.min<u64>(at, end) - start
+}
+
+/// Where file `n` begins in the torrent.
+fn begins(m: daemon.Metainfo, n: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..n { sum += m.files[i].size }
+    sum
+}
+
+fn Torrent.wanted_size(t: Torrent) -> Option<u64> {
+    match (t.metainfo, t.wanted) {
+        (.Some(m), .Some(wanted)) => { let sum: u64 = 0; for i in 0..m.files.len() { if wanted[i] { sum += m.files[i].size } }; .Some(sum) },
+        _ => .None,
+    }
+}
+
+fn Engine.act(mut e: Engine, order: daemon.Order, swarm: Swarm) -> daemon.Said fails { core.Error } {
+    match order {
+        .Add(t) => {
+            for x in e.torrents { if x.id == t.id { fail core.Error.internal("the engine already has torrent ${t.id.hex()}") } }
+            let metainfo: Option<daemon.Metainfo> = match t.source { .Magnet(_) => .None, .Torrent(bytes) => .Some(parse(bytes)?) }
+            let magnet: Option<str> = match t.source { .Magnet(uri) => .Some(uri.clone()), .Torrent(_) => .None }
+            let arrived: f64 = match t.resume_data { .Some(d) => core.text.parse_decimal(std.text.from_utf8_lossy(d)) ?? 0.0, .None => 0.0 }
+            e.events.push(.Activity { id: t.id, activity: if metainfo.is_some() { .Checking } else { .Metadata } })
+            e.torrents.push(Torrent { id: t.id, magnet, metainfo, wanted: t.wanted.clone(), arrived, saved: arrived, paused: t.paused })
+            e.torrents.sort_by({ a, b => a.id.cmp(b.id) })
+        },
+        .Select { id, wanted } => {
+            let i = e.at(id)?
+            e.torrents[i].wanted = .Some(wanted.clone())
+            e.torrents[i].stop_downloading()
+        },
+        .Pause(id) => {
+            let i = e.at(id)?
+            e.torrents[i].paused = true
+            e.torrents[i].stop_downloading()
+            let stats = daemon.Stats {}
+            if e.torrents[i].landing(swarm) is .Some(l) { stats.verified = l.verified; stats.piece_map = l.piece_map }
+            e.events.push(.Stats { id, stats })
+            e.events.push(.Paused { id })
+        },
+        .Resume(id) => {
+            let i = e.at(id)?
+            e.torrents[i].paused = false
+            e.torrents[i].stop_downloading()
+        },
+        .Recheck(id) => {
+            let damaged: u32 = swarm.state.with { mut x => x.damaged.remove(id) ?? 0 }
+            let i = e.at(id)?
+            let piece: u64 = match e.torrents[i].metainfo { .Some(m) => piece_size(m.total()), .None => 0 }
+            e.torrents[i].arrived = std.num.max<f64>(e.torrents[i].arrived - damaged.to_f64() * piece.to_f64(), 0.0)
+            e.torrents[i].stop_downloading()
+            e.events.push(.Activity { id, activity: .Checking })
+            e.events.push(match e.torrents[i].landing(swarm) {
+                .Some(l) => .Checked { id, damaged_pieces: l.missing.pieces, verified: l.verified, piece_map: l.piece_map, files: l.files.clone() },
+                .None => .Checked { id, damaged_pieces: 0, verified: 0, piece_map: .None, files: [] },
+            })
+        },
+        .SaveResume(id) => e.save(id, swarm)?,
+        .SaveIfProgressed(id) => { let i = e.at(id)?; if e.torrents[i].arrived != e.torrents[i].saved { e.save(id, swarm)? } },
+        .Remove(id) => {
+            e.torrents.retain({ t => t.id != id })
+            e.events.push(.Removed { id })
+        },
+        .Stream(id) => {
+            let _ = e.at(id)?
+            swarm.state.with { mut x => { let _ = x.streamed.insert(id) } }
+        },
+        .Limit { id, rate } => { let i = e.at(id)?; e.torrents[i].limit = rate },
+        .AddWebSeeds { .. } => {},
+        .FileProgress(id) => return .Progress(match e.torrents[e.at(id)?].landing(swarm) { .Some(l) => l.files, .None => [] }),
+        .WantRange { id, file, offset, length } => {
+            swarm.state.with { mut x => {
+                let all = x.wanted.get_cloned(id) ?? []
+                all.push((file, offset, length))
+                x.wanted.insert(id, all)
+            } }
+            return .Have(e.torrents[e.at(id)?].has(swarm, file, offset, length)?)
+        },
+        .Written { id, file, offset, length, runs } => return .Runs(e.torrents[e.at(id)?].runs(swarm, file, offset, length, runs)?),
+    }
+    .Done
+}
+
+fn SwarmState.refuses_save(mut x: SwarmState, id: core.TorrentId) -> Option<core.Error> {
+    let u = match x.unsaved.get_cloned(id) { .Some(u) => u, .None => return .None }
+    x.unsaved.insert(id, (u.0.clone(), u.1 + 1))
+    .Some(u.0.clone())
+}
+
+fn Engine.save(mut e: Engine, id: core.TorrentId, swarm: Swarm) fails { core.Error } {
+    let refused: Option<core.Error> = swarm.state.with { mut x => x.refuses_save(id) }
+    if refused is .Some(error) { fail error.clone() }
+    let i = e.at(id)?
+    let arrived = e.torrents[i].arrived
+    e.torrents[i].saved = arrived
+    let text = "$arrived"
+    let data: [u8] = text
+    e.events.push(match e.torrents[i].landing(swarm) {
+        .Some(l) => .ResumeData { id, data: data.to_vec(), verified: .Some(l.verified), piece_map: l.piece_map, files: .Some(l.files.clone()) },
+        .None => .ResumeData { id, data: data.to_vec(), verified: .Some(0), piece_map: .None, files: .Some([]) },
+    })
+}
+
+fn Engine.poll(mut e: Engine, swarm: Swarm, now: u64) {
+    let dt = (now - e.last_poll).to_f64() / 1e9
+    e.last_poll = now
+    let stats_due = now - e.last_stats >= STATS_EVERY
+    if stats_due { e.last_stats = now }
+    let rate: u64 = swarm.state.with { mut x => x.rate }
+    let said: Option<(str, bool)> = swarm.state.with { mut x => std.mem.replace<Option<(str, bool)>>(mut x.interface, .None) }
+    if said is .Some(i) { e.events.push(.Interface { name: i.0.clone(), up: i.1 }) }
+    for i in 0..e.torrents.len() {
+        let id = e.torrents[i].id
+        if e.torrents[i].metainfo.is_none() {
+            let magnet = e.torrents[i].magnet.clone()
+            let found: Option<daemon.Metainfo> = swarm.state.with { mut x => x.metadata(id, magnet) }
+            if found is .Some(m) {
+                e.torrents[i].metainfo = .Some(m.clone())
+                e.events.push(.Metadata { id, metainfo: m.clone() })
+            }
+            continue
+        }
+        let size = match e.torrents[i].wanted_size() { .Some(size) => size, .None => continue }
+        if e.torrents[i].paused || e.torrents[i].finished { continue }
+        if !e.torrents[i].downloading {
+            e.torrents[i].downloading = true
+            e.events.push(.Activity { id, activity: .Downloading })
+        }
+        let rate = match e.torrents[i].limit { .Some(limit) => std.num.min<u64>(rate, limit.to_u64()), .None => rate }
+        e.torrents[i].arrived = std.num.min<f64>(e.torrents[i].arrived + rate.to_f64() * dt, size.to_f64())
+        let l = match e.torrents[i].landing(swarm) { .Some(l) => l, .None => continue }
+        let done = l.verified >= size
+        if stats_due || done {
+            e.events.push(.Stats { id, stats: daemon.Stats { verified: l.verified, piece_map: l.piece_map, missing: .Some(l.missing), down_rate: if done { 0 } else { rate }, up_rate: 0, peers: 3, seeds: 2 } })
+        }
+        if done {
+            e.torrents[i].finished = true
+            e.events.push(.Finished { id })
+        }
+    }
+}
+
+const PIECES: u64 = 1024
+const RUN: u64 = 4
+
+/// What of a torrent has arrived.
+@derive(Eq, Show)
+pub struct Landing {
+    pub verified: u64
+    pub have: Vec<bool>
+    pub files: Vec<u64>
+    pub piece_map: Option<core.PieceMap>
+    pub missing: daemon.Missing
+}
+
+fn div_ceil(a: u64, b: u64) -> u64 { if a == 0 { 0 } else { (a - 1) / b + 1 } }
+
+fn piece_size(total: u64) -> u64 { div_ceil(total, PIECES) }
+
+/// Lands the first `arrived` bytes of the files `wanted` in whole pieces, in an order of runs that the torrent's ID sets.
+pub fn land(m: daemon.Metainfo, wanted: Vec<bool>, arrived: u64, unavailable: u32) -> Landing {
+    let total = m.total()
+    let files: Vec<u64> = Vec.filled(m.files.len(), 0)
+    if total == 0 { return Landing { verified: 0, have: [], files, piece_map: .None, missing: daemon.Missing { pieces: 0, unavailable: 0 } } }
+    let piece = piece_size(total)
+    let pieces = div_ceil(total, piece)
+    let want: Vec<u64> = Vec.filled(pieces, 0)
+    let parts = overlaps(m, piece)
+    for x in parts { if wanted[x.0] { want[x.1] += x.2 } }
+    let runs: Vec<u64> = [r for r in 0..div_ceil(pieces, RUN)]
+    let id = m.info_hash.id().bytes
+    let seed: u64 = 0
+    for i in 0..8u64 { seed = seed | id[i].to_u64() << (8 * i) }
+    let i = runs.len()
+    while i > 1 {
+        i -= 1
+        let (z, next) = splitmix(seed)
+        seed = next
+        runs.swap(i, z % (i + 1))
+    }
+    let wanted_pieces: u32 = 0
+    for w in want { if w > 0 { wanted_pieces += 1 } }
+    let unavailable = std.num.min<u32>(unavailable, wanted_pieces)
+    let have: Vec<bool> = Vec.filled(pieces, false)
+    let left = arrived
+    let landed: u32 = 0
+    let taken: u32 = 0
+    let full = false
+    for run in runs {
+        for p in run * RUN..std.num.min<u64>((run + 1) * RUN, pieces) {
+            if full || want[p] == 0 { continue }
+            if taken == wanted_pieces - unavailable || want[p] > left { full = true; continue }
+            taken += 1
+            have[p] = true
+            left -= want[p]
+            landed += 1
+        }
+    }
+    for x in parts { if have[x.1] { files[x.0] += x.2 } }
+    let slices: [core.Slice; 64] = [core.Slice.Unwanted; 64]
+    for s in 0..64u64 {
+        let begin = s * pieces / 64
+        let end = std.num.max<u64>(begin + 1, (s + 1) * pieces / 64)
+        let (got, all): (u32, u32) = (0, 0)
+        for p in begin..end { if have[p] { got += 1 }; if want[p] > 0 { all += 1 } }
+        slices[s] = core.Slice.of(got, all)
+    }
+    Landing { verified: arrived - left, have, files, piece_map: .Some(core.PieceMap { slices }), missing: daemon.Missing { pieces: wanted_pieces - landed, unavailable } }
+}
+
+/// How many bytes of each file are in each piece, as (file, piece, bytes).
+fn overlaps(m: daemon.Metainfo, piece: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let begin: u64 = 0
+    for f in 0..m.files.len() {
+        let end = begin + m.files[f].size
+        for p in begin / piece..div_ceil(end, piece) { out.push((f, p, std.num.min<u64>(end, (p + 1) * piece) - std.num.max<u64>(begin, p * piece))) }
+        begin = end
+    }
+    out
+}
+
+/// The next number of the sequence at `state`, and the state after it.
+fn splitmix(state: u64) -> (u64, u64) {
+    let next = state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = (next ^ (next >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    (z ^ (z >> 31), next)
+}

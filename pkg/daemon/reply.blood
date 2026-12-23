@@ -1,0 +1,34 @@
+/// The answer to something one task asks another.
+namespace daemon
+
+/// Where the one who does the work answers. It is sent or dropped, once.
+pub linear struct Reply<T> { to: std.sync.Sink<Result<T, core.Error>> }
+
+pub fn Reply.to<T: std.Portable>(answers: std.sync.Channel<Result<T, core.Error>>) -> Reply<T> { Reply<T> { to: answers.sink() } }
+
+/// Answers. False when nobody waits for it any more, and then nobody gets `value`.
+pub fn Reply.send<T: std.Portable>(move r: Reply<T>, move value: Result<T, core.Error>) -> bool {
+    let Reply { to } = move r
+    let heard = match to.try_send(move value) { .Ok(_) => true, .Err(_) => false }
+    std.sync.Sink.release(move to)
+    heard
+}
+
+/// Never answers.
+pub fn Reply.drop<T: std.Portable>(move r: Reply<T>) {
+    let Reply { to } = move r
+    std.sync.Sink.close(to)
+    std.sync.Sink.release(move to)
+}
+
+/// Waits for the answer. None when it never comes.
+pub fn heard<T: std.Portable>(move answers: std.sync.Channel<Result<T, core.Error>>) -> Option<Result<T, core.Error>> {
+    let got: Option<Result<T, core.Error>> = try answers.recv()
+    std.sync.Channel.release(move answers)
+    move got
+}
+
+/// Puts `item` in the queue of a task. It comes back once that takes nothing more.
+pub fn hand<T: ?Discard + std.Portable>(queue: std.sync.Channel<T>, move item: T) -> Option<T> {
+    match queue.try_send(move item) { .Ok(_) => .None, .Err(.Closed(back) | .Full(back)) => .Some(move back) }
+}

@@ -1,0 +1,88 @@
+/// Changes to downloads as they happen, for everyone who follows them.
+namespace daemon
+
+@derive(Eq, Show)
+pub enum Update { Job(core.Job), Removed(core.TorrentId) }
+
+/// What a follower gets next.
+pub enum Next {
+    Update(Update),
+    /// It fell more than `KEPT` changes behind, so some are lost.
+    Missed,
+    /// Nothing changed for as long as it waited.
+    Quiet,
+    /// The engine stops, or the follower's task is cancelled.
+    Over,
+}
+
+/// How many changes wait for a follower.
+const KEPT: u64 = 256
+
+pub struct Updates { state: std.sync.Mutex<Followers>, bell: Bell }
+
+struct Followers { seats: Vec<Seat> = [], next: u64 = 1, over: bool = false }
+
+struct Seat { id: u64, waiting: Vec<Update> = [], missed: bool = false }
+
+pub fn Updates.new() -> Updates { Updates { state: std.sync.Mutex.new<Followers>(Followers {}), bell: Bell.new() } }
+
+pub fn Updates.close(move u: Updates) {
+    let Updates { state, bell } = u
+    let _ = std.sync.Mutex.into_inner(move state)
+    bell.close()
+}
+
+/// Follows every change from now on, until `leave`.
+pub fn Updates.join(u: Updates) -> u64 {
+    u.state.with { mut s =>
+        let id = s.next
+        s.next += 1
+        s.seats.push(Seat { id })
+        id
+    }
+}
+
+pub fn Updates.leave(u: Updates, seat: u64) { u.state.with { mut s => s.seats.retain({ x => x.id != seat }) } }
+
+pub fn Updates.post(u: Updates, update: Update) {
+    let any = u.state.with { mut s =>
+        for i in 0..s.seats.len() {
+            s.seats[i].waiting.push(update.clone())
+            if s.seats[i].waiting.len() > KEPT {
+                let _ = s.seats[i].waiting.try_remove(0)
+                s.seats[i].missed = true
+            }
+        }
+        !s.seats.is_empty()
+    }
+    if any { u.bell.ring() }
+}
+
+/// Ends every follower: the engine stops.
+pub fn Updates.end(u: Updates) {
+    u.state.with { mut s => s.over = true }
+    u.bell.ring()
+}
+
+/// The next change for `seat`, waiting at most `within` nanoseconds for one.
+pub fn Updates.next(u: Updates, seat: u64, within: u64) -> Next needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + within
+    loop {
+        let seen = u.bell.count()
+        let next: Option<Next> = u.state.with { mut s => s.take(seat) }
+        if next is .Some(n) { return n }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Quiet }
+        if !u.bell.wait(seen, .Some(deadline - now)) && std.sys.Clock.now() < deadline { return .Over }
+    }
+}
+
+fn Followers.take(mut s: Followers, seat: u64) -> Option<Next> {
+    for i in 0..s.seats.len() {
+        if s.seats[i].id != seat { continue }
+        if s.seats[i].missed { s.seats[i].missed = false; return .Some(.Missed) }
+        if s.seats[i].waiting.try_remove(0) is .Some(update) { return .Some(.Update(update)) }
+        return if s.over { .Some(.Over) } else { .None }
+    }
+    .Some(.Over)
+}
