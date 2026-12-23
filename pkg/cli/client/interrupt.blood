@@ -9,11 +9,27 @@ pub struct Interrupts { said: std.sync.Mutex<Option<str>> }
 
 pub fn Interrupts.say(i: Interrupts, text: str) { i.said.with { mut said => if said.is_none() { said = .Some(text.clone()) } } }
 
+pub shareable extern service Signalling {
+    fn pthread_sigmask(how: i32, @ptr set: [u8], old: u64) -> i32 = "pthread_sigmask";
+    fn signal(number: i32, action: u64) -> u64 = "signal";
+    fn raise(number: i32) -> i32 = "raise";
+}
+
+/// Ends this process with the signal Ctrl-C sent, as if nothing had waited for it.
+fn die_of_it() needs { Signalling } {
+    // SIGINT is the second signal of a set.
+    let set: [u8; 128] = [0; 128]
+    set[0] = 2
+    if std.os.macos() { let _ = Signalling.signal(2, std.os.SIG_DFL) }
+    let _ = Signalling.pthread_sigmask(if std.os.macos() { 2 } else { 1 }, set, 0)
+    let _ = Signalling.raise(2)
+}
+
 /// Waits until `fd`, which the system tells of signals through, has one.
-fn Interrupts.watch(i: Interrupts, fd: std.os.BorrowedFd) needs { std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+fn Interrupts.watch(i: Interrupts, fd: std.os.BorrowedFd) needs { std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Signalling } {
     let caught: Result<bool, std.sys.IoError> = try { wait_readable(fd)? }
     if caught != Result.Ok(true) { return }
-    if i.said.with({ mut said => said.clone() }) is .Some(text) { std.sys.Stdio.eprintln("\n$text") }
+    if i.said.with({ mut said => said.clone() }) is .Some(text) { std.sys.Stdio.eprintln("\n$text") } else { die_of_it() }
     std.sys.Process.exit(130)
 }
 
@@ -29,7 +45,7 @@ fn wait_readable(fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll, std.tasks.
 
 /// Runs the command `m` names, which follows a download, and ends the program when Ctrl-C comes first. The signal is taken
 /// before any other thread starts, since a thread from before would still die of it.
-fn interruptible(m: cli.args.Matches, mut s: Session) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
+fn interruptible(m: cli.args.Matches, mut s: Session) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks, Signalling } fails { core.Error } {
     let i = Interrupts { said: std.sync.Mutex.new<Option<str>>(.None) }
     defer (move i).close()
     if s.mode != .Human { return following(m, mut s, i)? }

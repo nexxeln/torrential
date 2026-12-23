@@ -23,7 +23,7 @@ fn Session.engine(mut s: Session) -> Conn needs { std.sys.Host, std.os.Libc, hos
 pub fn here() -> str needs { std.sys.Fs } { try { std.sys.Fs.resolve(".")? } catch { _ => "/" } }
 
 /// Runs the command `m` names. An error is printed, and gives the exit code.
-pub fn run(m: cli.args.Matches, mut s: Session) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell } {
+pub fn run(m: cli.args.Matches, mut s: Session) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, Signalling } {
     let mode = s.mode
     match (try dispatch(m, mut s)) {
         .Ok(exit) => exit,
@@ -63,7 +63,7 @@ fn runs_here(command: str, env: daemon.Env) needs { std.sys.Fs, host.Calls } fai
     local_only(daemon.Paths.from_process(env)?, why.0, why.1)?
 }
 
-fn dispatch(m: cli.args.Matches, mut s: Session) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell } fails { core.Error } {
+fn dispatch(m: cli.args.Matches, mut s: Session) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, Signalling } fails { core.Error } {
     runs_here(m.command, s.env)?
     let refs = m.texts("references")
     match m.command {
