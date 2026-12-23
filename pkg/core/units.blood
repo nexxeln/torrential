@@ -24,7 +24,7 @@ pub fn parse_size(input: str) -> Option<u64> {
     }
     let bytes = number * multiplier
     if !std.f64.is_finite(bytes) || bytes < 0.0 || bytes > 18446744073709551615.0 { return .None }
-    if bytes >= 18446744073709549568.0 { return .Some(0xFFFF_FFFF_FFFF_FFFF) }
+    if bytes > 18446744073709549568.0 { return .Some(0xFFFF_FFFF_FFFF_FFFF) }
     .Some(std.f64.round(bytes).to_u64())
 }
 
@@ -91,7 +91,7 @@ pub fn parse_duration(input: str) -> Option<u64> {
     if s.is_empty() { return .None }
     let total: u64 = 0
     let i: u64 = 0
-    if core.text.parse_u64(s) is .Some(secs) { return times(secs, 1000) }
+    if core.text.parse_u64(s) is .Some(secs) { return .Some(secs.saturating_mul(1000)) }
     while i < s.len() {
         let from = i
         while i < s.len() && std.text.byte(s, i) >= '0' && std.text.byte(s, i) <= '9' { i += 1 }
@@ -107,7 +107,7 @@ pub fn parse_duration(input: str) -> Option<u64> {
         if more > 0xFFFF_FFFF_FFFF_FFFF - total { return .None }
         total += more
     }
-    times(total, 1000)
+    .Some(total.saturating_mul(1000))
 }
 
 /// Seconds, compactly: `48s`, `16m`, `2h11m`, `3d4h`.

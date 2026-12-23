@@ -67,6 +67,10 @@ test "units parse IEC and SI sizes" {
     assert core.units.parse_size("12 parsecs") == Option.None
     assert core.units.parse_size("1.2.3") == Option.None
     assert core.units.parse_size("") == Option.None
+    // The largest size below 2^64 that a float holds is itself, and 2^64 is the most there is.
+    assert core.units.parse_size("18446744073709549568") == Option.Some(18446744073709549568)
+    assert core.units.parse_size("18446744073709551616") == Option.Some(18446744073709551615)
+    assert core.units.parse_size("18446744073709555712") == Option.None
 }
 
 test "units limits read as typed and round trip" {
@@ -84,6 +88,8 @@ test "units parse durations" {
     let cases: Vec<(str, Option<u64>)> = [
         ("100s", .Some(100000)), ("90", .Some(90000)), ("110m", .Some(6600000)), ("1h 30m 15s", .Some(5415000)),
         ("250ms", .Some(250)), ("5x", .None), ("5h3", .None), ("", .None), ("m", .None), ("1s250ms", .None),
+        // Longer than milliseconds can count, which is still a time and not a mistake.
+        ("20000000000000000", .Some(18446744073709551615)), ("400000000000000000m", .None), ("300000000000000000m", .Some(18446744073709551615)),
     ]
     for c in cases { assert core.units.parse_duration(c.0) == c.1 }
 }
