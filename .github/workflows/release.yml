@@ -1,5 +1,5 @@
 # Releases
-#   1. Bump version in Cargo.toml, run cargo update -p torrential --offline, and commit "Release X.Y.Z" on main.
+#   1. Set the version in pkg/search/http.blood, and commit "Release X.Y.Z" on main.
 #   2. git tag vX.Y.Z && git push origin main vX.Y.Z. This workflow tests, builds every target, and opens a draft release.
 #   3. Check the draft's assets, write the notes, and publish it with --latest. install.yml then installs it on every platform
 #      and points ghcr.io/nexxeln/torrential:latest at the image the tag pushed.
@@ -13,14 +13,15 @@ on:
   pull_request:
     paths:
       - .github/**
-      - scripts/release.sh
-      - scripts/release.ps1
+      - pkg/release.sh
+      - pkg/release.ps1
+      - pkg/order/cc
+      - pkg/wasm/build.sh
+      - workspace.blood
       - install.sh
       - install.ps1
       - Dockerfile
       - .dockerignore
-      - flake.nix
-      - flake.lock
 
 permissions:
   contents: read
@@ -30,12 +31,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Check the tag matches Cargo.toml
+      - name: Check the tag matches the program's version
         if: github.ref_type == 'tag'
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' pkg/search/http.blood)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in pkg/search/http.blood"
             exit 1
           fi
 
@@ -54,62 +55,51 @@ jobs:
             target: aarch64-apple-darwin
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-          - runner: ubuntu-24.04-arm
+          - runner: ubuntu-24.04
             target: aarch64-unknown-linux-musl
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     steps:
-      - if: runner.os == 'Windows'
-        run: git config --global core.autocrlf false; git config --global core.longpaths true
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
       - uses: ./.github/actions/toolchain
-        with:
-          target: ${{ matrix.target }}
-          kind: build
-      - if: runner.os != 'Windows'
-        run: scripts/release.sh
-      - if: runner.os == 'Windows'
-        run: scripts/release.ps1
-      - name: Check the binary runs
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p check && tar -xzf dist/torrential-${{ matrix.target }}.tar.gz -C check
-          ls check
-          check/torrential --version
-      - name: Check the binary runs
-        if: runner.os == 'Windows'
-        run: |
-          Expand-Archive dist/torrential-${{ matrix.target }}.zip check
-          Get-ChildItem check
-          check/torrential.exe --version
-      - name: Install this build with install.ps1, which starts the engine
-        if: runner.os == 'Windows'
-        run: |
-          $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', 'dist' -PassThru
-          Start-Sleep 2
-          $env:TORRENTIAL_DOWNLOAD_URL = 'http://127.0.0.1:8765'
-          ./install.ps1
-          $dir = "$env:LOCALAPPDATA\Programs\torrential"
-          $path = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-          if (($path -split ';') -notcontains $dir) { throw "$dir is not on the user's PATH: $path" }
-          $status = & "$dir\torrential.exe" engine status --json | ConvertFrom-Json
-          if ($status.engine -ne 'running') { throw "the engine is $($status.engine)" }
-          & "$dir\torrential.exe" engine stop
-          Stop-Process $server
-      - name: Say whether Invoke-WebRequest marks a download from the internet
-        if: runner.os == 'Windows'
-        run: |
-          Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/nexxeln/torrential/main/install.sh -OutFile downloaded.txt
-          $mark = Get-Content downloaded.txt -Stream Zone.Identifier -Raw -ErrorAction SilentlyContinue
-          if ($mark) { "Zone.Identifier: $mark" } else { 'no Zone.Identifier stream' }
+      - run: pkg/release.sh ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:
           name: torrential-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+
+  windows:
+    needs: version
+    uses: ./.github/workflows/windows.yml
+
+  # Each archive on the system it is for. Windows has had its turn in windows.yml.
+  runs:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    env:
+      TORRENTIAL_HOME: ${{ github.workspace }}/home
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: torrential-${{ matrix.target }}
+      - name: Start an engine, open the web app, and stop
+        run: |
+          tar -xzf torrential-${{ matrix.target }}.tar.gz
+          ls -l torrential LICENSE
+          ./torrential --version
+          ./torrential status
+          curl -fsS "$(./torrential engine status --json | jq -r .address)/" | grep -q '<html'
+          ./torrential engine stop
 
   image:
     # A tag pushes only after the tests pass. A pull request builds the image without pushing it.
@@ -149,18 +139,22 @@ jobs:
 
   draft:
     if: github.ref_type == 'tag'
-    needs: [test, build]
+    needs: [test, runs, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: torrential-*
           path: dist
           merge-multiple: true
       - name: Check every checksum
         working-directory: dist
-        run: ls -l && sha256sum -c *.sha256
+        run: |
+          ls -l
+          [ "$(ls | wc -l)" = 8 ]
+          sha256sum -c ./*.sha256
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}

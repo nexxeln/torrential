@@ -6,7 +6,7 @@
 #
 # The release job puts each architecture's binary in image/<amd64|arm64>/torrential. By hand, on
 # Linux:
-#   scripts/release.sh
+#   pkg/release.sh
 #   mkdir -p image/amd64 && tar -xzf dist/torrential-x86_64-unknown-linux-musl.tar.gz -C image/amd64
 #   docker build -t torrential .
 #
