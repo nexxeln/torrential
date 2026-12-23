@@ -25,7 +25,7 @@ fn second_on_screen() needs { daemon.cast.Stage, std.sys.Clock } fails { core.Er
 @tag("home")
 @timeout(ms: 60000)
 test "a switch over the network plays the old source until the new one starts, and goes on from the same place" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_goes_on(r, ctx, swarm, t) })? })? } }
 }
 
@@ -54,7 +54,7 @@ fn switch_goes_on(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs 
 @tag("home")
 @timeout(ms: 60000)
 test "a source the TV refuses over the network gives way to the one it played" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_refused(r, ctx, swarm, t) })? })? } }
 }
 
@@ -78,7 +78,7 @@ fn switch_refused(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs 
 @tag("home")
 @timeout(ms: 60000)
 test "a source the TV takes over the network and does not play gives way to the one it played" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_unplayed(r, ctx, swarm, t) })? })? } }
 }
 
@@ -102,7 +102,7 @@ fn switch_unplayed(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs
 @tag("home")
 @timeout(ms: 60000)
 test "a second switch over the network right after the first gives way to the source that played last" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_twice(r, ctx, swarm, t) })? })? } }
 }
 
@@ -122,7 +122,7 @@ fn switch_twice(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs { 
 @tag("home")
 @timeout(ms: 60000)
 test "a switch over the network given up, or to a source that does not start, leaves the cast as it was" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_given_up(r, ctx, swarm, t) })? })? } }
 }
 
@@ -155,7 +155,7 @@ fn switch_given_up(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs
 @tag("home")
 @timeout(ms: 60000)
 test "a switch over the network given up never puts its source back on when the one before fails" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_stays_up(r, ctx, swarm, t) })? })? } }
 }
 

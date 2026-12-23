@@ -27,7 +27,7 @@ fn places_shown(ctx: Ctx, last: f64) -> Vec<Option<f64>> needs { std.sys.Clock }
 }
 
 /// Waits until the TV has got where a seek sends it, and plays on from there to `then`.
-fn plays_on(there: u64, then: u64) needs { daemon.cast.Stage, std.sys.Clock } fails { core.Error } {
+fn on_from(there: u64, then: u64) needs { daemon.cast.Stage, std.sys.Clock } fails { core.Error } {
     telly_until("the seek to where it resumes", { => daemon.cast.Stage.screen().position == there })?
     daemon.cast.Stage.at(then)
 }
@@ -36,7 +36,7 @@ fn plays_on(there: u64, then: u64) needs { daemon.cast.Stage, std.sys.Clock } fa
 @tag("home")
 @timeout(ms: 60000)
 test "a cast stopped on the TV over the network ends and keeps where it stopped" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [], { r, ctx, t => try stopped_there(r, ctx, swarm, t) })? })? } }
 }
 
@@ -57,7 +57,7 @@ fn stopped_there(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, _t: Telly) needs {
 @tag("home")
 @timeout(ms: 60000)
 test "a cast that resumes over the network shows where it resumes while the TV seeks there" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [], { r, ctx, t => try shows_resume(r, ctx, swarm, t) })? })? } }
 }
 
@@ -69,7 +69,7 @@ fn shows_resume(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, _t: Telly) needs { 
     let request = core.CastRequest { video: .Some(night_video()?), start_at: .Some(2473.0), ..of(film) }
     let shown: Result<Vec<Option<f64>>, core.Error> = scope {
         let casting = fork { try cast_on(ctx, request) }
-        let on = fork { try plays_on(2473, 2480) }
+        let on = fork { try on_from(2473, 2480) }
         let shown: Result<Vec<Option<f64>>, core.Error> = try places_shown(ctx, 2480.0)
         let _ = casting.join_ok()
         let _ = on.join_ok()
@@ -84,7 +84,7 @@ fn shows_resume(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, _t: Telly) needs { 
 @tag("home")
 @timeout(ms: 60000)
 test "a video in a container the TV does not take is refused over the network before it downloads" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [], { r, ctx, t => try container_refused(r, ctx, swarm, t) })? })? } }
 }
 
@@ -100,7 +100,7 @@ fn container_refused(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, _t: Telly) nee
 @tag("home")
 @timeout(ms: 60000)
 test "a cast over the network holds off an update while it finds its source, and none starts while one installs" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [listing(hd_ready(), 40)], { r, ctx, t => try holds_off_update(r, ctx, swarm, t) })? })? } }
 }
 
@@ -127,7 +127,7 @@ fn holds_off_update(_r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, _t: Telly) nee
 @tag("home")
 @timeout(ms: 60000)
 test "a TV that stops over the network while it fails to say where it is ends the cast and its grant" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [], { r, ctx, t => try stops_silently(r, ctx, swarm, t) })? })? } }
 }
 
@@ -148,7 +148,7 @@ fn stops_silently(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, _t: Telly) needs 
 @tag("home")
 @timeout(ms: 60000)
 test "a cast that takes the TV over the network waits until the one before lets go" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [], { r, ctx, t => try takes_the_tv(r, ctx, swarm, t) })? })? } }
 }
 
@@ -179,7 +179,7 @@ fn takes_the_tv(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, _t: Telly) needs { 
 @tag("home")
 @timeout(ms: 60000)
 test "a TV that hangs up over the network on the new video is never told to play" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [], { r, ctx, t => try hangs_up(r, ctx, swarm, t) })? })? } }
 }
 
