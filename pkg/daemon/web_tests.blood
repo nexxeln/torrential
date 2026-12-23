@@ -5,7 +5,7 @@ fn posted(ctx: Ctx, path: str, body: str) -> Answered needs { Served } { asks(ct
 
 test "a search sends a line each time a source answers" {
     let script = [daemon.fake.Source { name: "fake", after_ms: 0 }, daemon.fake.Source { name: "late", after_ms: 60 }]
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Idle } {
         searching(daemon.fake.Search.scripted(daemon.fake.isos(), script.to_vec(), std.BTreeMap.new<str, Vec<u8>>()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => went(try { by_page(ctx, made_up)? }) })? })?
         } })? }
@@ -26,7 +26,7 @@ fn by_page(ctx: Ctx, made_up: std.sync.Shared<daemon.fake.Search>) needs { Serve
 }
 
 test "a page follows and changes downloads" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => went(try { plays_and_changes(ctx, swarm)? }) })? })? } }
 }
 

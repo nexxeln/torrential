@@ -1,0 +1,183 @@
+/// The Torznab indexers in config.yaml. The engine adds and removes them, so a command line on another machine changes the
+/// engine it drives, and its searches use the new list at once.
+namespace daemon.indexers
+
+/// config.yaml, as the engine reads and writes its indexers.
+pub struct Indexers {
+    paths: daemon.Paths
+    env: daemon.Env
+    /// One change to config.yaml at a time.
+    writing: std.sync.Mutex<()>
+}
+
+/// What reading, asking and writing them takes.
+pub bundle Changing = { daemon.Finder, search.Web, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+
+pub fn Indexers.new(paths: daemon.Paths, env: daemon.Env) -> Indexers { Indexers { paths: paths.clone(), env: env.clone(), writing: std.sync.Mutex.new<()>(()) } }
+
+pub fn Indexers.close(move x: Indexers) { let Indexers { writing, .. } = x; std.sync.Mutex.into_inner(move writing) }
+
+/// `entries`, each asked at once whether it answers.
+fn Indexers.checked(x: Indexers, entries: Vec<daemon.config.IndexerEntry>) -> Vec<core.Indexer> needs { search.Web, std.sys.Clock, std.tasks.Tasks } {
+    let checks = std.tasks.for_n_bounded<core.IndexerCheck>(entries.len(), std.num.max<u64>(entries.len(), 1), { i => x.check(entries[i]) })
+    let out: Vec<core.Indexer> = []
+    for i in 0..entries.len() { out.push(core.Indexer { name: entries[i].name.clone(), url: entries[i].url.clone(), key: entries[i].key.origin(), check: checks[i].clone() }) }
+    out
+}
+
+fn Indexers.check(x: Indexers, entry: daemon.config.IndexerEntry) -> core.IndexerCheck needs { search.Web, std.sys.Clock, std.tasks.Tasks } {
+    let key = entry.key.resolve(x.env)
+    if entry.key is .Env(name) && key.is_none() { return .Fails { reason: "$name, which holds its key, is not set for the engine" } }
+    match search.parse_url(entry.url) { .Some(url) => search.indexers.check(url, key), .None => .Fails { reason: "its url is not a URL" } }
+}
+
+/// Writes `listed` to config.yaml, and searches it from now on. A config.yaml that fails to load as a whole keeps the old list.
+fn Indexers.apply(x: Indexers, listed: daemon.config.Indexers, rerun: str) needs { Changing } fails { core.Error } {
+    let before = daemon.config.Config.load(x.paths, x.env)?.search
+    let torznab: Vec<search.TorznabConfig> = []
+    for e in listed.entries {
+        let key: Option<str> = match e.key.resolve(x.env) { .Some(k) => .Some(k.expose()), .None => .None }
+        torznab.push(search.TorznabConfig { name: e.name.clone(), url: e.url.clone(), api_key: key })
+    }
+    daemon.Finder.reconfigure(search.SearchConfig { torznab, disabled: listed.disabled.clone(), ..before.clone() })?
+    match (try daemon.config.save_indexers(x.paths, listed, daemon.files.Writes.new(x.env, rerun))) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _: Option<()> = try daemon.Finder.reconfigure(before)
+            fail e
+        }
+    }
+}
+
+/// Every indexer in config.yaml, each asked now whether it answers.
+pub fn Indexers.list(x: Indexers) -> core.IndexerList needs { Changing } fails { core.Error } {
+    core.IndexerList { indexers: x.checked(daemon.config.indexers(x.paths)?.entries) }
+}
+
+/// An indexer to write: the name asked for, the one its address gives, and the address.
+struct Wanted { named: Option<str>, derived: str, url: std.url.Url }
+
+/// Asks `text` what it is, and writes each indexer it finds to config.yaml with `key`: one for a Torznab endpoint, and each
+/// indexer of a Prowlarr or Jackett server. An entry with the same URL takes the new key, and the name when one is given.
+pub fn Indexers.add(x: Indexers, text: str, name: Option<str>, key: Option<core.ApiKey>) -> core.IndexerList needs { Changing } fails { core.Error } {
+    let (url, key) = parse(text, key)?
+    if name is .Some(n) { valid(n)? }
+    let wanted: Vec<Wanted> = match search.indexers.find(url, key)? {
+        .Endpoint { .. } => [Wanted { named: name.clone(), derived: derived(url), url: url.clone() }],
+        .Server { app, indexers } => {
+            if name.is_some() && indexers.len() > 1 {
+                fail core.Error.new(.Usage, "${app.as_str()} at ${url.text} has ${indexers.len()} indexers, and --name names one").hinted("leave out --name")
+            }
+            [Wanted { named: name.clone(), derived: slug(h.name), url: h.url.clone() } for h in indexers]
+        }
+    }
+    let written: Result<Vec<str>, core.Error> = x.writing.with { mut _x => try x.write(wanted, key) }
+    let added = written?
+    daemon.log.say("added the indexers ${std.text.join(added, ", ")} from ${url.text}")
+    core.IndexerList { indexers: x.list()?.indexers, added }
+}
+
+/// The names of the entries it wrote.
+fn Indexers.write(x: Indexers, wanted: Vec<Wanted>, key: Option<core.ApiKey>) -> Vec<str> needs { Changing } fails { core.Error } {
+    let listed = daemon.config.indexers(x.paths)?
+    let added: Vec<str> = []
+    for w in wanted {
+        let at = holding(listed, w.url)
+        let name: str = match w.named {
+            .Some(named) => {
+                if taken(listed, named, at) { fail core.Error.new(.Usage, "another source is named $named").hinted("pick another --name; torrential indexers lists the names in use") }
+                named.clone()
+            }
+            .None => match at { .Some(i) => listed.entries[i].name.clone(), .None => free(listed, w.derived) },
+        }
+        let i: u64 = match at {
+            .Some(i) => i,
+            .None => {
+                listed.entries.push(daemon.config.IndexerEntry { name: "", url: w.url.text.clone(), key: .None })
+                listed.entries.len() - 1
+            }
+        }
+        listed.entries[i].name = name.clone()
+        if key is .Some(k) { listed.entries[i].key = .Inline(k.clone()) }
+        added.push(name)
+    }
+    x.apply(listed, "torrential indexers add")?
+    added
+}
+
+fn holding(listed: daemon.config.Indexers, url: std.url.Url) -> Option<u64> {
+    for i in 0..listed.entries.len() { if search.parse_url(listed.entries[i].url) is .Some(own) { if own.text == url.text { return .Some(i) } } }
+    .None
+}
+
+/// Takes the indexer named `name` out of config.yaml, and out of `sources.disabled`.
+pub fn Indexers.remove(x: Indexers, name: str) -> core.IndexerList needs { Changing } fails { core.Error } {
+    let written: Result<(), core.Error> = x.writing.with { mut _x => try x.leave_out(name) }
+    written?
+    daemon.log.say("removed the indexer $name")
+    x.list()?
+}
+
+fn Indexers.leave_out(x: Indexers, name: str) needs { Changing } fails { core.Error } {
+    let listed = daemon.config.indexers(x.paths)?
+    let before = listed.entries.len()
+    listed.entries.retain({ e => e.name != name })
+    if listed.entries.len() == before { fail core.Error.new(.NotFound, "no indexer is named ${core.text.quoted(name)}").hinted("torrential indexers lists them") }
+    listed.disabled.retain({ d => d != name })
+    x.apply(listed, "torrential indexers remove")?
+}
+
+/// `text` as an http or https URL with no API key in its query, and the key: `key`, else the one the URL held.
+fn parse(text: str, key: Option<core.ApiKey>) -> (std.url.Url, Option<core.ApiKey>) fails { core.Error } {
+    let whole = search.web_url(text) ?? fail core.Error.new(.Usage, "the indexer's address is not an http or https URL")
+        .hinted("pass its address, such as http://127.0.0.1:9696 for Prowlarr")
+    let url = search.parse_url(whole) ?? fail core.Error.new(.Usage, "the indexer's address is not an http or https URL")
+    let held: Option<core.ApiKey> = .None
+    let kept: Vec<(str, str)> = []
+    for pair in search.query_pairs(url.query ?? "") { if core.text.ascii_lower(pair.0) == "apikey" { held = core.ApiKey.new(pair.1) } else { kept.push(pair.clone()) } }
+    let bare = search.replace_query(url, .None)
+    (if kept.is_empty() { bare } else { search.with_query(bare, kept) }, if key.is_some() { key.clone() } else { held })
+}
+
+/// A `--source` name: lowercase letters, digits, `-`, `_`, and `.`.
+fn valid(name: str) fails { core.Error } {
+    let fits = !name.is_empty()
+    for c in name.chars() { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') { fits = false } }
+    if !fits { fail core.Error.new(.Usage, "the name ${core.text.quoted(name)} is not a source name").hinted("use lowercase letters, digits, '-', '_', or '.'") }
+}
+
+/// Whether a built-in source or an entry other than the one at `except` is named `name`.
+fn taken(listed: daemon.config.Indexers, name: str, except: Option<u64>) -> bool {
+    if search.builtin(name) { return true }
+    for i in 0..listed.entries.len() { if except != .Some(i) && listed.entries[i].name == name { return true } }
+    false
+}
+
+/// `name`, or the first of `name-2`, `name-3` and on that is free.
+fn free(listed: daemon.config.Indexers, name: str) -> str {
+    if !taken(listed, name, .None) { return name.clone() }
+    let n: u64 = 2
+    while taken(listed, "$name-$n", .None) { n += 1 }
+    "$name-$n"
+}
+
+/// A name for the endpoint at `url`: a Jackett indexer's ID, a Prowlarr indexer's number, or the host.
+fn derived(url: std.url.Url) -> str {
+    let segments = [s.clone() for s in core.text.split(url.path, "/") if !s.is_empty()]
+    for i in 0..segments.len().saturating_sub(2) {
+        if segments[i] == "indexers" && segments[i + 2] == "results" { return slug(if segments[i + 1] == "all" { "jackett" } else { segments[i + 1].clone() }) }
+    }
+    if segments.len() == 2 { if segments[1] == "api" && core.text.parse_u32(segments[0]).is_some() { return slug("prowlarr-${segments[0]}") } }
+    slug(url.host)
+}
+
+/// `name` as a source name: lowercase, with a `-` for each run of other characters.
+fn slug(name: str) -> str {
+    let out = ""
+    for c in core.text.lower_each(core.text.trim(name)).chars() {
+        if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '_' { std.text.push_scalar(mut out, c) } else if !out.ends_with("-") { out.push("-") }
+    }
+    while out.starts_with("-") || out.starts_with(".") { out = out[1..out.len()].clone() }
+    while out.ends_with("-") || out.ends_with(".") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { "indexer" } else { out }
+}

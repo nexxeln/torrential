@@ -20,6 +20,8 @@ pub struct Ctx {
     pub strangers: daemon.http.Strangers
     /// The TVs on the home network, and the casts playing on them.
     pub casts: daemon.cast.Casts
+    /// The Torznab indexers in config.yaml.
+    pub indexers: daemon.indexers.Indexers
     /// Set once the server stops.
     over: std.sync.Atomic<bool>
 }
@@ -64,8 +66,9 @@ pub fn Ctx.ended(c: Ctx) -> bool { c.over.load(.Acquire) }
 
 /// Frees what the engine kept while it ran.
 pub fn Ctx.close(move c: Ctx) needs { std.sys.Fs } {
-    let Ctx { hub, machine, media, news, devices, strangers, casts, .. } = c
+    let Ctx { hub, machine, media, news, devices, strangers, casts, indexers, .. } = c
     casts.close()
+    indexers.close()
     strangers.close()
     devices.close()
     news.close()

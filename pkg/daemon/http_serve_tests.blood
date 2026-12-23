@@ -2,7 +2,7 @@
 namespace daemon
 
 bundle Served = {
-    Rigged, Finder, daemon.cast.Engine, daemon.cast.Lan, host.Calls, host.NetworkCalls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    Rigged, Finder, daemon.cast.Engine, daemon.cast.Lan, host.Calls, host.NetworkCalls, search.Web, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
 }
 
 /// No TV is ever found, and nothing plays on one.
@@ -50,6 +50,7 @@ fn app() -> Vec<daemon.web.Asset> {
 
 /// The context of an engine whose home is `root`, and the socket it listens on.
 fn context(root: str, hub: std.sync.Shared<Hub>, exposure: Exposure) -> (Ctx, daemon.http.Listener) needs { Served } fails { core.Error } {
+    let paths = paths_in(root)?
     let devices = daemon.devices.Devices.open(Db { path: "$root/state.db" }, exposure)?
     errdefer devices.close()
     let listener = first_door(devices.reach().0)?
@@ -59,10 +60,18 @@ fn context(root: str, hub: std.sync.Shared<Hub>, exposure: Exposure) -> (Ctx, da
     let machine = Detector.detected(core.Machine { os: .Linux, display: .None, arch: .Some(.X86_64), language: .None }, "$root/downloads")
     (Ctx {
         hub: hub.share(), machine: std.sync.Shared.new(machine), version: "0.1.0", preferred: .Given(core.Preferences {}), http_port: port, assets: app(),
-        media: daemon.media.State.new(), news: daemon.switch.Board.new(), devices, strangers: daemon.http.Strangers.new(), casts,
+        media: daemon.media.State.new(), news: daemon.switch.Board.new(), devices, strangers: daemon.http.Strangers.new(), casts, indexers: daemon.indexers.Indexers.new(paths, env_in(root)),
         over: std.sync.Atomic.new<bool>(false),
     }, listener)
 }
+
+/// The environment of an engine whose home is `root`.
+fn env_in(root: str) -> Env { Env.of([("HOME", "$root/home"), ("TORRENTIAL_HOME", "$root/home")]) }
+
+fn paths_in(root: str) -> Paths fails { core.Error } { Paths.resolve(env_in(root), 501, .None)? }
+
+/// A web where every request takes too long.
+layer NoWeb: search.Web { fn ask(_ask: search.Ask, _at: u64, _events: std.sync.Channel<search.Event>) -> search.Reply fails { search.FetchError } { fail .Timeout(0) } }
 
 fn first_door(reach: daemon.devices.Reach) -> daemon.http.Listener needs { std.sys.Net } fails { core.Error } {
     let found: Option<daemon.http.Listener> = try daemon.http.bind([], reach)
@@ -234,7 +243,7 @@ fn lettered(path: str, size: u64) -> str needs { std.sys.Fs } {
 }
 
 test "the app answers for its pages and not for missing scripts" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _r, ctx =>
         let page = asks(ctx, "GET", "/", [], "")
         expect(page.status == 200 && page.body.starts_with("<!doctype html>"))
@@ -250,7 +259,7 @@ test "the app answers for its pages and not for missing scripts" {
 }
 
 test "one player connection gets whole files, ranges and refusals" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { whole_files_and_ranges(r, ctx)? }) })? })? } }
 }
 
@@ -283,7 +292,7 @@ fn whole_files_and_ranges(r: Rig, ctx: Ctx) needs { Served } fails { core.Error 
 }
 
 test "a player gets a range once the engine has its pieces" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { a_range_that_arrives(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -309,7 +318,7 @@ fn a_range_that_arrives(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Serv
 }
 
 test "a player that leaves while its bytes are still to come ends its stream" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { leaves(r, ctx)? }) })? })? } }
 }
 
@@ -325,7 +334,7 @@ fn leaves(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 }
 
 test "a player that asks while an update installs hears to try again" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { updating_meanwhile(r, ctx)? }) })? })? } }
 }
 

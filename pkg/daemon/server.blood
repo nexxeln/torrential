@@ -79,7 +79,10 @@ fn single(ctx: daemon.Ctx, request: core.Request) -> core.Response needs { daemo
         .RemoveDevice { id } => .Devices { list: ctx.devices.remove(id, ctx.http_port)? },
         .Tvs { fresh } => .Tvs { list: ctx.casts.search(fresh) },
         .CastControl { tv, action } => .Cast { cast: ctx.casts.control(tv, action)? },
-        .Titles { .. } | .Title { .. } | .Sources { .. } | .Home | .Follow { .. } | .Indexers | .AddIndexer { .. } | .RemoveIndexer { .. } => fail core.Error.internal("this engine does not answer this request yet"),
+        .Indexers => .Indexers { list: ctx.indexers.list()? },
+        .AddIndexer { url, name, key } => .Indexers { list: ctx.indexers.add(url, name, key)? },
+        .RemoveIndexer { name } => .Indexers { list: ctx.indexers.remove(name)? },
+        .Titles { .. } | .Title { .. } | .Sources { .. } | .Home | .Follow { .. } => fail core.Error.internal("this engine does not answer this request yet"),
     }
 }
 
