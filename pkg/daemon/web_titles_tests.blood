@@ -725,6 +725,72 @@ test "title web: a play says to hear the chosen language before the film's own" 
     }
 }
 
+/// Takes the engine's connection as mpv does, reads its three questions, says `told` and quits.
+fn stands_in_for_mpv(door: std.os.Fd, told: str) -> Vec<str> needs { std.os.Libc, std.sys.Net } {
+    let came: Option<std.os.Fd> = try std.os.unix_accept(door)
+    match move came {
+        .Some(fd) => {
+            let got = std.bytes.Bytes.new()
+            while lines_of(std.text.from_utf8_lossy(got.view_of())).len() < 3 { if (std.sys.Net.recv_upto(fd, mut got, 4096) ?? 0) == 0 { break } }
+            let bytes: [u8] = told
+            let _: Option<()> = try { let _ = std.sys.Net.send(fd, bytes)? }
+            std.sys.Net.close_quiet(move fd)
+            lines_of(std.text.from_utf8_lossy(got.view_of()))
+        }
+        .None => [],
+    }
+}
+
+fn web_follows(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let video = core.VideoRef.parse("tt0063350")?
+    let path = "${r.root}/player.sock"
+    let opened: Option<std.os.Fd> = try std.os.unix_listen(path, 1)
+    match move opened {
+        .Some(door) => {
+            expect(reply_to(ctx, .Follow { video: video.clone(), release: .None, socket: path.clone() }) == core.Response.Ok)
+            let asked = stands_in_for_mpv(door, "{\"event\":\"property-change\",\"id\":2,\"name\":\"duration\",\"data\":5760.0}\n{\"event\":\"property-change\",\"id\":1,\"name\":\"time-pos\",\"data\":600.5}\n")
+            alike(asked, ["{\"command\":[\"observe_property\",$n,\"$name\"]}" for (n, name) in [(1u8, "time-pos"), (2u8, "duration"), (3u8, "pause")]])
+            std.sys.Net.close_quiet(move door)
+        }
+        .None => expect(false),
+    }
+    let deadline = std.sys.Clock.now() + 5 * SECOND
+    while there(path) { expect(std.sys.Clock.now() < deadline); nap(10) }
+    expect(ctx.titles.resume_at(video)? == .Some(600.5))
+}
+
+test "title web: a player torrential play opened is followed through its socket until it quits" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_follows(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+/// The made-up catalogue, which counts how often it is asked for a title's languages.
+layer Counted(asked: std.sync.Shared<std.sync.Atomic<u64>>): daemon.titles.Catalog {
+    fn online() -> bool { true }
+    fn search(words: str) -> Vec<core.TitleCard> fails { core.Error } { provide { daemon.fake.Films(true) } { daemon.titles.Catalog.search(words)? } }
+    fn title(id: core.TitleId) -> core.TitleDetails fails { core.Error } { provide { daemon.fake.Films(true) } { daemon.titles.Catalog.title(id)? } }
+    fn kept(id: core.TitleId) -> Option<core.TitleDetails> { provide { daemon.fake.Films(true) } { daemon.titles.Catalog.kept(id) } }
+    fn namesakes(card: core.TitleCard) -> Vec<core.TitleCard> fails { core.Error } { provide { daemon.fake.Films(true) } { daemon.titles.Catalog.namesakes(card)? } }
+    fn anime(_details: core.TitleDetails) -> Option<Vec<str>> { .None }
+    fn languages(_details: core.TitleDetails, _within: u64) -> Vec<core.Language> { asked.with { a => let _ = a.fetch_add(1, .AcqRel) }; [] }
+    fn art(id: core.TitleId, kind: core.ArtKind) -> search.Picture fails { core.Error } { provide { daemon.fake.Films(true) } { daemon.titles.Catalog.art(id, kind)? } }
+}
+
+test "title web: opening a title's page looks up its languages for the play it leads to" {
+    let asked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new(std.sync.Atomic.new<u64>(0))
+    defer std.sync.Shared.release(move asked)
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Counted(asked), NoSearch, NoSubtitles } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx =>
+            expect(gets(ctx, "/api/title?id=tt0063350").status == 200)
+            let deadline = std.sys.Clock.now() + 5 * SECOND
+            while asked.with({ a => a.load(.Acquire) }) == 0 { expect(std.sys.Clock.now() < deadline); nap(10) }
+        })? })? }
+    }
+}
+
 fn web_fetch_begins(ctx: Ctx, swarm: daemon.fake.Swarm, asked: std.sync.Atomic<u64>) needs { Served } {
     swarm.publish(matroska_film())
     alike([line_text(last_of(web_play(ctx, NIGHT_ASK)))], ["playing tt0063350 b1b1b1 file 0 at null"])
