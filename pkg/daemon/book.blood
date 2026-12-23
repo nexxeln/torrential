@@ -1,0 +1,246 @@
+/// The downloads: what the person wants of each, what the engine does with it now, and how that shows.
+namespace daemon
+
+/// Times inside the engine are readings of `std.sys.Clock.now`, in nanoseconds.
+pub const SECOND: u64 = 1_000_000_000
+
+const ETA_AFTER: u64 = 10_000_000_000
+
+/// What the person wants of a download, or how it ended.
+@derive(Eq, Show)
+pub enum Intent {
+    Running,
+    Paused,
+    Done { finished_at: i64 },
+    Failed { error: core.Error },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Observed { Absent, InEngine(Phase) }
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Metadata,
+    Checking,
+    Downloading,
+    Pausing,
+    Paused,
+    Finishing { writes_stopped: bool },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verify { Report, Repair }
+
+pub fn status(intent: Intent, observed: Observed) -> core.JobStatus {
+    if observed == Observed.InEngine(.Checking) { return .Checking }
+    match intent {
+        .Done { finished_at } => .Done { finished_at },
+        .Failed { error } => .Error { error: error.clone() },
+        .Paused => .Paused,
+        .Running => match observed {
+            .Absent | .InEngine(.Paused) => .Queued,
+            .InEngine(.Metadata) => .Metadata,
+            .InEngine(_) => .Downloading,
+        },
+    }
+}
+
+pub fn Observed.occupies_slot(o: Observed) -> bool { o is .InEngine(.Metadata | .Checking | .Downloading | .Finishing { .. }) }
+
+pub fn Observed.in_engine(o: Observed) -> bool { o is .InEngine(_) }
+
+@derive(Eq, Show)
+pub struct JobRecord {
+    pub id: core.TorrentId
+    pub info_hash: core.InfoHash
+    pub name: Option<str>
+    pub dir: str
+    pub selection: core.Selection
+    pub cap: daemon.admission.Cap
+    pub magnet: Option<str>
+    pub added_at: i64
+    pub intent: Intent
+    pub verified: u64
+    pub piece_map: Option<core.PieceMap>
+    pub files_verified: Option<Vec<u64>>
+    pub title: Option<Linked>
+    pub home: Home
+}
+
+/// Where a download's files live, which decides who may delete them.
+@derive(Copy, Eq, Show)
+pub enum Home {
+    /// The downloads folder or a folder the person chose. Its files go only when the person asks.
+    Folder,
+    /// A folder of its own inside torrential's plays folder.
+    Plays(Play),
+}
+
+/// A download in torrential's plays folder.
+@derive(Copy, Eq, Show)
+pub struct Play {
+    /// Unix milliseconds of when someone last pressed play on it or streamed it.
+    pub watched_at: i64
+    /// The person asked for it by hand with `get`, so it never leaves the plays folder or stops by itself.
+    pub by_hand: bool
+    /// The folder torrential made for it, which is the only one deleted for it.
+    pub folder: host.Identity
+}
+
+/// The title a download was made for, and whether it ever reached playing.
+@derive(Eq, Show)
+pub struct Linked { pub link: core.TitleLink, pub played: bool }
+
+pub struct JobEntry {
+    pub record: JobRecord
+    pub metainfo: Option<Metainfo>
+    pub observed: Observed
+    pub stats: Stats = Stats {}
+    priv receiving_since: Option<u64> = .None
+    priv rate_settled: bool = false
+    priv unsourced: u64 = 0
+    priv unsourced_at: Option<u64> = .None
+    pub verify: Option<Verify> = .None
+}
+
+pub fn JobEntry.new(move record: JobRecord, move metainfo: Option<Metainfo>, observed: Observed) -> JobEntry { JobEntry { record, metainfo, observed } }
+
+/// Takes in what the engine measured `at` that time.
+pub fn JobEntry.sample(mut j: JobEntry, stats: Stats, at: u64) {
+    if stats.down_rate == 0 { j.receiving_since = .None } else if j.receiving_since.is_none() { j.receiving_since = .Some(at) }
+    j.rate_settled = match j.receiving_since { .Some(since) => at - since >= ETA_AFTER, .None => false }
+    let unsourced = match stats.missing { .Some(m) => m.pieces > 0 && m.unavailable == m.pieces, .None => false }
+    if j.observed != Observed.InEngine(.Downloading) || stats.peers > 0 && !unsourced { j.forget_sources() }
+    else if stats.peers == 0 { j.unsourced_at = .None }
+    else {
+        if j.unsourced_at is .Some(last) { j.unsourced = j.unsourced + (at - last) }
+        j.unsourced_at = .Some(at)
+    }
+    j.stats = stats
+}
+
+/// For how many nanoseconds peers have been connected while none had any piece that is missing.
+pub fn JobEntry.unsourced_for(j: JobEntry) -> Option<u64> { if j.unsourced_at.is_some() { .Some(j.unsourced) } else { .None } }
+
+pub fn JobEntry.forget_sources(mut j: JobEntry) { j.unsourced = 0; j.unsourced_at = .None }
+
+pub fn JobEntry.held_for_save(j: JobEntry) -> bool { j.record.intent is .Failed { .. } && j.observed == Observed.InEngine(.Paused) }
+
+pub fn JobEntry.wanted(j: JobEntry) -> Option<Vec<bool>> {
+    match j.metainfo {
+        .Some(m) => { let wanted: Option<Vec<bool>> = try daemon.layout.wanted(m, j.record.selection); wanted }
+        .None => .None,
+    }
+}
+
+/// The one file it takes, or else the torrent's folder.
+fn JobEntry.path(j: JobEntry) -> Option<str> needs { Disk } {
+    if j.metainfo is .Some(m) {
+        if j.wanted() is .Some(wanted) {
+            let targets = daemon.layout.targets(m, j.record.dir, wanted)
+            if targets.len() == 1 { return .Some(targets[0].clone()) }
+        }
+    }
+    match j.record.name { .Some(name) => .Some(daemon.layout.root(j.record.dir, name)), .None => .None }
+}
+
+pub fn JobEntry.selected_size(j: JobEntry) -> Option<u64> {
+    match (j.metainfo, j.wanted()) {
+        (.Some(m), .Some(wanted)) => {
+            let sum: u64 = 0
+            for i in 0..m.files.len() { if wanted[i] { sum += m.files[i].size } }
+            .Some(sum)
+        }
+        _ => .None,
+    }
+}
+
+pub fn JobEntry.verified(j: JobEntry) -> u64 {
+    if j.record.intent is .Done { .. } { return j.selected_size() ?? j.record.verified }
+    if j.observed.in_engine() { std.num.max<u64>(j.stats.verified, j.record.verified) } else { j.record.verified }
+}
+
+pub fn JobEntry.piece_map(j: JobEntry) -> Option<core.PieceMap> {
+    if j.observed.in_engine() { return if j.stats.piece_map.is_some() { j.stats.piece_map } else { j.record.piece_map } }
+    if j.record.intent is .Done { .. } { .None } else { j.record.piece_map }
+}
+
+pub fn JobEntry.remaining(j: JobEntry) -> u64 {
+    if !(j.record.intent is .Running) { return 0 }
+    match j.selected_size() { .Some(size) => less(size, j.verified()), .None => 0 }
+}
+
+fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// The download as clients see it. `waiting_for` names the network interface torrents are bound to while it is
+/// down, which a download that needs peers waits for.
+pub fn JobEntry.view(j: JobEntry, waiting_for: Option<str>) -> core.Job needs { Disk } {
+    let status = status(j.record.intent, j.observed)
+    let transferring = status is .Metadata | .Downloading
+    let waiting: Option<str> = if transferring { waiting_for.clone() } else { .None }
+    let size = j.selected_size()
+    let verified = j.verified()
+    // The engine's rates fade over seconds, and its peers on the interface that went down stay connected
+    // until they time out, though nothing reaches them.
+    let s = if transferring && waiting.is_none() { j.stats } else { Stats {} }
+    let eta: Option<u64> = match size {
+        .Some(size) => if s.down_rate > 0 && j.rate_settled && j.unsourced_at.is_none() { .Some((less(size, verified) + s.down_rate - 1) / s.down_rate) } else { .None },
+        .None => .None,
+    }
+    let r = j.record
+    core.Job {
+        id: r.id,
+        info_hash: r.info_hash,
+        name: match r.name { .Some(name) => .Some(core.text.sanitize(name)), .None => .None },
+        dir: r.dir.clone(),
+        path: j.path(),
+        status,
+        progress: core.Progress { size, verified, piece_map: j.piece_map(), down_rate: s.down_rate, up_rate: s.up_rate, peers: s.peers, seeds: s.seeds, eta },
+        selection: r.selection.clone(),
+        added_at: r.added_at,
+        title: match r.title { .Some(linked) => .Some(linked.link.clone()), .None => .None },
+        place: match r.home { .Folder => .Folder, .Plays(_) => .Plays },
+        waiting_for: waiting,
+    }
+}
+
+/// The downloads to start now, with at most `max_active` running. Streamed ones start at once and take no slot,
+/// and those in `held` do not count.
+pub fn to_start(jobs: [JobEntry], held: std.BTreeSet<core.TorrentId>, max_active: u64, streamed: std.BTreeSet<core.TorrentId>) -> Vec<core.TorrentId> {
+    let now: Vec<core.TorrentId> = []
+    let waiting: Vec<(i64, core.TorrentId)> = []
+    let active: u64 = 0
+    for job in jobs {
+        let id = job.record.id
+        if held.contains(id) { continue }
+        let watched = streamed.contains(id)
+        if job.observed.occupies_slot() { if !watched { active += 1 } }
+        else if job.record.intent is .Running && job.observed is .Absent | .InEngine(.Paused) {
+            if watched { now.push(id) } else { waiting.push((job.record.added_at, id)) }
+        }
+    }
+    now.sort()
+    waiting.sort()
+    for i in 0..std.num.min<u64>(less(max_active, active), waiting.len()) { now.push(waiting[i].1) }
+    now
+}
+
+const STEM: u64 = 16
+
+/// The name of a play's folder: the first 16 hex digits of its torrent's ID, a dash, and a number. Always one
+/// part of a path.
+@derive(Eq, Show)
+pub struct PlayName { priv name: str }
+
+/// The `n`th name for a play of `id`.
+pub fn PlayName.new(id: core.TorrentId, n: u32) -> PlayName { PlayName { name: "${id.hex()[0..STEM]}-$n" } }
+
+pub fn PlayName.parse(name: str) -> Option<PlayName> {
+    let parts = match core.text.split_once(name, "-") { .Some(p) => p, .None => return .None }
+    let stem: [u8] = parts.0
+    if stem.len != STEM || parts.1.len() > 10 || !core.text.is_digits(parts.1) { return .None }
+    for b in stem { if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return .None } }
+    .Some(PlayName { name: name.clone() })
+}
+
+pub fn PlayName.text(p: PlayName) -> str { p.name.clone() }

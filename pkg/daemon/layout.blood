@@ -1,0 +1,59 @@
+/// Which files of a torrent a download takes, and where each one is on disk.
+namespace daemon.layout
+
+/// Which of the torrent's files `selection` picks.
+pub fn wanted(m: daemon.Metainfo, selection: core.Selection) -> Vec<bool> fails { core.Error } {
+    match selection {
+        .All => Vec.filled(m.files.len(), true),
+        .Patterns(patterns) => daemon.selection.compile(patterns)?.of([f.path.clone() for f in m.files], patterns, m.name, m.info_hash.id().hex())?,
+    }
+}
+
+/// Where the files `wanted` picks are on disk.
+pub fn targets(m: daemon.Metainfo, dir: str, wanted: Vec<bool>) -> Vec<str> needs { daemon.Disk } {
+    let out: Vec<str> = []
+    for i in 0..m.files.len() { if wanted[i] { out.push(path(m, m.files[i], dir)) } }
+    out
+}
+
+/// Where `file` of a download in `dir` is on disk.
+pub fn path(m: daemon.Metainfo, file: daemon.MetaFile, dir: str) -> str needs { daemon.Disk } { daemon.files.join(daemon.Disk.on_disk(dir), relative(m, file)) }
+
+/// Where `file` is inside the download's folder, which can differ from the name the torrent lists.
+pub fn relative(m: daemon.Metainfo, file: daemon.MetaFile) -> str needs { daemon.Disk } {
+    daemon.Disk.on_disk(if m.single_file { m.name.clone() } else { daemon.files.join(m.name, file.path) })
+}
+
+/// The torrent's folder or single file in `dir`.
+pub fn root(dir: str, name: str) -> str needs { daemon.Disk } { daemon.Disk.on_disk(daemon.files.join(dir, name)) }
+
+/// Where a download writes in `dir`: at or below the torrent's folder or single file, and to the parts file
+/// that keeps the pieces a selected file shares with one that is not selected.
+pub fn footprint(m: daemon.Metainfo, dir: str) -> Vec<str> needs { daemon.Disk } {
+    [root(dir, m.name), daemon.Disk.on_disk(daemon.files.join(dir, parts_file(m.info_hash)))]
+}
+
+/// The parts file is named after the torrent's v2 hash cut to 20 bytes, or after its v1 hash when it has no
+/// v2 one, and is in the download folder.
+fn parts_file(hash: core.InfoHash) -> str {
+    let hex = match hash.v2() {
+        .Some(v2) => std.enc.hex_str(v2[0..20]),
+        .None => hash.id().hex(),
+    }
+    ".$hex.parts"
+}
+
+const EXECUTABLE: [str; 25] = [
+    "exe", "msi", "bat", "cmd", "com", "scr", "pif", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta", "jar", "sh",
+    "command", "app", "dmg", "pkg", "apk", "lnk", "cpl", "run", "reg",
+]
+
+/// The files that could harm the computer when opened: programs in a torrent that is mostly video or sound.
+pub fn risks(m: daemon.Metainfo) -> Vec<Option<core.FileRisk>> {
+    let media: u64 = 0
+    for f in m.files { if core.FileType.of(f.path) is .Some(t) { if t.media { media += f.size } } }
+    let mostly = media * 2 > m.total()
+    let out: Vec<Option<core.FileRisk>> = []
+    for f in m.files { out.push(if mostly && core.text.has(EXECUTABLE, core.extension(f.path)) { .Some(.Executable) } else { .None }) }
+    out
+}

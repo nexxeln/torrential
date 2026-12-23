@@ -1,0 +1,49 @@
+/// The made-up torrents of the test engine, which a test setting starts in place of the real one.
+namespace daemon.fake
+
+/// A `.torrent` file as the test engine writes it: JSON with its hash, name and files.
+@derive(Eq, Show, std.Json)
+pub struct TorrentFile { pub info_hash: core.InfoHash, pub name: str, pub files: Vec<File> }
+
+/// A file of a made-up torrent, which is `["path", size]` in JSON.
+@derive(Eq, Show)
+pub struct File { pub path: str, pub size: u64 }
+
+impl std.Json for File {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.json.put_str(mut out, mut at, x.path)
+        std.json.put(mut out, mut at, ",${x.size}]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> File fails { std.json.Bad } { File.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> File fails { std.json.Bad } {
+        skip(bytes, mut at, '[')?
+        let path = std.json.get_str(bytes, mut at)?
+        skip(bytes, mut at, ',')?
+        let size = value<u64>(bytes, mut at, depth)?
+        skip(bytes, mut at, ']')?
+        File { path, size }
+    }
+    fn absent() -> File fails { std.json.Bad } { fail core.codec.missing("a file") }
+}
+
+fn value<T: std.Json>(bytes: [u8], mut at: u64, depth: u64) -> T fails { std.json.Bad } { T.from_json_at(bytes, mut at, depth)? }
+
+fn skip(bytes: [u8], mut at: u64, mark: u8) fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes, at)
+    if at >= bytes.len || bytes[at] != mark { fail core.codec.bad(at, "a path and a size", .Other) }
+    at = std.json.skip_ws(bytes, at + 1)
+}
+
+pub fn TorrentFile.bytes(t: TorrentFile) -> Vec<u8> { let text = std.json.encode(t); let bytes: [u8] = text; bytes.to_vec() }
+
+pub fn TorrentFile.metainfo(t: TorrentFile) -> daemon.Metainfo fails { core.Error } {
+    let files = [daemon.MetaFile { path: f.path.clone(), size: f.size } for f in t.files]
+    let single = t.files.len() == 1 && t.files[0].path == t.name
+    daemon.Metainfo.new(t.info_hash, t.name.clone(), move files, single, t.bytes())?
+}
+
+pub fn parse(bytes: [u8]) -> daemon.Metainfo fails { core.Error } {
+    let read: Result<TorrentFile, std.json.Bad> = try { std.json.decode<TorrentFile>(std.text.from_utf8_lossy(bytes))? }
+    match read { .Ok(t) => t.metainfo()?, .Err(_) => fail core.Error.new(.InvalidTorrent, "not a torrent file: it is not JSON") }
+}

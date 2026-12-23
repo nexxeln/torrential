@@ -1,0 +1,63 @@
+namespace daemon
+
+/// What a test says is on the fake disk.
+pub shareable service FakeDisk {
+    fn directory(path: str);
+    fn file(path: str, allocated: u64);
+    fn link(path: str);
+    fn set_free(free: u64);
+    /// Adds `bytes` to what is free once the real folder `path` is gone, as deleting it would.
+    fn frees(path: str, bytes: u64);
+    /// Makes every look at `folder`, or at anything in it, wait until it is let go, as macOS has a new program
+    /// wait to open ~/Downloads until the person answers its prompt.
+    fn stall(folder: str);
+    fn let_go(folder: str);
+}
+
+struct FakeFiles {
+    space: Space
+    freeing: Vec<(str, u64)> = []
+    paths: std.BTreeSet<str> = std.BTreeSet.new()
+    links: std.BTreeSet<str> = std.BTreeSet.new()
+    allocated: Map<str, u64> = Map.new()
+    stalled: Vec<str> = []
+}
+
+fn fake_files(space: Space) -> std.sync.Shared<std.sync.Mutex<FakeFiles>> { std.sync.Shared.new_mutex<FakeFiles>(FakeFiles { space }) }
+
+fn within(path: str, folder: str) -> bool { path == folder || path.starts_with("$folder/") }
+
+/// Waits while `path` is in a stalled folder.
+fn answer(state: std.sync.Shared<std.sync.Mutex<FakeFiles>>, path: str) needs { std.sys.Clock } {
+    while state.with_mutex({ mut s => let held = false; for f in s.stalled { held = held || within(path, f) }; held }) { std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 }) }
+}
+
+/// A disk with `space`, and what a test puts on it. Which folder a path names, and what is there that no test
+/// put there, is the real disk's answer.
+pub layer Disk.Fake(space: Space): Disk, FakeDisk needs { host.Calls, std.os.Libc, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<FakeFiles>> = fake_files(space)
+    fn space(path: str) -> Space fails { std.sys.IoError } {
+        answer(state, path)
+        let (space, freeing) = state.with_mutex({ mut s => (s.space, s.freeing.clone()) })
+        for f in freeing { if host.entry(f.0)?.is_none() { space.free += f.1 } }
+        space
+    }
+    fn lineage(path: str) -> Vec<host.Identity> fails { std.sys.IoError } { answer(state, path); host.lineage(path)? }
+    fn identity(path: str) -> host.Identity fails { std.sys.IoError } { answer(state, path); host.identity(path)? }
+    fn entry(path: str) -> Option<host.Entry> fails { std.sys.IoError } {
+        answer(state, path)
+        let made = state.with_mutex({ mut s => (s.paths.contains(path), s.allocated.get_cloned(path)) })
+        if !made.0 { return host.entry(path)? }
+        let bytes = made.1 ?? 0
+        .Some(host.Entry { identity: host.Identity { device: 1, inode: 1 }, kind: if made.1.is_some() { .File } else { .Folder }, len: bytes, bytes })
+    }
+    fn is_link(path: str) -> bool { answer(state, path); state.with_mutex({ mut s => s.links.contains(path) }) }
+    fn on_disk(path: str) -> str { path.clone() }
+    fn directory(path: str) { state.with_mutex({ mut s => let _ = s.paths.insert(path.clone()); let _ = s.allocated.remove(path) }) }
+    fn file(path: str, allocated: u64) { state.with_mutex({ mut s => let _ = s.paths.insert(path.clone()); s.allocated.insert(path.clone(), allocated) }) }
+    fn link(path: str) { state.with_mutex({ mut s => let _ = s.paths.insert(path.clone()); let _ = s.links.insert(path.clone()) }) }
+    fn set_free(free: u64) { state.with_mutex({ mut s => s.space.free = free }) }
+    fn frees(path: str, bytes: u64) { state.with_mutex({ mut s => s.freeing.push((path.clone(), bytes)) }) }
+    fn stall(folder: str) { state.with_mutex({ mut s => s.stalled.push(folder.clone()) }) }
+    fn let_go(folder: str) { state.with_mutex({ mut s => s.stalled.retain({ f => f != folder }) }) }
+}

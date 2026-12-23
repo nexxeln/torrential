@@ -1,0 +1,55 @@
+/// Magnet links: reading one, and writing one from a torrent's hash.
+namespace daemon
+
+@derive(Eq, Show)
+pub struct Magnet { pub info_hash: core.InfoHash, pub name: Option<str>, pub exact_length: Option<u64>, pub uri: str }
+
+/// The multihash prefix of a SHA-256 digest: code 0x12, length 0x20.
+const BTMH_SHA256: str = "1220"
+
+fn not_a_magnet(why: str) -> core.Error {
+    core.Error.new(.InvalidRef, "not a valid magnet link: $why").hinted("pass the whole magnet link in single quotes")
+}
+
+pub fn Magnet.parse(uri: str) -> Magnet fails { core.Error } {
+    let url = match search.parse_url(uri) { .Some(url) => url, .None => fail not_a_magnet("it does not parse as a URI") }
+    if url.scheme != "magnet" { fail not_a_magnet("it does not start with magnet:?") }
+    let v1: Option<[u8; 20]> = .None
+    let v2: Option<[u8; 32]> = .None
+    let name: Option<str> = .None
+    let exact_length: Option<u64> = .None
+    for pair in search.query_pairs(url.query ?? "") {
+        if pair.0 == "xt" {
+            if core.text.after(pair.1, "urn:btih:") is .Some(hash) {
+                v1 = match core.parse_infohash(hash) { .Some(.V1(h)) => .Some(h), _ => fail not_a_magnet("its btih hash is not 40 hex or 32 base32 characters") }
+            } else if core.text.after(pair.1, "urn:btmh:") is .Some(hash) {
+                let digest = match core.text.after(hash, BTMH_SHA256) { .Some(d) => d, .None => fail not_a_magnet("its btmh hash is not SHA-256") }
+                v2 = match core.parse_infohash(digest) { .Some(.V2(h)) => .Some(h), _ => fail not_a_magnet("its btmh hash is not 64 hex characters") }
+            }
+        } else if pair.0 == "dn" {
+            let shown = core.text.sanitize(pair.1)
+            name = if shown.is_empty() { .None } else { .Some(shown) }
+        } else if pair.0 == "xl" { exact_length = core.text.parse_u64(pair.1) }
+    }
+    let info_hash: core.InfoHash = match (v1, v2) {
+        (.Some(v1), .Some(v2)) => .Hybrid { v1, v2 },
+        (.Some(v1), .None) => .V1(v1),
+        (.None, .Some(v2)) => .V2(v2),
+        (.None, .None) => fail not_a_magnet("it has no btih or btmh hash"),
+    }
+    Magnet { info_hash, name, exact_length, uri: uri.clone() }
+}
+
+pub fn Magnet.has_trackers(m: Magnet) -> bool {
+    match search.parse_url(m.uri) {
+        .Some(url) => { for pair in search.query_pairs(url.query ?? "") { if pair.0 == "tr" { return true } }; false }
+        .None => false,
+    }
+}
+
+pub fn Magnet.of_hash(info_hash: core.InfoHash) -> Magnet {
+    let parts: Vec<str> = []
+    if info_hash.v1() is .Some(h) { parts.push("xt=urn:btih:${std.enc.hex_str(h)}") }
+    if info_hash.v2() is .Some(h) { parts.push("xt=urn:btmh:$BTMH_SHA256${std.enc.hex_str(h)}") }
+    Magnet { info_hash, name: .None, exact_length: .None, uri: "magnet:?${core.text.join(parts, "&")}" }
+}

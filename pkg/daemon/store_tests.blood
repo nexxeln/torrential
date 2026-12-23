@@ -1,0 +1,294 @@
+namespace daemon
+
+fn id_of(n: u8) -> core.TorrentId { core.TorrentId { bytes: [n; 20] } }
+
+fn stored_job(n: u8) -> JobRecord {
+    JobRecord {
+        id: id_of(n), info_hash: .Hybrid { v1: [n; 20], v2: [n + 1; 32] }, name: .Some("job $n"), dir: "/dl", selection: .Patterns(["*.mkv"]),
+        cap: daemon.admission.Cap { bytes: 7, from_setup: true }, magnet: .Some("magnet:?xt=urn:btih:x"), added_at: 100, intent: .Running, verified: 0,
+        piece_map: .None, files_verified: .None, title: .None, home: .Folder,
+    }
+}
+
+fn b(text: str) -> Vec<u8> { let bytes: [u8] = text; bytes.to_vec() }
+
+fn open_at(path: str) -> Store needs { std.sys.Fs } fails { core.Error } { Store.open(Db.connect(path)?)? }
+
+/// An `assert` where a database is open, which has to be closed on every way out.
+fn expect(ok: bool) { assert ok }
+
+/// Runs `body` on a database of its own, given its path.
+fn with_db(body: |str| -> () from { body } fails E) needs { std.sys.Fs, std.sys.Env } fails { E, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("store")?
+    let path = "${dir.path()}/state.db"
+    defer { let _ = try dir.close() }
+    body(path)?
+}
+
+fn intents(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let map = core.PieceMap.of_text("${"8".repeat(32)}${"-".repeat(32)}")
+    let full = Intent.Failed { error: core.Error.new(.DiskFull, "full").hinted("free some") }
+    let store = open_at(path)?
+    {
+        defer Store.close(move store)
+        store.insert(stored_job(1), .Some(b("torrent")), 100)?
+        store.set_intent(id_of(1), full)?
+        store.insert(stored_job(3), .None, 100)?
+        store.finish(id_of(3), 200, b("resume"), 42)?
+        store.insert(stored_job(5), .None, 100)?
+        store.save_resume(id_of(5), b("resume"), 9, map, .Some([4, 5]), 150)?
+    }
+    let store = open_at(path)?
+    defer Store.close(move store)
+    let jobs = store.jobs()?
+    expect(jobs[0].record.intent == full)
+    expect(jobs[0].metainfo == Option.Some(b("torrent")))
+    let done = stored_job(3)
+    done.intent = .Done { finished_at: 200 }
+    done.verified = 42
+    expect(jobs[1].record == done)
+    let saved = stored_job(5)
+    saved.verified = 9
+    saved.piece_map = map
+    saved.files_verified = .Some([4, 5])
+    expect(jobs[2].record == saved)
+    expect(store.resume(id_of(3))? == Option.Some(b("resume")))
+}
+
+test "downloads round-trip through every intent" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => intents(path)? })? } }
+
+fn links_kept(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let link = core.TitleLink { title: core.TitleId.parse("tt9999901")?, span: core.Span.parse("s1")?, release: .Some(.Torrent(id_of(1))) }
+    let store = open_at(path)?
+    {
+        defer Store.close(move store)
+        let made = stored_job(1)
+        made.title = .Some(Linked { link: link.clone(), played: false })
+        store.insert(made, .None, 100)?
+        store.insert(stored_job(3), .None, 100)?
+        store.link(id_of(3), link, 110)?
+        store.played(id_of(3))?
+    }
+    let store = open_at(path)?
+    defer Store.close(move store)
+    let titles = [j.record.title.clone() for j in store.jobs()?]
+    expect(titles == [Option.Some(Linked { link: link.clone(), played: false }), Option.Some(Linked { link: link.clone(), played: true })])
+    let _ = store.remove(Tombstone { id: id_of(1), name: .None, path: .None, removed_at: 120 }, .None)?
+    expect([j.record.id for j in store.jobs()?] == [id_of(3)])
+    expect(first_int(path, mut store.conn, "SELECT count(*) FROM job_titles")? == 1)
+}
+
+test "a title link keeps whether it played and goes with its download" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => links_kept(path)? })? } }
+
+fn checks(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let store = open_at(path)?
+    defer Store.close(move store)
+    store.insert(stored_job(6), .None, 100)?
+    store.finish(id_of(6), 200, b("every piece"), 42)?
+    let failed = Intent.Failed { error: core.Error.new(.VerificationFailed, "1 damaged piece") }
+    store.record_check(id_of(6), .Some(failed.clone()), 30, .None, [20, 10])?
+    let checked = stored_job(6)
+    checked.intent = failed.clone()
+    checked.verified = 30
+    checked.files_verified = .Some([20, 10])
+    expect(store.jobs()?[0].record == checked)
+    expect(store.resume(id_of(6))?.is_none())
+}
+
+test "a failed check replaces the progress and drops the resume data it contradicts" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => checks(path)? })? } }
+
+fn aliases(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let store = open_at(path)?
+    defer Store.close(move store)
+    store.insert(stored_job(1), .None, 100)?
+    expect(store.alias_owners(.V1([1; 20]))? == [id_of(1)])
+    expect(store.alias_owners(.V2([2; 32]))? == [id_of(1)])
+    expect(store.alias_owners(.V1([3; 20]))?.is_empty())
+}
+
+test "both hashes of a hybrid lead to one download" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => aliases(path)? })? } }
+
+fn removal(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let store = open_at(path)?
+    defer Store.close(move store)
+    store.insert(stored_job(1), .None, 100)?
+    let tomb = Tombstone { id: id_of(1), name: .Some("job 1"), path: .Some("/dl/job 1"), removed_at: 1000 }
+    let _ = store.remove(tomb, .None)?
+    expect(store.jobs()?.is_empty())
+    expect(store.tombstones(1060)? == [tomb])
+    expect(store.tombstones(1001 + TOMBSTONE_SECS)?.is_empty())
+}
+
+test "removal leaves a short tombstone" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => removal(path)? })? } }
+
+fn a_play(n: u8, watched_at: i64, by_hand: bool, folder: host.Identity) -> JobRecord {
+    let r = stored_job(n)
+    r.home = .Plays(Play { watched_at, by_hand, folder })
+    r
+}
+
+fn deletions(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let folder = host.Identity { device: std.u64.MAX, inode: 7 }
+    let store = open_at(path)?
+    let key: i64 = 0
+    {
+        defer Store.close(move store)
+        store.insert(a_play(1, 100_000, false, folder), .None, 100)?
+        store.insert(stored_job(2), .None, 100)?
+        store.watched(id_of(1), 250_999)?
+        store.by_hand(id_of(1))?
+        expect([j.record.home for j in store.jobs()?] == [Home.Plays(Play { watched_at: 250_000, by_hand: true, folder }), Home.Folder])
+        key = store.remove(Tombstone { id: id_of(1), name: .None, path: .None, removed_at: 300 }, .Some(Doomed { play: PlayName.new(id_of(1), 0), folder, bytes: 300 }))? ?? 0
+        store.left_to_delete(key, 200)?
+    }
+    let store = open_at(path)?
+    defer Store.close(move store)
+    expect(store.deletions()? == [Recorded { key, job: id_of(1), play: PlayName.new(id_of(1), 0), folder, bytes: 200 }])
+    expect(store.jobs()?.len() == 1)
+    store.deleted(key)?
+    expect(store.deletions()?.is_empty())
+}
+
+test "a play keeps its place, and its deletion outlives the engine until done" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => deletions(path)? })? } }
+
+fn homes(mut store: Store) -> Vec<(Home, Intent)> needs { std.sys.Fs } fails { core.Error } { [(j.record.home, j.record.intent.clone()) for j in store.jobs()?] }
+
+fn another_folder(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let store = open_at(path)?
+    defer Store.close(move store)
+    let first = host.Identity { device: 1, inode: 2 }
+    let stopped = core.Error.new(.PathConflict, "the plays folder it was in was moved")
+    expect(store.plays_folder()?.is_none())
+    store.use_plays_folder(first, stopped)?
+    let running = a_play(1, 100_000, false, host.Identity { device: 1, inode: 9 })
+    let done = a_play(2, 100_000, false, host.Identity { device: 1, inode: 9 })
+    done.intent = .Done { finished_at: 150 }
+    store.insert(running, .None, 100)?
+    store.insert(done, .None, 100)?
+    store.use_plays_folder(first, stopped)?
+    expect(homes(mut store)? == [(running.home, Intent.Running), (done.home, done.intent.clone())])
+    let moved = host.Identity { device: 1, inode: 3 }
+    store.use_plays_folder(moved, stopped)?
+    expect(store.plays_folder()? == Option.Some(moved))
+    expect(homes(mut store)? == [(Home.Folder, Intent.Failed { error: stopped.clone() }), (Home.Folder, done.intent.clone())])
+}
+
+test "a plays folder other than the one used before turns its plays into downloads in a folder" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => another_folder(path)? })? } }
+
+fn cached(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let store = open_at(path)?
+    defer Store.close(move store)
+    let largest: Vec<u8> = Vec.filled(16_777_216, 7)
+    let t0: i64 = 1_000_000
+    let later = t0 + METAINFO_SECS + 1
+    store.insert(stored_job(1), .Some(b("tracked")), t0)?
+    store.insert(stored_job(3), .Some(b("removed")), t0)?
+    store.cache_metainfo(id_of(2), b("old"), t0)?
+    store.cache_metainfo(id_of(4), b("recent"), later)?
+    let sizes: Vec<u8> = [5, 6, 7, 8, 9]
+    for n in sizes { store.cache_metainfo(id_of(n), largest, later + n.to_i64())? }
+    let _ = store.remove(Tombstone { id: id_of(3), name: .None, path: .None, removed_at: later + 10 }, .None)?
+    let left: Vec<u8> = []
+    let every: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    for n in every { if store.metainfo(id_of(n))?.is_some() { left.push(n) } }
+    expect(left == [1, 6, 7, 8, 9])
+    expect(store.jobs()?[0].metainfo == Option.Some(b("tracked")))
+}
+
+test "cached file lists expire and fit a budget, but a download's stays" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => cached(path)? })? } }
+
+fn from_0_4_0(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let steps = migrations()
+    steps.truncate(6)
+    let old = Store.open(connect_with(path, steps)?)?
+    {
+        defer Store.close(move old)
+        // The plays came with a later version, so what one download keeps is written as that version did.
+        let wrote = try put(mut old.conn, "INSERT INTO jobs (id, info_hash, name, dir, selection, max_size, intent, added_at, max_size_from_setup) VALUES (?1, ?2, 'job 1', x'2f646c', ?3, 7, 'running', 100, 1)", [hex(id_of(1)), text(std.json.encode(stored_job(1).info_hash)), text(std.json.encode(stored_job(1).selection))])
+        expect(wrote is .Ok(_))
+    }
+    let store = open_at(path)?
+    defer Store.close(move store)
+    expect(first_int(path, mut store.conn, "PRAGMA user_version")? == 9)
+    let kept = stored_job(1)
+    kept.magnet = .None
+    expect(store.jobs()?[0].record == kept)
+    let folder = host.Identity { device: 1, inode: 9 }
+    store.insert(a_play(3, 200_000, false, folder), .None, 200)?
+    expect(store.jobs()?[1].record == a_play(3, 200_000, false, folder))
+}
+
+test "a database from 0.4.0 gains plays and keeps its downloads" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => from_0_4_0(path)?; assert std.sys.Fs.exists("${path[0..path.len() - 3]}.v6.bak")? })? } }
+
+fn stop_at(video: str, position: f64, duration: Option<f64>, at: i64) -> core.Watched fails { core.Error } { core.Watched { video: core.VideoRef.parse(video)?, position, duration, at } }
+
+fn seen(list: Vec<core.Watched>) -> Vec<(str, f64, i64)> { [(w.video.text(), w.position, w.at) for w in list] }
+
+fn shelf_at(path: str) -> Shelf needs { std.sys.Fs } fails { core.Error } { Shelf.open(Db.connect(path)?)? }
+
+fn positions(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let shelf = shelf_at(path)?
+    defer Shelf.close(move shelf)
+    let release = core.ReleaseId.of_text("9b521219bc48550140a666f74a29048ed78e933b")
+    let first = stop_at("tt9999901:1:1", 60.0, .None, 10)?
+    first.release = release
+    shelf.watch(first)?
+    shelf.watch(stop_at("tt9999901:1:1", 120.5, .Some(2640.0), 20)?)?
+    shelf.watch(stop_at("tt9999901:1:2", 30.0, .Some(2640.0), 30)?)?
+    shelf.watch(stop_at("tt0063350", 5.0, .None, 40)?)?
+    let series = shelf.watched(core.TitleId.parse("tt9999901")?)?
+    expect(seen(series) == [("tt9999901:1:1", 120.5, 20), ("tt9999901:1:2", 30.0, 30)])
+    expect(series[0].duration == Option.Some(2640.0) && series[0].release == release)
+    expect(shelf.watched(core.TitleId.parse("tt0100258")?)?.is_empty())
+}
+
+test "a video saved again keeps one row with the newest position and its release" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => positions(path)? })? } }
+
+fn same_second(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let shelf = shelf_at(path)?
+    defer Shelf.close(move shelf)
+    let stops: Vec<(str, f64, i64)> = [("tt9999901:1:1", 60.0, 10), ("tt9999901:1:2", 30.0, 10), ("tt9999901:1:2", 90.0, 20), ("tt9999901:1:1", 75.0, 20)]
+    for w in stops { shelf.watch(stop_at(w.0, w.1, .None, w.2)?)? }
+    expect(seen(shelf.watched(core.TitleId.parse("tt9999901")?)?) == [("tt9999901:1:2", 90.0, 20), ("tt9999901:1:1", 75.0, 20)])
+    expect(seen(shelf.recent(1)?) == [("tt9999901:1:1", 75.0, 20)])
+}
+
+test "of two videos saved in the same second, the one saved last is the latest" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => same_second(path)? })? } }
+
+fn recent(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let shelf = shelf_at(path)?
+    defer Shelf.close(move shelf)
+    let stops: Vec<(str, f64, i64)> = [("tt9999901:1:1", 60.0, 10), ("tt0063350", 5.0, 20), ("tt9999901:1:2", 30.0, 30), ("tt0100258", 1.0, 5)]
+    for w in stops { shelf.watch(stop_at(w.0, w.1, .None, w.2)?)? }
+    expect(seen(shelf.recent(10)?) == [("tt9999901:1:2", 30.0, 30), ("tt0063350", 5.0, 20), ("tt0100258", 1.0, 5)])
+    expect(seen(shelf.recent(1)?) == [("tt9999901:1:2", 30.0, 30)])
+    shelf.forget(core.VideoRef.parse("tt9999901:1:2")?)?
+    shelf.forget(core.VideoRef.parse("tt0063350")?)?
+    expect(seen(shelf.watched(core.TitleId.parse("tt9999901")?)?) == [("tt9999901:1:1", 60.0, 10)])
+    expect(seen(shelf.recent(10)?) == [("tt9999901:1:1", 60.0, 10), ("tt0100258", 1.0, 5)])
+}
+
+test "recent lists the newest video of each title newest first, without a forgotten one" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => recent(path)? })? } }
+
+fn library(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let night = core.TitleCard { id: core.TitleId.parse("tt0063350")?, kind: .Film, name: "Night of the Living Dead", year: .Some(1968), rating: .Some(7.8) }
+    let harbor = core.TitleCard { id: core.TitleId.parse("tt9999901")?, kind: .Series, name: "Harbor Lights", year: .Some(2019), rating: .None }
+    let shelf = shelf_at(path)?
+    {
+        defer Shelf.close(move shelf)
+        shelf.save_title(night, 10)?
+        shelf.save_title(harbor, 20)?
+        shelf.save_title(night, 30)?
+        expect(shelf.saved()? == [harbor.clone(), night.clone()])
+        expect(shelf.is_saved(night.id)?)
+        shelf.unsave_title(night.id)?
+        shelf.unsave_title(night.id)?
+        expect(shelf.saved()? == [harbor.clone()] && !shelf.is_saved(night.id)?)
+    }
+    let shelf = shelf_at(path)?
+    defer Shelf.close(move shelf)
+    // The library outlives the engine.
+    expect(shelf.saved()?.len() == 1)
+}
+
+test "the library keeps each saved title card until it is unsaved" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => library(path)? })? } }

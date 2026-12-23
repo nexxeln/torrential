@@ -1,0 +1,48 @@
+/// What the engine does to torrents, and what it tells the rest of torrential.
+namespace daemon
+
+@derive(Eq, Show)
+pub enum AddSource { Magnet(str), Torrent(Vec<u8>) }
+
+@derive(Eq, Show)
+pub struct AddTorrent {
+    pub id: core.TorrentId
+    pub source: AddSource
+    pub save_path: str
+    /// Which files to download, or None for all of them.
+    pub wanted: Option<Vec<bool>>
+    pub resume_data: Option<Vec<u8>>
+    pub paused: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Activity { Metadata, Checking, Downloading }
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub verified: u64 = 0
+    pub piece_map: Option<core.PieceMap> = .None
+    pub missing: Option<Missing> = .None
+    pub down_rate: u64 = 0
+    pub up_rate: u64 = 0
+    pub peers: u32 = 0
+    pub seeds: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Missing { pub pieces: u32, pub unavailable: u32 }
+
+@derive(Eq, Show)
+pub enum EngineEvent {
+    Metadata { id: core.TorrentId, metainfo: Metainfo },
+    Activity { id: core.TorrentId, activity: Activity },
+    Stats { id: core.TorrentId, stats: Stats },
+    Finished { id: core.TorrentId },
+    Paused { id: core.TorrentId },
+    ResumeData { id: core.TorrentId, data: Vec<u8>, verified: Option<u64>, piece_map: Option<core.PieceMap>, files: Option<Vec<u64>> },
+    Checked { id: core.TorrentId, damaged_pieces: u32, verified: u64, piece_map: Option<core.PieceMap>, files: Vec<u64> },
+    Failed { id: core.TorrentId, error: core.Error },
+    Removed { id: core.TorrentId },
+    /// Torrents reach peers only through this network interface, which went down or came back.
+    Interface { name: str, up: bool },
+}

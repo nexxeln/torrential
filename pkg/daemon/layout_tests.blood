@@ -1,0 +1,134 @@
+namespace daemon.layout
+
+fn hash(n: u8) -> core.InfoHash { .V1([n; 20]) }
+
+fn torrent(info_hash: core.InfoHash, name: str, files: [(str, u64)]) -> daemon.Metainfo fails { core.Error } {
+    (daemon.fake.TorrentFile { info_hash, name: name.clone(), files: [daemon.fake.File { path: f.0.clone(), size: f.1 } for f in files] }).metainfo()?
+}
+
+fn film() -> daemon.Metainfo fails { core.Error } {
+    torrent(hash(0x6b), "night_of_the_living_dead_dvd", [("Night.mp4", 596_399_542), ("Night.asr.srt", 52_633), ("extras/VTS_01_1.MP4", 262_144_000), ("Codec Installer.exe", 1_200_000)])?
+}
+
+fn said<T>(r: Result<T, core.Error>) -> core.Error { match r { .Ok(_) => core.Error.internal("it worked"), .Err(e) => e.clone() } }
+
+test "paths that leave the folder are refused" {
+    assert torrent(hash(1), "set", [("a/b.mkv", 1)])?.files[0].path == "a/b.mkv"
+    for bad in [("set", "../etc/passwd"), ("set", "/etc/passwd"), ("..", "a"), ("a/b", "c"), ("set", "a//b")] {
+        let made = try torrent(hash(1), bad.0, [(bad.1.clone(), 1)])
+        assert said(made).code == core.ErrorCode.InvalidTorrent
+    }
+}
+
+test "globs match across folders and ignore case" {
+    let film = film()?
+    assert wanted(film, .Patterns(["*.mp4"]))? == [true, false, true, false]
+    assert wanted(film, .Patterns(["Night.mp4", "night.asr.srt"]))? == [true, true, false, false]
+    assert wanted(film, .All)? == [true, true, true, true]
+}
+
+test "a path as the file list shows it picks the file" {
+    let odd = torrent(hash(0x6c), "show", [("Ep  01\u{202e}.mkv", 10), ("Ep 02.mkv", 10)])?
+    let shown = daemon.glob.escape(core.text.sanitize("Ep  01\u{202e}.mkv"))
+    assert shown == "Ep 01.mkv"
+    assert wanted(odd, .Patterns([shown]))? == [true, false]
+}
+
+test "patterns that match nothing are refused" {
+    let e = said(try wanted(film()?, .Patterns(["*.mkv"])))
+    assert e.code == core.ErrorCode.NoSelection
+    assert e.message == "no file in night_of_the_living_dead_dvd matches \"*.mkv\""
+    assert e.hint == Option.Some("run torrential files 6b6b6b to see the paths")
+    let bad = said(try daemon.selection.compile(["["]))
+    assert bad.code == core.ErrorCode.Usage
+    assert bad.message == "--files \"[\" is not a valid glob: unclosed character class; missing ']'"
+}
+
+test "globs are read as the globset crate reads them" {
+    let cases = [
+        ("**", "a/b", true), ("**/b", "b", true), ("**/b", "x/y/b", true), ("**/b", "xb", false), ("a/**", "a/", true),
+        ("a/**", "a", false), ("a/**/b", "a/b", true), ("a/**/b", "a/x/y/b", true), ("a/**/b", "ab", false),
+        ("{a,b}.mkv", "B.MKV", true), ("{,a}", "", false), ("x{}y", "xy", true), ("[!a]", "A", false),
+        ("[]-]", "]", true), ("\\*", "*", true), ("\\*", "a", false), ("a?c", "a/c", true), ("é", "É", false),
+    ]
+    for c in cases {
+        let read: Option<daemon.glob.Glob> = try daemon.glob.read(c.0)
+        assert match read { .Some(g) => g.matches(c.1), .None => !c.2 } == c.2
+    }
+    let bad = [("[a", "unclosed character class; missing ']'"), ("[c-a]", "invalid range; 'c' > 'a'"), ("a}", "unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"), ("{a", "unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"), ("a\\", "dangling '\\'")]
+    for b in bad { assert match (try daemon.glob.read(b.0)) { .Ok(_) => "", .Err(e) => e.why.clone() } == b.1 }
+    let deep = "${"{".repeat(250)}a${"}".repeat(250)}"
+    assert said(try daemon.selection.compile([deep])).message == "--files patterns do not compile: error parsing pattern 0"
+    // Stars that a search by trial and error would take forever on.
+    let many: Option<daemon.glob.Glob> = try daemon.glob.read("*a".repeat(200))
+    assert match many { .Some(g) => !g.matches("${"a".repeat(3000)}b"), .None => false }
+}
+
+test "executables in media torrents are marked" {
+    let film = film()?
+    assert risks(film) == [Option.None, Option.None, Option.None, Option.Some(core.FileRisk.Executable)]
+    film.files.retain({ f => f.path.ends_with(".exe") })
+    assert risks(film) == [Option.None]
+}
+
+const ROOM: daemon.Space = daemon.Space { device: 1, total: 107_374_182_400, free: 21_474_836_480 }
+
+test "a download writes at its folder or single file and to the parts file named by its best hash" {
+    provide { std.sys.Clock.Live, std.os.Libc, host.Calls } {
+        provide { daemon.Disk.Fake(ROOM) } {
+            let pack = torrent(hash(0xab), "Pack", [("a.mkv", 1000), ("extras/b.mkv", 1000), ("c.nfo", 1000)])?
+            assert footprint(pack, "/d") == ["/d/Pack", "/d/.${"ab".repeat(20)}.parts"]
+            let single = torrent(.Hybrid { v1: [0x11; 20], v2: [0x22; 32] }, "film.mp4", [("film.mp4", 1000)])?
+            assert footprint(single, "/d") == ["/d/film.mp4", "/d/.${"22".repeat(20)}.parts"]
+            let v2 = torrent(.V2([0x33; 32]), "Two", [("x.mp4", 1000)])?
+            assert footprint(v2, "/d")[1] == "/d/.${"33".repeat(20)}.parts"
+        }
+    }
+}
+
+test "single files land beside folders" {
+    provide { std.sys.Clock.Live, std.os.Libc, host.Calls } {
+        provide { daemon.Disk.Fake(ROOM) } {
+            assert targets(film()?, "/d", [true, false, true, false]) == ["/d/night_of_the_living_dead_dvd/Night.mp4", "/d/night_of_the_living_dead_dvd/extras/VTS_01_1.MP4"]
+            assert targets(torrent(hash(1), "a.iso", [("a.iso", 5)])?, "/d", [true]) == ["/d/a.iso"]
+        }
+    }
+}
+
+test "names without a UTF-8 locale are the ones earlier versions wrote" {
+    provide { std.os.Libc, host.Calls } {
+        provide { daemon.Disk.Real(true) } {
+            let show = torrent(hash(2), "Français", [("Épisode 1.mkv", 5), ("日本/日.mkv", 5), ("日", 5)])?
+            assert targets(show, "/é/x", [true, true, true]) == ["/_/x/Fran.ais/.pisode 1.mkv", "/_/x/Fran.ais/__/..mkv", "/_/x/Fran.ais/_"]
+        }
+        provide { daemon.Disk.Real(false) } { assert daemon.Disk.on_disk("/é/日") == "/é/日" }
+    }
+    if std.os.target() is .Linux {
+        for on in [("LANG", "C"), ("LANG", "en_US.utf8"), ("LC_ALL", "C.UTF-8")] { assert daemon.plain_names(daemon.Env.of([on.clone()])) }
+        assert !daemon.plain_names(daemon.Env.of([("LANG", "en_US.UTF-8")]))
+    }
+}
+
+test "a magnet gives its hash, name and length" {
+    let arch = "9b521219bc48550140a666f74a29048ed78e933b"
+    let m = daemon.Magnet.parse("magnet:?xt=urn:btih:$arch&dn=archlinux-2026.10.01-x86_64.iso&xl=1640497152&tr=udp%3A%2F%2Ft.example%3A80")?
+    assert m.info_hash.id().hex() == arch
+    assert m.name == Option.Some("archlinux-2026.10.01-x86_64.iso")
+    assert m.exact_length == Option.Some(1_640_497_152)
+    assert m.has_trackers()
+}
+
+test "hybrid magnets carry both hashes" {
+    let arch = "9b521219bc48550140a666f74a29048ed78e933b"
+    let m = daemon.Magnet.parse("magnet:?xt=urn:btih:$arch&xt=urn:btmh:1220${"ab".repeat(32)}")?
+    assert m.info_hash.v2() == Option.Some([0xab; 32])
+    assert m.info_hash.id().hex() == arch
+    assert daemon.Magnet.parse(daemon.Magnet.of_hash(m.info_hash).uri)?.info_hash == m.info_hash
+}
+
+test "names in magnets are sanitized and bad links refused" {
+    let m = daemon.Magnet.parse("magnet:?xt=urn:btih:9b521219bc48550140a666f74a29048ed78e933b&dn=evil%1B%5B31mname")?
+    assert m.name == Option.Some("evilname")
+    assert said(try daemon.Magnet.parse("magnet:?dn=nothing")).message == "not a valid magnet link: it has no btih or btmh hash"
+    assert said(try daemon.Magnet.parse("magnet:?xt=urn:btih:1234")).code == core.ErrorCode.InvalidRef
+}

@@ -17,17 +17,40 @@ pub shareable service Disk {
     /// What is at `path`, without following a link, or None when nothing is there.
     fn entry(path: str) -> Option<host.Entry> fails { std.sys.IoError };
     fn is_link(path: str) -> bool;
+    /// How `path` is named on this disk, where a name can differ from the one the torrent lists.
+    fn on_disk(path: str) -> str;
 }
 
 /// What torrential leaves free on a disk of `total` bytes.
 pub fn reserve(total: u64) -> u64 { std.num.max<u64>(2 * GIB, std.num.min<u64>(total / 50, 10 * GIB)) }
 
-pub layer Disk.Real: Disk needs { host.Calls, std.os.Libc } {
+/// Whether names are plain on disk. On Linux, unless `LANG` ends in `.UTF-8`, each character outside ASCII is a
+/// `.`, as libtorrent wrote it in every version before this one: `Français.mkv` is `Fran.ais.mkv`, and the
+/// files of a download from then are found.
+pub fn plain_names(env: Env) -> bool { std.os.target() is .Linux && !(env.get("LANG") ?? "").ends_with(".UTF-8") }
+
+/// `path` with a `.` for each character outside ASCII. A name of nothing but one or two of them takes `_` for
+/// each, as btorrent writes it: libtorrent made `.` or `..` of those, which left the download's folder.
+fn plain(path: str) -> str {
+    let out = std.text.with_capacity(path.len())
+    let first = true
+    for part in core.text.split(path, "/") {
+        if !first { std.text.push(mut out, "/") }
+        first = false
+        let name = ""
+        for c in part.chars() { std.text.push_scalar(mut name, if c < 0x80 { c } else { '.' }) }
+        std.text.push(mut out, if name == part || name != "." && name != ".." { name } else if name == "." { "_" } else { "__" })
+    }
+    out
+}
+
+pub layer Disk.Real(plain_names: bool): Disk needs { host.Calls, std.os.Libc } {
     fn space(path: str) -> Space fails { std.sys.IoError } { real_space(path)? }
     fn lineage(path: str) -> Vec<host.Identity> fails { std.sys.IoError } { host.lineage(path)? }
     fn identity(path: str) -> host.Identity fails { std.sys.IoError } { host.identity(path)? }
     fn entry(path: str) -> Option<host.Entry> fails { std.sys.IoError } { host.entry(path)? }
     fn is_link(path: str) -> bool { host.links(path) }
+    fn on_disk(path: str) -> str { if plain_names { plain(path) } else { path.clone() } }
 }
 
 fn real_space(path: str) -> Space needs { host.Calls, std.os.Libc } fails { std.sys.IoError } {

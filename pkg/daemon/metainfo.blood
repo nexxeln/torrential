@@ -1,0 +1,43 @@
+/// A `.torrent` file as the engine reads it: checked to keep every path inside its folder.
+namespace daemon
+
+@derive(Eq, Show)
+pub struct Metainfo {
+    pub info_hash: core.InfoHash
+    pub name: str
+    pub files: Vec<MetaFile>
+    pub single_file: bool
+    pub bytes: Vec<u8>
+    /// The `url-list` web seeds, as the `.torrent` lists them.
+    pub web_seeds: Vec<str> = []
+    priv checked: () = ()
+}
+
+@derive(Eq, Show)
+pub struct MetaFile { pub path: str, pub size: u64 }
+
+pub fn Metainfo.new(info_hash: core.InfoHash, move name: str, move files: Vec<MetaFile>, single_file: bool, move bytes: Vec<u8>) -> Metainfo fails { core.Error } {
+    let bad = escapes(name) || name.contains("/")
+    for f in files { bad = bad || escapes(f.path) }
+    if bad {
+        fail core.Error.new(.InvalidTorrent, "the torrent has a file path outside its own folder")
+            .hinted("this torrent is malformed or malicious; do not download it")
+    }
+    Metainfo { info_hash, name, files, single_file, bytes }
+}
+
+fn escapes(path: str) -> bool {
+    for part in core.text.split(path, "/") { if part == "" || part == ".." { return true } }
+    false
+}
+
+pub fn Metainfo.total(m: Metainfo) -> u64 {
+    let sum: u64 = 0
+    for f in m.files { sum += f.size }
+    sum
+}
+
+/// Its files with sanitized paths, nothing selected and nothing verified, for choosing what to play.
+pub fn Metainfo.listing(m: Metainfo) -> Vec<core.TorrentFile> {
+    [core.TorrentFile { index: i.to_u32(), path: core.text.sanitize(m.files[i].path), size: m.files[i].size, selected: false, verified: 0, risk: .None } for i in 0..m.files.len()]
+}
