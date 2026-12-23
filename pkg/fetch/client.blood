@@ -21,7 +21,6 @@ pub struct Client {
     priv options: Options
     /// One store for every client that was made beside this one.
     priv roots: std.sync.Shared<tls.TrustStore>
-    priv speakers: std.sync.Mutex<Vec<Speaker>>
     priv idle: std.sync.Mutex<Vec<Idle>>
     /// Requests that would take a connection of `idle`, the longest waiting first.
     priv waiting: std.sync.Mutex<Vec<Waiter>>
@@ -47,16 +46,15 @@ pub fn Client.beside(client: Client, only_public: bool) -> Client {
 
 priv fn client_with(move options: Options, move roots: std.sync.Shared<tls.TrustStore>) -> Client {
     Client {
-        options, roots, speakers: std.sync.Mutex.new<Vec<Speaker>>([]), idle: std.sync.Mutex.new<Vec<Idle>>([])
+        options, roots, idle: std.sync.Mutex.new<Vec<Idle>>([])
         waiting: std.sync.Mutex.new<Vec<Waiter>>([]), tickets: std.sync.Atomic.new<u64>(0)
     }
 }
 
 /// Closes the connections that were kept.
 pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Poll } {
-    let Client { roots, speakers, idle, waiting, .. } = client
+    let Client { roots, idle, waiting, .. } = client
     std.sync.Shared.release<tls.TrustStore>(move roots)
-    let _ = std.sync.Mutex.into_inner(move speakers)
     release_all(move std.sync.Mutex.into_inner(move waiting))
     let kept: Vec<Idle> = std.sync.Mutex.into_inner(move idle)
     for one in move kept {

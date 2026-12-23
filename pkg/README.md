@@ -44,7 +44,6 @@ The Linux builds are compiled for size, except the functions in `pkg/order/fast`
 | Package | What it holds |
 |---|---|
 | `core` | Types and rules every part shares, and the messages between the engine and its clients. No files, clock, or network. |
-| `tls12` | A TLS 1.2 client, for the servers that have no 1.3. |
 | `fetch` | The HTTP client. |
 | `search` | Search sources, the title catalogue, subtitles, ranking. |
 | `samples` | Programs that ask the live services: what each source answers, what a title's search keeps, and recording fixtures. `replay` and `bench` time a search without the network. |
@@ -140,7 +139,7 @@ These are meant to stay, or wait for Blood or a library. Faults and weaker tests
 - The engine's address for `torrential connect` may hold letters from any language, but rare ones are not folded as the original did: `①.com` stays as typed where 0.8.1 read `1.com`, and a broken `xn--` name is tried where 0.8.1 refused it.
 - A DNS server that never answers holds a request past its time limit, and past a cancel, until the system's own lookup gives up. In one try with a limit of 2 s that took 20 s, where 0.8.1 stopped at 2 s.
 - A proxy whose own address starts with `https://` is refused with an error. 0.8.1 could use one.
-- Three kinds of HTTPS server that 0.8.1 reaches are refused: one that speaks TLS 1.3 and takes only the curve P-384, one that speaks TLS 1.3 and first warns about the name, and one that sends a CA certificate whose basicConstraints is not marked critical. A root in the system's store whose authorityKeyIdentifier has no key id is passed over.
+- An HTTPS server that sends a CA certificate whose basicConstraints is not marked critical is refused, and a root in the system's store whose authorityKeyIdentifier has no key ID is passed over, so its servers count as signed by nobody known. 0.8.1 accepts both. Private CAs of companies and home servers can have such certificates. Blood's `tls` decides this.
 - An expired certificate, or one for another name, is named as such without the dates and names 0.8.1 added.
 - A name with several addresses gets one time limit for all of them when the program connects to an engine. 0.8.1 gave each address its own.
 - An update or a fetched ffmpeg that unpacks to more than 256 MiB or 1 GiB is refused, and so are some damaged archives that 0.8.1 still read. The published checksum refuses a damaged one first. Errors about archives are worded differently.

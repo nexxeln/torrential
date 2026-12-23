@@ -1,11 +1,10 @@
 /// The client over TLS, against `tls`'s own server.
 namespace fetch
 
-/// One GET of https://localhost from a server with a certificate for `name`. A server that takes
-/// only TLS 1.3 is called twice: the first hello finds that out.
+/// One GET of https://localhost from a server with a certificate for `name`.
 priv fn over_tls(play: Play, name: str, roots: tls.TrustStore) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, tls.CertWriteError } {
-    talk([Play { replies: [] }, play.clone()], [Request { url: "https://localhost:PORT/a" }], soon(), leaf_for(name)?, roots)?
+    talk([play.clone()], [Request { url: "https://localhost:PORT/a" }], soon(), leaf_for(name)?, roots)?
 }
 
 priv fn trusted() -> tls.TrustStore fails { tls.CertWriteError, tls.CertRejected } {
@@ -14,14 +13,12 @@ priv fn trusted() -> tls.TrustStore fails { tls.CertWriteError, tls.CertRejected
     roots
 }
 
-test "a server that takes only TLS 1.3 is met with TLS 1.3, and remembered" {
+test "a server that takes only TLS 1.3 is met with TLS 1.3, on the first connection" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let gone: str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"
-        let r = talk([Play { replies: [] }, Play { replies: [gone.clone()] }, Play { replies: [gone] }], [Request { url: "https://localhost:PORT/a" }, Request { url: "https://localhost:PORT/b" }], soon(), leaf_for("localhost")?, trusted()?)?
+        let r = talk([Play { replies: [gone.clone()] }, Play { replies: [gone] }], [Request { url: "https://localhost:PORT/a" }, Request { url: "https://localhost:PORT/b" }], soon(), leaf_for("localhost")?, trusted()?)?
         assert told(r.got[0]) == "200 ok" && told(r.got[1]) == "200 ok"
-        // The second request went straight to TLS 1.3.
-        assert r.heard[0] == "no handshake" && r.heard.len() == 3
-        assert r.heard[1].starts_with("GET /a ") && r.heard[2].starts_with("GET /b ")
+        assert r.heard.len() == 2 && r.heard[0].starts_with("GET /a ") && r.heard[1].starts_with("GET /b ")
     }
 }
 
@@ -65,7 +62,7 @@ test "a raw connection carries bytes both ways, in the clear and over TLS" {
             let client = test_client(trusted()?)
             defer client.close()
             let leaf: Vec<u8> = if secure { leaf_for("localhost")? } else { [] }
-            let plays: Vec<Play> = if secure { [Play { replies: [] }, Play { replies: ["HTTP/1.0 200 OK\r\n\r\nraw"] }] } else { [Play { replies: ["HTTP/1.0 200 OK\r\n\r\nraw"] }] }
+            let plays: Vec<Play> = if secure { [Play { replies: ["HTTP/1.0 200 OK\r\n\r\nraw"] }] } else { [Play { replies: ["HTTP/1.0 200 OK\r\n\r\nraw"] }] }
             let into = std.bytes.Bytes.new()
             scope {
                 let server = fork { serve(listener, port, plays, leaf) }
@@ -90,13 +87,13 @@ test "a server known for TLS 1.3 that stops answering is not spoken to in the cl
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = over_tls(Play { replies: [], then: .Hold, clear: true }, "localhost", trusted()?)?
         assert told(r.got[0]) == "connect error sending request: client error (Connect): tls handshake eof"
-        assert r.heard == ["no handshake", "said more"]
+        assert r.heard == ["said more"]
     }
 }
 
 test "a redirect from https to http does not say where it came from" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let r = talk([Play { replies: [] }, Play { replies: [moved(302, "http://localhost:PORT/b")] }, Play { replies: [OK], clear: true }], [Request { url: "https://localhost:PORT/a?secret" }], soon(), leaf_for("localhost")?, trusted()?)?
-        assert told(r.got[0]) == "200 ok" && r.heard[2].starts_with("GET /b ") && !r.heard[2].contains("referer")
+        let r = talk([Play { replies: [moved(302, "http://localhost:PORT/b")] }, Play { replies: [OK], clear: true }], [Request { url: "https://localhost:PORT/a?secret" }], soon(), leaf_for("localhost")?, trusted()?)?
+        assert told(r.got[0]) == "200 ok" && r.heard[1].starts_with("GET /b ") && !r.heard[1].contains("referer")
     }
 }

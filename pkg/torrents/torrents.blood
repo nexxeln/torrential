@@ -35,7 +35,7 @@ fn Trouble.of(e: btorrent.Error) -> Trouble {
         .UnknownTorrent => Trouble { kind: .UnknownTorrent, torrent: .None, message: "" },
         .NoMetadata => Trouble { kind: .NoMetadata, torrent: .None, message: "torrent has no metadata yet" },
         .InvalidInput => Trouble.invalid(e.message),
-        .NoRoute | .Native => {
+        .Native => {
             let message = match e.fault { .Some(f) => "${f.category} ${f.code}: ${f.message}", .None => e.message.clone() }
             Trouble { kind: .Native, torrent: .None, message }
         },

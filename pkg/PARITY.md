@@ -44,7 +44,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `catalog/wikidata.rs` | 246 | Done |
 | `classify.rs` | 157 | Done |
 | `dates.rs` | 37 | Done |
-| `http.rs` | 327 | Done |
+| `http.rs` | 327 | Open: a CA certificate the server sends that does not mark basicConstraints critical is refused, and a root without a key ID in its authorityKeyIdentifier is passed over. 0.8.1 accepts both. Waits for Blood's `tls` |
 | `imdb.rs` | 218 | Done |
 | `indexers.rs` | 413 | Done |
 | `lib.rs` | 484 | Done |
@@ -230,7 +230,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `error.rs` | 82 | Done, in `torrents/torrents.blood` |
 | `lib.rs` | 41 | Done: how a system names files is in `daemon/disk.blood` |
 | `port.rs` | 79 | Done by the engine library, nexxeln/btorrent. Left: a test of Windows that needs a UDP port Windows keeps for itself |
-| `session.rs` | 280 | Open: with btorrent at 77dcf46 the compiler takes the program for macOS and Windows again, but nobody has linked or run it there since. Otherwise done by the engine library, nexxeln/btorrent. It has no upload policy that serves peers, which torrential never uses |
+| `session.rs` | 280 | Open: on macOS an engine cannot be bound to a network interface yet, and stops instead. The program has run on macOS 26 and Windows Server 2025. Otherwise done by the engine library, nexxeln/btorrent. It has no upload policy that serves peers, which torrential never uses |
 | `torrent.rs` | 343 | Open: a hybrid torrent added by its magnet can finish before its v2 piece layers arrive, and paused at that moment its torrent file lacks them. Otherwise done by the engine library, nexxeln/btorrent |
 
 ## web

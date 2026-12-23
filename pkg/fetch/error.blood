@@ -108,21 +108,13 @@ priv fn certificate_text(fault: tls.CertError, host: str) -> str {
     }
 }
 
-priv fn tls13_failed(e: tls.Error, host: str) -> Error {
-    match e {
-        tls.Error.Cert { fault, .. } => certificate_refused(certificate_text(fault, host))
-        tls.Error.Alert { code, .. } => alert_failed(code)
-        tls.Error.Io { fault } => socket_failed(fault)
-        tls.Error.Truncated { .. } => unreachable("tls handshake eof")
+priv fn tls_failed(e: btorrent.tls.Broken, host: str) -> Error {
+    match e.reason {
+        .Cert { fault, .. } => certificate_refused(certificate_text(fault, host))
+        .Alert { code } => alert_failed(code)
+        .Truncated => unreachable("tls handshake eof")
+        .Rule { rule } => unreachable("the server broke a rule of TLS: $rule")
         other => unreachable("$other")
-    }
-}
-
-priv fn tls12_failed(e: tls12.Error, host: str) -> Error {
-    match e {
-        tls12.Error.Cert { fault, .. } => certificate_refused(certificate_text(fault, host))
-        tls12.Error.Alert { code, .. } => alert_failed(code)
-        tls12.Error.Protocol { rule, .. } => unreachable("the server broke a rule of TLS 1.2: $rule")
     }
 }
 

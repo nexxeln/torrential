@@ -13,10 +13,9 @@ pub struct Stream {
     priv events: Vec<std.sys.PollEvent> = []
     /// What the poller watches for now.
     priv writing: bool = false
-    /// The TLS session, in the one of the two that speaks its version; both are empty when the
-    /// connection is clear. A vector lends its element where it is, so the keys are never copied.
-    priv tls13: Vec<tls.Session> = []
-    priv tls12: Vec<tls12.Session> = []
+    /// The keys, or nothing when the connection is clear. A vector lends its element where it is, so
+    /// they are never copied.
+    priv keys: Vec<btorrent.tls.Conn> = []
     /// Arrived, and under TLS not yet opened.
     priv rx: std.bytes.Bytes
     priv tx: std.bytes.Bytes
@@ -104,17 +103,11 @@ pub fn Stream.write(mut s: Stream, bytes: [u8], until: u64) needs { std.sys.Net,
 
 /// Appends `part` to what is to be sent, protected as the connection asks.
 priv fn seal(mut s: Stream, part: [u8]) fails { Error } {
-    if s.tls13.len() > 0 {
-        s.tx.reserve(tls.sealed_len(part.len))
-        if s.tls13[0].seal(part, mut s.tx) is .Err(e) { fail tls13_failed(e, "") }
-    } else if s.tls12.len() > 0 {
-        try { s.tls12[0].seal(part, mut s.tx)? } catch { e => fail tls12_failed(e, "") }
-    } else {
-        s.tx.push_bytes(part)
-    }
+    if is_clear(s) { return s.tx.push_bytes(part) }
+    try { s.keys[0].seal(part, mut s.tx)? } catch { e => fail tls_failed(e, "") }
 }
 
-priv fn is_clear(s: Stream) -> bool { s.tls13.is_empty() && s.tls12.is_empty() }
+priv fn is_clear(s: Stream) -> bool { s.keys.is_empty() }
 
 /// Appends to `into` what the peer sent next, waiting for at least a byte of it, and answers false
 /// when the peer has ended. Under TLS only close_notify is an end: a connection that is cut without
@@ -131,13 +124,13 @@ pub fn Stream.read(mut s: Stream, mut into: std.bytes.Bytes, until: u64) -> bool
     }
     let mark: u64 = into.len()
     loop {
-        let what: tls.Opened = open_record(mut s, mut into)?
+        let what: btorrent.tls.Opened = open_record(mut s, mut into)?
         // An answer to the peer, such as one to its change of keys.
         if s.tx.len() > 0 { flush(mut s, until)? }
         match what {
-            tls.Opened.Data => if into.len() > mark { return true }
-            tls.Opened.PeerClosed => return false
-            tls.Opened.NeedMore => {
+            .Took => if into.len() > mark { return true }
+            .Closed => return false
+            .More => {
                 let rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut s.rx, std.bytes.Bytes.new())
                 let got: Result<u64, Error> = try { receive(mut s, mut rx, until)? }
                 s.rx = rx
@@ -147,17 +140,15 @@ pub fn Stream.read(mut s: Stream, mut into: std.bytes.Bytes, until: u64) -> bool
                     .Err(e) => fail e.clone()
                 }
             }
-            _ => ()
         }
     }
 }
 
-priv fn open_record(mut s: Stream, mut plain: std.bytes.Bytes) -> tls.Opened fails { Error } {
-    if s.tls13.len() > 0 {
-        try { s.tls13[0].open(mut s.rx, mut plain, mut s.tx)? } catch { e => fail tls13_failed(e, "") }
-    } else {
-        try { s.tls12[0].open(mut s.rx, mut plain, mut s.tx)? } catch { e => fail tls12_failed(e, "") }
-    }
+/// Takes at most one record, so that a bad one does not take the good ones before it along.
+priv fn open_record(mut s: Stream, mut plain: std.bytes.Bytes) -> btorrent.tls.Opened fails { Error } {
+    let (what, len): (btorrent.tls.Opened, u64) = try { s.keys[0].open_at(s.rx.view_of(), 0, mut plain, mut s.tx)? } catch { e => fail tls_failed(e, "") }
+    s.rx.consume(len)
+    what
 }
 
 /// Whether nothing has arrived and the peer has not ended, so that another request may follow.
@@ -170,111 +161,74 @@ priv fn is_quiet(mut s: Stream) -> bool needs { std.sys.Net } {
 
 /// Ends the connection. Under TLS the peer is told, as far as the socket takes it at once.
 pub fn Stream.close(move s: Stream) needs { std.sys.Net, std.sys.Poll } {
-    let Stream { fd, poll, tls13, tls12: old, tx, .. } = s
+    let Stream { fd, poll, keys, tx, .. } = s
     tx.clear()
-    for session in move tls13 {
-        session.close_notify_in_place(mut tx)
-        session.abort()
-    }
-    for session in move old {
-        session.close_notify_in_place(mut tx)
-        session.abort()
+    for conn in move keys {
+        conn.close(mut tx)
+        conn.end()
     }
     if tx.len() > 0 { let _ = std.sys.Net.send_from(fd, tx, 0) ?? 0 }
     std.sys.Poll.close(mut poll) ?? ()
     std.sys.Net.close(move fd) ?? ()
 }
 
-/// Which versions a TLS handshake may end in.
-@derive(Copy)
-priv enum Versions { Both, Newest }
+/// A TLS handshake with `host` under way. It is empty once it is over.
+priv struct Hand { priv host: str, priv going: Vec<btorrent.tls.Handshake> = [] }
 
-/// A TLS handshake with `host` under way, in the one of the two that speaks it. Both are empty once it is over.
-priv struct Hand { priv host: str, priv new: Vec<tls.TlsHandshake> = [], priv old: Vec<tls12.Handshake> = [] }
-
-/// Where a handshake is.
-@derive(Eq, Show, Copy)
-priv enum Shaken { Waits, Up, Newer }
-
-priv fn hand_for(host: str, move roots: tls.TrustStore, alpn: Vec<str>, versions: Versions) -> Result<Hand, Error> needs { std.sys.Clock, std.sys.Random } {
+priv fn hand_for(host: str, alpn: Vec<str>) -> Result<Hand, Error> needs { std.sys.Clock, std.sys.Random } {
     try {
         let bare: str = bare_host(host)
-        let name: tls.ServerName = tls.ServerName.parse(bare) ?? fail unreachable("invalid dns name")
         let drawn: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail unreachable("no random bytes") }
         if drawn.len() != 32 { fail unreachable("no random bytes") }
         let seed: [u8; 32] = tls.array32(drawn)
         drawn.zeroize()
         defer std.mem.volatile_zero(mut seed)
-        match versions {
-            .Newest => Hand { host: bare, new: [tls.TlsHandshake.client(tls.ClientConfig { server_name: name, roots, alpn: alpn.clone() }, seed, std.sys.Clock.wall())] }
-            .Both => {
-                let config = tls12.Config { server_name: name, roots, alpn: alpn.clone() }
-                Hand { host: bare, old: [tls12.Handshake.client(config, seed, std.sys.Clock.wall()) ?? fail unreachable("invalid dns name")] }
-            }
-        }
+        let hs: btorrent.tls.Handshake = btorrent.tls.Handshake.web(bare, seed, std.sys.Clock.wall().ns / 1_000_000_000) ?? fail unreachable("invalid dns name")
+        hs.offer(alpn) ?? ()
+        Hand { host: bare, going: [hs] }
     }
 }
 
 priv fn end_hand(move h: Hand) {
-    let Hand { new, old, .. } = h
-    for hs in move new { let _ = hs.abort() }
-    for hs in move old { let _ = hs.abort() }
+    let Hand { going, .. } = h
+    for hs in move going { hs.abort() }
 }
 
-/// Goes on with a handshake as far as what arrived leads, and sends what it says.
-priv fn shake(mut s: Stream, mut h: Hand, until: u64) -> Shaken needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let new: Option<tls.TlsHandshake> = try h.new.remove(0)
-    if move new is .Some(hs) {
-        let stepped: Result<tls.Progress, tls.Error> = try { hs.step(mut s.rx, mut s.tx)? }
+/// Goes on with a handshake as far as what arrived leads, and sends what it says. True once the server
+/// has proved to be who it was asked to be, to one of the roots `client` trusts.
+priv fn shake(client: Client, mut s: Stream, mut h: Hand, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let next: Option<btorrent.tls.Handshake> = try h.going.remove(0)
+        let hs: btorrent.tls.Handshake = match move next { .Some(hs) => hs, .None => return false }
+        let stepped: Result<btorrent.tls.Progress, btorrent.tls.Broken> = try { hs.step(mut s.rx, mut s.tx)? }
         // The alert that says why goes out too, if it can.
         let sent: Result<(), Error> = try { flush(mut s, until)? }
         match move stepped {
-            .Err(e) => fail tls13_failed(e, h.host)
-            .Ok(.Established { session, .. }) => {
-                s.tls13.push(session)
+            .Err(e) => fail tls_failed(e, h.host)
+            .Ok(.Done { conn }) => {
+                s.keys.push(conn)
                 sent?
-                return .Up
+                return true
             }
-            .Ok(.NeedMore { hs: next }) => h.new.push(next)
-        }
-        sent?
-    }
-    let old: Option<tls12.Handshake> = try h.old.remove(0)
-    if move old is .Some(hs) {
-        let stepped: Result<tls12.Progress, tls12.Error> = try { hs.step(mut s.rx, mut s.tx)? }
-        let sent: Result<(), Error> = try { flush(mut s, until)? }
-        match move stepped {
-            .Err(e) => fail tls12_failed(e, h.host)
-            .Ok(.Newer) => return .Newer
-            .Ok(.Established { session, .. }) => {
-                s.tls12.push(session)
+            .Ok(.Check { hs: next }) => {
+                client.roots.with { roots => next.check(roots) }
+                h.going.push(next)
                 sent?
-                return .Up
             }
-            .Ok(.NeedMore { hs: next }) => h.old.push(next)
+            .Ok(.More { hs: next }) | .Ok(.Asked { hs: next, .. }) => {
+                h.going.push(next)
+                sent?
+                return false
+            }
         }
-        sent?
     }
-    .Waits
 }
 
-/// Encrypts a clear connection to `host`. False means that the server takes TLS 1.3, which this
-/// connection can no longer be used for: close it and take one with `Newest`.
-///
-/// `tls` speaks 1.3 alone and `tls12` 1.2 alone, so the hello that decides comes from
-/// `tls12` and offers both. Nothing but the server's own choice of 1.2 leads to 1.2, and every
-/// failure ends the connection: there is no second try with less.
-priv fn encrypt(mut s: Stream, host: str, move roots: tls.TrustStore, alpn: Vec<str>, versions: Versions, until: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let hand: Hand = match move hand_for(host, move roots, alpn, versions) { .Ok(hand) => hand, .Err(e) => fail e }
-    let ended: Result<bool, Error> = try {
-        let at: Shaken = shake(mut s, mut hand, until)?
-        while at == .Waits {
-            hear(mut s, until)?
-            at = shake(mut s, mut hand, until)?
-        }
-        at == .Up
-    }
+/// Encrypts a clear connection to `host`, in TLS 1.3 or 1.2 as the server chooses. Every failure ends
+/// the connection: there is no second try with less.
+priv fn encrypt(client: Client, mut s: Stream, host: str, alpn: Vec<str>, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let hand: Hand = match move hand_for(host, alpn) { .Ok(hand) => hand, .Err(e) => fail e }
+    let ended: Result<(), Error> = try { while !shake(client, mut s, mut hand, until)? { hear(mut s, until)? } }
     end_hand(move hand)
     ended?
 }

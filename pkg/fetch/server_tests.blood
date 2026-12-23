@@ -21,6 +21,40 @@ priv enum End {
     Cut
 }
 
+/// The server's end of a connection, with its keys when it speaks TLS.
+priv struct Host { priv stream: Stream, priv keys: Vec<tls.Session> = [] }
+
+priv fn Host.read(mut h: Host, mut into: std.bytes.Bytes, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if h.keys.is_empty() { return h.stream.read(mut into, until)? }
+    let mark: u64 = into.len()
+    loop {
+        let what: tls.Opened = try { h.keys[0].open(mut h.stream.rx, mut into, mut h.stream.tx)? } catch { e => fail unanswered("$e") }
+        flush(mut h.stream, until)?
+        match what {
+            .Data => if into.len() > mark { return true }
+            .PeerClosed => return false
+            .NeedMore => hear(mut h.stream, until)?
+            .Handled => ()
+        }
+    }
+}
+
+priv fn Host.write(mut h: Host, bytes: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if h.keys.is_empty() { return h.stream.write(bytes, until)? }
+    try { h.keys[0].seal(bytes, mut h.stream.tx)? } catch { e => fail unanswered("$e") }
+    flush(mut h.stream, until)?
+}
+
+priv fn Host.close(move h: Host) needs { std.sys.Net, std.sys.Poll } {
+    let Host { stream, keys } = h
+    for session in move keys {
+        session.close_notify_in_place(mut stream.tx)
+        session.abort()
+    }
+    if stream.tx.len() > 0 { let _ = std.sys.Net.send_from(stream.fd, stream.tx, 0) ?? 0 }
+    stream.close()
+}
+
 /// How long a server waits for its client.
 priv const PATIENCE_NS: u64 = 5_000_000_000
 
@@ -61,8 +95,9 @@ priv fn serve(listener: std.os.Fd, port: u16, plays: Vec<Play>, leaf: Vec<u8>) -
         match move opened {
             .Err(_) => heard.push("no stream")
             .Ok(stream) => {
-                if leaf.is_empty() || play.clear || greet(mut stream, leaf) { serve_one(mut stream, port, play, mut heard) } else { heard.push("no handshake") }
-                if play.then == End.Cut { cut(move stream) } else { stream.close() }
+                let host = Host { stream }
+                if leaf.is_empty() || play.clear || greet(mut host, leaf) { serve_one(mut host, port, play, mut heard) } else { heard.push("no handshake") }
+                if play.then == End.Cut { cut(move host) } else { host.close() }
             }
         }
     }
@@ -81,7 +116,7 @@ priv fn request_in(mut rx: std.bytes.Bytes) -> Option<str> {
     .Some(whole)
 }
 
-priv fn serve_one(mut stream: Stream, port: u16, play: Play, mut heard: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn serve_one(mut stream: Host, port: u16, play: Play, mut heard: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let rx = std.bytes.Bytes.new()
     let until: u64 = std.sys.Clock.now() + PATIENCE_NS
     for reply in play.replies {
@@ -105,19 +140,19 @@ priv fn serve_one(mut stream: Stream, port: u16, play: Play, mut heard: Vec<str>
             let more: Result<bool, Error> = try { stream.read(mut rx, until)? }
             heard.push(match more { .Err(Error.Timeout) => "waited", .Ok(true) => "said more", _ => "ended" })
         }
-        .Reset => stream_wait(mut stream, false, until) ?? ()
+        .Reset => stream_wait(mut stream.stream, false, until) ?? ()
         _ => ()
     }
 }
 
 /// Ends the transport and tells the client nothing.
-priv fn cut(move stream: Stream) needs { std.sys.Net, std.sys.Poll } {
-    for session in move std.mem.replace<Vec<tls.Session>>(mut stream.tls13, []) { session.abort() }
-    stream.close()
+priv fn cut(move host: Host) needs { std.sys.Net, std.sys.Poll } {
+    for session in move std.mem.replace<Vec<tls.Session>>(mut host.keys, []) { session.abort() }
+    host.close()
 }
 
 /// The server's side of a TLS 1.3 handshake. False when it failed.
-priv fn greet(mut stream: Stream, leaf: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn greet(mut host: Host, leaf: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let until: u64 = std.sys.Clock.now() + PATIENCE_NS
     let key: tls.ServerKey = tls.ServerKey.p256(LEAF_KEY) ?? return false
     let config = tls.ServerConfig { identities: [tls.ServerIdentity { chain: [leaf.clone()], key }], fallback: .Some(0), alpn: ["http/1.1"] }
@@ -125,16 +160,16 @@ priv fn greet(mut stream: Stream, leaf: Vec<u8>) -> bool needs { std.sys.Net, st
     defer server.close()
     let hs: tls.ServerHandshake = server.handshake([7u8; 32])
     loop {
-        let stepped: Result<tls.ServerProgress, tls.Error> = try { hs.step(mut stream.rx, mut stream.tx)? }
-        flush(mut stream, until) ?? ()
+        let stepped: Result<tls.ServerProgress, tls.Error> = try { hs.step(mut host.stream.rx, mut host.stream.tx)? }
+        flush(mut host.stream, until) ?? ()
         match move stepped {
             .Err(_) => return false
             .Ok(.Established { session, .. }) => {
-                stream.tls13.push(session)
+                host.keys.push(session)
                 return true
             }
             .Ok(.NeedMore { hs: next }) => {
-                let more: Result<(), Error> = try { hear(mut stream, until)? }
+                let more: Result<(), Error> = try { hear(mut host.stream, until)? }
                 if more is .Err(_) {
                     let _ = next.abort()
                     return false

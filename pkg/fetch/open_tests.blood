@@ -1,7 +1,7 @@
-/// How a connection comes about: two hellos at once, and a kept connection that comes free meanwhile.
+/// How a connection comes about: one hello, and a kept connection that comes free meanwhile.
 namespace fetch
 
-test "a server that was never met gets both hellos before it answers either" {
+test "a server that was never met gets one hello, on one connection" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let (listener, port) = listen_at("127.0.0.1")?
         defer std.sys.Net.close_quiet(move listener)
@@ -15,8 +15,8 @@ test "a server that was never met gets both hellos before it answers either" {
             let until: u64 = std.sys.Clock.now() + PATIENCE_NS
             let streams: Vec<Stream> = []
             let hellos: Vec<u64> = []
-            for _ in 0..2u64 {
-                let came: Option<std.os.Fd> = accept_soon(listener, until)
+            for i in 0..2u64 {
+                let came: Option<std.os.Fd> = accept_soon(listener, if i == 0 { until } else { std.sys.Clock.now() + 200_000_000 })
                 match move came {
                     .Some(fd) => {
                         let opened: Result<Stream, Error> = try { stream_of(move fd)? }
@@ -31,7 +31,7 @@ test "a server that was never met gets both hellos before it answers either" {
             }
             for one in move streams { one.close() }
             let got: Result<Reply, Error> = std.tasks.Task.join_ok(move asking)
-            assert hellos.len() == 2 && hellos[0] > 100 && hellos[1] > 100
+            assert hellos.len() == 1 && hellos[0] > 100
             assert told(got) == "connect error sending request: client error (Connect): tls handshake eof"
         }
     }
@@ -44,8 +44,8 @@ test "a request that waits for a connection takes one that comes free" {
         let client = test_client(trusted()?)
         defer client.close()
         let leaf: Vec<u8> = leaf_for("localhost")?
-        // Whoever opens a third connection is never answered on it.
-        let plays: Vec<Play> = [Play { replies: [] }, Play { replies: [OK, OK] }]
+        // Whoever opens a second connection is never answered on it.
+        let plays: Vec<Play> = [Play { replies: [OK, OK] }]
         let answers: Vec<str> = []
         let heard: Vec<str> = []
         scope {
@@ -67,7 +67,7 @@ test "a request that waits for a connection takes one that comes free" {
             heard = std.tasks.Task.join_ok(move server)
         }
         assert answers == ["200 ok", "200 ok"]
-        assert heard.len() == 3 && heard[2].starts_with("GET /2 ")
+        assert heard.len() == 2 && heard[1].starts_with("GET /2 ")
         assert (client.waiting.with { mut waiting => waiting.is_empty() })
     }
 }
