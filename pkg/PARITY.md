@@ -230,7 +230,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `error.rs` | 82 | Done, in `torrents/torrents.blood` |
 | `lib.rs` | 41 | Done: how a system names files is in `daemon/disk.blood` |
 | `port.rs` | 79 | Done by the engine library, nexxeln/btorrent. Left: a test of Windows that needs a UDP port Windows keeps for itself |
-| `session.rs` | 280 | Open: with btorrent at df83b2e the program does not build for macOS or Windows. The patch that mends it is not in btorrent yet. Otherwise done by the engine library, nexxeln/btorrent. It has no upload policy that serves peers, which torrential never uses |
+| `session.rs` | 280 | Open: with btorrent at 77dcf46 the compiler takes the program for macOS and Windows again, but nobody has linked or run it there since. Otherwise done by the engine library, nexxeln/btorrent. It has no upload policy that serves peers, which torrential never uses |
 | `torrent.rs` | 343 | Open: a hybrid torrent added by its magnet can finish before its v2 piece layers arrive, and paused at that moment its torrent file lacks them. Otherwise done by the engine library, nexxeln/btorrent |
 
 ## web
