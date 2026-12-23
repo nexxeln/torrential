@@ -117,9 +117,31 @@ test "a record of more than 2^14 bytes of content is refused though its tag hold
     let keys = half_at(.ChaCha20Poly1305, 0)
     let content: Vec<u8> = std.Vec.filled<u8>(MAX_PLAIN + 1, 1)
     let sealed = std.bytes.Bytes.new()
-    keys.key.seal(half_nonce(keys), half_aad(0, .ApplicationData, content.len()), content, mut sealed)
+    keys.key.seal(nonce_of(keys.iv, 0), aad_of(0, .ApplicationData, TLS12, content.len()), content, mut sealed)
     let plain = std.bytes.Bytes.new()
     let got: Result<(), Broken> = try { half_open(mut keys, .ApplicationData, sealed.view_of(), mut plain)? }
     half_wipe(move keys)
     assert got is .Err(Broken { rule: .RecordOverflow })
+}
+
+test "a DTLS record's number and version are part of what is sealed" {
+    let key = tls.AeadKey.new(.Aes128Gcm, counting(0, 16))
+    let iv: [u8; 12] = [0xa0, 0xa1, 0xa2, 0xa3, 0, 0, 0, 0, 0, 0, 0, 0]
+    // Epoch 1, sequence number 5.
+    let seq: u64 = (1 << 48) | 5
+    let body = std.bytes.Bytes.new()
+    seal_body(key, iv, seq, .Handshake, 0xfefd, "dtls", mut body)
+    let hex: str = std.enc.hex_str(body.view_of())
+    let length: u64 = body_len(.Aes128Gcm, 4)
+    let plain = std.bytes.Bytes.new()
+    let same: Result<(), Broken> = try { open_body(key, iv, seq, .Handshake, 0xfefd, body.view_of(), mut plain)? }
+    let other_seq: Result<(), Broken> = try { open_body(key, iv, seq + 1, .Handshake, 0xfefd, body.view_of(), mut plain)? }
+    let other_version: Result<(), Broken> = try { open_body(key, iv, seq, .Handshake, TLS12, body.view_of(), mut plain)? }
+    key.wipe()
+    assert hex == "0001000000000005a87e3df526e98081230e9214876ce80817151d1b"
+    assert body.len() == length
+    assert same is .Ok(_)
+    assert other_seq is .Err(Broken { rule: .BadRecordMac })
+    assert other_version is .Err(Broken { rule: .BadRecordMac })
+    assert text_of(plain) == "dtls"
 }

@@ -48,51 +48,76 @@ priv fn half_wipe(move h: Half) {
     key.wipe()
 }
 
-/// The nonce of the next record this side seals. For AES-GCM the last eight bytes are the record's
-/// number, which never comes twice under one key.
-priv fn half_nonce(h: Half) -> [u8; 12] {
-    let nonce: [u8; 12] = h.iv
-    std.bytes.store_u64_be_slice(mut nonce, 4, std.bytes.load_u64_be(h.iv, 4) ^ h.seq)
+/// The nonce of record `seq`: for ChaCha20-Poly1305 the base with the number over its end (RFC 7905
+/// §2). For AES-GCM the base ends in zeros, so the number itself.
+priv fn nonce_of(iv: [u8; 12], seq: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = iv
+    std.bytes.store_u64_be_slice(mut nonce, 4, std.bytes.load_u64_be(iv, 4) ^ seq)
     nonce
 }
 
-/// What a record's tag covers besides its content (§6.2.3.3): the record's number, its type, its
-/// version and the length of its content.
-priv fn half_aad(seq: u64, kind: tls.RecordKind, len: u64) -> [u8; 13] {
+/// What a record's tag covers besides its content (RFC 5246 §6.2.3.3): the record's number, its
+/// type, its version and the length of its content.
+priv fn aad_of(seq: u64, kind: tls.RecordKind, version: u16, len: u64) -> [u8; 13] {
     let aad: [u8; 13] = [0; 13]
     std.bytes.store_u64_be_slice(mut aad, 0, seq)
     aad[8] = kind.code()
-    std.bytes.store_u16_be_slice(mut aad, 9, TLS12)
+    std.bytes.store_u16_be_slice(mut aad, 9, version)
     std.bytes.store_u16_be_slice(mut aad, 11, len.to_u16())
     aad
+}
+
+/// The length of the body `seal_body` makes of `n` bytes: what the record's header names.
+pub fn body_len(aead: tls.AeadAlg, n: u64) -> u64 { explicit_len(aead) + n + tls.AEAD_TAG_LEN }
+
+/// Appends the protected body of one record, without its header. For AES-GCM that is the eight
+/// bytes of the nonce that travel, the ciphertext and the tag (RFC 5288 §3); ChaCha20-Poly1305
+/// sends no part of its nonce.
+///
+/// `iv` is the nonce base from the key block, which for AES-GCM is 4 bytes and 8 zeros. `seq` is the
+/// record's number, which for DTLS is the epoch in the top 16 bits and the sequence number below. It
+/// is also the part of an AES-GCM nonce that travels. The same number twice under one key gives the
+/// key away, so the caller must never repeat one, and must count the records a key has sealed.
+/// `version` is the header's: 0x0303 for TLS 1.2, 0xfefd for DTLS 1.2.
+pub fn seal_body(key: tls.AeadKey, iv: [u8; 12], seq: u64, kind: tls.RecordKind, version: u16, content: [u8], mut out: std.bytes.Bytes)
+    requires content.len <= MAX_PLAIN {
+    let nonce = nonce_of(iv, seq)
+    if explicit_len(key.alg()) > 0 { out.push_bytes(nonce[4..12]) }
+    key.seal(nonce, aad_of(seq, kind, version, content.len), content, mut out)
+}
+
+/// Appends the content of a record's `body` to `plain`, or fails with `plain` as it was: with
+/// `BadRecordMac` for a body that is too short or that the key refuses, and `RecordOverflow` for one
+/// that is too long. The arguments are those of `seal_body`. The part of an AES-GCM nonce in the body
+/// is used as it came, and the tag proves that `seq`, `kind` and `version` are what the peer sealed.
+/// Whether `seq` was seen before is the caller's to know.
+pub fn open_body(key: tls.AeadKey, iv: [u8; 12], seq: u64, kind: tls.RecordKind, version: u16, body: [u8], mut plain: std.bytes.Bytes) fails { Broken } {
+    let explicit: u64 = explicit_len(key.alg())
+    if body.len < explicit + tls.AEAD_TAG_LEN { fail Broken { rule: Rule.BadRecordMac } }
+    let len: u64 = body.len - explicit - tls.AEAD_TAG_LEN
+    if len > MAX_PLAIN { fail Broken { rule: Rule.RecordOverflow } }
+    let nonce = nonce_of(iv, seq)
+    if explicit > 0 { let _ = std.slice.copy_bytes(mut nonce[4..12], body[0..explicit]) }
+    try {
+        key.open(nonce, aad_of(seq, kind, version, len), body[explicit..body.len], mut plain)?
+    } catch { tls.BadTag {} => fail Broken { rule: Rule.BadRecordMac } }
 }
 
 /// Appends `content` as one protected record.
 priv fn half_seal(mut h: Half, kind: tls.RecordKind, content: [u8], mut out: std.bytes.Bytes) fails { Broken }
     requires content.len <= MAX_PLAIN {
     if h.seq >= SEAL_LIMIT { fail Broken { rule: Rule.KeySpent } }
-    let explicit: u64 = explicit_len(h.key.alg())
-    let nonce = half_nonce(h)
     out.push_byte(kind.code())
     out.push_u16_be(TLS12)
-    out.push_u16_be((explicit + content.len + tls.AEAD_TAG_LEN).to_u16())
-    if explicit > 0 { out.push_bytes(nonce[4..12]) }
-    h.key.seal(nonce, half_aad(h.seq, kind, content.len), content, mut out)
+    out.push_u16_be(body_len(h.key.alg(), content.len).to_u16())
+    seal_body(h.key, h.iv, h.seq, kind, TLS12, content, mut out)
     h.seq += 1
 }
 
-/// Appends the content of one record's `body` to `plain`, or fails with `plain` as it was.
+/// Appends the content of the next record's `body` to `plain`, or fails with `plain` as it was.
 priv fn half_open(mut h: Half, kind: tls.RecordKind, body: [u8], mut plain: std.bytes.Bytes) fails { Broken } {
     if h.seq >= OPEN_LIMIT { fail Broken { rule: Rule.KeySpent } }
-    let explicit: u64 = explicit_len(h.key.alg())
-    if body.len < explicit + tls.AEAD_TAG_LEN { fail Broken { rule: Rule.BadRecordMac } }
-    let len: u64 = body.len - explicit - tls.AEAD_TAG_LEN
-    if len > MAX_PLAIN { fail Broken { rule: Rule.RecordOverflow } }
-    let nonce = half_nonce(h)
-    if explicit > 0 { let _ = std.slice.copy_bytes(mut nonce[4..12], body[0..explicit]) }
-    try {
-        h.key.open(nonce, half_aad(h.seq, kind, len), body[explicit..body.len], mut plain)?
-    } catch { tls.BadTag {} => fail Broken { rule: Rule.BadRecordMac } }
+    open_body(h.key, h.iv, h.seq, kind, TLS12, body, mut plain)?
     h.seq += 1
 }
 

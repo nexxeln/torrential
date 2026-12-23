@@ -270,30 +270,46 @@ priv fn read_certificates(msg: [u8]) -> Vec<std.bytes.Span> fails { Broken } {
     certs
 }
 
-/// A ServerKeyExchange (RFC 8422 §5.4), taken apart: the server's public value on a curve, and its
-/// signature.
-@derive(Copy)
-priv struct KeyExchange {
-    priv group: tls.Group
-    priv point: Fields
-    /// The bytes the signature covers, after the two randoms.
-    priv params: Fields
-    priv scheme: u16
-    priv sig: Fields
+/// What a ServerKeyExchange says (RFC 8422 §5.4), once its signature holds.
+@derive(Eq, Show, Copy)
+pub struct KeyExchange {
+    pub group: tls.Group
+    /// Where the server's public value lies in the message. It has the length its curve asks for;
+    /// whether it is on the curve shows when a secret is shared with it.
+    pub point: std.bytes.Span
+    /// The code of the signature scheme.
+    pub scheme: u16
 }
 
-priv fn read_key_exchange(msg: [u8]) -> KeyExchange fails { Broken } {
+/// Reads a ServerKeyExchange and checks that the server's certificate signed it for this
+/// handshake: the signature covers both randoms, so an old one does not do. `msg` is the message
+/// without its handshake header. `key` is the key of a certificate the caller has already judged, and
+/// `der` that certificate, which `key` points into.
+///
+/// Fails with `BadGroup` or `BadSignatureScheme` for a curve or a scheme this package does not offer or
+/// that does not fit the key, `BadKeyShare` for a public value of another length, `Decode` for a
+/// message that does not parse, and `BadServerKeyExchange` for a signature that does not hold.
+pub fn verify_key_exchange(msg: [u8], client_random: [u8; 32], server_random: [u8; 32], key: tls.PublicKey, der: [u8]) -> KeyExchange fails { Broken } {
     let f = fields_of(msg)
     // named_curve. The other kinds spell out a curve of the server's own.
     if fields_u8(msg, mut f)? != 3 { fail Broken { rule: Rule.BadGroup } }
     let group: tls.Group = group_from_code(fields_u16(msg, mut f)?) ?? fail Broken { rule: Rule.BadGroup }
     let point: Fields = fields_vec(msg, mut f, 1)?
-    let params = Fields { at: 0, end: f.at }
+    let params: [u8] = msg[0..f.at]
     let scheme: u16 = fields_u16(msg, mut f)?
-    let sig: Fields = fields_vec(msg, mut f, 2)?
+    let sig: [u8] = fields_bytes(msg, fields_vec(msg, mut f, 2)?)
     fields_done(f)?
     if fields_len(point) != group.share_len() { fail Broken { rule: Rule.BadKeyShare } }
-    KeyExchange { group, point, params, scheme, sig }
+    let row: SchemeRow = scheme_row(scheme) ?? fail Broken { rule: Rule.BadSignatureScheme }
+    if !scheme_takes(row, key) { fail Broken { rule: Rule.BadSignatureScheme } }
+    let signed: Vec<u8> = Vec.with_capacity(64 + params.len)
+    signed.push_bytes(client_random)
+    signed.push_bytes(server_random)
+    signed.push_bytes(params)
+    try { tls.verify_signature(row.alg, key, der, signed, sig)? } catch {
+        tls.BadSignature {} => fail Broken { rule: Rule.BadServerKeyExchange }
+    }
+    KeyExchange { group, point: std.bytes.Span { off: point.at.to_u32(), len: fields_len(point).to_u32() }, scheme }
 }
 
 /// Checks that a CertificateRequest (§7.4.4) parses. This client has no certificate to send, so

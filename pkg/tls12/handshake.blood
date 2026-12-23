@@ -406,23 +406,13 @@ priv fn take_certificates(mut hs: Handshake, msg: Vec<u8>) fails { Stop } {
     hs.leaf = .Some(Leaf { der, key: verified.leaf.key, not_after: verified.leaf.not_after, chain_len: verified.chain_len })
 }
 
-/// Checks that the certificate's key signed this connection's key exchange (RFC 8422 §5.4): the
-/// signature covers both randoms, so an old one does not do.
+/// Takes the server's public value, once the certificate's key proves to have signed it.
 priv fn take_key_exchange(mut hs: Handshake, msg: Vec<u8>) fails { Broken } {
-    let kx = read_key_exchange(msg)?
-    let row: SchemeRow = scheme_row(kx.scheme) ?? fail Broken { rule: Rule.BadSignatureScheme }
     let .Some(leaf) = hs.leaf else { fail Broken { rule: Rule.UnexpectedMessage } }
-    if !scheme_takes(row, leaf.key) { fail Broken { rule: Rule.BadSignatureScheme } }
-    let signed: Vec<u8> = []
-    signed.push_bytes(hs.client_random)
-    signed.push_bytes(hs.server_random)
-    signed.push_bytes(fields_bytes(msg, kx.params))
-    try { tls.verify_signature(row.alg, leaf.key, leaf.der, signed, fields_bytes(msg, kx.sig))? } catch {
-        tls.BadSignature {} => fail Broken { rule: Rule.BadServerKeyExchange }
-    }
+    let kx = verify_key_exchange(msg, hs.client_random, hs.server_random, leaf.key, leaf.der)?
     hs.group = kx.group
     hs.scheme = kx.scheme
-    hs.point = fields_bytes(msg, kx.point).to_vec()
+    hs.point = msg.view_of()[kx.point.off.to_u64()..kx.point.off.to_u64() + kx.point.len.to_u64()].to_vec()
 }
 
 /// Answers the server's flight: ClientKeyExchange, then change_cipher_spec and Finished under the
@@ -442,9 +432,9 @@ priv fn respond(mut hs: Handshake, mut tx: std.bytes.Bytes) fails { Broken } {
     if hs.extended {
         let digest: [u8; 48] = [0; 48]
         tls.hash_into(hash, hs.transcript.view_of(), mut digest[0..hash.len()])
-        prf(hash, premaster[0..secret], "extended master secret", digest[0..hash.len()], "", mut hs.master)
+        extended_master_secret_into(hash, premaster[0..secret], digest[0..hash.len()], mut hs.master)
     } else {
-        prf(hash, premaster[0..secret], "master secret", hs.client_random, hs.server_random, mut hs.master)
+        master_secret_into(hash, premaster[0..secret], hs.client_random, hs.server_random, mut hs.master)
     }
     tls.push_plain_record(.ChangeCipherSpec, TLS12, [1], mut tx)
     let finished: [u8; 16] = [0; 16]

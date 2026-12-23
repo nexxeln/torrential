@@ -9,6 +9,12 @@
 /// `Progress.Newer`, and the caller connects again with `tls`, which speaks 1.3 and nothing older.
 /// No path leads from a failure to an older version.
 ///
+/// Some of the parts are public for a caller with a handshake of its own, such as DTLS 1.2 (RFC
+/// 6347), which has the same key schedule and the same ciphers: `prf`, `master_secret_into`,
+/// `extended_master_secret_into`, `key_block_into`, `seal_body`, `open_body` and
+/// `verify_key_exchange`. They keep no state: record numbers, limits on a key and the order of
+/// messages are the caller's there.
+///
 /// This file holds the words the other files share.
 namespace tls12
 
@@ -202,6 +208,7 @@ pub fn Error.alert(e: Error) -> Option<tls.Alert> {
     }
 }
 
-/// A broken rule, before the handshake adds where it was.
+/// A broken rule, before the handshake adds where it was: what the parts of this package that hold
+/// no connection fail with.
 @derive(Eq, Show, Copy)
-priv struct Broken { priv rule: Rule }
+pub struct Broken { pub rule: Rule }

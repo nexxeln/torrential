@@ -3,13 +3,14 @@
 namespace tls12
 
 /// Bytes of the master secret, for every suite.
-priv const MASTER_LEN: u64 = 48
+pub const MASTER_LEN: u64 = 48
 /// Bytes of a Finished value, for every suite.
 priv const VERIFY_LEN: u64 = 12
 
-/// Fills `out` with P_hash(`secret`, `label` || `a` || `b`). The seed comes in two parts, because
-/// every use has either two randoms or one digest.
-priv fn prf(alg: tls.HashAlg, secret: [u8], label: str, a: [u8], b: [u8], mut out: [u8]) {
+/// Fills `out` with PRF(`secret`, `label`, `a` || `b`), of whatever length `out` is (RFC 5246 §5).
+/// `alg` is the suite's hash. The seed comes in two parts, because every use has either two randoms
+/// or one digest: pass "" for the second then.
+pub fn prf(alg: tls.HashAlg, secret: [u8], label: str, a: [u8], b: [u8], mut out: [u8]) {
     let n: u64 = alg.len()
     let chain: [u8; 64] = [0; 64]
     let block: [u8; 64] = [0; 64]
@@ -40,6 +41,29 @@ priv fn prf_mac(alg: tls.HashAlg, secret: [u8], head: [u8], label: str, a: [u8],
     mac.wipe()
 }
 
+/// Derives the master secret (RFC 5246 §8.1) from the secret of the key exchange, for a connection
+/// that did not agree on `extended_master_secret_into`. Zero `premaster` and `out` when done.
+pub fn master_secret_into(alg: tls.HashAlg, premaster: [u8], client_random: [u8; 32], server_random: [u8; 32], mut out: [u8])
+    requires out.len == MASTER_LEN {
+    prf(alg, premaster, "master secret", client_random, server_random, mut out)
+}
+
+/// Derives the extended master secret (RFC 7627 §4), which only the handshake it was made in can
+/// have. `session_hash` is the hash under `alg` of every handshake message from ClientHello to
+/// ClientKeyExchange, both included. Zero `premaster` and `out` when done.
+pub fn extended_master_secret_into(alg: tls.HashAlg, premaster: [u8], session_hash: [u8], mut out: [u8])
+    requires out.len == MASTER_LEN && session_hash.len == alg.len() {
+    prf(alg, premaster, "extended master secret", session_hash, "", mut out)
+}
+
+/// Fills `out` with the key block (RFC 5246 §6.3). An AEAD suite cuts it into the client's key, the
+/// server's key, the client's nonce base and the server's: 4 bytes each for AES-GCM, 12 for
+/// ChaCha20-Poly1305. Zero `out` when done.
+pub fn key_block_into(alg: tls.HashAlg, master: [u8], client_random: [u8; 32], server_random: [u8; 32], mut out: [u8])
+    requires master.len == MASTER_LEN {
+    prf(alg, master, "key expansion", server_random, client_random, mut out)
+}
+
 /// The two keys and nonce bases a master secret stands for (§6.3), sealed with and opened with.
 priv struct Keys { priv write: Half, priv read: Half }
 
@@ -50,7 +74,7 @@ priv fn keys_of(suite: Suite, master: [u8; 48], client_random: [u8; 32], server_
     let vlen: u64 = fixed_iv_len(aead)
     let block: [u8; 88] = [0; 88]
     defer std.mem.volatile_zero(mut block)
-    prf(suite.hash(), master, "key expansion", server_random, client_random, mut block[0..2 * klen + 2 * vlen])
+    key_block_into(suite.hash(), master, client_random, server_random, mut block[0..2 * klen + 2 * vlen])
     let ivs: u64 = 2 * klen
     Keys {
         write: half_new(aead, block[0..klen], block[ivs..ivs + vlen])

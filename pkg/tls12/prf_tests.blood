@@ -53,3 +53,20 @@ priv fn sealed_hex(mut h: Half, content: str) -> str {
     half_seal(mut h, .ApplicationData, content, mut out) ?? ()
     std.enc.hex_str(out.view_of())
 }
+
+test "the named derivations are the pseudorandom function with their labels" {
+    let secret: [u8; 32] = [4; 32]
+    let first: [u8; 48] = [0; 48]
+    let second: [u8; 48] = [0; 48]
+    prf(.Sha256, secret, "master secret", [1u8; 32], [2u8; 32], mut first)
+    master_secret_into(.Sha256, secret, [1; 32], [2; 32], mut second)
+    assert first == second
+    prf(.Sha384, secret, "extended master secret", [3u8; 48], "", mut first)
+    extended_master_secret_into(.Sha384, secret, [3u8; 48], mut second)
+    assert first == second
+    // The server's random comes first here, and only here.
+    prf(.Sha256, second, "key expansion", [2u8; 32], [1u8; 32], mut first)
+    let block: [u8; 48] = [0; 48]
+    key_block_into(.Sha256, second, [1; 32], [2; 32], mut block)
+    assert first == block
+}
