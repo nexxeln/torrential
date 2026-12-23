@@ -237,7 +237,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 
 | Module | Lines | State |
 |---|---:|---|
-| `api.ts` | 522 | To do |
+| `api.ts` | 522 | Done |
 | `cast/CastBar.tsx` | 194 | Done |
 | `cast/CastButton.tsx` | 234 | Done |
 | `cast/CastSources.tsx` | 78 | Done |
@@ -250,52 +250,52 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `lib/jobs.ts` | 91 | Done |
 | `lib/language.ts` | 92 | Done |
 | `lib/mac.ts` | 23 | Done |
-| `lib/pieces.ts` | 34 | To do |
+| `lib/pieces.ts` | 34 | Done |
 | `lib/release.ts` | 74 | Done |
 | `lib/remote.ts` | 238 | Done |
 | `lib/storage.ts` | 127 | Done |
 | `lib/tv.ts` | 60 | Done |
 | `lib/useLatest.ts` | 22 | Done |
-| `lib/video.ts` | 24 | To do |
-| `main.tsx` | 53 | To do |
-| `player/Chrome.tsx` | 334 | To do |
-| `player/Controls.tsx` | 171 | To do |
-| `player/FeedbackLayer.tsx` | 48 | To do |
-| `player/FilesPanel.tsx` | 83 | To do |
-| `player/Menu.tsx` | 187 | To do |
-| `player/Playback.tsx` | 802 | To do |
-| `player/Player.tsx` | 117 | To do |
-| `player/SeekBar.tsx` | 244 | To do |
-| `player/Settings.tsx` | 227 | To do |
-| `player/Shortcuts.tsx` | 53 | To do |
-| `player/SourcesPanel.tsx` | 29 | To do |
-| `player/Stats.tsx` | 66 | To do |
-| `player/SubtitleLayer.tsx` | 161 | To do |
-| `player/TimeLabel.tsx` | 53 | To do |
-| `player/TitlePlayer.tsx` | 493 | To do |
-| `player/TitleScreens.tsx` | 185 | To do |
-| `player/actions.ts` | 117 | To do |
+| `lib/video.ts` | 24 | Done |
+| `main.tsx` | 53 | Done |
+| `player/Chrome.tsx` | 334 | Done |
+| `player/Controls.tsx` | 171 | Done |
+| `player/FeedbackLayer.tsx` | 48 | Done |
+| `player/FilesPanel.tsx` | 83 | Done |
+| `player/Menu.tsx` | 187 | Done |
+| `player/Playback.tsx` | 802 | Done |
+| `player/Player.tsx` | 117 | Done |
+| `player/SeekBar.tsx` | 244 | Done |
+| `player/Settings.tsx` | 227 | Done |
+| `player/Shortcuts.tsx` | 53 | Done |
+| `player/SourcesPanel.tsx` | 29 | Done |
+| `player/Stats.tsx` | 66 | Done |
+| `player/SubtitleLayer.tsx` | 161 | Done |
+| `player/TimeLabel.tsx` | 53 | Done |
+| `player/TitlePlayer.tsx` | 493 | Done |
+| `player/TitleScreens.tsx` | 185 | Done |
+| `player/actions.ts` | 117 | Done |
 | `player/audio.ts` | 24 | Done |
-| `player/context.ts` | 39 | To do |
-| `player/cues.ts` | 89 | To do |
-| `player/downloaded.ts` | 63 | To do |
-| `player/feedback.ts` | 54 | To do |
-| `player/ffmpeg.ts` | 47 | To do |
-| `player/frame.ts` | 27 | To do |
+| `player/context.ts` | 39 | Done |
+| `player/cues.ts` | 89 | Done |
+| `player/downloaded.ts` | 63 | Done |
+| `player/feedback.ts` | 54 | Done |
+| `player/ffmpeg.ts` | 47 | Done |
+| `player/frame.ts` | 27 | Done |
 | `player/keys.ts` | 144 | Done |
-| `player/page.ts` | 16 | To do |
-| `player/plan.ts` | 88 | To do |
-| `player/prime.ts` | 59 | To do |
+| `player/page.ts` | 16 | Done |
+| `player/plan.ts` | 88 | Done |
+| `player/prime.ts` | 59 | Done |
 | `player/recovery.ts` | 74 | Done |
 | `player/saving.ts` | 40 | Done |
-| `player/session.ts` | 70 | To do |
-| `player/source.ts` | 414 | To do |
+| `player/session.ts` | 70 | Done |
+| `player/source.ts` | 414 | Done |
 | `player/switching.ts` | 76 | Done |
-| `player/system.ts` | 90 | To do |
-| `player/thumbnails.ts` | 49 | To do |
-| `player/titleSession.ts` | 136 | To do |
-| `player/tracks.ts` | 216 | To do |
-| `player/video.ts` | 97 | To do |
+| `player/system.ts` | 90 | Done |
+| `player/thumbnails.ts` | 49 | Done |
+| `player/titleSession.ts` | 136 | Done |
+| `player/tracks.ts` | 216 | Done |
+| `player/video.ts` | 97 | Done |
 | `player/vtt.ts` | 124 | Done |
 | `router.tsx` | 150 | Done |
 | `search/Recent.tsx` | 131 | Done |

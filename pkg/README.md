@@ -13,6 +13,15 @@ blood check && blood test core
 
 `workspace.blood` pins the version of Blood. `ld.lld` and `wasm-ld` on the path must be version 20.
 
+## The web app
+
+```sh
+pkg/wasm/build.sh /tmp/web && pkg/assets/embed.sh /tmp/web
+blood build cli.main -o torrential
+```
+
+The first command writes the built web app into a folder, each asset named by a hash of its content. The second has the next build of the program carry it. `pkg/web/assets/app.css` is compiled by Tailwind and committed, so neither needs npm. `pkg/web/app.css` says how to compile it again after a change of classes.
+
 ## Packages
 
 | Package | What it holds |
@@ -61,3 +70,7 @@ Compare with the Rust version whenever the code has an answer that can be printe
 - A crash inside a source ends the engine, where 0.8.1 reported "the source adapter crashed" and went on.
 - A `.torrent` file a listing leads to, whose hashing finishes first, does not come first: hashed results keep the order of the listing.
 - A request body the web app's API cannot read is refused with the same status and code, but the reason after "the request body is not the JSON this route takes:" is worded by `std.json`, not serde.
+- In the web app, a sentence that begins with a letter whose capital is several letters, such as `ß`, keeps that letter small. The original wrote `SS`.
+- The web app's requests hold their JSON members in another order, and write a whole number of seconds as `400.0`.
+- The web app refuses an answer of the engine that lacks a field or holds an unknown word. The original checked nothing. The engine writes neither.
+- The web app needs a browser with WebAssembly and its SIMD instructions. The styles already need a newer one, for cascade layers, so no TV that showed the original properly is lost.
