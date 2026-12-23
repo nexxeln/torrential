@@ -16,7 +16,7 @@ Run torrential --help for every command, or torrential schema for JSON.
 "#
 
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
-    provide { host.NetworkCalls, host.Disk, assets.Carried, std.tasks.PoolTasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } {
+    provide { host.NetworkCalls, host.Disk, assets.Carried, std.tasks.PoolTasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling, btorrent.device.System, torrents.Torrents.Real, torrents.Swarm.Real } {
         hold_standard_streams()
         // A reader that leaves early makes a write fail instead of ending the program.
         let quiet: Option<std.sys.SigpipeGuard> = try std.sys.ignore_sigpipe_scoped()
@@ -42,7 +42,7 @@ fn hold_standard_streams() needs { std.sys.Fs } {
 }
 
 
-fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } {
+fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling, daemon.Torrents, daemon.Swarm } {
     let env = daemon.Env.from_process()
     let line: Vec<str> = [match std.sys.Env.arg0_bytes() { .Some(b) => b.to_str() ?? "", .None => "" }]
     for a in std.os.args() { line.push(a.clone()) }
@@ -76,7 +76,7 @@ fn raw_words() -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
     out
 }
 
-fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } {
+fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling, daemon.Torrents, daemon.Swarm } {
     let words = line[1..].to_vec()
     let terminal = std.sys.Stdio.is_tty(1)
     let look = cli.args.Look { width: terminal_width(), color: cli.output.has_color(1) }

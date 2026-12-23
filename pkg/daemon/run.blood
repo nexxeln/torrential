@@ -9,7 +9,13 @@ pub const MAX_ACTIVE: u64 = 3
 const SEEKERS: u64 = 4
 
 /// What running an engine takes.
-pub bundle Running = { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks }
+pub bundle Running = { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks, Torrents, Swarm }
+
+/// The real torrents.
+pub shareable service Swarm {
+    /// Downloads and answers the orders in `hub` until those end. Says in `up` once it has started.
+    fn download(hub: Hub, up: std.sync.Channel<()>, state: str, peers: Option<Vec<std.sys.SocketAddr>>, interface: Option<str>, plain: bool) fails { core.Error };
+}
 
 /// Why an engine did not start, or that another one serves this home.
 enum Startup { AlreadyRunning(str), Failed(core.Error) }
@@ -159,7 +165,7 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
 }
 
 fn with_titles(plan: Plan, signals: std.sys.SignalWatcher, made_up: bool) -> u8 needs { Running, Disk, search.Web, daemon.titles.Catalog } fails { core.Error } {
-    if made_up { with_made_up(plan, signals)? } else { fail core.Error.internal("this build has no torrent engine yet") }
+    if made_up { with_made_up(plan, signals)? } else { with_real(plan, signals)? }
 }
 
 /// How long a title play waits: the usual times, or the one a test gives.
@@ -190,6 +196,51 @@ fn trash_of(env: Env, paths: Paths) -> Trash {
     Trash.system(env.get("XDG_DATA_HOME") ?? daemon.files.join(env.home() ?? "/", ".local/share"))
 }
 
+/// Runs the engine on real torrents, with the search over the sources config.yaml names.
+fn with_real(plan: Plan, signals: std.sys.SignalWatcher) -> u8 needs { Running, Disk, search.Web, daemon.titles.Catalog } fails { core.Error } {
+    let peers = plan.env.loopback_peers()?
+    let online = search.Online.new(plan.settings.subtitles)?
+    let config = search.SearchConfig { cache_dir: .Some(daemon.files.join(plan.paths.cache, "search")), ..plan.settings.search.clone() }
+    let searches: std.sync.Shared<search.Search> = std.sync.Shared.new(search.Search.new(config, search.ResultCache.new())?)
+    defer std.sync.Shared.release_with(move searches, { move s => s.close().close() })
+    provide { daemon.Subtitles.Live(online), Finder.Live(searches) } {
+        engine(plan, signals, { hub, up =>
+            scope {
+                let later = fork { searches.with { s => s.work() } }
+                defer later.cancel()
+                let seekers = fork { searches.with { s => find_seeds(hub, s) } }
+                defer seekers.cancel()
+                let ran: Result<(), core.Error> = try Swarm.download(hub, up, plan.paths.state, peers, plan.settings.torrent_interface, plain_names(plan.env))
+                if ran is .Err(e) { std.sys.Process.exit(fail_start(.Some(plan.paths.clone()), e)) }
+                searches.with { s => s.stop() }
+                hub.seeds.close()
+            }
+        })?
+    }
+}
+
+/// Looks up the web seeds that serve every file of the torrents the engine adds.
+fn find_seeds(hub: Hub, searches: search.Search) needs { search.Web, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let seekers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..SEEKERS { seekers.push(fork { seeker(hub, searches) }) }
+        for t in move seekers { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+fn seeker(hub: Hub, searches: search.Search) needs { search.Web, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        let next: Option<SeedAsk> = try hub.seeds.recv()
+        let ask: SeedAsk = next ?? return
+        if searches.seeds_for(ask.name, ask.file, ask.web_seeds) is .Some(lookup) {
+            match (try searches.find_seeds(lookup)) {
+                .Ok(seeds) => if !seeds.is_empty() { hub.order(.AddWebSeeds { id: ask.id, seeds }) },
+                .Err(e) => daemon.log.say("${ask.id.hex()[0..6]} keeps the torrent's own web seeds: ${e.message}"),
+            }
+        }
+    }
+}
+
 /// Runs the test engine, whose torrents, peers and search are made up.
 fn with_made_up(plan: Plan, signals: std.sys.SignalWatcher) -> u8 needs { Running, Disk, search.Web, daemon.titles.Catalog } fails { core.Error } {
     let swarm = daemon.fake.peers(plan.env.fake_rate())
@@ -202,11 +253,11 @@ fn with_made_up(plan: Plan, signals: std.sys.SignalWatcher) -> u8 needs { Runnin
         // Its subtitles are made up too, unless a test asks for the real ones.
         if plan.env.live(daemon.hooks.SUBTITLES) {
             let online = search.Online.new(plan.settings.subtitles)?
-            return provide { daemon.Subtitles.Live(online) } { engine(plan, signals, { hub => daemon.fake.run(hub, swarm) })? }
+            return provide { daemon.Subtitles.Live(online) } { engine(plan, signals, { hub, up => let _ = up.try_send(()); daemon.fake.run(hub, swarm) })? }
         }
         let captions: std.sync.Shared<daemon.fake.Subtitles> = std.sync.Shared.new(daemon.fake.Subtitles.new())
         defer std.sync.Shared.release_with(move captions, { move s => s.close() })
-        provide { daemon.fake.Captioned(captions) } { engine(plan, signals, { hub => daemon.fake.run(hub, swarm) })? }
+        provide { daemon.fake.Captioned(captions) } { engine(plan, signals, { hub, up => let _ = up.try_send(()); daemon.fake.run(hub, swarm) })? }
     }
 }
 
@@ -214,7 +265,7 @@ layer MadeUp: Torrents { fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error 
 
 /// Runs every part of the engine until it is asked to stop. `torrents` downloads and answers the orders in the hub until those
 /// end.
-fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub| -> () from {}) -> u8 needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
+fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub, std.sync.Channel<()>| -> () from {}) -> u8 needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
     let db = plan.db.clone()
     let store = Store.open(db)?
     let kept: Result<Vec<(core.Release, Option<search.SavedLink>)>, core.Error> = try store.results(daemon.log.now())
@@ -230,7 +281,7 @@ fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub| -> () from
     ended?
 }
 
-fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, conns: Connections, hub: std.sync.Shared<Hub>, torrents: |Hub| -> () from {}) -> u8
+fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, conns: Connections, hub: std.sync.Shared<Hub>, torrents: |Hub, std.sync.Channel<()>| -> () from {}) -> u8
     needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
     let devices = daemon.devices.Devices.on(conns.open()?, conns.db, plan.settings.exposure)?
     errdefer devices.close()
@@ -263,7 +314,7 @@ fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, conns: Connections, hub
 }
 
 /// Runs the engine with what reaches other computers: TVs through `client`, and the releases of torrential.
-fn connected(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connections, hub: std.sync.Shared<Hub>, client: fetch.Client, move listener: daemon.http.Listener, torrents: |Hub| -> () from {}) -> u8
+fn connected(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connections, hub: std.sync.Shared<Hub>, client: fetch.Client, move listener: daemon.http.Listener, torrents: |Hub, std.sync.Channel<()>| -> () from {}) -> u8
     needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } {
     let releases = daemon.update.release.Releases.from_env(plan.env)
     provide { daemon.cast.Lan.Live(client), daemon.cast.Engine.Live(ctx), daemon.Restarts(hub), daemon.update.release.Live(releases, plan.env) } { parts(plan, signals, ctx, conns, move listener, torrents) }
@@ -271,7 +322,7 @@ fn connected(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connec
 
 /// Every task of the engine. The process ends here once the engine has: a folder that never answers would hold up its task for
 /// good.
-fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connections, move listener: daemon.http.Listener, torrents: |Hub| -> () from {}) -> u8
+fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connections, move listener: daemon.http.Listener, torrents: |Hub, std.sync.Channel<()>| -> () from {}) -> u8
     needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog, daemon.cast.Lan, daemon.cast.Engine, daemon.switch.Running, daemon.switch.Releases } {
     let asks: std.sync.Channel<Asked> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move asks)
@@ -293,10 +344,14 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
         let owner = fork { owning(ctx.hub, asks, answers, plan, lent, opened) }
         let started: Option<Option<core.Error>> = try opened.recv()
         if (started ?? .Some(core.Error.internal("the owner did not start"))) is .Some(e) { std.sys.Process.exit(fail_start(.Some(plan.paths.clone()), e)) }
+        let up: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move up)
         let working = fork { ctx.hub.with { h =>
-            torrents(h)
+            torrents(h, up)
             match move hand(h.mail, .EngineOver) { .Some(back) => back.drop(), .None => {} }
         } }
+        // One that cannot start ends the process before anyone hears of it.
+        let _: Option<()> = try up.recv()
         let web = fork { serve_first(ctx, doors) }
         let detecting = fork { ctx.machine.with { m => m.run(plan.env) } }
         defer detecting.cancel()
@@ -311,7 +366,6 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
         let stopping_it = fork { stop_on_signal(ctx, told) }
         defer stopping_it.cancel()
         let updating = fork { daemon.switch.follow_updates(plan.env, plan.paths, ctx.news, plan.service) }
-        defer updating.cancel()
         announce(plan, ctx)
         let ended = owner.join_ok()
         // Before the port stops answering, so a stop that finds it refusing waits for the next engine.
@@ -324,6 +378,8 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
         if ended == .Stopped { persist("remove $token", try daemon.files.remove(token)) }
         ctx.hub.with { h => h.engine.close() }
         working.join_ok()
+        // A release on trial is a program of its own, which would outlive the engine.
+        updating.cancel()
         daemon.log.say("engine stopped")
         if ended == .Restart && plan.service && std.os.target() is .Windows {
             // The next engine takes the state folder once this one has let go of it.
