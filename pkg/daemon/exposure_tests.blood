@@ -1,0 +1,26 @@
+namespace daemon
+
+fn at(origin: str, host: str, https: bool) -> Option<PublicAddress> {
+    .Some(PublicAddress { origin: origin.clone(), host: host.clone(), https })
+}
+
+test "reads the public address as an origin" {
+    assert PublicAddress.parse("https://TV.example.com/") == at("https://tv.example.com", "tv.example.com", true)
+    assert PublicAddress.parse("https://tv.example.com:443") == at("https://tv.example.com", "tv.example.com", true)
+    assert PublicAddress.parse(" http://box.tailnet.ts.net:47919\n") == at("http://box.tailnet.ts.net:47919", "box.tailnet.ts.net:47919", false)
+    assert PublicAddress.parse("http://[fd7a:115c:a1e0::1]:47919") == at("http://[fd7a:115c:a1e0::1]:47919", "[fd7a:115c:a1e0::1]:47919", false)
+    let refused = [
+        "tv.example.com", "ftp://tv.example.com", "https://tv.example.com/watch", "https://ada@tv.example.com",
+        "https://tv.example.com/?a=1", "https://:x@tv.example.com", "https://tv.example.com/?", "https://tv.example.com/#", "",
+    ]
+    for bad in refused { assert PublicAddress.parse(bad).is_none() }
+}
+
+test "only a request that names the HTTPS public address gets a secure cookie" {
+    let home = Exposure {}
+    let https = Exposure { public_address: PublicAddress.parse("https://tv.example.com") }
+    let http = Exposure { public_address: PublicAddress.parse("http://tv.example.com") }
+    assert https.secure(.Some("tv.example.com"))
+    assert !https.secure(.Some("box.local:47919")) && !https.secure(.None)
+    assert !http.secure(.Some("tv.example.com")) && !home.secure(.Some("tv.example.com"))
+}
