@@ -149,10 +149,10 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `log.rs` | 18 | To do |
 | `machine.rs` | 205 | Done |
 | `paths.rs` | 296 | To do |
-| `playback/media.rs` | 228 | To do |
-| `playback/mod.rs` | 6 | To do |
-| `playback/stream.rs` | 382 | To do |
-| `playback/subtitle.rs` | 179 | To do |
+| `playback/media.rs` | 228 | Done |
+| `playback/mod.rs` | 6 | Done |
+| `playback/stream.rs` | 382 | Done |
+| `playback/subtitle.rs` | 179 | Done |
 | `player.rs` | 480 | Done, without the Windows parts |
 | `process.rs` | 110 | Done, without the Windows parts |
 | `qr.rs` | 10 | Done |
