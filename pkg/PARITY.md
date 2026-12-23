@@ -206,18 +206,18 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 
 | Module | Lines | State |
 |---|---:|---|
-| `backend.rs` | 59 | To do |
-| `format.rs` | 252 | To do |
-| `layout.rs` | 237 | To do |
-| `lib.rs` | 18 | To do |
-| `runtime.rs` | 307 | To do |
-| `state.rs` | 520 | To do |
-| `theme.rs` | 114 | To do |
-| `titles/mod.rs` | 489 | To do |
-| `titles/view.rs` | 442 | To do |
-| `tree.rs` | 318 | To do |
-| `update.rs` | 1078 | To do |
-| `view.rs` | 1186 | To do |
+| `backend.rs` | 59 | Done |
+| `format.rs` | 252 | Done |
+| `layout.rs` | 237 | Done |
+| `lib.rs` | 18 | Done |
+| `runtime.rs` | 307 | Done |
+| `state.rs` | 520 | Done |
+| `theme.rs` | 114 | Done |
+| `titles/mod.rs` | 489 | Done |
+| `titles/view.rs` | 442 | Done |
+| `tree.rs` | 318 | Done |
+| `update.rs` | 1078 | Done |
+| `view.rs` | 1186 | Done |
 
 ## engine
 
