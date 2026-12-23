@@ -90,6 +90,27 @@ fn new_or_kept(path: str) needs { std.sys.Fs } fails { std.Malformed, std.compre
     }
 }
 
+test "an empty database file is a new home, unless a log or a journal is beside it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } { with_db({ path => empty_is_new(path)? })? }
+}
+
+fn empty_is_new(path: str) needs { Torrents, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error, std.sys.IoError } {
+    for there in ["-wal", "-journal"] {
+        std.sys.Fs.write(path, [])?
+        std.sys.Fs.write("$path$there", b("kept"))?
+        drop_empty(path)?
+        expect(folder_of(path)? == [("state.db", []), ("state.db$there", b("kept"))])
+        daemon.files.remove("$path$there")?
+    }
+    // A database of one byte is damaged, and stays.
+    std.sys.Fs.write(path, b("x"))?
+    drop_empty(path)?
+    expect(std.sys.Fs.read(path)? == b("x"))
+    std.sys.Fs.write(path, [])?
+    let (_, jobs) = open_state(path)?
+    expect((jobs ?? []).is_empty() && std.sys.Fs.stat(path)?.len > 0 && !is_there(kept_path(path)))
+}
+
 /// Every file in the folder of `path` with what is in it, by name.
 fn folder_of(path: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = daemon.files.parent(path) ?? "."

@@ -13,6 +13,7 @@ const NEW_DATABASE: str = "H4sIAAAAAAAAA+yZzW7bRhDHKduRYtmy3SQO4yhG1gFSS6jURHFvh
 /// downloads in it too, read on the connection that checked them, which has every page and the schema at hand. It has none when
 /// something keeps them from being read. Who loads them again then says what.
 fn open_state(path: str) -> (Db, Option<Vec<JobEntry>>) needs { Torrents, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { core.Error } {
+    let _: Option<()> = try drop_empty(path)
     keep_old(path)?
     let _: Option<()> = try make_new(path)
     let conn = checked(path, migrations())?
@@ -21,6 +22,14 @@ fn open_state(path: str) -> (Db, Option<Vec<JobEntry>>) needs { Torrents, std.sy
     let _ = try first_value(mut conn, EMPTY_LOG)
     bsqlite.Database.close(move conn)
     (Db { path: path.clone() }, jobs)
+}
+
+/// Removes a database file with nothing in it. SQLite makes one before it writes, so an older torrential that was killed then left
+/// it, and took it for a new database at its next start. With a log or a journal beside it there is something to read.
+fn drop_empty(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_there("$path-wal") || is_there("$path-journal") { return }
+    let found = std.sys.Fs.lstat(path)?
+    if found.kind == std.sys.FileKind.File && found.len == 0 { daemon.files.remove(path)? }
 }
 
 /// Makes the database at `path` where there is none, whole or not at all: it gets its name once it is on the disk. The steps would
