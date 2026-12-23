@@ -1,0 +1,309 @@
+/// Searches and what follows them, against stand-ins for the sources that answer as recorded.
+namespace cli.tests
+
+const BUILTIN: [str; 8] = ["archlinux", "ubuntu", "debian", "archive.org", "academictorrents", "knaben", "apibay", "nyaa"]
+
+/// A .torrent file of one file of 1 MiB.
+fn one_file(name: str) -> Reply {
+    ok_text("d4:infod6:lengthi1048576e4:name${name.len()}:${name}12:piece lengthi262144e6:pieces80:${std.text.repeat("Z", 80)}ee")
+}
+
+fn quoted(names: Vec<str>) -> str { core.text.join(["\"$name\"" for name in names], ", ") }
+
+/// A home whose only sources are `enabled`, each answered by `server`, with `sources` added to the sources part of its
+/// config.
+fn Home.searching(server: Site, enabled: Vec<str>, sources: str) -> Home needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = Home.new()?
+    home.set(daemon.hooks.DISK, "roomy")
+    home.set(daemon.hooks.ENDPOINTS, core.text.join(["$name=${server.base()}/$name/" for name in enabled], ","))
+    let disabled: Vec<str> = []
+    for name in BUILTIN { if !has(enabled, name) { disabled.push(name.clone()) } }
+    put(home.config(), "sources:\n  disabled: [${quoted(disabled)}]\n$sources") ?? ()
+    home
+}
+
+/// The rows of a table and the lines after the summary, with the columns named `wanted` alone.
+fn columns(text: str, wanted: Vec<str>) -> Vec<str> {
+    let all = lines(text)
+    if all.is_empty() { return [] }
+    let header: Vec<str> = [h.clone() for h in core.text.split(all[0], "\t")]
+    let out: Vec<str> = []
+    for line in all {
+        if line.starts_with("#") { break }
+        let cells = core.text.split(line, "\t")
+        let kept: Vec<str> = []
+        for i in 0..header.len() { if has(wanted, header[i]) && i < cells.len() { kept.push(cells[i].clone()) } }
+        out.push(core.text.join(kept, " | "))
+    }
+    out
+}
+
+test "search ranks what the sources answered" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let server = Site.web()?
+        defer (move server).close()
+        server.answers([route("/knaben/", ok_bytes(recorded("knaben/v2-search-ubuntu.json")?)), route("/apibay/", ok_bytes(recorded("apibay/q.php-ubuntu.json")?))])
+        let home = Home.searching(server, ["knaben", "apibay"], "")?
+        defer (move home).close()
+        let (plain, json) = server.during({ => (home.ask("search ubuntu --limit 3"), home.ask("search ubuntu --limit 3 --json")) })
+        assert plain.code == 0
+        assert columns(plain.out, ["ID", "SEEDS", "SIZE", "QUALITY", "SOURCE", "FLAGS", "NAME"]) == [
+            "ID | SEEDS | SIZE | QUALITY | SOURCE | FLAGS | NAME",
+            "dafc8c | 143 | 6.1 GiB | - | knaben | - | ubuntu-26.04-desktop-amd64.iso",
+            "4a3f5e | 52 | 5.8 GiB | - | knaben+1 | trusted | ubuntu-24.04.1-desktop-amd64.iso",
+            "2c6b68 | 37 | 3.4 GiB | - | knaben+1 | trusted | Ubuntu 22.04 LTS",
+        ]
+        let doc = json.doc()
+        assert each(doc, "result.releases", "id") == ["dafc8c076ca2f3ed376eeae7c76a0d6be2415c45", "4a3f5e08bcef825718eda30637230585e3330599", "2c6b6858d61da9543d4231a71db4b1c9264b0685"]
+        assert at(doc, "result.total") == "158"
+        assert ["${at(s, "source")} ${at(s, "outcome")}" for s in items(doc, "result.sources")] == ["knaben cached", "apibay cached"]
+        assert (server.heard("/knaben/").len(), server.heard("/apibay/").len()) == (1, 1)
+    }
+}
+
+const NETINST: str = "/debian/debian-cd/current/arm64/bt-cd/debian-13.7.0-arm64-netinst.iso.torrent"
+
+test "get on a search result downloads into the configured folder" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let server = Site.web()?
+        defer (move server).close()
+        let routes: Vec<Route> = [route(NETINST, one_file("debian-13.7.0-arm64-netinst.iso"))]
+        for arch in ["arm64", "amd64"] { for kind in ["cd", "dvd"] { routes.push(route("/debian/debian-cd/current/$arch/bt-$kind/", ok_bytes(recorded("debian/debian-cd-current-$arch-bt-$kind.html")?))) } }
+        server.answers(routes)
+        let home = Home.searching(server, ["debian"], "")?
+        defer (move home).close()
+        let isos = home.path("isos")
+        home.write_config("${text_at(home.config())}downloads:\n  dir: '$isos'\n")?
+        let (found, got, status) = server.during({ =>
+            let found = home.ask("search debian 13 arm64 netinst --json")
+            let short = first_six(at(found.doc(), "result.releases.0.id"))
+            (found, home.ask("get $short"), home.ask("status $short --json"))
+        })
+        let release = part(found.json()?, "result.releases.0") ?? std.json.Value.Null
+        let id = at(release, "id")
+        assert (at(release, "name"), at(release, "flags")) == ("debian-13.7.0-arm64-netinst.iso", "[\"official\"]")
+        assert got.code == 0 && got.out.starts_with("started ${first_six(id)} debian-13.7.0-arm64-netinst.iso\n")
+        assert [at(status.json()?, "jobs.0.$key") for key in ["id", "dir", "name"]] == [id.clone(), isos.clone(), "debian-13.7.0-arm64-netinst.iso"]
+        assert server.heard(NETINST).len() == 2
+    }
+}
+
+/// The feed of a private indexer at `base`, whose links hold its key.
+fn feed(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.replace(std.text.from_utf8_lossy(recorded("torznab/jackett-ubuntu.xml")?), "http://127.0.0.1:9117", base)
+}
+
+/// The ID that names a private result, short.
+fn locator(found: std.json.Value) -> str {
+    for id in each(found, "result.releases", "id") { if id.starts_with("u") && id.len() > 7 { return id[..7].clone() } }
+    "-"
+}
+
+test "private indexer links never reach the output" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let server = Site.web()?
+        defer (move server).close()
+        let base = server.base()
+        let secret = std.text.replace(feed(base)?, "<comments>https://privatehd.example/torrents/4471", "<comments>https://privatehd.example/t/4471?passkey=s3cret")
+        assert secret.contains("s3cret")
+        server.answers([route("/torznab/api", ok_text(secret)), in_turn("/dl/privatehd/", [.Status(404), .Status(404), one_file("ubuntu-private.iso")])])
+        let home = Home.searching(server, [], "  torznab:\n    - name: jackett\n      url: $base/torznab/api\n      api_key_env: TEST_JACKETT_KEY\n")?
+        defer (move home).close()
+        home.set("TEST_JACKETT_KEY", "k3y")
+        let runs = server.during({ =>
+            let runs: Vec<Run> = [home.ask("search ubuntu"), home.ask("search ubuntu --json")]
+            let id = locator(runs[1].doc())
+            runs.push(home.ask("get $id"))
+            runs.push(home.ask("get $id --json"))
+            runs.push(home.ask("get $id"))
+            let words = core.text.split(runs[4].out, " ")
+            let job = if words.len() > 1 { words[1].clone() } else { "-" }
+            for line in ["status", "status --json", "files $job", "files $job --json"] { runs.push(home.ask(line)) }
+            runs
+        })
+        assert (runs[0].code, runs[2].code, runs[4].code) == (0, 5, 0)
+        assert runs[2].err.contains("could not fetch the .torrent file: HTTP 404")
+        assert at(runs[3].json()?, "error.code") == "fetch_failed"
+        assert at(runs[8].json()?, "files.name") == "ubuntu-private.iso"
+        for run in runs { for word in ["k3y", "apikey", "s3cret"] { assert !run.out.contains(word) && !run.err.contains(word) } }
+        assert server.heard("/torznab/api") == ["/torznab/api?t=search&q=ubuntu&apikey=k3y"]
+        let link = "/dl/privatehd/?jackett_apikey=k3y&path=def&file=ubuntu"
+        assert server.heard("/dl/privatehd/") == [link.clone(), link.clone(), link.clone()]
+    }
+}
+
+/// The files under `dir` that hold `word`.
+fn holding(dir: str, word: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        let path = "$dir/${e.name}"
+        let deeper: Option<Vec<str>> = try { if std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir { holding(path, word)? } else { fail std.sys.io(.Invalid, "") } }
+        match deeper { .Some(found) => { for f in found { out.push(f.clone()) } }, .None => if text_at(path).contains(word) { out.push(path) } }
+    }
+    out
+}
+
+test "a private locator resolves after a restart with the key from the environment" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let server = Site.web()?
+        defer (move server).close()
+        let base = server.base()
+        server.answers([route("/torznab/api", ok_text(feed(base)?)), route("/dl/privatehd/", one_file("ubuntu-private.iso"))])
+        let indexer = "  torznab:\n    - name: jackett\n      url: $base/torznab/api\n      api_key_env: TEST_JACKETT_KEY\n"
+        let home = Home.searching(server, [], indexer)?
+        defer (move home).close()
+        let config = text_at(home.config())
+        let old: Vec<(str, str)> = [("TEST_JACKETT_KEY", "k3y")]
+        let new: Vec<(str, str)> = [("TEST_JACKETT_KEY", "n3w")]
+        let kept: Vec<str> = ["not looked"]
+        let runs: Vec<Run> = []
+        scope {
+            let serving = fork { server.serve() }
+            let id = locator(home.ask_with("search ubuntu --json", old).doc())
+            runs.push(home.ask_with("files $id --json", old))
+            let _ = home.ask("daemon stop")
+            kept = holding(home.path("th"), "k3y") ?? ["could not look"]
+            runs.push(home.ask_with("files $id --json", new))
+            let _ = home.ask("daemon stop")
+            home.write_config(std.text.replace(config, "      api_key_env: TEST_JACKETT_KEY\n", "")) ?? ()
+            runs.push(home.ask_with("files $id", new))
+            let _ = home.ask("daemon stop")
+            home.write_config(std.text.replace(config, indexer, "")) ?? ()
+            runs.push(home.ask_with("files $id", new))
+            let _ = home.ask("daemon stop")
+            home.write_config(config) ?? ()
+            runs.push(home.ask("files $id"))
+            server.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+        assert [at(runs[i].json()?, "files.name") for i in 0..2u64] == ["ubuntu-private.iso", "ubuntu-private.iso"]
+        assert kept == Vec<str>.new()
+        assert server.heard("/dl/privatehd/") == ["/dl/privatehd/?jackett_apikey=k3y&path=def&file=ubuntu", "/dl/privatehd/?path=def&file=ubuntu&jackett_apikey=n3w"]
+        let needs_key = "error[usage]: this result's .torrent link needs an API key for the jackett indexer, which"
+        assert (runs[2].code, runs[2].err.clone()) == (2, "$needs_key has none\nhint: give jackett its key with torrential indexers add <its address> --key <key>, or search again\n")
+        assert (runs[3].code, runs[3].err.clone()) == (2, "$needs_key is not configured\nhint: add jackett back with torrential indexers add, or search again\n")
+        let file = home.config()
+        assert (runs[4].code, runs[4].err.clone()) == (2, "error[usage]: $file line 6: the \"jackett\" indexer takes its API key from TEST_JACKETT_KEY, which is not set for the engine; write the key as api_key instead\nhint: fix $file\n")
+    }
+}
+
+test "the engine refuses a config that does not parse" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let server = Site.web()?
+        defer (move server).close()
+        let home = Home.searching(server, [], "  torznab: 3\n")?
+        defer (move home).close()
+        let refused = home.say("status")?
+        let doctor = home.say("doctor --json")?.json()?
+        home.write_config("sources:\n  disabled: [nyaa]\n")?
+        let fixed = home.say("status")?
+        let message = "${home.config()} line 3: expected sequence start"
+        assert refused.code == 2 && refused.err.contains(message)
+        assert check_of(doctor, "config") == ("fail", message.clone())
+        assert (fixed.code, fixed.err) == (0, "")
+        assert check_of(home.say("doctor --json")?.json()?, "config") == ("ok", home.config())
+    }
+}
+
+test "doctor --network asks each enabled source" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let server = Site.web()?
+        defer (move server).close()
+        server.answers([
+            route("/knaben/", .Status(503)),
+            route("/apibay/", ok_bytes(recorded("apibay/q.php-zzqqxxnotarealthing987.json")?)),
+            route("/nyaa/", ok_bytes(recorded("nyaa/index-linux.xml")?)),
+        ])
+        let home = Home.searching(server, ["knaben", "apibay", "nyaa"], "")?
+        defer (move home).close()
+        let doc = server.during({ => home.ask("doctor --network --json") }).json()?
+        let found: Vec<str> = []
+        for c in items(doc, "checks") {
+            if !at(c, "check").starts_with("source ") { continue }
+            let detail = at(c, "detail")
+            let parts = core.text.split(detail, ", ")
+            let took = parts[parts.len() - 1].clone()
+            assert core.text.split_once(took, " ms") is .Some((ms, "")) && core.text.parse_u32(ms).is_some()
+            found.push("${at(c, "check")} ${at(c, "status")} ${detail[..detail.len() - took.len() - 2]}")
+        }
+        assert found == ["source knaben fail HTTP 503", "source apibay ok 0 results", "source nyaa ok 30 results"]
+        assert check_of(doc, "sources") == ("fail", "2 of 3 responded")
+        assert server.heard("/nyaa/") == ["/nyaa/?page=rss&q=linux&c=0_0&f=0"]
+    }
+}
+
+test "files on an archive.org result reads its torrent URL, not the bare magnet" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let item = "/archive.org/download/night_of_the_living_dead_dvd/night_of_the_living_dead_dvd_archive.torrent"
+        let server = Site.web()?
+        defer (move server).close()
+        server.answers([
+            route("/archive.org/advancedsearch.php", ok_bytes(recorded("archive.org/advancedsearch.php-night-of-the-living-dead.json")?)),
+            route(item, one_file("night_of_the_living_dead_dvd")),
+            route("/archive.org/download/Night_Of_The_Living_Dead_raw_HD_WS/", .Status(503)),
+        ])
+        let home = Home.searching(server, ["archive.org"], "")?
+        defer (move home).close()
+        let (found, files, unreachable, took) = server.during({ =>
+            let found = home.ask("search night of the living dead --limit 50 --json")
+            let files = home.ask("files 6bc1af --json")
+            let began = std.sys.Clock.now()
+            let unreachable = home.ask("files 27f32a")
+            (found, files, unreachable, std.sys.Clock.now() - began)
+        })
+        let magnets = [at(r, "magnet") for r in items(found.json()?, "result.releases") if at(r, "id") == "6bc1af23a17fd62156ab2f0e41d3c86769c2c66c"]
+        assert magnets == ["magnet:?xt=urn:btih:6bc1af23a17fd62156ab2f0e41d3c86769c2c66c&dn=Night%20of%20the%20Living%20Dead"]
+        let doc = files.json()?
+        assert (at(doc, "files.metadata_source"), at(doc, "files.name")) == ("torrent_url", "night_of_the_living_dead_dvd")
+        assert server.heard(item).len() == 1
+        assert unreachable.code == 5 && unreachable.err.starts_with("error[fetch_failed]: could not fetch the .torrent file: HTTP 503\n")
+        assert took < 15 * S
+    }
+}
+
+test "the machine and preferences rank a film search and say so" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let server = Site.web()?
+        defer (move server).close()
+        server.answers([route("/archive.org/advancedsearch.php", ok_bytes(recorded("archive.org/advancedsearch.php-night-of-the-living-dead-1968.json")?))])
+        let home = Home.searching(server, ["archive.org"], "")?
+        defer (move home).close()
+        let search = "search night of the living dead 1968 --category video --limit 6"
+        let (before, setup, after) = server.during({ => (home.ask(search), home.ask("setup --screen laptop --max-size 2GB --playback h264"), home.ask(search)) })
+        assert (before.code, setup.code, after.code) == (0, 0, 0)
+        assert columns(before.out, ["SIZE", "QUALITY", "NAME"]) == [
+            "SIZE | QUALITY | NAME",
+            "3.4 GiB | 1080p | Night Of The Living Dead ( 1968) English FULL HD",
+            "16.8 GiB | 1080p | Night of the Living Dead (1968) [P&M] 1080p Alternate Crop (16GB)",
+            "3.4 GiB | 1080p | Night Of The Living Dead ( 1968) Doblada Al Español FULL HD",
+            "1.0 GiB | 720p | Night Of The Living Dead 720p 1968",
+            "54.7 GiB | 2160p | Night of the Living Dead (1968) (4k Remaster)",
+            "6.4 GiB | 2160p | Night of the Living Dead (1968) [colorised, 4k, 60FPS]",
+        ]
+        assert notes(before.out) == ["# ranked for this Mac: 1080p screen, HDR, HEVC, arm64, English"]
+        assert columns(after.out, ["SIZE", "QUALITY", "NAME"]) == [
+            "SIZE | QUALITY | NAME",
+            "1.0 GiB | 720p | Night Of The Living Dead 720p 1968",
+            "1.1 GiB | ? | Night of the Living Dead (1968)",
+            "1.1 GiB | ? | Night of the Living Dead (1968)",
+            "528 MiB | ? | Night of the Living Dead (1968)",
+            "1.8 GiB | ? | Night of the Living Dead (1968)",
+            "742 MiB | ? | Night Of The Living Dead ( 1968)",
+        ]
+        assert notes(after.out) == ["# ranked for this Mac: 1080p screen, no HDR, H.264 only, up to 2 GB, arm64, English · overrides: screen laptop, max_size 2GB, playback h264"]
+    }
+}
+
+/// The lines about a search, without the first, which counts the results.
+fn notes(text: str) -> Vec<str> {
+    let all = [line.clone() for line in lines(text) if line.starts_with("#")]
+    [all[i].clone() for i in 1..all.len()]
+}

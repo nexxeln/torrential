@@ -1,0 +1,130 @@
+/// Downloads from archive.org's own servers, whose stand-ins send the files of an item made up here.
+namespace cli.tests
+
+const ITEM: str = "LlamaDrama"
+const PIECE: u64 = 16384
+
+/// An item of two files, and the `info` part of its .torrent file.
+struct Item { a: Vec<u8>, b: Vec<u8>, info: Vec<u8> }
+
+fn Item.new() -> Item {
+    let state: u64 = 0x9e3779b9
+    let all: Vec<u8> = []
+    for _ in 0..160_000u64 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        all.push(((state >> 24) & 0xff).to_u8())
+    }
+    let hashes: Vec<u8> = []
+    let from: u64 = 0
+    while from < all.len() {
+        for b in std.crypto.sha1(all[from..std.num.min<u64>(from + PIECE, all.len())]) { hashes.push(b) }
+        from += PIECE
+    }
+    let info = std.bytes.Bytes.new()
+    info.push_str("d5:filesld6:lengthi100000e4:pathl5:a.bineed6:lengthi60000e4:pathl5:b.bineee4:name${ITEM.len()}:${ITEM}12:piece lengthi${PIECE}e6:pieces${hashes.len()}:")
+    info.push_bytes(hashes)
+    info.push_str("e")
+    Item { a: all[..100_000].to_vec(), b: all[100_000..].to_vec(), info: info.view_of().to_vec() }
+}
+
+fn Item.id(i: Item) -> str { std.enc.hex_str(std.crypto.sha1(i.info)) }
+
+/// The .torrent file, which names `archive` as its web seed.
+fn Item.torrent(i: Item, archive: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let seed = "$archive/archive.org/download/"
+    out.push_str("d4:info")
+    out.push_bytes(i.info)
+    out.push_str("8:url-listl${seed.len()}:${seed}ee")
+    out.view_of().to_vec()
+}
+
+/// What archive.org answers about the item: its files by `a` and `b`, and who holds them by `metadata`.
+fn Item.archive(i: Item, base: str, metadata: Reply, a: Reply, b: Reply) -> Vec<Route> {
+    let found = "{\"response\":{\"docs\":[{\"identifier\":\"$ITEM\",\"title\":\"Llama Drama\",\"btih\":\"${i.id()}\",\"item_size\":160000,\"mediatype\":\"movies\"}]}}"
+    [
+        route("/archive.org/advancedsearch.php", ok_text(found)),
+        route("/archive.org/download/$ITEM/${ITEM}_archive.torrent", ok_bytes(i.torrent(base))),
+        route("/archive.org/metadata/$ITEM", metadata),
+        route("/archive.org/download/$ITEM/a.bin", a),
+        route("/archive.org/download/$ITEM/b.bin", b),
+    ]
+}
+
+fn Item.mirror(i: Item) -> Vec<Route> { [route("/items/$ITEM/a.bin", ok_bytes(i.a)), route("/items/$ITEM/b.bin", ok_bytes(i.b))] }
+
+/// What it took to find the item, get it and wait for it.
+struct Fetched { found: Run, got: Run, took: u64, waited: Run, logged: bool }
+
+/// Searches for the item, gets it and waits for it, and then for `line` in the engine's log.
+fn fetched(home: Home, item: Item, line: str) -> Fetched needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let short = first_six(item.id())
+    let found = home.ask("search llama drama --json")
+    let asked = std.sys.Clock.now()
+    let got = home.ask("get $short --dir ${home.dl()}")
+    let took = std.sys.Clock.now() - asked
+    let waited = home.ask("wait $short --timeout 60s")
+    Fetched { found, got, took, waited, logged: eventually(10, { => home.log().contains(line) }) }
+}
+
+fn Item.intact(i: Item, home: Home) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.read("${home.dl()}/$ITEM/a.bin")) == Result.Ok(i.a.clone()) && (try std.sys.Fs.read("${home.dl()}/$ITEM/b.bin")) == Result.Ok(i.b.clone())
+}
+
+test "an item whose files redirect to different servers downloads from the servers its metadata names" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let item = Item.new()
+        let first = Site.web()?
+        defer (move first).close()
+        let second = Site.web()?
+        defer (move second).close()
+        let archive = Site.web()?
+        defer (move archive).close()
+        first.answers(item.mirror())
+        second.answers(item.mirror())
+        let metadata = "{\"d1\":\"127.0.0.1:${first.port}\",\"d2\":\"127.0.0.1:${second.port}\",\"dir\":\"/items/$ITEM\"}"
+        archive.answers(item.archive(archive.base(), .Bytes { body: std.bytes.of_str(metadata), delay_ms: 5000 }, .Redirect("${first.base()}/items/$ITEM/a.bin"), .Redirect("${second.base()}/items/$ITEM/b.bin")))
+        let home = Home.searching(archive, ["archive.org"], "")?
+        defer (move home).close()
+        let line = "${first_six(item.id())} also downloads from ${first.base()}/items/, ${second.base()}/items/"
+        let done = first.during({ => second.during({ => archive.during({ => fetched(home, item, line) }) }) })
+        assert at(done.found.json()?, "result.releases.0.id") == item.id()
+        assert done.got.code == 0 && done.took < 4 * S
+        assert (done.waited.code, done.logged) == (0, true)
+        assert item.intact(home)
+    }
+}
+
+test "without an answer from the metadata API an item downloads from the torrent's own web seed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let item = Item.new()
+        let archive = Site.web()?
+        defer (move archive).close()
+        archive.answers(item.archive(archive.base(), .Status(503), ok_bytes(item.a), ok_bytes(item.b)))
+        let home = Home.searching(archive, ["archive.org"], "")?
+        defer (move home).close()
+        let line = "${first_six(item.id())} keeps the torrent's own web seeds: archive.org did not name the servers of $ITEM: HTTP 503"
+        let done = archive.during({ => fetched(home, item, line) })
+        assert at(done.found.json()?, "result.releases.0.id") == item.id()
+        assert (done.got.code, done.waited.code, done.logged) == (0, 0, true)
+        assert item.intact(home)
+    }
+}
+
+test "the program loads only system libraries" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !asked_for() || !std.os.macos() { return }
+        let cmd = std.sys.command("otool")
+        cmd.args = ["-L", std.sys.Env.var(PROGRAM) ?? ""]
+        let run = ran(cmd)?
+        assert run.code == 0
+        let paths = [core.text.split(core.text.trim(line), " ")[0].clone() for line in lines(run.out)]
+        assert has(paths, "/usr/lib/libSystem.B.dylib")
+        let foreign = [paths[i].clone() for i in 1..paths.len() if !paths[i].starts_with("/usr/lib/") && !paths[i].starts_with("/System/Library/")]
+        assert foreign == Vec<str>.new()
+    }
+}

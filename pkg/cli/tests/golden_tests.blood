@@ -1,0 +1,255 @@
+/// What every `--json` command and every JSON `/api` route answers, against the snapshots of 0.8.1, with the made-up
+/// engine's downloads held still. Times, ports, process IDs, pairing codes and the test's own folder are taken out.
+namespace cli.tests
+
+/// The seeded downloads: one running, one failed, one paused, two done.
+const RUNNING: str = "6f2c81"
+const FAILED: str = "a90d44"
+const PAUSED: str = "91fd3b"
+const DONE: str = "5e02c8"
+const SEEDED: str = "c7b9e3"
+
+/// Keys whose values change from run to run: clock times, durations measured while running, and what the operating
+/// system hands out.
+const VOLATILE: [str; 22] = [
+    "added_at", "address", "at", "checked_at", "created_at", "elapsed_ms", "expires_at", "finished_at", "http_port", "lan_address", "last_seen",
+    "ms", "paired_at", "pid", "published", "qr", "saved_at", "started_at", "took_ms", "updated_at", "uptime", "watched_at",
+]
+const OUT: str = "\"[redacted]\""
+
+/// A made-up engine whose downloads do not move, so a title play gives up on each release after a second. Its only
+/// player is a stub `mpv` that starts nothing. `ffmpeg` and `ffprobe` are stubs that fail, found before any the machine
+/// has, so what plays does not depend on the machine. Its TV search asks an address no TV answers.
+fn Home.held() -> Home needs { std.sys.Env, std.sys.Fs, host.Calls } fails { std.sys.IoError } {
+    let home = Home.fake("0")?
+    for (program, script) in [("mpv", "exit 0"), ("ffmpeg", "exit 1"), ("ffprobe", "exit 1")] { let _: Option<str> = try home.stub(program, script) }
+    put(home.config(), "player: mpv\n") ?? ()
+    for (name, value) in [(daemon.hooks.TITLE_WAIT, "1s"), (daemon.hooks.HTTP_PORT, "0"), (daemon.hooks.SSDP, "127.0.0.1:9"), (daemon.hooks.OPENER, "/usr/bin/true"), ("NO_COLOR", "1")] { home.set(name, value) }
+    home.set("PATH", home.path("bin"))
+    home
+}
+
+/// Starts the engine and waits for its first stats of the running download, which come a second after it starts.
+fn Home.settled(h: Home) -> bool needs { std.sys.Process, std.sys.Clock } { eventually(20, { => at(h.ask("status $RUNNING --json").doc(), "jobs.0.progress.peers") == "3" }) }
+
+/// `v` as indented lines, one value on each, with what changes from run to run taken out when `home` names a folder.
+fn lay(v: std.json.Value, indent: str, home: Option<str>) -> str {
+    match v {
+        .Object { keys, values } => {
+            let disk = at(v, "check") == "disk"
+            let checking = at(v, "state") == "checking"
+            let out = "{"
+            for i in 0..keys.len() {
+                let value = match home {
+                    .Some(h) => entry(keys[i], values[i], disk, checking, "$indent  ", h),
+                    .None => lay(values[i], "$indent  ", home),
+                }
+                std.text.push(mut out, "${if i > 0 { "," } else { "" }}\n$indent  ${std.json.encode(keys[i])}: $value")
+            }
+            "$out${if keys.len() > 0 { "\n$indent" } else { "" }}}"
+        }
+        .List { items } => {
+            let out = "["
+            for i in 0..items.len() { std.text.push(mut out, "${if i > 0 { "," } else { "" }}\n$indent  ${lay(items[i], "$indent  ", home)}") }
+            "$out${if items.len() > 0 { "\n$indent" } else { "" }}]"
+        }
+        .Str { value } => std.json.encode(match home { .Some(h) => redacted(value, h), .None => value.clone() }),
+        _ => std.json.encode(v),
+    }
+}
+
+/// The value of `key`. `disk` says that it is about what the disk has free, and `checking` about a download whose check
+/// has got to somewhere.
+fn entry(key: str, v: std.json.Value, disk: bool, checking: bool, indent: str, home: str) -> str {
+    // Present only on a machine on a tailnet.
+    if key == "tailnet_address" { return OUT }
+    if v is .Null { return "null" }
+    if VOLATILE.any({ name => name == key }) || key == "detail" && disk { return OUT }
+    if v is .Str { value } {
+        let bytes: [u8] = value
+        if key == "code" && bytes.all({ b => b >= '0' && b <= '9' }) { return OUT }
+        if key == "url" && !value.starts_with("http://127.0.0.1:") { return OUT }
+    }
+    if key == "progress" && checking {
+        if v is .Object { keys, values } {
+            let out = "{"
+            for i in 0..keys.len() {
+                let value = if keys[i] == "verified" || keys[i] == "piece_map" { OUT.clone() } else { lay(values[i], "$indent  ", .None) }
+                std.text.push(mut out, "${if i > 0 { "," } else { "" }}\n$indent  ${std.json.encode(keys[i])}: $value")
+            }
+            return "$out${if keys.len() > 0 { "\n$indent" } else { "" }}}"
+        }
+    }
+    lay(v, indent, .Some(home.clone()))
+}
+
+/// Takes the test's folder, the version, every loopback port and every process ID out of `text`.
+fn redacted(text: str, home: str) -> str {
+    let shown = std.text.replace(std.text.replace(text, home, "[home]"), VERSION, "[version]")
+    after_each(after_each(shown, "127.0.0.1:", "[port]"), "pid ", "[pid]")
+}
+
+/// JSON, a stream of JSON lines as an array, or else the text, laid out as the snapshots are.
+fn shown(text: str, indent: str, home: str) -> str {
+    match (try read_json(text)) {
+        .Ok(v) => lay(v, indent, .Some(home.clone())),
+        .Err(_) => {
+            let rows: Vec<str> = []
+            for line in core.text.split(text, "\n") {
+                if core.text.trim(line) == "" { continue }
+                match (try read_json(line)) {
+                    .Ok(v) => rows.push(lay(v, "$indent  ", .Some(home.clone()))),
+                    .Err(_) => return std.json.encode(redacted(text, home)),
+                }
+            }
+            "[\n$indent  ${core.text.join(rows, ",\n$indent  ")}\n$indent]"
+        }
+    }
+}
+
+/// The exit code, stdout and stderr of `torrential <line>`, each read as JSON when it is.
+fn Home.answer(h: Home, line: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let run = h.ask(line)
+    let out = "{\n  \"code\": ${run.code}"
+    for (name, text) in [("stdout", run.out.clone()), ("stderr", run.err.clone())] {
+        if core.text.trim(text) != "" { std.text.push(mut out, ",\n  \"$name\": ${shown(text, "  ", h.dir)}") }
+    }
+    "$out\n}"
+}
+
+/// The first line where `got` is not the snapshot `name` of 0.8.1, after its name, or nothing.
+fn unlike(name: str, got: str) -> str needs { std.sys.Fs } {
+    let file = text_at("crates/torrential/tests/snapshots/golden__$name.snap")
+    let theirs = core.text.split((core.text.split_once(file, "\n---\n") ?? ("", "")).1, "\n")
+    let ours = core.text.split("$got\n", "\n")
+    for i in 0..std.num.max<u64>(theirs.len(), ours.len()) {
+        let a = if i < theirs.len() { theirs[i].clone() } else { "<the end>" }
+        let b = if i < ours.len() { ours[i].clone() } else { "<the end>" }
+        if a != b { return "$name, line ${i + 1}\n  snapshot: $a\n  here:     $b\n" }
+    }
+    ""
+}
+
+test "every command answers in JSON as it did" {
+    provide { std.sys.Host, std.os.Libc, host.Calls } {
+        if !asked_for() { return }
+        let home = Home.held()?
+        defer (move home).close()
+        assert home.settled()
+        let changed = ""
+        for (name, line) in [
+            ("search", "search night of the living dead --json"),
+            ("search_limit", "search ubuntu --limit 3 --json"),
+            ("titles", "titles night of the living dead --json"),
+            ("title_film", "title tt0063350 --json"),
+            ("title_series", "title tt9999901 --json"),
+            ("title_unknown", "title tt0000001 --json"),
+            ("sources", "sources tt0063350 --json"),
+            ("files", "files 4c1e9a --json"),
+            ("get_dry_run", "get 4c1e9a --dry-run --json"),
+            ("status", "status --json"),
+            ("status_one", "status $RUNNING --json"),
+            ("status_unknown", "status ffffff --json"),
+            ("wait_done", "wait $DONE --json"),
+            ("wait_timeout", "wait $RUNNING --timeout 1s --json"),
+            ("wait_metadata", "wait $RUNNING --until metadata --json"),
+            ("pause", "pause $RUNNING --json"),
+            ("resume", "resume $RUNNING --json"),
+            ("resume_failed", "resume $FAILED --json"),
+            ("verify", "verify $SEEDED --json"),
+            ("rm", "rm $PAUSED --json"),
+            ("play_title", "play tt0063350 --json"),
+            ("play_download", "play $DONE --json"),
+            ("devices", "devices --json"),
+            ("devices_add", "devices add --json"),
+            ("devices_remove_unknown", "devices remove 3f9a0c2e --json"),
+            ("tv", "tv --json"),
+            ("tv_pause", "tv pause --json"),
+            ("setup", "setup --json"),
+            ("engine_status", "engine status --json"),
+            ("web", "web --json"),
+            ("doctor", "doctor --json"),
+            ("schema", "schema"),
+        ] { std.text.push(mut changed, unlike("cli_$name", home.answer(line))) }
+        assert changed == ""
+    }
+}
+
+/// Sends one HTTP/1.0 request to the engine's web app and answers its status and body. A stream of lines answers its
+/// last line; the event stream answers its first event.
+fn http(home: Home, port: u16, method: str, path: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let events = path.starts_with("/api/events")
+    let fd = std.sys.Net.connect(loopback(port), .None)?
+    let got = std.bytes.Bytes.new()
+    let typed = if body == "" { "" } else { "Content-Type: application/json\r\n" }
+    let done: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, std.bytes.of_str("$method $path HTTP/1.0\r\nHost: 127.0.0.1:$port\r\n${typed}Content-Length: ${body.len()}\r\n\r\n$body"))?
+        while std.sys.Net.recv_upto(fd, mut got, 8192)? > 0 {
+            if events && core.text.split_once(std.text.from_utf8_lossy(got.view_of()), "\r\n\r\n") is .Some((_, seen)) { if seen.contains("\n\n") { break } }
+        }
+    }
+    std.sys.Net.close(move fd) ?? ()
+    done?
+    let answer = std.text.from_utf8_lossy(got.view_of())
+    let (head, all) = core.text.split_once(answer, "\r\n\r\n") ?? (answer.clone(), "")
+    let status = core.text.split(head, "\r\n")[0][9..].clone()
+    let kind = ""
+    for line in core.text.split(head, "\r\n") { if core.text.after(core.text.ascii_lower(line), "content-type: ") is .Some(k) { kind = k.clone(); break } }
+    let wanted = all.clone()
+    if events {
+        wanted = core.text.join([core.text.after(line, "data: ") ?? "" for line in core.text.split(core.text.split(all, "\n\n")[0], "\n")], "")
+    } else if kind.contains("ndjson") {
+        wanted = last_line(core.text.trim(all))
+    }
+    let laid = match (try read_json(wanted)) { .Ok(v) => lay(v, "  ", .Some(home.dir.clone())), .Err(_) => std.json.encode(redacted(wanted, home.dir)) }
+    "{\n  \"status\": ${std.json.encode(status)},\n  \"type\": ${std.json.encode(kind)},\n  \"body\": $laid\n}"
+}
+
+test "every API route answers as it did" {
+    provide { std.sys.Host, std.os.Libc, host.Calls } {
+        if !asked_for() { return }
+        let home = Home.held()?
+        defer (move home).close()
+        assert home.settled()
+        let port = port_of(at(home.json("web")?, "url"))
+        let running = at(home.json("status $RUNNING")?, "jobs.0.id")
+        let done = at(home.json("status $DONE")?, "jobs.0.id")
+        let film = "?id=$done&file=0"
+        let changed = ""
+        for (name, method, path, body) in [
+            ("version", "GET", "/api/version", ""),
+            ("me", "GET", "/api/me", ""),
+            ("devices", "GET", "/api/devices", ""),
+            ("devices_add", "POST", "/api/devices/add", "{}"),
+            ("devices_remove_unknown", "POST", "/api/devices/remove", r#"{"id":"3f9a0c2e"}"#),
+            ("tvs", "GET", "/api/tvs", ""),
+            ("tvs_search", "POST", "/api/tvs", "{}"),
+            ("cast_no_tv", "POST", "/api/cast", r#"{"tv":"nowhere","video":"tt0063350"}"#),
+            ("cast_control_no_tv", "POST", "/api/cast/control", r#"{"tv":"nowhere","action":"pause"}"#),
+            ("titles", "GET", "/api/titles?q=night%20of%20the%20living%20dead", ""),
+            ("title", "GET", "/api/title?id=tt0063350", ""),
+            ("title_series", "GET", "/api/title?id=tt9999901", ""),
+            ("title_sources", "GET", "/api/title/sources?video=tt0063350", ""),
+            ("home", "GET", "/api/home", ""),
+            ("library_save", "POST", "/api/library", r#"{"title":"tt0063350","saved":true}"#),
+            ("watched", "POST", "/api/watched", r#"{"video":"tt0063350","position":200.5,"duration":5760.0}"#),
+            ("home_after", "GET", "/api/home", ""),
+            ("search", "POST", "/api/search", r#"{"q":"night of the living dead"}"#),
+            ("search_empty", "POST", "/api/search", r#"{"q":" "}"#),
+            ("jobs", "GET", "/api/jobs", ""),
+            ("events", "GET", "/api/events", ""),
+            ("files", "POST", "/api/files", "{\"ref\":\"$NIGHT\"}"),
+            ("media", "GET", "/api/media$film", ""),
+            ("pieces", "GET", "/api/pieces$film", ""),
+            ("subtitles_online", "GET", "/api/subtitles/online$film", ""),
+            ("play", "POST", "/api/play", "{\"ref\":\"$done\"}"),
+            ("title_play", "POST", "/api/title/play", r#"{"video":"tt0063350"}"#),
+            ("pause", "POST", "/api/pause", "{\"refs\":[\"$running\"]}"),
+            ("resume", "POST", "/api/resume", "{\"refs\":[\"$running\"]}"),
+            ("remove", "POST", "/api/remove", "{\"refs\":[\"$PAUSED\"]}"),
+            ("ffmpeg", "POST", "/api/ffmpeg", "{}"),
+            ("unknown", "GET", "/api/nothing", ""),
+        ] { std.text.push(mut changed, unlike("api_$name", http(home, port, method, path, body)?)) }
+        assert changed == ""
+    }
+}

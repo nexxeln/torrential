@@ -17,6 +17,8 @@ fn ok_bytes(body: Vec<u8>) -> Reply { .Bytes { body: body.clone() } }
 @derive(Eq, Show)
 struct Route { prefix: str, replies: Vec<Reply> }
 
+fn in_turn(prefix: str, replies: Vec<Reply>) -> Route { Route { prefix: prefix.clone(), replies: replies.clone() } }
+
 fn route(prefix: str, reply: Reply) -> Route { Route { prefix: prefix.clone(), replies: [reply.clone()] } }
 
 /// How the server answers a request.
@@ -35,7 +37,8 @@ enum Acts {
 }
 
 struct Site {
-    listener: std.os.Fd
+    /// None once the site stopped, when nothing listens on its port any more.
+    listener: std.sync.Mutex<Option<std.os.Fd>>
     port: u16
     acts: Acts
     /// What was asked, in order: paths, or for an engine the operations.
@@ -47,7 +50,23 @@ fn Site.open(acts: Acts) -> Site needs { std.sys.Net } fails { std.sys.IoError }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
     let port = std.sys.Net.local_port(listener) ?? 0
     std.sys.Net.set_nonblocking(listener, true) ?? ()
-    Site { listener, port, acts: acts.clone(), asked: std.sync.Mutex.new<Vec<str>>([]), stopped: std.sync.Atomic.new<bool>(false) }
+    Site { listener: std.sync.Mutex.new<Option<std.os.Fd>>(.Some(listener)), port, acts: acts.clone(), asked: std.sync.Mutex.new<Vec<str>>([]), stopped: std.sync.Atomic.new<bool>(false) }
+}
+
+/// A web server whose routes `answers` gives, once its address is known.
+fn Site.web() -> Site needs { std.sys.Net } fails { std.sys.IoError } { Site.open(.Web([]))? }
+
+fn Site.answers(mut s: Site, routes: Vec<Route>) { s.acts = .Web(routes.clone()) }
+
+/// Runs `body` while the site answers.
+fn Site.during<T>(s: Site, body: () -> T) -> T needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let serving = fork { s.serve() }
+        let out = body()
+        s.stop()
+        std.tasks.Task.join_ok(move serving)
+        out
+    }
 }
 
 /// An engine stand-in that `home`'s torrential finds by its token file.
@@ -61,7 +80,7 @@ fn Site.engine(home: Home, acts: Acts) -> Site needs { std.sys.Net, std.sys.Fs, 
 
 fn Site.close(move s: Site) needs { std.sys.Net } {
     let Site { listener, asked, .. } = s
-    std.sys.Net.close(move listener) ?? ()
+    if std.sync.Mutex.into_inner(move listener) is .Some(fd) { std.sys.Net.close(move fd) ?? () }
     let _ = std.sync.Mutex.into_inner(move asked)
 }
 
@@ -82,7 +101,7 @@ fn Site.serve(s: Site) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let visits: Vec<Visit> = []
     while !(s.stopped.load(.SeqCst) && visits.is_empty()) {
         loop {
-            let came: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(s.listener)
+            let came: Option<std.os.Fd> = s.listener.with { mut l => match l { .Some(fd) => try std.sys.Net.accept_nonblocking(fd), .None => .None } }
             match move came { .Some(fd) => visits.push(Visit { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }), .None => break }
         }
         for i in 0..visits.len() { s.go_on(mut visits[i]) }
@@ -92,6 +111,8 @@ fn Site.serve(s: Site) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
         let slept: Option<()> = try std.tasks.sleep(std.time.millis(1))
         if slept.is_none() { break }
     }
+    let listener: Option<std.os.Fd> = s.listener.with { mut l => l.take() }
+    if move listener is .Some(fd) { std.sys.Net.close(move fd) ?? () }
     for v in move visits { leave(move v) }
 }
 

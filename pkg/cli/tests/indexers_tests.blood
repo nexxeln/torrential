@@ -1,0 +1,124 @@
+/// `torrential indexers` against a stand-in Torznab indexer and a stand-in Prowlarr: the engine checks an address before
+/// it writes it to config.yaml, and searches it at once.
+namespace cli.tests
+
+const CAPS: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <server title="Jackett" />
+  <categories>
+    <category id="2000" name="Movies"><subcat id="2040" name="Movies/HD" /></category>
+    <category id="5000" name="TV" />
+  </categories>
+</caps>"#
+const BAD_KEY: str = r#"<?xml version="1.0" encoding="UTF-8"?><error code="100" description="Invalid API Key" />"#
+const PAGE: str = "<!doctype html><html><head><title>Prowlarr</title></head><body></body></html>"
+const CHECKED: str = r#"{"state":"answers","categories":[{"id":2000,"name":"Movies"},{"id":5000,"name":"TV"}]}"#
+
+/// A home whose engine searches no built-in source.
+fn Home.bare() -> Home needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = Home.new()?
+    home.set(daemon.hooks.DISK, "roomy")
+    put(home.config(), "# mine\nsources:\n  disabled: [archlinux, ubuntu, debian, archive.org, academictorrents, knaben, apibay, nyaa]\n") ?? ()
+    home
+}
+
+fn told_a_key(text: str) -> bool { text.contains("n0pe") || text.contains("k3y") }
+
+test "an indexer is checked, then searched at once, and its key is never printed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.bare()?
+        defer (move home).close()
+        let closed = free_port()?
+        let feed = recorded("torznab/jackett-ubuntu.xml")?
+        let server = Site.web()?
+        defer (move server).close()
+        server.answers([
+            route("/torznab/api?t=caps&apikey=k3y", ok_text(CAPS)),
+            route("/torznab/api?t=caps", ok_text(BAD_KEY)),
+            route("/torznab/api?t=search", ok_bytes(feed)),
+            route("/page", ok_text(PAGE)),
+        ])
+        let base = server.base()
+        let endpoint = "$base/torznab/api"
+        scope {
+            let serving = fork { server.serve() }
+            for (rest, code, message) in [
+                (endpoint.clone(), "usage", "$endpoint: it needs an API key"),
+                ("$endpoint --key n0pe", "usage", "$endpoint: it refused the API key"),
+                ("$base/missing --key k3y", "usage", "$base/missing does not answer as a Torznab indexer: it answered HTTP 404"),
+                ("$base/page --key k3y", "usage", "$base/page does not answer as a Torznab indexer: it answered a web page, not Torznab"),
+                ("http://127.0.0.1:$closed/api --key k3y", "fetch_failed", "http://127.0.0.1:$closed/api: cannot reach it: "),
+            ] {
+                let run = home.ask("indexers add $rest --json")
+                assert run.code != 0 && at(run.doc(), "error.code") == code
+                assert at(run.doc(), "error.message").starts_with(message)
+                assert !told_a_key(run.out) && !told_a_key(run.err)
+            }
+            assert !text_at(home.config()).contains("torznab")
+
+            let added = home.ask("indexers add $endpoint --key k3y --name romania --json")
+            assert added.code == 0 && !told_a_key(added.out)
+            assert same(part(added.doc(), "indexers") ?? std.json.Value.Null) == same(doc_of("[{\"name\":\"romania\",\"url\":\"$endpoint\",\"key\":\"config\",\"check\":$CHECKED}]"))
+            assert at(added.doc(), "added") == "[\"romania\"]"
+            let config = text_at(home.config())
+            assert config.starts_with("# mine\nsources:\n  disabled: [archlinux,")
+            assert config.ends_with("  torznab:\n    - name: romania\n      url: $endpoint\n      api_key: k3y\n")
+
+            let names = each(home.doc("search ubuntu --source romania"), "result.releases", "name")
+            assert has(names, "ubuntu-26.04-desktop-amd64.iso")
+            assert !told_a_key(home.ask("search ubuntu --source romania").out)
+            let listed = lines(home.ask("indexers").out)
+            assert [listed[0].clone(), listed[1].clone()] == ["NAME\tANSWERS\tKEY\tCATEGORIES\tURL", "romania\tyes\tconfig.yaml\tMovies, TV\t$endpoint"]
+            let again = home.doc("indexers add $endpoint --key k3y")
+            assert (each(again, "indexers", "name"), at(again, "added")) == (["romania"], "[\"romania\"]")
+
+            assert at(home.doc("indexers remove romania"), "indexers") == "[]"
+            assert home.refused("search ubuntu --source romania") == (2, "usage", "unknown source \"romania\"")
+            let (_, kind, said) = home.refused("indexers remove romania")
+            assert (kind, said) == ("not_found", "no indexer is named \"romania\"")
+            server.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+        let asked = server.heard("/torznab/api?t=search")
+        assert asked.len() > 0 && asked.all({ path => path.contains("apikey=k3y") })
+        assert std.sys.Fs.stat(home.config())?.mode & 0o777 == 0o600
+        assert !home.log().contains("k3y")
+    }
+}
+
+test "Prowlarr's own address adds each enabled torrent indexer" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.bare()?
+        defer (move home).close()
+        let server = Site.web()?
+        defer (move server).close()
+        let listed = "[{\"id\":1,\"name\":\"FileList.io\",\"enable\":true,\"protocol\":\"torrent\",\"privacy\":\"private\"},{\"id\":7,\"name\":\"The Pirate Bay\",\"enable\":true,\"protocol\":\"torrent\",\"privacy\":\"public\"},{\"id\":3,\"name\":\"NZBgeek\",\"enable\":true,\"protocol\":\"usenet\",\"privacy\":\"private\"},{\"id\":4,\"name\":\"Old\",\"enable\":false,\"protocol\":\"torrent\",\"privacy\":\"public\"}]"
+        server.answers([
+            route("/prowlarr/api/v1/system/status?apikey=pk", ok_text("{\"appName\": \"Prowlarr\"}")),
+            route("/prowlarr/api/v1/system/status", .Status(401)),
+            route("/prowlarr/api/v1/indexer?apikey=pk", ok_text(listed)),
+            route("/prowlarr/1/api?t=caps&apikey=pk", ok_text(CAPS)),
+            route("/prowlarr/7/api", .Status(500)),
+            route("/prowlarr", ok_text(PAGE)),
+        ])
+        let prowlarr = "${server.base()}/prowlarr"
+        scope {
+            let serving = fork { server.serve() }
+            let refused = home.ask("indexers add $prowlarr --key n0pe --json")
+            assert (at(refused.doc(), "error.code"), at(refused.doc(), "error.message")) == ("usage", "$prowlarr: it refused the API key")
+            assert !told_a_key(refused.out) && !told_a_key(refused.err)
+            let added = home.doc("indexers add $prowlarr --key pk")
+            assert at(added, "added") == "[\"filelist.io\",\"the-pirate-bay\"]"
+            assert ["${at(i, "name")} ${at(i, "url")} ${same(part(i, "check") ?? std.json.Value.Null)}" for i in items(added, "indexers")] == [
+                "filelist.io $prowlarr/1/api ${same(doc_of(CHECKED))}",
+                "the-pirate-bay $prowlarr/7/api ${same(doc_of("{\"state\":\"fails\",\"reason\":\"it answered HTTP 500\"}"))}",
+            ]
+            assert each(home.doc("indexers add $prowlarr --key pk"), "indexers", "name") == ["filelist.io", "the-pirate-bay"]
+            assert home.refused("indexers add $prowlarr --key pk --name ro") == (2, "usage", "Prowlarr at $prowlarr has 2 indexers, and --name names one")
+            server.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}

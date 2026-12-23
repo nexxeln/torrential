@@ -207,3 +207,51 @@ fn told(cmd: std.sys.Command) -> Run needs { std.sys.Process } {
     let run: Result<Run, std.sys.IoError> = try ran(cmd)
     match run { .Ok(run) => run, .Err(e) => Run { code: 255, out: "", err: daemon.files.why(e) } }
 }
+
+/// What `torrential <line>` printed. The same as `say`, for a body that runs beside a server.
+fn Home.ask(h: Home, line: str) -> Run needs { std.sys.Process } { told(h.line(line)) }
+
+/// The same with the variables `also` besides the home's own.
+fn Home.ask_with(h: Home, line: str, also: Vec<(str, str)>) -> Run needs { std.sys.Process } {
+    let cmd = h.line(line)
+    let env = cmd.env.clone() ?? []
+    for v in also { env.push("${v.0}=${v.1}") }
+    cmd.env = .Some(env)
+    told(cmd)
+}
+
+/// The JSON of a command that succeeds.
+fn Home.doc(h: Home, line: str) -> std.json.Value needs { std.sys.Process } {
+    let run = h.ask("$line --json")
+    assert run.code == 0 && run.err == ""
+    run.doc()
+}
+
+fn Run.doc(r: Run) -> std.json.Value { doc_of(r.out) }
+
+/// The JSON in `text`, or null when it is none.
+fn doc_of(text: str) -> std.json.Value { match (try read_json(text)) { .Ok(v) => v, .Err(_) => .Null } }
+
+/// The exit code, the error's code and its message of a command that fails.
+fn Home.refused(h: Home, line: str) -> (u8, str, str) needs { std.sys.Process } {
+    let run = h.ask("$line --json")
+    (run.code, at(run.doc(), "error.code"), at(run.doc(), "error.message"))
+}
+
+/// `v` as JSON with each object's keys in order, so that two values that hold the same read the same.
+fn same(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${std.json.encode(keys[i])}:${same(values[i])}") }
+            std.slice.sort(mut parts)
+            "{${core.text.join(parts, ",")}}"
+        }
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(same(items[i])) }
+            "[${core.text.join(parts, ",")}]"
+        }
+        _ => std.json.encode(v),
+    }
+}
