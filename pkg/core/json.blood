@@ -1,0 +1,917 @@
+/// JSON in and out. The readers and writers `std.Json` derives spell out every type in full and came to a megabyte of
+/// the program. Here one reader walks every object by a list of its members, and a type says only where each one goes.
+namespace core
+
+/// A type that reads from JSON and writes to it. `@derive(core.Wire)` takes the attributes of `std.Json`, and what it
+/// reads, writes and refuses is the same.
+@deriver(core.json.derive, attrs: std.json.Attrs, uses: [core.json.Walk, core.json.put_key, core.json.put_raw, core.json.Reader.member, core.json.Reader.word, core.json.Reader.variant, core.json.Reader.raw, core.json.put, std.Default, std.Option, std.Vec])
+pub trait Wire {
+    /// What `read_json` fills in: each member at its default, or at nothing.
+    fn blank() -> Self;
+    /// Reads the value at `r` into `x`, which is blank. What is wrong with it is left in `r`.
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader);
+    fn write_json(x: Self, mut out: std.bytes.Bytes);
+}
+
+namespace core.json
+
+/// The value `text` holds.
+pub fn decode<T: core.Wire>(text: str) -> T fails { std.json.Bad } { decode_bytes<T>(text)? }
+
+/// The value `bytes` holds, with nothing after it. A document that does not read is read once more, with care for which
+/// of its faults comes first.
+pub fn decode_bytes<T: core.Wire>(bytes: [u8]) -> T fails { std.json.Bad } {
+    let x: T = core.Wire.blank()
+    let r = Reader { careful: false }
+    core.Wire.read_json(mut x, bytes, mut r)
+    if !r.ended(bytes) {
+        x = core.Wire.blank()
+        r = Reader { careful: true }
+        core.Wire.read_json(mut x, bytes, mut r)
+        r.check(bytes)?
+    }
+    x
+}
+
+pub fn encode<T: core.Wire>(x: T) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    core.Wire.write_json(x, mut out)
+    finished(move out)
+}
+
+/// `x` as indented JSON.
+pub fn encode_pretty<T: core.Wire>(x: T) -> str {
+    let text = encode(x)
+    try { std.json.format_pretty_with(text, std.json.PrettyOptions {})? } catch { _ => text }
+}
+
+/// The value at `r`.
+pub fn read<T: core.Wire>(src: [u8], mut r: Reader) -> T {
+    let x: T = core.Wire.blank()
+    core.Wire.read_json(mut x, src, mut r)
+    x
+}
+
+fn finished(move out: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(move out) }
+
+/// Where the next byte that is no space is.
+@inline(always)
+fn space(src: [u8], at: u64) -> u64 { if at < src.len && src[at] > ' ' { at } else { past_space(src, at) } }
+@inline(never)
+fn past_space(src: [u8], at: u64) -> u64 { std.json.skip_ws(src, at) }
+
+/// What `Reader.member` answers after the last member, and `Reader.word` and `Reader.variant` for none.
+pub const END: u64 = 255
+
+/// A place in a document.
+pub struct Reader {
+    pub at: u64 = 0
+    /// How many objects and lists are open.
+    pub depth: u64 = 0
+    /// Whether to look for the fault `std.Json` names first: it goes over some objects whole before it reads a member.
+    careful: bool
+    /// Where the name of the member being read is in `bytes`, counted from 1.
+    named: u64 = 0
+    /// The name of the member when it is not the one written: `named` is `ALIAS` then.
+    alias: str = ""
+    bad: Option<std.json.Bad> = .None
+}
+
+const ALIAS: u64 = 18446744073709551615
+
+/// How far the reading of one object has come.
+@derive(Copy)
+pub struct Walk {
+    open: bool = false
+    first: bool = true
+    /// Where the object starts, before any space.
+    start: u64 = 0
+    /// `Reader.named` outside this object.
+    outer: u64 = 0
+    /// The members met so far, a bit for each.
+    seen: u64 = 0
+    /// Whether a member came out of the order of the list, so that one before it may be missing.
+    mixed: bool = false
+    /// The member that comes next when all are written in order, and its place in the list.
+    next: u64 = 0
+    next_at: u64 = 0
+    /// The name of an enum's tag that was read on the way, in `bytes`. Another one is refused.
+    tag: u64 = 0
+    tag_end: u64 = 0
+    /// In a careful reading, whose turn it is once the object was gone over, counted from 1, and where the object ends.
+    turn: u64 = 0
+    end: u64 = 0
+}
+
+/// Where `r` is, for `back_to`.
+pub fn Reader.place(r: Reader) -> (u64, u64, u64) { (r.at, r.depth, r.named) }
+
+/// Goes back to read the value at `place` as another type.
+pub fn Reader.back_to(mut r: Reader, place: (u64, u64, u64)) {
+    r.at = place.0
+    r.depth = place.1
+    r.named = place.2
+    r.bad = .None
+}
+
+pub fn Reader.failed(r: Reader) -> bool { r.bad.is_some() }
+
+pub fn Reader.stop(mut r: Reader, src: [u8], move bad: std.json.Bad) {
+    if r.bad.is_some() { return }
+    if bad.field.is_none() && r.named > 0 { bad.field = .Some(if r.named == ALIAS { r.alias.clone() } else { r.name_at(src, r.named - 1) }) }
+    r.bad = .Some(move bad)
+}
+
+/// Says that the value at `at` is not `expected`.
+pub fn Reader.refuse(mut r: Reader, src: [u8], at: u64, expected: str, found: std.json.Token) {
+    r.stop(src, std.json.Bad { at, field: .None, expected: expected.clone(), found })
+}
+
+/// `refuse` for a string at `at`, which is not `expected`.
+pub fn Reader.refuse_text(mut r: Reader, src: [u8], at: u64, expected: str) { r.refuse(src, space(src, at), expected, .Str) }
+
+fn Reader.refuse_member(mut r: Reader, src: [u8], at: u64, field: str, expected: str, found: std.json.Token) {
+    r.stop(src, std.json.Bad { at, field: .Some(field.clone()), expected: expected.clone(), found })
+}
+
+/// The string at `at`, which is known to be one.
+fn Reader.name_at(r: Reader, src: [u8], at: u64) -> str {
+    let i = at
+    try { std.json.get_str(src, mut i)? } catch { _ => "" }
+}
+
+/// Refuses what stands at `at`, where `expected` was to be.
+fn Reader.refuse_here(mut r: Reader, src: [u8], at: u64, expected: str) {
+    let i = at
+    let found = std.json.lex(src, mut i)
+    r.refuse(src, at, expected, found)
+}
+
+/// Takes one token, which is refused at `r.at` when it is another than `wanted`, or where it stands when it is none.
+fn Reader.expect(mut r: Reader, src: [u8], wanted: std.json.Token, expected: str) -> bool {
+    let start = r.at
+    let got = r.token(src)
+    if r.failed() { return false }
+    if got == wanted { return true }
+    r.refuse(src, start, expected, got)
+    false
+}
+
+fn Reader.token(mut r: Reader, src: [u8]) -> std.json.Token {
+    let at = space(src, r.at)
+    let got = std.json.lex(src, mut r.at)
+    if got is .End | .Other { r.refuse(src, at, "a JSON value", got) }
+    got
+}
+
+fn Reader.ended(r: Reader, src: [u8]) -> bool { r.bad.is_none() && space(src, r.at) >= src.len }
+
+fn Reader.check(mut r: Reader, src: [u8]) fails { std.json.Bad } {
+    if !r.ended(src) { r.refuse_here(src, space(src, r.at), "the end of the input") }
+    if r.bad is .Some(bad) { fail bad.clone() }
+}
+
+fn too_deep() -> str { "at most ${std.json.MAX_DEPTH} levels of nesting" }
+
+/// Goes into the object at `r`.
+fn Reader.enter(mut r: Reader, src: [u8], t: [u8]) -> bool {
+    let at = space(src, r.at)
+    if at < src.len && src[at] == '{' {
+        if r.depth >= std.json.MAX_DEPTH {
+            r.refuse(src, at, too_deep(), .Open)
+            return false
+        }
+        r.at = at + 1
+        r.depth += 1
+        return true
+    }
+    r.expect(src, .Open, word_at(t, HEAD))
+}
+
+/// Goes to the name of the next member. False at the end of the object, and where something else stands.
+fn Reader.to_name(mut r: Reader, src: [u8], mut first: bool) -> bool {
+    let start = r.at
+    let at = space(src, start)
+    let was_first = first
+    first = false
+    let c: u8 = if at < src.len { src[at] } else { 0 }
+    if c == ',' && !was_first {
+        r.at = space(src, at + 1)
+        return true
+    }
+    r.at = at
+    if c == '"' && was_first { return true }
+    let got: std.json.Token = if c == '"' { .Str } else { std.json.lex(src, mut r.at) }
+    match got {
+        .Close => {}
+        .End | .Other => r.refuse(src, at, "a JSON value", got),
+        _ => r.refuse(src, start, "a key or `}`", got),
+    }
+    false
+}
+
+/// The name at `r`: where its text starts and ends, with the end 0 when it has escapes in it.
+fn Reader.name(mut r: Reader, src: [u8]) -> (u64, u64) {
+    let at = r.at
+    if at < src.len && src[at] == '"' {
+        let stop = std.json.stop_at(src, at + 1)
+        if stop < src.len && src[stop] == '"' {
+            r.at = stop + 1
+            return (at + 1, stop)
+        }
+    }
+    let got = std.json.lex(src, mut r.at)
+    if !(got is .Str) { r.refuse(src, at, "str", got) }
+    (at + 1, 0)
+}
+
+fn Reader.colon(mut r: Reader, src: [u8]) -> bool {
+    if r.at < src.len && src[r.at] == ':' {
+        r.at += 1
+        return true
+    }
+    r.expect(src, .Colon, "`:`")
+}
+
+fn Reader.skip(mut r: Reader, src: [u8]) {
+    let bad: Option<std.json.Bad> = try { std.json.skip_value_at(src, mut r.at, r.depth)?; .None } catch { e => .Some(e.clone()) }
+    if move bad is .Some(e) { r.stop(src, move e) }
+}
+
+/// A list of members, as `derive` writes it: a byte that says whether `std.Json` goes over the object whole first,
+/// how many members there are, and a word: the type's name. Then for each member a word for its name and a word for its
+/// type. The type is empty when the member may be missing, `=` when its default is worked out, and `@` for another name of the
+/// member before it. A word is a byte for its length and its text. A list of an enum's words has instead, after the type's
+/// name, where each word is, as two bytes of seven bits, and then the words.
+const HEAD: u64 = 2
+
+@inline(always)
+fn after(t: [u8], at: u64) -> u64 { at + 1 + t[at].to_u64() }
+@inline(always)
+fn first_member(t: [u8]) -> u64 { after(t, HEAD) }
+fn word_at(t: [u8], at: u64) -> str { std.text.from_utf8_lossy(t[at + 1..after(t, at)]) }
+
+/// Whether the word at `at` of `t` is the text at `from` of `b`, which goes on at least as far.
+@overflow(wrap)
+fn same(t: [u8], at: u64, b: [u8], from: u64) -> bool {
+    let n = t[at].to_u64()
+    if n >= 8 {
+        let i: u64 = 0
+        while i + 8 < n {
+            if std.bytes.load_u64_le(t, at + 1 + i) != std.bytes.load_u64_le(b, from + i) { return false }
+            i += 8
+        }
+        return std.bytes.load_u64_le(t, at + n - 7) == std.bytes.load_u64_le(b, from + n - 8)
+    }
+    if n >= 4 {
+        return std.bytes.load_u32_le(t, at + 1) == std.bytes.load_u32_le(b, from)
+            && std.bytes.load_u32_le(t, at + n - 3) == std.bytes.load_u32_le(b, from + n - 4)
+    }
+    for i in 0..n { if t[at + 1 + i] != b[from + i] { return false } }
+    true
+}
+
+/// Where the member after the one at `at` is.
+@inline(always)
+fn after_member(t: [u8], at: u64) -> u64 {
+    let next = after(t, after(t, at))
+    while other_name(t, next) { next = after(t, after(t, next)) }
+    next
+}
+
+/// Whether an object has to hold the member at `at`.
+@inline(always)
+fn needed(t: [u8], at: u64) -> bool {
+    let kind = after(t, at)
+    t[kind] != 0 && t[kind + 1] != '='
+}
+
+/// Whether what follows a member is another name of it.
+@inline(always)
+fn other_name(t: [u8], at: u64) -> bool { at < t.len && t[after(t, at)] == 1 && t[after(t, at) + 1] == '@' }
+
+/// Finds the member of `t` whose name is `b[from..to]`, looking on from the last one. True with it when that is its other
+/// name.
+fn Walk.find(mut w: Walk, t: [u8], b: [u8], from: u64, to: u64) -> (u64, bool) {
+    let n = t[1].to_u64()
+    let len = (to - from).to_u8()
+    if to - from > 127 { return (OTHER, false) }
+    let k = w.next
+    let at = w.next_at
+    for _ in 0..n {
+        if k >= n || at == 0 {
+            k = 0
+            at = first_member(t)
+        }
+        let hit = t[at] == len && len > 0 && t[at + 1] == b[from] && same(t, at, b, from)
+        at = after(t, after(t, at))
+        let other = false
+        while other_name(t, at) {
+            if t[at] == len && same(t, at, b, from) { other = true }
+            at = after(t, after(t, at))
+        }
+        k += 1
+        if hit || other {
+            w.next = k
+            w.next_at = at
+            return (k - 1, other)
+        }
+    }
+    (OTHER, false)
+}
+
+/// Where the words for member `k` of `t` are.
+fn member_at(t: [u8], k: u64) -> u64 {
+    let at = first_member(t)
+    for _ in 0..k { at = after_member(t, at) }
+    at
+}
+
+/// A member that is not in the list.
+const OTHER: u64 = 254
+
+/// Goes to the value of the next member. `END` when there is none, and when something is wrong.
+fn Reader.meet(mut r: Reader, src: [u8], mut w: Walk, t: [u8]) -> u64 {
+    if !r.to_name(src, mut w.first) { return END }
+    let at = r.at
+    let (from, to) = r.name(src)
+    if r.failed() { return END }
+    let found: (u64, bool) = (OTHER, false)
+    if to > 0 {
+        found = w.find(t, src, from, to)
+        if found.0 == OTHER && w.tag_end > 0 && src[from..to] == src[w.tag..w.tag_end] { return r.second_tag(src, at) }
+    } else {
+        r.at = at
+        let name = r.text(src)
+        if r.failed() { return END }
+        let b: [u8] = name
+        found = w.find(t, b, 0, b.len)
+        if found.0 == OTHER && w.tag_end > 0 && b == src[w.tag..w.tag_end] { return r.second_tag(src, at) }
+    }
+    if !r.colon(src) { return END }
+    let (k, other) = found
+    if k == OTHER { return k }
+    r.named = at + 1
+    if other {
+        r.named = ALIAS
+        r.alias = word_at(t, member_at(t, k))
+    }
+    k
+}
+
+fn Reader.second_tag(mut r: Reader, src: [u8], at: u64) -> u64 {
+    r.refuse(src, at, "a unique field", .Str)
+    END
+}
+
+/// The string at `r`, with `r` past it.
+pub fn Reader.text(mut r: Reader, src: [u8]) -> str {
+    let read: Result<str, std.json.Bad> = try std.json.get_str(src, mut r.at)
+    match move read {
+        .Ok(s) => s,
+        .Err(e) => {
+            r.stop(src, move e)
+            ""
+        }
+    }
+}
+
+/// Goes to the value of the next member of the object at `r` that `members` lists, and answers which it is. `END` after
+/// the last one, with `r` past the object, and when something is wrong.
+pub fn Reader.member(mut r: Reader, src: [u8], mut w: Walk, t: [u8]) -> u64 {
+    if r.failed() { return END }
+    if !w.open {
+        w.open = true
+        w.start = r.at
+        w.outer = r.named
+        if !r.enter(src, t) { return END }
+    }
+    r.named = w.outer
+    if r.careful && t[0] == 1 { return r.member_by_turn(src, mut w, t) }
+    loop {
+        let expected = r.next_in_order(src, mut w, t)
+        if expected != OTHER { return expected }
+        let k = r.met(src, mut w, t)
+        if k == OTHER {
+            r.skip(src)
+            continue
+        }
+        if k == END && !r.failed() { r.leave(src, w, t) }
+        return k
+    }
+}
+
+/// `member` for an object as the engine writes one: without spaces, its members in the order of the list. `OTHER` when it is
+/// not, with nothing read.
+@overflow(wrap)
+fn Reader.next_in_order(mut r: Reader, src: [u8], mut w: Walk, t: [u8]) -> u64 {
+    let at = r.at
+    if !w.first { at += 1 }
+    let k = w.next
+    let word = if w.next_at == 0 { first_member(t) } else { w.next_at }
+    let count = t[1].to_u64()
+    if r.at < src.len && src[r.at] == '}' && !w.mixed {
+        while k < count {
+            if needed(t, word) { return OTHER }
+            word = after_member(t, word)
+            k += 1
+        }
+        r.at += 1
+        r.depth -= 1
+        return END
+    }
+    if at >= src.len || src[at] != '"' || !w.first && src[r.at] != ',' { return OTHER }
+    while k < count {
+        let n = t[word].to_u64()
+        let end = at + 1 + n
+        if end + 1 < src.len && src[end] == '"' && src[end + 1] == ':' && same(t, word, src, at + 1) {
+            let bit = 1u64 << k
+            if w.seen & bit != 0 { return OTHER }
+            w.seen = w.seen | bit
+            w.first = false
+            w.next = k + 1
+            w.next_at = after_member(t, word)
+            r.at = end + 2
+            r.named = at + 1
+            return k
+        }
+        if needed(t, word) { return OTHER }
+        word = after_member(t, word)
+        k += 1
+    }
+    OTHER
+}
+
+/// `meet`, refusing a member met before.
+fn Reader.met(mut r: Reader, src: [u8], mut w: Walk, t: [u8]) -> u64 {
+    if r.failed() { return END }
+    let at = r.at
+    let k = r.meet(src, mut w, t)
+    if k < OTHER {
+        let bit = 1u64 << k
+        if w.seen & bit != 0 {
+            let i = space(src, at)
+            if src[i] == ',' { i = space(src, i + 1) }
+            r.refuse_member(src, i, word_at(t, member_at(t, k)), "a unique field", .Str)
+            return END
+        }
+        w.seen = w.seen | bit
+        w.mixed = true
+    }
+    k
+}
+
+/// Refuses the object when member `k`, at `at` of the list, had to be there and was not.
+fn Reader.missing(mut r: Reader, src: [u8], w: Walk, t: [u8], k: u64, at: u64) -> bool {
+    if !needed(t, at) || w.seen & 1 << k != 0 { return false }
+    let kind = after(t, at)
+    r.refuse_member(src, w.start, word_at(t, at), word_at(t, kind), .Missing)
+    true
+}
+
+fn Reader.leave(mut r: Reader, src: [u8], w: Walk, t: [u8]) {
+    r.depth -= 1
+    let n = t[1].to_u64()
+    if w.seen.popcount() == n { return }
+    let at = first_member(t)
+    for k in 0..n {
+        if r.missing(src, w, t, k, at) { return }
+        at = after_member(t, at)
+    }
+}
+
+/// `member` as `std.Json` goes over an object with members of another type among its own, or with a default that is
+/// worked out: it looks at every name first, then reads the members in the order of the list, those with such a
+/// default last.
+fn Reader.member_by_turn(mut r: Reader, src: [u8], mut w: Walk, t: [u8]) -> u64 {
+    let n = t[1].to_u64()
+    if w.turn == 0 {
+        loop {
+            let k = r.met(src, mut w, t)
+            if k == END { break }
+            r.named = w.outer
+            r.skip(src)
+        }
+        if r.failed() { return END }
+        w.end = r.at
+        w.turn = 1
+    }
+    while w.turn <= 2 * n {
+        let k = (w.turn - 1) % n
+        let last = w.turn > n
+        w.turn += 1
+        let at = member_at(t, k)
+        let kind = after(t, at)
+        if (t[kind] == 1 && t[kind + 1] == '=') != last { continue }
+        if w.seen & 1 << k != 0 {
+            let again = Walk {}
+            r.at = space(src, w.start) + 1
+            while r.meet(src, mut again, t) != k { r.skip(src) }
+            return k
+        }
+        if r.missing(src, w, t, k, at) { return END }
+    }
+    r.at = w.end
+    r.depth -= 1
+    END
+}
+
+/// Which of `words` the value at `r` is, or `END`. An enum whose variants hold nothing is written as one word, and is also
+/// read as `{"word":{}}`.
+pub fn Reader.word(mut r: Reader, src: [u8], t: [u8]) -> u64 {
+    if r.failed() { return END }
+    let start = r.at
+    let at = space(src, start)
+    if at < src.len && src[at] == '"' {
+        let stop = std.json.stop_at(src, at + 1)
+        let k = if stop < src.len && src[stop] == '"' { which(t, src[at + 1..stop]) } else { END }
+        if k != END {
+            r.at = stop + 1
+            return k
+        }
+    }
+    if at < src.len && src[at] == '{' && r.depth >= std.json.MAX_DEPTH {
+        r.refuse(src, at, too_deep(), .Open)
+        return END
+    }
+    let got = r.token(src)
+    if r.failed() { return END }
+    let wrapped = got is .Open
+    if !wrapped {
+        if !(got is .Str) {
+            r.refuse(src, start, word_at(t, HEAD), got)
+            return END
+        }
+        r.at = start
+    }
+    let name = r.text(src)
+    if r.failed() || wrapped && !r.colon(src) { return END }
+    let k = which(t, name)
+    if k == END {
+        r.refuse(src, start, word_at(t, HEAD), .Str)
+        return END
+    }
+    if wrapped {
+        let bad: Option<std.json.Bad> = try { std.json.skip_unit_variant(src, mut r.at, r.depth, word_at(t, HEAD))?; .None } catch { e => .Some(e.clone()) }
+        if move bad is .Some(e) {
+            r.stop(src, move e)
+            return END
+        }
+    }
+    k
+}
+
+/// Which word of `t` is `name`, or `END`.
+fn which(t: [u8], b: [u8]) -> u64 {
+    let at = after(t, HEAD) + 2 * t[1].to_u64()
+    for k in 0..t[1].to_u64() {
+        if t[at].to_u64() == b.len && (b.len == 0 || t[at + 1] == b[0]) && same(t, at, b, 0) { return k }
+        at = after(t, at)
+    }
+    END
+}
+
+pub fn put_word(mut out: std.bytes.Bytes, t: [u8], k: u64) {
+    let places = after(t, HEAD) + 2 * k
+    let at = t[places].to_u64() * 128 + t[places + 1].to_u64()
+    out.push_byte('"')
+    put(mut out, t[at + 1..after(t, at)])
+    out.push_byte('"')
+}
+
+/// Which of `words` the member `tag` of the object at `r` is, or `END`. `Reader.member` with the same `w` then reads the
+/// other members.
+pub fn Reader.variant(mut r: Reader, src: [u8], mut w: Walk, t: [u8], tag: str) -> u64 {
+    if r.failed() { return END }
+    let tag_text: [u8] = tag
+    w.open = true
+    w.start = r.at
+    w.outer = r.named
+    if !r.enter(src, t) { return END }
+    if !r.careful {
+        let at = space(src, r.at)
+        let from = at + 1
+        let to = from + tag.len()
+        if to + 1 < src.len && src[at] == '"' && src[from..to] == tag_text && src[to] == '"' && src[to + 1] == ':' {
+            r.at = to + 2
+            let k = which(t, r.text(src))
+            if r.failed() || k == END {
+                r.refuse(src, at, tag, .Str)
+                return END
+            }
+            w.first = false
+            w.tag = from
+            w.tag_end = to
+            return k
+        }
+    }
+    let read: Option<str> = .None
+    let read_at = w.start
+    let first = true
+    loop {
+        if !r.to_name(src, mut first) { break }
+        let at = r.at
+        let (from, to) = r.name(src)
+        if r.failed() { break }
+        let is_tag = false
+        if to > 0 { is_tag = src[from..to] == tag_text } else {
+            r.at = at
+            is_tag = r.text(src) == tag
+            if r.failed() { break }
+        }
+        if !r.colon(src) { break }
+        if is_tag {
+            if read.is_some() {
+                r.refuse_member(src, at, tag, "a unique field", .Str)
+                break
+            }
+            read_at = space(src, r.at)
+            r.named = at + 1
+            read = .Some(r.text(src))
+            r.named = w.outer
+        } else { r.skip(src) }
+        if r.failed() { break }
+    }
+    if r.failed() { return END }
+    let k = END
+    match read {
+        .None => r.refuse_member(src, w.start, tag, "str", .Missing),
+        .Some(name) => {
+            k = which(t, name)
+            if k == END { r.refuse_member(src, read_at, tag, word_at(t, HEAD), .Str) }
+        }
+    }
+    r.at = w.start
+    r.depth -= 1
+    w = Walk {}
+    k
+}
+
+/// Goes to the next item of the list at `r`. `going` is false before the first.
+pub fn Reader.item(mut r: Reader, src: [u8], mut going: bool) -> bool {
+    if r.failed() { return false }
+    let at = space(src, r.at)
+    let c: u8 = if at < src.len { src[at] } else { 0 }
+    if !going {
+        going = true
+        if c != '[' {
+            r.refuse_here(src, at, "a list")
+            return false
+        }
+        if r.depth >= std.json.MAX_DEPTH {
+            r.refuse(src, at, too_deep(), .OpenList)
+            return false
+        }
+        r.at = space(src, at + 1)
+        if r.at < src.len && src[r.at] == ']' {
+            r.at += 1
+            return false
+        }
+        r.depth += 1
+        return true
+    }
+    if c == ',' {
+        r.at = at + 1
+        return true
+    }
+    if c == ']' {
+        r.at = at + 1
+        r.depth -= 1
+    } else { r.refuse_here(src, at, "`,` or `]`") }
+    false
+}
+
+/// Whether the value at `r` is null, which it then goes past.
+pub fn Reader.null(mut r: Reader, src: [u8]) -> bool {
+    if r.failed() { return true }
+    if r.literal(src, 0, NULL) { return true }
+    r.at = space(src, r.at)
+    if r.at >= src.len || src[r.at] != 'n' { return false }
+    let at = r.at
+    if std.json.lex(src, mut at) is .Null {
+        r.at = at
+        return true
+    }
+    false
+}
+
+/// Reads one whole value as its text.
+pub fn Reader.raw(mut r: Reader, src: [u8], mut x: str) {
+    if r.failed() { return }
+    let read: Result<str, std.json.Bad> = try std.json.raw_value_at(src, mut r.at, r.depth)
+    match move read { .Ok(s) => x = s, .Err(e) => r.stop(src, move e) }
+}
+
+/// Whether `r` stands at a word that ends in the four bytes of `four`, after `before` other ones, and then at the end of a
+/// member. Goes past it then.
+fn Reader.literal(mut r: Reader, src: [u8], before: u64, four: u32) -> bool {
+    let from = space(src, r.at) + before
+    if from + 4 >= src.len || std.bytes.load_u32_le(src, from) != four { return false }
+    let c = src[from + 4]
+    if c != ',' && c != '}' && c != ']' { return false }
+    r.at = from + 4
+    true
+}
+
+const NULL: u32 = 0x6c6c756e
+const TRUE: u32 = 0x65757274
+const ALSE: u32 = 0x65736c61
+
+/// The count of up to 18 digits at `r`, when it is at most `most`. None, with nothing read, for any other value.
+@overflow(wrap)
+fn Reader.count(mut r: Reader, src: [u8], most: u64) -> Option<u64> {
+    let from = space(src, r.at)
+    let at = from
+    let x: u64 = 0
+    while at < src.len && src[at] >= '0' && src[at] <= '9' && at < from + 18 {
+        x = x * 10 + (src[at] - '0').to_u64()
+        at += 1
+    }
+    if at == from || at >= src.len || src[from] == '0' && at > from + 1 || x > most { return .None }
+    if src[at] != ',' && src[at] != '}' && src[at] != ']' { return .None }
+    r.at = at
+    .Some(x)
+}
+
+/// Reads a type that has a reader of its own.
+fn Reader.leaf<T: std.Json>(mut r: Reader, src: [u8], mut x: T) {
+    if r.failed() { return }
+    let read: Result<T, std.json.Bad> = try std.Json.from_json_at(src, mut r.at, r.depth)
+    match move read { .Ok(v) => x = v, .Err(e) => r.stop(src, move e) }
+}
+
+@inline(never) @overflow(wrap)
+pub fn put(mut out: std.bytes.Bytes, text: [u8]) {
+    let n = text.len
+    if n < 8 || n > 16 {
+        out.push_bytes(text)
+        return
+    }
+    // Most are the name of a member. Two copies of eight bytes that overlap are faster than one of any length.
+    let end = out.len() + n
+    out.push_u64_le(std.bytes.load_u64_le(text, 0))
+    out.truncate(end - 8)
+    out.push_u64_le(std.bytes.load_u64_le(text, n - 8))
+}
+
+pub fn put_str(mut out: std.bytes.Bytes, text: [u8]) {
+    if std.json.find_escape(text, 0) < text.len {
+        std.json.push_str_bytes(mut out, text)
+        return
+    }
+    out.push_byte('"')
+    out.push_bytes(text)
+    out.push_byte('"')
+}
+
+/// Writes `bytes`, 20 or 32 of them, as a string of lowercase hex.
+@overflow(wrap)
+pub fn put_hex(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < bytes.len {
+        // four bytes to eight digits at once, each half byte in a byte of its own
+        let four = std.bytes.load_u32_le(bytes, i).to_u64()
+        let two = (four | four << 16) & 0x0000ffff0000ffff
+        let one = (two | two << 8) & 0x00ff00ff00ff00ff
+        let halves = one >> 4 & 0x000f000f000f000f | (one & 0x000f000f000f000f) << 8
+        let letters = halves + 0x0606060606060606 >> 4 & 0x0101010101010101
+        out.push_u64_le(halves + 0x3030303030303030 + letters * 39)
+        i += 4
+    }
+    out.push_byte('"')
+}
+
+/// The 20 bytes the string at `r` writes as 40 characters of hex, with `r` past it. None for any other value, with nothing
+/// read.
+pub fn Reader.hex20(mut r: Reader, src: [u8]) -> Option<[u8; 20]> {
+    let start = space(src, r.at)
+    if start + 42 > src.len || src[start] != '"' || src[start + 41] != '"' { return .None }
+    let out: [u8; 20] = [0; 20]
+    for i in 0..20u64 {
+        let high = std.enc.HEX_VALUES[src[start + 1 + 2 * i].to_u64()]
+        let low = std.enc.HEX_VALUES[src[start + 2 + 2 * i].to_u64()]
+        if (high | low) > 15 { return .None }
+        out[i] = high << 4 | low
+    }
+    r.at = start + 42
+    .Some(out)
+}
+
+/// Makes room for a list of `count` items when the first took `each` bytes, up to 1 MB, so that a long list is not copied each
+/// time the text doubles.
+fn make_room(mut out: std.bytes.Bytes, each: u64, count: u64) { out.reserve(std.num.min<u64>((each + each / 8 + 1).saturating_mul(count), 1048576)) }
+
+/// Writes the member `key`, given as `,"name":`, unless it is None.
+pub fn put_known<T: core.Wire>(mut out: std.bytes.Bytes, key: [u8], value: Option<T>) {
+    if value is .Some(v) {
+        put(mut out, key)
+        core.Wire.write_json(v, mut out)
+    }
+}
+
+/// Writes the name of a member, given as `,"name":`, without its comma right after the object opened.
+pub fn put_key(mut out: std.bytes.Bytes, key: [u8]) {
+    let n = out.len()
+    if n > 0 && out.byte(n - 1) == '{' { put(mut out, key[1..key.len]) } else { put(mut out, key) }
+}
+
+/// Writes `text`, which is JSON already, or null when it is not.
+pub fn put_raw(mut out: std.bytes.Bytes, text: str) {
+    let whole = try { let at: u64 = 0; std.json.skip_value(text, mut at)?; at == text.len() } catch { _ => false }
+    put(mut out, if whole { text } else { "null" })
+}
+
+impl core.Wire for str {
+    fn blank() -> str { "" }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) { if !r.failed() { x = r.text(src) } }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { put_str(mut out, x) }
+}
+impl core.Wire for bool {
+    fn blank() -> bool { false }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) {
+        let at = space(src, r.at)
+        if r.literal(src, 0, TRUE) { x = true } else if at < src.len && src[at] == 'f' && r.literal(src, 1, ALSE) { x = false } else { r.leaf(src, mut x) }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { put(mut out, if x { "true" } else { "false" }) }
+}
+impl core.Wire for u8 {
+    fn blank() -> u8 { 0 }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) { match r.count(src, 255) { .Some(n) => x = n.to_u8(), .None => r.leaf(src, mut x) } }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { out.push_u64(x.to_u64()) }
+}
+impl core.Wire for u16 {
+    fn blank() -> u16 { 0 }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) { match r.count(src, 65535) { .Some(n) => x = n.to_u16(), .None => r.leaf(src, mut x) } }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { out.push_u64(x.to_u64()) }
+}
+impl core.Wire for u32 {
+    fn blank() -> u32 { 0 }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) { match r.count(src, 4294967295) { .Some(n) => x = n.to_u32(), .None => r.leaf(src, mut x) } }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { out.push_u64(x.to_u64()) }
+}
+impl core.Wire for u64 {
+    fn blank() -> u64 { 0 }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) { match r.count(src, 18446744073709551615) { .Some(n) => x = n, .None => r.leaf(src, mut x) } }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { out.push_u64(x) }
+}
+impl core.Wire for i32 {
+    fn blank() -> i32 { 0 }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) { r.leaf(src, mut x) }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { out.push_i64(x.to_i64()) }
+}
+impl core.Wire for i64 {
+    fn blank() -> i64 { 0 }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) { match r.count(src, 9223372036854775807) { .Some(n) => x = n.to_i64(), .None => r.leaf(src, mut x) } }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { out.push_i64(x) }
+}
+impl core.Wire for f64 {
+    fn blank() -> f64 { 0.0 }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) { r.leaf(src, mut x) }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
+        let text: [u8; 32] = [0; 32]
+        let n: u64 = 0
+        std.json.put_f64(mut text, mut n, x)
+        out.push_bytes(text[0..n])
+    }
+}
+impl core.Wire for f32 {
+    fn blank() -> f32 { 0.0 }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) { r.leaf(src, mut x) }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
+        let text: [u8; 32] = [0; 32]
+        let n: u64 = 0
+        std.json.put_f32(mut text, mut n, x)
+        out.push_bytes(text[0..n])
+    }
+}
+impl<T: core.Wire> core.Wire for Option<T> {
+    fn blank() -> Option<T> { .None }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) {
+        if r.null(src) { return }
+        let v: T = core.Wire.blank()
+        core.Wire.read_json(mut v, src, mut r)
+        x = .Some(move v)
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { match x { .Some(v) => core.Wire.write_json(v, mut out), .None => put(mut out, "null") } }
+}
+impl<T: core.Wire> core.Wire for Vec<T> {
+    fn blank() -> Vec<T> { [] }
+    fn read_json(mut x: Self, src: [u8], mut r: Reader) {
+        let going = false
+        while r.item(src, mut going) {
+            x.push(core.Wire.blank())
+            core.Wire.read_json(mut x[x.len() - 1], src, mut r)
+        }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
+        out.push_byte('[')
+        let start = out.len()
+        for i in 0..x.len() {
+            if i > 0 { out.push_byte(',') }
+            core.Wire.write_json(x[i], mut out)
+            if i == 0 { make_room(mut out, out.len() - start, x.len()) }
+        }
+        out.push_byte(']')
+    }
+}
