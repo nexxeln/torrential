@@ -92,7 +92,7 @@ pub fn quoted(input: str) -> str {
             std.text.push(mut out, "\\t")
         } else if c == 0 {
             std.text.push(mut out, "\\0")
-        } else if is_control(c) || is_invisible(c) || c == 0xad || c != ' ' && std.text.is_whitespace(c) {
+        } else if is_escaped(c) {
             std.text.push(mut out, "\\u{")
             let shift: u32 = 20
             loop {
@@ -178,4 +178,57 @@ pub fn parse_u64(s: str) -> Option<u64> {
 /// Like `parse_u64`, for a number that fits 32 bits.
 pub fn parse_u32(s: str) -> Option<u32> {
     match parse_u64(s) { .Some(n) => if n <= 0xFFFF_FFFF { .Some(n.to_u32()) } else { .None }, .None => .None }
+}
+
+/// The parts of `s` between its runs of whitespace.
+pub fn split_space(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = ""
+    for c in s.chars() {
+        if std.text.is_whitespace(c) {
+            if !part.is_empty() { out.push(std.mem.take(mut part)) }
+        } else {
+            std.text.push_scalar(mut part, c)
+        }
+    }
+    if !part.is_empty() { out.push(move part) }
+    out
+}
+
+/// What stands before and after the first `at` in `s`.
+pub fn split_once(s: str, at: str) -> Option<(str, str)> {
+    let i: Option<u64> = try std.text.find(s, at)
+    match i { .Some(n) => .Some((s[0..n].clone(), s[n + at.len()..s.len()].clone())), .None => .None }
+}
+
+/// What stands before and after the last `at` in `s`.
+pub fn rsplit_once(s: str, at: str) -> Option<(str, str)> {
+    let i: Option<u64> = try std.text.rfind(s, at)
+    match i { .Some(n) => .Some((s[0..n].clone(), s[n + at.len()..s.len()].clone())), .None => .None }
+}
+
+/// The parts of `s` between each `at`, empty ones too.
+pub fn split(s: str, at: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let i = std.text.find_from(s, at, from) ?? s.len()
+        out.push(s[from..i].clone())
+        if i >= s.len() { break }
+        from = i + at.len()
+    }
+    out
+}
+
+/// `s` without `prefix`, when it starts with it.
+pub fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..s.len()].clone()) } else { .None }
+}
+
+/// A number written with at least two digits.
+pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn has(list: [str], s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
 }

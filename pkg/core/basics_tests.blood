@@ -97,7 +97,7 @@ test "a name splits into words, tags and years" {
     let name = "Amélie.2001.1080p_x264-[Grp]"
     assert core.name.words(name) == ["Amélie", "2001", "1080p", "x264", "Grp"]
     assert core.name.tags(name) == ["am", "lie", "2001", "1080p", "x264", "grp"]
-    let years: Vec<(str, Option<u64>)> = [
+    let years: Vec<(str, Option<u16>)> = [
         ("1899", .None), ("1900", .Some(1900)), ("2099", .Some(2099)), ("2100", .None), ("968", .None), ("+968", .None), ("19680", .None),
     ]
     for y in years { assert core.name.year(y.0) == y.1 }

@@ -1,0 +1,323 @@
+/// The languages films and shows are in: what a release's name says its audio is, and how each is named.
+namespace core
+
+/// An ISO 639 code, two letters where a language has them, such as `en` or `ml`.
+@derive(Eq, Ord, Hash)
+pub struct Language { priv code: str }
+
+/// Each language release names mark, by code, in the order a release's are listed.
+const CODES: [str; 39] = [
+    "en", "es", "fr", "de", "it", "pt", "ru", "hi", "sv", "ml", "ta", "te", "kn", "bn", "mr", "pa", "gu",
+    "ur", "ko", "ja", "zh", "th", "vi", "id", "tl", "tr", "ar", "fa", "he", "pl", "uk", "nl", "da", "no",
+    "fi", "el", "cs", "hu", "ro",
+]
+
+/// The name of a language in `CODES`, and the longer codes its audio tracks may carry.
+fn named_language(code: str) -> Option<(str, str)> {
+    match code {
+        "en" => .Some(("English", "eng")),
+        "es" => .Some(("Spanish", "spa")),
+        "fr" => .Some(("French", "fra fre")),
+        "de" => .Some(("German", "deu ger")),
+        "it" => .Some(("Italian", "ita")),
+        "pt" => .Some(("Portuguese", "por")),
+        "ru" => .Some(("Russian", "rus")),
+        "hi" => .Some(("Hindi", "hin")),
+        "sv" => .Some(("Swedish", "swe")),
+        "ml" => .Some(("Malayalam", "mal")),
+        "ta" => .Some(("Tamil", "tam")),
+        "te" => .Some(("Telugu", "tel")),
+        "kn" => .Some(("Kannada", "kan")),
+        "bn" => .Some(("Bengali", "ben")),
+        "mr" => .Some(("Marathi", "mar")),
+        "pa" => .Some(("Punjabi", "pan")),
+        "gu" => .Some(("Gujarati", "guj")),
+        "ur" => .Some(("Urdu", "urd")),
+        "ko" => .Some(("Korean", "kor")),
+        "ja" => .Some(("Japanese", "jpn")),
+        "zh" => .Some(("Chinese", "zho chi")),
+        "th" => .Some(("Thai", "tha")),
+        "vi" => .Some(("Vietnamese", "vie")),
+        "id" => .Some(("Indonesian", "ind")),
+        "tl" => .Some(("Filipino", "tgl fil")),
+        "tr" => .Some(("Turkish", "tur")),
+        "ar" => .Some(("Arabic", "ara")),
+        "fa" => .Some(("Persian", "fas per")),
+        "he" => .Some(("Hebrew", "heb")),
+        "pl" => .Some(("Polish", "pol")),
+        "uk" => .Some(("Ukrainian", "ukr")),
+        "nl" => .Some(("Dutch", "nld dut")),
+        "da" => .Some(("Danish", "dan")),
+        "no" => .Some(("Norwegian", "nor")),
+        "fi" => .Some(("Finnish", "fin")),
+        "el" => .Some(("Greek", "ell gre")),
+        "cs" => .Some(("Czech", "ces cze")),
+        "hu" => .Some(("Hungarian", "hun")),
+        "ro" => .Some(("Romanian", "ron rum")),
+        _ => .None,
+    }
+}
+
+/// The place in `CODES` of the language `word` marks anywhere in a name.
+fn marked_anywhere(word: str) -> Option<u64> {
+    match word {
+        "english" | "eng" => .Some(0),
+        "spanish" | "español" | "espanol" | "castellano" | "latino" | "doblada" | "doblado" => .Some(1),
+        "french" | "truefrench" | "vostfr" | "vff" | "vfq" => .Some(2),
+        "german" | "deutsch" | "ger" => .Some(3),
+        "italian" | "ita" => .Some(4),
+        "portuguese" | "português" | "dublado" => .Some(5),
+        "russian" | "rus" => .Some(6),
+        "hindi" => .Some(7),
+        "swedish" | "swesub" => .Some(8),
+        "malayalam" | "malyalam" => .Some(9),
+        "tamil" => .Some(10),
+        "telugu" => .Some(11),
+        "kannada" => .Some(12),
+        "bengali" | "bangla" => .Some(13),
+        "marathi" => .Some(14),
+        "punjabi" => .Some(15),
+        "gujarati" => .Some(16),
+        "urdu" => .Some(17),
+        "korean" => .Some(18),
+        "japanese" => .Some(19),
+        "chinese" | "mandarin" | "cantonese" => .Some(20),
+        "thai" => .Some(21),
+        "vietnamese" => .Some(22),
+        "indonesian" => .Some(23),
+        "filipino" | "tagalog" => .Some(24),
+        "turkish" => .Some(25),
+        "arabic" => .Some(26),
+        "persian" | "farsi" => .Some(27),
+        "hebrew" => .Some(28),
+        "polish" => .Some(29),
+        "ukrainian" => .Some(30),
+        "dutch" => .Some(31),
+        "danish" => .Some(32),
+        "norwegian" => .Some(33),
+        "finnish" => .Some(34),
+        "greek" => .Some(35),
+        "czech" => .Some(36),
+        "hungarian" => .Some(37),
+        "romanian" => .Some(38),
+        _ => .None,
+    }
+}
+
+/// The place in `CODES` of the language a short code marks. These are also words of titles, so they count
+/// only after a name's first year or quality tag.
+fn marked_by_code(word: str) -> Option<u64> {
+    match word {
+        "spa" | "esp" => .Some(1),
+        "fre" | "fra" => .Some(2),
+        "por" => .Some(5),
+        "hin" => .Some(7),
+        "swe" => .Some(8),
+        "mal" => .Some(9),
+        "tam" => .Some(10),
+        "tel" => .Some(11),
+        "kan" => .Some(12),
+        "kor" => .Some(18),
+        "jpn" | "jap" => .Some(19),
+        "chi" => .Some(20),
+        "tha" => .Some(21),
+        "vie" => .Some(22),
+        "tur" => .Some(25),
+        "ara" => .Some(26),
+        "heb" => .Some(28),
+        "pol" => .Some(29),
+        "ukr" => .Some(30),
+        "hun" => .Some(37),
+        _ => .None,
+    }
+}
+
+/// From a locale or a language tag such as `en-IN`, `en_US.UTF-8`, or `zh-Hans-CN`. None for `C`,
+/// `POSIX`, the codes that say there is no one language, and anything else without a language code.
+pub fn Language.from_locale(locale: str) -> Option<Language> {
+    let end = std.text.skip_bytes(locale, 0, { b => b != '-' && b != '_' && b != '.' && b != '@' })
+    let code = core.text.ascii_lower(locale[0..end])
+    // Codes that name a form of a language release names and audio tracks do not tell apart.
+    let whole: str = match code { "cmn" | "yue" | "nan" => "zh", "nb" | "nn" => "no", "fil" => "tl", _ => code }
+    if whole.len() < 2 || whole.len() > 3 { return .None }
+    for i in 0..whole.len() { if std.text.byte(whole, i) < 'a' || std.text.byte(whole, i) > 'z' { return .None } }
+    if core.text.has(["und", "mul", "zxx", "mis"], whole) { return .None }
+    .Some(Language { code: whole })
+}
+
+/// The language a person names by its code or its English name, in any case: `ml` or `Malayalam`.
+pub fn Language.of(text: str) -> Option<Language> {
+    let text = core.text.lower(std.text.trim(text))
+    for code in CODES {
+        if named_language(code) is .Some(l) { if code == text || core.text.lower(l.0) == text { return .Some(Language { code: code.clone() }) } }
+    }
+    .None
+}
+
+pub fn Language.is_english(l: Language) -> bool { l.code == "en" }
+pub fn Language.code(l: Language) -> str { l.code.clone() }
+
+/// `English`, or the code for a language release names have no marker for.
+pub fn Language.name(l: Language) -> str { match named_language(l.code) { .Some(n) => n.0.clone(), .None => l.code.clone() } }
+
+/// Every code an audio track in this language may carry, its own first.
+pub fn Language.track_codes(l: Language) -> Vec<str> {
+    let codes: Vec<str> = [l.code.clone()]
+    if named_language(l.code) is .Some(n) { for c in core.text.split_space(n.1) { codes.push(c.clone()) } }
+    codes
+}
+
+/// The languages a release name marks, as `Doblada Al Español` marks Spanish. Words of the query do not
+/// count, so a search for The French Connection finds no French, and neither do subtitles.
+pub fn Language.named_in(name: str, query_words: [str]) -> Vec<Language> { Spoken.named_in(name, query_words).languages }
+
+impl std.Show for Language { fn show(x: Self, mut s: str) { std.text.push(mut s, x.code) } }
+
+impl std.Json for Language {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.code) }
+    fn from_json(bytes: [u8], mut at: u64) -> Language fails { std.json.Bad } { Language.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Language fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        match Language.from_locale(std.json.get_str(bytes, mut at)?) { .Some(l) => l, .None => fail core.codec.bad(start, "a language code", .Str) }
+    }
+    fn absent() -> Language fails { std.json.Bad } { fail core.codec.missing("a language code") }
+}
+
+/// What a release's name says of its audio.
+@derive(Eq, Show, std.Json)
+pub struct Spoken {
+    /// The languages it marks. Empty when it marks none, which says nothing of what it is in.
+    pub languages: Vec<Language>
+    /// It says it has audio in several languages, as `Dual Audio` and `MULTi` do, which may be more than
+    /// it marks.
+    pub several: bool
+}
+
+/// How a release's audio stands to the language a title should play in. Lower plays first.
+@derive(Copy, Eq, Ord, Show)
+pub enum Heard {
+    /// The name marks that language and no other.
+    Alone,
+    /// The name marks it among others.
+    Among,
+    /// The name does not say.
+    Unsaid,
+    /// The name marks only other languages.
+    Elsewhere,
+}
+
+pub fn Spoken.named_in(name: str, query_words: [str]) -> Spoken {
+    let words = spaced_words(core.text.lower(name))
+    let titled = words.len()
+    for i in 0..words.len() {
+        let w = words[i].text
+        if core.name.year(w).is_some() || !core.text.has(query_words, w) && core.title.is_tag(w) {
+            titled = i
+            break
+        }
+    }
+    let subtitles = subtitled(words)
+    let found: Vec<bool> = std.Vec.filled(CODES.len, false)
+    let many = false
+    for i in 0..words.len() {
+        let w = words[i].text
+        if core.text.has(query_words, w) { continue }
+        if says_several(words, i) { many = true }
+        if subtitles[i] { continue }
+        // Without the title's words, any word before the year may be one of them.
+        if i > titled || query_words.len > 0 {
+            if marked(w, i > titled) is .Some(at) { found[at] = true }
+        }
+    }
+    let languages: Vec<Language> = []
+    for i in 0..CODES.len { if found[i] { languages.push(Language { code: CODES[i].clone() }) } }
+    let several = many || languages.len() > 1
+    Spoken { languages, several }
+}
+
+/// How a release of a title made in one of `original` stands when it should play in one of `wanted`. The
+/// releases of an English title leave the language out, so an unmarked one is as good as marked English.
+/// An unmarked release of any other title may be a dub.
+pub fn Spoken.heard(s: Spoken, wanted: [Language], original: [Language]) -> Heard {
+    let holds = false
+    for l in s.languages { for w in wanted { if l == w { holds = true } } }
+    let english = has_english(wanted) && has_english(original)
+    if s.languages.is_empty() { return if english && !s.several { .Alone } else { .Unsaid } }
+    if holds { return if s.languages.len() == 1 && !s.several { .Alone } else { .Among } }
+    if s.languages.len() == 1 && s.several { .Unsaid } else { .Elsewhere }
+}
+
+fn has_english(languages: [Language]) -> bool {
+    for l in languages { if l.is_english() { return true } }
+    false
+}
+
+/// The row of the language `word` marks, with its short codes when a tag or the year came before.
+fn marked(word: str, tagged: bool) -> Option<u64> {
+    let anywhere = marked_anywhere(word)
+    if anywhere.is_some() || !tagged { anywhere } else { marked_by_code(word) }
+}
+
+/// A word of a name, with what stands between it and the word before.
+struct Word { text: str, before: str }
+
+fn spaced_words(name: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let text = ""
+    let before = ""
+    for c in name.chars() {
+        if std.text.is_alphanumeric(c) {
+            std.text.push_scalar(mut text, c)
+        } else {
+            if !text.is_empty() { out.push(Word { text: std.mem.take(mut text), before: std.mem.take(mut before) }) }
+            std.text.push_scalar(mut before, c)
+        }
+    }
+    if !text.is_empty() { out.push(Word { text, before }) }
+    out
+}
+
+/// Whether this continues a list the word before is in, as `English` does in `Hindi + English`.
+fn Word.joined(w: Word) -> bool { core.text.has(["+", "&", ",", "/", "-", "|"], std.text.trim(w.before)) }
+
+/// `subs`, `subtitles`, and what an index left of it where it cut the name.
+fn is_subtitle(word: str) -> bool {
+    core.text.has(["sub", "subs", "subbed", "msub", "msubs", "multisub", "multisubs"], word) || word.len() > 4 && "subtitles".starts_with(word)
+}
+
+/// For each word, whether it is in the languages of the subtitles: the word before `subs`, and the list
+/// it ends, as in `[Hindi + Urdu + English Subs]`, or the brackets after it, as in `Sub(Eng,Fre)`.
+fn subtitled(words: Vec<Word>) -> Vec<bool> {
+    let out: Vec<bool> = std.Vec.filled(words.len(), false)
+    for i in 0..words.len() {
+        if !is_subtitle(words[i].text) { continue }
+        if i > 0 {
+            let at = i - 1
+            out[at] = true
+            while at > 0 && words[at].joined() && marked(words[at].text, true).is_some() {
+                at -= 1
+                out[at] = true
+            }
+        }
+        if i + 1 < words.len() && core.text.has(["(", "[", ":"], std.text.trim(words[i + 1].before)) {
+            let at = i + 1
+            while at < words.len() && (at == i + 1 || words[at].joined() || words[at].before == " ") && marked(words[at].text, true).is_some() {
+                out[at] = true
+                at += 1
+            }
+        }
+    }
+    out
+}
+
+/// Whether the word at `i` says the audio is in several languages: `MULTi`, `Dual Audio`, `Tri Audio` or
+/// `Multi Auds`, but not `Multi Subs`.
+fn says_several(words: Vec<Word>, i: u64) -> bool {
+    let next: str = if i + 1 < words.len() { words[i + 1].text.clone() } else { "" }
+    match words[i].text {
+        "multi" => !is_subtitle(next),
+        "dual" => next != "layer",
+        "tri" => core.text.has(["audio", "audios", "aud", "auds"], next),
+        _ => false,
+    }
+}

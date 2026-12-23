@@ -1,0 +1,67 @@
+/// The `preferences` block of `config.yaml`, which `torrential setup` writes. Each field overrides what
+/// torrential detects about the machine, for someone who watches on another screen or player. An absent
+/// field leaves the detected value. `screen` and `playback` rank only for this machine: a browser plays
+/// what it decodes, and another device's browser ranks for its own screen.
+namespace core
+
+@derive(Eq, Show, std.Json)
+pub struct Preferences {
+    pub screen: Option<Screen> = .None
+    /// Bytes.
+    pub max_size: Option<u64> = .None
+    pub playback: Option<Playback> = .None
+    /// The language films and shows play in where a source has it. Without one, each plays in the
+    /// language it was made in.
+    @std.Json(omit_empty: true) pub language: Option<Language> = .None
+}
+
+pub fn Preferences.is_empty(p: Preferences) -> bool {
+    p.screen.is_none() && p.max_size.is_none() && p.playback.is_none() && p.language.is_none()
+}
+
+/// Where the user watches, when that is not this machine's own display.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Screen {
+    @std.Json(rename: "phone") Phone,
+    @std.Json(rename: "laptop") Laptop,
+    @std.Json(rename: "tv") Tv,
+    @std.Json(rename: "tv-4k") Tv4k,
+}
+
+pub fn Screen.word(s: Screen) -> str { core.codec.word(s) }
+
+/// The resolution that suits this screen. A phone shows 720p as well as 1080p, in a smaller file.
+pub fn Screen.target(s: Screen) -> Resolution {
+    match s { .Phone => .P720, .Laptop => .P1080, .Tv => .P1080, .Tv4k => .P2160 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Playback {
+    @std.Json(rename: "hevc-hdr") HevcHdr,
+    @std.Json(rename: "hevc") Hevc,
+    /// For a player that may not handle HEVC, since every player handles H.264.
+    @std.Json(rename: "h264") H264,
+}
+
+pub fn Playback.word(p: Playback) -> str { core.codec.word(p) }
+
+/// AV1 is newer than HEVC, so a player that may not handle HEVC may not handle it either. An unknown
+/// codec plays.
+pub fn Playback.plays(p: Playback, quality: Quality) -> bool {
+    match p {
+        .HevcHdr => true,
+        .Hevc => !quality.hdr,
+        .H264 => !quality.hdr && quality.codec != Option.Some(Codec.Hevc) && quality.codec != Option.Some(Codec.Av1),
+    }
+}
+
+/// How a browser decodes a codec, as its `mediaCapabilities` says: in hardware, which keeps up and spares
+/// the battery, in software, or not at all.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Decoding { Hardware, Software, No }
+
+/// How a browser decodes each codec a release's name may give.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Decoders { pub h264: Decoding, pub hevc: Decoding, pub av1: Decoding }
+
+pub fn Decoders.of(d: Decoders, codec: Codec) -> Decoding { match codec { .H264 => d.h264, .Hevc => d.hevc, .Av1 => d.av1 } }

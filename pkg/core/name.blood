@@ -3,10 +3,10 @@
 namespace core.name
 
 /// A year as a name writes it: four digits from 1900 to 2099.
-pub fn year(token: str) -> Option<u64> {
+pub fn year(token: str) -> Option<u16> {
     if token.len() != 4 || !core.text.is_digits(token) { return .None }
-    let y = std.text.parse_u64(token) ?? 0
-    if y >= 1900 && y < 2100 { .Some(y) } else { .None }
+    let y = core.text.parse_u64(token) ?? 0
+    if y >= 1900 && y < 2100 { .Some(y.to_u16()) } else { .None }
 }
 
 /// The words of a name: its runs of letters and digits, in any script.

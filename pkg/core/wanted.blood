@@ -1,0 +1,282 @@
+/// The film or episode a person wants, and which releases are it.
+namespace core
+
+/// Whether other titles of the same kind share the wanted one's name, as Dune 1984 and Dune 2021 do. A
+/// release that names no year can only be the one the catalog lists first.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Namesakes {
+    None,
+    /// Others share the name, and the catalog lists this one first.
+    Leading,
+    /// Another one shares the name and is listed first.
+    Shadowed,
+}
+
+/// How many episodes the season of `episode` has, or None for a film. Refuses an episode of a film, a
+/// series without an episode, and an episode the series does not have.
+pub fn season_episodes(details: TitleDetails, episode: Option<Episode>) -> Option<u32> fails { Error } {
+    let name: str = details.card.name.clone()
+    let id = details.card.id.text()
+    match (details.card.kind, episode) {
+        (.Film, .None) => .None,
+        (.Film, .Some(e)) => fail Error.new(.NotFound, "$name is a film, so it has no ${e.text()}").hinted("play $id without an episode"),
+        (.Series, .None) => fail Error.new(.Usage, "$name is a series, so name one of its episodes").hinted("name an episode such as $id:1:1"),
+        (.Series, .Some(e)) => {
+            for s in details.seasons {
+                if s.number != e.season { continue }
+                for info in s.episodes { if info.episode == e { return .Some(s.episodes.len().to_u32()) } }
+                break
+            }
+            fail Error.new(.NotFound, "${e.text()} is not an episode of $name")
+        }
+    }
+}
+
+/// The number of `episode` counted from the series' first episode on, as fansubs number a long-running
+/// series: 29 for the fifth episode of a second season that follows a first of 24. None for a special, for
+/// an episode the series does not have, and when the catalog misses an episode or a season before it,
+/// which would shift the count.
+pub fn absolute(details: TitleDetails, episode: Episode) -> Option<u32> {
+    if episode.season == 0 { return .None }
+    let count: u32 = 0
+    for number in 1..=episode.season {
+        let at = match details.seasons.find_index({ s => s.number == number }) { .Some(i) => i, .None => return .None }
+        let n: u32 = 0
+        let found = false
+        for info in details.seasons[at].episodes {
+            if number == episode.season && info.episode == episode {
+                found = true
+                break
+            }
+            n += 1
+            if info.episode.episode != n { return .None }
+        }
+        if number == episode.season { return if found && n + 1 == episode.episode { .Some(count + episode.episode) } else { .None } }
+        count += n
+    }
+    .None
+}
+
+/// The film or episode a person wants, as the catalog names it, to tell its releases from others.
+@derive(Eq, Show, std.Json)
+pub struct Wanted {
+    pub name: str
+    /// A film's year, or the year a series began.
+    pub year: Option<u16>
+    /// None for a film.
+    pub episode: Option<Episode>
+    pub namesakes: Namesakes
+    /// A film's runtime, or an episode's, in seconds.
+    pub runtime_s: Option<u64> = .None
+    /// Episodes in the wanted episode's season, to size a season pack per episode.
+    pub season_episodes: Option<u32>
+    /// The countries the title is from, whose codes tell its releases from a namesake's.
+    pub countries: Countries = Countries.none()
+    /// The wanted episode's number counted from the series' first episode on, as `absolute` gives it. None
+    /// for a film and for a special.
+    @std.Json(omit_empty: true) pub absolute: Option<u32> = .None
+    /// Other names the title's releases go by, as an anime's romaji title: `Sousou no Frieren` for
+    /// Frieren: Beyond Journey's End. A release under one of them fits as under `name`.
+    @std.Json(omit_empty: true) pub aliases: Vec<str> = []
+    /// True for an anime, whose fansub packs often name no season, and left out for any other title.
+    @std.Json(omit_empty: true) pub anime: Option<bool> = .None
+    /// The languages the title was made in, which it plays in unless the person chose another. Empty when
+    /// they are not known.
+    @std.Json(omit_empty: true) pub languages: Vec<Language> = []
+}
+
+/// How to tell the releases of `episode` of the title `details` describes, or of the film, from others.
+/// `namesakes` are the titles of its kind that share its name, in the catalog's order.
+pub fn Wanted.of(details: TitleDetails, namesakes: [TitleCard], episode: Option<Episode>) -> Wanted fails { Error } {
+    let season_episodes = season_episodes(details, episode)?
+    let shared = false
+    for other in namesakes { if other.id != details.card.id { shared = true } }
+    Wanted {
+        name: details.card.name.clone(),
+        year: details.card.year,
+        episode,
+        namesakes: if !shared { .None } else if namesakes[0].id == details.card.id { .Leading } else { .Shadowed },
+        runtime_s: match details.runtime_min { .Some(m) => .Some(m.to_u64() * 60), .None => .None },
+        season_episodes,
+        countries: details.countries,
+        absolute: match episode { .Some(e) => absolute(details, e), .None => .None },
+    }
+}
+
+pub fn Wanted.is_anime(w: Wanted) -> bool { w.anime ?? false }
+
+/// The title's name and its other names, each as it compares.
+fn Wanted.names(w: Wanted) -> Vec<str> {
+    let names = [normalized(w.name)]
+    for a in w.aliases { names.push(normalized(a)) }
+    names
+}
+
+/// Whether `name` is one of `names`, or two of them side by side, as `Mushishi | Mushi-Shi` gives.
+fn known(names: Vec<str>, name: str) -> bool {
+    for a in names {
+        if a == name { return true }
+        for b in names { if a != b && "$a $b" == name { return true } }
+    }
+    false
+}
+
+/// The reading of `release` that is this title, or None. The name must be the same once normalized, or one
+/// of the title's other names, or two of them side by side. A film's year may be 1 off the catalog's, since
+/// a release can name the year after the premiere. A series' year must be the year it began. A country code
+/// after the name must be one this title is from, or with no country known, no other title may share the
+/// name. A release without a year fits unless another title of the name is listed first, or for a series
+/// when it names this title's country. For an episode, the release holds the episode itself or a pack that
+/// covers it, or counts episodes from the series' first on and reaches this one, as `[Group] One Piece -
+/// 1122` and a batch of `(01-28)` do. Such a release reads as the episode, or for a batch as its season, or
+/// as the whole series when the batch is longer than the season. For an episode of an anime, a fansub's
+/// pack under the bare name, as `[Group] Mushishi [BD 1080p]`, reads as the whole series.
+pub fn Wanted.fit(w: Wanted, release: str) -> Option<Named> {
+    let names = w.names()
+    for r in named(release) {
+        let span = match w.fitting_span(r) { .Some(s) => s, .None => continue }
+        let country = match r.country {
+            .None => true,
+            .Some(c) => if w.countries.is_empty() { w.namesakes == Namesakes.None } else { w.countries.contains(c) },
+        }
+        let year = match (r.year, w.year) {
+            (.None, _) => w.namesakes != Namesakes.Shadowed || r.country.is_some() && w.episode.is_some(),
+            (.Some(_), .None) => true,
+            (.Some(a), .Some(b)) => (if a > b { a - b } else { b - a }) <= year_slack(w.episode.is_some()),
+        }
+        if !country || !year { continue }
+        // A fansub's pack may end the name with `Batch`, which is tried without it only after the name as
+        // it stands, as Star Wars: The Bad Batch ends so itself.
+        let name = normalized(r.name)
+        let fits = known(names, name) || name.ends_with(" batch") && known(names, name[0..name.len() - 6])
+        if fits { return .Some(Named { span, ..r.clone() }) }
+    }
+    .None
+}
+
+/// What of this title the release `r` reads as holds, or None when that is not the wanted film or episode.
+fn Wanted.fitting_span(w: Wanted, r: Named) -> Option<Span> {
+    if r.span.covers(w.episode) { return .Some(r.span) }
+    match r.counted {
+        .Some(c) => w.counted_span(c.0, c.1),
+        .None => if w.is_anime() && w.episode.is_some() && r.pack && r.span == Span.Film { .Some(.Complete) } else { .None },
+    }
+}
+
+/// What a release that counts the episodes `first` to `last` from the series' first on holds of this title,
+/// or None when the wanted episode is not among them.
+fn Wanted.counted_span(w: Wanted, first: u32, last: u32) -> Option<Span> {
+    match (w.episode, w.absolute) {
+        (.Some(e), .Some(number)) => {
+            if number < first || number > last { return .None }
+            if first == last { return .Some(.Episode(e)) }
+            if w.season_episodes is .Some(season) { if last - first >= season { return .Some(.Complete) } }
+            .Some(.Season(e.season))
+        }
+        _ => .None,
+    }
+}
+
+/// What to search for. A film: `name year`, then `name` for releases without the year unless they cannot be
+/// this film. An episode: `name S03E05`, `name S03`, and `name complete`, and when other series share the
+/// name, `name US S03E05` for each country it is from. Then `name 29` and `name batch`, as fansubs name an
+/// episode by its number counted from the series' first and a pack of them. Each other name the title goes by
+/// adds what fansubs write under it: for an episode `alias 29`, `alias 05` in a later season, `alias S02E05`,
+/// `alias batch`, and `alias`, and for a film `alias year` and `alias`. An episode of an anime also searches
+/// for the bare name, as a fansub's pack of the whole series is named.
+pub fn Wanted.queries(w: Wanted) -> Vec<str> {
+    let name: str = w.name.clone()
+    let out: Vec<str> = []
+    if w.episode is .Some(e) {
+        let season = core.text.two(e.season.to_u64())
+        out.push("$name ${e.text()}")
+        if w.namesakes != Namesakes.None { for c in w.countries.list() { out.push("$name ${c.code()} ${e.text()}") } }
+        out.push("$name S$season")
+        out.push("$name complete")
+        if w.absolute is .Some(n) {
+            out.push("$name ${core.text.two(n.to_u64())}")
+            out.push("$name batch")
+        }
+        for alias in w.aliases {
+            if w.absolute is .Some(n) { if n != e.episode { out.push("$alias ${core.text.two(n.to_u64())}") } }
+            out.push("$alias ${core.text.two(e.episode.to_u64())}")
+            out.push("$alias ${e.text()}")
+            out.push("$alias batch")
+            out.push(alias.clone())
+        }
+        if w.is_anime() { out.push(name.clone()) }
+        return out
+    }
+    match w.year {
+        .Some(y) => {
+            out.push("$name $y")
+            if w.namesakes != Namesakes.Shadowed { out.push(name.clone()) }
+        }
+        .None => out.push(name.clone()),
+    }
+    for alias in w.aliases {
+        if w.year is .Some(y) { out.push("$alias $y") }
+        out.push(alias.clone())
+    }
+    out
+}
+
+/// How many words `release` has beyond this title's own. Numbers and codes such as `5.1` and `60FPS` are not
+/// words, nor are the tags a title ends at or `Quality` reads, the words of a season or an episode, the codes
+/// of the countries the title is from, or the group after a final dash. A plain release has none. An
+/// alternate version names itself, as `Night Of The Living Dead (1968) Synthwave Horror Cut` does in three
+/// words.
+pub fn Wanted.other_words(w: Wanted, release: str) -> u64 {
+    let own: Vec<str> = []
+    for name in w.names() { for word in core.text.split(name, " ") { own.push(word.clone()) } }
+    let name = core.title.stem(release)
+    if core.text.rsplit_once(name, "-") is .Some(p) { if is_alphanumeric(p.1) { name = p.0.clone() } }
+    let words: Vec<str> = []
+    for token in name_tokens(name) {
+        if core.title.is_tag(token) { continue }
+        for part in core.text.split(token, "-") {
+            let word = normalized(part)
+            if !word.is_empty() { words.push(move word) }
+        }
+    }
+    let count: u64 = 0
+    for i in 0..words.len() {
+        let word: str = words[i].clone()
+        // Tags that a name's end leaves out because titles use them, as Charlotte's Web does. The title's
+        // own words do not count here, so they are safe.
+        let plain = has_digit(word) || own.find_index({ o => o == word }).is_some() || w.names_country(word)
+            || core.text.has(["season", "seasons", "episode", "complete", "series", "web", "hd"], word)
+            || core.title.is_tag(word) || Quality.parse(word) != Quality {}
+            // `Quality` reads `Full HD` and `H 264` from two words that say nothing alone.
+            || i > 0 && Quality.parse("${words[i - 1]} $word") != Quality.parse(words[i - 1])
+            || i + 1 < words.len() && Quality.parse("$word ${words[i + 1]}") != Quality.parse(words[i + 1])
+        if !plain { count += 1 }
+    }
+    count
+}
+
+fn Wanted.names_country(w: Wanted, word: str) -> bool {
+    match Country.of_code(word) { .Some(c) => w.countries.contains(c), .None => false }
+}
+
+/// The parts of `name` in lower case, split at anything but letters, digits, dashes and apostrophes.
+fn name_tokens(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = ""
+    for c in name.chars() {
+        if std.text.is_alphanumeric(c) || c == '-' || c == '\'' || c == 0x2019 {
+            std.text.push_scalar(mut part, c)
+        } else if !part.is_empty() {
+            out.push(core.text.lower(std.mem.take(mut part)))
+        }
+    }
+    if !part.is_empty() { out.push(core.text.lower(part)) }
+    out
+}
+
+fn is_alphanumeric(s: str) -> bool {
+    for c in s.chars() { if !std.text.is_alphanumeric(c) { return false } }
+    !s.is_empty()
+}
+
+fn has_digit(s: str) -> bool { std.text.skip_bytes(s, 0, { b => b < '0' || b > '9' }) < s.len() }

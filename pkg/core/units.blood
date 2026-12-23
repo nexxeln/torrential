@@ -110,15 +110,13 @@ pub fn parse_duration(input: str) -> Option<u64> {
     times(total, 1000)
 }
 
-fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
-
 /// Seconds, compactly: `48s`, `16m`, `2h11m`, `3d4h`.
 pub fn duration(secs: u64) -> str {
     if secs < MINUTE { return "${secs}s" }
     if secs < HOUR { return "${secs / MINUTE}m" }
     if secs < DAY {
         let m = secs % HOUR / MINUTE
-        return if m == 0 { "${secs / HOUR}h" } else { "${secs / HOUR}h${two(m)}m" }
+        return if m == 0 { "${secs / HOUR}h" } else { "${secs / HOUR}h${core.text.two(m)}m" }
     }
     let h = secs % DAY / HOUR
     if h == 0 { "${secs / DAY}d" } else { "${secs / DAY}d${h}h" }
@@ -134,7 +132,7 @@ pub fn elapsed(secs: u64) -> str { if secs < 600 { "${secs}s" } else { duration(
 pub fn clock(secs: u64) -> str {
     let m = secs % HOUR / MINUTE
     let s = secs % MINUTE
-    if secs >= HOUR { "${secs / HOUR}:${two(m)}:${two(s)}" } else { "$m:${two(s)}" }
+    if secs >= HOUR { "${secs / HOUR}:${core.text.two(m)}:${core.text.two(s)}" } else { "$m:${core.text.two(s)}" }
 }
 
 /// A Unix time in UTC, as `2026-11-15T09:30:00Z`.
@@ -145,7 +143,7 @@ pub fn timestamp(unix: i64) -> str {
     let year = "$y"
     while year.len() < 4 { year = "0$year" }
     let t = secs.to_u64()
-    "$year-${two(m)}-${two(d)}T${two(t / HOUR)}:${two(t % HOUR / MINUTE)}:${two(t % MINUTE)}Z"
+    "$year-${core.text.two(m)}-${core.text.two(d)}T${core.text.two(t / HOUR)}:${core.text.two(t % HOUR / MINUTE)}:${core.text.two(t % MINUTE)}Z"
 }
 
 /// The year, month, and day that `days` after 1970-01-01 falls on.

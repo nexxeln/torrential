@@ -1,0 +1,306 @@
+/// What ranking aims for: the machine, the screen, and the player a title plays in.
+namespace core
+
+/// What the engine detected. Each part is None when detection found nothing.
+@derive(Eq, Show, std.Json)
+pub struct Machine {
+    pub os: Os
+    /// The largest display. None on a machine without one, such as a server.
+    pub display: Option<Display>
+    pub arch: Option<Arch>
+    pub language: Option<Language>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Display {
+    /// Pixels on the panel, not the scaled size the desktop uses.
+    pub width: u32
+    pub height: u32
+    pub hdr: bool
+}
+
+/// The largest standard resolution at or below the panel's shorter side, so a 3024x1964 laptop panel wants
+/// 1080p and a 3840x2160 monitor wants 2160p.
+pub fn Display.target(d: Display) -> Resolution { panel_target(d.width, d.height) }
+
+fn panel_target(width: u32, height: u32) -> Resolution {
+    let lines = std.num.min<u32>(width, height)
+    if lines >= 2160 { .P2160 } else if lines >= 1080 { .P1080 } else if lines >= 720 { .P720 } else { .Sd }
+}
+
+/// The device that pressed play, such as a phone or a TV: the resolution that suits its screen and what its
+/// player decodes.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Viewer {
+    pub screen: Resolution
+    pub playback: Playback
+    /// How its browser decodes each codec, when it reported that.
+    @std.Json(omit_empty: true) pub decoders: Option<Decoders> = .None
+}
+
+/// CSS pixels across the shorter side below which a screen is a phone's. Phones measure 320 to 480, and the
+/// smallest tablets and TV browsers 540 or more.
+const PHONE_BELOW: f64 = 500.0
+
+/// A screen a browser measured as `width` by `height` device pixels, with `scale` of them to a CSS pixel. A
+/// CSS pixel looks about the same size on any screen at its usual distance, so the CSS size tells a phone
+/// from a TV with as many device pixels. A phone wants what the `phone` screen preference wants, and any
+/// other screen what a display with as many pixels wants.
+pub fn Viewer.measured(width: u32, height: u32, scale: f64, playback: Playback) -> Viewer {
+    let phone = std.num.min<u32>(width, height).to_f64() / scale < PHONE_BELOW
+    Viewer { screen: if phone { Screen.Phone.target() } else { panel_target(width, height) }, playback }
+}
+
+/// What a title plays in, which decides whose screen and formats its sources are ranked for. config.yaml's
+/// `screen` and `playback` describe this machine's display and the player it opens, so they rank for nothing
+/// else.
+@derive(Copy, Eq, Show)
+pub enum Player {
+    /// The player `torrential play` and the terminal UI open on this machine, which searches rank for too:
+    /// config.yaml's `screen` and `playback`, else what the engine detected.
+    External,
+    /// A browser on this machine. It shows this machine's display, or the screen in config.yaml, and plays
+    /// what it decodes. On a machine with neither, as a server without a display, it shows the screen it
+    /// measured.
+    Browser { playback: Playback, measured: Option<Resolution>, decoders: Option<Decoders> },
+    /// A browser on another device, such as a phone or a TV: the screen and formats it reported.
+    Device(Viewer),
+}
+
+@derive(std.Json)
+struct PlayerWire {
+    kind: str
+    @std.Json(omit_empty: true) screen: Option<Resolution> = .None
+    @std.Json(omit_empty: true) playback: Option<Playback> = .None
+    @std.Json(omit_empty: true) measured: Option<Resolution> = .None
+    @std.Json(omit_empty: true) decoders: Option<Decoders> = .None
+}
+
+impl std.Json for Player {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = match x {
+            .External => PlayerWire { kind: "external" },
+            .Browser { playback, measured, decoders } => PlayerWire { kind: "browser", playback: .Some(playback), measured, decoders },
+            .Device(v) => PlayerWire { kind: "device", screen: .Some(v.screen), playback: .Some(v.playback), decoders: v.decoders },
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Player fails { std.json.Bad } { Player.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Player fails { std.json.Bad } {
+        let start = at
+        let w = PlayerWire.from_json_at(bytes, mut at, depth)?
+        if w.kind == "external" { return .External }
+        if w.playback is .Some(playback) {
+            if w.kind == "browser" { return .Browser { playback, measured: w.measured, decoders: w.decoders } }
+            if w.screen is .Some(screen) { if w.kind == "device" { return .Device(Viewer { screen, playback, decoders: w.decoders }) } }
+        }
+        fail core.codec.bad(start, "a player", .Str)
+    }
+    fn absent() -> Player fails { std.json.Bad } { .External }
+}
+
+/// The screen ranking aims for, when the player reported the one that decides.
+fn Player.screen(p: Player) -> Option<Resolution> { match p { .Device(v) => .Some(v.screen), _ => .None } }
+
+/// What the player decodes, when it reported that.
+fn Player.decodes(p: Player) -> Option<Playback> {
+    match p { .Browser { playback, .. } => .Some(playback), .Device(v) => .Some(v.playback), .External => .None }
+}
+
+/// How the player decodes each codec, when its browser reported that.
+pub fn Player.decoders(p: Player) -> Option<Decoders> {
+    match p { .Browser { decoders, .. } => decoders, .Device(v) => v.decoders, .External => .None }
+}
+
+/// The screen a browser on this machine measured, which counts only where nothing else says.
+fn Player.measured(p: Player) -> Option<Resolution> { match p { .Browser { measured, .. } => measured, _ => .None } }
+
+/// Whether the player streams the file as it downloads, so a bitrate its screen cannot show only makes the
+/// download take longer.
+pub fn Player.streams(p: Player) -> bool { !(p is .External) }
+
+/// Whether the player decodes a video of `quality`, as far as its name tells. One that did not say what it
+/// decodes plays any.
+pub fn Player.plays(p: Player, quality: Quality) -> bool {
+    match p.decodes() { .Some(playback) => playback.plays(quality), .None => true }
+}
+
+/// Whether a download already on this machine, of `quality`, plays before anything a search finds: in a
+/// browser that decodes it or that `ffmpeg` converts it for, and in the player this machine opens always.
+/// Size and bitrate do not count, since the file costs no download.
+pub fn Player.reuses(p: Player, quality: Quality, ffmpeg: bool) -> bool { ffmpeg || p.plays(quality) }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Os { Macos, Linux, Other }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Arch {
+    @std.Json(rename: "x86_64") X86_64,
+    @std.Json(rename: "arm64") Arm64,
+    /// 32-bit x86: i386 and i686.
+    @std.Json(rename: "x86") X86,
+    /// 32-bit ARM, which Debian calls armhf.
+    @std.Json(rename: "arm") Arm,
+}
+
+pub fn Arch.word(a: Arch) -> str { core.codec.word(a) }
+
+/// Every architecture a name mentions, as in `debian-13.7.0-arm64-netinst.iso` or `Ubuntu 11.04 Desktop dvd
+/// amd64 (x64)`.
+pub fn Arch.named_in(name: str) -> Vec<Arch> {
+    let tags = core.name.tags(name)
+    let out: Vec<Arch> = []
+    for i in 0..tags.len() {
+        let found: Option<Arch> = match tags[i] {
+            "amd64" | "x64" => .Some(.X86_64),
+            "arm64" | "aarch64" => .Some(.Arm64),
+            "x86" => if i + 1 < tags.len() && tags[i + 1] == "64" { .Some(.X86_64) } else { .Some(.X86) },
+            "i386" | "i686" => .Some(.X86),
+            "armhf" => .Some(.Arm),
+            _ => .None,
+        }
+        if found is .Some(a) {
+            let seen = false
+            for o in out { if o == a { seen = true } }
+            if !seen { out.push(a) }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Source {
+    Detected,
+    /// What the browser that pressed play reported.
+    Viewer,
+    /// A preference from `torrential setup`.
+    Override,
+}
+
+@derive(Copy, Eq, Show, std.Json) pub struct ScreenSetting { pub value: Resolution, pub source: Source }
+@derive(Copy, Eq, Show, std.Json) pub struct PlaybackSetting { pub value: Playback, pub source: Source }
+
+/// What one search ranked for. A client sends the user's preferences, and the engine adds what it detected and
+/// the room on disk before it ranks.
+@derive(Eq, Show)
+pub struct Profile {
+    /// None until the engine finishes detecting the machine, about a second after it starts.
+    pub detected: Option<Machine> = .None
+    pub preferences: Preferences = Preferences {}
+    /// Bytes a download may take in the download folder: the free space less the reserve `get` keeps. None when
+    /// unknown.
+    pub room: Option<u64> = .None
+    pub player: Player = .External
+}
+
+/// The resolution ranking aims for: another device's screen, else the preferred screen's, else the detected
+/// display's, else the screen a browser here measured.
+pub fn Profile.screen(p: Profile) -> Option<ScreenSetting> {
+    if p.player.screen() is .Some(value) { return .Some(ScreenSetting { value, source: .Viewer }) }
+    if p.preferences.screen is .Some(s) { return .Some(ScreenSetting { value: s.target(), source: .Override }) }
+    if p.display() is .Some(d) { return .Some(ScreenSetting { value: d.target(), source: .Detected }) }
+    match p.player.measured() { .Some(value) => .Some(ScreenSetting { value, source: .Viewer }), .None => .None }
+}
+
+/// What a browser decodes. For the player this machine opens, an explicit playback preference wins, and
+/// otherwise the detected display chooses HEVC with or without HDR. A screen override leaves its playback
+/// unknown.
+pub fn Profile.playback(p: Profile) -> Option<PlaybackSetting> {
+    if p.player.decodes() is .Some(value) { return .Some(PlaybackSetting { value, source: .Viewer }) }
+    if p.preferences.playback is .Some(value) { return .Some(PlaybackSetting { value, source: .Override }) }
+    if p.preferences.screen.is_some() { return .None }
+    match p.display() {
+        .Some(d) => .Some(PlaybackSetting { value: if d.hdr { .HevcHdr } else { .Hevc }, source: .Detected }),
+        .None => .None,
+    }
+}
+
+fn Profile.display(p: Profile) -> Option<Display> { match p.detected { .Some(m) => m.display, .None => .None } }
+pub fn Profile.arch(p: Profile) -> Option<Arch> { match p.detected { .Some(m) => m.arch, .None => .None } }
+pub fn Profile.language(p: Profile) -> Option<Language> { match p.detected { .Some(m) => m.language.clone(), .None => .None } }
+
+/// `this Mac: 1080p screen, HDR, HEVC, arm64, English`.
+pub fn Profile.describe(p: Profile) -> str {
+    let parts: Vec<str> = []
+    match p.screen() {
+        .Some(s) => parts.push("${if s.value == Resolution.Sd { "SD" } else { s.value.word() }} screen"),
+        .None => if p.detected.is_some() { parts.push("no screen") },
+    }
+    if p.playback() is .Some(s) { parts.push(match s.value { .HevcHdr => "HDR, HEVC", .Hevc => "no HDR, HEVC", .H264 => "no HDR, H.264 only" }) }
+    if p.preferences.max_size is .Some(max) { parts.push("up to ${core.units.limit(max)}") }
+    if p.preferences.language is .Some(l) { parts.push("films in ${l.name()}") }
+    if p.arch() is .Some(a) { parts.push(a.word()) }
+    if p.language() is .Some(l) { parts.push(l.name()) }
+    p.labeled(parts)
+}
+
+/// `this Mac: arm64`, for software, where only the architecture matters.
+pub fn Profile.describe_arch(p: Profile) -> str {
+    let parts: Vec<str> = []
+    if p.arch() is .Some(a) { parts.push(a.word()) }
+    p.labeled(parts)
+}
+
+fn Profile.labeled(p: Profile, parts: Vec<str>) -> str {
+    let machine: str = match p.detected {
+        .Some(m) => if m.os == Os.Macos { "this Mac" } else { "this computer" },
+        .None => "this machine, not detected yet",
+    }
+    if parts.is_empty() { machine } else { "$machine: ${core.text.join(parts, ", ")}" }
+}
+
+/// `screen tv-4k, max_size 8GB`, or None when nothing overrides detection.
+pub fn Profile.overrides(p: Profile) -> Option<str> {
+    let parts: Vec<str> = []
+    if p.preferences.screen is .Some(s) { parts.push("screen ${s.word()}") }
+    if p.preferences.max_size is .Some(max) { parts.push("max_size ${core.units.size_text(max)}") }
+    if p.preferences.playback is .Some(b) { parts.push("playback ${b.word()}") }
+    if p.preferences.language is .Some(l) { parts.push("language ${l.code()}") }
+    if parts.is_empty() { .None } else { .Some(core.text.join(parts, ", ")) }
+}
+
+/// The values ranking used, each with where it came from, then what was detected, the preferences, and the
+/// player when it is a browser. Reading it back keeps only the last three and the room.
+@derive(std.Json)
+struct ProfileWire {
+    screen: Option<ScreenSetting>
+    playback: Option<PlaybackSetting>
+    max_size: Option<u64>
+    room: Option<u64>
+    arch: Option<Arch>
+    language: Option<Language>
+    detected: Option<Machine>
+    preferences: Preferences
+    @std.Json(omit_empty: true) player: Option<Player>
+}
+
+@derive(std.Json)
+struct ProfileRead {
+    detected: Option<Machine> = .None
+    preferences: Preferences = Preferences {}
+    room: Option<u64> = .None
+    player: Player = .External
+}
+
+impl std.Json for Profile {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = ProfileWire {
+            screen: x.screen(),
+            playback: x.playback(),
+            max_size: x.preferences.max_size,
+            room: x.room,
+            arch: x.arch(),
+            language: x.language(),
+            detected: x.detected.clone(),
+            preferences: x.preferences.clone(),
+            player: if x.player.streams() { .Some(x.player) } else { .None },
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Profile fails { std.json.Bad } { Profile.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Profile fails { std.json.Bad } {
+        let r = ProfileRead.from_json_at(bytes, mut at, depth)?
+        Profile { detected: r.detected.clone(), preferences: r.preferences.clone(), room: r.room, player: r.player }
+    }
+    fn absent() -> Profile fails { std.json.Bad } { Profile {} }
+}

@@ -1,0 +1,30 @@
+/// The characters Rust's `{:?}` escapes in a string, beyond ASCII: those Unicode 17 leaves unassigned or
+/// calls unprintable, and those that extend the one before, such as a combining accent.
+namespace core.text
+
+/// How many characters to pass over and how many to escape, in turn, from U+0080 on. Each count is in base
+/// 36: one digit, or `.`, `:` or `!` and then two, three or four.
+const RUNS: str = ".191.gi.3482647111k1.687.4m1.122.1e23.1a11121219r46hab11.1alg1.2t8162214w211ut.2hb1e.17973o4191317f1p511b5wg.16.1l.1j111484137a2t1218222m1711343112622211d2134o5116422m1712121243o4117a2311c119131m17121534811231f24c718218222m17121531216222f2134ib116331432111232333c5112331331ll6318131n1g3134j312224a7a1b131n1a15322112n3124a13eb131.152112531312431a4q221i3o19112792677a23c.1c12b88d.11211151o111a129125119a24wo2r11111e1.10i15125.1d8161d.11.194161222p243g4d12261f1.1411512.3z2.6g142711142.15142x142711142f1.1l142.1v5t3q6.2e262.hs1s3.2h7idj329ied13f.1g217812b93a6a6b5a6.2h752y115.1yav44234216713.1625b.184q6b3.1l223.1k11911286da6a6e.2e.1ca4381t9c2w426.1k112311d.1c825f3.1q5.172bb1d1741613215.5c.1s.7q262.1226281111111v2.1h1f1e261j2319ho8.1bh22r1d3y.1q.3w4.iimbl:1ec2.ah325.1911512.1k72fn9717171717171717x.2myq1.2hc.5yqg1.156g1.2e4.2t5.171.1f1.161.2e9.1c1:mlp3.1j9.9ok.1b41aw2.28268.65kh13141p254a6.1k8.1wacod1.128pb1cu6.1c1242221d1b471p1.156222b318112a2w1.1f1132252111oh28b6262697171.1o4.3912143a6:8mccn4.1d:6is.a62.2y.127c5511o151112121.i2wggamz1j14451.3r4.4f1u362626233717d22c1q1j121f2ey.3f534.193.2g1d31.1b.19.3nt3.1dgr4.109u5.12au1.114e.16.4e2a6.104.104.148.1gbc1f17121b1f17123.1gc.8n9ma8o61.1619.1x6211.1812312n1.2089.1cj125x3r5r.12.1k4k2.1bf4131ta9797.1sw.116c9.1i3t2r5q74c7.28.21.1j.1fd.1f7.16ca6.128o82.5sv1.163122g689.13.148mb9mi44.12skn911.1if74u1221c.1d422214ep7a9.10519i8z13b.1g9118421g1kbi1s324612.1r711141f1b6.1b13da8218222m171215311114222231c7sa11211.121112f112311312.13.1k82311l1113u.1c1261121121248a.4m.1b1264212r.10.1f821124ba6dj.171112826a6ksr3112419n.55.1b9121.2s.2bc82128121o151264139a.1y82.168414r1a.14624891623.1ad129d.217a.2f13111.2gyea691.12e116at3wp17121.237121.12l19a66121.114211117a6.184a.6uj249f1.10823n.2e1f.1ed.pn.2u.3315b.5g:218.2rd.tsh6p:32z5.g7:5a1uc33a:1c6.ft7v1a4.291a6u71a.1c7faa171l5j.c0.1m.5i.2j5p2p.18.235.1kbd.1s4e59:5p2.15w.2p.37:6pp417121.83f1t321e48.b0:1s4.2z5d397a2121:31c.713.c46nfh.2n.38.1o.6ua.132.1o53m27u4.1pl.1u31.3ekckc.2f9p.3r.2d1.1z122122241c11171.1t1428171s141511371.9g2.842.fm.1j4.1e81e17.vov66.79.1q.42.19a72a42.8wui.184a51.cws4a.5yu2b41.5cv1312172592.68714121f1.5h29.1c.1w714a42.lt.1w.24.1p.5e41r1211211a141111614111111312112111111111121124171414111a1h53151h.1g2.7i.184.2scf2f1f1.11a.4u.1ktd.184972e6.4a.rd3h3d3.626c41fc4.1k8a6.148u2c42e9.13.9k8e2d3b3.1l114g2c4a7.431.2v.sl:wyow:3dq2:4ge2:5rlf.ha:1wi.f2:15u:3t75:6ju!jdl2"
+
+/// Whether a quoted string shows `c` by its number.
+fn is_escaped(c: u32) -> bool {
+    if c < 0x80 { return c < 0x20 || c == 0x7f }
+    let at: u32 = 0x80
+    let escaped = false
+    let i: u64 = 0
+    while i < RUNS.len() {
+        let mark = std.text.byte(RUNS, i)
+        let digits: u64 = if mark == '.' { 2 } else if mark == ':' { 3 } else if mark == '!' { 4 } else { 1 }
+        if digits > 1 { i += 1 }
+        let n: u32 = 0
+        for j in i..i + digits {
+            let b = std.text.byte(RUNS, j)
+            n = n * 36 + (if b <= '9' { b - '0' } else { b - 'a' + 10 }).to_u32()
+        }
+        i += digits
+        at += n
+        if c < at { return escaped }
+        escaped = !escaped
+    }
+    true
+}
