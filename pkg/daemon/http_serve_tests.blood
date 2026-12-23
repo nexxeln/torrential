@@ -356,3 +356,20 @@ fn updating_meanwhile(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     expect(p.answer(false).status == 200)
     p.close()
 }
+
+fn app_file(files: Vec<daemon.web.Asset>, path: str) -> str {
+    match daemon.web.find(files, path) { .Some(f) => "${files[f.at].path} | ${f.content_type} | ${f.cache}", .None => "none" }
+}
+
+test "a path is its file or a page of the app" {
+    let files: Vec<daemon.web.Asset> = [daemon.web.Asset { path: path.clone(), content: .Held([]) } for path in ["/assets/index-a1b2.js", "/favicon.svg", "/index.html"]]
+    let page = "/index.html | text/html; charset=utf-8 | no-cache"
+    for path in ["/", "/watch/9b5212", "/watch/https%3A%2F%2Farchive.org%2Fdownload%2FSintel%2FSintel_archive.torrent", "/watch/Sintel.2010.1080p.mkv", "/downloads", "/index.html"] {
+        assert app_file(files, path) == page
+    }
+    assert app_file(files, "/assets/index-a1b2.js") == "/assets/index-a1b2.js | text/javascript; charset=utf-8 | public, max-age=31536000, immutable"
+    assert app_file(files, "/favicon.svg") == "/favicon.svg | image/svg+xml | no-cache"
+    // A stale script must not get the page.
+    assert app_file(files, "/assets/index-old.js") == "none"
+    assert app_file(files, "/assets/x") == "none"
+}

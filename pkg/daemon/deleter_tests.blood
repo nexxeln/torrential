@@ -263,3 +263,20 @@ test "a play folder name is always one part of a path" {
     assert PlayName.parse("abababababababab-0").is_some()
     for name in ["abababababababab", "abababababababab-", "ABABABABABABABAB-0", "abab-0", "..", "a/b-0", "notes.txt"] { assert PlayName.parse(name).is_none() }
 }
+
+test "a folder whose entries cannot be read cannot be measured and keeps what is in it" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, host.Disk } {
+        let tmp = std.r#test.TempDir.with_prefix("deleter")?
+        defer tmp.close()?
+        let dir = "${tmp.path()}/play"
+        write("$dir/film.mp4", "film")?
+        let folder = host.Folder.open(dir)?
+        defer host.Folder.close(move folder)
+        host.set_mode(dir, 0o000)?
+        let left = empty(folder, std.Set.new<host.Identity>(), folder.identity()?.device)
+        host.set_mode(dir, 0o755)?
+        assert left.bytes.is_none() && left.why == Option.Some("it cannot be read")
+        assert read("$dir/film.mp4") == "film"
+    }
+}

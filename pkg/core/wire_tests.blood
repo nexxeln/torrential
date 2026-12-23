@@ -295,3 +295,38 @@ test "oversized frames are refused before anything is read" {
         .Err(e) => assert e.text() == "a 4294967295-byte frame is over the 33554432-byte limit",
     }
 }
+
+/// The wire version that added `r`. An engine cannot read a request newer than its version, and a client reuses an engine only of its
+/// own version, so a new request goes in here under a new version.
+fn added_in(r: Request) -> u32 {
+    match r {
+        .Hello | .Search { .. } | .Files { .. } | .Get { .. } | .Play { .. } | .Status { .. } | .Pause { .. } | .Resume { .. } | .Remove { .. }
+            | .Verify { .. } | .Watch { .. } | .Shutdown { .. } | .Titles { .. } | .Title { .. } | .Sources { .. } | .PlayTitle { .. } | .GetTitle { .. } => 5,
+        .Devices | .AddDevice | .RemoveDevice { .. } => 6,
+        .Home => 7,
+        // `get` and `play` stopped carrying the max size in 9: the engine reads config.yaml itself.
+        .Tvs { .. } | .Cast { .. } | .CastControl { .. } => 8,
+        .Follow { .. } => 10,
+        // Since 11 each request is a POST to the engine's HTTP port, which says the client's version.
+        .Indexers | .AddIndexer { .. } | .RemoveIndexer { .. } => 12,
+    }
+}
+
+/// Why `{"op": name}` alone does not read, or "read".
+fn op_says(name: str) -> str {
+    let src: [u8] = "{\"op\":\"$name\"}"
+    match (try std.json.decode_bytes<Request>(src)) { .Ok(_) => "read", .Err(e) => core.codec.why(e, src) }
+}
+
+test "a new request comes with a new wire version" {
+    let ops = [
+        "hello", "search", "files", "get", "play", "status", "pause", "resume", "remove", "verify", "watch", "shutdown", "titles", "title", "sources",
+        "play_title", "get_title", "devices", "add_device", "remove_device", "home", "tvs", "cast", "cast_control", "follow", "indexers", "add_indexer",
+        "remove_indexer",
+    ]
+    let unknown = op_says("?")
+    assert unknown != "read"
+    for op in ops { assert op_says(op) != unknown }
+    assert added_in(.Hello) == 5
+    assert added_in(.Indexers) == WIRE_VERSION
+}

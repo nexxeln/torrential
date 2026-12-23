@@ -116,3 +116,15 @@ fn write_script(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.close(move fd)?
     written?
 }
+
+test "a title play steps then replies in frames a reader tells apart" {
+    let step = "{\"step\":{\"type\":\"check\",\"check\":\"file_list\"}}"
+    match std.json.decode<Frame<core.TitleStep>>(step)? {
+        .Update(s) => assert std.json.encode(s) == step,
+        .Reply(_) => assert false,
+    }
+    match std.json.decode<Frame<core.TitleStep>>("{\"type\":\"ok\"}")? {
+        .Update(_) => assert false,
+        .Reply(reply) => assert reply == core.Response.Ok,
+    }
+}

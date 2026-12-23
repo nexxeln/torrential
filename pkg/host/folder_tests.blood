@@ -58,5 +58,10 @@ test "a folder's lineage is every folder above it, and skips parts not made yet"
         assert a[a.len() - 1] == identity("/")?
         assert lineage("$root/link/x/y")? == a
         assert lineage("$root/link/x/../..")?[0] == identity(root)?
+        // A `..` past what is not made yet climbs.
+        assert lineage("$root/a/new/../../a/new")? == a
+        assert lineage("$root/a/new/..")? == a
+        assert lineage("$root/a/new/../..")? == lineage(root)?
+        assert lineage("/")?.len() == 1
     }
 }

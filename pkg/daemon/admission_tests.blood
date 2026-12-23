@@ -109,3 +109,30 @@ test "existing regular files are reused but directories conflict" {
         }
     }
 }
+
+test "sparse files do not count their unallocated length as reusable space" {
+    // NTFS allocates the whole length of a file that grows, so it makes no sparse file unasked.
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, host.Disk } {
+        let tmp = std.r#test.TempDir.with_prefix("sparse")?
+        defer tmp.close()?
+        provide { daemon.Disk.Real(true, 0, false) } { sparse(tmp.path())? }
+    }
+}
+
+fn sparse(tmp: str) needs { std.sys.Fs, daemon.Disk } fails { core.Error, std.sys.IoError } {
+    let path = "$tmp/set/a.bin"
+    std.sys.Fs.make_dir_all("$tmp/set")?
+    std.sys.Fs.write(path, [])?
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    let grown: Option<()> = try std.sys.Fs.truncate(file, GIB)
+    std.sys.Fs.close_quiet(move file)
+    assert grown.is_some()
+    let plan = plan(torrent(GIB)?, .All, tmp)?
+    assert plan.conflicts.is_empty()
+    assert plan.allocated_size == 0
+    assert plan.needed(0) == 2 * GIB
+    assert daemon.allocated_file_bytes("$tmp/set") == Option.None
+    std.sys.Fs.symlink(path, "$tmp/link")?
+    assert daemon.allocated_file_bytes("$tmp/link") == Option.None
+}
