@@ -62,12 +62,13 @@ fn hits(body: [u8]) -> Vec<Hit> fails { search.Unread } {
 pub fn parse(body: [u8]) -> Vec<search.Observation> fails { search.Unread } {
     let hits = hits(body) catch { e => fail search.Unread { why: "search JSON: ${e.why}" } }
     let out: Vec<search.Observation> = []
-    for hit in hits { if observation(hit) is .Some(o) { out.push(o) } }
+    let known = search.Trackers.new()
+    for hit in hits { if observation(hit, mut known) is .Some(o) { out.push(o) } }
     out
 }
 
-fn observation(hit: Hit) -> Option<search.Observation> {
-    let magnet: Option<search.Magnet> = match hit.magnet_url { .Some(m) => search.parse_magnet(m), .None => .None }
+fn observation(hit: Hit, mut known: search.Trackers) -> Option<search.Observation> {
+    let magnet: Option<search.Magnet> = match hit.magnet_url { .Some(m) => known.magnet(m), .None => .None }
     let named: Option<core.InfoHash> = match hit.hash { .Some(h) => search.infohash(h), .None => .None }
     let hash: Option<core.InfoHash> = if named.is_some() { named } else { match magnet { .Some(m) => .Some(m.hash), .None => .None } }
     let torrent_url: Option<str> = match hit.link { .Some(l) => search.web_url(l), .None => .None }

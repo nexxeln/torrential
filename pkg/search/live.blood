@@ -163,7 +163,9 @@ fn asked(client: fetch.Client, ask: Ask, at: u64, events: std.sync.Channel<Event
                 if too_large { fail FetchError.TooLarge(ask.cap) }
                 // Without a redirect it is where it was asked, down to what a request leaves out.
                 let landed = if reply.url.text == bare(url) { url.clone() } else { reply.url.clone() }
-                return Reply { status: reply.status, url: landed, body: unpacked(packing, packed, ask.cap)? }
+                // A body that was not packed is there already.
+                let body = if packing == Packing.Plain && packed.len() <= ask.cap { packed.clone() } else { unpacked(packing, packed, ask.cap)? }
+                return Reply { status: reply.status, url: landed, body }
             }
         }
     }

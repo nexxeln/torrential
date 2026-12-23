@@ -22,7 +22,12 @@ pub enum Value { Null, Bool(bool), Number(Num), Text(str), List(Vec<Value>), Map
 @derive(Eq, Show)
 pub struct Member { pub name: str, pub value: Value }
 
-pub fn Reader.new(body: [u8]) -> Reader { Reader { bytes: body.to_vec(), at: 0, open: [] } }
+pub fn Reader.new(body: [u8]) -> Reader {
+    // In one go, where `to_vec` goes byte by byte.
+    let bytes: Vec<u8> = Vec.with_capacity(body.len)
+    bytes.push_bytes(body)
+    Reader { bytes, at: 0, open: [] }
+}
 
 /// Fails when anything but whitespace is left.
 pub fn Reader.end(mut r: Reader) fails { search.Unread } {
@@ -297,13 +302,16 @@ fn Reader.item(mut r: Reader) -> bool fails { search.Unread } {
 }
 
 /// The name of the next member. Leaves the object when there is none.
-fn Reader.key(mut r: Reader) -> Option<str> fails { search.Unread } {
+fn Reader.key(mut r: Reader) -> Option<str> fails { search.Unread } { if r.key_ahead()? { .Some(r.quoted()?) } else { .None } }
+
+/// Whether another member follows, whose name is read next, its first quote behind it. Leaves the object when none does.
+fn Reader.key_ahead(mut r: Reader) -> bool fails { search.Unread } {
     let top = r.open.len() - 1
     match r.look() {
         .None => fail r.ahead("EOF while parsing an object"),
         .Some('}') => {
             r.leave()
-            return .None
+            return false
         }
         .Some(b) => {
             if r.open[top].first {
@@ -322,7 +330,25 @@ fn Reader.key(mut r: Reader) -> Option<str> fails { search.Unread } {
         }
     }
     r.at += 1
-    .Some(r.quoted()?)
+    true
+}
+
+/// The place in `fields` of the name that is read next, looking first where the last one leads. Reads past the name when it
+/// finds it.
+fn Reader.known(mut r: Reader, fields: [str]) -> Option<u64> {
+    let top = r.open.len() - 1
+    let to = r.plain_to()
+    if to == r.bytes.len() || r.bytes[to] != '"' { return .None }
+    let (from, last) = (r.at, r.open[top].index)
+    for n in 0..fields.len {
+        let i = (last + n) % fields.len
+        if is_named(fields[i], r.bytes[from..to]) {
+            r.at = to + 1
+            r.open[top].index = i + 1
+            return .Some(i)
+        }
+    }
+    .None
 }
 
 fn Reader.colon(mut r: Reader) fails { search.Unread } {
@@ -370,21 +396,21 @@ pub fn Reader.field(mut r: Reader, named: str, fields: [str]) -> Option<u64> fai
     }
     loop {
         let seen = r.open[top].seen
-        let name = match r.key()? {
-            .Some(name) => name,
-            .None => {
-                for i in 0..fields.len {
-                    let field = fields[i]
-                    if (seen >> i) & 1 == 0 && !field.ends_with("=") && !field.ends_with("?") { fail r.here("missing field `$field`") }
-                }
-                return .None
+        if !r.key_ahead()? {
+            for i in 0..fields.len {
+                let field = fields[i]
+                if (seen >> i) & 1 == 0 && !field.ends_with("=") && !field.ends_with("?") { fail r.here("missing field `$field`") }
             }
+            return .None
         }
-        let known: Option<u64> = .None
-        for i in 0..fields.len { if is_named(fields[i], name) { known = .Some(i) } }
+        let known = r.known(fields)
+        if known.is_none() {
+            let name = r.quoted()?
+            for i in 0..fields.len { if is_named(fields[i], name) { known = .Some(i) } }
+        }
         match known {
             .Some(i) => {
-                if (seen >> i) & 1 == 1 { fail r.about("duplicate field `$name`") }
+                if (seen >> i) & 1 == 1 { fail r.about("duplicate field `${bare_name(fields[i])}`") }
                 r.open[top].seen = seen | (1 << i)
                 r.colon()?
                 return .Some(i)
@@ -397,8 +423,13 @@ pub fn Reader.field(mut r: Reader, named: str, fields: [str]) -> Option<u64> fai
     }
 }
 
-fn is_named(field: str, name: str) -> bool {
-    if field.ends_with("=") || field.ends_with("?") { field[0..field.len() - 1] == name } else { field == name }
+fn bare_name(field: str) -> view str { if field.ends_with("=") || field.ends_with("?") { field[0..field.len() - 1] } else { field } }
+
+fn is_named(field: str, name: [u8]) -> bool {
+    let bytes: [u8] = field
+    if bytes.len < name.len || bytes.len > name.len + 1 { return false }
+    for i in 0..name.len { if bytes[i] != name[i] { return false } }
+    bytes.len == name.len && bytes[name.len - 1] != '=' && bytes[name.len - 1] != '?' || bytes.len > name.len && (bytes[name.len] == '=' || bytes[name.len] == '?')
 }
 
 /// Another type than `expected` is there.
@@ -433,6 +464,9 @@ fn Reader.described(mut r: Reader) -> str fails { search.Unread } {
 /// The rest of a string whose first quote was read.
 fn Reader.quoted(mut r: Reader) -> str fails { search.Unread } {
     let out: Vec<u8> = []
+    let from = r.at
+    r.at = r.plain_to()
+    out.push_bytes(r.bytes[from..r.at])
     loop {
         let b = match r.take() { .Some(b) => b, .None => fail r.here("EOF while parsing a string") }
         if b == '"' { break }
@@ -441,6 +475,18 @@ fn Reader.quoted(mut r: Reader) -> str fails { search.Unread } {
     }
     let read: Option<str> = try std.text.from_utf8_slice(out)
     match read { .Some(s) => s, .None => fail r.garbled(out) }
+}
+
+/// Where the text that starts here first needs a closer look, which is at its closing quote for most.
+fn Reader.plain_to(r: Reader) -> u64 {
+    let bytes: [u8] = r.bytes
+    let at = r.at
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == '"' || b == '\\' || b < 0x20 { break }
+        at += 1
+    }
+    at
 }
 
 /// `serde_json` counts back from the closing quote to the first byte that is not UTF-8. That is off by what

@@ -150,6 +150,25 @@ test "magnets round trip hybrid hashes and trackers" {
     assert built == "magnet:?xt=urn:btih:$ARCH&xt=urn:btmh:1220$v2&dn=Night%20of%20the%20Living%20Dead%20%281968%29&tr=udp%3A%2F%2Ftracker.example.org%3A1337%2FAnnounce"
 }
 
+test "fuzz: a magnet link reads as a browser reads it, whatever is in it" (seed: u64) {
+    let t = Dice.of(seed)
+    let known = Trackers.new()
+    let base = "magnet:?xt=urn:btih:9b521219bc48550140a666f74a29048ed78e933b&dn=a+b%20c&tr=udp%3A%2F%2FT.example%3A80&tr=http://a/b"
+    for _ in 0..TRIALS {
+        let text = std.text.from_utf8_lossy(bent(mut t, std.bytes.of_str(base), [" ", "\t", "\n", "#", "?", "&", "=", "+", "%", "%2", "%00", "\"", "'", "<", "\\", "\u{7f}", "é", "M"]))
+        let as_browsers: Option<Vec<(str, str)>> = match parse_url(trim(text)) {
+            .Some(url) => if url.scheme == "magnet" { .Some(query_pairs(url.query ?? "")) } else { .None },
+            .None => .None,
+        }
+        let ours: Option<Vec<(str, str)>> = match magnet_query(text) { .Some(q) => .Some(query_pairs(q)), .None => .None }
+        assert ours == as_browsers
+        if known.magnet(text) is .Some(m) {
+            let alone = parse_magnet(text).get()?
+            assert m.hash == alone.hash && m.trackers == alone.trackers
+        } else { assert parse_magnet(text).is_none() }
+    }
+}
+
 test "parses each source format" {
     assert dates.rfc3339("2026-06-03T21:09:06+00:00") == Option.Some(1_780_520_946)
     assert dates.rfc3339("2021-02-03T16:09:29Z") == Option.Some(1_612_368_569)

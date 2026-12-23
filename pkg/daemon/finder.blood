@@ -9,7 +9,7 @@ pub fn Ranks.profile(r: Ranks) -> core.Profile { r.machine.with { m => m.profile
 pub fn Ranks.release(move r: Ranks) { let Ranks { machine, .. } = r; std.sync.Shared.release_with(move machine, { move m => m.close() }) }
 
 pub shareable service Finder {
-    /// Searches every source, and puts what is found so far in `heard` as each answers but the last. Ends soon after its
+    /// Searches every source, and puts what is found so far in `heard`, unless it is over, as each answers but the last. Ends soon after its
     /// task is cancelled.
     fn search(query: core.SearchQuery, ranks: Ranks, heard: std.sync.Shared<Feed<search.Progress>>) -> core.SearchResult fails { core.Error };
     fn fetch_torrent(url: str) -> Vec<u8> fails { core.Error };
@@ -23,6 +23,7 @@ pub shareable service Finder {
 }
 
 layer Ranking(ranks: Ranks, heard: std.sync.Shared<Feed<search.Progress>>): search.Watch {
+    fn listens() -> bool { heard.with { h => h.is_open() } }
     fn rank_for(_asked: core.Profile) -> core.Profile { ranks.profile() }
     fn progress(p: search.Progress) { heard.with { h => h.push(p.clone()) } }
 }

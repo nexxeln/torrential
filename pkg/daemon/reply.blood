@@ -77,6 +77,9 @@ pub fn Feed.push<T: std.Portable>(f: Feed<T>, move item: T) {
 /// Puts `item` in `feed`, from inside a closure that cannot hold another.
 pub fn tell<T: std.Portable + std.Clone>(feed: std.sync.Shared<Feed<T>>, item: T) { feed.with { f => f.push(item.clone()) } }
 
+/// Whether more may follow.
+pub fn Feed.is_open<T: std.Portable>(f: Feed<T>) -> bool { !f.items.is_closed() }
+
 /// Nothing more follows.
 pub fn Feed.over<T: std.Portable>(f: Feed<T>) {
     f.items.close()

@@ -35,7 +35,11 @@ pub fn Terms.parse(text: str) -> Terms {
 
 pub fn Terms.relevance(t: Terms, name: str) -> Relevance {
     let flat = folded(name)
-    let name_tokens = tokens(flat)
+    t.relevance_of(name, tokens(flat))
+}
+
+/// The same for a name with the words `name_tokens`.
+fn Terms.relevance_of(t: Terms, name: str, name_tokens: Vec<view str>) -> Relevance {
     let year: YearMatch = match t.year {
         .None => .Absent,
         .Some(wanted) => {
@@ -55,7 +59,10 @@ pub fn Terms.relevance(t: Terms, name: str) -> Relevance {
 /// How many words `name` has beyond those of the search.
 pub fn Terms.extra_words(t: Terms, name: str) -> u16 {
     let flat = folded(name)
-    let name_tokens = tokens(flat)
+    t.extra_words_of(name, tokens(flat))
+}
+
+fn Terms.extra_words_of(t: Terms, name: str, name_tokens: Vec<view str>) -> u16 {
     let matched = t.hits(name, name_tokens)
     clamp_u16(if name_tokens.len() > matched { name_tokens.len() - matched } else { 0 })
 }

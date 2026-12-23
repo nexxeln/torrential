@@ -10,9 +10,11 @@ pub enum Answer { Fresh(Vec<Observation>), Cached(Vec<Observation>), Failed(Fail
 
 /// The rows the query's words match, or None when most match none of them, as when an API answers another
 /// question.
-pub fn vet(terms: Terms, rows: Vec<Observation>) -> Option<Vec<Observation>> {
-    let kept: Vec<Observation> = [o.clone() for o in rows if terms.is_relevant(o.name)]
-    if (rows.len() - kept.len()) * 2 > rows.len() { .None } else { .Some(kept) }
+pub fn vet(terms: Terms, move rows: Vec<Observation>) -> Option<Vec<Observation>> {
+    let all = rows.len()
+    let kept: Vec<Observation> = Vec.with_capacity(all)
+    for o in move rows { if terms.is_relevant(o.name) { kept.push(move o) } }
+    if (all - kept.len()) * 2 > all { .None } else { .Some(kept) }
 }
 
 /// A release with its links as they are, and the private source its `.torrent` link came from.
@@ -52,6 +54,7 @@ pub fn merged(query: core.SearchQuery, profile: core.Profile, terms: Terms, runs
     rank(mut kept, query.sort, profile)
     let total = clamp_u32(kept.len())
     if kept.len() > query.limit.to_u64() { kept.truncate(query.limit.to_u64()) }
+    for i in 0..kept.len() { kept[i].link(sightings) }
     let releases: Vec<core.Release> = [c.shown() for c in kept]
     let asked = query.clone()
     asked.profile = profile.clone()
@@ -103,7 +106,10 @@ fn all_failed(sources: Vec<core.SourceReport>) -> core.Error {
 }
 
 struct Candidate {
+    /// Its magnet link is missing until `link`.
     release: core.Release
+    /// The sightings it came from.
+    group: Vec<u64>
     hash: Option<core.InfoHash>
     private_url: Option<str>
     /// The trackers came from a private source and carry the user's passkey.
@@ -138,6 +144,17 @@ struct TitleFit {
     mbps: Option<f64>
     /// Words in the name beyond the title, its year, and tags, as an alternate version has.
     other_words: u64
+}
+
+/// Gives the release its magnet link. Only the releases a search shows need one.
+fn Candidate.link(mut c: Candidate, sightings: Vec<Sighting>) {
+    let any_public = c.group.any { i => sightings[i].source.public }
+    let trackers: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in c.group { if sightings[i].source.public || !any_public { for t in sightings[i].row.trackers { let _ = trackers.insert(t.clone()) } } }
+    let shared: Vec<str> = trackers.to_vec_cloned()
+    if shared.len() > MAX_TRACKERS { shared.truncate(MAX_TRACKERS) }
+    c.release.magnet = match c.hash { .Some(h) => .Some(build_magnet(h, c.release.name, shared)), .None => .None }
+    c.private_trackers = !any_public && !shared.is_empty()
 }
 
 /// The release without what a private source may have put a key in.
@@ -267,14 +284,11 @@ fn combine(id: core.ReleaseId, sightings: Vec<Sighting>, group: Vec<u64>, terms:
     let flags: Vec<core.Flag> = []
     let link: Option<Link> = .None
     let info: Option<Link> = .None
-    let any_public = false
     let lawful = false
     let videos: Vec<VideoFile> = []
-    let relevance = terms.relevance(sightings[group[0]].row.name)
+    let relevance = Relevance { matched: 0, year: .Other }
     let v1: Option<[u8; 20]> = .None
     let v2: Option<[u8; 32]> = .None
-    for i in group { if sightings[i].source.public { any_public = true } }
-    let trackers: std.BTreeSet<str> = std.BTreeSet.new()
     let authorities: Vec<(u16, str)> = []
     for i in group {
         let s = sightings[i].source
@@ -283,13 +297,14 @@ fn combine(id: core.ReleaseId, sightings: Vec<Sighting>, group: Vec<u64>, terms:
         if o.downloads is .Some(n) { downloads = .Some(std.num.max<u64>(n, downloads ?? 0)) }
         for f in o.flags { core.add_flag(mut flags, f) }
         if is_cam(o.name, category) { core.add_flag(mut flags, .Cam) }
-        if is_adult(o.name) { core.add_flag(mut flags, .Adult) }
+        let flat = folded(o.name)
+        let words = tokens(flat)
+        if are_adult(words) { core.add_flag(mut flags, .Adult) }
         if o.torrent_url() is .Some(url) { link = least_link(link, Link { authority: s.authority, private: !s.public, url, source: s.name.clone() }) }
         if o.info_url is .Some(url) { info = least_link(info, Link { authority: s.authority, private: !s.public, url: url.clone(), source: "" }) }
         if s.lawful { lawful = true }
         if videos.is_empty() { videos = o.videos.clone() }
-        if s.public || !any_public { for t in o.trackers { let _ = trackers.insert(t.clone()) } }
-        let own = terms.relevance(o.name)
+        let own = terms.relevance_of(o.name, words)
         if own.cmp(relevance) is .Greater { relevance = own }
         if o.identity is .Hash { hash, .. } {
             if hash.v1() is .Some(h) { v1 = .Some(greater20(v1, h)) }
@@ -301,28 +316,26 @@ fn combine(id: core.ReleaseId, sightings: Vec<Sighting>, group: Vec<u64>, terms:
     }
     authorities.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { std.text.cmp(a.1, b.1) } })
     let listed_by: Vec<str> = [a.1.clone() for a in authorities]
-    let shared: Vec<str> = trackers.to_vec_cloned()
-    if shared.len() > MAX_TRACKERS { shared.truncate(MAX_TRACKERS) }
     let hash: Option<core.InfoHash> = match v1 {
         .Some(a) => match v2 { .Some(b) => .Some(.Hybrid { v1: a, v2: b }), .None => .Some(.V1(a)) },
         .None => match v2 { .Some(b) => .Some(.V2(b)), .None => .None },
     }
-    let magnet: Option<str> = match hash { .Some(h) => .Some(build_magnet(h, name, shared)), .None => .None }
     let quality = core.Quality.parse(name)
-    let extra = is_extra(name, terms)
+    let flat = folded(name)
+    let words = tokens(flat)
+    let extra = are_extra(words, terms)
     let resolution: Option<core.Resolution> = match quality.resolution {
         .Some(r) => if extra || is_too_small(size, r) { .None } else { .Some(r) },
         .None => .None,
     }
-    let extra_words = terms.extra_words(name)
+    let extra_words = terms.extra_words_of(name, words)
     let arches = core.Arch.named_in(name)
     let spoken = core.Spoken.named_in(name, terms.words)
     let private_url: Option<str> = match link { .Some(l) => if l.private { .Some(l.source.clone()) } else { .None }, .None => .None }
     let private_info = match info { .Some(l) => l.private, .None => false }
-    let private_trackers = !any_public && !shared.is_empty()
     let release = core.Release {
         id,
-        magnet,
+        magnet: .None,
         name,
         size,
         seeders: match peers { .Some(p) => .Some(p.seeders), .None => .None },
@@ -335,7 +348,7 @@ fn combine(id: core.ReleaseId, sightings: Vec<Sighting>, group: Vec<u64>, terms:
         info_url: match info { .Some(l) => .Some(l.url.clone()), .None => .None },
     }
     Candidate {
-        release, hash, private_url, private_trackers, private_info, relevance, extra_words, extra, downloads, lawful, quality,
+        release, group: group.clone(), hash, private_url, private_trackers: false, private_info, relevance, extra_words, extra, downloads, lawful, quality,
         resolution, arches, spoken, videos,
     }
 }

@@ -24,6 +24,8 @@ pub struct Progress { pub result: core.SearchResult, pub pending: Vec<str> }
 
 /// Whoever waits for a search. It is only called on the task that searches.
 pub service Watch {
+    /// Whether anyone is told of progress.
+    fn listens() -> bool { true }
     /// The profile to rank for now, where the query asked for `asked`. Called each time results change, so a
     /// profile that becomes known during the search applies.
     fn rank_for(asked: core.Profile) -> core.Profile;
@@ -33,6 +35,7 @@ pub service Watch {
 
 /// Nobody: ranks for the query's own profile.
 pub layer Watch.Nobody: Watch {
+    fn listens() -> bool { false }
     fn rank_for(asked: core.Profile) -> core.Profile { asked.clone() }
     fn progress(p: Progress) {}
 }
@@ -111,16 +114,20 @@ pub fn Search.search(s: Search, query: core.SearchQuery) -> core.SearchResult ne
     }
     let round = Round { query: query.clone(), terms: texts[0].clone(), pending: [x.meta.name.clone() for x in selected], texts: texts.len(), started }
     let finished: std.sync.Channel<Finished> = std.sync.Channel.new<Finished>(0)
+    let made: Option<Result<Assembled, core.Error>> = .None
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for i in 0..lookups.len() { if runs[i].is_none() { tasks.push(fork { s.look_up(finished, lookups[i], i, query, started, deadline) }) } }
         s.gather(finished, round, mut runs)
+        // The first query's words weigh relevance, since it names the title most fully. The lookups put their rows in the cache
+        // meanwhile.
+        let all = answered_runs(std.mem.replace<Vec<Option<Run>>>(mut runs, []))
+        made = .Some(try assemble(query, Watch.rank_for(query.profile), round.terms, all, milliseconds_since(started)))
         for t in move tasks { std.tasks.Task.join_ok(move t) }
     }
     std.sync.Channel.release(move finished)
     s.stores.save()
-    // The first query's words weigh relevance, since it names the title most fully.
-    let out = assemble(query, Watch.rank_for(query.profile), round.terms, answered_runs(runs), milliseconds_since(started))?
+    let out: Assembled = match move made { .Some(.Ok(out)) => out, .Some(.Err(e)) => fail e, .None => fail core.Error.internal("the search was given up") }
     s.cache.remember(s.saved_links(out.linked))
     out.result
 }
@@ -128,9 +135,9 @@ pub fn Search.search(s: Search, query: core.SearchQuery) -> core.SearchResult ne
 /// What stays the same while a search's answers come in.
 struct Round { query: core.SearchQuery, terms: Terms, pending: Vec<str>, texts: u64, started: u64 }
 
-fn answered_runs(runs: Vec<Option<Run>>) -> Vec<Run> {
+fn answered_runs(move runs: Vec<Option<Run>>) -> Vec<Run> {
     let out: Vec<Run> = []
-    for r in runs { if r is .Some(run) { out.push(run.clone()) } }
+    for r in move runs { match move r { .Some(run) => out.push(move run), .None => {} } }
     out
 }
 
@@ -140,10 +147,13 @@ fn Search.gather(s: Search, finished: std.sync.Channel<Finished>, round: Round, 
     for r in runs { if r.is_none() { left += 1 } }
     let news = left < runs.len()
     while left > 0 {
-        if news { s.tell(round, runs) }
+        if news && Watch.listens() { s.tell(round, runs) }
         let next: Option<Finished> = try finished.recv()
-        while next is .Some(f) {
-            runs[f.at] = .Some(f.run.clone())
+        loop {
+            match move next {
+                .Some(f) => { let Finished { at, run } = move f; runs[at] = .Some(run) },
+                .None => break,
+            }
             left -= 1
             next = match finished.try_recv() { .Ok(f) => .Some(f), .Err(_) => .None }
         }
@@ -152,7 +162,7 @@ fn Search.gather(s: Search, finished: std.sync.Channel<Finished>, round: Round, 
 }
 
 fn Search.tell(s: Search, round: Round, runs: Vec<Option<Run>>) needs { Watch, std.sys.Clock } {
-    let now = merged(round.query, Watch.rank_for(round.query.profile), round.terms, answered_runs(runs), milliseconds_since(round.started))
+    let now = merged(round.query, Watch.rank_for(round.query.profile), round.terms, answered_runs(runs.clone()), milliseconds_since(round.started))
     s.cache.remember(s.saved_links(now.linked))
     let pending: Vec<str> = []
     for i in 0..round.pending.len() {
@@ -166,12 +176,14 @@ fn Search.tell(s: Search, round: Round, runs: Vec<Option<Run>>) needs { Watch, s
 fn Search.look_up(s: Search, finished: std.sync.Channel<Finished>, l: Lookup, at: u64, query: core.SearchQuery, started: u64, deadline: u64) needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let c = Ctx { terms: l.terms.clone(), adult: query.adult, fresh: query.fresh, wanted: query.wanted.clone(), started, deadline, partial: std.sync.Atomic.new<bool>(false) }
     let rows: Result<Vec<Observation>, Failure> = try { s.ask_source(l.source, c)? }
-    let answer: Answer = match rows {
-        .Ok(rows) => match vet(c.terms, rows) { .Some(kept) => .Fresh(kept.clone()), .None => .Failed(.Irrelevant) },
+    let answer: Answer = match move rows {
+        .Ok(rows) => match move vet(c.terms, move rows) { .Some(kept) => .Fresh(move kept), .None => .Failed(.Irrelevant) },
         .Err(why) => .Failed(why.clone()),
     }
-    if answer is .Fresh(kept) { if !c.partial.load(.Relaxed) { s.cache.store(l.key, kept, std.sys.Clock.now()) } }
+    let rows: Option<Vec<Observation>> = if answer is .Fresh(kept) && !c.partial.load(.Relaxed) { .Some(kept.clone()) } else { .None }
+    let now = std.sys.Clock.now()
     let _ = finished.send(Finished { at, run: Run { source: l.source.meta.clone(), answer, elapsed_ms: milliseconds_since(started) } })
+    if rows is .Some(rows) { s.cache.store(l.key, rows, now) }
 }
 
 fn Search.saved_links(s: Search, linked: Vec<Linked>) -> Vec<Remembered> {

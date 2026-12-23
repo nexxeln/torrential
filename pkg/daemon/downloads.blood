@@ -36,6 +36,7 @@ pub fn Ctx.search_into(c: Ctx, query: core.SearchQuery, heard: std.sync.Shared<F
 
 pub fn Ctx.search(c: Ctx, query: core.SearchQuery) -> core.SearchResult needs { Working } fails { core.Error } {
     let heard: std.sync.Shared<Feed<search.Progress>> = std.sync.Shared.new(Feed.new<search.Progress>())
+    heard.with { h => h.over() }
     let found: Result<core.SearchResult, core.Error> = try c.search_into(query, heard)
     std.sync.Shared.release_with(move heard, { move h => h.close() })
     found?

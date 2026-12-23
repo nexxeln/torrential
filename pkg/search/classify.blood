@@ -44,7 +44,10 @@ const BEHIND_THE_SCENES: [str; 3] = ["behind", "the", "scenes"]
 /// not count, so Trailer Park Boys is no trailer.
 pub fn is_extra(name: str, terms: Terms) -> bool {
     let flat = folded(name)
-    let words = tokens(flat)
+    are_extra(tokens(flat), terms)
+}
+
+fn are_extra(words: Vec<view str>, terms: Terms) -> bool {
     for i in 0..words.len() {
         if core.text.has(EXTRAS, words[i]) && !core.text.has(terms.words, words[i]) { return true }
         if stands(words, i, MAKING_OF) && !holds_all(terms, MAKING_OF) { return true }
@@ -67,6 +70,10 @@ fn holds_all(terms: Terms, run: [str]) -> bool {
 
 pub fn is_adult(name: str) -> bool {
     let flat = folded(name)
-    for word in tokens(flat) { if core.text.has(ADULT, word) { return true } }
+    are_adult(tokens(flat))
+}
+
+fn are_adult(words: Vec<view str>) -> bool {
+    for word in words { if core.text.has(ADULT, word) { return true } }
     false
 }

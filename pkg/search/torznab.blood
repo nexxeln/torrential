@@ -48,18 +48,19 @@ pub fn link(saved: search.SavedLink, api_key: Option<str>) -> Option<str> {
 
 pub fn parse(body: [u8]) -> Vec<search.Observation> fails { search.Unread } {
     let out: Vec<search.Observation> = []
-    for item in search.rss.items(body)? { if observation(item) is .Some(o) { out.push(o) } }
+    let known = search.Trackers.new()
+    for item in search.rss.items(body)? { if observation(item, mut known) is .Some(o) { out.push(o) } }
     out
 }
 
-fn observation(item: search.rss.Item) -> Option<search.Observation> {
+fn observation(item: search.rss.Item, mut known: search.Trackers) -> Option<search.Observation> {
     let links: Vec<str> = []
     if item.enclosure is .Some(url) { links.push(url.clone()) }
     if item.get("link") is .Some(url) { links.push(url) }
-    let magnet: Option<search.Magnet> = match item.attr("magneturl") { .Some(m) => search.parse_magnet(m), .None => .None }
+    let magnet: Option<search.Magnet> = match item.attr("magneturl") { .Some(m) => known.magnet(m), .None => .None }
     let torrent_url: Option<str> = .None
     for link in links {
-        if magnet.is_none() { magnet = search.parse_magnet(link) }
+        if magnet.is_none() { magnet = known.magnet(link) }
         if torrent_url.is_none() { torrent_url = search.web_url(link) }
     }
     let named: Option<core.InfoHash> = match item.attr("infohash") { .Some(h) => search.infohash(h), .None => .None }
