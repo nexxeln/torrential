@@ -556,3 +556,153 @@ test "the schema is the one 0.8.1 prints" {
     let text = cli.output.json_document(cli.schema.document(cli.args.program(), "0.1.0"), .None)
     provide { std.sys.SystemFs } { assert against("schema_document", pretty(text)?)? == "" }
 }
+
+test "the state of the engine: running, stopped, and on another machine" {
+    provide { std.sys.SystemFs } {
+        let running = EngineReport {
+            engine: "running", pid: .Some(4242), version: .Some("0.1.0"), address: .Some("http://127.0.0.1:47919"),
+            log: .Some("/Users/ada/.local/state/torrential/engine.log"), downloads: .Some(2), this_version: "0.1.0",
+        }
+        let service: Option<str> = .Some("/opt/old/torrential")
+        let out = ""
+        for r in [
+            running,
+            EngineReport { engine: "stopped", pid: .None, version: .None, address: .None, downloads: .None, ..running.clone() },
+            EngineReport { version: .Some("0.0.9"), notice: why_other(.Some("0.0.9"), service, "0.1.0"), service_binary: service, ..running.clone() },
+            EngineReport { address: .Some("http://nas.local:47919"), device: .Some("3f9a0c2e"), log: .None, ..running.clone() },
+        ] { out.push(both(engine_doc(r), cli.output.typed("daemon", r))?) }
+        assert against("daemon_status_running_stopped_and_on_another_machine", out)? == ""
+    }
+}
+
+/// An error of each kind, from the code that makes it where one place does.
+fn sample(code: core.ErrorCode) -> core.Error {
+    match (try sampled(code)) { .Ok(e) => e, .Err(e) => e }
+}
+
+fn sampled(code: core.ErrorCode) -> core.Error fails { core.Error } {
+    let night = daemon.admission.Plan {
+        wanted: [true], selected_size: 70 * GIB, allocated_size: 0, destination: "/Users/ada/Movies/night", links: [],
+        conflicts: ["/Users/ada/Movies/night/Night.mp4"], space: daemon.Space { device: 1, total: 100 * GIB, free: 3 * GIB },
+    }
+    let (message, hint): (str, str) = match code {
+        .Usage => return match (try cli.args.parse(cli.args.program(), ["wait", "9b5212", "--timeout", "soon"], cli.args.Look { width: 100, color: false })) {
+            .Err(.Wrong(why)) => cli.usage_error(why, ["wait"]),
+            _ => core.Error.internal("the arguments were read"),
+        },
+        .ConfirmationRequired => ("deleting files needs confirmation", "add --yes to confirm"),
+        .InvalidRef => { let _ = core.Target.parse("9b5", "/", { _ => false })?; ("", "") }
+        // The test engine of this port says "it is not JSON", so the words of 0.8.1's are here.
+        .InvalidTorrent => return core.Error.new(code, "not a torrent file: expected value at line 1 column 1"),
+        .NotFound => { let _ = daemon.resolve.prefix(core.HexPrefix.parse("9b52")?, [], [], .Downloads, "pause")?; ("", "") }
+        .AmbiguousRef => {
+            let named: Vec<core.Release> = [torrent("e3a1f0", "ubuntu-24.04.5-desktop-amd64.iso"), torrent("e3a1c4", "Ubuntu 24.04.5 LTS Desktop (repack)")]
+            let _ = daemon.resolve.prefix(core.HexPrefix.parse("e3a1")?, [], named, .DownloadsAndResults, "get")?
+            ("", "")
+        }
+        .JobConflict => return core.Error.new(code, "d40a19 has no file list yet, so there is nothing to verify")
+            .hinted("torrential wait d40a19 --until metadata").then("torrential wait d40a19 --until metadata"),
+        .PathConflict => { daemon.admission.check_conflicts(night)?; ("", "") }
+        .ProvidersUnavailable => return core.Error.new(code, "all sources failed (knaben, apibay)")
+            .detailed(core.Details { sources: .Some([report("knaben", .Http { status: 502 }), report("apibay", .Timeout)]) })
+            .hinted("check the network connection, or retry with a longer --timeout"),
+        .MetadataTimeout => ("no peer sent the file list for 9b5212 in time", "try again later, or run torrential get 9b5212 to keep trying in the background"),
+        .NetworkUnavailable => ("no network route to any DHT node", "check the network connection, then run the command again"),
+        .FetchFailed => ("could not fetch https://archive.org/download/x/x_archive.torrent: HTTP 404", "try the magnet link instead"),
+        .SandboxNetworkBlocked => return sandbox_error(.Network { signal: "CODEX_SANDBOX_NETWORK_DISABLED=1" }, daemon.Env.of([("CODEX_THREAD_ID", "t-1")])),
+        .SandboxWriteBlocked => ("cannot write /Users/ada/Library/LaunchAgents/dev.torrential.engine.plist: operation not permitted", "run torrential engine install from a terminal outside any sandbox"),
+        .DaemonUnavailable => return lost_here(.Late, "/Users/ada/.local/state/torrential/engine.log"),
+        .DaemonVersion => return core.Error.new(code, "the engine uses protocol version 2, but this client uses 1")
+            .detailed(core.Details { versions: .Some(core.Versions { client: "0.1.0", daemon: "0.2.0" }) })
+            .hinted("run torrential engine stop, then run the command again").then("torrential engine stop"),
+        .StateCorrupt => ("the state database /Users/ada/.local/state/torrential/state.db is damaged: file is not a database", "the state is never reset automatically; move /Users/ada/.local/state/torrential/state.db aside to start fresh, or restore a backup"),
+        .DiskFull => { daemon.admission.check_disk(night.space, 70 * GIB, 0)?; ("", "") }
+        .TooLarge => { daemon.admission.check_size(night.selected_size, daemon.admission.Cap.of(.None, .None), .None)?; ("", "") }
+        .NoSelection => {
+            let film = daemon.fake.TorrentFile { info_hash: .V1([0x6b; 20]), name: "night", files: [daemon.fake.File { path: "Night.mp4", size: 70 * GIB }] }
+            let _ = daemon.layout.wanted(film.metainfo()?, .Patterns(["*.mkv"]))?
+            ("", "")
+        }
+        .StorageError => ("the disk containing /Users/ada/.local/state/torrential/state.db is full", "free some space on that disk"),
+        .VerificationFailed => return core.Error.new(code, "3 damaged pieces in the selected files")
+            .hinted("run torrential verify 6bc1af --repair to download them again").then("torrential verify 6bc1af --repair"),
+        .NoSource => return core.Error.new(code, "no peer or web seed has had the remaining 2 pieces (488.8 KiB) for 20m")
+            .hinted("run torrential resume 770e77 to try again; the 33.0 MiB already verified is kept").then("torrential resume 770e77"),
+        .Interrupted => ("interrupted", "run the command again"),
+        .NotPaired => return daemon.devices.Refused.WrongCode.error(),
+        .LocalOnly => ("only the computer running torrential can add or remove devices", "open torrential on that computer to do it"),
+        .Internal => return core.Error.internal("the engine thread stopped"),
+    }
+    core.Error.new(code, message).hinted(hint)
+}
+
+test "every class of error" {
+    let codes: Vec<core.ErrorCode> = [
+        .Usage, .ConfirmationRequired, .InvalidRef, .InvalidTorrent, .NotFound, .AmbiguousRef, .JobConflict, .PathConflict, .ProvidersUnavailable, .MetadataTimeout,
+        .NetworkUnavailable, .FetchFailed, .SandboxNetworkBlocked, .SandboxWriteBlocked, .DaemonUnavailable, .DaemonVersion, .StateCorrupt, .DiskFull, .TooLarge,
+        .NoSelection, .StorageError, .VerificationFailed, .NoSource, .Interrupted, .NotPaired, .LocalOnly, .Internal,
+    ]
+    let out = ""
+    for code in codes {
+        let error = sample(code)
+        assert error.code == code
+        let exit = daemon.exit.code(code)
+        assert exit != daemon.exit.PENDING
+        let (plain, json) = (cli.output.error(.Plain, error), cli.output.error(.Json, error))
+        assert plain.stdout == "" && json.stderr == ""
+        out.push("=== ${code.word()}, exit $exit\n${plain.stderr}--- json\n${pretty(json.stdout)?}\n")
+    }
+    provide { std.sys.SystemFs } { assert against("every_error_class", out)? == "" }
+}
+
+test "plans with the mean rate of the last 20 seconds" {
+    let rates = Rates {}
+    let means = [rates.mean(s.0 * SECOND, s.1) for s in [(0u64, 900_000u64), (5, 300_000), (10, 600_000), (25, 1_200_000), (50, 0)]]
+    assert means == [900_000, 600_000, 600_000, 700_000, 0]
+}
+
+test "holds playback until it cannot catch the download" {
+    let size: u64 = 5_000_000_000
+    let runtime = Runtime.Known(90 * 60 * SECOND)
+    assert hold(.Reading, size, 0, 0) == .Some(.Stalled)
+    assert hold(.Reading, size, 0, 3_000_000) == .Some(.Reading)
+    assert hold(runtime, size, 0, 695_000) == .Some(.Countdown(2594 * SECOND))
+    assert hold(runtime, size, 0, 50_000_000) == .Some(.Buffering(SECOND))
+    assert hold(runtime, size, 10_000_000, 50_000_000) is .None
+    assert hold(runtime, size, 4_000_000_000, 0) == .Some(.Stalled)
+    assert hold(.Unknown, size, 0, 0) is .None
+    assert hold(.Reading, size, size, 0) is .None
+}
+
+test "the command to run again names each preference, or what clears it" {
+    let laptop = core.Preferences { screen: .Some(.Laptop), max_size: .Some(2_000_000_000), playback: .Some(.H264), language: core.Language.of("Hindi") }
+    assert setup_command(laptop, .Auto) == "torrential setup --screen laptop --max-size 2GB --playback h264 --language hi --updates auto"
+    assert setup_command(core.Preferences {}, .Notify) == "torrential setup --screen auto --max-size none --playback auto --language auto --updates notify"
+}
+
+fn video_or_why(text: str, episode: Option<str>) -> str {
+    match (try read_video(text, episode)) { .Ok(v) => v.text(), .Err(e) => "${e.code.word()}: ${e.message}" }
+}
+
+test "a video is a title ID with an episode written any way a person types it" {
+    assert video_or_why("tt0063350", .None) == "tt0063350"
+    assert video_or_why(" tt0903747:3:5 ", .None) == "tt0903747:3:5"
+    for e in ["s03e05", "S3E5", "3x05"] { assert video_or_why("tt0903747", .Some(e.clone())) == "tt0903747:3:5" }
+    assert video_or_why("tt0903747", .Some("s03")) == "invalid_ref: \"s03\" is not an episode"
+    assert video_or_why("tt0903747", .Some("sxe")) == "invalid_ref: \"sxe\" is not an episode"
+    assert video_or_why("tt0903747:3:5", .Some("s01e01")) == "usage: tt0903747:3:5 names an episode already, so s01e01 is one too many"
+    assert video_or_why("tt12", .None) == "invalid_ref: \"tt12\" is not a title ID"
+}
+
+fn named_or_why(text: str) -> str {
+    match (try named_video(core.text.split(text, " "))) { .Ok(.Some(v)) => v.text(), .Ok(.None) => "none", .Err(e) => e.message.clone() }
+}
+
+test "only words that start with a title ID name a title" {
+    assert named_or_why("tt0903747 s01e02") == "tt0903747:1:2"
+    assert named_or_why("tt0063350") == "tt0063350"
+    assert named_or_why("night of the living dead") == "none"
+    assert named_or_why("6bc1af") == "none"
+    assert named_or_why("tt0903747 s01e02 again") == "tt0903747 takes one episode, not s01e02 again"
+}
+
