@@ -140,7 +140,8 @@ fn Site.go_on(s: Site, mut v: Visit) needs { std.sys.Net, std.sys.Clock } {
             let length: u64 = 0
             for line in core.text.split(core.text.ascii_lower(head), "\r\n") { if core.text.after(line, "content-length: ") is .Some(n) { length = core.text.parse_u64(n) ?? 0 } }
             if body.len() >= length {
-                v.rx.clear()
+                // What follows is the next request, for a web seed sends several before the first answer.
+                v.rx.consume(head.len() + 4 + length)
                 s.answer(mut v, head, body)
             }
         }
