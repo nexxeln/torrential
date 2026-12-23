@@ -1,0 +1,255 @@
+/// Following what a TV plays.
+namespace daemon.cast
+
+/// Asks the TV where it is every second, keeps the position in the watch history, and carries out what the remote
+/// control asks, until the cast ends. A TV whose track no longer holds the grant's `token` plays something else now.
+fn Casts.follow(c: Casts, run: Run, found: Found, mut before: Option<Before>, token: str, known: Option<f64>) -> Left
+    needs { Engine, Lan, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { core.Error } {
+    let looking: Option<u64> = .None
+    let left: Result<Left, core.Error> = try c.follow_with(run, found, mut before, token, known, mut looking)
+    if looking is .Some(look) { c.give_up(look) }
+    left?
+}
+
+fn Casts.follow_with(c: Casts, run: Run, found: Found, mut before: Option<Before>, token: str, known: Option<f64>, mut looking: Option<u64>) -> Left
+    needs { Engine, Lan, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { core.Error } {
+    let n = run.number
+    let name = run.tv.tv.name.clone()
+    let contact = Contact.new(std.sys.Clock.now())
+    let saved = std.sys.Clock.now()
+    let resume: Option<Resume> = match found.start_at { .Some(at) => .Some(Resume.new(at)), .None => .None }
+    // When the TV first played a source it was switched to, and since when it says it stopped.
+    let switched: Option<u64> = .None
+    let stopped: Option<u64> = .None
+    let polls: u64 = 0
+    let due = std.sys.Clock.now()
+    loop {
+        let rung = c.bell.count()
+        if std.tasks.scope_cancelled() { return .Over }
+        if c.message(n) is .Some(message) {
+            match message.1 {
+                .Leave => {
+                    c.save(run, found)
+                    return .Over
+                }
+                .Switch { source } => if c.switched(run, found, before.is_some(), message.0, source, mut looking) { return .Back }
+                .Act { action } => {
+                    let done = c.act(run, action)
+                    if done is .Ok(_) {
+                        if action is .Seek { .. } { resume = .None }
+                        if action is .Resume { keep(run, found) }
+                        if action is .Pause { c.save(run, found) }
+                    }
+                    if action is .Stop {
+                        c.save(run, found)
+                        leave(n, found.video)
+                        c.change(n, { mut cast => cast.state = .Ended { error: .None } })
+                    }
+                    c.reply(message.0, match done { .Ok(_) => c.shown(n), .Err(e) => .Err(e.clone()) })
+                    if action is .Stop { return .Over }
+                }
+            }
+            continue
+        }
+        if looking is .Some(look) {
+            if c.looked(look) is .Some(result) {
+                looking = .None
+                match result {
+                    .Err(error) => c.change(n, { mut cast =>
+                        cast.switching = .None
+                        cast.switch_error = .Some(error.clone())
+                    })
+                    .Ok(next) => {
+                        if next.id == found.id && next.file == found.file {
+                            c.change(n, { mut cast => cast.switching = .None })
+                        } else {
+                            c.save(run, found)
+                            // The TV plays this source, so it is the one to go back to.
+                            if contact.played { let_go(mut before, .Some(next.id)) }
+                            return .For { found: next.clone() }
+                        }
+                    }
+                }
+                continue
+            }
+        }
+        let woke = std.sys.Clock.now()
+        if woke < due {
+            let _ = c.bell.wait(rung, .Some(due - woke))
+            continue
+        }
+        // As a clock that a slow answer held up: the next poll comes a second after the late one.
+        due = if woke - due > 5_000_000 { woke + POLL } else { due + POLL }
+
+        polls += 1
+        let polled: Result<Polled, daemon.cast.upnp.Failed> = try run.poll(polls % VOLUME_EVERY == 1)
+        let now = std.sys.Clock.now()
+        contact.heard(now, polled)
+        if polled is .Ok(polled) {
+            if polled.transport is .Some(transport) {
+                let elsewhere = match polled.uri { .Some(uri) => !uri.is_empty() && !uri.contains(token), .None => false }
+                if (transport is .Playing || transport is .Paused) && !elsewhere {
+                    contact.played = true
+                    stopped = .None
+                    if before.is_some() && looking.is_none() { c.change(n, { mut cast => cast.switching = .None }) }
+                    let since = switched ?? now
+                    switched = .Some(since)
+                    if now.saturating_sub(since) >= SWITCHED_AFTER { let_go(mut before, .None) }
+                    let paused = transport is .Paused
+                    if !paused && c.is_paused(n) { keep(run, found) }
+                    if resume is .Some(r) { if r.over(polled.position, now) { resume = .None } }
+                    let position: Option<f64> = match resume { .Some(r) => .Some(r.at), .None => polled.position }
+                    c.change(n, { mut cast =>
+                        cast.state = if paused { .Paused } else { .Playing }
+                        if position.is_some() { cast.position = position }
+                        cast.duration = if polled.duration.is_some() { polled.duration } else { known }
+                        if polled.volume.is_some() { cast.volume = polled.volume }
+                    })
+                    if !paused { if resume is .Some(r) { resume = run.resumed(r) } }
+                } else if contact.played && elsewhere {
+                    c.save(run, found)
+                    return .Over
+                } else if transport is .Stopped {
+                    if before.is_none() {
+                        if contact.played {
+                            c.save(run, found)
+                            return .Over
+                        }
+                    } else {
+                        if !contact.played { stopped = .Some(stopped ?? now) }
+                        if contact.played || now.saturating_sub(stopped ?? now) >= SWITCH_STOPPED_FOR { fail unplayed(name) }
+                    }
+                }
+            }
+        }
+        if before.is_some() && !contact.played && now.saturating_sub(contact.started) >= SWITCH_WITHIN { fail unplayed(name) }
+        if contact.lost(now, name) is .Some(error) {
+            c.save(run, found)
+            fail error
+        }
+        if std.sys.Clock.now().saturating_sub(saved) >= core.SAVE_EVERY * SECOND {
+            c.save(run, found)
+            saved = std.sys.Clock.now()
+        }
+    }
+}
+
+/// Lets the source before go, now that the TV plays another. Its download may leave too, unless it is `next`, which
+/// plays now.
+fn let_go(mut before: Option<Before>, next: Option<core.TorrentId>) needs { Engine } {
+    if std.mem.replace<Option<Before>>(mut before, .None) is .Some(left) {
+        if next != Option.Some(left.found.id) { Engine.let_go(left.found.id) }
+        Engine.release(left.stream)
+    }
+}
+
+/// Starts to look for another source, or gives up looking. True when the source before goes back on, since the switch
+/// to this one was given up.
+fn Casts.switched(c: Casts, run: Run, found: Found, before: bool, question: u64, source: Option<core.ReleaseId>, mut looking: Option<u64>) -> bool {
+    if source.is_none() && looking.is_none() && before {
+        c.change(run.number, { mut cast => cast.switching = .None })
+        c.reply(question, c.shown(run.number))
+        return true
+    }
+    if source.is_some() && found.video.is_none() {
+        c.reply(question, .Err(core.Error.new(.Usage, "${found.name} is not a film or an episode")))
+        return false
+    }
+    if looking is .Some(look) { c.give_up(look) }
+    looking = .None
+    if source is .Some(source) { if found.video is .Some(video) { looking = .Some(c.look_for(run.number, .Source { video: video.clone(), source })) } }
+    c.change(run.number, { mut cast =>
+        cast.switching = source
+        cast.switch_error = .None
+    })
+    c.reply(question, c.shown(run.number))
+    false
+}
+
+/// The cast as it is now, for an answer.
+fn Casts.shown(c: Casts, number: u64) -> Result<core.Cast, core.Error> { match c.view(number) { .Some(cast) => .Ok(cast), .None => .Err(nothing_plays()) } }
+
+fn Casts.is_paused(c: Casts, number: u64) -> bool { match c.view(number) { .Some(cast) => cast.state is .Paused, .None => false } }
+
+/// Sends the seek that resumes the video, and returns what is left of resuming it.
+fn Run.resumed(r: Run, resume: Resume) -> Option<Resume> needs { Lan, std.sys.Clock } {
+    let tries: u32 = match resume.seek { .Due { tries } => tries, .Taken { .. } => return .Some(resume) }
+    match (try r.seek(resume.at)) {
+        .Ok(_) => .Some(Resume { at: resume.at, seek: .Taken { at: std.sys.Clock.now() } }),
+        .Err(_) => if tries > 1 { .Some(Resume { at: resume.at, seek: .Due { tries: tries - 1 } }) } else { .None },
+    }
+}
+
+/// The TV resumed the video, so it keeps the place from now on.
+fn keep(run: Run, found: Found) needs { Engine } { if found.video is .Some(video) { Engine.keep(run.number, video) } }
+
+/// Carries out what the remote control asks.
+fn Casts.act(c: Casts, run: Run, action: core.CastAction) -> Result<(), core.Error> needs { Lan, std.sys.Clock, std.sys.Stdio } {
+    try {
+        match action {
+            .Pause => {
+                run.did("Pause", [])?
+                c.change(run.number, { mut cast => cast.state = .Paused })
+            }
+            .Resume => {
+                run.did("Play", [("Speed", "1")])?
+                c.change(run.number, { mut cast => cast.state = .Playing })
+            }
+            .Seek { position } => {
+                let duration: Option<f64> = match c.view(run.number) { .Some(cast) => cast.duration, .None => .None }
+                let past = match duration { .Some(d) => position > d, .None => false }
+                if !std.f64.is_finite(position) || position < 0.0 || past { fail core.Error.new(.Usage, "${decimal(position)} is not a time in this video") }
+                run.seek(position)?
+                c.change(run.number, { mut cast => cast.position = .Some(position) })
+            }
+            .Stop => {
+                // A TV that has gone has stopped too.
+                match (try run.transport("Stop", [])) {
+                    .Err(.Refused { error, .. }) => daemon.log.say("${run.tv.tv.name} refused to stop: ${error.line()}")
+                    _ => {}
+                }
+            }
+            .Volume { level } => {
+                let rendering = run.tv.rendering.clone() ?? fail core.Error.new(.Usage, "torrential cannot set the volume of ${run.tv.tv.name}")
+                let level = std.num.min<u8>(level, 100)
+                let args = [daemon.cast.upnp.arg("InstanceID", "0"), daemon.cast.upnp.arg("Channel", "Master"), daemon.cast.upnp.arg("DesiredVolume", "$level")]
+                match (try run.call(rendering, "SetVolume", args)) { .Ok(_) => {}, .Err(e) => fail e.error() }
+                c.change(run.number, { mut cast => cast.volume = .Some(level) })
+            }
+        }
+    }
+}
+
+/// Keeps where the TV is in the watch history, unless another screen started or resumed the video since.
+fn Casts.save(c: Casts, run: Run, found: Found) needs { Engine, std.sys.Clock, std.sys.Stdio } {
+    let cast = c.view(run.number) ?? return
+    let video = found.video.clone() ?? return
+    let position = cast.position ?? return
+    let duration = cast.duration ?? return
+    let watched = core.Watched { video, position: if position < duration { position } else { duration }, duration: .Some(duration), release: found.release, at: daemon.log.now() }
+    match (try Engine.save(run.number, watched)) { .Ok(_) => {}, .Err(e) => daemon.log.say("cannot keep where ${found.name} stopped: ${e.line()}") }
+}
+
+/// Why a source the person switched to gives way to the one before.
+fn unplayed(tv: str) -> core.Error { core.Error.new(.FetchFailed, "$tv took the new source but did not play it").hinted("choose another source") }
+
+/// `x` as Rust writes it: the fewest digits that read back as `x`, never with an exponent.
+fn decimal(x: f64) -> str {
+    let text = "$x"
+    let (digits, exponent): (str, u32) = match core.text.split_once(core.text.ascii_lower(text), "e") { .Some(p) => (p.0, core.text.parse_u32(p.1.replace("-", "").replace("+", "")) ?? 0), .None => (text.clone(), 0) }
+    let sign = if digits.starts_with("-") { "-" } else { "" }
+    let (whole, fraction) = core.text.split_once(digits.replace("-", ""), ".") ?? (digits.replace("-", ""), "")
+    let point = whole.len()
+    let all = "$whole$fraction"
+    if text.contains("e-") || text.contains("E-") {
+        all = "${"0".repeat(exponent.to_u64())}$all"
+    } else {
+        point += exponent.to_u64()
+        if all.len() < point { all = "$all${"0".repeat(point - all.len())}" }
+    }
+    let end = all.len()
+    while end > point && std.text.byte(all, end - 1) == '0' { end -= 1 }
+    let start: u64 = 0
+    while start + 1 < point && std.text.byte(all, start) == '0' { start += 1 }
+    if end > point { "$sign${all[start..point]}.${all[point..end]}" } else { "$sign${all[start..point]}" }
+}

@@ -1,0 +1,135 @@
+/// What a cast makes of what its TV says, and of how long it says nothing. Times are nanoseconds, as
+/// `std.sys.Clock.now` counts.
+namespace daemon.cast
+
+const SECOND: u64 = 1_000_000_000
+/// How long a TV may take to start playing once it has the URL. The first bytes are in by then.
+const START_WITHIN: u64 = 90 * SECOND
+/// A TV that answers nothing for this long has gone.
+const LOST_AFTER: u64 = 15 * SECOND
+/// A TV that answers but does not say what it does for this long has stopped playing the cast.
+const FAILING_FOR: u64 = 60 * SECOND
+/// Tries at the seek that resumes a video, since some TVs refuse one while they start.
+const RESUME_TRIES: u32 = 3
+/// How long a TV that took the seek that resumes a video may take to get there. Until then the cast shows where it
+/// resumes.
+const RESUME_WITHIN: u64 = 30 * SECOND
+
+/// Where a cast resumes the video, which it shows until the TV gets there, so the bar does not show the top of the
+/// video while the TV starts there and seeks.
+@derive(Copy, Eq, Show)
+struct Resume {
+    /// Seconds.
+    at: f64
+    seek: Seek
+}
+
+@derive(Copy, Eq, Show)
+enum Seek {
+    /// To send, with this many tries left.
+    Due { tries: u32 }
+    /// The TV took it at this time.
+    Taken { at: u64 }
+}
+
+fn Resume.new(at: f64) -> Resume { Resume { at, seek: .Due { tries: RESUME_TRIES } } }
+
+/// Whether the TV, at `position` at `now`, is done resuming: it took the seek and got there, or it took it
+/// `RESUME_WITHIN` ago and is still not there. Before the seek, a TV that is there already says where it was in the
+/// source it played before.
+fn Resume.over(r: Resume, position: Option<f64>, now: u64) -> bool {
+    match r.seek {
+        .Due { .. } => false,
+        .Taken { at } => {
+            let there = match position { .Some(position) => position >= r.at, .None => false }
+            there || now.saturating_sub(at) >= RESUME_WITHIN
+        }
+    }
+}
+
+/// When a cast last heard from its TV, which says when it gives up on the TV.
+@derive(Copy, Eq, Show)
+struct Contact {
+    started: u64
+    /// The last answer of any kind, a fault too.
+    answered: u64
+    /// The last poll that said what the TV does.
+    said: u64
+    /// Whether the TV has played the cast.
+    played: bool = false
+}
+
+fn Contact.new(now: u64) -> Contact { Contact { started: now, answered: now, said: now } }
+
+/// Takes in one poll at `now`. A fault or an answer without a transport state is an answer, but it does not say what
+/// the TV does.
+fn Contact.heard(mut c: Contact, now: u64, polled: Result<Polled, daemon.cast.upnp.Failed>) {
+    match polled {
+        .Ok(p) => {
+            c.answered = now
+            if p.transport is .Some(_) { c.said = now }
+        }
+        .Err(.Refused { .. }) => c.answered = now
+        .Err(.Gone { .. }) => {}
+    }
+}
+
+/// Why the cast ends at `now`, if it does: the TV `tv` names has stopped answering, has failed every poll for a
+/// minute, or never started playing.
+fn Contact.lost(c: Contact, now: u64, tv: str) -> Option<core.Error> {
+    if now.saturating_sub(c.answered) >= LOST_AFTER {
+        return .Some(core.Error.new(.NetworkUnavailable, "$tv stopped answering").hinted("check that the TV is on, then press Play on TV again"))
+    }
+    if now.saturating_sub(c.said) >= FAILING_FOR {
+        return .Some(core.Error.new(.FetchFailed, "$tv stopped saying what it plays").hinted("check what the TV shows, then press Play on TV again"))
+    }
+    if !c.played && now.saturating_sub(c.started) >= START_WITHIN {
+        return .Some(core.Error.new(.FetchFailed, "$tv took the video but did not start playing it")
+            .hinted("check what the TV shows, and play it here if the TV says it cannot play the file"))
+    }
+    .None
+}
+
+/// What a TV's AVTransport says it is doing.
+@derive(Copy, Eq, Show)
+enum Transport {
+    Playing
+    Paused
+    /// Stopped, or holding nothing to play.
+    Stopped
+    /// Loading, seeking, or a state torrential has no use for.
+    Busy
+}
+
+/// The state a TV says, or None for a state that UPnP AV does not name, or none at all.
+fn Transport.of(state: str) -> Option<Transport> {
+    match state {
+        "PLAYING" => .Some(.Playing),
+        "PAUSED_PLAYBACK" => .Some(.Paused),
+        "STOPPED" | "NO_MEDIA_PRESENT" => .Some(.Stopped),
+        "TRANSITIONING" | "PAUSED_RECORDING" | "RECORDING" => .Some(.Busy),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+struct Polled {
+    /// None when its answer said no state, which says nothing of what it does.
+    transport: Option<Transport>
+    position: Option<f64>
+    duration: Option<f64>
+    uri: Option<str>
+    volume: Option<u8>
+}
+
+/// Reads the answers to GetTransportInfo and GetPositionInfo.
+fn Polled.read(transport: str, position: str, volume: Option<u8>) -> Polled {
+    let duration = seconds_in(position, "TrackDuration")
+    if duration is .Some(d) { if !(d > 0.0) { duration = .None } }
+    Polled {
+        transport: Transport.of(daemon.cast.xml.text(transport, "CurrentTransportState") ?? ""),
+        position: seconds_in(position, "RelTime"), duration, uri: daemon.cast.xml.text(position, "TrackURI"), volume,
+    }
+}
+
+fn seconds_in(answer: str, tag: str) -> Option<f64> { daemon.cast.upnp.seconds(daemon.cast.xml.text(answer, tag)?) }

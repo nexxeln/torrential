@@ -11,7 +11,12 @@ pub struct Ask {
 }
 
 @derive(Eq, Show)
-pub struct Answer { pub status: u16, pub body: Vec<u8> }
+pub struct Answer {
+    pub status: u16
+    pub body: Vec<u8>
+    /// The Content-Length it came with, unless it came packed.
+    pub length: Option<u64> = .None
+}
 
 /// The most of a description or an answer torrential reads. A TV's run to a few kilobytes.
 pub const READ_AT_MOST: u64 = 262_144
@@ -40,7 +45,9 @@ pub layer Lan.Live(client: fetch.Client): Lan
             body: std.bytes.of_str(ask.body ?? ""), redirects: .Stop,
         }
         let reply = client.fetch(request, fetch.Limits { until: ask.until, connect: CONNECT_WITHIN, cap: READ_AT_MOST })?
-        Answer { status: reply.status, body: reply.body.clone() }
+        let packed = fetch.header(reply.headers, "content-encoding").is_some()
+        let length: Option<u64> = if packed { .None } else { core.text.parse_u64(fetch.header(reply.headers, "content-length") ?? "") }
+        Answer { status: reply.status, body: reply.body.clone(), length }
     }
     fn search(find: daemon.cast.ssdp.Find) -> Vec<daemon.cast.ssdp.Heard> { daemon.cast.ssdp.search(find, daemon.names.Names.read().lan) ?? [] }
     fn facing(ip: std.sys.Ipv4Addr) -> std.sys.Ipv4Addr fails { std.sys.IoError } { host.facing(std.sys.SocketAddr.v4(ip, daemon.cast.ssdp.PORT))? }
