@@ -111,15 +111,15 @@ for figure, title in (("memory MB", "Memory"), ("changed MB", "Memory it changed
 
 class Seeds:
     """`count` peers in up to five processes. Each answers over TCP, over uTP or over both, or with `mixed` every other one over
-    uTP alone and the rest over TCP alone."""
+    uTP alone and the rest over TCP alone. Each sends `limit` bytes of a torrent a second, or with 0 as fast as it can."""
 
-    def __init__(self, torrents, way, count, processes=5):
+    def __init__(self, torrents, way, count, limit=0, processes=5):
         self.ports = [SEEDERS + i for i in range(count)]
         self.processes = []
         for k in range(min(processes, count)):
             ports = ",".join(str(p) for p in self.ports[k::processes])
             its_way = ("utp", "tcp")[k % 2] if way == "mixed" else way
-            self.processes.append(subprocess.Popen([sys.executable, HERE / "seeder.py", "seed", DATA, its_way, ports, *torrents], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+            self.processes.append(subprocess.Popen([sys.executable, HERE / "seeder.py", "seed", DATA, its_way, str(limit), ports, *torrents], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
         for p in self.processes:
             assert p.stdout.readline() == "ready\n"
 
@@ -130,11 +130,6 @@ class Seeds:
         for p in self.processes:
             p.kill()
             p.wait()
-
-    def limit(self, each):
-        for p in self.processes:
-            print("limit", each, file=p.stdin, flush=True)
-            p.stdout.readline()
 
     def peers(self, count):
         return ",".join(f"127.0.0.1:{p}" for p in self.ports[:count])
@@ -381,8 +376,7 @@ def play(bench, way):
             body.close()
             return r
 
-    with Seeds([torrent], way, 5) as seeds:
-        seeds.limit(5_000_000)
+    with Seeds([torrent], way, 5, 5_000_000) as seeds:
         bench.turns(f"play-{way}", once)
 
 
@@ -421,8 +415,7 @@ def watch(bench):
 
     size = 2 * GIB
     [torrent] = make([FILM], size, 2 * MIB)
-    with Seeds([torrent], "mixed", 5) as seeds:
-        seeds.limit(8_000_000 // 5)
+    with Seeds([torrent], "mixed", 5, 8_000_000 // 5) as seeds:
         bench.turns("watch", once)
 
 
@@ -480,8 +473,7 @@ def slow(bench, count):
             return {"MB/s": (verified(e.jobs()[0]) - had) / 1e6 / took, "cpu %": (e.cpu() - c) / took * 100, **e.memory()}
 
     [torrent] = make([FILM], GIB, 2 * MIB)
-    with Seeds([torrent], "mixed", count) as seeds:
-        seeds.limit(5_000_000 // count)
+    with Seeds([torrent], "mixed", count, 5_000_000 // count) as seeds:
         bench.turns(f"slow-{count}", once)
 
 
