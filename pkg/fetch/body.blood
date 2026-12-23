@@ -1,0 +1,202 @@
+/// The body of an answer: taking off its framing (RFC 9112 §6 and §7) and its compression.
+namespace fetch
+
+/// Where a chunked body is.
+@derive(Eq, Show, Copy)
+priv enum Chunk { Size, Data { left: u64 }, DataEnd, Trailers, Over }
+
+/// A body as it arrives.
+@derive(Copy)
+priv struct Body {
+    priv framing: Framing
+    priv chunk: Chunk = .Size
+    /// Bytes of chunk extensions and trailers so far, which carry nothing this client reads.
+    priv spare: u64 = 0
+}
+
+/// The most those may come to, and the longest line of either.
+priv const MAX_SPARE: u64 = 16384
+
+/// Whether the whole body has been taken. One that lasts until the connection closes never has.
+priv fn is_whole(b: Body) -> bool {
+    match b.framing {
+        Framing.Sized { left } => left == 0
+        Framing.Chunked => b.chunk is .Over
+        Framing.UntilClose => false
+    }
+}
+
+/// Moves what `wire` holds of the body to `out`, and leaves what is not whole yet.
+priv fn take_body(mut b: Body, mut wire: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { Error } {
+    match b.framing {
+        Framing.UntilClose => {
+            out.push_bytes(wire.view_of())
+            wire.clear()
+        }
+        Framing.Sized { left } => {
+            let n: u64 = std.num.min<u64>(left, wire.len())
+            out.push_bytes(wire.view_range(0, n))
+            wire.consume(n)
+            b.framing = Framing.Sized { left: left - n }
+        }
+        Framing.Chunked => {
+            let used: u64 = take_chunks(mut b, wire.view_of(), mut out)?
+            wire.consume(used)
+        }
+    }
+}
+
+priv fn bad_chunk(why: str) -> Error { undecodable("error reading a body from connection: $why") }
+
+/// Takes chunks off `src`, and answers how much of it was used.
+priv fn take_chunks(mut b: Body, src: [u8], mut out: std.bytes.Bytes) -> u64 fails { Error } {
+    let at: u64 = 0
+    loop {
+        match b.chunk {
+            .Over => return at
+            .Data { left } => {
+                let n: u64 = std.num.min<u64>(left, src.len - at)
+                out.push_bytes(src[at..at + n])
+                at += n
+                if n < left {
+                    b.chunk = .Data { left: left - n }
+                    return at
+                }
+                b.chunk = .DataEnd
+            }
+            .DataEnd => {
+                if src.len - at < 2 { return at }
+                if src[at] != 13 || src[at + 1] != 10 { fail bad_chunk("Invalid chunk body CRLF") }
+                at += 2
+                b.chunk = .Size
+            }
+            .Size => {
+                let end: u64 = line_end(mut b, src, at)? ?? return at
+                let size: u64 = chunk_size(mut b, src[at..end])?
+                at = end + 2
+                b.chunk = if size == 0 { .Trailers } else { .Data { left: size } }
+            }
+            .Trailers => {
+                let end: u64 = line_end(mut b, src, at)? ?? return at
+                b.spare += end - at
+                if b.spare > MAX_SPARE { fail bad_chunk("chunk trailers bytes over limit") }
+                b.chunk = if end == at { .Over } else { .Trailers }
+                at = end + 2
+            }
+        }
+    }
+}
+
+/// Where the line at `at` ends, before its CRLF, or `None` when it has not all arrived.
+priv fn line_end(mut b: Body, src: [u8], at: u64) -> Option<u64> fails { Error } {
+    let end: u64 = std.bytes.find_byte(src, at, src.len, 10)
+    if end - at > MAX_SPARE { fail bad_chunk("chunk extensions over limit") }
+    if end >= src.len { return .None }
+    if end == at || src[end - 1] != 13 { fail bad_chunk("Invalid chunk size LF") }
+    .Some(end - 1)
+}
+
+/// The size at the front of a chunk's first line, with whatever extensions follow it dropped.
+priv fn chunk_size(mut b: Body, line: [u8]) -> u64 fails { Error } {
+    let size: u64 = 0
+    let n: u64 = 0
+    while n < line.len {
+        let digit: u8 = std.enc.hex_nibble(line[n]) ?? break
+        if size >> 60 != 0 { fail bad_chunk("invalid chunk size: overflow") }
+        size = (size << 4) | digit.to_u64()
+        n += 1
+    }
+    if n == 0 { fail bad_chunk("Invalid chunk size line: missing size digit") }
+    let rest: u64 = n
+    while rest < line.len && (line[rest] == ' ' || line[rest] == 9) { rest += 1 }
+    if rest < line.len && line[rest] != ';' { fail bad_chunk("Invalid chunk size line: Invalid Size") }
+    b.spare += line.len - n
+    if b.spare > MAX_SPARE { fail bad_chunk("chunk extensions over limit") }
+    size
+}
+
+@derive(Eq, Show, Copy)
+priv enum Packing { Plain, Gzip, Brotli }
+
+/// A body being unpacked.
+priv struct Unpacker {
+    priv packing: Packing
+    priv gzip: std.compress.gzip.Decoder
+    /// Whether the gzip stream is over. What follows it is ignored, as reqwest does.
+    priv over: bool = false
+    /// Whether any byte came. A packed body of none is an empty body.
+    priv begun: bool = false
+    /// All of a brotli body, which Blood's `brotli` takes in one piece.
+    priv brotli: std.bytes.Bytes
+}
+
+/// The unpacker for what `headers` name. A packing that was not asked for passes through as it is.
+priv fn unpacker(headers: Vec<Header>) -> Unpacker {
+    let packing: Packing = match header(headers, "content-encoding") ?? "" { "gzip" => .Gzip, "br" => .Brotli, _ => .Plain }
+    Unpacker { packing, gzip: std.compress.gzip.Decoder.new(), brotli: std.bytes.Bytes.new() }
+}
+
+/// Unpacks `part` onto `out`, which may come to `cap` bytes.
+priv fn unpack(mut u: Unpacker, part: [u8], cap: u64, mut out: Vec<u8>) fails { Error } {
+    u.begun = u.begun || part.len > 0
+    match u.packing {
+        .Plain => {
+            if part.len > cap - out.len() { fail Error.TooLarge { cap } }
+            out.push_bytes(part)
+        }
+        .Brotli => {
+            // It would not be smaller unpacked: brotli grows by a few bytes at the most.
+            if part.len > cap.saturating_add(MAX_SPARE).saturating_sub(u.brotli.len()) { fail Error.TooLarge { cap } }
+            u.brotli.push_bytes(part)
+        }
+        .Gzip => {
+            if u.over { return }
+            let made: u64 = gunzip(mut u, part, cap, mut out)?
+            while made > 0 && !u.over { made = gunzip(mut u, b"", cap, mut out)? }
+        }
+    }
+}
+
+/// Bytes one step of gzip may unpack.
+priv const GZIP_STEP: u64 = 262144
+
+priv fn gunzip(mut u: Unpacker, part: [u8], cap: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let made: u64 = try { let (_, n) = u.gzip.push_bounded(part, GZIP_STEP, mut out)?; n } catch { e => gzip_stopped(mut u, e)? }
+    if out.len() > cap { fail Error.TooLarge { cap } }
+    made
+}
+
+/// Judges the decoder's error: something else after a whole stream only ends it.
+priv fn gzip_stopped(mut u: Unpacker, e: std.compress.gzip.Error) -> u64 fails { Error } {
+    if e == std.compress.gzip.Error.BadMagic && u.gzip.bytes_out() > 0 {
+        u.over = true
+        return 0
+    }
+    fail undecodable(match e {
+        std.compress.gzip.Error.BadMagic => "Invalid gzip header"
+        std.compress.gzip.Error.Truncated => "unexpected end of file"
+        std.compress.gzip.Error.ChecksumMismatch => "corrupt gzip stream does not have a matching checksum"
+        _ => "corrupt deflate stream"
+    })
+}
+
+/// Unpacks what is left once all of the body has come.
+priv fn unpack_end(mut u: Unpacker, cap: u64, mut out: Vec<u8>) fails { Error } {
+    if !u.begun || u.over { return }
+    match u.packing {
+        .Plain => ()
+        .Gzip => {
+            while !u.gzip.is_finished() && !u.over {
+                let _ = try { u.gzip.finish_bounded(GZIP_STEP, mut out)? } catch { e => gzip_stopped(mut u, e)? }
+                if out.len() > cap { fail Error.TooLarge { cap } }
+            }
+        }
+        .Brotli => {
+            out = try { brotli.decompress(u.brotli.view_of(), cap)? } catch { e => match e {
+                brotli.Error.OutputTooLarge => fail Error.TooLarge { cap }
+                brotli.Error.Truncated => fail undecodable("reached unexpected EOF")
+                _ => fail undecodable("Invalid Data")
+            } }
+        }
+    }
+}

@@ -1,0 +1,340 @@
+/// The client over real sockets on this machine: redirects, limits, kept connections, cancelling
+/// and TLS.
+namespace fetch
+
+priv const OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+priv fn at(path: str) -> Request { Request { url: "http://127.0.0.1:PORT$path" } }
+
+priv fn moved(status: u64, to: str) -> str { "HTTP/1.1 $status M\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n" }
+
+/// The request line and the headers a server heard, in lower case.
+priv fn head_of(heard: str) -> str { heard[0..heard.find("\r\n\r\n") ?? heard.len()].lower() }
+
+test "a request says who asks and what it takes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = talk([Play { replies: [OK] }], [at("/a?b=c d#e")], soon(), [], tls.TrustStore.new())?
+        assert told(r.got[0]) == "200 ok"
+        assert r.heard[0].starts_with("GET /a?b=c%20d HTTP/1.1\r\nhost: 127.0.0.1:")
+        assert r.heard[0].ends_with("\r\nuser-agent: test/1\r\naccept: */*\r\naccept-encoding: gzip, br\r\n\r\n")
+        let reply: Reply = r.got[0].clone()?
+        assert reply.url.path == "/a" && reply.url.fragment is .None
+    }
+}
+
+test "a request's own headers take the place of the client's, and its body is sent with its length" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ask = Request { method: "POST", url: "http://me:p%40ss@127.0.0.1:PORT/x", headers: [Header { name: "Accept", value: "application/json" }, Header { name: "Content-Length", value: "99" }], body: std.slice.to_vec(b"{}") }
+        let r = talk([Play { replies: [OK] }], [ask], soon(), [], tls.TrustStore.new())?
+        assert r.heard[0].starts_with("POST /x HTTP/1.1\r\n") && r.heard[0].ends_with("\r\n\r\n{}")
+        assert r.heard[0].contains("\r\nAccept: application/json\r\n") && !r.heard[0].contains("*/*")
+        assert r.heard[0].contains("\r\ncontent-length: 2\r\n") && !r.heard[0].contains("99")
+        assert r.heard[0].contains("\r\nauthorization: Basic bWU6cEBzcw==\r\n")
+    }
+}
+
+test "a request that would write lines of its own is refused before anything is sent" {
+    provide { std.sys.Host } {
+        let client = test_client(tls.TrustStore.new())
+        for ask in [
+            Request { url: "http://127.0.0.1:1/", method: "GET / HTTP/1.1\r\nx" }
+            Request { url: "http://127.0.0.1:1/", headers: [Header { name: "a", value: "b\r\nc: d" }] }
+            Request { url: "http://127.0.0.1:1/", headers: [Header { name: "a: b\r\nc", value: "d" }] }
+            Request { url: "http://127.0.0.1:1/", headers: [Header { name: "", value: "d" }] }
+        ] {
+            let got: Result<Reply, Error> = try { client.fetch(ask, soon())? }
+            assert told(got) == "connect error sending request: client error (SendRequest): invalid request"
+        }
+        client.close()
+    }
+}
+
+test "what is not an http URL is refused" {
+    provide { std.sys.Host } {
+        let client = test_client(tls.TrustStore.new())
+        for (url, why) in [("ftp://127.0.0.1/x", "URL scheme is not allowed"), ("file:///etc/passwd", "URL scheme is not allowed"), ("nonsense", "not a URL"), ("", "not a URL")] {
+            let got: Result<Reply, Error> = try { client.fetch(Request { url: url.clone() }, soon())? }
+            assert told(got) == "connect builder error: $why"
+        }
+        client.close()
+    }
+}
+
+test "a redirect is followed, and the reply says where it ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for status in [301u64, 302, 303, 307, 308] {
+            let r = talk([Play { replies: [moved(status, "b?c"), OK] }], [at("/x/a")], soon(), [], tls.TrustStore.new())?
+            let reply: Reply = r.got[0].clone()?
+            assert reply.status == 200 && reply.url.path == "/x/b" && reply.url.query == .Some("c")
+            // The same connection asked for both, and said where it came from.
+            assert r.heard[1].starts_with("GET /x/b?c HTTP/1.1\r\n")
+            assert r.heard[1].contains("\r\nreferer: http://127.0.0.1:") && r.heard[1].contains("/x/a\r\n")
+        }
+        let r = talk([Play { replies: [moved(300, "/b")] }], [at("/")], soon(), [], tls.TrustStore.new())?
+        assert told(r.got[0]) == "300 "
+    }
+}
+
+test "a post becomes a get where browsers make it one, and is sent again where it may not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (status, line, sent) in [(301u64, "GET /b", false), (302, "GET /b", false), (303, "GET /b", false), (307, "POST /b", true), (308, "POST /b", true)] {
+            let ask = Request { method: "POST", url: "http://127.0.0.1:PORT/a", headers: [Header { name: "Content-Type", value: "text/x" }], body: std.slice.to_vec(b"hey") }
+            let r = talk([Play { replies: [moved(status, "/b")] }, Play { replies: [OK] }], [ask], soon(), [], tls.TrustStore.new())?
+            assert told(r.got[0]) == "200 ok"
+            assert r.heard[1].starts_with(line) && r.heard[1].ends_with("hey") == sent && r.heard[1].contains("text/x") == sent
+        }
+    }
+}
+
+test "too many redirects are an error, and none can be asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let again: str = moved(302, "/")
+        let r = talk([Play { replies: [again.clone(), again.clone(), again.clone()] }], [Request { url: "http://127.0.0.1:PORT/", redirects: Redirects.Follow { most: 2 } }], soon(), [], tls.TrustStore.new())?
+        assert told(r.got[0]) == "connect error following redirect: too many redirects" && r.heard.len() == 3
+        let r = talk([Play { replies: [again] }], [Request { url: "http://127.0.0.1:PORT/a", redirects: Redirects.Stop }], soon(), [], tls.TrustStore.new())?
+        let reply: Reply = r.got[0].clone()?
+        assert reply.status == 302 && reply.url.path == "/a" && r.heard.len() == 1
+        assert reply.next() is .Some(next) && next.path == "/"
+    }
+}
+
+test "secrets stay with the origin they were given to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let secrets: Vec<Header> = [Header { name: "Authorization", value: "s1" }, Header { name: "Cookie", value: "s2" }, Header { name: "X-Mine", value: "kept" }]
+        let r = talk([Play { replies: [moved(302, "/b"), moved(302, "http://localhost:PORT/c")] }, Play { replies: [OK] }], [Request { url: "http://127.0.0.1:PORT/a", headers: secrets }], soon(), [], tls.TrustStore.new())?
+        assert told(r.got[0]) == "200 ok"
+        assert r.heard[1].contains("s1") && r.heard[1].contains("s2")
+        assert !r.heard[2].contains("s1") && !r.heard[2].contains("s2") && r.heard[2].contains("X-Mine: kept")
+    }
+}
+
+test "a body over the cap is refused by its length, by its bytes and by what it unpacks to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let zeros: Vec<u8> = []
+        let _ = std.compress.gzip.compress_level_into(std.bytes.of_str("0".repeat(3_000_000)), 6, mut zeros)
+        assert zeros.len() < 10_000
+        let limits = Limits { until: std.sys.Clock.now() + 4_000_000_000, cap: 4 }
+        for reply in ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\nhello", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n"] {
+            let r = talk([Play { replies: [reply.clone()] }], [at("/")], limits, [], tls.TrustStore.new())?
+            assert r.got[0] == .Err(Error.TooLarge { cap: 4 })
+        }
+        let r = talk([Play { replies: ["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfour"] }], [at("/")], limits, [], tls.TrustStore.new())?
+        assert told(r.got[0]) == "200 four"
+        let out: Vec<u8> = []
+        let how = unpacker([Header { name: "Content-Encoding", value: "gzip" }])
+        let over: Result<(), Error> = try { unpack(mut how, zeros, 1_000_000, mut out)? }
+        assert over is .Err(Error.TooLarge { .. })
+        // Nowhere near the three million it would come to.
+        assert out.len() <= 1_000_000 + GZIP_STEP
+    }
+}
+
+test "a server that says nothing, or stops halfway, runs into the time there was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for reply in ["", "HTTP/1.1 200 OK\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf"] {
+            for by_quiet in [false, true] {
+                let from: u64 = std.sys.Clock.now()
+                let limits = if by_quiet { Limits { quiet: 150_000_000, cap: 100 } } else { Limits { until: from + 150_000_000, cap: 100 } }
+                let r = talk([Play { replies: [reply.clone()], then: .Hold }], [at("/")], limits, [], tls.TrustStore.new())?
+                let took: u64 = std.sys.Clock.now() - from
+                assert r.got[0] == .Err(Error.Timeout) && took >= 150_000_000 && took < 1_500_000_000
+                // The connection went with it.
+                assert r.heard[1] == "ended"
+            }
+        }
+    }
+}
+
+test "one connection serves many requests, and one that was closed meanwhile is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = talk([Play { replies: [OK, OK, OK] }], [at("/1"), at("/2"), at("/3")], soon(), [], tls.TrustStore.new())?
+        assert r.got.all { x => told(x) == "200 ok" }
+        assert r.heard.len() == 3
+        // The server takes the next request and closes without a word: it is asked again elsewhere.
+        let r = talk([Play { replies: [OK], then: .Reset }, Play { replies: [OK] }], [at("/1"), at("/2")], soon(), [], tls.TrustStore.new())?
+        assert told(r.got[1]) == "200 ok" && r.heard[1].starts_with("GET /2 ")
+        // An answer that ends with its connection leaves nothing to keep.
+        let r = talk([Play { replies: ["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"] }, Play { replies: [OK] }], [at("/1"), at("/2")], soon(), [], tls.TrustStore.new())?
+        assert told(r.got[1]) == "200 ok" && r.heard.len() == 2
+    }
+}
+
+test "an answer to something that was not asked spoils the connection it came on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = talk([Play { replies: ["${OK}HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"] }, Play { replies: [OK] }], [at("/1"), at("/2")], soon(), [], tls.TrustStore.new())?
+        assert told(r.got[0]) == "200 ok" && told(r.got[1]) == "200 ok"
+    }
+}
+
+test "a post is never sent twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let post = Request { method: "POST", url: "http://127.0.0.1:PORT/2" }
+        let r = talk([Play { replies: [OK] }, Play { replies: [""] }], [at("/1"), post], soon(), [], tls.TrustStore.new())?
+        assert told(r.got[1]) == "connect error sending request: client error (SendRequest): connection closed before message completed"
+        assert r.heard.len() == 2
+    }
+}
+
+test "a refused connection says what the system said" {
+    provide { std.sys.Host } {
+        let (listener, port) = listen_at("127.0.0.1")?
+        std.sys.Net.close(move listener) ?? ()
+        let client = test_client(tls.TrustStore.new())
+        let got: Result<Reply, Error> = try { client.fetch(Request { url: "http://127.0.0.1:$port/" }, soon())? }
+        client.close()
+        match got {
+            .Err(.Connect { fault }) => {
+                assert fault.reason() == "error sending request: client error (Connect): tcp connect error: Connection refused (os error 111)"
+                assert fault.cause == "Connection refused (os error 111)" && !fault.denied
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "a refusal by this machine is told apart" {
+    for (code, denied) in [(std.os.EPERM, true), (std.os.EACCES, true), (std.os.ECONNREFUSED, false), (std.os.ENETUNREACH, false)] {
+        match dial_failed(std.sys.io_of(code, "")) {
+            .Connect { fault } => assert fault.denied == denied
+            _ => assert false
+        }
+    }
+}
+
+test "a name that leads only to this machine leads nowhere for a client of the public internet" {
+    provide { std.sys.Host } {
+        let client = Client.new(Options { agent: "test/1", roots: tls.TrustStore.new(), only_public: true })
+        let got: Result<Reply, Error> = try { client.fetch(Request { url: "http://localhost:1/" }, soon())? }
+        client.close()
+        match got {
+            .Err(.Connect { fault }) => assert fault.cause == "localhost has no address on the public internet"
+            _ => assert false
+        }
+    }
+}
+
+test "a client of the public internet does not follow a redirect inside" {
+    for (from, to, inside) in [
+        ("http://a.example/", "http://192.168.1.1/", true)
+        ("http://a.example/", "http://[::1]/", true)
+        ("http://a.example/", "http://2130706433/", true)
+        ("http://a.example/", "http://1.1.1.1/", false)
+        ("http://a.example/", "http://b.example/", false)
+    ] {
+        assert leads_inside(std.url.parse(to)?) == inside && !same_origin(std.url.parse(from)?, std.url.parse(to)?)
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = listen_at("127.0.0.1")?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = Client.new(Options { agent: "test/1", roots: tls.TrustStore.new(), only_public: true })
+        defer client.close()
+        scope {
+            let server = fork { serve(listener, port, [Play { replies: [moved(302, "/same"), moved(302, "http://127.0.0.2:PORT/")] }], []) }
+            let reply: Result<Reply, Error> = try { client.fetch(Request { url: "http://127.0.0.1:$port/" }, soon())? }
+            assert told(reply) == "302 "
+            assert std.tasks.Task.join_ok(move server).len() == 2
+        }
+    }
+}
+
+test "a stream hands over the head first and then the body, and stops when it is told to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = listen_at("127.0.0.1")?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = test_client(tls.TrustStore.new())
+        defer client.close()
+        let long: str = "HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n${"x".repeat(200_000)}"
+        scope {
+            let server = fork { serve(listener, port, [Play { replies: [long.clone()] }, Play { replies: [long.clone()] }, Play { replies: [long.clone()] }], []) }
+            let url: str = "http://127.0.0.1:$port/"
+            let done: Result<(), Error> = try {
+                let sizes: Vec<u64> = []
+                let reply: Reply = client.stream(Request { url: url.clone() }, soon()) { head, part =>
+                    if head.status == 200 { sizes.push(part.len) }
+                    true
+                }?
+                assert reply.status == 200 && reply.body.is_empty() && sizes[0] == 0 && sizes.fold(0u64, { a, n => a + n }) == 200_000
+                assert sizes.all { n => n <= 2 * READ_SIZE }
+                // Only the head was wanted.
+                let calls: u64 = 0
+                let reply: Reply = client.stream(Request { url: url.clone() }, soon()) { _, _ => calls += 1; false }?
+                assert reply.status == 200 && calls == 1
+                let over: Result<Reply, Error> = try { client.stream(Request { url: url.clone() }, Limits { until: soon().until, cap: 1000 }) { _, _ => true }? }
+                assert over == .Err(Error.TooLarge { cap: 1000 })
+            }
+            let heard: Vec<str> = std.tasks.Task.join_ok(move server)
+            assert done is .Ok(_) && heard.len() == 3 && !heard[0].contains("accept-encoding")
+        }
+    }
+}
+
+test "cancelling the task ends its fetch at once, connection and all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = listen_at("127.0.0.1")?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = test_client(tls.TrustStore.new())
+        defer client.close()
+        let from: u64 = std.sys.Clock.now()
+        scope {
+            let server = fork { serve(listener, port, [Play { replies: ["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf"], then: .Hold }], []) }
+            let got: Result<Reply, Error> = scope {
+                let token = std.tasks.scope_token()
+                let stopper = fork {
+                    std.tasks.sleep(std.time.millis(100)) ?? ()
+                    token.cancel()
+                }
+                let got: Result<Reply, Error> = try { client.fetch(Request { url: "http://127.0.0.1:$port/" }, Limits { cap: 100 })? }
+                std.tasks.Task.join_ok(move stopper)
+                got
+            }
+            assert got == .Err(Error.Cancelled)
+            assert std.tasks.Task.join_ok(move server)[1] == "ended"
+        }
+        assert std.sys.Clock.now() - from < 1_000_000_000
+    }
+}
+
+test "the first good answer of two wins, and the other's connection is dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (slow, slow_port) = listen_at("127.0.0.1")?
+        defer std.sys.Net.close_quiet(move slow)
+        let (fast, fast_port) = listen_at("127.0.0.1")?
+        defer std.sys.Net.close_quiet(move fast)
+        let client = test_client(tls.TrustStore.new())
+        defer client.close()
+        let from: u64 = std.sys.Clock.now()
+        scope {
+            let a = fork { serve(slow, slow_port, [Play { replies: [""], then: .Hold }], []) }
+            let b = fork { serve(fast, fast_port, [Play { replies: [OK] }], []) }
+            let won: Result<Reply, Error> = try { race_ok {
+                client.fetch(Request { url: "http://127.0.0.1:$slow_port/" }, Limits { cap: 100 })?
+                client.fetch(Request { url: "http://127.0.0.1:$fast_port/" }, Limits { cap: 100 })?
+            } }
+            let _ = std.tasks.Task.join_ok(move b)
+            let heard: Vec<str> = std.tasks.Task.join_ok(move a)
+            assert won is .Ok(reply) && reply.status == 200 && heard[1] == "ended"
+        }
+        assert std.sys.Clock.now() - from < 1_000_000_000
+    }
+}
+
+test "an address that refuses gives way to the next one" {
+    provide { std.sys.Host } {
+        let (listener, port) = listen_at("127.0.0.1")?
+        defer std.sys.Net.close_quiet(move listener)
+        let dead: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip("127.0.0.1", 1)?
+        let alive: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip("127.0.0.1", port)?
+        let fd: std.os.Fd = dial([dead, alive], soon().until)?
+        std.sys.Net.close(move fd) ?? ()
+        let none: Result<(), Error> = try { std.sys.Net.close(move dial([dead, dead], soon().until)?) ?? () }
+        assert none is .Err(.Connect { .. })
+    }
+}
+
+test "the two families of address take turns" {
+    let found: Vec<std.sys.SocketAddr> = []
+    for text in ["::1", "::2", "::3", "1.1.1.1", "1.1.1.2"] { found.push(std.sys.SocketAddr.parse_ip(text, 1)?) }
+    let order: Vec<std.sys.SocketAddr> = by_turns(found)
+    assert order == [found[0], found[3], found[1], found[4], found[2]]
+    assert by_turns([]).is_empty()
+}

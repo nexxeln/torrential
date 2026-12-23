@@ -1,0 +1,166 @@
+/// The head of a request and of an answer (RFC 9112 §2 to §6). What is read here is judged as
+/// `hyper` judges it, down to its words, because people are shown them.
+namespace fetch
+
+@derive(Eq, Show)
+pub struct Header { pub name: str, pub value: str }
+
+/// The first value of the header `name`, in any case, or `None`.
+pub fn header(headers: Vec<Header>, name: str) -> Option<str> {
+    for h in headers { if h.name.eq_ignore_ascii_case(name) { return .Some(h.value.clone()) } }
+    .None
+}
+
+/// Headers an answer may have, and bytes its head may take.
+priv const MAX_HEADERS: u64 = 100
+priv const MAX_HEAD: u64 = 417792
+
+/// The head of an answer as it is read, a line at a time, so that no byte is looked at twice.
+priv struct HeadReader {
+    /// Where the next line starts.
+    priv at: u64 = 0
+    /// How far the end of that line was looked for.
+    priv looked: u64 = 0
+    /// 0 until the status line is read.
+    priv status: u16 = 0
+    /// The minor version: 0 or 1.
+    priv minor: u8 = 1
+    priv headers: Vec<Header> = []
+    priv done: bool = false
+}
+
+/// Reads on through `rx`, which grows from call to call and starts where the head does. True once
+/// the blank line that ends the head is read; `at` is then where the body starts.
+priv fn read_head(mut h: HeadReader, rx: [u8]) -> bool fails { Error } {
+    while !h.done {
+        let end: u64 = std.bytes.find_byte(rx, h.looked, rx.len, 10)
+        if end >= rx.len {
+            h.looked = rx.len
+            if rx.len >= MAX_HEAD { fail unanswered("message head is too large") }
+            // What is not HTTP may never end its line.
+            if h.status == 0 && rx.len - h.at >= 8 && !is_http(rx[h.at..rx.len]) { fail unanswered("invalid HTTP version parsed") }
+            return false
+        }
+        if end >= MAX_HEAD { fail unanswered("message head is too large") }
+        let line: [u8] = rx[h.at..if end > h.at && rx[end - 1] == 13 { end - 1 } else { end }]
+        h.at = end + 1
+        h.looked = h.at
+        if h.status == 0 {
+            // A server may send blank lines before it answers (RFC 9112 §2.2).
+            if line.len > 0 { read_status(mut h, line)? }
+        } else if line.len == 0 {
+            h.done = true
+        } else {
+            if h.headers.len() >= MAX_HEADERS { fail unanswered("message head is too large") }
+            h.headers.push(read_header(line)?)
+        }
+    }
+    true
+}
+
+/// Whether `line` starts as an answer of HTTP/1.0 or 1.1 does.
+priv fn is_http(line: [u8]) -> bool requires line.len >= 8 {
+    std.slice.eq(line[0..7], b"HTTP/1.") && (line[7] == '0' || line[7] == '1')
+}
+
+priv fn read_status(mut h: HeadReader, line: [u8]) fails { Error } {
+    if line.len < 9 || !is_http(line) || line[8] != ' ' { fail unanswered("invalid HTTP version parsed") }
+    let bad: Error = unanswered("invalid HTTP status-code parsed")
+    if line.len < 12 || (line.len > 12 && line[12] != ' ') { fail bad }
+    let status: u16 = 0
+    for b in line[9..12] {
+        if b < '0' || b > '9' { fail bad }
+        status = status * 10 + (b - '0').to_u16()
+    }
+    if status < 100 { fail bad }
+    for b in line[12..line.len] { if !is_text(b) { fail bad } }
+    h.status = status
+    h.minor = line[7] - '0'
+}
+
+/// Whether `b` may be in a header's value: anything but a control character.
+priv fn is_text(b: u8) -> bool { b == 9 || (b >= 32 && b != 127) }
+
+/// Whether `b` may be in a token (RFC 9110 §5.6.2), such as a header's name.
+priv fn is_token(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || std.bytes.find_byte(b"!#$%&'*+-.^_`|~", 0, 15, b) < 15
+}
+
+priv fn read_header(line: [u8]) -> Header fails { Error } {
+    let bad: Error = unanswered("invalid HTTP header parsed")
+    let colon: u64 = std.bytes.find_byte(line, 0, line.len, ':')
+    if colon == 0 || colon >= line.len { fail bad }
+    for b in line[0..colon] { if !is_token(b) { fail bad } }
+    let from: u64 = colon + 1
+    let to: u64 = line.len
+    while from < to && (line[from] == ' ' || line[from] == 9) { from += 1 }
+    while to > from && (line[to - 1] == ' ' || line[to - 1] == 9) { to -= 1 }
+    for b in line[from..to] { if !is_text(b) { fail bad } }
+    Header { name: std.text.from_utf8_lossy(line[0..colon]), value: std.text.from_utf8_lossy(line[from..to]) }
+}
+
+/// How the end of a body is known (RFC 9112 §6.3).
+@derive(Eq, Show, Copy)
+priv enum Framing { Sized { left: u64 }, Chunked, UntilClose }
+
+/// The framing of the answer `h` to a request that was a HEAD if `head_only`.
+priv fn framing_of(h: HeadReader, head_only: bool) -> Framing fails { Error } {
+    if head_only || h.status == 204 || h.status == 304 || h.status < 200 { return Framing.Sized { left: 0 } }
+    let codings: Vec<str> = [x.value.clone() for x in h.headers if x.name.eq_ignore_ascii_case("transfer-encoding")]
+    if !codings.is_empty() {
+        if h.minor == 0 { fail unanswered("unexpected transfer-encoding parsed") }
+        let last: str = codings[codings.len() - 1]
+        let comma: u64 = last.rfind(",") ?? return if last.trim().eq_ignore_ascii_case("chunked") { Framing.Chunked } else { Framing.UntilClose }
+        return if last[comma + 1..last.len()].trim().eq_ignore_ascii_case("chunked") { Framing.Chunked } else { Framing.UntilClose }
+    }
+    let size: Option<u64> = .None
+    for x in h.headers {
+        if x.name.eq_ignore_ascii_case("content-length") {
+            for part in x.value.split(",") {
+                let n: u64 = decimal(part.trim()) ?? fail unanswered("invalid content-length parsed")
+                if size is .Some(other) && other != n { fail unanswered("invalid content-length parsed") }
+                size = .Some(n)
+            }
+        }
+    }
+    match size { .Some(left) => Framing.Sized { left }, .None => Framing.UntilClose }
+}
+
+/// A number of digits alone: no sign, no space, no overflow.
+priv fn decimal(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 19 { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Whether the connection may carry another request once this answer is read.
+priv fn keeps_alive(h: HeadReader) -> bool {
+    if h.minor == 0 { return false }
+    for x in h.headers {
+        if x.name.eq_ignore_ascii_case("connection") {
+            for part in x.value.split(",") { if part.trim().eq_ignore_ascii_case("close") { return false } }
+        }
+    }
+    true
+}
+
+/// Appends a request's head: `line` is the method and the target, and `headers` what follows.
+/// Refuses anything that would end a line early.
+priv fn push_head(method: str, target: str, headers: Vec<Header>, mut out: std.bytes.Bytes) fails { Error } {
+    let bad: Error = unanswered("invalid request")
+    if method.is_empty() { fail bad }
+    for b in std.bytes.of_str(method) { if !is_token(b) { fail bad } }
+    for b in std.bytes.of_str(target) { if b <= 32 || b == 127 { fail bad } }
+    out.push_str("$method $target HTTP/1.1\r\n")
+    for h in headers {
+        if h.name.is_empty() { fail bad }
+        for b in std.bytes.of_str(h.name) { if !is_token(b) { fail bad } }
+        for b in std.bytes.of_str(h.value) { if !is_text(b) { fail bad } }
+        out.push_str("${h.name}: ${h.value}\r\n")
+    }
+    out.push_str("\r\n")
+}

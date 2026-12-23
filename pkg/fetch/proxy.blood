@@ -1,0 +1,143 @@
+/// The proxies the environment names, by the rules of reqwest (`hyper-util`'s matcher).
+namespace fetch
+
+/// One proxy.
+@derive(Eq, Show)
+priv struct Proxy {
+    priv host: str
+    priv port: u16
+    /// What Proxy-Authorization says, when the proxy's URL has a user.
+    priv login: Option<str>
+    /// Whether this client can speak to it. One that it cannot is an error where it is needed, and
+    /// never a reason to go without.
+    priv spoken: bool
+}
+
+/// An address or a network that is reached without a proxy.
+@derive(Eq, Show, Copy)
+priv struct Block { priv ip: std.sys.IpAddr, priv bits: u32 }
+
+/// Which proxy a request goes through.
+@derive(Eq, Show)
+pub struct Proxies {
+    priv http: Option<Proxy> = .None
+    priv https: Option<Proxy> = .None
+    /// NO_PROXY's addresses.
+    priv blocks: Vec<Block> = []
+    /// NO_PROXY's names.
+    priv names: Vec<str> = []
+}
+
+/// No proxy at all.
+pub fn Proxies.none() -> Proxies { Proxies {} }
+
+/// The proxies of HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY, or of the same in lower case. A
+/// CGI program gets none, because there HTTP_PROXY is a header the caller chose.
+pub fn Proxies.from_env() -> Proxies needs { std.sys.Env } {
+    if std.sys.Env.var("REQUEST_METHOD") is .Some(_) { return Proxies {} }
+    let all: Option<Proxy> = proxy_at(first_var("ALL_PROXY", "all_proxy"))
+    let (blocks, names) = bypasses(first_var("NO_PROXY", "no_proxy"))
+    let http: Option<Proxy> = proxy_at(first_var("HTTP_PROXY", "http_proxy"))
+    let https: Option<Proxy> = proxy_at(first_var("HTTPS_PROXY", "https_proxy"))
+    Proxies {
+        http: if http is .Some(_) { http } else { all.clone() }
+        https: if https is .Some(_) { https } else { all }
+        blocks, names
+    }
+}
+
+priv fn first_var(name: str, other: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => value
+        .None => std.sys.Env.var(other) ?? ""
+    }
+}
+
+/// The proxy `value` names, or `None` when it does not name one. Without a scheme it is http.
+priv fn proxy_at(value: str) -> Option<Proxy> {
+    if value.is_empty() { return .None }
+    let full: str = if value.contains("://") { value.clone() } else { "http://$value" }
+    let url: std.url.Url = std.url.parse(full) ?? return .None
+    let known: bool = match url.scheme { "http" => true, "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => false, _ => return .None }
+    if url.host.is_empty() { return .None }
+    let port: u16 = url.port ?? (if url.scheme == "https" { 443 } else { 80 })
+    .Some(Proxy { host: url.host.clone(), port, login: login_of(url), spoken: known })
+}
+
+/// The Basic credentials (RFC 7617) in a URL, or `None` when it has no user.
+priv fn login_of(url: std.url.Url) -> Option<str> {
+    if url.userinfo.is_empty() { return .None }
+    let plain: str = ""
+    std.enc.push_percent_decode_lossy(mut plain, url.username().to_owned())
+    plain.push(":")
+    std.enc.push_percent_decode_lossy(mut plain, url.password().to_owned())
+    let code: str = std.enc.base64_str(plain, std.enc.Base64.Standard)
+    .Some("Basic $code")
+}
+
+/// Takes NO_PROXY apart.
+priv fn bypasses(list: str) -> (Vec<Block>, Vec<str>) {
+    let blocks: Vec<Block> = []
+    let names: Vec<str> = []
+    for raw in list.split(",") {
+        let part: str = raw.trim().clone()
+        if block_of(part) is .Some(block) { blocks.push(block) } else if !part.is_empty() { names.push(part) }
+    }
+    (blocks, names)
+}
+
+/// An address, or a network written as an address and a count of bits.
+priv fn block_of(part: str) -> Option<Block> {
+    let slash: u64 = part.find("/") ?? part.len()
+    let ip: std.sys.IpAddr = std.sys.IpAddr.parse(part[0..slash]) ?? return .None
+    let most: u32 = if ip is std.sys.IpAddr.V4(_) { 32 } else { 128 }
+    if slash == part.len() { return .Some(Block { ip, bits: most }) }
+    let digits: str = part[slash + 1..part.len()].clone()
+    if digits.is_empty() || digits.len() > 3 { return .None }
+    let bits: u64 = std.text.parse_u64(digits) ?? return .None
+    if bits > most.to_u64() { .None } else { .Some(Block { ip, bits: bits.to_u32() }) }
+}
+
+priv fn holds(block: Block, ip: std.sys.IpAddr) -> bool {
+    match (block.ip, ip) {
+        (std.sys.IpAddr.V4(a), std.sys.IpAddr.V4(b)) => same_start(a.octets(), b.octets(), block.bits)
+        (std.sys.IpAddr.V6(a), std.sys.IpAddr.V6(b)) => same_start(a.octets(), b.octets(), block.bits)
+        _ => false
+    }
+}
+
+/// Whether the first `bits` bits of `a` and `b` are the same.
+priv fn same_start(a: [u8], b: [u8], bits: u32) -> bool requires a.len == b.len {
+    let left: u64 = bits.to_u64()
+    for i in 0..a.len {
+        if left == 0 { return true }
+        let n: u64 = std.num.min<u64>(left, 8)
+        let mask: u8 = ((0xff00u64 >> n) & 0xff).to_u8()
+        if (a[i] & mask) != (b[i] & mask) { return false }
+        left -= n
+    }
+    true
+}
+
+/// Whether NO_PROXY's `name` covers `host`: the name itself, everything under it, or `*`.
+priv fn covers(name: str, host: str) -> bool {
+    if name == "*" { return true }
+    let low: str = name.lower()
+    let bare: str = if low.starts_with(".") { low[1..low.len()].clone() } else { low }
+    let asked: str = host.lower()
+    if bare.is_empty() { return false }
+    asked == bare || asked.ends_with(".$bare")
+}
+
+/// The proxy for `url`, or `None` to go there straight.
+priv fn proxy_for(p: Proxies, url: std.url.Url) -> Option<Proxy> {
+    let chosen: Option<Proxy> = if url.scheme == "https" { p.https.clone() } else { p.http.clone() }
+    if chosen is .None { return .None }
+    let host: str = bare_host(url.host)
+    let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    let straight: bool = match ip {
+        .Some(at) => p.blocks.any { b => holds(b, at) }
+        .None => p.names.any { n => covers(n, host) }
+    }
+    if straight { .None } else { chosen }
+}

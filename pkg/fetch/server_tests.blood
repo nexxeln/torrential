@@ -1,0 +1,193 @@
+/// Servers on this machine for the tests: they say what they are told to, in the clear or over TLS.
+namespace fetch
+
+/// What a server does on one connection: each reply answers one request.
+@derive(Eq, Show)
+priv struct Play {
+    priv replies: Vec<str>
+    priv then: End = .Close
+}
+
+@derive(Eq, Show, Copy)
+priv enum End {
+    Close
+    /// Closes with the next request unread, which resets the connection.
+    Reset
+    /// Says nothing more, and notes when the client ends the connection.
+    Hold
+    /// Under TLS: ends without close_notify.
+    Cut
+}
+
+/// How long a server waits for its client.
+priv const PATIENCE_NS: u64 = 5_000_000_000
+
+priv fn listen_at(ip: str) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.parse_ip(ip, 0)?, std.sys.ListenOptions {})?
+    let port: u16 = try { std.sys.Net.local_port(fd)? } catch { e => {
+        std.sys.Net.close(move fd) ?? ()
+        fail e
+    } }
+    (fd, port)
+}
+
+/// The next connection, or `None` when none comes in time.
+priv fn accept_soon(listener: std.os.Fd, until: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poll: std.sys.Poller = std.sys.Poll.open() ?? return .None
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? return .None
+    let events: Vec<std.sys.PollEvent> = []
+    let ready: bool = wait_ready(mut poll, mut events, until) ?? false
+    if !ready { return .None }
+    try std.sys.Net.accept_nonblocking(listener)
+}
+
+/// Serves `plays`, one connection after another, with `PORT` in a reply standing for the port, and
+/// answers what it heard: each request, and how a held connection went. It speaks TLS 1.3 with
+/// `leaf`, when there is one.
+priv fn serve(listener: std.os.Fd, port: u16, plays: Vec<Play>, leaf: Vec<u8>) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let heard: Vec<str> = []
+    for play in plays {
+        let fd: std.os.Fd = match move accept_soon(listener, std.sys.Clock.now() + PATIENCE_NS) {
+            .Some(fd) => fd
+            .None => {
+                heard.push("nobody came")
+                return heard
+            }
+        }
+        let opened: Result<Stream, Error> = try { stream_of(move fd)? }
+        match move opened {
+            .Err(_) => heard.push("no stream")
+            .Ok(stream) => {
+                if leaf.is_empty() || greet(mut stream, leaf) { serve_one(mut stream, port, play, mut heard) } else { heard.push("no handshake") }
+                if play.then == End.Cut { cut(move stream) } else { stream.close() }
+            }
+        }
+    }
+    heard
+}
+
+/// One whole request off `rx`, waiting for it, or `None` when the client ended.
+priv fn request_in(mut rx: std.bytes.Bytes) -> Option<str> {
+    let text: str = std.text.from_utf8_lossy(rx.view_of())
+    let head: u64 = text.find("\r\n\r\n") ?? return .None
+    let mark: u64 = text.lower().find("\r\ncontent-length: ") ?? head
+    let size: u64 = if mark < head { std.text.parse_u64(text[mark + 18..text.find_from("\r\n", mark + 18) ?? head]) ?? 0 } else { 0 }
+    if rx.len() < head + 4 + size { return .None }
+    let whole: str = std.text.from_utf8_lossy(rx.view_range(0, head + 4 + size))
+    rx.consume(head + 4 + size)
+    .Some(whole)
+}
+
+priv fn serve_one(mut stream: Stream, port: u16, play: Play, mut heard: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+    for reply in play.replies {
+        let asked: Option<str> = request_in(mut rx)
+        while asked is .None {
+            let more: bool = stream.read(mut rx, until) ?? false
+            if !more { break }
+            asked = request_in(mut rx)
+        }
+        match asked {
+            .None => {
+                heard.push("the client left")
+                break
+            }
+            .Some(text) => heard.push(text.clone())
+        }
+        stream.write(reply.replace("PORT", "$port"), until) ?? ()
+    }
+    match play.then {
+        .Hold => {
+            let more: Result<bool, Error> = try { stream.read(mut rx, until)? }
+            heard.push(match more { .Err(Error.Timeout) => "waited", .Ok(true) => "said more", _ => "ended" })
+        }
+        .Reset => stream_wait(mut stream, false, until) ?? ()
+        _ => ()
+    }
+}
+
+/// Ends the transport and tells the client nothing.
+priv fn cut(move stream: Stream) needs { std.sys.Net, std.sys.Poll } {
+    for session in move std.mem.replace<Vec<tls.Session>>(mut stream.tls13, []) { session.abort() }
+    stream.close()
+}
+
+/// The server's side of a TLS 1.3 handshake. False when it failed.
+priv fn greet(mut stream: Stream, leaf: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+    let key: tls.ServerKey = tls.ServerKey.p256(LEAF_KEY) ?? return false
+    let config = tls.ServerConfig { identities: [tls.ServerIdentity { chain: [leaf.clone()], key }], fallback: .Some(0), alpn: ["http/1.1"] }
+    let server: tls.TlsServer = tls.TlsServer.from_config(move config) ?? return false
+    defer server.close()
+    let hs: tls.ServerHandshake = server.handshake([7u8; 32])
+    loop {
+        let stepped: Result<tls.ServerProgress, tls.Error> = try { hs.step(mut stream.rx, mut stream.tx)? }
+        flush(mut stream, until) ?? ()
+        match move stepped {
+            .Err(_) => return false
+            .Ok(.Established { session, .. }) => {
+                stream.tls13.push(session)
+                return true
+            }
+            .Ok(.NeedMore { hs: next }) => {
+                let more: Result<(), Error> = try { hear(mut stream, until)? }
+                if more is .Err(_) {
+                    let _ = next.abort()
+                    return false
+                }
+                hs = next
+            }
+        }
+    }
+}
+
+priv const CA_KEY: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+priv const LEAF_KEY: [u8; 32] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+
+/// From 2020 to 2049.
+priv const VALID: tls.CertValidity = tls.CertValidity { not_before: std.time.Timestamp { ns: 1_577_836_800_000_000_000 }, not_after: std.time.Timestamp { ns: 2_493_072_000_000_000_000 } }
+
+priv fn authority_der() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "fetch test root", key: CA_KEY, serial: [1u8; 16], validity: VALID })?
+}
+
+/// A certificate for `host` that the tests' authority signed.
+priv fn leaf_for(host: str) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_leaf_p256(host, VALID, authority_der()?, CA_KEY, LEAF_KEY, [2u8; 16])?
+}
+
+/// The client's answers in order, and what the server heard.
+priv struct Outcome { priv got: Vec<Result<Reply, Error>>, priv heard: Vec<str> }
+
+priv fn test_client(roots: tls.TrustStore) -> Client { Client.new(Options { agent: "test/1", roots: roots.clone() }) }
+
+/// Sends `requests` one after another, from one client, to a server that does `plays`.
+priv fn talk(plays: Vec<Play>, requests: Vec<Request>, limits: Limits, leaf: Vec<u8>, roots: tls.TrustStore) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let (listener, port) = listen_at("127.0.0.1")?
+    let client: Client = test_client(roots)
+    let out = Outcome { got: [], heard: [] }
+    scope {
+        let server = fork { serve(listener, port, plays, leaf) }
+        for request in requests {
+            let here: Request = Request { method: request.method.clone(), url: request.url.replace("PORT", "$port"), headers: request.headers.clone(), body: request.body.clone(), redirects: request.redirects }
+            out.got.push(try { client.fetch(here, limits)? })
+        }
+        client.close()
+        out.heard = std.tasks.Task.join_ok(move server)
+    }
+    std.sys.Net.close(move listener) ?? ()
+    out
+}
+
+/// One GET from a server that answers `reply` and closes.
+priv fn get_reply(reply: str) -> Result<Reply, Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let r: Outcome = talk([Play { replies: [reply.clone()] }], [Request { url: "http://127.0.0.1:PORT/a" }], soon(), [], tls.TrustStore.new())?
+    r.got[0].clone()
+}
+
+/// Two seconds and a megabyte.
+priv fn soon() -> Limits needs { std.sys.Clock } { Limits { until: std.sys.Clock.now() + 2_000_000_000, cap: 1_000_000 } }

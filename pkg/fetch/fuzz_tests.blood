@@ -1,0 +1,104 @@
+/// Every reader of bytes from the network, given bytes it does not expect.
+namespace fetch
+
+/// A tape for the targets that read URLs, which only run natively.
+priv fn tape_of(seed: u64) -> std.Tape {
+    let rng = std.rand.seeded(seed)
+    std.Tape.replaying([rng.next() for _ in 0..80])
+}
+
+/// Up to `most` bytes from the tape, in the letters a head and a chunked body are made of or any.
+priv fn noise(mut t: std.Tape, most: u64) -> Vec<u8> {
+    let letters: [u8] = b"\r\n\r\n: ;,=0123456789abcdefHTTP/1.1 200 OKContent-Length: Transfer-Encoding: chunked"
+    let out: Vec<u8> = []
+    let n: u64 = t.pick(most + 1)
+    let wild: bool = t.pick(4) == 0
+    for _ in 0..n { out.push(if wild { t.pick(256).to_u8() } else { letters[t.pick(letters.len)] }) }
+    out
+}
+
+test "fuzz: a head is read alike whole and in pieces, and never past its end" (seed: u64, mut t: std.Tape) {
+    let bytes: Vec<u8> = []
+    if t.pick(2) == 0 { for b in b"HTTP/1.1 200 OK\r\n" { bytes.push(b) } }
+    for b in noise(mut t, 200) { bytes.push(b) }
+    let cut: u64 = t.pick(bytes.len() + 1)
+    let once = HeadReader {}
+    let a: Result<bool, Error> = try { read_head(mut once, bytes)? }
+    let twice = HeadReader {}
+    let b: Result<bool, Error> = try {
+        let _ = read_head(mut twice, bytes[0..cut])?
+        read_head(mut twice, bytes)?
+    }
+    assert a == b && once.at <= bytes.len()
+    if a == .Ok(true) {
+        assert once.at == twice.at && once.headers == twice.headers
+        assert once.status >= 100 && once.status <= 999
+        for h in once.headers { assert !h.name.is_empty() && !h.name.contains("\n") && !h.value.contains("\n") }
+        let _: Result<Framing, Error> = try { framing_of(once, false)? }
+        let _ = keeps_alive(once)
+    }
+}
+
+test "fuzz: a chunked body is read alike whole and in pieces" (seed: u64, mut t: std.Tape) {
+    let bytes: Vec<u8> = []
+    if t.pick(2) == 0 { for b in b"3\r\nabc\r\n" { bytes.push(b) } }
+    for b in noise(mut t, 120) { bytes.push(b) }
+    let cut: u64 = t.pick(bytes.len() + 1)
+    let one = Body { framing: Framing.Chunked }
+    let two = Body { framing: Framing.Chunked }
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(bytes)
+    let out = std.bytes.Bytes.new()
+    let a: Result<(), Error> = try { take_body(mut one, mut wire, mut out)? }
+    let part = std.bytes.Bytes.new()
+    part.push_bytes(bytes[0..cut])
+    let made = std.bytes.Bytes.new()
+    let b: Result<(), Error> = try {
+        take_body(mut two, mut part, mut made)?
+        part.push_bytes(bytes[cut..bytes.len()])
+        take_body(mut two, mut part, mut made)?
+    }
+    assert "$a" == "$b" && out.len() <= bytes.len()
+    if a is .Ok(_) {
+        assert is_whole(one) == is_whole(two)
+        assert std.slice.eq(out.view_of(), made.view_of()) && std.slice.eq(wire.view_of(), part.view_of())
+    }
+}
+
+test "fuzz: a packed body never comes to more than its cap and a step" (seed: u64, mut t: std.Tape) {
+    let packed: Vec<u8> = []
+    let _ = std.compress.gzip.compress_level_into(noise(mut t, 300), 6, mut packed)
+    for _ in 0..t.pick(4) { packed[t.pick(packed.len())] = t.pick(256).to_u8() }
+    let how = unpacker([Header { name: "content-encoding", value: if t.pick(3) == 0 { "br" } else { "gzip" } }])
+    let out: Vec<u8> = []
+    let done: Result<(), Error> = try {
+        unpack(mut how, packed, 100, mut out)?
+        unpack_end(mut how, 100, mut out)?
+    }
+    assert if done is .Ok(_) { out.len() <= 100 } else { out.len() <= 100 + GZIP_STEP }
+}
+
+test "fuzz: a redirect leads to a whole URL or nowhere" (seed: u64) {
+    let t: std.Tape = tape_of(seed)
+    let place: str = std.text.from_utf8_lossy(noise(mut t, 60))
+    let reply = Reply { status: 302, url: std.url.parse("http://a.example/b/c?d")?, headers: [Header { name: "location", value: place }] }
+    if reply.next() is .Some(to) {
+        let bare: std.url.Url = bare_url(to)
+        if bare.scheme == "http" || bare.scheme == "https" {
+            assert !bare.host.is_empty() && bare.userinfo.is_empty() && bare.fragment is .None
+            // It can always be asked for.
+            let out = std.bytes.Bytes.new()
+            push_head("GET", path_of(bare), [Header { name: "host", value: authority(bare) }], mut out)?
+        }
+    }
+}
+
+test "fuzz: any proxy settings are read or ignored" (seed: u64) {
+    let t: std.Tape = tape_of(seed)
+    let value: str = std.text.from_utf8_lossy(noise(mut t, 60))
+    if proxy_at(value) is .Some(p) { assert !p.host.is_empty() }
+    let (blocks, names) = bypasses(value)
+    let p = Proxies { http: proxy_at("x"), blocks, names }
+    let _ = proxy_for(p, std.url.parse("http://1.2.3.4/")?)
+    let _ = proxy_for(p, std.url.parse("http://a.example/")?)
+}
