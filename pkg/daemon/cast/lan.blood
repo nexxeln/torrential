@@ -1,0 +1,47 @@
+/// How the engine asks a device on the home network over HTTP, and how it finds one.
+namespace daemon.cast
+
+/// One request to a device: a POST when it has a body, and a GET otherwise.
+pub struct Ask {
+    pub url: str
+    pub headers: Vec<fetch.Header> = []
+    pub body: Option<str> = .None
+    /// When all of it must be over, as `std.sys.Clock.now` counts.
+    pub until: u64
+}
+
+@derive(Eq, Show)
+pub struct Answer { pub status: u16, pub body: Vec<u8> }
+
+/// The most of a description or an answer torrential reads. A TV's run to a few kilobytes.
+pub const READ_AT_MOST: u64 = 262_144
+/// How long a TV may take to take a connection.
+const CONNECT_WITHIN: u64 = 3_000_000_000
+
+/// The devices on the home network, which a test stands in for. It follows no redirect, since one could lead
+/// anywhere, and a TV has no use for one.
+pub shareable service Lan {
+    /// The whole answer, of `READ_AT_MOST` bytes at most.
+    fn ask(ask: Ask) -> Answer fails { fetch.Error };
+    /// The devices that answer a search for TVs.
+    fn search(find: daemon.cast.ssdp.Find) -> Vec<daemon.cast.ssdp.Heard>;
+    /// This machine's address on the network the device at `ip` is on.
+    fn facing(ip: std.sys.Ipv4Addr) -> std.sys.Ipv4Addr fails { std.sys.IoError };
+}
+
+/// A client for `Lan.Live`: it uses no proxy, and says nothing of who asks.
+pub fn lan_client() -> fetch.Client { fetch.Client.new(fetch.Options { agent: "", roots: tls.TrustStore.new() }) }
+
+pub layer Lan.Live(client: fetch.Client): Lan
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, host.NetworkCalls } {
+    fn ask(ask: Ask) -> Answer fails { fetch.Error } {
+        let request = fetch.Request {
+            method: if ask.body is .Some(_) { "POST" } else { "GET" }, url: ask.url.clone(), headers: ask.headers.clone(),
+            body: std.bytes.of_str(ask.body ?? ""), redirects: .Stop,
+        }
+        let reply = client.fetch(request, fetch.Limits { until: ask.until, connect: CONNECT_WITHIN, cap: READ_AT_MOST })?
+        Answer { status: reply.status, body: reply.body.clone() }
+    }
+    fn search(find: daemon.cast.ssdp.Find) -> Vec<daemon.cast.ssdp.Heard> { daemon.cast.ssdp.search(find, daemon.names.Names.read().lan) ?? [] }
+    fn facing(ip: std.sys.Ipv4Addr) -> std.sys.Ipv4Addr fails { std.sys.IoError } { host.facing(std.sys.SocketAddr.v4(ip, daemon.cast.ssdp.PORT))? }
+}

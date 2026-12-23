@@ -1,0 +1,122 @@
+namespace daemon.cast.upnp
+
+const LG: str = "<?xml version=\"1.0\"?>\n<root xmlns=\"urn:schemas-upnp-org:device-1-0\" xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">\n  <specVersion><major>1</major><minor>0</minor></specVersion>\n  <device>\n    <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>\n    <friendlyName>[LG] webOS TV OLED55C1</friendlyName>\n    <manufacturer>LG Electronics</manufacturer>\n    <modelName>OLED55C1PUB</modelName>\n    <UDN>uuid:6a3e0b2c-0000-1000-8000-a823fe2b1c10</UDN>\n    <serviceList>\n      <service>\n        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>\n        <serviceId>urn:upnp-org:serviceId:AVTransport</serviceId>\n        <controlURL>/AVTransport/d2f9/control.xml</controlURL>\n      </service>\n      <service>\n        <serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>\n        <controlURL>/ConnectionManager/d2f9/control.xml</controlURL>\n      </service>\n      <service>\n        <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>\n        <controlURL>http://192.168.1.40:1876/RenderingControl/d2f9/control.xml</controlURL>\n      </service>\n    </serviceList>\n  </device>\n</root>"
+
+fn tv() -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([192, 168, 1, 40]) }
+fn location() -> std.url.Url fails { std.Malformed } { std.url.parse("http://192.168.1.40:1876/desc.xml")? }
+fn described(xml: str) -> Description fails { std.Malformed, std.NotFound } { describe(xml, location()?, tv()) ?? fail std.NotFound {} }
+fn control(s: Option<Service>) -> str { match s { .Some(s) => s.control.text.clone(), .None => "" } }
+fn named(sink: Vec<Takes>) -> str { core.text.join([c.name() for c in plays(sink).list()], " ") }
+
+test "a description gives the name and where each service takes actions" {
+    let d = described(LG)?
+    assert d.udn == "uuid:6a3e0b2c-0000-1000-8000-a823fe2b1c10" && d.name == "[LG] webOS TV OLED55C1"
+    assert d.transport.kind == "urn:schemas-upnp-org:service:AVTransport:1"
+    assert d.transport.control.text == "http://192.168.1.40:1876/AVTransport/d2f9/control.xml"
+    assert control(d.rendering) == "http://192.168.1.40:1876/RenderingControl/d2f9/control.xml"
+    assert control(d.connection) == "http://192.168.1.40:1876/ConnectionManager/d2f9/control.xml"
+    // A device with no AVTransport plays nothing it is sent.
+    assert describe(LG.replace("AVTransport", "ContentDirectory"), location()?, tv()).is_none()
+    assert described(LG.replace("[LG] webOS TV OLED55C1", " "))?.name == "OLED55C1PUB"
+}
+
+test "a service that takes actions on another address is left out" {
+    let elsewhere = LG.replace("http://192.168.1.40:1876/RenderingControl", "http://127.0.0.1:47919/RenderingControl")
+    let d = described(elsewhere)?
+    assert d.rendering.is_none() && d.connection.is_some()
+    // Every relative control URL is on the router now.
+    assert describe(LG.replace("<device>", "<URLBase>http://192.168.1.1/</URLBase><device>"), location()?, tv()).is_none()
+    assert describe(LG.replace("/AVTransport/d2f9", "http://tv.local:1876/AVTransport/d2f9"), location()?, tv()).is_none()
+}
+
+test "the sink says which containers go as they are, and which codec leads" {
+    let tv_says = sink("http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_HP_HD_AAC,http-get:*:video/x-mkv:*,rtsp-rtp-udp:*:video/mpeg:*, http-get:*:audio/mpeg:DLNA.ORG_PN=MP3,http-get:*:video/mp4:DLNA.ORG_PN=HEVC_MP4_MP_L51_AAC")
+    assert tv_says[1] == Takes { mime: "video/x-mkv", extra: "*" }
+    assert named(tv_says) == "mkv mp4" && decodes(tv_says) == core.Playback.Hevc
+    assert decodes([tv_says[0].clone(), tv_says[1].clone()]) == core.Playback.H264
+    assert plays(sink("http-get:*:*:*")).list().len() == 8
+    // A TV that says nothing.
+    assert named(sink("")) == "mkv mp4"
+    assert named(sink("http-get:*:video/avi:*")) == "avi"
+    let r = Renderer.new(described(LG)?, "192.168.1.40", tv_says)
+    // The TV's own spelling.
+    assert r.mime(.Mkv) == "video/x-mkv" && r.mime(.WebM) == "video/webm"
+    assert r.tv.id == "uuid:6a3e0b2c-0000-1000-8000-a823fe2b1c10@192.168.1.40" && r.tv.volume
+}
+
+test "an MPEG type with a transport stream profile takes TS files in the TV's spelling" {
+    let tv_says = sink("http-get:*:video/mpeg:DLNA.ORG_PN=AVC_TS_HD_24_AC3_T;DLNA.ORG_OP=01;DLNA.ORG_CI=0,http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_HP_HD_AAC")
+    assert named(tv_says) == "mp4 ts"
+    let r = Renderer.new(described(LG)?, "192.168.1.40", tv_says)
+    assert r.mime(.Ts) == "video/mpeg" && r.mime(.Mp4) == "video/mp4"
+    assert named(sink("http-get:*:video/mpeg:DLNA.ORG_PN=MPEG_PS_NTSC,http-get:*:video/mpeg:*")) == "mpeg"
+    assert named(sink("http-get:*:video/mpeg:DLNA.ORG_PN=MPEG_PS_PAL,http-get:*:video/mpeg:DLNA.ORG_PN=MPEG_TS_HD_NA")) == "ts mpeg"
+}
+
+test "times read and write as AVTransport has them" {
+    assert clock(0.0) == "0:00:00" && clock(3_725.4) == "1:02:05" && clock(-3.0) == "0:00:00"
+    assert seconds("1:02:05") == Option.Some(3_725.0) && seconds("0:00:07.500") == Option.Some(7.5) && seconds("00:01:30") == Option.Some(90.0)
+    // 0.8.1's answers to what no TV should say.
+    assert seconds("+1:+2:3/9") == Option.Some(3_723.0) && seconds("1e1:.5:5.") == Option.Some(36_035.0)
+    for bad in ["NOT_IMPLEMENTED", "", "1:2", "1:2:3:4", "inf:0:0", "1::2", "1:2:3e", "1: 2:3"] { assert seconds(bad).is_none() }
+}
+
+/// A TV that gives one answer, and keeps what it was asked.
+layer Says(answer: Result<daemon.cast.Answer, fetch.Error>, heard: std.sync.Mutex<Vec<daemon.cast.Ask>>): daemon.cast.Lan {
+    fn ask(ask: daemon.cast.Ask) -> daemon.cast.Answer fails { fetch.Error } {
+        heard.with { mut h => h.push(ask.clone()) }
+        match answer { .Ok(a) => a.clone(), .Err(e) => fail e.clone() }
+    }
+    fn search(_find: daemon.cast.ssdp.Find) -> Vec<daemon.cast.ssdp.Heard> { [] }
+    fn facing(ip: std.sys.Ipv4Addr) -> std.sys.Ipv4Addr fails { std.sys.IoError } { ip }
+}
+
+fn tell(answer: Result<daemon.cast.Answer, fetch.Error>, heard: std.sync.Mutex<Vec<daemon.cast.Ask>>, action: str) -> Result<str, Failed> {
+    let service = Service { kind: "urn:x:1", control: std.url.parse("http://127.0.0.1:1/c?a=1") ?? return .Ok("") }
+    provide { std.sys.Clock.Fixed, Says(answer, heard) } { try { call(service, action, [arg("A", "b<")], "TV")? } }
+}
+
+fn said(answer: Result<daemon.cast.Answer, fetch.Error>, action: str) -> str {
+    let heard = std.sync.Mutex.new<Vec<daemon.cast.Ask>>([])
+    let got = tell(answer, heard, action)
+    let asked = std.sync.Mutex.into_inner(move heard)
+    assert asked.len() == 1 && asked[0].url == "http://127.0.0.1:1/c?a=1"
+    assert (asked[0].body ?? "").ends_with("<s:Body><u:$action xmlns:u=\"urn:x:1\"><A>b&lt;</A></u:$action></s:Body></s:Envelope>")
+    assert asked[0].headers == [fetch.Header { name: "content-type", value: "text/xml; charset=\"utf-8\"" }, fetch.Header { name: "soapaction", value: "\"urn:x:1#$action\"" }]
+    match got { .Ok(text) => "ok $text", .Err(.Refused { code, error }) => "$code ${error.message}", .Err(.Gone { error }) => "gone ${error.message}" }
+}
+
+fn status(status: u16, body: str) -> Result<daemon.cast.Answer, fetch.Error> { .Ok(daemon.cast.Answer { status, body: std.bytes.of_str(body) }) }
+
+/// Each answer is what 0.8.1 made of the same bytes.
+test "an action that did not happen says why in 0.8.1's words" {
+    assert said(status(200, "fine"), "Play") == "ok fine"
+    assert said(status(302, ""), "Play") == "302 TV refused Play with error 302"
+    assert said(status(500, "<errorCode>+7</errorCode><errorDescription>a&amp;b  c</errorDescription>"), "Seek") == "7 TV refused Seek with error 7: a&b  c"
+    assert said(.Err(.TooLarge { cap: 1 }), "Play") == "gone TV sent an answer too long to read"
+    assert said(.Err(.Timeout), "Play") == "gone TV cannot be reached (it did not answer in time)"
+    let fault = fetch.Fault { doing: "", why: "", cause: "" }
+    assert said(.Err(.Connect { fault: fault.clone() }), "Play") == "gone TV cannot be reached (error sending request for url (http://127.0.0.1:1/c?a=1))"
+    assert said(.Err(.Decode { fault }), "Play") == "gone TV cannot be reached (error decoding response body)"
+}
+
+test "fuzz: no description sends the engine to another address" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let parts = ["<", ">", "/", "<service>", "</service>", "http://192.168.1.40/x", "http://10.0.0.1/", "//10.0.0.1/", "&#x2f;", "@", "<URLBase>", "</URLBase>", "é", "\\", "urn:schemas-upnp-org:service:AVTransport:"]
+    let at = location()?
+    for _ in 0..60 {
+        let text = LG.clone()
+        for _ in 0..rng.below(5) {
+            let i = text.floor_char_boundary(rng.below(text.len()))
+            let to = text.floor_char_boundary(i + rng.below(std.num.min<u64>(20, text.len() - i)))
+            text = "${text[0..i]}${parts[rng.below(parts.len())]}${text[to..text.len()]}"
+        }
+        if describe(text, at, tv()) is .Some(d) {
+            for s in [Option.Some(d.transport.clone()), d.rendering.clone(), d.connection.clone()] {
+                if s is .Some(s) { assert s.control.scheme == "http" && s.control.host == "192.168.1.40" }
+            }
+            assert !d.udn.is_empty()
+        }
+        let _ = sink(text)
+    }
+}

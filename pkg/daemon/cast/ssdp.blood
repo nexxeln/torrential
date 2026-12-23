@@ -1,0 +1,171 @@
+/// Finding media renderers with SSDP: an M-SEARCH sent to the UPnP multicast group from each address this machine
+/// has on the home network, and the answers that come back.
+namespace daemon.cast.ssdp
+
+/// Where UPnP devices listen for searches.
+pub const GROUP: str = "239.255.255.250"
+pub const PORT: u16 = 1900
+pub const RENDERER: str = "urn:schemas-upnp-org:device:MediaRenderer:1"
+/// How long a device may wait before it answers, in seconds. A search listens one second more.
+const MX: u64 = 2
+/// UPnP 1.1 asks for 2, so a search stays on the home network.
+const TTL: u8 = 2
+/// A search is sent twice, since a lost datagram is never sent again.
+const SENDS: u64 = 2
+/// The most devices a search keeps, and the most from one address, so a device that answers for hundreds can
+/// neither fill the engine nor crowd out the TVs.
+pub const MOST: u64 = 32
+const MOST_FROM_ONE: u64 = 4
+/// The most of a datagram that is read.
+const READ: u64 = 8192
+
+/// Where searches go.
+@derive(Eq, Show)
+pub enum Find {
+    /// The UPnP multicast group, from each address on the home network.
+    Multicast
+    /// One address, for a test's fake renderer.
+    At { to: std.sys.SocketAddr }
+}
+
+/// A device that answered a search: where its description is, and the address it answered from. Every request for
+/// the device goes to that address.
+@derive(Eq, Show)
+pub struct Heard { pub location: std.url.Url, pub from: std.sys.Ipv4Addr }
+
+/// Adds `heard`, unless its description is kept already or it would pass a limit.
+fn keep(mut kept: Vec<Heard>, heard: Heard) {
+    let from_one: u64 = 0
+    for k in kept {
+        if k.from == heard.from { from_one += 1 }
+        if k.location == heard.location { return }
+    }
+    if kept.len() < MOST && from_one < MOST_FROM_ONE { kept.push(heard.clone()) }
+}
+
+/// Searches for media renderers from `sources`, this machine's addresses on the home network. The answers are one
+/// for each description, in the order they came.
+pub fn search(find: Find, sources: Vec<std.sys.Ipv4Addr>) -> Vec<Heard>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, host.NetworkCalls } fails { std.sys.IoError } {
+    let sockets: Vec<std.os.Fd> = []
+    defer { for fd in move sockets { std.sys.Net.close_quiet(move fd) } }
+    let to = match find {
+        .Multicast => {
+            for ip in sources {
+                let opened: Option<std.os.Fd> = try multicast_socket(ip)
+                match move opened { .Some(fd) => sockets.push(fd), .None => () }
+            }
+            std.sys.SocketAddr.parse_ip(GROUP, PORT) ?? fail std.sys.io(.Invalid, "")
+        }
+        .At { to } => {
+            // Windows sends nothing from 127.0.0.1 to this machine's other addresses.
+            sockets.push(socket_at(std.sys.Ipv4Addr.UNSPECIFIED)?)
+            to
+        }
+    }
+    if sockets.is_empty() { return [] }
+    let message = request(to)
+    for _ in 0..SENDS {
+        for fd in sockets { let _: Option<u64> = try std.sys.Net.send_to(fd, to, message) }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let until = std.sys.Clock.now() + (MX + 1) * 1_000_000_000
+    let link_local = sources.any { ip => daemon.names.is_link_local(ip) }
+    let heard = listen(sockets, link_local, until)?
+    // Each socket's own first, as when each is listened to by itself.
+    let answers: Vec<Heard> = []
+    for one in heard { for h in one { keep(mut answers, h) } }
+    answers
+}
+
+/// What each socket hears before `until`.
+fn listen(sockets: Vec<std.os.Fd>, link_local: bool, until: u64) -> Vec<Vec<Heard>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let heard: Vec<Vec<Heard>> = [[] for _ in sockets]
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    for i in 0..sockets.len() { std.sys.Poll.register_fd(mut poll, sockets[i].borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))? }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until || std.tasks.scope_cancelled() { break }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(until - now))?
+        for e in events {
+            let i = e.token.raw
+            loop {
+                if std.sys.Clock.now() >= until { break }
+                let buf = std.bytes.Bytes.new()
+                let got: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(sockets[i], mut buf, 65_536)
+                let info = got ?? break
+                let from = match info.addr.ip() { .V4(ip) => ip, .V6(_) => continue }
+                if !neighbour(from, link_local) { continue }
+                let bytes: [u8] = buf.view_of()
+                let read = std.num.min<u64>(bytes.len, READ)
+                if answer(std.text.from_utf8_lossy(bytes[0..read]), from) is .Some(h) { keep(mut heard[i], h) }
+            }
+        }
+    }
+    heard
+}
+
+/// A UDP socket that sends multicast out of the interface that holds `ip`, so a machine on Wi-Fi and a VPN at once
+/// still searches the home network.
+fn multicast_socket(ip: std.sys.Ipv4Addr) -> std.os.Fd needs { std.sys.Net, host.NetworkCalls } fails { std.sys.IoError } {
+    let fd = socket_at(ip)?
+    let set: Result<(), std.sys.IoError> = try { host.multicast_from(fd, ip, TTL)? }
+    if set is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+/// A UDP socket at `ip` that does not wait.
+fn socket_at(ip: std.sys.Ipv4Addr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    let set: Result<(), std.sys.IoError> = try {
+        std.sys.Net.bind(fd, std.sys.SocketAddr.v4(ip, 0))?
+        std.sys.Net.set_nonblocking(fd, true)?
+    }
+    if set is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+fn request(to: std.sys.SocketAddr) -> str {
+    "M-SEARCH * HTTP/1.1\r\nHOST: ${to.text()}\r\nMAN: \"ssdp:discover\"\r\nMX: $MX\r\nST: $RENDERER\r\nUSER-AGENT: UPnP/1.1 torrential/${daemon.VERSION}\r\n\r\n"
+}
+
+/// Whether a device at `ip` can be one on the home network: not this machine's loopback, and link-local only when
+/// this machine has a link-local address too.
+fn neighbour(ip: std.sys.Ipv4Addr, link_local: bool) -> bool {
+    let bits = ip.bits()
+    !(daemon.names.is_loopback(ip) || bits == 0 || bits >> 28 == 0xe || bits == 0xffff_ffff) && (link_local || !daemon.names.is_link_local(ip))
+}
+
+/// Whether `url` is plain HTTP to `ip`, the one place a device's requests may go.
+pub fn at(url: std.url.Url, ip: std.sys.Ipv4Addr) -> bool { url.scheme == "http" && url.host == ip.text() }
+
+/// Where the description is of an answer from `from` to a search for media renderers. An answer whose LOCATION is
+/// on another address is None, as is anything else.
+fn answer(datagram: str, from: std.sys.Ipv4Addr) -> Option<Heard> {
+    let lines = core.text.split(datagram, "\n")
+    if !lines[0].starts_with("HTTP/1.1 200") && !lines[0].starts_with("HTTP/1.0 200") { return .None }
+    let place: Option<str> = .None
+    let kind: Option<str> = .None
+    for i in 1..lines.len() {
+        let (name, value) = core.text.split_once(lines[i], ":") ?? continue
+        // The last of two headers of the same name counts.
+        match core.text.ascii_lower(core.text.trim(name)) {
+            "location" => { place = .Some(core.text.trim(value)) }
+            "st" => { kind = .Some(core.text.trim(value)) }
+            _ => ()
+        }
+    }
+    let location: std.url.Url = std.url.parse(place ?? return .None) ?? return .None
+    if !at(location, from) { return .None }
+    if kind is .Some(st) { if !core.text.eq_ascii_case(st, RENDERER) { return .None } }
+    .Some(Heard { location, from })
+}

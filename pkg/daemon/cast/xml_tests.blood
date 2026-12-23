@@ -1,0 +1,56 @@
+namespace daemon.cast.xml
+
+test "elements are found by name, whatever their prefix" {
+    let xml = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"x\"><s:Body>\n            <u:GetTransportInfoResponse xmlns:u=\"y\"><CurrentTransportState>PLAYING</CurrentTransportState>\n            <CurrentSpeed>1</CurrentSpeed><Empty/></u:GetTransportInfoResponse></s:Body></s:Envelope>"
+    assert text(xml, "CurrentTransportState") == Option.Some("PLAYING")
+    assert text(xml, "Empty") == Option.Some("")
+    assert text(xml, "Missing").is_none()
+    assert (first(xml, "GetTransportInfoResponse") ?? "").contains("<CurrentSpeed>1</CurrentSpeed>")
+    assert all("<service><t>a</t></service><service><t>b</t></service>", "service") == ["<t>a</t>", "<t>b</t>"]
+}
+
+test "entities and CDATA read back as text, and escaping undoes them" {
+    assert unescape("Tom &amp; Jerry &lt;3 &#233;t&#xE9; &bogus; &") == "Tom & Jerry <3 été &bogus; &"
+    assert unescape("<![CDATA[<a href=\"x\">]]> after") == "<a href=\"x\"> after"
+    let didl = "<DIDL-Lite><item id=\"0\">\"Night\" & Day's</item></DIDL-Lite>"
+    assert unescape(escape(didl)) == didl
+    assert escape("a<b & \"c\"") == "a&lt;b &amp; &quot;c&quot;"
+}
+
+/// 0.8.1's answers.
+test "numbers of characters are read as Rust reads them" {
+    let cases = [
+        ("&#+65;&#x+41;", "AA"), ("&#0;", "\u{0}"), ("&#xD800;&#x110000;&#4294967296;", "&#xD800;&#x110000;&#4294967296;"),
+        ("&#;&#x;&;", "&#;&#x;&;"), ("&#0000000065;", "&#0000000065;"), ("&#00000065;", "A"), ("&#X41;&LT;", "A&LT;"),
+        ("<![CDATA[a", "a"), ("<![CDATA[]]", "]]"), ("a<b", "a<b"),
+    ]
+    for c in cases { assert unescape(c.0) == c.1 }
+}
+
+test "text full of ampersands reads in time with its length" {
+    let text = "&".repeat(1 << 20)
+    let took = provide { std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        assert unescape(text) == text
+        std.sys.Clock.now() - started
+    }
+    assert took < 1_000_000_000
+}
+
+fn noise(mut rng: std.rand.Rng) -> str {
+    let parts = ["<", ">", "/", ":", "<a>", "</a>", "<x:a>", "</x:a>", "<a/>", "&", ";", "&amp;", "&#x", "&#", "<![CDATA[", "]]>", "?", "é", "😀", "\u{a0}", "1", "a"]
+    let out = ""
+    for _ in 0..rng.below(40) { out.push(parts[rng.below(parts.len())]) }
+    out
+}
+
+test "fuzz: any text is read or left, and escaped text comes back whole" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..500 {
+        let xml = noise(mut rng)
+        assert unescape(escape(xml)) == xml && unescape(xml).len() <= xml.len()
+        let found = all(xml, "a")
+        assert if first(xml, "a") is .Some(x) { !found.is_empty() && found[0] == x } else { found.is_empty() }
+        assert (text(xml, "a") is .Some(_)) == !found.is_empty()
+    }
+}

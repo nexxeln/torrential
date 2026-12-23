@@ -1,0 +1,48 @@
+/// What a TV is told about the video it plays: the DIDL-Lite metadata that goes with SetAVTransportURI, and the
+/// DLNA headers the file is served with.
+namespace daemon.cast.didl
+
+/// The fourth field of the video's protocolInfo and its `contentFeatures.dlna.org` header: seeks by byte range
+/// (`OP=01`), served as it is (`CI=0`), streamed, with DLNA 1.5 flags.
+pub const FEATURES: str = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+
+/// The subtitle file sent with a video.
+pub struct Caption {
+    pub url: str
+    /// Its extension, such as `srt`, which Samsung TVs read as its type.
+    pub kind: str
+}
+
+/// The video a TV is asked to play.
+pub struct Item {
+    pub title: str
+    pub url: str
+    /// The MIME type in the TV's own spelling.
+    pub mime: str
+    pub size: u64
+    /// Seconds, when known.
+    pub duration: Option<f64>
+    pub film: bool
+    pub caption: Option<Caption>
+}
+
+/// The DIDL-Lite document for `item`. Samsung TVs read the subtitle from `sec:CaptionInfoEx`, and LG, Sony, and
+/// others from a second `res` whose type is the subtitle's.
+pub fn didl(item: Item) -> str {
+    let class = if item.film { "object.item.videoItem.movie" } else { "object.item.videoItem" }
+    let duration = match item.duration { .Some(d) => " duration=\"${daemon.cast.upnp.clock(d)}.000\"", .None => "" }
+    let mime = daemon.cast.xml.escape(item.mime)
+    let res = "<res protocolInfo=\"http-get:*:$mime:$FEATURES\" size=\"${item.size}\"$duration>${daemon.cast.xml.escape(item.url)}</res>"
+    if item.caption is .Some(caption) {
+        let url = daemon.cast.xml.escape(caption.url)
+        let kind = daemon.cast.xml.escape(caption.kind)
+        res.push("<res protocolInfo=\"http-get:*:text/$kind:*\">$url</res>")
+        res.push("<sec:CaptionInfoEx sec:type=\"$kind\">$url</sec:CaptionInfoEx>")
+        res.push("<sec:CaptionInfo sec:type=\"$kind\">$url</sec:CaptionInfo>")
+    }
+    let out = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\""
+    out.push(" xmlns:dlna=\"urn:schemas-dlna-org:metadata-1-0/\" xmlns:sec=\"http://www.sec.co.kr/\">")
+    out.push("<item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>${daemon.cast.xml.escape(item.title)}</dc:title>")
+    out.push("<upnp:class>$class</upnp:class>$res</item></DIDL-Lite>")
+    out
+}

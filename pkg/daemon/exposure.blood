@@ -32,7 +32,8 @@ pub struct PublicAddress {
 
 /// An HTTP or HTTPS origin, with no path, query or user name.
 pub fn PublicAddress.parse(text: str) -> Option<PublicAddress> {
-    let read: Option<std.url.Url> = try std.url.parse(core.text.trim(text))
+    // `std.url` does not map the case of letters beyond ASCII in a host, and nothing here has a case to keep.
+    let read: Option<std.url.Url> = try std.url.parse(core.text.lower_each(core.text.trim(text)))
     let url = match read { .Some(url) => url, .None => return .None }
     let https = match url.scheme { "https" => true, "http" => false, _ => return .None }
     let bare = url.username().is_empty() && url.password().is_empty() && url.path == "/" && url.query.is_none() && url.fragment.is_none()

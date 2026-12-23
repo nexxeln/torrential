@@ -79,11 +79,11 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `config.rs` | 1466 | To do |
 | `daemon/admission.rs` | 397 | To do |
 | `daemon/book.rs` | 450 | To do |
-| `daemon/cast/didl.rs` | 107 | To do |
+| `daemon/cast/didl.rs` | 107 | Done |
 | `daemon/cast/mod.rs` | 1389 | To do |
-| `daemon/cast/ssdp.rs` | 239 | To do |
-| `daemon/cast/upnp.rs` | 376 | To do |
-| `daemon/cast/xml.rs` | 155 | To do |
+| `daemon/cast/ssdp.rs` | 239 | Done |
+| `daemon/cast/upnp.rs` | 376 | Done |
+| `daemon/cast/xml.rs` | 155 | Done |
 | `daemon/ctx.rs` | 57 | To do |
 | `daemon/db.rs` | 300 | To do |
 | `daemon/detector.rs` | 75 | To do |
