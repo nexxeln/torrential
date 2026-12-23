@@ -143,7 +143,7 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     }
     let made_up = env.fake_engine()
     let fresh = !(std.sys.Fs.exists(paths.database()) ?? false)
-    let (db, read) = if made_up { provide { MadeUp } { open_state(paths.database())? } } else { open_state(paths.database())? }
+    let (db, read) = provide { ChosenTorrents(made_up) } { open_state(paths.database())? }
     let downloads = settings.downloads_dir(paths)
     if made_up && fresh {
         let store = Store.open(db)?
@@ -167,16 +167,12 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     check_roots(env, made_up)?
     provide { Disk.Real(plain_names(env), pause, made_up || env.roomy_disk()), search.Web.System(plan.proxies) } {
         // The catalog of the fake engine is made up too, unless a test asks for the real one.
-        if made_up && !env.live(daemon.hooks.CATALOG) { provide { daemon.fake.Films(true) } { with_titles(plan, signals, made_up)? } } else {
-            let titles: std.sync.Shared<search.Catalog> = std.sync.Shared.new(search.Catalog.new(search.CatalogConfig { cache_dir: .Some(daemon.files.join(paths.cache, "catalog")), ..settings.catalog.clone() })?)
-            defer std.sync.Shared.release_with(move titles, { move t => t.close() })
-            provide { daemon.titles.Catalog.Live(titles) } { with_titles(plan, signals, made_up)? }
+        let titles: Option<std.sync.Shared<search.Catalog>> = if made_up && !env.live(daemon.hooks.CATALOG) { .None } else {
+            .Some(std.sync.Shared.new(search.Catalog.new(search.CatalogConfig { cache_dir: .Some(daemon.files.join(paths.cache, "catalog")), ..settings.catalog.clone() })?))
         }
+        defer { if move titles is .Some(kept) { std.sync.Shared.release_with(move kept, { move t => t.close() }) } }
+        provide { ChosenTitles(titles), ChosenTorrents(made_up) } { if made_up { with_made_up(plan, signals)? } else { with_real(plan, signals)? } }
     }
-}
-
-fn with_titles(plan: Plan, signals: std.sys.SignalWatcher, made_up: bool) -> u8 needs { Running, Disk, search.Web, daemon.titles.Catalog } fails { core.Error } {
-    if made_up { with_made_up(plan, signals)? } else { with_real(plan, signals)? }
 }
 
 /// How long a title play waits: the usual times, or the one a test gives.
@@ -227,7 +223,11 @@ fn with_real(plan: Plan, signals: std.sys.SignalWatcher) -> u8 needs { Running, 
     let config = search.SearchConfig { cache_dir: .Some(daemon.files.join(plan.paths.cache, "search")), ..plan.settings.search.clone() }
     let searches: std.sync.Shared<search.Search> = std.sync.Shared.new(search.Search.new(config, search.ResultCache.new())?)
     defer std.sync.Shared.release_with(move searches, { move s => s.close().close() })
-    provide { daemon.Subtitles.Live(online), Finder.Live(searches) } {
+    let captions = Captions.Online(online)
+    defer captions.release()
+    let from = Searches.Real(searches.share())
+    defer from.release()
+    provide { ChosenSubtitles(captions), ChosenFinder(from) } {
         engine(plan, signals, { hub, up =>
             scope {
                 let later = fork { searches.with { s => s.work() } }
@@ -284,23 +284,12 @@ fn with_made_up(plan: Plan, signals: std.sys.SignalWatcher) -> u8 needs { Runnin
     defer swarm.close()
     // Torrents no peer sends a piece of, so a title play moves past them.
     for id in plan.env.dead() { swarm.withhold(id, std.u32.MAX) }
-    let library: std.sync.Shared<daemon.fake.Search> = std.sync.Shared.new(daemon.fake.library(daemon.log.now()))
-    defer std.sync.Shared.release_with(move library, { move s => s.close() })
-    provide { MadeUp, daemon.fake.Scripts(library) } {
-        // Its subtitles are made up too, unless a test asks for the real ones.
-        if plan.env.live(daemon.hooks.SUBTITLES) {
-            let online = search.Online.new(plan.settings.subtitles)?
-            return provide { daemon.Subtitles.Live(online) } { engine(plan, signals, { hub, up => let _ = up.try_send(()); daemon.fake.run(hub, swarm) })? }
-        }
-        let captions: std.sync.Shared<daemon.fake.Subtitles> = std.sync.Shared.new(daemon.fake.Subtitles.new())
-        defer std.sync.Shared.release_with(move captions, { move s => s.close() })
-        provide { daemon.fake.Captioned(captions) } { engine(plan, signals, { hub, up => let _ = up.try_send(()); daemon.fake.run(hub, swarm) })? }
-    }
-}
-
-layer MadeUp: Torrents {
-    fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)? }
-    fn list(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)?.slim() }
+    let from = Searches.MadeUp(std.sync.Shared.new(daemon.fake.library(daemon.log.now())))
+    defer from.release()
+    // Its subtitles are made up too, unless a test asks for the real ones.
+    let captions = if plan.env.live(daemon.hooks.SUBTITLES) { Captions.Online(search.Online.new(plan.settings.subtitles)?) } else { Captions.MadeUp(std.sync.Shared.new(daemon.fake.Subtitles.new())) }
+    defer captions.release()
+    provide { ChosenSubtitles(captions), ChosenFinder(from) } { engine(plan, signals, { hub, up => let _ = up.try_send(()); daemon.fake.run(hub, swarm) })? }
 }
 
 /// Runs every part of the engine until it is asked to stop. `torrents` downloads and answers the orders in the hub until those
