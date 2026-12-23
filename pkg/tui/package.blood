@@ -2,6 +2,7 @@
 /// terminal; everything the screen asks of the engine goes through `tui.Backend`.
 Package {
     name: "tui"
-    caps: []
+    caps: [.Clock, .Env, .Process, .Scheduler, .Stdio]
     deps: [Dep { name: "core" }]
+    ffi: Ffi { symbols: ["blood_term_wake"] }
 }

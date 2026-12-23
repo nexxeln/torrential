@@ -1,0 +1,232 @@
+namespace tui
+
+/// How long after losing the engine the UI asks for it again.
+const WATCH_RETRY: std.time.Duration = std.time.seconds(2)
+/// As much as is read of the terminal at once, which crossterm's reader depends on.
+const READ: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum Exit {
+    Quit,
+    /// A newer torrential replaced this binary, so the caller starts it in place of this process.
+    Restart,
+}
+
+/// What the program does once the UI is gone.
+///
+/// A service and not a closure, because Blood 0.0.19 cannot build a scope that forks inside an `if` and then
+/// calls a closure.
+pub service Ending {
+    /// Gets how the UI ended, or what the system said went wrong, once the terminal is as it was before. It
+    /// should end the process or start another in its place: if it returns, `run` waits for every question
+    /// still out to the engine.
+    fn ended(how: Result<Exit, str>);
+}
+
+/// Runs the UI until the person quits, in `colors`, with `~` meaning `home`. Downloads keep running in the
+/// engine afterwards.
+pub fn run(colors: ColorMode, home: Option<str>)
+    needs { Backend, Ending, tui.term.Terminal, tui.term.Bell, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+{
+    let tty: tui.term.Tty = match (try tui.term.Terminal.enter()) {
+        .Ok(tty) => tty,
+        .Err(e) => { Ending.ended(.Err(why(e))); return }
+    }
+    let mail = std.sync.Channel.unbounded<Msg>()
+    // A thread takes its effect from here, since it cannot be given one of its own.
+    let work = std.sync.Channel.unbounded<Effect>()
+    let post = Post { mail: mail.sink(), bell: tty.bell }
+    scope {
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let ended: Result<State, std.os.Errno> = try {
+            let ui = Ui.new(tty, colors, home)?
+            ui.draw()?
+            threads.push_linear(fork { watch(post) })
+            threads.push_linear(fork { ask_once(post) })
+            while !ui.state.quit {
+                for effect in ui.step(mail)? {
+                    match effect {
+                        .Open(folder) => { let _ = try Backend.open(folder) }
+                        .Copy(text) => copy(tty, text),
+                        _ => {
+                            let _ = work.try_send(effect.clone())
+                            threads.push_linear(fork { perform_next(work, post) })
+                        }
+                    }
+                }
+            }
+            .Ok(ui.state)
+        } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+        if (try tui.term.Terminal.leave(tty)) is .Err(e) { std.sys.Stdio.eprintln("Failed to restore terminal: ${why(e)}") }
+        Ending.ended(match ended { .Ok(state) => .Ok(goodbye(state)), .Err(e) => .Err(why(e)) })
+        std.tasks.scope_token().cancel()
+        for thread in move threads { thread.join_ok() }
+    }
+    post.mail.release()
+    std.sync.Channel.release(move mail)
+    std.sync.Channel.release(move work)
+}
+
+/// What the system said, as Rust writes it: `Input/output error (os error 5)`.
+fn why(e: std.os.Errno) -> str { "${e.message()} (os error ${e.code})" }
+
+/// Where the threads that ask the engine leave what it answered.
+struct Post { mail: std.sync.Sink<Msg>, bell: u64 }
+
+/// False once the UI has ended.
+fn Post.send(p: Post, move msg: Msg) -> bool needs { tui.term.Bell } {
+    let sent = p.mail.try_send(move msg) is .Ok(_)
+    tui.term.ring(p.bell)
+    sent
+}
+
+fn goodbye(state: State) -> Exit needs { std.sys.Stdio } {
+    if state.upgrade is .Some(.Installed) { return .Restart }
+    let n = state.active()
+    if n > 0 { let _ = try std.sys.Stdio.write_out(if n == 1 { "1 download continues in the background.\n" } else { "$n downloads continue in the background.\n" }) }
+    .Quit
+}
+
+/// The UI's own thread: the state, the screen, and what was typed.
+struct Ui {
+    tty: tui.term.Tty
+    colors: ColorMode
+    state: State
+    painter: tui.draw.Painter
+    reader: tui.term.Reader = tui.term.Reader {}
+    /// More can be typed.
+    typing: bool = true
+    waiting: std.VecDeque<Msg> = std.VecDeque.new<Msg>()
+    drawn: u64
+    /// When to draw again.
+    due: Option<u64> = .None
+}
+
+fn clock() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000) }
+
+fn Ui.new(tty: tui.term.Tty, colors: ColorMode, home: Option<str>) -> Ui needs { tui.term.Terminal, std.sys.Clock, std.sys.Env } fails { std.os.Errno } {
+    let (width, height) = tui.term.Terminal.size(tty)?
+    let now = std.sys.Clock.now()
+    let state = State.new(now, clock(), (width, height), home)
+    state.say(.Info, "Downloads keep running after you quit.")
+    let plain = (std.sys.Env.var("NO_COLOR") ?? "").len() > 0
+    Ui { tty, colors, state: move state, painter: tui.draw.Painter.new(width, height, plain), drawn: now }
+}
+
+fn Ui.draw(mut ui: Ui) needs { tui.term.Terminal, std.sys.Clock } fails { std.os.Errno } {
+    let (width, height) = tui.term.Terminal.size(ui.tty)?
+    let (screen, caret) = tui.view.render(ui.state, width, height, ui.colors)
+    let out = std.bytes.Bytes.new()
+    ui.painter.frame(move screen, caret, mut out)
+    tui.term.Terminal.write(ui.tty, out.view_of())?
+    ui.drawn = std.sys.Clock.now()
+    ui.due = .None
+}
+
+/// Takes in what happened next, or time passing, and answers what that asks to have done. Draws only once
+/// nothing else waits.
+fn Ui.step(mut ui: Ui, mail: std.sync.Channel<Msg>) -> Vec<Effect> needs { tui.term.Terminal, std.sys.Clock } fails { std.os.Errno } {
+    if ui.waiting.is_empty() {
+        ui.gather(mail, .Some(0))?
+        if ui.waiting.is_empty() {
+            if ui.due is .Some(at) { if at <= std.sys.Clock.now() { ui.draw()? } }
+            let wake = ui.state.wake_at()
+            if ui.due is .Some(at) { wake = sooner(wake, at) }
+            ui.sleep_until(mail, wake)?
+        }
+    }
+    let msg = ui.waiting.pop_front() ?? .Tick
+    let now = std.sys.Clock.now()
+    ui.state.now = now
+    ui.state.clock = clock()
+    if ui.state.urgency(msg) is .Some(after) { ui.due = sooner(ui.due, if after == 0 { now } else { std.num.max(ui.drawn + after, now) }) }
+    ui.state.update(move msg)
+}
+
+/// Waits until something happens, or until `wake`.
+fn Ui.sleep_until(mut ui: Ui, mail: std.sync.Channel<Msg>, wake: Option<u64>) needs { tui.term.Terminal, std.sys.Clock } fails { std.os.Errno } {
+    loop {
+        let left: Option<u64> = match wake { .Some(at) => .Some(at.saturating_sub(std.sys.Clock.now())), .None => .None }
+        ui.gather(mail, left)?
+        if !ui.waiting.is_empty() || left == Option.Some(0) { return }
+    }
+}
+
+/// Waits for at most `timeout`, then takes in all that was typed and all that the engine answered.
+fn Ui.gather(mut ui: Ui, mail: std.sync.Channel<Msg>, timeout: Option<u64>) needs { tui.term.Terminal } fails { std.os.Errno } {
+    let woke = tui.term.Terminal.wait(ui.tty, ui.typing, if mail.len() > 0 { .Some(0) } else { timeout })?
+    if woke.resized || woke.resumed {
+        if woke.resumed { ui.painter.forget() }
+        let (width, height) = tui.term.Terminal.size(ui.tty)?
+        ui.waiting.push_back(.Resize(width, height))
+    }
+    if woke.input {
+        let typed = std.bytes.Bytes.zeroed(READ)
+        let n = tui.term.Terminal.read(ui.tty, mut typed.slice_mut(0, READ))
+        if n == 0 { ui.typing = false }
+        for key in ui.reader.keys(typed.view_range(0, n), n == READ) { ui.waiting.push_back(.Key(key)) }
+    }
+    loop { match mail.try_recv() { .Ok(msg) => ui.waiting.push_back(move msg), .Err(_) => return } }
+}
+
+/// Follows the downloads for as long as the UI runs.
+fn watch(post: Post) needs { Backend, tui.term.Bell, std.tasks.Tasks } {
+    loop {
+        let lost: core.Error = match (try Backend.watch({ event => if !(event is .Heartbeat { .. }) { let _ = post.send(.Watch(event.clone())) } })) {
+            .Ok(_) => core.Error.new(.DaemonUnavailable, "the engine closed the connection"),
+            .Err(e) => e,
+        }
+        if !post.send(.WatchLost(lost)) { return }
+        if (try std.tasks.sleep(WATCH_RETRY)) is .Err(_) { return }
+    }
+}
+
+/// What the UI asks for once, as it starts.
+fn ask_once(post: Post) needs { Backend, tui.term.Bell } {
+    if (try Backend.preferences()) is .Ok(preferences) { let _ = post.send(.Preferences(preferences)) }
+    if Backend.machine() is .Some(machine) { let _ = post.send(.Machine(machine)) }
+    if Backend.newer_version() is .Some(latest) { let _ = post.send(.NewerVersion(latest)) }
+}
+
+fn perform_next(work: std.sync.Channel<Effect>, post: Post) needs { Backend, tui.term.Bell } {
+    if work.try_recv() is .Ok(effect) { perform(effect, post) }
+}
+
+/// Asks the engine for `effect` and posts what it answers. `Open` and `Copy` have no answer.
+fn perform(effect: Effect, post: Post) needs { Backend, tui.term.Bell } {
+    let msg: Msg = match effect {
+        .Search { search, query } => .SearchDone {
+            search,
+            result: try Backend.search(query, { result, pending => { let _ = post.send(.SearchUpdate { search, result: result.clone(), pending: pending.clone() }) } }),
+        },
+        .Files(item) => .Files { item, result: try Backend.files(item.reference()) },
+        .Get { release, files } => .Started { release, result: try Backend.get(release.text(), files) },
+        .Play(item) => .Played(try Backend.play(item.reference())),
+        .Job { id, action } => {
+            let hex = id.hex()
+            let result: Result<Vec<core.Change>, core.Error> = match action {
+                .Pause => try Backend.pause(hex),
+                .Resume => try Backend.resume(hex),
+                .Verify => try Backend.verify(hex),
+                .Remove => try Backend.remove(hex),
+            }
+            .Changed { id, action, result }
+        }
+        .FreeSpace => .FreeSpace(Backend.free_space()),
+        .SavePreferences(edit) => .Saved { edit: edit.clone(), result: try Backend.save_preferences(edit) },
+        .Upgrade => .Upgraded(try Backend.upgrade()),
+        .Home { ask } => .Home { ask, result: try Backend.home() },
+        .FindTitles { search, words } => .FoundTitles { search, result: try Backend.titles(words) },
+        .Title { ask, id } => .Title { ask, result: try Backend.title(id) },
+        .PlayTitle(video) => .TitlePlayed(try Backend.play_title(video, { step => { let _ = post.send(.PlayStep(step.clone())) } })),
+        .Open(_) | .Copy(_) => return,
+    }
+    let _ = post.send(move msg)
+}
+
+/// The desktop's clipboard program where there is one. Elsewhere an OSC 52 sequence asks the terminal to set
+/// the clipboard.
+fn copy(tty: tui.term.Tty, text: str) needs { tui.term.Terminal } {
+    if tui.term.Terminal.copy(text) { return }
+    let _ = try tui.term.Terminal.write(tty, "\x1b]52;c;${std.enc.base64_str(text, .Standard)}\x07")
+}

@@ -1,0 +1,49 @@
+namespace tui
+
+/// What the screen asks of the engine. Everything here may block: the UI calls each on a thread of its own,
+/// so a layer can hold one connection per call.
+pub shareable service Backend {
+    /// Runs a search. `partial` gets the results so far and the sources still pending, each time a source
+    /// answers.
+    fn search(query: core.SearchQuery, partial: |core.SearchResult, Vec<str>| -> ()) -> core.SearchResult fails { core.Error };
+    /// The files of a search result or a download. A download's files carry their progress.
+    fn files(reference: str) -> core.FilesReply fails { core.Error };
+    /// Starts downloading a search result. `files` holds exact paths. None means every file.
+    fn get(reference: str, files: Option<Vec<str>>) -> core.GetReply fails { core.Error };
+    /// Streams the video of a search result or a download, with its subtitles, and opens it in a player at
+    /// once. Returns the player's name.
+    fn play(reference: str) -> str fails { core.Error };
+    fn pause(id: str) -> Vec<core.Change> fails { core.Error };
+    fn resume(id: str) -> Vec<core.Change> fails { core.Error };
+    /// Stops tracking a download. Its files stay on disk.
+    fn remove(id: str) -> Vec<core.Change> fails { core.Error };
+    fn verify(id: str) -> Vec<core.Change> fails { core.Error };
+    /// Streams every download's events, starting with `Event.Snapshot`, until the engine goes away.
+    fn watch(event: |core.Event| -> ()) fails { core.Error };
+    /// Free bytes in the default download folder.
+    fn free_space() -> Option<u64>;
+    /// The overrides saved in config.yaml.
+    fn preferences() -> core.Preferences fails { core.Error };
+    /// This machine, detected by the engine's code, so the ranking panel can show it before any search.
+    fn machine() -> Option<core.Machine>;
+    /// Applies `edit` to the overrides in config.yaml, read fresh, and saves the result, which it returns.
+    /// Later searches rank with it, and downloads take their size cap from it.
+    fn save_preferences(edit: Edit) -> core.Preferences fails { core.Error };
+    /// A newer torrential that the engine's last check found, unless updates are off.
+    fn newer_version() -> Option<str>;
+    /// Installs the latest torrential over this binary and returns its version, or None when this binary is
+    /// already the latest.
+    fn upgrade() -> Option<str> fails { core.Error };
+    /// Opens a folder in the desktop's file manager.
+    fn open(folder: str) fails { core.Error };
+    /// The films and episodes to go on with, and the saved titles.
+    fn home() -> core.Home fails { core.Error };
+    /// Films and series named like `words`.
+    fn titles(words: str) -> Vec<core.TitleCard> fails { core.Error };
+    /// One film or series, with where the person stopped and what plays next.
+    fn title(id: core.TitleId) -> core.TitlePage fails { core.Error };
+    /// Plays a film or an episode from the first of its sources that starts, as `torrential play <title id>`
+    /// does, and opens it in a player. `step` gets each step of the play. Returns the player's name and what
+    /// played.
+    fn play_title(video: core.VideoRef, step: |core.AttemptEvent| -> ()) -> (str, core.TitlePlayed) fails { core.Error };
+}

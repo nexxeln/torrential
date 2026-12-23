@@ -1,0 +1,147 @@
+namespace tui.term
+
+/// The terminal the UI is in, as `Terminal.enter` found it.
+@derive(Copy)
+pub struct Tty {
+    /// Keys come from here: standard input, or the controlling terminal where that is something else.
+    input: i32 = 0
+    /// The screen goes to standard output, whatever that is.
+    output: i32 = 1
+    /// The terminal that is put back however the process ends.
+    held: i32 = 1
+    /// What `Bell.ring` ends this terminal's wait with.
+    pub bell: u64 = 0
+}
+
+/// Why a wait ended. None of these: its time ran out, or the bell rang.
+@derive(Copy, Eq, Show)
+pub struct Woke {
+    pub input: bool = false
+    pub resized: bool = false
+    /// The process was suspended and goes on. The screen shows what the shell left on it.
+    pub resumed: bool = false
+}
+
+/// One thread uses it. Any thread may ring the bell.
+pub service Terminal {
+    /// Turns on raw mode and the alternate screen. Whatever ends or suspends the process before `leave`, a
+    /// trap or a signal, puts the terminal back first.
+    fn enter() -> Tty fails { std.os.Errno };
+    /// Columns and rows.
+    fn size(tty: Tty) -> (u16, u16) fails { std.os.Errno };
+    /// Waits for `timeout` nanoseconds, or without end. `keys` is whether typing ends it.
+    fn wait(tty: Tty, keys: bool, timeout: Option<u64>) -> Woke fails { std.os.Errno };
+    /// What was typed, as much as `into` holds. 0 when nothing more will come.
+    fn read(tty: Tty, mut into: [u8]) -> u64;
+    fn write(tty: Tty, bytes: [u8]) fails { std.os.Errno };
+    fn leave(tty: Tty) fails { std.os.Errno };
+    /// Gives `text` to the desktop's own clipboard program. False where there is none.
+    fn copy(text: str) -> bool;
+}
+
+/// Ends the terminal's wait from any thread.
+pub shareable extern service Bell {
+    @target(os: "linux", os: "macos")
+    fn ring(bell: u64) -> i32 = "blood_term_wake";
+}
+
+/// Rings the bell a `Tty` names.
+pub fn ring(bell: u64) needs { Bell } {
+    // Never runs. It names the runtime's half of the bell, which is otherwise left out of a program that opens
+    // no terminal, as a test is.
+    if false { let _ = std.os.TermWakeHandle.inert() }
+    let _ = Bell.ring(bell)
+}
+
+pub layer Terminal.Live: Terminal needs { std.os.Libc, std.sys.Process } {
+    fn enter() -> Tty fails { std.os.Errno } { provide { Bridge } { enter_live()? } }
+    fn size(tty: Tty) -> (u16, u16) fails { std.os.Errno } {
+        let size = std.os.term_winsize(tty.held)?
+        (size.cols, size.rows)
+    }
+    fn wait(tty: Tty, keys: bool, timeout: Option<u64>) -> Woke fails { std.os.Errno } { provide { Bridge } { wait_live(tty, keys, timeout)? } }
+    fn read(tty: Tty, mut into: [u8]) -> u64 { provide { Bridge } { read_live(tty, mut into) } }
+    fn write(tty: Tty, bytes: [u8]) fails { std.os.Errno } { provide { Bridge } { write_live(tty, bytes)? } }
+    fn leave(tty: Tty) fails { std.os.Errno } { provide { Bridge } { leave_live(tty)? } }
+    fn copy(text: str) -> bool { std.os.macos() && pbcopy(text) }
+}
+
+/// Joins the two halves of Blood's own terminal code, which it leaves to the program to do.
+layer Bridge: std.os.TermExitBridge, std.os.TermWaitBridge needs { std.os.Libc } {
+    fn enter_raw(input: i32, output: i32) -> i32 { std.os.term_exit_enter_raw(input, output) }
+    fn abort_enter() -> i32 { std.os.term_exit_abort_enter() }
+    fn write_owned_once(fd: i32, buf: [u8]) -> (i64, i32) { std.os.term_exit_write_owned_once(fd, buf) }
+    fn read_owned_once(fd: i32, mut buf: [u8]) -> (i64, i32) { std.os.term_exit_read_owned_once(fd, mut buf) }
+    fn take_resumed() -> i32 { std.os.term_exit_take_resumed() }
+    fn resume_err_for(fd: i32) -> i32 { std.os.term_exit_resume_err_for(fd) }
+    fn resume_err_for_wait(fd: i32, extra_fd: i32) -> i32 { std.os.term_exit_resume_err_for_wait(fd, extra_fd) }
+    fn wait_watch_tty(fd: i32, extra_fd: i32, owner_in: i32, owner_out: i32) -> i32 { std.os.term_exit_wait_watch_tty(fd, extra_fd, owner_in, owner_out) }
+}
+
+fn checked(errno: i32) fails { std.os.Errno } { if errno != 0 { fail std.os.Errno { code: if errno < 0 { -errno } else { errno } } } }
+
+fn is_terminal(fd: i32) -> bool needs { std.os.Libc } {
+    let size: Option<std.sys.Winsize> = try std.os.term_winsize(fd)
+    size.is_some()
+}
+
+/// What puts the screen back: out of the alternate screen, with the cursor on.
+const BACK: str = "\x1b[?1049l\x1b[?25h"
+
+fn enter_live() -> Tty needs { std.os.Libc, std.os.TermExitBridge } fails { std.os.Errno } {
+    let input: i32 = if is_terminal(0) { 0 } else { std.os.Libc.open("/dev/tty", std.os.O_RDWR | std.os.O_CLOEXEC, 0)? }
+    let held: i32 = if is_terminal(1) { 1 } else { input }
+    checked(std.os.term_enter(input, held))?
+    let (bell, refused) = std.os.term_wake_open()
+    let tty = Tty { input, held, bell: bell.to_u64() }
+    let on = tui.draw.ENTER
+    let failed = if refused != 0 { refused } else if held == 1 { std.os.term_exit_step_for(held, 1, on, BACK) } else { 0 }
+    if failed != 0 { let _ = std.os.term_abort() }
+    checked(failed)?
+    if held != 1 { write_live(tty, on)? }
+    tty
+}
+
+fn wait_live(tty: Tty, keys: bool, timeout: Option<u64>) -> Woke needs { std.os.Libc, std.os.TermWaitBridge } fails { std.os.Errno } {
+    let ns: i64 = match timeout { .Some(ns) => std.num.min(ns, 0x7FFF_FFFF_FFFF_FFFF).to_i64(), .None => -1 }
+    let got = std.os.term_wait_ex_for(if keys { tty.input } else { -1 }, -1, tty.input, tty.held, ns)
+    if got == -std.os.EINTR { return Woke {} }
+    if got < 0 { checked(got)? }
+    Woke { input: got & 1 != 0, resized: got & 2 != 0, resumed: got & 16 != 0 }
+}
+
+fn read_live(tty: Tty, mut into: [u8]) -> u64 needs { std.os.Libc, std.os.TermExitBridge, std.os.TermWaitBridge } {
+    loop {
+        let got = std.os.term_read_once(tty.input, mut into)
+        if got >= 0 { return got.to_u64() }
+        if got != -std.os.EINTR.to_i64() && got != -std.os.EAGAIN.to_i64() { return 0 }
+        let _ = std.os.term_poll(tty.input, std.os.POLLIN, 25)
+    }
+}
+
+fn write_live(tty: Tty, bytes: [u8]) needs { std.os.Libc, std.os.TermExitBridge } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let put = std.os.term_write_once(tty.output, bytes[at..bytes.len])
+        if put > 0 { at += put.to_u64() } else if put == -std.os.EAGAIN.to_i64() || put == -std.os.EINTR.to_i64() {
+            let _ = std.os.term_poll(tty.output, std.os.POLLOUT, 25)
+        } else { checked(if put == 0 { std.os.EIO } else { put.to_i32() })? }
+    }
+}
+
+fn leave_live(tty: Tty) needs { std.os.Libc, std.os.TermExitBridge } fails { std.os.Errno } {
+    let _ = std.os.term_wake_close()
+    // Without a terminal named, what was typed ahead stays for the shell.
+    let _ = std.os.term_leave(-1)
+    checked(std.os.term_exit_finish_for(tty.held, 1))?
+    if tty.held != 1 { write_live(tty, BACK)? }
+}
+
+fn pbcopy(text: str) -> bool needs { std.sys.Process } {
+    try {
+        let child = std.sys.spawn_stdin(std.sys.Command { program: "pbcopy", args: [], cwd: "", stdout: .Null, stderr: .Inherit, timeout_ns: 0 })?
+        let _ = try child.write_all(text)
+        let _ = try std.sys.PipeChild.close(move child)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
