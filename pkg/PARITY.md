@@ -168,34 +168,34 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 |---|---:|---|
 | `cli.rs` | 808 | Done |
 | `client/changes.rs` | 86 | Done |
-| `client/connect.rs` | 502 | To do |
-| `client/devices.rs` | 196 | To do |
-| `client/doctor/mod.rs` | 251 | To do |
-| `client/doctor/probe.rs` | 70 | To do |
-| `client/engine.rs` | 186 | To do |
+| `client/connect.rs` | 502 | Done |
+| `client/devices.rs` | 196 | Done |
+| `client/doctor/mod.rs` | 251 | Done |
+| `client/doctor/probe.rs` | 70 | Done |
+| `client/engine.rs` | 186 | Done |
 | `client/files.rs` | 121 | Done |
-| `client/get.rs` | 159 | To do |
-| `client/indexers.rs` | 125 | To do |
-| `client/launch.rs` | 248 | To do |
-| `client/mod.rs` | 282 | To do |
-| `client/play.rs` | 452 | To do |
-| `client/pull.rs` | 419 | To do |
-| `client/remote.rs` | 214 | To do |
+| `client/get.rs` | 159 | Done |
+| `client/indexers.rs` | 125 | Done |
+| `client/launch.rs` | 248 | Done, without the Windows part |
+| `client/mod.rs` | 282 | Done |
+| `client/play.rs` | 452 | Done |
+| `client/pull.rs` | 419 | Done |
+| `client/remote.rs` | 214 | Done |
 | `client/rows.rs` | 148 | Done |
-| `client/search.rs` | 98 | To do |
-| `client/server.rs` | 149 | To do |
-| `client/setup.rs` | 134 | To do |
+| `client/search.rs` | 98 | Done |
+| `client/server.rs` | 149 | Done |
+| `client/setup.rs` | 134 | Done |
 | `client/skill.rs` | 130 | Done |
 | `client/status.rs` | 110 | Done |
-| `client/titles/mod.rs` | 229 | To do |
+| `client/titles/mod.rs` | 229 | Done |
 | `client/titles/view.rs` | 291 | Done |
-| `client/tui.rs` | 208 | To do |
-| `client/tv.rs` | 238 | To do |
-| `client/update.rs` | 121 | To do |
-| `client/wait.rs` | 555 | To do |
-| `client/web.rs` | 38 | To do |
-| `completions.rs` | 54 | Done, except that no download IDs come until the connection to the engine is here |
-| `main.rs` | 162 | Started: help, usage errors, `schema`, `completions` |
+| `client/tui.rs` | 208 | Done, without the Windows part |
+| `client/tv.rs` | 238 | Done |
+| `client/update.rs` | 121 | Done |
+| `client/wait.rs` | 555 | Done |
+| `client/web.rs` | 38 | Done |
+| `completions.rs` | 54 | Done |
+| `main.rs` | 162 | Done, without the Windows parts |
 | `output/format.rs` | 119 | Done |
 | `output/mod.rs` | 368 | Done |
 | `output/theme.rs` | 44 | Done |
