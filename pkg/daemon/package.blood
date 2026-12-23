@@ -5,7 +5,6 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
-        Dep { name: "yaml", source: .Blood },
         Dep { name: "core" },
         Dep { name: "search", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] },
         Dep { name: "fetch", caps: [.Clock, .Env, .Fs, .Net, .Random] },

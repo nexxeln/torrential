@@ -1,0 +1,479 @@
+// Ported from granit-parser 2.0.0, src/scanner.rs, src/char_traits.rs, src/input/str.rs and src/error.rs
+// (MIT OR Apache-2.0, used here under MIT). Its notices are in LICENSE-yaml.md.
+
+/// The scanner of config.yaml's reader: from text to YAML tokens, one at a time, so that what is wrong
+/// further down is found only once everything above it is read.
+namespace daemon.yaml
+
+fn wrong(line: u64, message: str) -> Problem { Problem { line: .Some(line), message: message.clone() } }
+
+/// A place in the text: its byte, its character, its line from 1 and its column from 0.
+@derive(Copy)
+struct Mark { at: u64, index: u64, line: u64, col: i64 }
+
+@derive(Copy, Eq)
+enum Kind {
+    StreamStart, StreamEnd, Version, Prefix, Reserved, DocumentStart, DocumentEnd,
+    BlockSequenceStart, BlockMappingStart, BlockEnd,
+    FlowSequenceStart, FlowSequenceEnd, FlowMappingStart, FlowMappingEnd,
+    BlockEntry, FlowEntry, Key, Value, Alias, Anchor, Tag, Scalar,
+}
+
+/// `a` and `b` are texts by their number: a scalar, a name, or a tag's handle and suffix. For `Version`, `a`
+/// is the major version itself.
+@derive(Copy)
+struct Token {
+    kind: Kind
+    start: Mark
+    end: Mark
+    a: u64 = 0
+    b: u64 = 0
+    plain: bool = false
+    /// Whether the text differs from what the file holds, so that the original kept a copy of it.
+    owned: bool = false
+}
+
+/// A key without `?`, which only the `:` after it tells from a value.
+@derive(Copy)
+struct SimpleKey { possible: bool, required: bool, number: u64, mark: Mark }
+
+@derive(Copy)
+struct Indent { indent: i64, block_end: bool }
+
+const KEY_LOOKAHEAD: u64 = 1024
+const NESTING: u64 = 255
+const DIRECTIVE_BYTES: u64 = 1024
+const DIRECTIVE_WORDS: u64 = 16
+
+const NO_LIMIT: u64 = 0xffff_ffff_ffff_ffff
+
+const TOO_DEEP: str = "recursion limit exceeded"
+const LONG_DIRECTIVE: str = "directive exceeds the configured limit of 1024 bytes"
+const KEY_EXPECTED: str = "simple key expected ':'"
+const NO_URI: str = "while parsing a tag, did not find expected tag URI"
+const MISPLACED_COLON: str = "illegal placement of ':' indicator"
+
+struct Scanner {
+    text: str
+    mark: Mark = Mark { at: 0, index: 0, line: 1, col: 0 }
+    /// Every text a token names. The first two are `~` and the empty one.
+    texts: Vec<str> = ["~", ""]
+    tokens: Vec<Token> = []
+    /// How many of `tokens` are given out already.
+    head: u64 = 0
+    given: u64 = 0
+    started: bool = false
+    ready: bool = false
+    /// A byte order mark may stand here.
+    prefix_allowed: bool = true
+    /// Where a `:` right after a quoted key or a closed bracket is a value's.
+    adjacent_at: u64 = 0
+    key_allowed: bool = true
+    /// One for each open bracket, and one for outside them.
+    keys: Vec<SimpleKey> = []
+    first_key: Option<u64> = .None
+    indent: i64 = -1
+    indents: Vec<Indent> = []
+    flow_level: u64 = 0
+    block_level: u64 = 0
+    leading: bool = true
+    flow_mapping_started: Vec<bool> = []
+    /// For each open `[`: the depth of the mapping without braces inside it, or 0.
+    implicit_mappings: Vec<u64> = []
+    /// The line of the comment that ended a plain scalar.
+    interrupted: Option<u64> = .None
+    key_tab_pending: bool = false
+    brackets: Vec<(u64, u32)> = []
+}
+
+fn is_break(c: u32) -> bool { c == '\n' || c == '\r' }
+
+fn is_breakz(c: u32) -> bool { is_break(c) || c == 0 }
+
+fn is_blank(c: u32) -> bool { c == ' ' || c == '\t' }
+
+fn is_blank_or_breakz(c: u32) -> bool { is_blank(c) || is_breakz(c) }
+
+fn is_flow(c: u32) -> bool { c == ',' || c == '[' || c == ']' || c == '{' || c == '}' }
+
+fn is_printable(c: u32) -> bool {
+    c >= 0x20 && c <= 0x7e || c == '\t' || c == '\n' || c == '\r' || c == 0x85
+        || c >= 0xa0 && c <= 0xd7ff || c >= 0xe000 && c <= 0xfffd || c >= 0x10000
+}
+
+const BOM: u32 = 0xfeff
+
+/// Whether `c` can be in a word: printable, and neither space nor a byte order mark.
+fn is_word(c: u32) -> bool { is_printable(c) && !is_break(c) && c != BOM && !is_blank(c) }
+
+fn is_alnum(c: u32) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+fn is_uri(c: u32) -> bool {
+    if is_alnum(c) { return true }
+    match c {
+        '-' | '#' | ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | ',' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')' | '[' | ']' | '%' => true,
+        _ => false,
+    }
+}
+
+fn is_tag(c: u32) -> bool { is_uri(c) && !is_flow(c) && c != '!' }
+
+fn hex(c: u32) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// `c` as Rust's `escape_default` writes it.
+fn escaped(c: u32) -> str {
+    match c {
+        '\t' => return "\\t",
+        '\n' => return "\\n",
+        '\r' => return "\\r",
+        '\'' => return "\\'",
+        '"' => return "\\\"",
+        '\\' => return "\\\\",
+        _ => {}
+    }
+    let out = ""
+    if c >= 0x20 && c <= 0x7e { std.text.push_scalar(mut out, c) } else { push_code(mut out, c) }
+    out
+}
+
+/// Writes `c` as `\u{..}`.
+fn push_code(mut out: str, c: u32) {
+    out.push("\\u{")
+    let shift: u32 = 20
+    while shift > 0 && c >> shift == 0 { shift -= 4 }
+    loop {
+        std.text.push_byte(mut out, std.enc.hex_digit_lower((c >> shift & 15).to_u64()))
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.push("}")
+}
+
+fn unexpected(line: u64, c: u32) -> Problem { wrong(line, "unexpected character: `${escaped(c)}'") }
+
+fn unclosed(bracket: (u64, u32)) -> Problem { wrong(bracket.0, "unclosed bracket '${escaped(bracket.1)}'") }
+
+fn unprintable(text: str) -> Option<u32> {
+    for c in text.chars() { if !is_printable(c) { return .Some(c) } }
+    .None
+}
+
+fn Scanner.fail_here(s: Scanner, message: str) -> Problem { wrong(s.mark.line, message) }
+
+fn Scanner.at_end(s: Scanner) -> bool { s.mark.at >= s.text.len() }
+
+fn Scanner.byte(s: Scanner, n: u64) -> u8 {
+    let at = s.mark.at + n
+    if at < s.text.len() { std.text.byte(s.text, at) } else { 0 }
+}
+
+/// The next character, or 0 at the end.
+fn Scanner.peek(s: Scanner) -> u32 {
+    let b = s.byte(0)
+    if b < 0x80 { b.to_u32() } else { std.text.decode_char(s.text, s.mark.at).c }
+}
+
+/// The character `n` after the next one, or 0 past the end.
+fn Scanner.nth(s: Scanner, n: u64) -> u32 {
+    let at = s.mark.at
+    for _ in 0..n { at = s.after(at) }
+    if at >= s.text.len() { 0 } else { std.text.decode_char(s.text, at).c }
+}
+
+/// Where the character after the one at `at` starts.
+fn Scanner.after(s: Scanner, at: u64) -> u64 {
+    if at >= s.text.len() { return at }
+    let b = std.text.byte(s.text, at)
+    if b < 0x80 { at + 1 } else if b < 0xe0 { at + 2 } else if b < 0xf0 { at + 3 } else { at + 4 }
+}
+
+fn Scanner.at_breakz(s: Scanner) -> bool { is_breakz(s.byte(0).to_u32()) }
+
+/// Whether a line break is next.
+fn Scanner.at_break(s: Scanner) -> bool { is_break(s.byte(0).to_u32()) }
+
+fn Scanner.at_blank(s: Scanner) -> bool { is_blank(s.byte(0).to_u32()) }
+
+fn Scanner.is_marker(s: Scanner, b: u8) -> bool {
+    s.byte(0) == b && s.byte(1) == b && s.byte(2) == b && is_blank_or_breakz(s.byte(3).to_u32())
+}
+
+/// Whether `---` or `...` is next, with nothing right after it.
+fn Scanner.is_document_indicator(s: Scanner) -> bool { s.is_marker('-') || s.is_marker('.') }
+
+/// Whether the next character can go on a plain scalar.
+fn Scanner.is_plain(s: Scanner, in_flow: bool) -> bool {
+    let c = s.byte(0).to_u32()
+    if c == ':' {
+        let next = s.byte(1).to_u32()
+        return !(is_blank_or_breakz(next) || in_flow && is_flow(next))
+    }
+    !(in_flow && is_flow(c))
+}
+
+fn Scanner.skip_blank(mut s: Scanner) {
+    s.mark.at = s.after(s.mark.at)
+    s.mark.index += 1
+    s.mark.col += 1
+}
+
+fn Scanner.skip(mut s: Scanner) {
+    s.skip_blank()
+    s.leading = false
+}
+
+fn Scanner.skip_many(mut s: Scanner, n: u64) { for _ in 0..n { s.skip() } }
+
+/// Passes one line break: `\r\n`, `\n` or `\r`.
+fn Scanner.skip_break(mut s: Scanner) {
+    if !s.at_break() { return }
+    if s.byte(0) == '\r' && s.byte(1) == '\n' { s.skip_blank() }
+    s.mark.at += 1
+    s.mark.index += 1
+    s.mark.line += 1
+    s.mark.col = 0
+    s.leading = true
+}
+
+fn Scanner.skip_comment(mut s: Scanner) fails { Problem } {
+    s.skip_blank()
+    while !s.at_breakz() && is_printable(s.peek()) { s.skip_blank() }
+    s.printable()?
+}
+
+fn Scanner.printable(s: Scanner) fails { Problem } {
+    let c = s.peek()
+    if !s.at_end() && !is_printable(c) { fail unexpected(s.mark.line, c) }
+}
+
+/// What stood before the end of a line.
+@derive(Copy)
+struct Gap { tabs: bool, spaces: bool }
+
+fn Scanner.skip_blanks(mut s: Scanner, tabs: bool) -> Gap {
+    let gap = Gap { tabs: false, spaces: false }
+    loop {
+        if s.byte(0) == ' ' { gap.spaces = true } else if tabs && s.byte(0) == '\t' { gap.tabs = true } else { return gap }
+        s.skip_blank()
+    }
+}
+
+fn Scanner.skip_to_line_end(mut s: Scanner, tabs: bool) -> Gap fails { Problem } {
+    let gap = s.skip_blanks(tabs)
+    if s.byte(0) == '#' {
+        if !gap.tabs && !gap.spaces { fail s.fail_here("comments must be separated from other tokens by whitespace") }
+        s.skip_comment()?
+    }
+    gap
+}
+
+fn Scanner.keep(mut s: Scanner, move text: str) -> u64 {
+    s.texts.push(move text)
+    s.texts.len() - 1
+}
+
+fn Scanner.slice(s: Scanner, from: u64, to: u64) -> str { s.text[from..to].clone() }
+
+fn Scanner.queued(s: Scanner) -> u64 { s.tokens.len() - s.head }
+
+fn Scanner.push(mut s: Scanner, kind: Kind, start: Mark, end: Mark) { s.tokens.push(Token { kind, start, end }) }
+
+/// Puts a token before the one at `i` of those not yet given out.
+fn Scanner.insert(mut s: Scanner, i: u64, kind: Kind, mark: Mark) {
+    let token = Token { kind, start: mark, end: mark }
+    s.tokens.push(token)
+    let j = s.tokens.len() - 1
+    while j > s.head + i { s.tokens[j] = s.tokens[j - 1]; j -= 1 }
+    s.tokens[j] = token
+}
+
+/// The next token. The last one is `StreamEnd`.
+fn Scanner.next(mut s: Scanner) -> Token fails { Problem } {
+    if !s.ready { s.fetch_more()? }
+    let token = s.tokens[s.head]
+    s.head += 1
+    if s.head == s.tokens.len() {
+        s.tokens.clear()
+        s.head = 0
+    } else if s.head >= 1024 {
+        let n = s.queued()
+        for i in 0..n { s.tokens[i] = s.tokens[s.head + i] }
+        s.tokens.truncate(n)
+        s.head = 0
+    }
+    s.ready = false
+    s.given += 1
+    token
+}
+
+/// Reads until the next token cannot turn out to start a key.
+fn Scanner.fetch_more(mut s: Scanner) fails { Problem } {
+    loop {
+        if s.queued() > 0 {
+            s.expire_keys()?
+            let last = s.tokens[s.tokens.len() - 1].kind
+            if last == Kind.DocumentEnd || last == Kind.DocumentStart { break }
+            let more = match s.first_key { .Some(i) => s.keys[i].number == s.given, .None => false }
+            if !more { break }
+        }
+        s.fetch()?
+    }
+    s.ready = true
+}
+
+/// Gives up on keys whose `:` can no longer come.
+fn Scanner.expire_keys(mut s: Scanner) fails { Problem } {
+    while s.first_key is .Some(i) {
+        let key = s.keys[i]
+        let late = s.flow_level == 0 && key.mark.line < s.mark.line
+        if !late && s.mark.index - std.num.min<u64>(key.mark.index, s.mark.index) <= KEY_LOOKAHEAD { return }
+        if key.required { fail wrong(key.mark.line, KEY_EXPECTED) }
+        s.keys[i].possible = false
+        let next = i + 1
+        while next < s.keys.len() && !s.keys[next].possible { next += 1 }
+        s.first_key = if next < s.keys.len() { .Some(next) } else { .None }
+    }
+}
+
+fn Scanner.fetch(mut s: Scanner) fails { Problem } {
+    if !s.started {
+        s.started = true
+        s.push(.StreamStart, s.mark, s.mark)
+        s.keys.push(SimpleKey { possible: false, required: false, number: 0, mark: s.mark })
+        return
+    }
+    while s.skip_to_token()? { if s.queued() > 0 { return } }
+    s.expire_keys()?
+    s.unroll(s.mark.col)
+    if s.at_end() { return s.fetch_stream_end()? }
+    s.printable()?
+    if s.mark.col == 0 {
+        if s.byte(0) == '%' { return s.fetch_directive()? }
+        if s.is_marker('-') { return s.fetch_document_indicator(.DocumentStart)? }
+        if s.is_marker('.') {
+            s.fetch_document_indicator(.DocumentEnd)?
+            let _ = s.skip_to_line_end(true)?
+            if !s.at_breakz() { fail s.fail_here("invalid content after document end marker") }
+            return
+        }
+    }
+    s.prefix_allowed = false
+    let c = s.peek()
+    let next = s.nth(1)
+    let apart = is_blank_or_breakz(next)
+    match c {
+        '[' => return s.fetch_flow_start(.FlowSequenceStart)?,
+        '{' => return s.fetch_flow_start(.FlowMappingStart)?,
+        ']' => return s.fetch_flow_end(.FlowSequenceEnd, '[', ']')?,
+        '}' => return s.fetch_flow_end(.FlowMappingEnd, '{', '}')?,
+        ',' => return s.fetch_flow_entry()?,
+        '-' if apart => return s.fetch_block_entry()?,
+        '?' if apart => return s.fetch_key()?,
+        ':' if apart => return s.fetch_value()?,
+        ':' if s.flow_level > 0 && (is_flow(next) || s.mark.index == s.adjacent_at) => return s.fetch_flow_value(next)?,
+        '*' => return s.fetch_anchor(.Alias)?,
+        '&' => return s.fetch_anchor(.Anchor)?,
+        '!' => return s.fetch_tag()?,
+        '|' if s.flow_level == 0 => return s.fetch_block_scalar(true)?,
+        '>' if s.flow_level == 0 => return s.fetch_block_scalar(false)?,
+        '\'' | '"' => return s.fetch_flow_scalar(c)?,
+        BOM => fail s.fail_here("a BOM must not appear inside a document"),
+        '|' | '>' | '%' | '@' | '`' => fail unexpected(s.mark.line, c),
+        _ => s.fetch_plain_scalar()?,
+    }
+}
+
+fn Scanner.pass_break(mut s: Scanner) {
+    s.skip_break()
+    if s.flow_level == 0 { s.key_allowed = true }
+}
+
+/// Passes what stands between tokens, up to the end of a comment. Answers whether it stopped after one.
+fn Scanner.skip_to_token(mut s: Scanner) -> bool fails { Problem } {
+    loop {
+        let c = s.byte(0)
+        if s.key_tab_pending {
+            if c == '\t' { s.skip_key_tab()?; continue }
+            if !(c == ' ' || c == '\n' || c == '\r' || c == '#') { s.key_tab_pending = false }
+        }
+        if c == '\t' && !s.indents.is_empty() && s.leading && s.mark.col < s.indent {
+            let _ = s.skip_blanks(true)
+            if s.byte(0) == '#' { continue }
+            if !s.at_breakz() { fail s.fail_here("tabs disallowed within this context (block indentation)") }
+            if s.at_break() { s.pass_break() }
+        } else if c == '\t' || c == ' ' { s.skip_blank() }
+        else if c == '\n' || c == '\r' { s.pass_break() }
+        else if c == '#' {
+            s.skip_comment()?
+            if s.at_break() { s.pass_break() }
+            return true
+        } else if c >= 0x80 && s.prefix_allowed && s.flow_level == 0 && s.mark.col == 0 && s.peek() == BOM {
+            s.mark.at += 3
+            s.mark.index += 1
+        } else { break }
+    }
+    if s.interrupted is .Some(line) {
+        s.interrupted = .None
+        if s.flow_level == 0 && s.mark.line == line + 1 && s.mark.col > s.indent && !s.at_end() && !s.is_document_indicator() && s.is_plain(false) {
+            fail wrong(line, "comment intercepting the multiline text")
+        }
+    }
+    false
+}
+
+fn Scanner.skip_key_tab(mut s: Scanner) fails { Problem } {
+    if s.leading && s.mark.col <= s.indent {
+        let _ = s.skip_blanks(true)
+        if s.byte(0) != '#' && !s.at_breakz() { fail s.fail_here("tabs disallowed in this context") }
+    } else { s.skip_blank() }
+    s.key_allowed = false
+}
+
+/// Passes what stands between `?` and its key, up to the end of a comment. Answers whether it stopped after one.
+fn Scanner.skip_after_key(mut s: Scanner) -> bool fails { Problem } {
+    let apart = false
+    loop {
+        match s.byte(0) {
+            ' ' => s.skip_blank(),
+            '\t' => s.skip_key_tab()?,
+            '\n' | '\r' => s.pass_break(),
+            '#' => {
+                s.skip_comment()?
+                if apart { return true }
+                continue
+            }
+            _ => break,
+        }
+        apart = true
+    }
+    if !apart && !s.at_end() { fail s.fail_here("expected whitespace") }
+    false
+}
+
+fn Scanner.fetch_stream_end(mut s: Scanner) fails { Problem } {
+    if !s.brackets.is_empty() { fail unclosed(s.brackets[s.brackets.len() - 1]) }
+    for i in 0..s.keys.len() {
+        if s.keys[i].required && s.keys[i].possible { fail wrong(s.keys[i].mark.line, KEY_EXPECTED) }
+        s.keys[i].possible = false
+    }
+    s.first_key = .None
+    s.unroll(-1)
+    s.key_allowed = false
+    s.push(.StreamEnd, s.mark, s.mark)
+}
+
+fn Scanner.fetch_document_indicator(mut s: Scanner, kind: Kind) fails { Problem } {
+    if !s.brackets.is_empty() { fail unclosed(s.brackets[s.brackets.len() - 1]) }
+    s.unroll(-1)
+    s.remove_key()?
+    s.key_allowed = false
+    let start = s.mark
+    s.skip_many(3)
+    s.prefix_allowed = kind == Kind.DocumentEnd
+    s.push(kind, start, s.mark)
+}

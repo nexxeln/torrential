@@ -102,151 +102,129 @@ struct File {
     public_address: Option<Spot> = .None
 }
 
-const FILE_KEYS: str = "downloads, sources, preferences, updates, player, subtitles, catalog, ffmpeg, plays, server, torrent_interface, public_address"
+const FILE_KEYS: [str; 12] = ["downloads", "sources", "preferences", "updates", "player", "subtitles", "catalog", "ffmpeg", "plays", "server", "torrent_interface", "public_address"]
 
-fn spot(n: daemon.yaml.Node) -> Option<Spot> fails { daemon.yaml.Problem } {
-    let line = n.line
-    match n.optional()? { .Some(text) => .Some(Spot { text, line }), .None => .None }
+fn spot(mut r: daemon.yaml.Reader) -> Option<Spot> fails { daemon.yaml.Fault } {
+    if r.absent()? { return .None }
+    let line = r.line()?
+    .Some(Spot { text: r.string()?, line })
 }
 
-fn screen(n: daemon.yaml.Node) -> Option<core.Screen> fails { daemon.yaml.Problem } {
+fn screen(mut r: daemon.yaml.Reader) -> Option<core.Screen> fails { daemon.yaml.Fault } {
     let all = [core.Screen.Phone, core.Screen.Laptop, core.Screen.Tv, core.Screen.Tv4k]
-    match n.choice(["phone", "laptop", "tv", "tv-4k"])? { .Some(i) => .Some(all[i]), .None => .None }
+    if r.absent()? { .None } else { .Some(all[r.choice("Screen", ["phone", "laptop", "tv", "tv-4k"])?]) }
 }
 
-fn playback(n: daemon.yaml.Node) -> Option<core.Playback> fails { daemon.yaml.Problem } {
+fn playback(mut r: daemon.yaml.Reader) -> Option<core.Playback> fails { daemon.yaml.Fault } {
     let all = [core.Playback.HevcHdr, core.Playback.Hevc, core.Playback.H264]
-    match n.choice(["hevc-hdr", "hevc", "h264"])? { .Some(i) => .Some(all[i]), .None => .None }
+    if r.absent()? { .None } else { .Some(all[r.choice("Playback", ["hevc-hdr", "hevc", "h264"])?]) }
 }
 
-fn policy(n: daemon.yaml.Node) -> Policy fails { daemon.yaml.Problem } {
+fn policy(mut r: daemon.yaml.Reader) -> Policy fails { daemon.yaml.Fault } {
     let all = [Policy.Notify, Policy.Auto, Policy.Off]
-    match n.choice(["notify", "auto", "off"])? { .Some(i) => all[i], .None => .Auto }
+    if r.absent()? { .Auto } else { all[r.choice("Policy", ["notify", "auto", "off"])?] }
 }
 
-fn overrides(n: daemon.yaml.Node) -> Overrides fails { daemon.yaml.Problem } {
+fn flag(mut r: daemon.yaml.Reader, unset: bool) -> bool fails { daemon.yaml.Fault } { if r.absent()? { unset } else { r.boolean()? } }
+
+fn overrides(mut r: daemon.yaml.Reader) -> Overrides fails { daemon.yaml.Fault } {
     let out = Overrides {}
-    if n.is_null() { return out }
-    let entries = n.entries()?
-    for i in 0..entries.len {
-        let name = daemon.yaml.member(entries, i)?
-        let value = entries[i].value
+    if r.absent()? { return out }
+    let m = r.members()?
+    while r.member(mut m, ["screen", "max_size", "playback", "language"])? is .Some(name) {
         match name {
-            "screen" => out.screen = screen(value)?,
-            "max_size" => out.max_size = spot(value)?,
-            "playback" => out.playback = playback(value)?,
-            "language" => out.language = spot(value)?,
-            _ => fail daemon.yaml.unknown(entries[i], name, "screen, max_size, playback, language"),
+            "screen" => out.screen = screen(mut r)?,
+            "max_size" => out.max_size = spot(mut r)?,
+            "playback" => out.playback = playback(mut r)?,
+            _ => out.language = spot(mut r)?,
         }
     }
     out
 }
 
-fn torznab(n: daemon.yaml.Node) -> Torznab fails { daemon.yaml.Problem } {
+fn torznab(mut r: daemon.yaml.Reader) -> Torznab fails { daemon.yaml.Fault } {
     let name: Option<str> = .None
     let url: Option<str> = .None
     let api_key: Option<Spot> = .None
     let api_key_env: Option<Spot> = .None
-    if !n.is_null() {
-        let entries = n.entries()?
-        for i in 0..entries.len {
-            let member = daemon.yaml.member(entries, i)?
-            let value = entries[i].value
-            match member {
-                "name" => name = .Some(value.string()?),
-                "url" => url = .Some(value.string()?),
-                "api_key" => api_key = spot(value)?,
-                "api_key_env" => api_key_env = spot(value)?,
-                _ => fail daemon.yaml.unknown(entries[i], member, "name, url, api_key, api_key_env"),
-            }
+    let m = r.members()?
+    while r.member(mut m, ["name", "url", "api_key", "api_key_env"])? is .Some(member) {
+        match member {
+            "name" => name = .Some(r.string()?),
+            "url" => url = .Some(r.string()?),
+            "api_key" => api_key = spot(mut r)?,
+            _ => api_key_env = spot(mut r)?,
         }
     }
-    Torznab { name: name ?? fail daemon.yaml.missing(n, "name"), url: url ?? fail daemon.yaml.missing(n, "url"), api_key, api_key_env }
+    Torznab { name: name ?? fail m.missing("name"), url: url ?? fail m.missing("url"), api_key, api_key_env }
 }
 
-fn torznab_list(n: daemon.yaml.Node) -> Vec<Torznab> fails { daemon.yaml.Problem } {
+fn torznab_list(mut r: daemon.yaml.Reader) -> Vec<Torznab> fails { daemon.yaml.Fault } {
     let out: Vec<Torznab> = []
-    if n.is_null() { return out }
-    for item in n.items()? { out.push(torznab(item)?) }
+    let items = r.list("struct Torznab")?
+    while r.item(mut items)? { out.push(torznab(mut r)?) }
     out
 }
 
-fn sources(n: daemon.yaml.Node) -> Sources fails { daemon.yaml.Problem } {
+fn sources(mut r: daemon.yaml.Reader) -> Sources fails { daemon.yaml.Fault } {
     let out = Sources {}
-    if n.is_null() { return out }
-    let entries = n.entries()?
-    for i in 0..entries.len {
-        let name = daemon.yaml.member(entries, i)?
-        let value = entries[i].value
+    let m = r.members()?
+    while r.member(mut m, ["disabled", "torznab"])? is .Some(name) {
+        if name == "torznab" { out.torznab = torznab_list(mut r)?; continue }
+        let items = r.list("a string")?
+        while r.item(mut items)? { out.disabled.push(r.string()?) }
+    }
+    out
+}
+
+fn sole_spot(mut r: daemon.yaml.Reader, known: [str]) -> Option<Spot> fails { daemon.yaml.Fault } {
+    let out: Option<Spot> = .None
+    let m = r.members()?
+    while r.member(mut m, known)? is .Some(_) { out = spot(mut r)? }
+    out
+}
+
+fn sole_flag(mut r: daemon.yaml.Reader, known: [str]) -> bool fails { daemon.yaml.Fault } {
+    let out = true
+    let m = r.members()?
+    while r.member(mut m, known)? is .Some(_) { out = flag(mut r, true)? }
+    out
+}
+
+fn catalog(mut r: daemon.yaml.Reader, mut out: File) fails { daemon.yaml.Fault } {
+    let m = r.members()?
+    while r.member(mut m, ["online", "endpoint"])? is .Some(name) {
+        if name == "online" { out.catalog_online = flag(mut r, true)? }
+        else { out.catalog_endpoint = if r.absent()? { .None } else { .Some(r.string()?) } }
+    }
+}
+
+fn members(mut r: daemon.yaml.Reader) -> File fails { daemon.yaml.Fault } {
+    let out = File {}
+    let m = r.members()?
+    while r.member(mut m, FILE_KEYS)? is .Some(name) {
         match name {
-            "disabled" => if !value.is_null() { for item in value.items()? { out.disabled.push(item.string()?) } },
-            "torznab" => out.torznab = torznab_list(value)?,
-            _ => fail daemon.yaml.unknown(entries[i], name, "disabled, torznab"),
+            "downloads" => out.downloads_dir = sole_spot(mut r, ["dir"])?,
+            "sources" => out.sources = sources(mut r)?,
+            "preferences" => out.preferences = overrides(mut r)?,
+            "updates" => out.updates = policy(mut r)?,
+            "player" => out.player = spot(mut r)?,
+            "subtitles" => out.subtitles_online = sole_flag(mut r, ["online"])?,
+            "catalog" => catalog(mut r, mut out)?,
+            "ffmpeg" => out.ffmpeg_fetch = sole_flag(mut r, ["fetch"])?,
+            "plays" => out.plays_max = sole_spot(mut r, ["max"])?,
+            "server" => out.server = flag(mut r, false)?,
+            "torrent_interface" => out.torrent_interface = spot(mut r)?,
+            _ => out.public_address = spot(mut r)?,
         }
     }
     out
-}
-
-/// The only member `known` of a mapping, when it is there.
-fn sole(n: daemon.yaml.Node, known: str) -> Option<u64> fails { daemon.yaml.Problem } {
-    if n.is_null() { return .None }
-    let entries = n.entries()?
-    let at: Option<u64> = .None
-    for i in 0..entries.len {
-        let name = daemon.yaml.member(entries, i)?
-        if name != known { fail daemon.yaml.unknown(entries[i], name, known) }
-        at = .Some(i)
-    }
-    at
-}
-
-fn sole_spot(n: daemon.yaml.Node, known: str) -> Option<Spot> fails { daemon.yaml.Problem } {
-    match sole(n, known)? { .Some(i) => spot(n.entries()?[i].value)?, .None => .None }
-}
-
-fn sole_flag(n: daemon.yaml.Node, known: str) -> bool fails { daemon.yaml.Problem } {
-    match sole(n, known)? { .Some(i) => n.entries()?[i].value.boolean()? ?? true, .None => true }
 }
 
 fn whole(text: str) -> File fails { daemon.yaml.Problem } {
-    let out = File {}
-    let root = match daemon.yaml.read(text)? { .Some(root) => root, .None => return out }
-    if root.is_null() { return out }
-    let entries = root.entries()?
-    for i in 0..entries.len {
-        let name = daemon.yaml.member(entries, i)?
-        let value = entries[i].value
-        match name {
-            "downloads" => out.downloads_dir = sole_spot(value, "dir")?,
-            "sources" => out.sources = sources(value)?,
-            "preferences" => out.preferences = overrides(value)?,
-            "updates" => out.updates = policy(value)?,
-            "player" => out.player = spot(value)?,
-            "subtitles" => out.subtitles_online = sole_flag(value, "online")?,
-            "catalog" => catalog(value, mut out)?,
-            "ffmpeg" => out.ffmpeg_fetch = sole_flag(value, "fetch")?,
-            "plays" => out.plays_max = sole_spot(value, "max")?,
-            "server" => out.server = value.boolean()? ?? false,
-            "torrent_interface" => out.torrent_interface = spot(value)?,
-            "public_address" => out.public_address = spot(value)?,
-            _ => fail daemon.yaml.unknown(entries[i], name, FILE_KEYS),
-        }
-    }
-    out
-}
-
-fn catalog(n: daemon.yaml.Node, mut out: File) fails { daemon.yaml.Problem } {
-    if n.is_null() { return }
-    let entries = n.entries()?
-    for i in 0..entries.len {
-        let name = daemon.yaml.member(entries, i)?
-        let value = entries[i].value
-        match name {
-            "online" => out.catalog_online = value.boolean()? ?? true,
-            "endpoint" => out.catalog_endpoint = value.optional()?,
-            _ => fail daemon.yaml.unknown(entries[i], name, "online, endpoint"),
-        }
-    }
+    let r = daemon.yaml.Reader.of(text)
+    let read: Result<File, daemon.yaml.Fault> = try { members(mut r)? }
+    r.finish(move read)?
 }
 
 fn at(line: u64, message: str) -> daemon.yaml.Problem { daemon.yaml.Problem { line: .Some(line), message: message.clone() } }
@@ -266,7 +244,7 @@ fn entry(t: Torznab) -> IndexerEntry fails { daemon.yaml.Problem } {
 fn chosen(o: Overrides) -> core.Preferences fails { daemon.yaml.Problem } {
     let max_size: Option<u64> = .None
     if o.max_size is .Some(size) {
-        if std.text.trim(size.text) != "none" {
+        if core.text.trim(size.text) != "none" {
             max_size = .Some(core.units.parse_size(size.text) ?? fail at(size.line, "preferences.max_size ${core.text.quoted(size.text)} is not a size; use a form like 8GB, or none"))
         }
     }
@@ -315,7 +293,7 @@ fn parse(text: str, env: daemon.Env) -> Config fails { daemon.yaml.Problem } {
     out.fetch_ffmpeg = file.ffmpeg_fetch
     out.updates = file.updates
     if file.plays_max is .Some(max) {
-        out.plays_max = if std.text.trim(max.text) == "none" { std.u64.MAX } else {
+        out.plays_max = if core.text.trim(max.text) == "none" { std.u64.MAX } else {
             core.units.parse_size(max.text) ?? fail at(max.line, "plays.max ${core.text.quoted(max.text)} is not a size; use a form like 20GiB, or none")
         }
     }

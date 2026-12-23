@@ -1,33 +1,50 @@
 /// Rewriting one block of config.yaml line by line, so that every other line and comment stays.
 namespace daemon.config
 
-/// Where the member `key` of a file's mapping is. The rest of the file need not be valid settings.
-fn only(root: daemon.yaml.Node, key: str) -> Option<u64> fails { daemon.yaml.Problem } {
-    if root.is_null() { return .None }
-    let entries = root.entries()?
-    let at: Option<u64> = .None
-    for i in 0..entries.len { if daemon.yaml.member(entries, i)? == key { at = .Some(i) } }
-    at
-}
+// These read one block. The rest of the file must be YAML, but need not be valid settings.
 
 fn read_preferences(text: str) -> core.Preferences fails { daemon.yaml.Problem } {
-    let root = match daemon.yaml.read(text)? { .Some(root) => root, .None => return core.Preferences {} }
-    match only(root, "preferences")? { .Some(i) => chosen(overrides(root.entries()?[i].value)?)?, .None => core.Preferences {} }
+    let r = daemon.yaml.Reader.of(text)
+    let read: Result<Overrides, daemon.yaml.Fault> = try {
+        let out = Overrides {}
+        let m = r.members()?
+        while r.find(mut m, "preferences")? { out = overrides(mut r)? }
+        out
+    }
+    chosen(r.finish(move read)?)?
 }
 
 fn read_updates(text: str) -> Policy fails { daemon.yaml.Problem } {
-    let root = match daemon.yaml.read(text)? { .Some(root) => root, .None => return .Auto }
-    match only(root, "updates")? { .Some(i) => policy(root.entries()?[i].value)?, .None => .Auto }
+    let r = daemon.yaml.Reader.of(text)
+    let read: Result<Policy, daemon.yaml.Fault> = try {
+        let out = Policy.Auto
+        let m = r.members()?
+        while r.find(mut m, "updates")? { out = policy(mut r)? }
+        out
+    }
+    r.finish(move read)?
 }
 
 fn read_server(text: str) -> bool fails { daemon.yaml.Problem } {
-    let root = match daemon.yaml.read(text)? { .Some(root) => root, .None => return false }
-    match only(root, "server")? { .Some(i) => root.entries()?[i].value.boolean()? ?? false, .None => false }
+    let r = daemon.yaml.Reader.of(text)
+    let read: Result<bool, daemon.yaml.Fault> = try {
+        let out = false
+        let m = r.members()?
+        while r.find(mut m, "server")? { out = flag(mut r, false)? }
+        out
+    }
+    r.finish(move read)?
 }
 
 fn read_indexers(text: str) -> Indexers fails { daemon.yaml.Problem } {
-    let root = match daemon.yaml.read(text)? { .Some(root) => root, .None => return Indexers {} }
-    let found = match only(root, "sources")? { .Some(i) => sources(root.entries()?[i].value)?, .None => return Indexers {} }
+    let r = daemon.yaml.Reader.of(text)
+    let read: Result<Sources, daemon.yaml.Fault> = try {
+        let out = Sources {}
+        let m = r.members()?
+        while r.find(mut m, "sources")? { out = sources(mut r)? }
+        out
+    }
+    let found = r.finish(move read)?
     let entries: Vec<IndexerEntry> = []
     for t in found.torznab { entries.push(entry(t)?) }
     Indexers { entries, disabled: found.disabled.clone() }
@@ -195,18 +212,18 @@ fn indent(line: str) -> u64 {
     n
 }
 
-fn is_bare(line: str) -> bool { std.text.trim(line).len() == 0 }
+fn is_bare(line: str) -> bool { core.text.trim(line).len() == 0 }
 
-fn is_comment(line: str) -> bool { std.text.trim(line).starts_with("#") }
+fn is_comment(line: str) -> bool { core.text.trim(line).starts_with("#") }
 
 /// Whether `line` holds YAML: it is not blank and not only a comment.
 fn is_content(line: str) -> bool { !is_bare(line) && !is_comment(line) }
 
-fn is_item(line: str) -> bool { std.text.trim(line).starts_with("-") }
+fn is_item(line: str) -> bool { core.text.trim(line).starts_with("-") }
 
 /// Whether `line` is `key:` with nothing after it but a comment.
 fn opens(line: str, key: str) -> bool {
-    match core.text.after(std.text.trim(line), "$key:") { .Some(rest) => is_bare(rest) || is_comment(rest), .None => false }
+    match core.text.after(core.text.trim(line), "$key:") { .Some(rest) => is_bare(rest) || is_comment(rest), .None => false }
 }
 
 /// `text` with a line break at its end, unless it is empty.
@@ -229,7 +246,7 @@ fn without_block(text: str, key: str) -> str {
     while end < lines.len() && is_bare(lines[end]) { end += 1 }
     let before = joined(lines, 0, start)
     if end == lines.len() {
-        before = std.text.trim_end(before).clone()
+        before = core.text.trim_end(before).to_owned()
         if before.len() > 0 { before.push("\n") }
     }
     "$before${joined(lines, end, lines.len())}"
@@ -261,7 +278,7 @@ fn edit_torznab(text: str, entries: Vec<IndexerEntry>) -> Option<str> {
     if first_child == end { return .None }
     let child = indent(lines[first_child])
     let key = start + 1
-    while key < end && !(indent(lines[key]) == child && std.text.trim(lines[key]).starts_with("torznab:")) { key += 1 }
+    while key < end && !(indent(lines[key]) == child && core.text.trim(lines[key]).starts_with("torznab:")) { key += 1 }
     if key == end {
         if entries.is_empty() { return .Some(text.clone()) }
         return .Some("${ended(joined(lines, 0, end))}${spaces(child)}torznab:\n${torznab_items(entries, child + 2)}${joined(lines, end, n)}")
@@ -323,7 +340,8 @@ fn lone_entry(lines: Vec<str>, from: u64, to: u64, dash: u64) -> Option<IndexerE
 }
 
 fn lone(text: str) -> Option<IndexerEntry> fails { daemon.yaml.Problem } {
-    let root = match daemon.yaml.read(text)? { .Some(root) => root, .None => return .None }
-    let items = torznab_list(root)?
+    let r = daemon.yaml.Reader.of(text)
+    let read: Result<Vec<Torznab>, daemon.yaml.Fault> = try { if r.absent()? { [] } else { torznab_list(mut r)? } }
+    let items = r.finish(move read)?
     if items.len() == 1 { .Some(entry(items[0])?) } else { .None }
 }
