@@ -225,7 +225,7 @@ fn Home.ask_with(h: Home, line: str, also: Vec<(str, str)>) -> Run needs { std.s
 /// The JSON of a command that succeeds.
 fn Home.doc(h: Home, line: str) -> std.json.Value needs { std.sys.Process } {
     let run = h.ask("$line --json")
-    assert run.code == 0 && run.err == ""
+    assert (run.code, run.err.clone()) == (0, "")
     run.doc()
 }
 
