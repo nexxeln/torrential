@@ -86,7 +86,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/cast/xml.rs` | 155 | Done |
 | `daemon/ctx.rs` | 57 | To do |
 | `daemon/db.rs` | 300 | To do |
-| `daemon/detector.rs` | 75 | To do |
+| `daemon/detector.rs` | 75 | Done |
 | `daemon/devices/mod.rs` | 679 | Done |
 | `daemon/downloads.rs` | 487 | To do |
 | `daemon/engine_port.rs` | 241 | To do |
@@ -120,7 +120,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/shelf.rs` | 278 | To do |
 | `daemon/store.rs` | 907 | To do |
 | `daemon/subtitle_port.rs` | 109 | To do |
-| `daemon/switch.rs` | 247 | To do |
+| `daemon/switch.rs` | 247 | Done |
 | `daemon/titles/attempt.rs` | 803 | To do |
 | `daemon/titles/catalog_port.rs` | 304 | To do |
 | `daemon/titles/follow.rs` | 184 | To do |

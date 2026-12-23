@@ -1,0 +1,86 @@
+/// What the engine ranks for: this machine, detected once in the background, and the room on the downloads disk.
+namespace daemon
+
+pub struct Detector {
+    downloads: str
+    state: std.sync.Mutex<Detected>
+    /// Rings when someone asks for the room to be measured again.
+    bell: Bell
+}
+
+struct Detected {
+    machine: Option<core.Machine> = .None
+    /// The room on the downloads disk when last measured.
+    room: Option<u64> = .None
+    /// Whether it is being measured now, or about to be.
+    measuring: bool
+}
+
+/// Knows nothing until `run` runs.
+pub fn Detector.new(downloads: str) -> Detector {
+    Detector { downloads: downloads.clone(), state: std.sync.Mutex.new<Detected>(Detected { measuring: true }), bell: Bell.new() }
+}
+
+/// One that knows `machine` and has measured the room.
+pub fn Detector.detected(machine: core.Machine, downloads: str) -> Detector needs { Disk } {
+    let state = Detected { machine: .Some(machine.clone()), room: room(downloads), measuring: false }
+    Detector { downloads: downloads.clone(), state: std.sync.Mutex.new<Detected>(state), bell: Bell.new() }
+}
+
+pub fn Detector.close(move d: Detector) {
+    let Detector { state, bell, .. } = d
+    let _ = std.sync.Mutex.into_inner(move state)
+    bell.close()
+}
+
+/// Detects the machine, and measures the room each time `profile` asks, until the task is cancelled. The engine runs
+/// this in a task of its own. The first look in ~/Downloads waits as long as the person takes to answer a macOS
+/// prompt, and the machine is detected meanwhile.
+pub fn Detector.run(d: Detector, env: Env)
+    needs { Disk, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let detecting = fork { d.detect(env) }
+        d.measure()
+        std.tasks.Task.join_ok(move detecting)
+    }
+}
+
+fn Detector.detect(d: Detector, env: Env) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match (try daemon.machine.detect(env)) {
+        .Ok(machine) => {
+            daemon.log.say("ranking for ${(core.Profile { detected: .Some(machine.clone()) }).describe()}")
+            d.state.with { mut s => s.machine = .Some(machine.clone()) }
+        }
+        .Err(error) => daemon.log.say("cannot detect this machine: ${error.message}")
+    }
+}
+
+fn Detector.measure(d: Detector) needs { Disk } {
+    loop {
+        let rung = d.bell.count()
+        if (d.state.with { mut s => s.measuring }) {
+            let bytes = room(d.downloads)
+            d.state.with { mut s =>
+                s.room = bytes
+                s.measuring = false
+            }
+        }
+        if !d.bell.wait(rung, .None) { return }
+    }
+}
+
+/// The profile to rank for, with the room last measured. It measures again for the next one.
+pub fn Detector.profile(d: Detector, preferences: core.Preferences, player: core.Player) -> core.Profile {
+    let (profile, ask) = d.state.with { mut s =>
+        let ask = !s.measuring
+        s.measuring = true
+        (core.Profile { detected: s.machine.clone(), preferences: preferences.clone(), room: s.room, player }, ask)
+    }
+    if ask { d.bell.ring() }
+    profile
+}
+
+fn room(downloads: str) -> Option<u64> needs { Disk } {
+    let space: Option<Space> = try Disk.space(downloads)
+    match space { .Some(s) => .Some(s.free.saturating_sub(reserve(s.total))), .None => .None }
+}
