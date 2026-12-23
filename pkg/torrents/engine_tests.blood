@@ -322,6 +322,24 @@ test "pieces no connected peer has are missing without a source" {
     }
 }
 
+test "slices fill as pieces arrive, and skipped files stay unwanted" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            // 64 pieces, one for each slice.
+            let f = fixture("$root/seed", "slices", [("a.bin", 16 * PIECE), ("b.bin", 16 * PIECE), ("c.bin", 32 * PIECE)], .V1)
+            let lacks: Vec<u32> = [3, 40]
+            seeded(f, lacks, { peer => started("$root/state", [peer], { mut k =>
+                k.does(.Add(f.order("$root/dl", [true, false, true])))
+                let _ = k.until({ e => e is .Stats { stats, .. } && stats.missing == .Some(daemon.Missing { pieces: 2, unavailable: 2 }) })
+                k.does(.Pause(f.id))
+                let map = ""
+                for e in k.until({ e => is_paused(e) }) { if e is .Stats { stats, .. } && stats.piece_map is .Some(m) { map = m.text() } }
+                expect(map == "8880888888888888----------------88888888088888888888888888888888")
+            }) })
+        })?
+    }
+}
+
 test "a check finds a damaged piece, and downloading repairs it" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
