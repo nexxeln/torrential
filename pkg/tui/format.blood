@@ -47,23 +47,7 @@ pub fn middle(s: str, max: u64) -> str {
 /// How far a cut moves to fall between words.
 const NEAR: u64 = 4
 
-fn in_word(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) && !is_later(c) }
-
-/// The letters and digits Unicode 18 added, which 0.8.1 does not know.
-fn is_later(c: u32) -> bool {
-    if c < 0x558 { return false }
-    if c < 0x10000 {
-        return c == 0x558 || c == 0x58b || c == 0x58c || c == 0x5c8 || c == 0x5c9 || c == 0x208f || c >= 0x209d && c <= 0x209f || c == 0xa7dd
-            || c == 0xa7e2 || c == 0xab6c || c == 0xab6d
-    }
-    if c < 0x12000 {
-        return c >= 0x107bb && c <= 0x107bf || c >= 0x10ecb && c <= 0x10ecd || c >= 0x10ed9 && c <= 0x10ef8 || c == 0x11b0a || c == 0x11df0
-            || c == 0x11df1
-    }
-    c == 0x1246f || c >= 0x12475 && c <= 0x1247f || c >= 0x12550 && c <= 0x12686 || c >= 0x18cd6 && c <= 0x18cda || c == 0x18d1f || c == 0x18d20
-        || c >= 0x18e00 && c <= 0x191d2 || c >= 0x1b123 && c <= 0x1b128 || c == 0x1b168 || c == 0x1d6a6 || c >= 0x1df1f && c <= 0x1df24
-        || c >= 0x1df2b && c <= 0x1df96 || c >= 0x1dfcd && c <= 0x1dfff || c == 0x2b81e || c >= 0x3d000 && c <= 0x3fc3f
-}
+fn in_word(c: std.text.Char) -> bool { core.text.is_alphanumeric(c) }
 
 fn separator(c: std.text.Char) -> bool { std.text.is_whitespace(c) || c == '.' || c == '_' || c == '-' || c == ',' }
 

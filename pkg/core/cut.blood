@@ -20,22 +20,30 @@ pub enum Cut {
 /// The cut `name` says. A name that says two is the one asked first: the cuts that change the running
 /// time come before `remastered`, which keeps it.
 pub fn Cut.of(name: str) -> Cut {
-    let tags = core.name.tags(name)
-    if core.name.says(tags, ["extended"]) { .Extended }
-    else if core.name.says(tags, ["directors", "cut"]) { .DirectorsCut }
-    else if core.name.says(tags, ["director", "s", "cut"]) { .DirectorsCut }
-    else if core.name.says(tags, ["director", "cut"]) { .DirectorsCut }
-    else if core.name.says(tags, ["dircut"]) { .DirectorsCut }
-    else if core.name.says(tags, ["dc"]) { .DirectorsCut }
-    else if core.name.says(tags, ["final", "cut"]) { .FinalCut }
-    else if core.name.says(tags, ["ultimate", "cut"]) { .Ultimate }
-    else if core.name.says(tags, ["ultimate", "edition"]) { .Ultimate }
-    else if core.name.says(tags, ["unrated"]) { .Unrated }
-    else if core.name.says(tags, ["uncut"]) { .Uncut }
-    else if core.name.says(tags, ["special", "edition"]) { .SpecialEdition }
-    else if core.name.says(tags, ["redux"]) { .Redux }
-    else if core.name.says(tags, ["theatrical"]) { .Theatrical }
-    else if core.name.says(tags, ["remastered"]) { .Remastered }
-    else if core.name.says(tags, ["remaster"]) { .Remastered }
-    else { .Theatrical }
+    let lower = core.text.ascii_lower(name)
+    let tags = core.name.tag_views(lower)
+    let best = CUTS.len
+    for i in 0..tags.len() {
+        let next: view str = if i + 1 < tags.len() { tags[i + 1] } else { "" }
+        let place: u64 = match tags[i] {
+            "extended" => 0,
+            "directors" => if next == "cut" { 1 } else { continue },
+            "director" => if next == "cut" || next == "s" && i + 2 < tags.len() && tags[i + 2] == "cut" { 1 } else { continue },
+            "dircut" | "dc" => 1,
+            "final" => if next == "cut" { 2 } else { continue },
+            "ultimate" => if next == "cut" || next == "edition" { 3 } else { continue },
+            "unrated" => 4,
+            "uncut" => 5,
+            "special" => if next == "edition" { 6 } else { continue },
+            "redux" => 7,
+            "theatrical" => 8,
+            "remastered" | "remaster" => 9,
+            _ => continue,
+        }
+        if place < best { best = place }
+    }
+    if best < CUTS.len { CUTS[best] } else { .Theatrical }
 }
+
+/// The cuts in the order they are asked for.
+const CUTS: [Cut; 10] = [.Extended, .DirectorsCut, .FinalCut, .Ultimate, .Unrated, .Uncut, .SpecialEdition, .Redux, .Theatrical, .Remastered]

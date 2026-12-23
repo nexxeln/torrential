@@ -10,39 +10,65 @@ pub fn year(token: str) -> Option<u16> {
 }
 
 /// The words of a name: its runs of letters and digits, in any script.
-pub fn words(name: str) -> Vec<str> {
-    let out: Vec<str> = []
+pub fn words(name: str) -> Vec<str> { [w.to_owned() for w in word_views(name)] }
+
+/// `words` without the copies.
+pub fn word_views(name: str) -> Vec<view str> {
+    let out: Vec<view str> = Vec.with_capacity(16)
     let from: u64 = 0
     let at: u64 = 0
-    while at < name.len() {
-        let b = std.text.byte(name, at)
-        let next = at + std.text.scalar_len(b)
-        if !(if b < 0x80 { std.text.is_ascii_alnum(b) } else { std.text.is_alphanumeric(std.text.Char(std.text.scalar_at(name, at))) }) {
-            if at > from { out.push(name[from..at].clone()) }
-            from = next
+    let b: [u8] = name
+    while at < b.len {
+        if core.text.is_plain(b[at]) {
+            at += 1
+            continue
         }
-        at = next
+        let end = at + std.text.scalar_len(b[at])
+        if !core.text.is_alphanumeric(std.text.scalar_at(name, at)) {
+            if at > from {
+                let part: view str = name[from..at]
+                out.push(part)
+            }
+            from = end
+        }
+        at = end
     }
-    if at > from { out.push(name[from..at].clone()) }
+    if at > from {
+        let part: view str = name[from..at]
+        out.push(part)
+    }
     out
 }
 
 /// The tags of a name, in lower case: its runs of ASCII letters and digits. Tags are ASCII, so any other
 /// character ends one.
 pub fn tags(name: str) -> Vec<str> {
-    let out: Vec<str> = []
     let lower = core.text.ascii_lower(name)
+    [t.to_owned() for t in tag_views(lower)]
+}
+
+/// The tags of a name whose ASCII letters are in lower case already, without a copy of each.
+pub fn tag_views(lower: str) -> Vec<view str> {
+    let out: Vec<view str> = Vec.with_capacity(16)
+    let b: [u8] = lower
     let from: u64 = 0
-    for i in 0..=lower.len() {
-        let inside = i < lower.len() && is_tag(std.text.byte(lower, i))
-        if !inside {
-            if i > from { out.push(lower[from..i].clone()) }
+    for i in 0..b.len {
+        if !is_tag(b[i]) {
+            if i > from {
+                let part: view str = lower[from..i]
+                out.push(part)
+            }
             from = i + 1
         }
+    }
+    if b.len > from {
+        let part: view str = lower[from..b.len]
+        out.push(part)
     }
     out
 }
 
+@inline
 fn is_tag(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' }
 
 /// Whether `run` stands in `tags`, one after the other.

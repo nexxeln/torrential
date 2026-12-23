@@ -20,9 +20,10 @@ pub fn Resolution.of_width(width: u32) -> Resolution {
 
 /// The resolution of `1920x1080`.
 fn dimensions(token: str) -> Option<Resolution> {
-    let (width, height) = match core.text.split_once(token, "x") { .Some(p) => p, .None => return .None }
-    if width.len() < 3 || height.len() < 3 || !core.text.is_digits(height) { return .None }
-    match core.text.parse_u32(width) { .Some(w) => .Some(Resolution.of_width(w)), .None => .None }
+    if token.len() < 7 { return .None }
+    let x = core.text.place(token, 'x')
+    if x < 3 || token.len() < x + 4 || !core.text.is_digits(token[x + 1..token.len()]) { return .None }
+    match core.text.parse_u32(token[0..x]) { .Some(w) => .Some(Resolution.of_width(w)), .None => .None }
 }
 
 @derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
@@ -48,32 +49,33 @@ pub struct Quality {
 /// The first resolution and codec tags in the name. Tags are whole words, so `x264aac` and a bare `HD`
 /// stay unknown.
 pub fn Quality.parse(name: str) -> Quality {
-    let tags = core.name.tags(name)
+    let lower = core.text.ascii_lower(name)
+    let tags = core.name.tag_views(lower)
     let q = Quality {}
     let dolby_vision = false
     for i in 0..tags.len() {
-        let tag: str = tags[i].clone()
-        let next: str = if i + 1 < tags.len() { tags[i + 1].clone() } else { "" }
-        if q.resolution.is_none() {
-            q.resolution = match tag {
-                "2160p" | "4k" | "uhd" => .Some(.P2160),
-                "1080p" | "1080i" | "fhd" => .Some(.P1080),
-                "720p" => .Some(.P720),
-                "576p" | "576i" | "480p" | "480i" | "360p" | "dvdrip" => .Some(.Sd),
-                _ => if tag == "ultra" && next == "hd" { .Some(.P2160) } else if tag == "full" && next == "hd" { .Some(.P1080) } else { dimensions(tag) },
-            }
+        let tag: view str = tags[i]
+        let next: view str = if i + 1 < tags.len() { tags[i + 1] } else { "" }
+        let resolution: Option<Resolution> = .None
+        let codec: Option<Codec> = .None
+        match tag {
+            "2160p" | "4k" | "uhd" => resolution = .Some(.P2160),
+            "1080p" | "1080i" | "fhd" => resolution = .Some(.P1080),
+            "720p" => resolution = .Some(.P720),
+            "576p" | "576i" | "480p" | "480i" | "360p" | "dvdrip" => resolution = .Some(.Sd),
+            "ultra" => if next == "hd" { resolution = .Some(.P2160) },
+            "full" => if next == "hd" { resolution = .Some(.P1080) },
+            "x265" | "h265" | "hevc" => codec = .Some(.Hevc),
+            "x264" | "h264" | "avc" => codec = .Some(.H264),
+            "av1" => codec = .Some(.Av1),
+            "h" => if next == "265" { codec = .Some(.Hevc) } else if next == "264" { codec = .Some(.H264) },
+            "hdr" | "hdr10" | "hdr10plus" | "dovi" => q.hdr = true,
+            "dolby" => if next == "vision" { q.hdr = true },
+            "dv" => dolby_vision = true,
+            _ => resolution = dimensions(tag),
         }
-        if q.codec.is_none() {
-            q.codec = match tag {
-                "x265" | "h265" | "hevc" => .Some(.Hevc),
-                "x264" | "h264" | "avc" => .Some(.H264),
-                "av1" => .Some(.Av1),
-                "h" => if next == "265" { .Some(.Hevc) } else if next == "264" { .Some(.H264) } else { .None },
-                _ => .None,
-            }
-        }
-        if core.text.has(["hdr", "hdr10", "hdr10plus", "dovi"], tag) || tag == "dolby" && next == "vision" { q.hdr = true }
-        if tag == "dv" { dolby_vision = true }
+        if q.resolution.is_none() { q.resolution = resolution }
+        if q.codec.is_none() { q.codec = codec }
     }
     if dolby_vision && (q.resolution == Option.Some(Resolution.P2160) || q.codec == Option.Some(Codec.Hevc)) { q.hdr = true }
     q

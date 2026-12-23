@@ -229,8 +229,9 @@ pub fn Wanted.queries(w: Wanted) -> Vec<str> {
 pub fn Wanted.other_words(w: Wanted, release: str) -> u64 {
     let own: Vec<str> = []
     for name in w.names() { for word in core.text.split(name, " ") { own.push(word.clone()) } }
-    let name = core.title.stem(release)
-    if core.text.rsplit_once(name, "-") is .Some(p) { if is_alphanumeric(p.1) { name = p.0.clone() } }
+    let name: view str = core.title.stem(release)
+    let dash: Option<u64> = try std.text.rfind(name, "-")
+    if dash is .Some(at) { if is_alphanumeric(name[at + 1..name.len()]) { name = name[0..at] } }
     let words: Vec<str> = []
     for token in name_tokens(name) {
         if core.title.is_tag(token) { continue }
@@ -264,7 +265,7 @@ fn name_tokens(name: str) -> Vec<str> {
     let out: Vec<str> = []
     let part = ""
     for c in name.chars() {
-        if std.text.is_alphanumeric(c) || c == '-' || c == '\'' || c == 0x2019 {
+        if core.text.is_alphanumeric(c) || c == '-' || c == '\'' || c == 0x2019 {
             std.text.push_scalar(mut part, c)
         } else if !part.is_empty() {
             out.push(core.text.lower(std.mem.take(mut part)))
@@ -275,8 +276,12 @@ fn name_tokens(name: str) -> Vec<str> {
 }
 
 fn is_alphanumeric(s: str) -> bool {
-    for c in s.chars() { if !std.text.is_alphanumeric(c) { return false } }
+    for c in s.chars() { if !core.text.is_alphanumeric(c) { return false } }
     !s.is_empty()
 }
 
-fn has_digit(s: str) -> bool { std.text.skip_bytes(s, 0, { b => b < '0' || b > '9' }) < s.len() }
+fn has_digit(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes { if b >= '0' && b <= '9' { return true } }
+    false
+}

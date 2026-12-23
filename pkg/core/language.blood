@@ -207,10 +207,11 @@ pub enum Heard {
 }
 
 pub fn Spoken.named_in(name: str, query_words: [str]) -> Spoken {
-    let words = spaced_words(core.text.lower(name))
+    let lower = core.text.lower(name)
+    let words = spaced_words(lower)
     let titled = words.len()
     for i in 0..words.len() {
-        let w = words[i].text
+        let w: view str = words[i].text
         if core.name.year(w).is_some() || !core.text.has(query_words, w) && core.title.is_tag(w) {
             titled = i
             break
@@ -220,7 +221,7 @@ pub fn Spoken.named_in(name: str, query_words: [str]) -> Spoken {
     let found: Vec<bool> = std.Vec.filled(CODES.len, false)
     let many = false
     for i in 0..words.len() {
-        let w = words[i].text
+        let w: view str = words[i].text
         if core.text.has(query_words, w) { continue }
         if says_several(words, i) { many = true }
         if subtitles[i] { continue }
@@ -259,26 +260,40 @@ fn marked(word: str, tagged: bool) -> Option<u64> {
 }
 
 /// A word of a name, with what stands between it and the word before.
-struct Word { text: str, before: str }
+struct Word { text: view str, before: view str }
 
 fn spaced_words(name: str) -> Vec<Word> {
-    let out: Vec<Word> = []
-    let text = ""
-    let before = ""
-    for c in name.chars() {
-        if std.text.is_alphanumeric(c) {
-            std.text.push_scalar(mut text, c)
-        } else {
-            if !text.is_empty() { out.push(Word { text: std.mem.take(mut text), before: std.mem.take(mut before) }) }
-            std.text.push_scalar(mut before, c)
+    let out: Vec<Word> = Vec.with_capacity(16)
+    // Where the word before ended, and where this one starts.
+    let ended: u64 = 0
+    let from: u64 = 0
+    let at: u64 = 0
+    let b: [u8] = name
+    while at < b.len {
+        if core.text.is_plain(b[at]) {
+            at += 1
+            continue
         }
+        let end = at + std.text.scalar_len(b[at])
+        if !core.text.is_alphanumeric(std.text.scalar_at(name, at)) {
+            if at > from {
+                let word = Word { text: name[from..at], before: name[ended..from] }
+                out.push(word)
+                ended = at
+            }
+            from = end
+        }
+        at = end
     }
-    if !text.is_empty() { out.push(Word { text, before }) }
+    if at > from {
+        let word = Word { text: name[from..at], before: name[ended..from] }
+        out.push(word)
+    }
     out
 }
 
 /// Whether this continues a list the word before is in, as `English` does in `Hindi + English`.
-fn Word.joined(w: Word) -> bool { core.text.has(["+", "&", ",", "/", "-", "|"], core.text.trim(w.before)) }
+fn Word.joined(w: Word) -> bool { core.text.has(["+", "&", ",", "/", "-", "|"], core.text.trimmed(w.before)) }
 
 /// `subs`, `subtitles`, and what an index left of it where it cut the name.
 fn is_subtitle(word: str) -> bool {
@@ -299,7 +314,7 @@ fn subtitled(words: Vec<Word>) -> Vec<bool> {
                 out[at] = true
             }
         }
-        if i + 1 < words.len() && core.text.has(["(", "[", ":"], core.text.trim(words[i + 1].before)) {
+        if i + 1 < words.len() && core.text.has(["(", "[", ":"], core.text.trimmed(words[i + 1].before)) {
             let at = i + 1
             while at < words.len() && (at == i + 1 || words[at].joined() || words[at].before == " ") && marked(words[at].text, true).is_some() {
                 out[at] = true
@@ -313,7 +328,7 @@ fn subtitled(words: Vec<Word>) -> Vec<bool> {
 /// Whether the word at `i` says the audio is in several languages: `MULTi`, `Dual Audio`, `Tri Audio` or
 /// `Multi Auds`, but not `Multi Subs`.
 fn says_several(words: Vec<Word>, i: u64) -> bool {
-    let next: str = if i + 1 < words.len() { words[i + 1].text.clone() } else { "" }
+    let next: view str = if i + 1 < words.len() { words[i + 1].text } else { "" }
     match words[i].text {
         "multi" => !is_subtitle(next),
         "dual" => next != "layer",

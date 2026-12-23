@@ -148,7 +148,8 @@ pub fn Arch.word(a: Arch) -> str { core.codec.word(a) }
 /// Every architecture a name mentions, as in `debian-13.7.0-arm64-netinst.iso` or `Ubuntu 11.04 Desktop dvd
 /// amd64 (x64)`.
 pub fn Arch.named_in(name: str) -> Vec<Arch> {
-    let tags = core.name.tags(name)
+    let lower = core.text.ascii_lower(name)
+    let tags = core.name.tag_views(lower)
     let out: Vec<Arch> = []
     for i in 0..tags.len() {
         let found: Option<Arch> = match tags[i] {

@@ -111,6 +111,11 @@ test "units counts agree with their number" {
     assert core.units.count(2, "damaged piece") == "2 damaged pieces"
 }
 
+test "letters newer than 0.8.1 end a word" {
+    assert core.name.words("Harbor\u{a7dd}Lights \u{1dfff}1968") == ["Harbor", "Lights", "1968"]
+    assert core.normalized("Harbor\u{a7dd}Lights") == "harbor lights"
+}
+
 test "a name splits into words, tags and years" {
     let name = "Amélie.2001.1080p_x264-[Grp]"
     assert core.name.words(name) == ["Amélie", "2001", "1080p", "x264", "Grp"]

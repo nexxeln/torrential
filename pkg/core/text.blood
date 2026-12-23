@@ -5,26 +5,58 @@ namespace core.text
 /// every run of whitespace, tabs and newlines included, into one space.
 pub fn sanitize(input: str) -> str {
     let out = std.text.with_capacity(input.len())
-    let chars = [c for c in input.chars()]
-    let i: u64 = 0
+    let at: u64 = 0
     let space = false
-    while i < chars.len() {
-        let c = chars[i]
-        i += 1
-        if c == 0x1b {
-            i = after_escape(chars, i)
-            continue
+    while at < input.len() {
+        let end = plain_end(input, at)
+        if end == at {
+            let c = std.text.scalar_at(input, at)
+            end = at + std.text.scalar_len(std.text.byte(input, at))
+            if c == 0x1b {
+                at = after_escape(input, end)
+                continue
+            }
+            if std.text.is_whitespace(std.text.Char(c)) {
+                space = !out.is_empty()
+                at = end
+                continue
+            }
+            if is_control(c) || is_invisible(c) {
+                at = end
+                continue
+            }
         }
-        if std.text.is_whitespace(c) {
-            space = !out.is_empty()
-            continue
-        }
-        if is_control(c) || is_invisible(c) { continue }
         if space { std.text.push(mut out, " ") }
         space = false
-        std.text.push_scalar(mut out, c)
+        std.text.push(mut out, input[at..end])
+        at = end
     }
     out
+}
+
+/// Where the first `b` in `s` is, or the length of `s` when it holds none.
+@inline
+fn place(s: str, b: u8) -> u64 {
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len && bytes[i] != b { i += 1 }
+    i
+}
+
+/// Whether `b` is an ASCII letter or digit.
+@inline
+fn is_plain(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' }
+
+/// Where the run of printable ASCII from `at` on ends. A single space between two others is part of it.
+fn plain_end(input: str, at: u64) -> u64 {
+    let b: [u8] = input
+    let i = at
+    while i < b.len {
+        if b[i] > ' ' && b[i] < 0x7f { i += 1 }
+        else if b[i] == ' ' && i > at && i + 1 < b.len && b[i + 1] > ' ' && b[i + 1] < 0x7f { i += 2 }
+        else { break }
+    }
+    i
 }
 
 pub fn is_control(c: u32) -> bool { c < 0x20 || c >= 0x7f && c < 0xa0 }
@@ -34,14 +66,15 @@ fn is_invisible(c: u32) -> bool {
 }
 
 /// Where the escape sequence whose first character after ESC is at `i` ends.
-fn after_escape(chars: Vec<std.text.Char>, i: u64) -> u64 {
-    if i >= chars.len() { return i }
-    let kind = chars[i]
-    let at = i + 1
+fn after_escape(input: str, i: u64) -> u64 {
+    let b: [u8] = input
+    if i >= b.len { return i }
+    let kind = b[i]
+    let at = i + std.text.scalar_len(kind)
     // CSI: parameters and intermediates, then one final byte in @..~.
     if kind == '[' {
-        while at < chars.len() {
-            let c = chars[at]
+        while at < b.len {
+            let c = b[at]
             at += 1
             if c >= '@' && c <= '~' { break }
         }
@@ -49,11 +82,11 @@ fn after_escape(chars: Vec<std.text.Char>, i: u64) -> u64 {
     }
     // OSC, DCS, and similar strings end at BEL or ESC \.
     if kind == ']' || kind == 'P' || kind == '^' || kind == '_' || kind == 'X' {
-        while at < chars.len() {
-            let c = chars[at]
+        while at < b.len {
+            let c = b[at]
             at += 1
             if c == 7 { break }
-            if c == 0x1b && at < chars.len() && chars[at] == '\\' {
+            if c == 0x1b && at < b.len && b[at] == '\\' {
                 at += 1
                 break
             }
@@ -110,32 +143,55 @@ pub fn quoted(input: str) -> str {
 }
 
 /// `s` in lower case, in any script.
-pub fn lower(s: str) -> str {
-    if std.text.is_ascii(s) { return ascii_lower(s) }
-    let out = std.text.with_capacity(s.len())
+pub fn lower(s: str) -> str { lowered(s, true) }
+
+/// `s` with each character in lower case by itself, so that a sigma at the end of a word is one like the others.
+pub fn lower_each(s: str) -> str { lowered(s, false) }
+
+fn lowered(s: str, word_ends: bool) -> str {
+    if std.text.is_ascii(s) { return std.text.lower(s) }
+    let out = std.text.with_capacity(s.len() + 8)
+    let from: u64 = 0
     let at: u64 = 0
     while at < s.len() {
         let c = std.text.Char(std.text.scalar_at(s, at))
-        if c == 0x3a3 && ends_word(s, at) { std.text.push(mut out, "ς") } else { push_lower(mut out, c) }
-        at += std.text.scalar_len(std.text.byte(s, at))
+        let end = at + std.text.scalar_len(std.text.byte(s, at))
+        let small = if is_later(c) { c } else { std.text.lower_char(c) }
+        if small != c {
+            std.text.push(mut out, s[from..at])
+            // The one letter whose lower case is two characters.
+            if c == 0x130 { std.text.push(mut out, "i\u{307}") }
+            else if c == 0x3a3 && word_ends && ends_word(s, at) { std.text.push(mut out, "ς") }
+            else { std.text.push_scalar(mut out, small) }
+            from = end
+        }
+        at = end
     }
+    std.text.push(mut out, s[from..s.len()])
     out
 }
 
-/// `s` with each character in lower case by itself, so that a sigma at the end of a word is one like the others.
-pub fn lower_each(s: str) -> str {
-    let out = std.text.with_capacity(s.len())
-    for c in s.chars() { push_lower(mut out, c) }
-    out
+/// Whether `c` is a letter or a digit, in any script.
+@inline
+pub fn is_alphanumeric(c: u32) -> bool {
+    if c < 0x80 { return is_plain(c.to_u8()) }
+    std.text.is_alphanumeric(std.text.Char(c)) && !is_new(c)
 }
 
-fn push_lower(mut out: str, c: std.text.Char) {
-    // The one letter whose lower case is two characters.
-    if c == 0x130 {
-        std.text.push(mut out, "i\u{307}")
-    } else {
-        std.text.push_scalar(mut out, if is_later(c) { c } else { std.text.lower_char(c) })
+/// The letters and digits Unicode 18 added, which 0.8.1 does not know.
+fn is_new(c: u32) -> bool {
+    if c < 0x558 { return false }
+    if c < 0x10000 {
+        return c == 0x558 || c == 0x58b || c == 0x58c || c == 0x5c8 || c == 0x5c9 || c == 0x208f || c >= 0x209d && c <= 0x209f || c == 0xa7dd
+            || c == 0xa7e2 || c == 0xab6c || c == 0xab6d
     }
+    if c < 0x12000 {
+        return c >= 0x107bb && c <= 0x107bf || c >= 0x10ecb && c <= 0x10ecd || c >= 0x10ed9 && c <= 0x10ef8 || c == 0x11b0a || c == 0x11df0
+            || c == 0x11df1
+    }
+    c == 0x1246f || c >= 0x12475 && c <= 0x1247f || c >= 0x12550 && c <= 0x12686 || c >= 0x18cd6 && c <= 0x18cda || c == 0x18d1f || c == 0x18d20
+        || c >= 0x18e00 && c <= 0x191d2 || c >= 0x1b123 && c <= 0x1b128 || c == 0x1b168 || c == 0x1d6a6 || c >= 0x1df1f && c <= 0x1df24
+        || c >= 0x1df2b && c <= 0x1df96 || c >= 0x1dfcd && c <= 0x1dfff || c == 0x2b81e || c >= 0x3d000 && c <= 0x3fc3f
 }
 
 /// The capitals Unicode 18 added, which 0.8.1 does not know.
@@ -143,6 +199,7 @@ fn is_later(c: u32) -> bool { c == 0xa7dd || c == 0xa7e2 || c == 0xab6c || c == 
 
 /// `s` with its ASCII letters in lower case, and everything else as it is.
 pub fn ascii_lower(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.lower(s) }
     let out = std.text.with_capacity(s.len())
     let from: u64 = 0
     for i in 0..s.len() {
@@ -157,14 +214,12 @@ pub fn ascii_lower(s: str) -> str {
     out
 }
 
-pub fn eq_ascii_case(a: str, b: str) -> bool { a.len() == b.len() && ascii_lower(a) == ascii_lower(b) }
+pub fn eq_ascii_case(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
 
 pub fn is_digits(s: str) -> bool {
-    for i in 0..s.len() {
-        let b = std.text.byte(s, i)
-        if b < '0' || b > '9' { return false }
-    }
-    !s.is_empty()
+    let bytes: [u8] = s
+    for b in bytes { if b < '0' || b > '9' { return false } }
+    bytes.len > 0
 }
 
 pub fn join(parts: Vec<str>, between: str) -> str {
@@ -191,7 +246,8 @@ pub fn parse_decimal(s: str) -> Option<f64> {
 
 /// A whole number as Rust reads one: digits, which one `+` may lead.
 pub fn parse_u64(s: str) -> Option<u64> {
-    let digits = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    let from: u64 = if s.starts_with("+") { 1 } else { 0 }
+    let digits: view str = s[from..s.len()]
     if !is_digits(digits) { return .None }
     let n: Option<u64> = try std.text.parse_u64(digits)
     n
@@ -203,11 +259,21 @@ pub fn parse_u32(s: str) -> Option<u32> {
 }
 
 /// `s` without the whitespace around it, in any script. `std.text.trim` takes only ASCII's.
-pub fn trim(s: str) -> str {
-    let to: u64 = trim_end(s).len()
+pub fn trim(s: str) -> str { trimmed(s).to_owned() }
+
+/// `trim` without the copy.
+fn trimmed(s: str) -> view str {
     let from: u64 = 0
-    while from < to && std.text.is_whitespace(std.text.Char(std.text.scalar_at(s, from))) { from += std.text.scalar_len(std.text.byte(s, from)) }
-    s[from..to].clone()
+    while from < s.len() && std.text.is_whitespace(std.text.Char(std.text.scalar_at(s, from))) {
+        from += std.text.scalar_len(std.text.byte(s, from))
+    }
+    let to = s.len()
+    while to > from {
+        let at = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.Char(std.text.scalar_at(s, at))) { break }
+        to = at
+    }
+    s[from..to]
 }
 
 /// `s` without the whitespace at its end.
@@ -222,17 +288,33 @@ pub fn trim_end(s: str) -> view str {
 }
 
 /// The parts of `s` between its runs of whitespace.
-pub fn split_space(s: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let part = ""
-    for c in s.chars() {
-        if std.text.is_whitespace(c) {
-            if !part.is_empty() { out.push(std.mem.take(mut part)) }
-        } else {
-            std.text.push_scalar(mut part, c)
+pub fn split_space(s: str) -> Vec<str> { [part.to_owned() for part in spaced(s)] }
+
+/// `split_space` without the copies.
+fn spaced(s: str) -> Vec<view str> {
+    let out: Vec<view str> = Vec.with_capacity(16)
+    let b: [u8] = s
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < b.len {
+        if b[at] > ' ' && b[at] < 0x80 {
+            at += 1
+            continue
         }
+        let end = at + std.text.scalar_len(b[at])
+        if std.text.is_whitespace(std.text.Char(std.text.scalar_at(s, at))) {
+            if at > from {
+                let part: view str = s[from..at]
+                out.push(part)
+            }
+            from = end
+        }
+        at = end
     }
-    if !part.is_empty() { out.push(move part) }
+    if at > from {
+        let part: view str = s[from..at]
+        out.push(part)
+    }
     out
 }
 

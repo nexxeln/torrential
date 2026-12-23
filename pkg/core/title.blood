@@ -89,32 +89,50 @@ pub fn year_slack(episode: bool) -> u16 { if episode { 0 } else { 1 } }
 
 /// A title as it compares: lowercase, without accents or punctuation, `&` as `and`.
 pub fn normalized(title: str) -> str {
-    let out = ""
+    let lower = core.text.lower_each(title)
+    let out = std.text.with_capacity(lower.len() + 8)
     let space = false
-    for c in core.text.lower_each(title).chars() {
-        if c == '\'' || c == 0x2019 || c == '`' { continue }
-        if c == '&' {
-            std.text.push(mut out, if out.is_empty() { "and" } else { " and" })
-            space = true
-            continue
-        }
-        if !std.text.is_alphanumeric(c) {
-            space = true
-            continue
+    let at: u64 = 0
+    while at < lower.len() {
+        let end = plain_end(lower, at)
+        if end == at {
+            let c = std.text.scalar_at(lower, at)
+            end = at + std.text.scalar_len(std.text.byte(lower, at))
+            if c == '\'' || c == 0x2019 || c == '`' {
+                at = end
+                continue
+            }
+            if c == '&' {
+                std.text.push(mut out, if out.is_empty() { "and" } else { " and" })
+                space = true
+                at = end
+                continue
+            }
+            if !core.text.is_alphanumeric(c) {
+                space = true
+                at = end
+                continue
+            }
         }
         if space && !out.is_empty() { std.text.push(mut out, " ") }
         space = false
-        push_unaccented(mut out, c)
+        let part: view str = lower[at..end]
+        std.text.push(mut out, if std.text.byte(part, 0) < 0x80 { part } else { unaccented(part) })
+        at = end
     }
     out
 }
 
-fn push_unaccented(mut out: str, c: u32) {
-    if c < 0x80 {
-        std.text.push_scalar(mut out, c)
-        return
-    }
-    let plain: str = match std.text.from_scalar(c) {
+/// Where the run of ASCII letters and digits from `at` on ends.
+fn plain_end(lower: str, at: u64) -> u64 {
+    let b: [u8] = lower
+    let i = at
+    while i < b.len && (b[i] >= 'a' && b[i] <= 'z' || b[i] >= '0' && b[i] <= '9') { i += 1 }
+    i
+}
+
+fn unaccented(letter: str) -> view str {
+    match letter {
         "à" | "á" | "â" | "ã" | "ä" | "å" | "ā" => "a",
         "ç" | "ć" | "č" => "c",
         "è" | "é" | "ê" | "ë" | "ē" | "ę" => "e",
@@ -129,9 +147,8 @@ fn push_unaccented(mut out: str, c: u32) {
         "ß" => "ss",
         "æ" => "ae",
         "œ" => "oe",
-        _ => std.text.from_scalar(c),
+        _ => letter[0..letter.len()],
     }
-    std.text.push(mut out, plain)
 }
 
 /// What a release holds of a title. Ordered from smallest to largest, which is also the order to play
@@ -253,7 +270,7 @@ pub fn named(release: str) -> Vec<Named> {
         (.None, .None) => spans.push(if r.complete { Span.Complete } else { Span.Film }),
     }
     let pack = r.grouped
-    for w in core.name.words(release) { if core.text.eq_ascii_case(w, "batch") { pack = true } }
+    if !pack { for w in core.name.word_views(release) { if core.text.eq_ascii_case(w, "batch") { pack = true } } }
     let words = r.words.clone()
     if !words.is_empty() { if bracketed_country(release) is .Some(c) { words.push(c.code()) } }
     let out: Vec<Named> = []
@@ -285,7 +302,7 @@ fn bracketed_country(release: str) -> Option<Country> {
         let close = std.text.skip_bytes(release, from, { b => b != ')' && b != ']' && b != '(' && b != '[' })
         if close >= release.len() { return .None }
         if std.text.byte(release, close) == ')' || std.text.byte(release, close) == ']' {
-            let country = Country.of_code(core.text.trim(release[from..close]))
+            let country = Country.of_code(core.text.trimmed(release[from..close]))
             if country.is_some() { return country }
         }
         from = close

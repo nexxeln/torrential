@@ -93,6 +93,7 @@ fn video(container: Container) -> FileType { FileType { kind: .Some(.Video), con
 
 /// The row for `extension`, in any case.
 pub fn FileType.of_extension(extension: str) -> Option<FileType> {
+    if extension.len() > 4 { return .None }
     let mp4 = FileType { served_as: .Some(.Mp4), browser: .Some(.Mp4), ffmpeg: .Some(.Mp4), ..video(.Mp4) }
     let subtitle = FileType { kind: .Some(.Subtitle), media: false }
     match core.text.ascii_lower(extension) {
