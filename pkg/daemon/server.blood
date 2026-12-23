@@ -28,7 +28,7 @@ pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, http: daemon.http.
         .Ok(.Hello) => .Hello { engine_version: ctx.version.clone(), wire: core.WIRE_VERSION, pid: std.sys.Process.pid() },
         .Ok(.Shutdown { asked }) => if asked { handle(ctx, .Shutdown { asked }) } else { make_way(ctx, version) },
         _ if speaks != core.WIRE_VERSION => .Error { error: other_protocol(speaks) },
-        .Err(e) => .Error { error: core.Error.internal("the engine cannot read the request: $e") },
+        .Err(e) => .Error { error: core.Error.internal("the engine cannot read the request: ${core.codec.why(e, http.body)}") },
         .Ok(.Watch { refs }) => {
             watch(mut c, ctx, refs)?
             return c.end(ctx)?

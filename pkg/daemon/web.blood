@@ -109,7 +109,7 @@ pub fn failed(e: core.Error) -> str { std.json.encode(ErrorBody { error: e.clone
 fn body<T: std.Json>(request: daemon.http.Request) -> T fails { core.Error } {
     match (try std.json.decode_bytes<T>(request.body)) {
         .Ok(read) => read,
-        .Err(e) => fail core.Error.new(.Usage, "the request body is not the JSON this route takes: $e"),
+        .Err(e) => fail core.Error.new(.Usage, "the request body is not the JSON this route takes: ${core.codec.why(e, request.body)}"),
     }
 }
 

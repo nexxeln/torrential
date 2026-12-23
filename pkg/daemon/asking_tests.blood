@@ -1,0 +1,298 @@
+/// What the command line asks of the engine, answered without a socket, with a made-up search behind it.
+namespace daemon
+
+fn usage_of(ctx: Ctx, request: core.Request) -> str needs { Served } {
+    match daemon.server.handle(ctx, request) { .Error { error } => "${core.codec.word(error.code)}: ${error.message}", _ => "it answered" }
+}
+
+test "every command answers usage for a title" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+        searching(daemon.fake.Search.new(daemon.fake.isos()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => refuses_titles(ctx) })? })?
+        } })?
+    }
+}
+
+fn refuses_titles(ctx: Ctx) needs { Served } {
+    let video: Option<core.VideoRef> = try core.VideoRef.parse("tt0063350")
+    let film = core.Target.Title(video ?? return expect(false))
+    let refs: Vec<str> = ["tt0903747:3:5"]
+    let requests: Vec<core.Request> = [
+        .Get { get: core.GetRequest { target: film.clone(), dir: .None, files: [], max_size: .None, dry_run: false } }
+        .Play { play: core.PlayRequest { target: film.clone(), dir: .None, files: [] } }
+        .Files { target: film, timeout_ms: 1000 }
+        .Status { refs: refs.clone() }
+        .Pause { refs: refs.clone() }
+        .Resume { refs: refs.clone(), all: false }
+        .Remove { refs, delete: false }
+        .Verify { reference: "tt0903747:3:5", repair: false }
+    ]
+    let commands: [(str, str); 8] = [("get", "tt0063350"), ("play", "tt0063350"), ("files", "tt0063350"), ("status", "tt0903747:3:5"), ("pause", "tt0903747:3:5"), ("resume", "tt0903747:3:5"), ("rm", "tt0903747:3:5"), ("verify", "tt0903747:3:5")]
+    for i in 0..requests.len() {
+        let said = usage_of(ctx, requests[i])
+        if said != "usage: ${commands[i].0} takes a torrent, not a title such as ${commands[i].1}" { daemon.log.say(said) }
+        expect(said == "usage: ${commands[i].0} takes a torrent, not a title such as ${commands[i].1}")
+    }
+}
+
+fn listed(ctx: Ctx, words: str) -> Vec<core.Release> needs { Served } {
+    match daemon.server.handle(ctx, .Search { query: core.SearchQuery.new(words), stream: false }) { .Search { result } => result.releases.clone(), _ => { expect(false); [] } }
+}
+
+/// Asks for `files` of `target` in the rig's folder.
+fn gets(r: Rig, ctx: Ctx, target: core.Target, files: Vec<str>) -> core.GetReply needs { Served } fails { core.Error } {
+    ctx.get(core.GetRequest { target: target.clone(), dir: .Some(r.downloads()), files: files.clone(), max_size: .None, dry_run: false })?
+}
+
+test "an ambiguous prefix lists the candidates" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+        searching(with_twin(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { ambiguous(r, ctx)? }) })? })?
+        } })?
+    }
+}
+
+fn with_twin() -> daemon.fake.Search {
+    let catalog = daemon.fake.isos()
+    let twin = core.TorrentId.of_hex("e3a1c4aaaa000000000000000000000000000000")
+    if twin is .Some(id) { catalog.push(core.Release { id: .Torrent(id), name: "Ubuntu 24.04.5 desktop (repack)", ..catalog[1].clone() }) }
+    daemon.fake.Search.new(catalog)
+}
+
+fn ambiguous(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
+    expect(listed(ctx, "ubuntu").len() == 2)
+    let refused = failure(try gets(r, ctx, .Prefix("e3a1"), []))
+    expect(refused.code == .AmbiguousRef)
+    let ids: Vec<str> = match refused.details { .Some(d) => [c.id.clone() for c in d.candidates ?? []], .None => [] }
+    expect(ids == ["e3a1f0", "e3a1c4"])
+    expect(gets(r, ctx, .Prefix("e3a1f0"), [])?.outcome == .Started)
+}
+
+test "two concurrent gets of one torrent make one download" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+        searching(daemon.fake.Search.new([]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { at_the_same_time(r, ctx)? }) })? })?
+        } })?
+    }
+}
+
+fn at_the_same_time(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
+    let film = made(20, "film", [("film.mkv", GI)])
+    let link = core.Target.Magnet("magnet:?xt=urn:btih:${film.info_hash.id().hex()}&dn=film")
+    let outcomes = scope {
+        let a = fork { outcome_of(r, ctx, link) }
+        let b = fork { outcome_of(r, ctx, link) }
+        [a.join_ok(), b.join_ok()]
+    }
+    expect(outcomes == ["started", "existing"] || outcomes == ["existing", "started"])
+    expect(ctx.hub.with({ h => h.jobs().len() }) == 1)
+}
+
+fn outcome_of(r: Rig, ctx: Ctx, target: core.Target) -> str needs { Served } {
+    match (try gets(r, ctx, target, [])) { .Ok(reply) => core.codec.word(reply.outcome), .Err(e) => e.message }
+}
+
+test "a running download's files agree with its piece map" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+        searching(daemon.fake.Search.new([]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI / 2, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { a_third_of_it(r, ctx, swarm)? }) })? })?
+        } })?
+    }
+}
+
+fn a_third_of_it(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } fails { core.Error } {
+    let set = made(32, "set", [("a.bin", GI), ("b.bin", GI / 3), ("c.bin", GI / 5)])
+    let m = set.metainfo()?
+    ctx.hub.with { h =>
+        went(try { let _ = r.get(h, by_file(set), ["a.bin", "c.bin"])? })
+        let _ = h.until("a third is verified", { jobs => jobs.len() == 1 && jobs[0].progress.verified >= GI / 3 })
+        swarm.set_rate(0)
+        nap(300)
+        let progress = h.jobs()[0].progress
+        let read: Option<Vec<u64>> = try h.file_bytes(set)
+        let files = read ?? []
+        match progress.piece_map {
+            .Some(map) => {
+                let wrong = daemon.fake.disagreement(m, [true, false, true], progress.verified, files, map)
+                if wrong is .Some(why) { daemon.log.say(why) }
+                expect(wrong.is_none())
+            }
+            .None => expect(false),
+        }
+        // c.bin, last in the torrent, gets pieces too.
+        expect(files.len() == 3 && files[2] > 0)
+    }
+}
+
+test "a result with only a torrent url is fetched once found" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+        searching(only_linked(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { by_its_link(r, ctx, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn debian() -> daemon.fake.TorrentFile { made(27, "debian.iso", [("debian.iso", GI)]) }
+
+const DEBIAN: str = "https://cdimage.example/debian.iso.torrent"
+
+fn only_linked() -> daemon.fake.Search {
+    let row = core.Release { id: .Locator([0xab; 20]), name: "debian.iso", magnet: .None, torrent_url: .Some(DEBIAN), ..daemon.fake.isos()[0].clone() }
+    daemon.fake.Search.new([row])
+}
+
+fn by_its_link(r: Rig, ctx: Ctx, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    made_up.with { s => s.serve_torrent(DEBIAN, debian().bytes()) }
+    expect(listed(ctx, "debian")[0].id.text() == "u${"ab".repeat(20)}")
+    let reply = gets(r, ctx, .Prefix("uabab"), [])?
+    expect(reply.job.id == debian().info_hash.id())
+    expect(match reply.plan { .Some(plan) => plan.selected_size == GI, .None => false })
+    let files = ctx.files(.Prefix(debian().info_hash.id().hex()[0..6].clone()), 1000)?
+    expect(core.codec.word(files.metadata_source) == "download")
+}
+
+test "a full id of a search result fetches its torrent as a prefix does" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+        searching(one_film(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { by_full_id(r, ctx, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn bunny() -> daemon.fake.TorrentFile { made(40, "BigBuckBunny_124", [("BigBuckBunny_124.mp4", GI), ("BigBuckBunny_124.ogv", GI)]) }
+
+const BUNNY: str = "https://archive.org/download/BigBuckBunny_124/BigBuckBunny_124_archive.torrent"
+
+fn one_film() -> daemon.fake.Search {
+    let id = bunny().info_hash.id()
+    daemon.fake.Search.new([core.Release { id: .Torrent(id), name: "Big Buck Bunny", magnet: .Some("magnet:?xt=urn:btih:${id.hex()}&dn=Big%20Buck%20Bunny"), torrent_url: .Some(BUNNY), ..daemon.fake.isos()[0].clone() }])
+}
+
+fn by_full_id(r: Rig, ctx: Ctx, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    made_up.with { s => s.serve_torrent(BUNNY, bunny().bytes()) }
+    let id = bunny().info_hash.id().hex()
+    expect(listed(ctx, "bunny")[0].id.text() == id)
+    let reply = gets(r, ctx, core.Target.parse(id, "/", { _ => false })?, ["*.mp4"])?
+    expect(reply.outcome == .Started && reply.job.name == .Some("BigBuckBunny_124"))
+    expect(match reply.plan { .Some(plan) => plan.selected_size == GI, .None => false })
+}
+
+test "a slow search does not delay a pause" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+        searching(daemon.fake.Search.new(daemon.fake.isos()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { while_searching(r, ctx, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn while_searching(r: Rig, ctx: Ctx, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let iso = made(26, "arch.iso", [("arch.iso", GI)])
+    ctx.hub.with { h => went(try { let _ = r.get(h, by_file(iso), [])? }) }
+    made_up.with { s => s.set_delay(3000) }
+    scope {
+        let slow = fork { let _ = daemon.server.handle(ctx, .Search { query: core.SearchQuery.new("arch"), stream: false }) }
+        nap(50)
+        let started = std.sys.Clock.now()
+        ctx.hub.with { h => went(try { let _ = h.pause([iso.info_hash.id().hex()[0..6].clone()])? }) }
+        // The search has almost three seconds to go.
+        expect(std.sys.Clock.now() - started < SECOND)
+        slow.cancel()
+    }
+}
+
+test "play downloads exactly the files it names and returns their urls" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+        searching(daemon.fake.Search.new([]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { plays_what_it_names(r, ctx)? }) })? })?
+        } })?
+    }
+}
+
+fn plays_what_it_names(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
+    let film = made(90, "film", [("Film [2024].mkv", 3 * GI), ("Film.en.srt", 40_000), ("extras.mkv", GI)])
+    let id = film.info_hash.id().hex()
+    let reply = ctx.play(core.PlayRequest { target: saved(r, film), dir: .Some(r.downloads()), files: [0, 1] })?
+    expect(reply.job.selection == .Patterns(["Film [[]2024[]].mkv", "Film.en.srt"]) && reply.job.progress.size == .Some(3 * GI + 40_000))
+    let at = "http://127.0.0.1:${ctx.http_port}/$id"
+    expect(reply.streams == [
+        core.Stream { index: 0, path: "Film [2024].mkv", size: 3 * GI, url: "$at/0/Film%20%5B2024%5D.mkv" }
+        core.Stream { index: 1, path: "Film.en.srt", size: 40_000, url: "$at/1/Film.en.srt" }
+    ])
+    expect([f.selected for f in ctx.files(.Prefix(id[0..6].clone()), 1000)?.files] == [true, true, false])
+    let unknown = failure(try ctx.play(core.PlayRequest { target: .Magnet("magnet:?xt=urn:btih:${"5b".repeat(20)}&dn=unknown"), dir: .None, files: [0] }))
+    expect(unknown.code == .Usage && unknown.message == "5b5b5b has no file list yet, so it cannot be played")
+    expect(failure(try ctx.play(core.PlayRequest { target: saved(r, film), dir: .Some(r.downloads()), files: [3] })).message == "5a5a5a has 3 files, so it has no file 3")
+}
+
+/// The `.torrent` file of `t` on disk.
+fn saved(r: Rig, t: daemon.fake.TorrentFile) -> core.Target needs { std.sys.Fs } {
+    let path = "${r.root}/${t.name}.torrent"
+    std.sys.Fs.write(path, t.bytes()) ?? expect(false)
+    .TorrentFile(path)
+}
+
+test "each unfinished test download reports file bytes that match its progress" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle, NoSearch } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm =>
+            went(try { seeded(root)? })
+            serve(root, Setting {}, swarm, Exposure {}, { _, ctx => went(try { seeds_agree(ctx)? }) })?
+        })? }
+    }
+}
+
+fn seeded(root: str) needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
+    let store = Store.open(Db.connect("$root/state.db")?)?
+    defer store.close()
+    daemon.fake.seed(mut store, "$root/downloads", daemon.log.now())?
+}
+
+fn seeds_agree(ctx: Ctx) needs { Served } fails { core.Error } {
+    let jobs = ctx.hub.with { h => h.until("wikipedia is in the engine", { jobs => jobs.find_index({ j => j.status.name() == "downloading" }).is_some() }) }
+    let checked: Vec<str> = []
+    for job in jobs {
+        if job.status is .Done { .. } { continue }
+        let files = ctx.files(.Prefix(job.id.hex()[0..6].clone()), 1000)?
+        let name = (job.name ?? "").clone()
+        let list: Vec<MetaFile> = [MetaFile { path: f.path.clone(), size: f.size } for f in files.files]
+        let m = Metainfo.new(job.info_hash, name.clone(), list, false, [])?
+        let map = job.progress.piece_map ?? fail core.Error.internal("$name has no piece map")
+        let wrong = daemon.fake.disagreement(m, [f.selected for f in files.files], job.progress.verified, [f.verified for f in files.files], map)
+        if wrong is .Some(why) { daemon.log.say("$name: $why") }
+        expect(wrong.is_none())
+        checked.push("$name ${job.status.name()}")
+    }
+    expect(checked == ["stackexchange paused", "openwebtext-2019 error", "wikipedia-en-2026-09-text downloading"])
+}
+
+/// How full a map is, from 0 to 1.
+fn filled(map: core.PieceMap) -> f64 {
+    let (eighths, runs) = (0.0f64, 0.0f64)
+    for s in map.slices { if s is .Wanted(n) { eighths += n.to_f64(); runs += 1.0 } }
+    eighths / (8.0 * runs)
+}
+
+test "each unfinished seed draws its progress with pieces out of order" {
+    provide { std.sys.Host, std.os.Libc, host.Disk, Torrents.Fake } { provide { Disk.Fake(plenty()) } { rigged(0, { root, _ => went(try { drawn(root)? }) })? } }
+}
+
+fn drawn(root: str) needs { Disk, Torrents, std.sys.Fs } fails { core.Error } {
+    let store = Store.open(Db.connect("$root/state.db")?)?
+    defer store.close()
+    daemon.fake.seed(mut store, root, 0)?
+    let mapped: Vec<str> = []
+    for stored in store.jobs()? {
+        let m = Torrents.read(stored.metainfo ?? [])?
+        let job = JobEntry.new(stored.record.clone(), .Some(m), .Absent).view(.None)
+        let name = job.name ?? ""
+        let map = match job.progress.piece_map { .Some(map) => map, .None => { expect(job.status.name() == "done"); continue } }
+        let progress = job.progress.verified.to_f64() / (job.progress.size ?? 1).to_f64()
+        let off = filled(map) - progress
+        expect(off < 0.005 && off > -0.005)
+        let text = map.text()
+        let rises = false
+        for i in 1..text.len() { if std.text.byte(text, i - 1) < std.text.byte(text, i) { rises = true } }
+        expect(rises)
+        mapped.push(name)
+    }
+    expect(mapped == ["stackexchange", "openwebtext-2019", "wikipedia-en-2026-09-text"])
+}

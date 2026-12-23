@@ -19,3 +19,24 @@ pub fn word<T: std.Json>(x: T) -> str {
 pub fn of_word<T: std.Json>(text: str) -> Option<T> {
     match (try std.json.decode<T>(std.json.encode(text))) { .Ok(v) => .Some(v), .Err(_) => .None }
 }
+
+/// Why `src` is not the JSON asked for, as a client reads it: "missing field `q` at line 1 column 18". A missing field is
+/// placed at the end of `src`, where a reader of the whole document notices it.
+pub fn why(b: std.json.Bad, src: [u8]) -> str {
+    match b.found {
+        .Missing => {
+            let end = (std.json.Bad { at: src.len, ..b.clone() }).location(src)
+            "missing field `${b.field ?? b.expected}` at line ${end.line} column ${end.column - 1}"
+        }
+        .End => {
+            let end = b.location(src)
+            "the JSON ends early at line ${end.line} column ${end.column - 1}"
+        }
+        _ => {
+            let at = b.location(src)
+            let wanted = match b.expected { "str" => "a string", "bool" => "true or false", "u16" | "u32" | "u64" | "i64" | "f32" | "f64" => "a number", _ => b.expected.clone() }
+            let of = match b.field { .Some(f) => " for `$f`", .None => "" }
+            "expected $wanted$of at line ${at.line} column ${at.column}"
+        }
+    }
+}

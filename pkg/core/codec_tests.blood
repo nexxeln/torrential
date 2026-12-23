@@ -1,0 +1,16 @@
+namespace core.codec
+
+@derive(std.Json)
+struct Asked { q: str, limit: u32 = 10 }
+
+fn said(src: str) -> str {
+    let bytes: [u8] = src
+    match (try std.json.decode_bytes<Asked>(bytes)) { .Ok(_) => "read", .Err(e) => why(e, bytes) }
+}
+
+test "a client reads why its JSON was refused" {
+    assert said("{\"query\":\"ubuntu\"}") == "missing field `q` at line 1 column 18"
+    assert said("{") == "the JSON ends early at line 1 column 1"
+    assert said("{\"q\":7}") == "expected a string for `q` at line 1 column 6"
+    assert said("{\"q\":\"a\",\n\"limit\":\"x\"}") == "expected a number for `limit` at line 2 column 9"
+}

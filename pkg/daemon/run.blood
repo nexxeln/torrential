@@ -156,6 +156,11 @@ fn with_titles(plan: Plan, signals: std.sys.SignalWatcher, made_up: bool) -> u8 
     if made_up { with_made_up(plan, signals)? } else { fail core.Error.internal("this build has no torrent engine yet") }
 }
 
+/// How long a title play waits: the usual times, or the one a test gives.
+fn timing_of(env: Env) -> daemon.titles.Timing {
+    match env.hook_duration(daemon.hooks.TITLE_WAIT) { .Some(wait) => daemon.titles.Timing { file_list: wait, first_bytes: wait }, .None => daemon.titles.Timing {} }
+}
+
 fn port_of(text: str) -> Option<u16> { match core.text.parse_u32(core.text.trim(text)) { .Some(n) => if n <= 65_535 { .Some(n.to_u16()) } else { .None }, .None => .None } }
 
 fn roots() -> tls.TrustStore needs { std.sys.TlsRoots } fails { core.Error } {
@@ -228,7 +233,7 @@ fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, db: Db, hub: std.sync.S
         .Ok(_) => {},
         .Err(e) => fail core.Error.new(.StateCorrupt, "cannot write $token: ${daemon.files.why(e)}"),
     }
-    let titles = daemon.titles.Titles.new(Shelf.open(db)?, daemon.titles.Timing {})
+    let titles = daemon.titles.Titles.new(Shelf.open(db)?, timing_of(plan.env))
     errdefer titles.close()
     let casts = daemon.cast.Casts.new(plan.find, port)?
     let installs = daemon.ffmpeg.fetch.Fetch.from_env(plan.env, plan.settings.fetch_ffmpeg)
