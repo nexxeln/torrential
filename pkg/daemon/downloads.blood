@@ -228,8 +228,6 @@ pub fn Ctx.start(c: Ctx, play: PlayCommand) -> (core.Job, Metainfo) fails { core
     c.ask<(core.Job, Metainfo)>({ move reply => .Play { play: play.clone(), reply: move reply } })?
 }
 
-/// A play is left for another, so its download may leave the plays folder.
-pub fn Ctx.let_go(c: Ctx, id: core.TorrentId) { c.hub.with { h => h.tell(.LetGo { id }) } }
 
 /// Where `files` of the download `id` are served, in the order given.
 pub fn Ctx.streams(c: Ctx, id: core.TorrentId, metainfo: Metainfo, files: Vec<u32>) -> Vec<core.Stream> {

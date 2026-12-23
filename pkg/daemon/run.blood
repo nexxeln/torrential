@@ -242,7 +242,7 @@ fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, db: Db, hub: std.sync.S
 fn connected(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, hub: std.sync.Shared<Hub>, client: fetch.Client, move listener: daemon.http.Listener, torrents: |Hub| -> () from {}) -> u8
     needs { Running, Disk, Finder, Torrents, search.Web, daemon.titles.Catalog } {
     let releases = daemon.update.release.Releases.from_env(plan.env)
-    provide { daemon.cast.Lan.Live(client), NoCasts, daemon.Restarts(hub), daemon.update.release.Live(releases, plan.env) } { parts(plan, signals, ctx, move listener, torrents) }
+    provide { daemon.cast.Lan.Live(client), daemon.cast.Engine.Live(ctx), daemon.Restarts(hub), daemon.update.release.Live(releases, plan.env) } { parts(plan, signals, ctx, move listener, torrents) }
 }
 
 /// Every task of the engine. The process ends here once the engine has: a folder that never answers would hold up its task for
