@@ -1,0 +1,110 @@
+/// `torrential engine`: whether the engine runs, and its login service.
+namespace cli.client
+
+@derive(Eq, Show, std.Json)
+pub struct EngineReport {
+    pub engine: str
+    pub pid: Option<u32> = .None
+    pub version: Option<str> = .None
+    /// Where the engine serves the web app and this torrential's requests.
+    pub address: Option<str> = .None
+    /// This machine's device ID on the engine on another machine that `torrential connect` chose.
+    @std.Json(omit_empty: true) pub device: Option<str> = .None
+    /// The log of this machine's engine. An engine on another machine keeps its own there.
+    @std.Json(omit_empty: true) pub log: Option<str> = .None
+    pub downloads: Option<u64> = .None
+    /// The version of this torrential, which the engine should run.
+    pub this_version: str
+    /// The binary the login service starts, when it is not this torrential.
+    pub service_binary: Option<str> = .None
+    /// Why the engine may not run this torrential, and how to make it, in plain words.
+    pub notice: Option<str> = .None
+}
+
+pub fn engine_doc(r: EngineReport) -> cli.output.Doc {
+    let fields: Vec<(str, cli.output.Cell)> = [("engine", cli.output.styled(r.engine, if r.pid.is_some() { .Mint } else { .Muted }))]
+    let summary: Vec<str> = []
+    if r.notice is .Some(n) { summary.push(n.clone()) }
+    if r.pid is .Some(pid) { fields.push(("pid", cli.output.cell("$pid"))) }
+    if r.version is .Some(v) { fields.push(("version", cli.output.cell(v))) }
+    if r.downloads is .Some(n) { fields.push(("downloads", cli.output.cell("$n"))) }
+    if r.address is .Some(a) { fields.push(("address", cli.output.cell(a))) }
+    if r.device is .Some(d) {
+        fields.push(("device", cli.output.cell(d)))
+        summary.push("an engine on another machine; torrential connect --local drives this machine's")
+    }
+    if r.service_binary is .Some(s) { fields.push(("service", cli.output.cell(s))) }
+    if r.log is .Some(l) { fields.push(("log", cli.output.cell(l))) }
+    cli.output.Doc {
+        body: .Fields { title: [], fields },
+        summary,
+        next: .Some(if r.service_binary.is_some() { "torrential engine install" } else { "torrential status" }),
+    }
+}
+
+@derive(std.Json)
+struct Stopped { result: str, pid: Option<u32> }
+
+@derive(std.Json)
+struct ServiceReport { result: str, manager: str, unit: str }
+
+/// `torrential engine` and the commands under it that do not run the engine.
+pub fn engine_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    let paths = daemon.Paths.from_process(env)?
+    match m.command {
+        "engine status" => {
+            let report = engine_report(paths, env)?
+            cli.output.emit(mode, engine_doc(report), cli.output.typed("daemon", report))
+        }
+        "engine stop" => {
+            let pid = stop_asked(paths, env)?
+            let result = if pid.is_some() { "stopped" } else { "already_stopped" }
+            let fields: Vec<(str, cli.output.Cell)> = [("result", cli.output.cell(result))]
+            if pid is .Some(pid) { fields.push(("pid", cli.output.cell("$pid"))) }
+            cli.output.emit(mode, cli.output.Doc { body: .Fields { title: [], fields }, summary: [], next: .None }, cli.output.typed("daemon_stop", Stopped { result, pid }))
+        }
+        "engine install" => {
+            if running(paths, env)? is .Some(conn) { let _ = stop(conn, .Asked)? }
+            service_report(daemon.service.install(env, paths)?, mode)
+        }
+        _ => service_report(daemon.service.uninstall(env, paths)?, mode),
+    }
+}
+
+fn engine_report(paths: daemon.Paths, env: daemon.Env) -> EngineReport needs { std.sys.Host } fails { core.Error } {
+    let chosen = Remotes.using(paths)?
+    let found: Option<Conn> = match chosen { .Some(chosen) => .Some(remote(chosen, env)?), .None => running(paths, env)? }
+    let local = chosen.is_none()
+    let log: Option<str> = if local { .Some(paths.log()) } else { .None }
+    // The login service starts this machine's engine, so it says nothing of one on another.
+    let service_binary: Option<str> = if local { daemon.service.starts_another(env, paths) } else { .None }
+    let this_version = env.version()
+    match found {
+        .Some(conn) => {
+            let answered: Option<core.Response> = try conn.ask(.Status { refs: [] })
+            EngineReport {
+                engine: "running",
+                pid: .Some(conn.pid),
+                version: .Some(conn.engine_version.clone()),
+                address: .Some(conn.engine.address().text()),
+                device: match chosen { .Some(chosen) => .Some(chosen.device.clone()), .None => .None },
+                log,
+                downloads: match answered { .Some(.Jobs { jobs }) => .Some(jobs.len()), _ => .None },
+                notice: if local { why_other(.Some(conn.engine_version.clone()), service_binary, this_version) } else { .None },
+                this_version,
+                service_binary,
+            }
+        }
+        .None => EngineReport { engine: "stopped", log, notice: why_other(.None, service_binary, this_version), this_version, service_binary },
+    }
+}
+
+fn service_report(r: daemon.service.Report, mode: cli.output.Mode) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let result = match r.result { .Installed => "installed", .AlreadyInstalled => "already_installed", .Uninstalled => "uninstalled", .NotInstalled => "not_installed" }
+    let doc = cli.output.Doc {
+        body: .Fields { title: [], fields: [("result", cli.output.cell(result)), ("manager", cli.output.cell(r.manager.name())), ("unit", cli.output.cell(r.unit))] },
+        summary: [],
+        next: if r.result is .Installed | .AlreadyInstalled { .Some("torrential engine status") } else { .None },
+    }
+    cli.output.emit(mode, doc, cli.output.typed("daemon_service", ServiceReport { result, manager: r.manager.name(), unit: r.unit.clone() }))
+}

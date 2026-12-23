@@ -1,18 +1,161 @@
 /// The commands: each asks the engine, or this machine, and prints what it learned.
 namespace cli.client
 
+/// What a command runs with, and what it learns for the notices after it.
+pub struct Session {
+    pub env: daemon.Env
+    pub mode: cli.output.Mode
+    /// The folder the command runs in.
+    pub cwd: str
+    /// Why the engine a command used may not run this torrential.
+    pub mismatch: Option<str> = .None
+}
+
+/// The engine a command uses, started when none runs.
+fn Session.engine(mut s: Session) -> Conn needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    let mismatch = s.mismatch.clone()
+    let conn: Result<Conn, core.Error> = try { ensure(daemon.Paths.from_process(s.env)?, s.env, mut mismatch)? }
+    s.mismatch = mismatch
+    conn?
+}
+
 /// The folder the command runs in.
 pub fn here() -> str needs { std.sys.Fs } { try { std.sys.Fs.resolve(".")? } catch { _ => "/" } }
 
 /// Runs the command `m` names. An error is printed, and gives the exit code.
-pub fn run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc } {
-    match (try dispatch(m, mode, env)) {
+pub fn run(m: cli.args.Matches, mut s: Session) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } {
+    let mode = s.mode
+    match (try dispatch(m, mut s)) {
         .Ok(exit) => exit,
         .Err(e) => { cli.output.print_error(mode, e); daemon.exit.code(e.code) }
     }
 }
 
-fn dispatch(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
-    if m.command.starts_with("skill ") { return cli.skill.run(m, mode, env, here())? }
-    fail core.Error.internal("torrential ${m.command} is not ported to Blood yet")
+/// Why a player on this machine cannot play from an engine on another, and what to do instead.
+pub const PLAYS_HERE: (str, str) = (
+    "torrential play opens a player on this machine, which plays from this machine's engine alone",
+    "watch in the web app with torrential web, or on a TV with torrential tv play",
+)
+
+/// Why config.yaml on this machine does not change an engine on another.
+pub const SETTINGS_HERE: (str, str) = (
+    "torrential setup changes config.yaml on this machine, which the engine on another machine does not read",
+    "run torrential setup on that machine",
+)
+
+/// Refuses a command that this machine's engine alone can do while this torrential drives another, and one that only an
+/// engine on another machine can do while this machine's drives.
+fn runs_here(command: str, env: daemon.Env) needs { std.sys.Fs, host.Calls } fails { core.Error } {
+    let why: (str, str) = match command {
+        "play" => PLAYS_HERE,
+        "setup" => SETTINGS_HERE,
+        "engine stop" => ("torrential engine stop stops the engine on this machine", "run it on that machine, or run torrential connect --local first"),
+        "server install" | "server uninstall" => ("torrential server sets up the engine on this machine", "run it on that machine, or run torrential connect --local first"),
+        "pull" => {
+            if Remotes.using(daemon.Paths.from_process(env)?)?.is_none() {
+                fail core.Error.new(.NotPaired, "torrential pull copies a download from an engine on another machine, and this torrential drives this machine's")
+                    .hinted("its files are on this machine already, and torrential status shows where")
+            }
+            return
+        }
+        _ => return,
+    }
+    local_only(daemon.Paths.from_process(env)?, why.0, why.1)?
+}
+
+fn dispatch(m: cli.args.Matches, mut s: Session) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    runs_here(m.command, s.env)?
+    let refs = m.texts("references")
+    match m.command {
+        "search" => search_run(s.engine()?, m, s.mode)?,
+        "titles" => titles_run(s.engine()?, m.texts("words"), s.mode)?,
+        "title" => {
+            let video = read_video(m.text("id") ?? "", .None)?
+            title_run(s.engine()?, video, s.mode)?
+        }
+        "sources" => {
+            let video = read_video(m.text("video") ?? "", m.text("episode"))?
+            sources_run(s.engine()?, video, s.mode)?
+        }
+        "files" => files_run(s.engine()?, m, s.mode, s.cwd)?,
+        "web" => web_run(s.engine()?, m, s.mode, s.env)?,
+        "devices" | "devices list" | "devices add" | "devices remove" => devices_run(s.engine()?, m, s.mode)?,
+        "indexers" | "indexers list" | "indexers add" | "indexers remove" => indexers_run(s.engine()?, m, s.mode)?,
+        "status" => {
+            let refs = job_refs(refs, s.cwd)?
+            status_run(s.engine()?, refs, s.mode)?
+        }
+        "pause" => {
+            let conn = s.engine()?
+            changes_run(conn, .Pause { refs: job_refs(refs, s.cwd)? }, .Pause, s.mode)?
+        }
+        "resume" => {
+            let refs = job_refs(refs, s.cwd)?
+            changes_run(s.engine()?, .Resume { refs, all: m.has("all") }, .Resume, s.mode)?
+        }
+        "rm" => {
+            let refs = job_refs(refs, s.cwd)?
+            changes_run(s.engine()?, .Remove { refs, delete: m.has("delete") }, .Remove, s.mode)?
+        }
+        "verify" => {
+            let refs = job_refs([m.text("reference") ?? ""], s.cwd)?
+            changes_run(s.engine()?, .Verify { reference: refs[0].clone(), repair: m.has("repair") }, .Verify, s.mode)?
+        }
+        "connect" => connect_run(m, s.mode, s.env)?,
+        "setup" => setup_run(m, s.mode, s.env)?,
+        "engine status" | "engine stop" | "engine install" | "engine uninstall" => engine_run(m, s.mode, s.env)?,
+        "server install" | "server uninstall" => server_run(m, s.mode, s.env)?,
+        "skill install" | "skill status" | "skill show" | "skill uninstall" | "skill refresh" => cli.skill.run(m, s.mode, s.env, s.cwd)?,
+        _ => fail core.Error.internal("torrential ${m.command} is not ported to Blood yet"),
+    }
+}
+
+/// The whole number given for `id`, which read as one when the arguments did.
+fn whole(m: cli.args.Matches, id: str) -> Option<u64> {
+    let read: Option<i64> = match m.text(id) { .Some(text) => try cli.args.read_whole(text, 0, 4_294_967_295), .None => .None }
+    match read { .Some(n) => .Some(n.to_u64()), .None => .None }
+}
+
+fn size_of(m: cli.args.Matches, id: str) -> Option<u64> { match m.text(id) { .Some(text) => core.units.parse_size(text), .None => .None } }
+
+/// Milliseconds.
+fn duration_of(m: cli.args.Matches, id: str) -> Option<u64> { match m.text(id) { .Some(text) => core.units.parse_duration(text), .None => .None } }
+
+/// `path` as a person types it, from the folder `cwd`.
+pub fn absolute(path: str, cwd: str, env: daemon.Env) -> str { daemon.files.join(cwd, env.expand_home(path)) }
+
+pub fn read_target(text: str, cwd: str) -> core.Target needs { std.sys.Fs } fails { core.Error } { core.Target.parse(text, cwd, { p => daemon.files.is_file(p) })? }
+
+/// The downloads `references` name, as the engine takes them.
+fn job_refs(references: Vec<str>, cwd: str) -> Vec<str> needs { std.sys.Fs } fails { core.Error } {
+    let out: Vec<str> = []
+    for r in references {
+        out.push(match read_target(r, cwd)? {
+            .Prefix(prefix) => prefix.clone(),
+            .InfoHash(_) => core.text.trim(r),
+            .Magnet(magnet) => magnet.clone(),
+            .TorrentUrl(_) => fail not_a_download("a .torrent URL"),
+            .TorrentFile(_) => fail not_a_download("a .torrent file"),
+            .Title(video) => fail core.not_a_torrent(video, "this command"),
+        })
+    }
+    out
+}
+
+fn not_a_download(kind: str) -> core.Error {
+    core.Error.new(.InvalidRef, "this command takes a download ID, not $kind").hinted("run torrential status to list download IDs").then("torrential status")
+}
+
+/// The downloads of the engine that runs, each with its short ID and its name, for the shell to complete. None when
+/// none answers.
+pub fn downloads(env: daemon.Env) -> Vec<(str, str)> needs { std.sys.Host, host.Calls } {
+    let asked: Result<Vec<core.Job>, core.Error> = try {
+        match existing(daemon.Paths.from_process(env)?, env)? {
+            .Some(conn) => match conn.ask(.Status { refs: [] })? { .Jobs { jobs } => jobs.clone(), _ => [] },
+            .None => [],
+        }
+    }
+    let jobs = match asked { .Ok(jobs) => jobs.clone(), .Err(_) => [] }
+    let ids = short_ids([j.id for j in jobs])
+    [(ids[i].clone(), match jobs[i].name { .Some(n) => core.text.sanitize(n), .None => "" }) for i in 0..jobs.len()]
 }

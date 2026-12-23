@@ -192,3 +192,75 @@ fn described(r: core.Release) -> str {
     parts.push(cli.output.size(r.size))
     core.text.join(parts, ", ")
 }
+
+/// The film or episode a person named: a title ID, a video such as `tt0903747:3:5`, or a series ID with an episode such
+/// as `s03e05` or `3x05`.
+pub fn read_video(text: str, episode: Option<str>) -> core.VideoRef fails { core.Error } {
+    let video = try { core.VideoRef.parse(core.text.trim(text))? } catch {
+        e => fail e.clone().hinted("run torrential titles <words> to find a title's ID, such as tt0063350").then("torrential titles <words>")
+    }
+    let word = match episode { .Some(w) => w.clone(), .None => return video }
+    if video.episode.is_some() { fail core.Error.new(.Usage, "$text names an episode already, so $word is one too many") }
+    match read_episode(word) {
+        .Some(e) => core.VideoRef { title: video.title, episode: .Some(e) },
+        .None => fail core.Error.new(.InvalidRef, "${core.text.quoted(word)} is not an episode").hinted("name an episode such as s03e05 or 3x05"),
+    }
+}
+
+/// `s03e05` or `3x05`, in either case.
+fn read_episode(word: str) -> Option<core.Episode> {
+    let word = core.text.ascii_lower(core.text.trim(word))
+    let pair = match core.text.after(word, "s") { .Some(rest) => core.text.split_once(rest, "e"), .None => core.text.split_once(word, "x") }
+    let (season, episode) = pair ?? return .None
+    if !core.text.is_digits(season) || !core.text.is_digits(episode) { return .None }
+    .Some(core.Episode { season: core.text.parse_u32(season) ?? return .None, episode: core.text.parse_u32(episode) ?? return .None })
+}
+
+/// The film or episode `words` name when the first is a title ID, as `tt0903747 s03e05`, or None for any other words.
+pub fn named_video(words: Vec<str>) -> Option<core.VideoRef> fails { core.Error } {
+    if words.is_empty() { return .None }
+    let first: Option<core.VideoRef> = try core.VideoRef.parse(core.text.trim(words[0]))
+    if first.is_none() { return .None }
+    match words.len() {
+        1 => .Some(read_video(words[0], .None)?),
+        2 => .Some(read_video(words[0], .Some(words[1].clone()))?),
+        _ => fail core.Error.new(.Usage, "${words[0]} takes one episode, not ${core.text.join(words[1..].to_vec(), " ")}").hinted("name an episode such as tt0903747 s03e05"),
+    }
+}
+
+/// The error for `--source` or an episode, given with a torrent.
+pub fn for_a_title(what: str) -> core.Error {
+    core.Error.new(.Usage, "$what goes with a title ID such as tt0063350").hinted("run torrential titles <words> to find a title's ID").then("torrential titles <words>")
+}
+
+/// Says what to run when a lookup found no such title or episode.
+fn findable(e: core.Error, video: core.VideoRef) -> core.Error {
+    if e.code != .NotFound || e.hint.is_some() { return e.clone() }
+    if video.episode.is_none() { return e.clone().hinted("run torrential titles <words> to find a title's ID").then("torrential titles <words>") }
+    let title = video.title.text()
+    e.clone().hinted("run torrential title $title to list its episodes").then("torrential title $title")
+}
+
+pub fn titles_run(conn: Conn, words: Vec<str>, mode: cli.output.Mode) -> u8 needs { std.sys.Host } fails { core.Error } {
+    let words = core.text.join(words, " ")
+    match conn.ask(.Titles { words: words.clone() })? {
+        .Titles { titles } => cli.output.emit(mode, titles_doc(titles, words), std.json.encode(core.Response.Titles { titles })),
+        other => fail unexpected(other),
+    }
+}
+
+pub fn title_run(conn: Conn, video: core.VideoRef, mode: cli.output.Mode) -> u8 needs { std.sys.Host } fails { core.Error } {
+    match (try conn.ask(.Title { id: video.title.clone() })) {
+        .Ok(.Title { title }) => cli.output.emit(mode, title_doc(title), std.json.encode(core.Response.Title { title: title.clone() })),
+        .Ok(other) => fail findable(unexpected(other), video),
+        .Err(e) => fail findable(e, video),
+    }
+}
+
+pub fn sources_run(conn: Conn, video: core.VideoRef, mode: cli.output.Mode) -> u8 needs { std.sys.Host } fails { core.Error } {
+    match (try conn.ask(.Sources { video: video.clone() })) {
+        .Ok(.Sources { sources }) => cli.output.emit(mode, sources_doc(sources, daemon.log.now()), cli.output.typed("sources", sources)),
+        .Ok(other) => fail findable(unexpected(other), video),
+        .Err(e) => fail findable(e, video),
+    }
+}

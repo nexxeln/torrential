@@ -1,0 +1,23 @@
+/// `torrential web`: opens the web app the engine serves.
+namespace cli.client
+
+@derive(std.Json)
+struct Web {
+    url: str
+    /// False when `--no-open` or `--json` kept the browser closed.
+    opened: bool
+}
+
+/// Opens the web app of the engine this torrential drives. A browser that is not paired with an engine on another
+/// machine gets its pairing page first.
+pub fn web_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host } fails { core.Error } {
+    let url = conn.engine.address().text()
+    let opened = !m.has("no_open") && mode != .Json
+    if opened { daemon.player.open_url(url, env)? }
+    let doc = cli.output.Doc {
+        body: .Fields { title: [], fields: [("url", cli.output.styled(url, .Accent)), ("state", cli.output.cell(if opened { "opened in your browser" } else { "ready" }))] },
+        summary: ["the web app works while the engine runs"],
+        next: .None,
+    }
+    cli.output.emit(mode, doc, cli.output.typed("web", Web { url, opened }))
+}

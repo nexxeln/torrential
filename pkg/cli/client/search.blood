@@ -44,3 +44,23 @@ pub fn search_doc(result: core.SearchResult, now: i64) -> cli.output.Doc {
 
 /// `words` as a person types them in a shell.
 fn shell_words(words: Vec<str>) -> str { core.text.join([cli.output.shell_word(core.text.sanitize(w)) for w in words], " ") }
+
+pub fn search_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Host } fails { core.Error } {
+    let timeout = std.num.min<u64>(duration_of(m, "timeout") ?? 0, 4_294_967_295)
+    let query = core.SearchQuery {
+        text: core.text.join(m.texts("words"), " "),
+        sources: m.texts("source"),
+        category: match m.text("category") { .Some(word) => core.codec.of_word<core.Category>(word), .None => .None },
+        min_seeds: match whole(m, "min_seeds") { .Some(n) => .Some(n.to_u32()), .None => .None },
+        max_size: size_of(m, "max_size"),
+        sort: core.codec.of_word<core.Sort>(m.text("sort") ?? "") ?? .Relevance,
+        limit: (whole(m, "limit") ?? 10).to_u16(),
+        timeout_ms: timeout.to_u32(),
+        adult: m.has("adult"),
+        fresh: m.has("fresh"),
+    }
+    match conn.ask(.Search { query, stream: false })? {
+        .Search { result } => cli.output.emit(mode, search_doc(result, daemon.log.now()), std.json.encode(core.Response.Search { result })),
+        other => fail unexpected(other),
+    }
+}

@@ -1,0 +1,49 @@
+/// `torrential update`, and the notices printed after other commands.
+namespace cli.client
+
+/// Who reads the notices after a command: no one when it prints JSON, an agent when one runs torrential, and a person at
+/// a terminal.
+fn audience(mode: cli.output.Mode, env: daemon.Env, stderr_is_terminal: bool) -> Option<daemon.update.Audience> {
+    if mode == .Json { return .None }
+    if env.agent().is_some() { return .Some(.Agent) }
+    if stderr_is_terminal { .Some(.Person) } else { .None }
+}
+
+/// Prints, after a command, that the engine it used does not run this torrential, that the engine added the login
+/// service, and that an update is out, each once.
+pub fn print_notices(s: Session) needs { std.sys.Host, std.os.Libc, host.Calls } {
+    let to = audience(s.mode, s.env, std.sys.Stdio.is_tty(2)) ?? return
+    let paths = match (try daemon.Paths.from_process(s.env)) { .Ok(paths) => paths, .Err(_) => return }
+    let lines: Vec<str> = []
+    if s.mismatch is .Some(mismatch) { lines.push(mismatch_notice(mismatch, to)) }
+    if daemon.service.notice(paths, to) is .Some(line) { lines.push(line) }
+    if update_notice(paths, s.env, to, daemon.log.now()) is .Some(line) { lines.push(line) }
+    for line in lines {
+        match to {
+            .Person => cli.output.print_err("${cli.output.paint(.Muted, line)}\n"),
+            .Agent => std.sys.Stdio.eprintln(line),
+        }
+    }
+}
+
+/// The release that is out and not installed, as the engine's last check found, unless updates are off.
+pub fn available(paths: daemon.Paths, env: daemon.Env) -> Option<daemon.update.Version> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let policy: Option<daemon.config.Policy> = try daemon.config.updates(paths)
+    if policy is .None | .Some(.Off) { return .None }
+    daemon.update.Checked.read(paths).newer(env.version())
+}
+
+/// What an update installed, or once a day to each audience that one is out.
+fn update_notice(paths: daemon.Paths, env: daemon.Env, to: daemon.update.Audience, now: i64) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let updated = daemon.files.join(paths.state, daemon.update.UPDATED)
+    if daemon.update.read_json<daemon.update.Updated>(updated) is .Some(u) {
+        if (try std.sys.Fs.remove(updated)) is .Ok(_) { return .Some(to.updated(u.from, u.to)) }
+    }
+    let latest = available(paths, env)?
+    let file = to.notice_file(paths)
+    let last: Option<i64> = match daemon.files.text(file) { .Some(text) => try std.num.parse_i64(core.text.trim(text)), .None => .None }
+    if !daemon.update.due(last, now) { return .None }
+    let _ = try daemon.files.write_atomic(file, "$now")
+    .Some(to.out(env.version(), latest))
+}

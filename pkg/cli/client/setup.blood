@@ -1,0 +1,60 @@
+/// `torrential setup`: the preferences in config.yaml, and what torrential ranks for.
+namespace cli.client
+
+@derive(std.Json)
+struct SetupReport { result: str, profile: core.Profile, updates: daemon.config.Policy, file: str }
+
+pub fn setup_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    let paths = daemon.Paths.from_process(env)?
+    let wanted = daemon.config.preferences(paths)?
+    if m.text("screen") is .Some(word) { wanted.screen = core.codec.of_word<core.Screen>(word) }
+    if m.text("max_size") is .Some(text) { wanted.max_size = try { cli.args.read_limit(text)?.size } catch { _ => wanted.max_size } }
+    if m.text("playback") is .Some(word) { wanted.playback = core.codec.of_word<core.Playback>(word) }
+    if m.text("language") is .Some(text) { wanted.language = try { cli.args.read_language(text)? } catch { _ => wanted.language.clone() } }
+    let updates = match m.text("updates") {
+        .Some(word) => core.codec.of_word<daemon.config.Policy>(word) ?? .Auto,
+        .None => daemon.config.updates(paths)?,
+    }
+    let flagged = m.has("screen") || m.has("max_size") || m.has("playback") || m.has("language")
+    let writes = daemon.files.Writes.new(env, setup_command(wanted, updates))
+    let result = "shown"
+    if flagged || m.has("updates") {
+        let changed = false
+        if flagged { changed = daemon.config.save_preferences(paths, wanted, writes)?.1 }
+        if m.has("updates") { changed = daemon.config.save_updates(paths, updates, writes)?.1 || changed }
+        result = if changed { "saved" } else { "unchanged" }
+    }
+    let file = daemon.config.file(paths)?
+    let profile = core.Profile { detected: .Some(daemon.machine.detect(env)?), preferences: wanted }
+    cli.output.emit(mode, setup_doc(profile, updates, file, result), cli.output.typed("setup", SetupReport { result, profile, updates, file }))
+}
+
+/// The command that writes these settings.
+fn setup_command(p: core.Preferences, updates: daemon.config.Policy) -> str {
+    let screen = match p.screen { .Some(s) => s.word(), .None => "auto" }
+    let max = match p.max_size { .Some(n) => core.units.size_text(n), .None => "none" }
+    let playback = match p.playback { .Some(b) => b.word(), .None => "auto" }
+    let language = match p.language { .Some(l) => l.code(), .None => "auto" }
+    "torrential setup --screen $screen --max-size $max --playback $playback --language $language --updates ${updates.word()}"
+}
+
+fn setup_doc(profile: core.Profile, updates: daemon.config.Policy, file: str, result: str) -> cli.output.Doc {
+    let detected = match profile.detected { .Some(m) => machine_text(m), .None => "nothing" }
+    let summary = ["ranking for ${profile.describe()} · overrides: ${profile.overrides() ?? "none"}"].to_vec()
+    if profile.preferences.max_size is .Some(max) { summary.push("get rejects downloads over ${core.units.limit(max)} unless --max-size is higher") }
+    cli.output.Doc {
+        body: .Fields {
+            title: if result == "shown" { [] } else { [cli.output.styled(result, .Mint)] },
+            fields: [("detected", cli.output.cell(detected)), ("updates", cli.output.cell(updates.word())), ("file", cli.output.cell(file))],
+        },
+        summary,
+        next: .Some(if result == "shown" { cli.args.SETUP_FLAGS } else { "torrential search <words>" }),
+    }
+}
+
+fn machine_text(m: core.Machine) -> str {
+    let parts: Vec<str> = [match m.display { .Some(d) => "${d.width}x${d.height} display${if d.hdr { " with HDR" } else { "" }}", .None => "no display" }]
+    if m.arch is .Some(a) { parts.push(core.codec.word(a)) }
+    if m.language is .Some(l) { parts.push(l.name()) }
+    core.text.join(parts, ", ")
+}

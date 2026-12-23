@@ -15,18 +15,20 @@ const SHORT_HELP: str = r#"torrential searches torrent indexes and downloads tor
 Run torrential --help for every command, or torrential schema for JSON.
 "#
 
-pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } { provide { host.Calls } { program() } }
+
+fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } {
     let env = daemon.Env.from_process()
     let line: Vec<str> = [match std.sys.Env.arg0_bytes() { .Some(b) => b.to_str() ?? "", .None => "" }]
     for a in std.os.args() { line.push(a.clone()) }
-    match (try cli.complete.answer(line, env.home(), { => [] })) {
+    match (try cli.complete.answer(line, env.home(), { => cli.client.downloads(env) })) {
         .Ok(done) => if done is .Some(text) { let _ = try std.sys.Stdio.write_out(text); return 0 },
         .Err(e) => { let _ = try std.sys.Stdio.write_err_bytes("error: ${e.why}"); return 2 }
     }
     started(line, env)
 }
 
-fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc } {
+fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } {
     let words = line[1..].to_vec()
     let terminal = std.sys.Stdio.is_tty(1)
     let look = cli.args.Look { width: terminal_width(), color: cli.output.has_color(1) }
@@ -43,11 +45,22 @@ fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.L
     }
     let mode = cli.output.Mode.detect(m.json, terminal, env)
     match m.command {
-        "" => { let _ = try std.sys.Stdio.write_out(SHORT_HELP); 0 }
-        "schema" => { let _ = try std.sys.Stdio.write_out(cli.output.json_document(cli.schema.document(cli.args.program(), env.version()), .None)); 0 }
-        "completions" => completions(m, mode),
-        _ => cli.client.run(m, mode, env),
+        "" => { let _ = try std.sys.Stdio.write_out(SHORT_HELP); return 0 }
+        "engine launch" => return cli.client.launch_stage(env),
+        "engine interrupt" => {
+            if core.text.parse_u32(m.text("pid") ?? "") is .Some(pid) { daemon.process.interrupt(pid) }
+            return daemon.exit.SUCCESS
+        }
+        "completions" => return completions(m, mode),
+        _ => {}
     }
+    let s = cli.client.Session { env: env.clone(), mode, cwd: cli.client.here() }
+    let exit: u8 = if m.command == "schema" {
+        let _ = try std.sys.Stdio.write_out(cli.output.json_document(cli.schema.document(cli.args.program(), env.version()), .None))
+        0
+    } else { cli.client.run(m, mut s) }
+    if m.command != "update" && m.command != "tui" { cli.client.print_notices(s) }
+    exit
 }
 
 /// How wide the help may be: as the terminal, else as `COLUMNS` says, else 100 columns.

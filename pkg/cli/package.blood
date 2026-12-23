@@ -6,6 +6,7 @@ Package {
     deps: [
         Dep { name: "core" },
         Dep { name: "daemon", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "host", allow_ffi: true, caps: [.Fs, .Net] },
         Dep { name: "search", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] },
     ]
     ffi: Ffi {}

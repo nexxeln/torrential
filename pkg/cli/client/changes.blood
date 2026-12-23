@@ -50,3 +50,10 @@ fn removed_files(changes: Vec<core.Change>, ids: Vec<str>) -> Vec<str> {
     for c in changes { for k in c.kept { out.push("kept ${k.path}: ${k.reason}") } }
     out
 }
+
+pub fn changes_run(conn: Conn, request: core.Request, action: core.JobAction, mode: cli.output.Mode) -> u8 needs { std.sys.Host } fails { core.Error } {
+    match conn.ask(request)? {
+        .Changed { changes } => cli.output.emit(mode, changes_doc(action, changes), std.json.encode(core.Response.Changed { changes })),
+        other => fail unexpected(other),
+    }
+}
