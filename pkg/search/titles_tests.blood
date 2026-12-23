@@ -1,0 +1,340 @@
+/// The original tests of what the title catalogues, the subtitle provider and indexers answer.
+namespace search
+
+fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+fn title_id(text: str) -> core.TitleId { core.TitleId.of_text(text) ?? title_id("tt0000001") }
+
+// ---- Cinemeta ----
+
+test "countries read from the names Cinemeta lists" {
+    assert cinemeta.listed_in("United States").list() == [core.Country.Us]
+    assert cinemeta.listed_in("Ireland, United Kingdom, Netherlands, United States").list() == [core.Country.Us, core.Country.Uk, core.Country.Ie]
+    assert cinemeta.listed_in("Australia,New Zealand, Canada, USA, United States").list() == [core.Country.Us, core.Country.Au, core.Country.Ca, core.Country.Nz]
+    assert cinemeta.listed_in("Netherlands").is_empty()
+    assert cinemeta.listed_in("").is_empty()
+}
+
+test "HTML references in names are decoded" {
+    assert cinemeta.unescaped("Judith O&apos;Dea") == "Judith O'Dea"
+    assert cinemeta.unescaped("Tom &amp; Jerry &#8211; &#x41;mok &lt;3") == "Tom & Jerry – Amok <3"
+    assert cinemeta.unescaped("Fast & Furious; R&D &unknown; &") == "Fast & Furious; R&D &unknown; &"
+}
+
+test "years, runtimes and ratings read from Cinemeta's text" {
+    assert cinemeta.first_year("1968") == .Some(1968)
+    assert cinemeta.first_year("2008–2013") == .Some(2008)
+    assert cinemeta.first_year("2016–") == .Some(2016)
+    assert cinemeta.first_year("") == .None
+    assert cinemeta.minutes("96 min") == .Some(96)
+    assert cinemeta.minutes("49min") == .Some(49)
+    assert cinemeta.minutes("14") == .Some(14)
+    assert cinemeta.minutes("1h 36min") == .None
+    assert cinemeta.minutes("") == .None
+    assert cinemeta.rating_of("7.8") == .Some(7.8)
+    for text in ["", "N/A", "11"] { assert cinemeta.rating_of(text) == .None }
+}
+
+test "a series' seasons run by number with specials last" {
+    let body = "{\"meta\":{\"id\":\"tt0903747\",\"type\":\"series\",\"name\":\"Show\",\"videos\":[{\"season\":2,\"number\":1,\"name\":\"B\"},{\"season\":0,\"episode\":1,\"name\":\"Special\"},{\"season\":1,\"episode\":2,\"name\":\"A2\"},{\"season\":1,\"episode\":1,\"name\":\"A1\"},{\"season\":1,\"episode\":1,\"name\":\"A1 again\"},{\"season\":null,\"episode\":3},\"not a video\"]}}"
+    let found: Option<cinemeta.Described> = cinemeta.described(bytes(body), title_id("tt0903747"))?
+    let seasons: Vec<Vec<str>> = []
+    if found is .Some(d) {
+        for s in d.details.seasons { seasons.push(["${e.episode.season}x${e.episode.episode} ${e.name ?? "?"}" for e in s.episodes]) }
+    }
+    let expected: Vec<Vec<str>> = [["1x1 A1", "1x2 A2"], ["2x1 B"], ["0x1 Special"]]
+    assert seasons == expected
+}
+
+fn described_name(body: str) -> Option<str> fails { Unread } {
+    let found: Option<cinemeta.Described> = cinemeta.described(bytes(body), title_id("tt0063350"))?
+    match found { .Some(d) => .Some(d.details.card.name.clone()), .None => .None }
+}
+
+test "an answer about another title or no title describes nothing" {
+    assert described_name("{\"meta\":{\"id\":\"tt0063350\",\"type\":\"movie\",\"name\":\"Film\"}}")? == .Some("Film")
+    assert described_name("{\"meta\":{\"id\":\"tt0100258\",\"type\":\"movie\",\"name\":\"Film\"}}")? == .None
+    assert described_name("{\"meta\":{\"id\":\"tt0063350\",\"type\":\"channel\",\"name\":\"Film\"}}")? == .None
+    assert described_name("{}")? == .None
+    let list: Result<Option<str>, Unread> = try { described_name("[]")? }
+    assert list is .Err(_)
+}
+
+// ---- AniList ----
+
+fn anime_card(kind: core.TitleKind, name: str, year: Option<u16>) -> core.TitleCard {
+    core.TitleCard { id: title_id("tt0000001"), kind, name: name.clone(), year, rating: .None }
+}
+
+test "an anime goes by its romaji name too" {
+    provide { std.sys.SystemFs } {
+        let frieren = fixture("anilist/frieren-beyond-journey-s-end.json")?
+        assert anilist.aliases(frieren, anime_card(.Series, "Frieren: Beyond Journey's End", .Some(2023)))? == .Some(["Sousou no Frieren"])
+        let mushishi = fixture("anilist/mushi-shi.json")?
+        assert anilist.aliases(mushishi, anime_card(.Series, "Mushi-Shi", .Some(2005)))? == .Some(["Mushishi"])
+        assert anilist.aliases(mushishi, anime_card(.Series, "Mushishi", .Some(2005)))? == .Some(["MUSHI-SHI"])
+    }
+}
+
+test "only the same title of the same kind and year is the anime" {
+    provide { std.sys.SystemFs } {
+        let frieren = fixture("anilist/frieren-beyond-journey-s-end.json")?
+        // A name that only resembles one, another year, and a film, which is no series.
+        assert anilist.aliases(frieren, anime_card(.Series, "Frieren", .Some(2023)))? == .None
+        assert anilist.aliases(frieren, anime_card(.Series, "Frieren: Beyond Journey's End", .Some(2019)))? == .None
+        assert anilist.aliases(frieren, anime_card(.Film, "Frieren: Beyond Journey's End", .Some(2023)))? == .None
+        assert anilist.aliases(frieren, anime_card(.Series, "Frieren: Beyond Journey's End", .None))? == .Some(["Sousou no Frieren"])
+        let dune = anime_card(.Series, "Dune", .None)
+        assert anilist.aliases(bytes("{\"data\":{\"Page\":{\"media\":[]}}}"), dune)? == .None
+        // An error is no answer, nor is a list that comes with one.
+        for body in ["{\"data\":null,\"errors\":[{\"status\":429}]}", "{\"errors\":[{\"message\":\"x\"}],\"data\":{\"Page\":{\"media\":[]}}}", "<html>"] {
+            let read: Result<Option<Vec<str>>, Unread> = try { anilist.aliases(bytes(body), dune)? }
+            assert read is .Err(_)
+        }
+        let undated = bytes("{\"data\":{\"Page\":{\"media\":[{\"format\":\"TV\",\"startDate\":{\"year\":null},\"title\":{\"romaji\":\"Dyuun\",\"english\":\"Dune\"}},{\"format\":\"TV\",\"startDate\":{\"year\":2001},\"title\":{\"romaji\":\"Suna no Wakusei\",\"english\":\"Dune\"}}]}}}")
+        assert anilist.aliases(undated, anime_card(.Series, "Dune", .Some(2001)))? == .Some(["Suna no Wakusei"])
+        assert anilist.aliases(undated, dune)? == .Some(["Dyuun"])
+    }
+}
+
+test "AniList is asked as 0.8.1 asks it" {
+    assert anilist.question("A \"B\"") == "{\"query\":\"query($$search:String){Page(perPage:10){media(search:$$search,type:ANIME,sort:SEARCH_MATCH){format startDate{year} title{romaji english}}}}\",\"variables\":{\"search\":\"A \\\"B\\\"\"}}"
+}
+
+// ---- Wikidata ----
+
+fn spoken(statements: Vec<(u32, str)>) -> Vec<str> fails { Unread } {
+    let all: Vec<str> = ["{\"mainsnak\":{\"datavalue\":{\"value\":{\"numeric-id\":${statements[i].0},\"id\":\"Q${statements[i].0}\"}}},\"rank\":\"${statements[i].1}\"}" for i in 0..statements.len()]
+    [l.code() for l in wikidata.languages(bytes("{\"claims\":{\"P364\":[${core.text.join(all, ",")}]}}"))?]
+}
+
+test "an answer reads as each language once" {
+    assert spoken([(36236, "normal")])? == ["ml"]
+    // A dialect is its language.
+    assert spoken([(7976, "normal"), (1860, "normal")])? == ["en"]
+    assert spoken([(9192, "normal"), (9186, "normal")])? == ["zh"]
+    // Not the dubs, and a silent film is in none.
+    assert spoken([(8097, "normal"), (36236, "preferred"), (5885, "deprecated")])? == ["ml"]
+    assert spoken([(22282939, "normal")])?.is_empty()
+    assert wikidata.languages(bytes("{\"claims\":{}}"))?.is_empty()
+    assert wikidata.languages(bytes("{\"claims\":{\"P364\":[{\"mainsnak\":{\"snaktype\":\"somevalue\"},\"rank\":\"normal\"}]}}"))?.is_empty()
+    let error: Result<Vec<core.Language>, Unread> = try { wikidata.languages(bytes("{\"error\":{\"code\":\"ratelimited\"}}"))? }
+    assert error is .Err(_)
+}
+
+test "an answer names the item of a title or none" {
+    assert wikidata.item(bytes("{\"query\":{\"search\":[{\"ns\":0,\"title\":\"Q124636001\"}]}}"))? == .Some("Q124636001")
+    assert wikidata.item(bytes("{\"query\":{\"search\":[]}}"))? == .None
+    let error: Result<Option<str>, Unread> = try { wikidata.item(bytes("{\"error\":{\"code\":\"ratelimited\"}}"))? }
+    assert error is .Err(_)
+}
+
+test "every language reads" {
+    let named: u64 = 0
+    // The items 0.8.1 lists are below this but for four of them.
+    let items: Vec<u32> = [i for i in 0u32..60_000]
+    for i in [387066u32, 750553, 979914, 7033959, 727694, 24841726, 262828, 2391532] { items.push(i) }
+    for item in items {
+        let code = wikidata.code_of(item)
+        if code.is_empty() { continue }
+        named += 1
+        match core.Language.from_locale(code) { .Some(l) => assert l.code() == code, .None => assert false }
+    }
+    assert named == 88
+}
+
+// ---- IMDb ----
+
+test "a poster is asked for 300 pixels wide" {
+    let amazon = "https://m.media-amazon.com/images/M/"
+    let cases: Vec<(str, str)> = [
+        ("MV5BMzc5NTUz@@._V1_.jpg", "MV5BMzc5NTUz@@._V1_SX300.jpg"),
+        ("MV5BMDc1MDE0@._V1_CR276,54,1648,2473_.jpg", "MV5BMDc1MDE0@._V1_SX300.jpg"),
+        ("MV5BMDc1MDE0@._V1_UX182_CR0,0,182,268_AL_.png", "MV5BMDc1MDE0@._V1_SX300.png"),
+        ("MV5BNDA3OGZk.jpg", "MV5BNDA3OGZk._V1_SX300.jpg"),
+    ]
+    for i in 0..cases.len() { assert imdb.sized(web("$amazon${cases[i].0}")).text == "$amazon${cases[i].1}" }
+    // An address without an extension stays.
+    let plain = "https://example.com/v1.2/poster"
+    assert imdb.sized(web(plain)).text == plain
+}
+
+fn suggested(id: str, name: str, year: Option<u16>, kind: Option<str>) -> imdb.Suggestion {
+    imdb.Suggestion { id: id.clone(), name: name.clone(), year, kind: kind.clone() }
+}
+
+fn film_title(name: str, year: Option<u16>) -> core.Title { core.Title { name: name.clone(), year, episode: .None } }
+fn episode_of(name: str, year: Option<u16>) -> core.Title { core.Title { name: name.clone(), year, episode: .Some(core.Episode { season: 1, episode: 2 }) } }
+
+fn picked(title: core.Title, listing: Vec<imdb.Suggestion>) -> str { match imdb.pick(title, listing) { .Some(m) => m.id.clone(), .None => "" } }
+
+test "only the same title of the same kind and year is a match" {
+    let dune: Vec<imdb.Suggestion> = [
+        suggested("nm0000001", "Dune", .None, .None),
+        suggested("tt15239678", "Dune: Part Two", .Some(2024), .Some("movie")),
+        suggested("tt1160419", "Dune", .Some(2021), .Some("movie")),
+        suggested("tt0087182", "Dune", .Some(1984), .Some("movie")),
+        suggested("tt0142032", "Dune", .Some(2000), .Some("tvMiniSeries")),
+        suggested("tt9999999", "Dune", .Some(2021), .Some("videoGame")),
+    ]
+    assert picked(film_title("Dune", .Some(1984)), dune) == "tt0087182"
+    assert picked(film_title("dune", .Some(2021)), dune) == "tt1160419"
+    // A release named a year late.
+    assert picked(film_title("Dune", .Some(2022)), dune) == "tt1160419"
+    assert picked(film_title("Dune", .Some(1990)), dune) == ""
+    // The best-known Dune.
+    assert picked(film_title("Dune", .None), dune) == "tt1160419"
+    assert picked(film_title("Dune Part Two", .Some(2024)), dune) == "tt15239678"
+    // A title that only resembles one.
+    assert picked(film_title("Dune Part", .Some(2024)), dune) == ""
+    assert picked(episode_of("Dune", .None), dune) == "tt0142032"
+    assert picked(episode_of("Dune", .Some(2000)), dune) == "tt0142032"
+    // A series' year is the year it began.
+    assert picked(episode_of("Dune", .Some(2001)), dune) == ""
+}
+
+test "a match carries IMDb's name and the file's episode" {
+    let matched = the(imdb.pick(episode_of("the office", .None), [suggested("tt0386676", "The Office", .Some(2005), .Some("tvSeries"))]))?
+    assert matched.title == episode_of("The Office", .Some(2005))
+}
+
+// ---- subtitles ----
+
+test "a search names the title and the file when its hash is known" {
+    let base = web("https://opensubtitles-v3.strem.io/")
+    let wanted = SubtitleFor { imdb: "tt1727587", episode: .None, hash: .None, file_name: "Sintel (2010) [1080p].mkv" }
+    assert opensubtitles.question(base, wanted).text == "https://opensubtitles-v3.strem.io/subtitles/movie/tt1727587.json"
+    let episode = SubtitleFor { imdb: "tt1727587", episode: .Some(core.Episode { season: 3, episode: 5 }), hash: .None, file_name: "" }
+    assert opensubtitles.question(base, episode).text == "https://opensubtitles-v3.strem.io/subtitles/series/tt1727587:3:5.json"
+    wanted.hash = .Some(FileHash { hash: 0x8e24_5d96_79d3_1e12, size: 12_909_756 })
+    assert opensubtitles.question(base, wanted).text == "https://opensubtitles-v3.strem.io/subtitles/movie/tt1727587/videoHash=8e245d9679d31e12&videoSize=12909756&filename=Sintel%20%282010%29%20%5B1080p%5D%2Emkv.json"
+}
+
+fn subtitle(id: str, language: str, exact: bool, name: Option<str>) -> Subtitle {
+    Subtitle { id: id.clone(), language: language.clone(), name: name.clone(), exact, source: "test", url: "" }
+}
+
+test "each language's best come first" {
+    let found: Vec<Subtitle> = [
+        subtitle("1", "eng", false, .None), subtitle("2", "fre", false, .None), subtitle("3", "eng", true, .None), subtitle("4", "eng", false, .None),
+        subtitle("5", "eng", false, .None), subtitle("6", "eng", false, .None), subtitle("7", "eng", false, .None), subtitle("8", "fre", true, .None),
+        subtitle("9", "eng", false, .None),
+    ]
+    // An exact match takes no other's place.
+    assert [s.id.clone() for s in best(found, .Theatrical)] == ["3", "1", "4", "5", "6", "7", "8", "2"]
+}
+
+test "subtitles that say the file's cut come before the rest" {
+    let found: Vec<Subtitle> = [
+        subtitle("1", "eng", false, .Some("Movie.2010.1080p.BluRay")),
+        subtitle("2", "eng", false, .Some("Movie.2010.Extended.1080p.BluRay")),
+        subtitle("3", "eng", false, .Some("Movie.2010.Theatrical.Cut")),
+        subtitle("4", "eng", false, .Some("Movie.2010.Directors.Cut")),
+        subtitle("5", "eng", true, .None),
+    ]
+    assert [s.id.clone() for s in best(found, .Extended)] == ["5", "2", "1", "3", "4"]
+    assert [s.id.clone() for s in best(found, .DirectorsCut)] == ["5", "4", "1", "2", "3"]
+    // No cut and theatrical are the same.
+    assert [s.id.clone() for s in best(found, .Theatrical)] == ["5", "1", "3", "2", "4"]
+}
+
+test "the hash is the size plus both ends as words" {
+    // Eight bytes of 1 are the word 0x0101010101010101.
+    let ones: Vec<u8> = [1u8 for _ in 0..8]
+    assert FileHash.of(16, ones, ones) == FileHash { hash: 16 + 2 * 0x0101_0101_0101_0101, size: 16 }
+    let head: Vec<u8> = [255u8 for _ in 0..65636]
+    let tail: Vec<u8> = [255u8 for _ in 0..65536]
+    // Only 64 KiB of each end counts, and the sum wraps: each word is one less than nothing.
+    assert FileHash.of(1 << 30, head, tail).hash == (1 << 30) - 2 * 65536 / 8
+    assert FileHash.reach(1000) == 1000 && FileHash.reach(1 << 30) == 65_536
+}
+
+// ---- indexers ----
+
+const CAPS: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<caps>\n  <server title=\"Jackett\" />\n  <searching><search available=\"yes\" supportedParams=\"q\" /></searching>\n  <categories>\n    <category id=\"2000\" name=\"Movies\">\n      <subcat id=\"2040\" name=\"Movies/HD\" />\n    </category>\n    <category id=\"5000\" name=\"TV &amp; Series\" />\n    <category id=\"5000\" name=\"TV\" />\n    <category id=\"100208\" name=\"HD - TV shows\" />\n  </categories>\n</caps>"
+
+test "caps lists the standard top-level categories once" {
+    assert indexers.caps(bytes(CAPS))? == [core.IndexerCategory { id: 2000, name: "Movies" }, core.IndexerCategory { id: 5000, name: "TV & Series" }]
+    assert indexers.caps(bytes("<caps><categories /></caps>"))?.is_empty()
+}
+
+test "an answer that is not caps says what it was" {
+    let cases: Vec<(str, indexers.Problem)> = [
+        ("<?xml version=\"1.0\"?><error code=\"100\" description=\"Invalid API Key\" />", .Key),
+        ("<error code=\"102\" description=\"Insufficient privileges\" />", .Key),
+        ("<error code=\"201\" description=\"Indexer is not configured\" />", .NotTorznab("it answered error 201: Indexer is not configured")),
+        ("<!doctype html><html lang=\"en\"><head></head></html>", .NotTorznab("it answered a web page, not Torznab")),
+        ("{\"appName\": \"Sonarr\"}", .NotTorznab("it answered something else, not Torznab")),
+    ]
+    for i in 0..cases.len() {
+        let read: Result<Vec<core.IndexerCategory>, indexers.Problem> = try { indexers.caps(bytes(cases[i].0))? }
+        assert read == .Err(cases[i].1.clone())
+    }
+}
+
+test "jackett lists its configured indexers by ID" {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<indexers>\n  <indexer id=\"thepiratebay\" configured=\"true\"><title>The Pirate Bay</title>\n    <caps><categories><category id=\"2000\" name=\"Movies\" /></categories></caps>\n  </indexer>\n  <indexer id=\"filelist\" configured=\"true\"><title>FileList</title></indexer>\n  <indexer id=\"../admin\" configured=\"true\"><title>Bad</title></indexer>\n</indexers>"
+    assert indexers.jackett_indexers(bytes(body))? == .Some(["thepiratebay", "filelist"])
+    assert indexers.jackett_indexers(bytes("<indexers />"))? == .Some([])
+    assert indexers.jackett_indexers(bytes("<html></html>"))? == .None
+    let refused: Result<Option<Vec<str>>, indexers.Problem> = try { indexers.jackett_indexers(bytes("<error code=\"100\" description=\"Invalid API Key\" />"))? }
+    assert refused == .Err(indexers.Problem.Key)
+}
+
+test "paths go under a base with or without its own path" {
+    assert indexers.under(web("http://nas.local/prowlarr/?apikey=k3y"), "1/api").text == "http://nas.local/prowlarr/1/api"
+    assert indexers.under(web("http://127.0.0.1:9117"), "api/v2.0/indexers/x/results/torznab/api").text == "http://127.0.0.1:9117/api/v2.0/indexers/x/results/torznab/api"
+}
+
+test "errors name the address and never the key" {
+    let url = web("http://127.0.0.1:9696/3/api")
+    let key = indexers.Problem.error(.Key, url, true)
+    assert key.code == core.ErrorCode.Usage && key.message == "http://127.0.0.1:9696/3/api: it refused the API key"
+    assert indexers.Problem.error(.Key, url, false).message == "http://127.0.0.1:9696/3/api: it needs an API key"
+    assert indexers.asked(url, [("t", "caps")], core.ApiKey.new("k3y")).text == "http://127.0.0.1:9696/3/api?t=caps&apikey=k3y"
+}
+
+// ---- JSON ----
+
+test "a document that does not read says why as 0.8.1 does" {
+    let cases: Vec<(str, str)> = [
+        ("", "EOF while parsing a value at line 1 column 0"),
+        ("<html>", "expected value at line 1 column 1"),
+        ("[{\"id\": 7}]", "invalid type: integer `7`, expected a string at line 1 column 9"),
+        ("[{\"id\": \"1\", \"id\": \"2\"}]", "duplicate field `id` at line 1 column 17"),
+        ("[\n{\"name\": \"\\ud800\"}]", "unexpected end of hex escape at line 2 column 17"),
+        ("[] x", "trailing characters at line 1 column 4"),
+    ]
+    for i in 0..cases.len() {
+        let read: Result<Vec<Observation>, Unread> = try { apibay.parse(bytes(cases[i].0))? }
+        assert read == .Err(Unread { why: "q.php JSON: ${cases[i].1}" })
+    }
+}
+
+test "fuzz: any JSON is read or refused" (seed: u64) {
+    let t = Dice.of(seed)
+    let hits = "{\"hits\":[{\"title\":\"A \\u00e9 \\ud83d\\ude00\",\"hash\":\"9b521219bc48550140a666f74a29048ed78e933b\",\"bytes\":18446744073709551615,\"seeders\":-1,\"categoryId\":[4000000,1.5e3],\"x\":{\"y\":[null,true,[]]}}]}"
+    let meta = "{\"meta\":{\"id\":\"tt0063350\",\"type\":\"series\",\"name\":\"A&#x41;\",\"year\":1968,\"imdbRating\":\"7.85\",\"videos\":[{\"season\":0,\"episode\":4294967295}]}}"
+    for _ in 0..TRIALS {
+        for base in [hits.clone(), meta.clone()] {
+            let body = bent(mut t, bytes(base), ["{", "}", "[", "]", ",", ":", "\"", "\\", "\\u", "\\ud800", "null", "-0", "1e999", "1e-400", "18446744073709551616", "01", "\n", "é", "."])
+            let rows: Result<Vec<Observation>, Unread> = try { knaben.parse(body)? }
+            if rows is .Ok(all) { assert all.len() <= body.len() }
+            let title: Result<Option<cinemeta.Described>, Unread> = try { cinemeta.described(body, title_id("tt0063350"))? }
+            if title is .Ok(.Some(d)) { assert d.details.card.id == title_id("tt0063350") }
+            let caps: Result<Vec<core.IndexerCategory>, indexers.Problem> = try { indexers.caps(body)? }
+            assert caps is .Err(_)
+        }
+    }
+}
+
+test "fuzz: any listing page is read or refused" (seed: u64) {
+    let t = Dice.of(seed)
+    let page = "<title>Index of /x</title><tr><td><a href=\"ubuntu-24.04.1-beta-a.iso.torrent\">f</a></td><td>2026-09-12 13:32</td></tr><tr><a href=\"26.04/\">26.04/</a></tr>"
+    for _ in 0..TRIALS {
+        let text = std.text.from_utf8_lossy(bent(mut t, bytes(page), ["<tr", "<td", "</td>", "href=\"", "\"", ">", "<", "&amp;", "/", ".torrent", "-", "é"]))
+        for e in ubuntu.newest_point_releases(listing.torrents(text)) { assert e.file.ends_with(".torrent") }
+        assert ubuntu.current_series(text).len() <= 5
+        let _ = redirect.request("http://h/$text", text)
+    }
+}
