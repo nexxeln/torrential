@@ -21,6 +21,7 @@ blood check && blood test core
 | `tls12` | A TLS 1.2 client, for the servers that have no 1.3. |
 | `fetch` | The HTTP client. |
 | `search` | Search sources, the title catalogue, subtitles, ranking. |
+| `samples` | Programs that ask the live services: what each source answers, what a title's search keeps, and recording fixtures. |
 | `tui` | The terminal UI. |
 | `web`, `wasm` | The web app, and its WebAssembly build. |
 
@@ -54,3 +55,7 @@ Compare with the Rust version whenever the code has an answer that can be printe
 
 - The core refuses or accepts a few damaged JSON documents that serde did not, all of them documents neither version writes: an enum given by its number, a struct given as an array, an error's `details` with no member, a search's `anime` given as null, a key's origin with extra members or as `{"config":null}`.
 - A search sent with `"anime": false` comes back with that member. 0.8.1 left it out. No torrential client sends it, since both versions leave a false one out when they write a search themselves.
+- Unusual addresses read as `std.url` reads them. A `^` in a path is written `%5E`. A `\` straight after the port of a tracker that is not on the web is refused. A host name with capital letters outside ASCII gets another `xn--` name. A path with a part such as `b|` before `..` loses that part.
+- Search asks over HTTP/1.1, with a connection for each request under way, where 0.8.1 also spoke HTTP/2.
+- A crash inside a source ends the engine, where 0.8.1 reported "the source adapter crashed" and went on.
+- A `.torrent` file a listing leads to, whose hashing finishes first, does not come first: hashed results keep the order of the listing.

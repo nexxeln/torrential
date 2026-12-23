@@ -36,41 +36,41 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 
 | Module | Lines | State |
 |---|---:|---|
-| `assemble.rs` | 349 | To do |
-| `cache.rs` | 164 | To do |
-| `catalog.rs` | 752 | To do |
-| `catalog/anilist.rs` | 143 | To do |
-| `catalog/cinemeta.rs` | 353 | To do |
-| `catalog/wikidata.rs` | 246 | To do |
-| `classify.rs` | 157 | To do |
-| `dates.rs` | 37 | To do |
-| `http.rs` | 327 | To do |
-| `imdb.rs` | 218 | To do |
-| `indexers.rs` | 413 | To do |
-| `lib.rs` | 484 | To do |
-| `metainfo.rs` | 184 | To do |
-| `observation.rs` | 244 | To do |
-| `rank.rs` | 489 | To do |
-| `redirect.rs` | 142 | To do |
-| `sources/academic.rs` | 129 | To do |
-| `sources/apibay.rs` | 126 | To do |
-| `sources/archive_org.rs` | 548 | To do |
-| `sources/archlinux.rs` | 94 | To do |
-| `sources/debian.rs` | 39 | To do |
-| `sources/hashes.rs` | 115 | To do |
-| `sources/knaben.rs` | 130 | To do |
-| `sources/listing.rs` | 231 | To do |
-| `sources/mod.rs` | 401 | To do |
-| `sources/nyaa.rs` | 92 | To do |
-| `sources/pages.rs` | 87 | To do |
-| `sources/rss.rs` | 147 | To do |
-| `sources/torznab.rs` | 166 | To do |
-| `sources/ubuntu.rs` | 98 | To do |
-| `store.rs` | 194 | To do |
-| `subtitles.rs` | 277 | To do |
-| `subtitles/opensubtitles.rs` | 105 | To do |
-| `terms.rs` | 221 | To do |
-| `web_seeds.rs` | 49 | To do |
+| `assemble.rs` | 349 | Done |
+| `cache.rs` | 164 | Done |
+| `catalog.rs` | 752 | Done |
+| `catalog/anilist.rs` | 143 | Done |
+| `catalog/cinemeta.rs` | 353 | Done |
+| `catalog/wikidata.rs` | 246 | Done |
+| `classify.rs` | 157 | Done |
+| `dates.rs` | 37 | Done |
+| `http.rs` | 327 | Done |
+| `imdb.rs` | 218 | Done |
+| `indexers.rs` | 413 | Done |
+| `lib.rs` | 484 | Done |
+| `metainfo.rs` | 184 | Done |
+| `observation.rs` | 244 | Done |
+| `rank.rs` | 489 | Done |
+| `redirect.rs` | 142 | Done |
+| `sources/academic.rs` | 129 | Done |
+| `sources/apibay.rs` | 126 | Done |
+| `sources/archive_org.rs` | 548 | Done |
+| `sources/archlinux.rs` | 94 | Done |
+| `sources/debian.rs` | 39 | Done |
+| `sources/hashes.rs` | 115 | Done |
+| `sources/knaben.rs` | 130 | Done |
+| `sources/listing.rs` | 231 | Done |
+| `sources/mod.rs` | 401 | Done |
+| `sources/nyaa.rs` | 92 | Done |
+| `sources/pages.rs` | 87 | Done |
+| `sources/rss.rs` | 147 | Done |
+| `sources/torznab.rs` | 166 | Done |
+| `sources/ubuntu.rs` | 98 | Done |
+| `store.rs` | 194 | Done |
+| `subtitles.rs` | 277 | Done |
+| `subtitles/opensubtitles.rs` | 105 | Done |
+| `terms.rs` | 221 | Done |
+| `web_seeds.rs` | 49 | Done |
 
 ## daemon
 
