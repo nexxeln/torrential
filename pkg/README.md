@@ -57,6 +57,14 @@ The Linux builds put the functions an engine runs first in the program, so that 
 | `checks` | A program that checks the Windows and macOS parts on their own system. |
 | `web`, `wasm` | The web app, and its WebAssembly build. |
 
+## Against 0.8.1
+
+```sh
+pkg/release.sh && pkg/bench/run.sh
+```
+
+It downloads, plays and rests with real torrents, from libtorrent seeds on the same machine, in turns with the released 0.8.1, and prints one table of speed, CPU and memory with the target of each row. It needs Linux, and about two hours for everything. `--only` picks parts and `--runs` how often. There is no network delay between the peers, so the times are of the program's own work.
+
 ## Tests
 
 ```sh
