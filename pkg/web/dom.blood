@@ -32,55 +32,7 @@ pub struct Node {
     pub kids: Vec<Node> = []
 }
 
-const NOTHING: str = "!"
-
-pub fn el(tag: str, move attrs: Vec<Attr>, move kids: Vec<Node>) -> Node {
-    Node { tag: tag.clone(), attrs, kids }
-}
-
-pub fn div(classes: str, move kids: Vec<Node>) -> Node { el("div", [class(classes)], move kids) }
-pub fn txt(move words: str) -> Node { Node { tag: "", text: words } }
-
-/// A place that shows nothing. The nodes after it keep theirs.
-pub fn none() -> Node { Node { tag: NOTHING } }
-
-pub fn Node.keyed(move n: Node, key: str) -> Node {
-    n.key = key.clone()
-    move n
-}
-
-pub fn Node.with(move n: Node, move a: Attr) -> Node {
-    n.attrs.push(move a)
-    move n
-}
-
-pub fn set(name: str, value: str) -> Attr { .Set { name: name.clone(), value: value.clone() } }
-pub fn class(names: str) -> Attr { .Set { name: "class", value: names.clone() } }
-pub fn style(name: str, value: str) -> Attr { .Style { name: name.clone(), value: value.clone() } }
-pub fn on(event: str, move message: web.Msg) -> Attr { .On { event: event.clone(), message } }
-/// The attribute when `there`, and nothing otherwise.
-pub fn set_if(there: bool, name: str, value: str) -> Attr { if there { set(name, value) } else { .No } }
-
-pub fn svg(icon: web.icon.Icon, classes: str) -> Node {
-    let paths: Vec<Node> = []
-    for p in icon.paths {
-        paths.push(if icon.outline {
-            el("path", [set("stroke-linecap", "round"), set("stroke-linejoin", "round"), set("d", p.d)], [])
-        } else {
-            el("path", [set_if(p.even_odd, "fill-rule", "evenodd"), set("d", p.d), set_if(p.even_odd, "clip-rule", "evenodd")], [])
-        })
-    }
-    let fill = if icon.outline { "none" } else { "currentColor" }
-    el("svg", [
-        set("viewBox", icon.box),
-        set("fill", fill),
-        set_if(icon.outline, "stroke-width", "1.5"),
-        set_if(icon.outline, "stroke", "currentColor"),
-        set("aria-hidden", "true"),
-        set("data-slot", "icon"),
-        set_if(!classes.is_empty(), "class", classes),
-    ], move paths)
-}
+pub const NOTHING: str = "!"
 
 /// A message waiting for the browser to call back.
 struct Slot {

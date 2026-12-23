@@ -1,0 +1,8 @@
+/// The page that plays. It is not written yet: `/play` and `/watch` say that there is no page there.
+namespace web
+
+/// Adds to a cast sent from the player where it is, and gives the page to go back to.
+pub fn App.player_cast(mut a: App, mut _start: web.api.CastStart, mut _back: Option<str>) needs { Page } { a.quiet = a.quiet }
+
+/// Steps aside for the TV.
+pub fn App.player_leave_for_tv(mut a: App, _to: str) needs { Page } { a.quiet = a.quiet }

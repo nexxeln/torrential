@@ -1,0 +1,48 @@
+/// How titles, seasons, and episodes are written on a page.
+namespace web.words
+
+/// A film's year, or a series' first year and that it is one.
+pub fn card_facts(card: core.TitleCard) -> str {
+    let year: Option<str> = match card.year { .Some(y) => if y == 0 { .None } else { .Some("$y") }, .None => .None }
+    web.text.joined([year, if card.kind == core.TitleKind.Series { .Some("Series") } else { .None }], " · ")
+}
+
+/// `S3 E5`.
+pub fn episode_code(e: core.Episode) -> str { "S${e.season} E${e.episode}" }
+
+pub fn episode_name(e: core.EpisodeInfo) -> str { match e.name { .Some(n) => n.clone(), .None => "Episode ${e.episode.episode}" } }
+
+pub fn season_name(number: u32) -> str { if number == 0 { "Specials" } else { "Season $number" } }
+
+pub fn find_episode(seasons: Vec<core.Season>, video: core.VideoRef) -> Option<core.EpisodeInfo> {
+    let wanted = match video.episode { .Some(e) => e, .None => return .None }
+    for s in seasons {
+        if s.number != wanted.season { continue }
+        for e in s.episodes { if e.episode.episode == wanted.episode { return .Some(e.clone()) } }
+        return .None
+    }
+    .None
+}
+
+/// The episodes that play one after another: the aired episodes of the regular seasons, or of the
+/// specials for a special.
+pub fn playing_order(seasons: Vec<core.Season>, specials: bool) -> Vec<core.EpisodeInfo> {
+    let out: Vec<core.EpisodeInfo> = []
+    for s in seasons {
+        if (s.number == 0) != specials { continue }
+        for e in s.episodes { if e.has_aired { out.push(e.clone()) } }
+    }
+    out
+}
+
+/// What the engine is checking about the source it tries.
+pub fn check(c: core.Check) -> str {
+    match c {
+        .FileList => "Asking peers for its list of files.",
+        .Start => "Starting the download.",
+        .FirstBytes => "Waiting for the first pieces of video.",
+    }
+}
+
+/// Why a source was passed over, as a sentence.
+pub fn skipped(s: core.Skip) -> str { web.format.sentence(s.text()) }

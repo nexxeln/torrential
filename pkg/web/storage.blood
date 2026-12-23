@@ -1,0 +1,205 @@
+/// What the app remembers in this browser: where each video stopped, and how the player was set.
+/// Private windows and full storage refuse writes. The app goes on without memory then.
+///
+/// What is stored may come from any version of the app, so it is read member by member: one that is missing
+/// or odd counts as not there, and the others still do.
+namespace web.storage
+
+fn local() -> web.js.Val needs { web.js.Js } { web.js.GLOBAL.get("localStorage") }
+
+pub fn get(key: str) -> Option<str> needs { web.js.Js } {
+    let kept = local().call("getItem", [web.js.text(key)])
+    if kept.exists() { .Some(kept.to_text()) } else { .None }
+}
+
+pub fn put(key: str, value: str) needs { web.js.Js } { let _ = local().call("setItem", [web.js.text(key), web.js.text(value)]) }
+pub fn forget(key: str) needs { web.js.Js } { let _ = local().call("removeItem", [web.js.text(key)]) }
+
+/// The members of the object under `key`, in order.
+fn read(key: str) -> Vec<(str, std.json.Value)> needs { web.js.Js } {
+    match get(key) { .Some(text) => members_of(text), .None => [] }
+}
+
+fn members_of(text: str) -> Vec<(str, std.json.Value)> {
+    match (try std.json.decode<std.json.Value>(text)) { .Ok(v) => members(v), .Err(_) => [] }
+}
+
+fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) } }
+    out
+}
+
+fn number(v: std.json.Value) -> Option<f64> {
+    if v is .Number { value } { try std.json.decode<f64>(value.text) } else { .None }
+}
+
+fn member(v: std.json.Value, name: str) -> std.json.Value { v.get(name) ?? std.json.Value.Null }
+fn text_in(v: std.json.Value, name: str) -> str { match member(v, name) { .Str { value } => value.clone(), _ => "" } }
+fn number_in(v: std.json.Value, name: str) -> Option<f64> { number(member(v, name)) }
+fn flag_in(v: std.json.Value, name: str) -> bool { member(v, name) is .Bool { value } && value }
+
+@derive(Eq, Show, std.Json)
+pub struct Position {
+    pub id: str
+    pub file: u32
+    /// The release name and the file's path, to list it without asking the engine.
+    pub name: str
+    pub path: str
+    /// Seconds.
+    pub time: f64
+    pub duration: f64
+    pub finished: bool = false
+    /// Unix milliseconds of the last update.
+    pub at: f64 = 0.0
+}
+
+fn position_of(v: std.json.Value) -> Position {
+    Position {
+        id: text_in(v, "id"),
+        file: (number_in(v, "file") ?? 0.0).to_u32(),
+        name: text_in(v, "name"),
+        path: text_in(v, "path"),
+        time: number_in(v, "time") ?? 0.0,
+        duration: number_in(v, "duration") ?? 0.0,
+        finished: flag_in(v, "finished"),
+        at: number_in(v, "at") ?? 0.0,
+    }
+}
+
+/// How subtitle text is set off from the picture behind it.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum Backing { Shadow, Outline, Box }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SubtitleStyle {
+    /// A multiple of the normal size.
+    pub scale: f64 = 1.0
+    pub backing: Backing = .Shadow
+    /// How far the lines sit above the bottom edge, as a percentage of the picture's height.
+    pub lift: f64 = 7.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Preferences {
+    pub volume: f64 = 1.0
+    pub muted: bool = false
+    pub speed: f64 = 1.0
+    /// An ISO 639-1 code such as `en`, or None for subtitles off.
+    pub subtitles: Option<str> = .None
+    @std.Json(rename: "subtitleStyle") pub style: SubtitleStyle = SubtitleStyle {}
+    /// The time readout counts down to the end instead of showing the length.
+    @std.Json(rename: "showRemaining") pub show_remaining: bool = false
+}
+
+const POSITIONS: str = "torrential:positions"
+const PREFERENCES: str = "torrential:preferences"
+const OFFSETS: str = "torrential:subtitle-offsets"
+const KEPT: u64 = 200
+
+fn all_positions() -> Vec<(str, Position)> needs { web.js.Js } { [(m.0.clone(), position_of(m.1)) for m in read(POSITIONS)] }
+
+fn newest_first(move all: Vec<(str, Position)>) -> Vec<(str, Position)> {
+    all.sort_by { a, b => if a.1.at > b.1.at { .Less } else if a.1.at < b.1.at { .Greater } else { .Equal } }
+    move all
+}
+
+/// These members as an object. `write` writes a value.
+fn object<T: std.Json>(all: [(str, T)]) -> str {
+    let out = "{"
+    for m in all {
+        if out.len() > 1 { std.text.push(mut out, ",") }
+        std.text.push(mut out, "${std.json.encode(m.0)}:${std.json.encode(m.1)}")
+    }
+    std.text.push(mut out, "}")
+    out
+}
+
+pub fn position(id: str, file: u32) -> Option<Position> needs { web.js.Js } {
+    let key = "$id:$file"
+    for m in read(POSITIONS) { if m.0 == key { return .Some(position_of(m.1)) } }
+    .None
+}
+
+/// Newest first.
+pub fn positions() -> Vec<Position> needs { web.js.Js } { [e.1.clone() for e in newest_first(all_positions())] }
+
+pub fn save_position(entry: Position) needs { web.js.Js, web.Browser } {
+    let all = all_positions()
+    let key = "${entry.id}:${entry.file}"
+    let saved = Position {
+        finished: core.is_finished(entry.time, .Some(entry.duration)), at: std.f64.floor(web.Browser.now() * 1000.0), ..entry.clone()
+    }
+    match all.find_index({ m => m.0 == key }) { .Some(i) => all[i].1 = saved, .None => all.push((key, saved)) }
+    let newest = newest_first(move all)
+    newest.truncate(KEPT)
+    put(POSITIONS, object(newest))
+}
+
+pub fn forget_position(id: str, file: u32) needs { web.js.Js } {
+    let key = "$id:$file"
+    put(POSITIONS, object([(m.0.clone(), m.1.clone()) for m in all_positions() if m.0 != key]))
+}
+
+fn preferences_of(text: str) -> Preferences {
+    let p = Preferences {}
+    for m in members_of(text) {
+        match m.0 {
+            "volume" => p.volume = number(m.1) ?? p.volume,
+            "speed" => p.speed = number(m.1) ?? p.speed,
+            "muted" => p.muted = m.1 is .Bool { value } && value,
+            "showRemaining" => p.show_remaining = m.1 is .Bool { value } && value,
+            "subtitles" => if m.1 is .Str { value } { p.subtitles = .Some(value.clone()) },
+            "subtitleStyle" => {
+                p.style.scale = number_in(m.1, "scale") ?? p.style.scale
+                p.style.lift = number_in(m.1, "lift") ?? p.style.lift
+                match text_in(m.1, "backing") {
+                    "outline" => p.style.backing = .Outline,
+                    "box" => p.style.backing = .Box,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    p
+}
+
+pub fn preferences() -> Preferences needs { web.js.Js } { preferences_of(get(PREFERENCES) ?? "") }
+
+pub fn save_preferences(p: Preferences) needs { web.js.Js } { put(PREFERENCES, std.json.encode(p)) }
+
+/// How many seconds later than written a subtitle track shows, for one video file. Negative is earlier.
+/// `track` is the track's key in the subtitle menu.
+pub fn subtitle_offset(id: str, file: u32, track: str) -> f64 needs { web.js.Js } {
+    let name = "$id:$file:$track"
+    for m in read(OFFSETS) { if m.0 == name { return number(m.1) ?? 0.0 } }
+    0.0
+}
+
+pub fn save_subtitle_offset(id: str, file: u32, track: str, seconds: f64) needs { web.js.Js } {
+    let name = "$id:$file:$track"
+    // Insertion order is age order, so adding it again keeps the newest.
+    let all: Vec<(str, f64)> = []
+    for m in read(OFFSETS) { if m.0 != name { if number(m.1) is .Some(n) { all.push((m.0.clone(), n)) } } }
+    if seconds != 0.0 { all.push((name, seconds)) }
+    if all.len() > KEPT { all.drop_front(all.len() - KEPT) }
+    put(OFFSETS, object(all))
+}
+
+test "what an older version stored still counts" {
+    assert preferences_of("") == Preferences {}
+    assert preferences_of("[1") == Preferences {}
+    let p = preferences_of("{\"volume\":0.4,\"speed\":\"x\",\"subtitles\":\"nl\",\"gone\":[1],\"subtitleStyle\":{\"backing\":\"box\"}}")
+    assert p == Preferences { volume: 0.4, subtitles: .Some("nl"), style: SubtitleStyle { backing: .Box } }
+    assert preferences_of(std.json.encode(p)) == p
+}
+
+test "an odd position does not lose the others" {
+    let all = members_of("{\"b:1\":3,\"a:2\":{\"id\":\"a\",\"file\":2,\"time\":61.5,\"finished\":true}}")
+    assert all.len() == 2
+    assert all[0].0 == "b:1"
+    let a = position_of(all[1].1)
+    assert a.id == "a" && a.file == 2 && a.time == 61.5 && a.finished
+    assert object([("k", 1.5f64)]) == "{\"k\":1.5}"
+}

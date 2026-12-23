@@ -1,0 +1,68 @@
+/// Which of a file's audio tracks to hear.
+namespace web.audio
+
+/// The track a browser plays when it reads the file itself.
+pub fn default_of(tracks: Vec<web.api.AudioTrack>) -> Option<u64> {
+    if tracks.find_index({ t => t.default }) is .Some(i) { return .Some(i) }
+    if tracks.is_empty() { .None } else { .Some(0) }
+}
+
+/// A track of people talking about the film, or describing it.
+fn is_about(title: str) -> bool {
+    let lower = core.text.ascii_lower(title)
+    if std.text.contains(lower, "comment") || std.text.contains(lower, "descri") { return true }
+    let at: u64 = 0
+    while at < lower.len() {
+        let end = std.text.skip_bytes(lower, at, { b => std.text.is_ascii_alnum(b) || b == '_' })
+        if lower[at..end] == "ad" { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// The stream of the track to start with: one in the first of `languages` the file has, the file's own
+/// choice where that is in it too. None when no track says it is in any of them, which leaves the file's
+/// choice.
+pub fn spoken(tracks: Vec<web.api.AudioTrack>, languages: Vec<str>) -> Option<u32> {
+    let own = default_of(tracks)
+    for language in languages {
+        let best: Option<u64> = .None
+        for i in 0..tracks.len() {
+            let t = tracks[i]
+            let named: Option<str> = match t.language { .Some(tag) => web.language.code(tag), .None => .None }
+            let same = match named { .Some(n) => n == language, .None => false }
+            if !same || is_about(t.title ?? "") { continue }
+            if best.is_none() || own == Option.Some(i) { best = .Some(i) }
+        }
+        if best is .Some(i) { return .Some(tracks[i].stream) }
+    }
+    .None
+}
+
+fn track(stream: u32, language: Option<str>) -> web.api.AudioTrack {
+    web.api.AudioTrack { stream, codec: "aac", channels: 2, language: language.clone(), title: .None, default: false }
+}
+
+fn first(move t: web.api.AudioTrack) -> web.api.AudioTrack {
+    t.default = true
+    move t
+}
+
+test "a file that starts with a dub is heard in the first language wanted that it has" {
+    let tracks: Vec<web.api.AudioTrack> = [first(track(1, .Some("hin"))), track(2, .Some("mal"))]
+    assert spoken(tracks, ["ml"]) == .Some(2)
+    assert spoken(tracks, ["ta", "hi", "ml"]) == .Some(1)
+    assert spoken([first(track(1, .Some("fre"))), track(2, .Some("fra"))], ["fr"]) == .Some(1)
+}
+
+test "a commentary in the language is not the film" {
+    let commentary = first(track(1, .Some("eng")))
+    commentary.title = .Some("Director's Commentary")
+    assert spoken([commentary.clone(), track(2, .Some("eng"))], ["en"]) == .Some(2)
+    assert spoken([commentary], ["en"]) == .None
+}
+
+test "a file whose tracks do not say, or are in other languages, keeps its own choice" {
+    assert spoken([first(track(1, .Some("hin"))), track(2, .Some("und")), track(3, .None)], ["ml"]) == .None
+    assert spoken([first(track(1, .Some("hin"))), track(2, .Some("mal"))], []) == .None
+}

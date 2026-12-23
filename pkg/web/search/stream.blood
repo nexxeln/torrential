@@ -1,0 +1,197 @@
+/// Searches whose results stream in as each source answers: torrents, and the sources of a film or episode.
+namespace web
+
+/// Who shows a search. Each shows one at a time.
+@derive(Copy, Eq)
+pub enum Owner {
+    /// The torrent search.
+    Torrents,
+    /// The sources on a title's page.
+    Title,
+    /// The other sources of what a TV plays.
+    Cast,
+    /// The other sources of what the player plays.
+    Player,
+}
+
+pub enum Search {
+    Idle,
+    /// Sources are answering. `result` is from the previous query until this one's first answer, which `stale` says.
+    Looking { result: Option<web.api.Results>, pending: Vec<str>, stale: bool },
+    Done { result: web.api.Results },
+    Failed { error: web.api.Error },
+}
+
+pub struct Stream {
+    /// What is looked for. Empty for nothing.
+    key: str = ""
+    pub state: Search = .Idle
+    request: u32 = 0
+}
+
+fn Owner.at(o: Owner) -> u64 { match o { .Torrents => 0, .Title => 1, .Cast => 2, .Player => 3 } }
+
+pub fn App.search(a: App, owner: Owner) -> view Search { a.streams[owner.at()].state }
+
+pub fn Search.releases(s: Search) -> Vec<core.Release> {
+    match s {
+        .Looking { result, .. } => match result { .Some(r) => r.releases.clone(), .None => [] },
+        .Done { result } => result.releases.clone(),
+        _ => [],
+    }
+}
+
+/// Looks for `key`, unless it does already. An empty one stops.
+///
+/// For torrents a key is `v` for videos or `a` for anything, then the words. For a title's page and the
+/// player it is the film or episode, and for a cast that and the TV after a space.
+pub fn App.stream_set(mut a: App, owner: Owner, key: str) needs { Page } {
+    let i = owner.at()
+    if a.streams[i].key == key { return }
+    a.stop(a.streams[i].request)
+    a.streams[i].request = 0
+    a.streams[i].key = key.clone()
+    if key.is_empty() {
+        a.streams[i].state = .Idle
+        return
+    }
+    let before: Option<web.api.Results> = match a.streams[i].state {
+        .Looking { result, .. } => result.clone(),
+        .Done { result } => .Some(result.clone()),
+        _ => .None,
+    }
+    a.streams[i].state = .Looking { result: before, pending: [], stale: true }
+    match owner {
+        .Torrents | .Cast => a.stream_open(owner, key),
+        .Title | .Player => a.when_decoding_known(.SearchFor { owner, key: key.clone() }),
+    }
+}
+
+/// Forgets a search and what it found.
+pub fn App.stream_drop(mut a: App, owner: Owner) needs { Page } {
+    a.stream_set(owner, "")
+}
+
+@derive(std.Json)
+struct SearchAsk { q: str, @std.Json(omit_empty: true) category: Option<core.Category>, limit: u32 }
+
+fn App.stream_open(mut a: App, owner: Owner, key: str) needs { Page } {
+    let i = owner.at()
+    if a.streams[i].key != key { return }
+    let ask = web.net.Ask { path: "", want: .Lines }
+    match owner {
+        .Torrents => {
+            ask.path = "/api/search"
+            ask.body = std.json.encode(SearchAsk {
+                q: key[1..key.len()].clone(), category: if key.starts_with("v") { .Some(.Video) } else { .None }, limit: web.api.SEARCH_LIMIT,
+            })
+        }
+        .Cast => {
+            let (video, tv) = core.text.split_once(key, " ") ?? (key.clone(), "")
+            ask.path = "/api/title/sources?video=${web.text.form(video)}&tv=${web.text.form(tv)}"
+        }
+        .Title | .Player => {
+            let v = a.viewer()
+            let screen = "width=${v.width}&height=${v.height}&scale=${web.text.number(v.scale)}&playback=${v.playback.word()}"
+            let decoders = match v.decoders {
+                .Some(d) => "&h264=${core.codec.word(d.h264)}&hevc=${core.codec.word(d.hevc)}&av1=${core.codec.word(d.av1)}",
+                .None => "",
+            }
+            ask.path = "/api/title/sources?video=${web.text.form(key)}&$screen$decoders"
+        }
+    }
+    a.streams[i].request = a.net.send(mut a.slots, ask, .Found { owner })
+}
+
+fn App.stream_heard(mut a: App, owner: Owner, reply: web.api.Reply) needs { Page } {
+    let i = owner.at()
+    match reply {
+        .Text(line) => match (try std.json.decode<web.api.SearchMessage>(line)) {
+            .Ok(.Update { result, pending }) => a.streams[i].state = .Looking { result: .Some(result), pending, stale: false },
+            .Ok(.Done { result }) => a.streams[i].state = .Done { result },
+            .Ok(.Error { error }) => a.streams[i].state = .Failed { error },
+            .Err(_) => {
+                a.stop(a.streams[i].request)
+                a.streams[i].state = .Failed { error: web.api.unreachable() }
+            }
+        },
+        .Answer { status, body } => a.streams[i].state = .Failed { error: web.api.error_of(status, body) },
+        .Broken => a.streams[i].state = .Failed { error: web.api.unreachable() },
+        .End => a.quiet = true,
+    }
+    if owner == Owner.Torrents { a.torrents_heard_more() }
+}
+
+/// What this browser decodes, asked once.
+pub struct Decoding {
+    asked: bool = false
+    /// Answers still on their way.
+    left: u64 = 0
+    found: Vec<core.Decoding> = []
+    waiting: Vec<Msg> = []
+}
+
+/// The codec strings this browser is asked about, one for each codec a release's name may give: H.264, HEVC, AV1.
+const PROBES: [str; 3] = ["avc1.640028", "hvc1.1.6.L120.90", "av01.0.08M.08"]
+
+/// Sends `on` once this browser has said how it decodes each codec: in hardware where decoding a 1080p stream
+/// is power efficient.
+pub fn App.when_decoding_known(mut a: App, move on: Msg) needs { Page } {
+    if !a.decoding.asked {
+        a.decoding.asked = true
+        let can = web.js.GLOBAL.get("navigator").get("mediaCapabilities")
+        // Where the browser cannot say, nothing is found.
+        if can.exists() {
+            a.decoding.found = [.No, .No, .No]
+            a.decoding.left = 3
+            for codec in 0..PROBES.len {
+                let video = web.js.object([
+                    ("contentType", web.js.text("video/mp4; codecs=\"${PROBES[codec]}\"")),
+                    ("width", web.js.num(1920.0)), ("height", web.js.num(1080.0)),
+                    ("bitrate", web.js.num(8000000.0)), ("framerate", web.js.num(24.0)),
+                ])
+                let answer = can.call("decodingInfo", [web.js.object([("type", web.js.text("media-source")), ("video", video)])])
+                if answer.exists() {
+                    let _ = a.slots.settle(answer, .Decoded { codec }, .Decoded { codec })
+                } else {
+                    a.decoding.left -= 1
+                }
+            }
+        }
+    }
+    if a.decoding.left == 0 { a.then(move on) } else { a.decoding.waiting.push(on) }
+}
+
+fn App.decoded(mut a: App, codec: u64, info: web.js.Val) needs { Page } {
+    a.quiet = true
+    if info.get("supported").truthy() { a.decoding.found[codec] = if info.get("powerEfficient").truthy() { .Hardware } else { .Software } }
+    a.decoding.left -= 1
+    if a.decoding.left == 0 { for on in std.mem.take(mut a.decoding.waiting) { a.then(on.clone()) } }
+}
+
+/// Safari on iPhone and iPad has only the managed kind, which also evicts buffered data by itself.
+pub fn media_source() -> web.js.Val needs { Page } {
+    let own = web.js.GLOBAL.get("MediaSource")
+    if own.exists() { own } else { web.js.GLOBAL.get("ManagedMediaSource") }
+}
+
+fn playback() -> core.Playback needs { Page } {
+    let source = media_source()
+    let decodes = [source.exists() && source.call("isTypeSupported", [web.js.text("video/mp4; codecs=\"$codec\"")]).truthy() for codec in ["hvc1.1.6.L120.90", "hvc1.2.4.L120.90"]]
+    if !decodes[0] { return .H264 }
+    if decodes[1] && web.js.media("(dynamic-range: high)") { .HevcHdr } else { .Hevc }
+}
+
+/// The screen this page plays on and what this browser decodes, for the engine to rank a title's sources by.
+pub fn App.viewer(a: App) -> web.api.Viewer needs { Page } {
+    let scale = web.js.GLOBAL.get("devicePixelRatio").number()
+    let screen = web.js.GLOBAL.get("screen")
+    let found = a.decoding.found
+    web.api.Viewer {
+        width: web.text.round(screen.get("width").number() * scale).to_u32(),
+        height: web.text.round(screen.get("height").number() * scale).to_u32(),
+        scale,
+        playback: playback(),
+        decoders: if found.is_empty() { .None } else { .Some(core.Decoders { h264: found[0], hevc: found[1], av1: found[2] }) },
+    }
+}

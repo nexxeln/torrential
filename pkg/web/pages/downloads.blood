@@ -1,0 +1,239 @@
+/// Every download, with what there is to do about it.
+namespace web
+
+@derive(Copy, Eq)
+pub enum JobDeed { Pause, Resume, Remove, Delete }
+
+pub enum DownloadsMsg {
+    Act { id: str, deed: JobDeed },
+    /// The engine answered. `name` is what the download was called.
+    Acted { visit: u32, id: str, deed: JobDeed, name: str },
+    /// Asks what becomes of the files of a download before it goes, or takes the question back.
+    Ask { id: str, on: bool },
+    /// The engine listed the files of a finished download.
+    Files { id: str },
+}
+
+/// What the row of one download remembers.
+struct DownloadRow {
+    id: str
+    busy: bool = false
+    asking: bool = false
+    /// It asked for the files, to find the film that Save to this device copies.
+    listed: bool = false
+    file: Option<core.TorrentFile> = .None
+    request: u32 = 0
+}
+
+pub struct DownloadsPage {
+    rows: Vec<DownloadRow> = []
+    problem: Option<web.api.Error> = .None
+    notice: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Reference { @std.Json(rename: "ref") pub reference: str }
+
+@derive(std.Json)
+struct ChangeAsk { refs: Vec<str>, delete: bool }
+
+@derive(std.Json)
+struct ChangeReply { changes: Vec<core.Change> }
+
+fn App.downloads_mounted(mut a: App) needs { Page } {
+    name_tab("Downloads · torrential")
+    a.downloads = DownloadsPage {}
+}
+
+fn DownloadsPage.row(mut d: DownloadsPage, id: str) -> u64 {
+    match d.rows.find_index({ r => r.id == id }) {
+        .Some(i) => i,
+        .None => {
+            d.rows.push(DownloadRow { id: id.clone() })
+            d.rows.len() - 1
+        }
+    }
+}
+
+/// Lists the files of each download whose row offers to save its film, and forgets the rows that are gone.
+fn App.downloads_settle(mut a: App) needs { Page } {
+    a.downloads.rows.retain { r => a.jobs.all.any { j => j.id.hex() == r.id } }
+    for job in a.jobs.all.clone() {
+        let id = job.id.hex()
+        let i = a.downloads.row(id)
+        let saves = job.status is .Done { .. } && !a.downloads.rows[i].asking
+        if saves && !a.downloads.rows[i].listed {
+            a.downloads.rows[i].listed = true
+            a.downloads.rows[i].request = a.net.send(mut a.slots, web.net.Ask {
+                path: "/api/files", body: std.json.encode(Reference { reference: id.clone() }), scope: a.scope,
+            }, .Downloads(.Files { id }))
+        } else if !saves && a.downloads.rows[i].listed {
+            a.stop(a.downloads.rows[i].request)
+            a.downloads.rows[i].listed = false
+            a.downloads.rows[i].file = .None
+        }
+    }
+}
+
+fn App.downloads_heard(mut a: App, move m: DownloadsMsg, reply: web.api.Reply) needs { Page } {
+    match move m {
+        .Act { id, deed } => {
+            let i = a.downloads.row(id)
+            a.downloads.rows[i].busy = true
+            a.downloads.rows[i].asking = false
+            let name = match a.job(id) { .Some(j) => job_name(j).title, .None => "" }
+            let path = match deed { .Pause => "/api/pause", .Resume => "/api/resume", _ => "/api/remove" }
+            let body = std.json.encode(ChangeAsk { refs: [id.clone()], delete: deed == JobDeed.Delete })
+            let _ = a.ask_on(path, body, .Downloads(.Acted { visit: a.scope, id, deed, name }))
+        }
+        .Acted { visit, id, deed, name } => {
+            if visit != a.scope { return }
+            match (try reply.read<ChangeReply>()) {
+                .Ok(r) => if deed == JobDeed.Delete && !r.changes.is_empty() { a.downloads.notice = .Some(trashed(name, r.changes[0])) },
+                .Err(error) => a.downloads.problem = .Some(error),
+            }
+            let i = a.downloads.row(id)
+            a.downloads.rows[i].busy = false
+        }
+        .Ask { id, on } => {
+            let i = a.downloads.row(id)
+            a.downloads.rows[i].asking = on
+        }
+        .Files { id } => if (try reply.read<core.FilesReply>()) is .Ok(r) {
+            let i = a.downloads.row(id)
+            a.downloads.rows[i].file = web.release.saved_video(r.files)
+        },
+    }
+}
+
+/// What "Delete files" did with the files of `name`, in a sentence.
+fn trashed(name: str, change: core.Change) -> str {
+    let moved = !change.trashed.is_empty()
+    if change.kept.is_empty() || change.kept[0].reason.is_empty() {
+        return if moved { "The files of $name are in the Trash." } else { "$name had no files on disk." }
+    }
+    let why = change.kept[0].reason
+    if moved { "The files of $name are in the Trash, except ${web.format.count(change.kept.len(), "file")} that stayed, for $why." } else { "The files of $name stayed, for $why." }
+}
+
+fn job_facts(job: core.Job) -> str {
+    let p = job.progress
+    let done = job.status is .Done { .. }
+    let have: Option<str> = match p.size {
+        .Some(size) => if done { .Some(web.format.bytes(size.to_f64())) } else { .Some("${web.format.bytes(p.verified.to_f64())} of ${web.format.bytes(size.to_f64())}") },
+        .None => .None,
+    }
+    let waits = waiting(job)
+    let moving = job.status is .Downloading && waits.is_none()
+    let facts = web.text.joined([
+        .Some(waits ?? state_word(job.status)),
+        have,
+        if moving { .Some(web.format.rate(p.down_rate.to_f64())) } else { .None },
+        if moving { .Some(web.format.count(p.peers.to_u64(), "peer")) } else { .None },
+        match p.eta { .Some(eta) => if moving { .Some("${web.format.span(eta.to_f64())} left") } else { .None }, .None => .None },
+    ], " · ")
+    if done || share(p).is_none() { facts } else { "$facts · ${web.format.percent(share(p) ?? 0.0)}" }
+}
+
+/// One of the things to do about a download.
+fn deed(busy: bool, words: str, title: str, move message: DownloadsMsg) -> web.dom.Node {
+    press(button_class(.Quiet, .Medium), .Downloads(move message), [disabled(busy), set_if(!title.is_empty(), "title", title)], [txt(words.clone())])
+}
+
+fn download_row(a: App, job: core.Job) -> web.dom.Node {
+    let id = job.id.hex()
+    let row = match a.downloads.rows.find_index({ r => r.id == id }) { .Some(i) => a.downloads.rows[i].clone(), .None => DownloadRow { id: id.clone() } }
+    let name = job_name(job)
+    let done = job.status is .Done { .. }
+    // Cancel stands where Pause does, and a TV's focus stays on it when one becomes the other.
+    let deeds: Vec<web.dom.Node> = if row.asking {
+        [
+            deed(row.busy, "Keep files", "", .Act { id: id.clone(), deed: .Remove }),
+            deed(row.busy, "Delete files", "Moves its files to the Trash.", .Act { id: id.clone(), deed: .Delete }),
+            deed(row.busy, "Cancel", "", .Ask { id: id.clone(), on: false }),
+        ]
+    } else {
+        let failed = job.status is .Error { .. }
+        let file_name = match row.file { .Some(f) => web.release.file_name(f.path), .None => "" }
+        [
+            link(web.route.watch(id, .None), button_class(.Secondary, .Medium), [], [txt("Watch")]),
+            // A plain download of a finished film under its own name, which the browser can resume when the connection drops.
+            match row.file {
+                .Some(f) => el("a", button_class(.Quiet, .Medium), [set("href", web.release.file_url(id, f)), set("download", file_name), set("title", "Downloads $file_name to this device.")], [txt("Save to this device")]),
+                .None => none(),
+            },
+            if done { none() } else if failed || job.status is .Paused {
+                deed(row.busy, if failed { "Retry" } else { "Resume" }, "", .Act { id: id.clone(), deed: .Resume })
+            } else {
+                deed(row.busy, "Pause", "", .Act { id: id.clone(), deed: .Pause })
+            },
+            if job.place == core.Place.Plays {
+                deed(row.busy, "Remove", "Takes it off this list and deletes its files.", .Act { id: id.clone(), deed: .Remove })
+            } else {
+                deed(row.busy, "Remove", "Takes it off this list. Asks whether to move its files to the Trash.", .Ask { id: id.clone(), on: true })
+            },
+        ]
+    }
+    let title: web.dom.Attr = match job.name { .Some(n) => set("title", n), .None => .No }
+    box("li", "grid grid-cols-1 items-center gap-x-6 gap-y-2 py-4 sm:grid-cols-[minmax(0,1fr)_--spacing(78)]", [
+        div("flex min-w-0 flex-col gap-2", [
+            el("div", "truncate text-base font-medium text-ink sm:text-sm", [title], [txt("${name.title} "), say("span", "font-normal text-pencil", name.tags.clone())]),
+            meter(if done { 1.0 } else { share(job.progress) ?? 0.0 }, "Downloaded", !(job.status is .Downloading | .Done { .. })),
+            div("flex flex-col gap-0.5 text-sm tabular-nums", [
+                say("p", "truncate text-pencil", job_facts(job)),
+                if job.status is .Error { error } {
+                    box("p", "text-pretty text-error", [
+                        txt(web.format.sentence(error.message)),
+                        if error.hint is .Some(hint) && !hint.is_empty() { say("span", "text-pencil", " ${web.format.sentence(hint)}") } else { none() },
+                    ])
+                } else {
+                    none()
+                },
+            ]),
+        ]),
+        // The three choices are wider than the column for the buttons, so on a wide screen they take a line of their own.
+        div(if row.asking { "flex items-center gap-1 whitespace-nowrap sm:justify-end sm:col-span-2" } else { "flex items-center gap-1 whitespace-nowrap sm:justify-end" }, move deeds),
+    ])
+}
+
+fn downloads_view(a: App) -> web.dom.Node {
+    div("mx-auto flex min-h-dvh max-w-4xl flex-col px-page pb-16", [
+        header(a, .Downloads),
+        box("main", "flex flex-col gap-2 pt-[min(8vh,--spacing(16))]", [
+            div("flex items-baseline justify-between gap-4", [
+                say("h1", "text-lg font-medium text-ink", "Downloads"),
+                say("p", "text-sm text-pencil", "Removing a play deletes it. A download in your own folder asks first."),
+            ]),
+            match a.downloads.problem { .Some(error) => complaint(error, "text-sm text-pretty text-error"), .None => none() },
+            match a.downloads.notice { .Some(said) => el("p", "text-sm text-pretty text-pencil", [set("role", "status")], [txt(said.clone())]), .None => none() },
+            if a.jobs.all.is_empty() {
+                say("p", "max-w-[60ch] pt-4 text-base text-pretty text-pencil sm:text-sm", if a.jobs.link == Link.Connecting {
+                    "Connecting to the torrential engine."
+                } else {
+                    "Nothing has been downloaded yet. What you watch shows up here."
+                })
+            } else {
+                el("ul", "divide-y divide-white/8", [set("role", "list")], [download_row(a, j).keyed(j.id.hex()) for j in a.jobs.all])
+            },
+        ]),
+    ])
+}
+
+fn removed(move moved: Vec<str>, move kept: Vec<core.Kept>) -> core.Change {
+    core.Change { id: "ab12", name: .Some("Sintel"), result: .Removed, trashed: moved, kept }
+}
+
+fn left(path: str, reason: str) -> core.Kept { core.Kept { path: path.clone(), reason: reason.clone() } }
+
+test "files that all went to the Trash say so" {
+    assert trashed("Sintel", removed(["/dl/Sintel/sintel.mkv", "/dl/Sintel/sintel.srt"], [])) == "The files of Sintel are in the Trash."
+}
+
+test "files that stayed say how many and why" {
+    let kept: Vec<core.Kept> = [left("/dl/Sintel/sintel.srt", "another download uses it")]
+    assert trashed("Sintel", removed(["/dl/Sintel/sintel.mkv"], move kept)) == "The files of Sintel are in the Trash, except 1 file that stayed, for another download uses it."
+    let none_moved: Vec<core.Kept> = [left("/dl/Sintel/sintel.mkv", "there is no Trash on the disk it is on")]
+    assert trashed("Sintel", removed([], move none_moved)) == "The files of Sintel stayed, for there is no Trash on the disk it is on."
+}
+
+test "a download that wrote nothing says it had no files" { assert trashed("Sintel", removed([], [])) == "Sintel had no files on disk." }

@@ -1,0 +1,234 @@
+/// The parts every page is made of.
+namespace web
+
+@derive(Copy)
+pub enum Look {
+    /// The one main action of a screen.
+    Primary,
+    Secondary,
+    Quiet,
+}
+
+@derive(Copy)
+pub enum Size {
+    /// Inside a line of text, such as a notice over the picture. Its hit area is larger than it on a touchscreen.
+    Small,
+    Medium,
+    /// A page's main actions.
+    Large,
+}
+
+/// The classes of a button, for a link that looks like one.
+pub fn button_class(look: Look, size: Size) -> str {
+    let sized = match size {
+        .Small => "relative hit-area px-2 py-1 text-sm",
+        .Medium => "px-3 py-1.5 text-sm pointer-coarse:min-h-11",
+        .Large => "px-4 py-2.5 text-base sm:py-2 sm:text-sm pointer-coarse:min-h-11",
+    }
+    let style = match look {
+        .Primary => "bg-ink text-paper hover:bg-white",
+        .Secondary => "text-ink inset-ring inset-ring-white/15 hover:bg-white/10",
+        .Quiet => "text-soft hover:bg-white/10 hover:text-ink",
+    }
+    "inline-flex items-center justify-center gap-1.5 rounded-lg font-medium disabled:opacity-50 $sized $style"
+}
+
+/// A plain `<button>` with its own classes.
+pub fn press(classes: str, move message: Msg, move attrs: Vec<web.dom.Attr>, move kids: Vec<web.dom.Node>) -> web.dom.Node {
+    attrs.push(set("type", "button"))
+    attrs.push(on("click", move message))
+    el("button", classes, move attrs, move kids)
+}
+
+pub fn button(look: Look, size: Size, words: str, move message: Msg) -> web.dom.Node {
+    press(button_class(look, size), move message, [], [txt(words.clone())])
+}
+
+/// Takes the focus once it is on the page, when `there`.
+pub fn focused(there: bool) -> web.dom.Attr { if there { .Ready { message: .Focus } } else { .No } }
+
+/// `disabled`, when `there`.
+pub fn disabled(there: bool) -> web.dom.Attr { .Flag { name: "disabled", on: there } }
+
+/// A round icon button over a video or a cast, named for screen readers and on hover.
+pub fn control(label: str, icon: web.icon.Icon, classes: str, move message: Msg, move attrs: Vec<web.dom.Attr>) -> web.dom.Node {
+    attrs.push(set("aria-label", label))
+    attrs.push(set("title", label))
+    press("relative flex size-10 shrink-0 items-center justify-center rounded-full hover:bg-white/15 aria-expanded:bg-white/15 pointer-coarse:size-11 *:[svg]:size-5 *:[svg]:fill-ink $classes", move message, move attrs, [svg(icon, "")])
+}
+
+pub fn spinner(size: str) -> web.dom.Node {
+    el("div", "$size shrink-0 animate-spin rounded-full border-2 border-current/20 border-t-current motion-reduce:animate-[spin_3s_linear_infinite]", [
+        set("role", "status"), set("aria-label", "Loading"),
+    ], [])
+}
+
+@derive(Copy)
+pub enum Tone { Plain, Good, Bad }
+
+pub fn chip(tone: Tone, title: str, move words: str) -> web.dom.Node {
+    let color = match tone {
+        .Plain => "text-soft inset-ring-white/10",
+        .Good => "text-action inset-ring-action/30",
+        .Bad => "text-error inset-ring-error/30",
+    }
+    el("span", "rounded-md px-1.5 py-0.5 text-xs font-medium whitespace-nowrap inset-ring $color", [set_if(!title.is_empty(), "title", title)], [txt(move words)])
+}
+
+/// `x` as CSS writes a percentage.
+pub fn percentage(x: f64) -> str { "${web.text.number(x)}%" }
+
+/// A thin bar filled to `fraction`, from 0 to 1.
+pub fn meter(fraction: f64, label: str, muted: bool) -> web.dom.Node {
+    let filled = std.f64.min(1.0, std.f64.max(0.0, fraction))
+    el("div", "h-1 overflow-hidden rounded-full bg-white/10", [
+        set("role", "progressbar"),
+        set("aria-label", label),
+        set("aria-valuemin", "0"),
+        set("aria-valuemax", "100"),
+        set("aria-valuenow", web.text.number(std.f64.floor(filled * 100.0))),
+    ], [el("div", if muted { "h-full w-(--filled) rounded-full bg-pencil" } else { "h-full w-(--filled) rounded-full bg-action" }, [style("--filled", percentage(filled * 100.0))], [])])
+}
+
+/// A link to another page of the app, which opens it without loading the page.
+pub fn link(to: str, classes: str, move attrs: Vec<web.dom.Attr>, move kids: Vec<web.dom.Node>) -> web.dom.Node {
+    link_to(to, false, classes, move attrs, move kids)
+}
+
+/// `replace` takes the place of the current page, so "back" skips it.
+pub fn link_to(to: str, replace: bool, classes: str, move attrs: Vec<web.dom.Attr>, move kids: Vec<web.dom.Node>) -> web.dom.Node {
+    attrs.push(set("href", to))
+    attrs.push(on("click", .Follow { to: to.clone(), replace }))
+    el("a", classes, move attrs, move kids)
+}
+
+/// An error in the engine's words, with its hint after it in a quieter color.
+pub fn complaint(error: web.api.Error, classes: str) -> web.dom.Node {
+    el("p", classes, [set("role", "alert")], [
+        txt(web.format.sentence(error.message)),
+        if error.hint is .Some(hint) { say("span", "text-pencil", " ${web.format.sentence(hint)}") } else { none() },
+    ])
+}
+
+/// The hint of an error as a paragraph of its own.
+pub fn hint_of(error: web.api.Error, classes: str) -> web.dom.Node {
+    if error.hint is .Some(hint) && !hint.is_empty() { say("p", classes, web.format.sentence(hint)) } else { none() }
+}
+
+@derive(Copy, Eq)
+pub enum Tab { Search, Downloads, Devices, Elsewhere }
+
+/// The top of every page but the player's.
+pub fn header(a: App, current: Tab) -> web.dom.Node {
+    let item = "rounded-lg px-2.5 py-1.5 text-sm font-medium text-soft hover:bg-white/5 hover:text-ink aria-[current=page]:text-ink pointer-coarse:py-3"
+    let active = a.jobs.all.count { j => is_active(j) }
+    let says = if a.jobs.link == Link.Lost {
+        let words: Vec<web.dom.Node> = if a.local {
+            [txt("The engine is not running. Start it with "), say("code", "font-mono", "torrential web"), txt(".")]
+        } else {
+            [txt("torrential cannot be reached. Check that the computer running it is awake and on this network.")]
+        }
+        el("p", "text-sm text-pretty text-error sm:truncate sm:px-3", [set("role", "status")], move words)
+    } else {
+        notice_view(a)
+    }
+    box("header", "flex flex-wrap items-center justify-between gap-x-2 py-4 pointer-coarse:py-2", [
+        link("/", "rounded-lg text-base font-semibold tracking-tight text-ink pointer-coarse:py-2.5", [], [txt("torrential")]),
+        // A line about the engine. On a phone it takes a row of its own under the navigation.
+        div("min-w-0 max-sm:order-last max-sm:basis-full sm:flex-1", [says]),
+        el("nav", "-mr-2.5 flex shrink-0 items-center gap-1", [set("aria-label", "Main")], [
+            link("/", item, [set_if(current == Tab.Search, "aria-current", "page")], [txt("Search")]),
+            link("/downloads", item, [set_if(current == Tab.Downloads, "aria-current", "page")], [
+                txt("Downloads"),
+                if active > 0 { say("span", "text-action tabular-nums", " $active") } else { none() },
+            ]),
+            if a.on_mac { link("/devices", item, [set_if(current == Tab.Devices, "aria-current", "page")], [txt("Devices")]) } else { none() },
+        ]),
+    ])
+}
+
+@derive(Copy)
+pub enum NoticeMsg {
+    /// The engine said its version.
+    Read,
+    Again,
+    Close,
+}
+
+/// One quiet line about versions: a newer torrential, or an update the engine installed. An engine that
+/// restarted into a new version under this page asks for a reload, since the page is the old one.
+pub struct Notice {
+    latest: Option<web.api.Version> = .None
+    /// The engine's version when this page loaded. It outlives the notice, which goes while the engine is away.
+    loaded: Option<str> = .None
+    hidden: Option<str> = .None
+    request: u32 = 0
+    timer: Option<Timer> = .None
+}
+
+const DISMISSED: str = "torrential:dismissed-notice"
+const EVERY: f64 = 1800000.0
+
+pub fn App.notice_mounted(mut a: App) needs { Page } {
+    a.notice.latest = .None
+    a.notice.hidden = web.storage.get(DISMISSED)
+}
+
+/// Asks for the version now and every half hour. The event stream comes back live after the engine
+/// restarts, so it is asked again then.
+pub fn App.notice_ask(mut a: App) needs { Page } {
+    a.notice.request = a.ask_on("/api/version", "", .Notice(.Read))
+    a.notice.timer = a.every(EVERY, .Notice(.Again))
+}
+
+pub fn App.notice_rest(mut a: App) needs { Page } {
+    a.stop(a.notice.request)
+    a.clear(a.notice.timer)
+    a.notice.timer = .None
+}
+
+/// The line to show, and whether the page is older than the engine.
+fn Notice.line(n: Notice) -> Option<(str, bool)> {
+    if n.latest is .Some(latest) { if n.loaded is .Some(loaded) {
+        if latest.version != loaded { return .Some(("Updated torrential to ${latest.version}.", true)) }
+        if latest.notice is .Some(line) && !line.is_empty() {
+            let hidden = match n.hidden { .Some(h) => h == line, .None => false }
+            if !hidden { return .Some((line.clone(), false)) }
+        }
+    } }
+    .None
+}
+
+pub fn App.notice_heard(mut a: App, m: NoticeMsg, reply: web.api.Reply) needs { Page } {
+    match m {
+        .Read => match (try reply.read<web.api.Version>()) {
+            .Ok(v) => {
+                if a.notice.loaded.is_none() { a.notice.loaded = .Some(v.version.clone()) }
+                a.notice.latest = .Some(v)
+            }
+            .Err(_) => a.quiet = true,
+        },
+        .Again => {
+            a.quiet = true
+            a.notice.request = a.ask_on("/api/version", "", .Notice(.Read))
+        }
+        .Close => if a.notice.line() is .Some(said) {
+            web.storage.put(DISMISSED, said.0)
+            if said.1 {
+                let _ = web.js.GLOBAL.get("location").call("reload", [])
+            } else {
+                a.notice.hidden = .Some(said.0.clone())
+            }
+        },
+    }
+}
+
+fn notice_view(a: App) -> web.dom.Node {
+    match a.notice.line() {
+        .None => none(),
+        .Some(said) => el("p", "flex min-w-0 items-center gap-2 text-sm text-pencil sm:px-3", [set("role", "status")], [
+            say("span", "text-pretty sm:truncate", said.0.clone()),
+            press("shrink-0 rounded-sm text-soft hover:text-ink pointer-coarse:py-2.5", .Notice(.Close), [], [txt(if said.1 { "Reload" } else { "Dismiss" })]),
+        ]),
+    }
+}

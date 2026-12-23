@@ -1,0 +1,323 @@
+/// Along the bottom of every page but the player's, a bar for each cast playing on a TV, with its remote control.
+namespace web
+
+pub enum RemotesMsg {
+    Dismiss { key: str },
+    Act { key: str, action: core.CastAction },
+    /// The engine answered about what a remote control asked.
+    Acted { key: str },
+    /// Gives up the switch to another source.
+    Stay { key: str },
+    /// The person has read why the last switch did not happen.
+    Read { key: str },
+    /// The position slider moved, or was let go.
+    Scrub { key: str },
+    Scrubbed { key: str },
+    Level { key: str },
+    Levelled { key: str },
+    /// Opens or closes the list of other sources.
+    Sources { key: str },
+    /// A key was pressed in the button of that list, or in the list.
+    Pressed,
+}
+
+/// What one bar remembers while it shows.
+struct Bar {
+    key: str
+    error: Option<str> = .None
+    /// Seconds the position slider is held at.
+    scrub: Option<f64> = .None
+    level: Option<f64> = .None
+    read: bool = false
+}
+
+pub struct Remotes {
+    dismissed: Vec<str> = []
+    bars: Vec<Bar> = []
+    /// The bar whose list of sources is open.
+    open: str = ""
+}
+
+fn key_of(c: core.Cast) -> str { "${c.tv}:${c.started_at}" }
+
+fn App.shown_casts(a: App) -> Vec<core.Cast> {
+    if a.route.is_player() { return [] }
+    let out: Vec<core.Cast> = []
+    for c in a.casts.list.casts {
+        let over = c.state is .Ended { error } && error.is_none()
+        if !over && !a.remotes.dismissed.contains(key_of(c)) { out.push(c.clone()) }
+    }
+    out
+}
+
+fn App.cast_with(a: App, key: str) -> Option<core.Cast> { a.shown_casts().find { c => key_of(c) == key } }
+
+fn Remotes.bar(mut r: Remotes, key: str) -> u64 {
+    match r.bars.find_index({ b => b.key == key }) {
+        .Some(i) => i,
+        .None => {
+            r.bars.push(Bar { key: key.clone() })
+            r.bars.len() - 1
+        }
+    }
+}
+
+/// A bar that is gone forgets what it held, and closes its list.
+pub fn App.remotes_settle(mut a: App) needs { Page } {
+    let shown = a.shown_casts()
+    a.remotes.bars.retain { b => shown.any { c => key_of(c) == b.key } }
+    if a.remotes.open.is_empty() { return }
+    let key: str = match (shown.find { c => key_of(c) == a.remotes.open && (c.state is .Playing | .Paused) }) {
+        .Some(c) => if c.video is .Some(v) { "${v.text()} ${c.tv}" } else { "" },
+        .None => "",
+    }
+    if key.is_empty() { a.remotes.open = "" }
+    a.stream_set(.Cast, key)
+}
+
+@derive(std.Json)
+struct SwitchAsk { tv: str, @std.Json(omit_empty: true) source: Option<str> }
+
+@derive(std.Json)
+struct ActAsk { tv: str, @std.Json(flatten: true) action: ActWire }
+
+@derive(std.Json)
+struct ActWire {
+    action: str
+    @std.Json(omit_empty: true) position: Option<f64> = .None
+    @std.Json(omit_empty: true) level: Option<u8> = .None
+}
+
+fn wire_of(action: core.CastAction) -> ActWire {
+    match action {
+        .Pause => ActWire { action: "pause" },
+        .Resume => ActWire { action: "resume" },
+        .Seek { position } => ActWire { action: "seek", position: .Some(position) },
+        .Stop => ActWire { action: "stop" },
+        .Volume { level } => ActWire { action: "volume", level: .Some(level) },
+    }
+}
+
+fn App.remote_ask(mut a: App, key: str, path: str, body: str) needs { Page } {
+    let i = a.remotes.bar(key)
+    a.remotes.bars[i].error = .None
+    let _ = a.ask_on(path, body, .Remotes(.Acted { key: key.clone() }))
+}
+
+fn App.remote_act(mut a: App, key: str, action: core.CastAction) needs { Page } {
+    if a.cast_with(key) is .Some(c) { a.remote_ask(key, "/api/cast/control", std.json.encode(ActAsk { tv: c.tv.clone(), action: wire_of(action) })) }
+}
+
+fn App.remote_switch(mut a: App, key: str, source: Option<str>) needs { Page } {
+    if a.cast_with(key) is .Some(c) {
+        let i = a.remotes.bar(key)
+        a.remotes.bars[i].read = false
+        a.remote_ask(key, "/api/cast/switch", std.json.encode(SwitchAsk { tv: c.tv.clone(), source: source.clone() }))
+    }
+}
+
+/// A source was chosen from the list.
+pub fn App.remote_chose(mut a: App, id: str) needs { Page } {
+    let key = a.remotes.open.clone()
+    a.remotes_close()
+    if a.cast_with(key) is .Some(c) {
+        let same = match c.download { .Some(d) => d == id, .None => false }
+        if !same { a.remote_switch(key, .Some(id.clone())) }
+    }
+}
+
+const SWITCH: str = "[aria-label='Switch source']"
+const SOURCES: str = "[role=dialog][aria-label='Sources']"
+
+fn App.remotes_close(mut a: App) needs { Page } {
+    let _ = web.js.find("$SWITCH[aria-expanded=true]").call("focus", [])
+    a.remotes.open = ""
+    a.stream_drop(.Cast)
+}
+
+/// A click outside the list of sources closes it.
+pub fn App.remotes_outside(mut a: App, ev: web.js.Val) needs { Page } {
+    if a.remotes.open.is_empty() { return }
+    let target = ev.get("target")
+    if target.within("$SWITCH[aria-expanded=true]") || target.within(SOURCES) { return }
+    a.quiet = false
+    a.remotes.open = ""
+    a.stream_drop(.Cast)
+}
+
+fn App.remotes_heard(mut a: App, move m: RemotesMsg, ev: web.js.Val, reply: web.api.Reply) needs { Page } {
+    match move m {
+        .Dismiss { key } => a.remotes.dismissed.push(key),
+        .Act { key, action } => a.remote_act(key, action),
+        .Acted { key } => match (try reply.read<CastReply>()) {
+            .Ok(r) => a.cast_changed(r.cast),
+            .Err(error) => if a.cast_with(key).is_some() {
+                let i = a.remotes.bar(key)
+                a.remotes.bars[i].error = .Some(web.format.sentence(error.message))
+            },
+        },
+        .Stay { key } => a.remote_switch(key, .None),
+        .Read { key } => {
+            let i = a.remotes.bar(key)
+            a.remotes.bars[i].read = true
+        }
+        .Scrub { key } => {
+            let i = a.remotes.bar(key)
+            a.remotes.bars[i].scrub = .Some(ev.get("currentTarget").get("value").number())
+        }
+        .Scrubbed { key } => {
+            let i = a.remotes.bar(key)
+            if a.remotes.bars[i].scrub is .Some(position) { a.remote_act(key, .Seek { position }) }
+            a.remotes.bars[i].scrub = .None
+        }
+        .Level { key } => {
+            let i = a.remotes.bar(key)
+            a.remotes.bars[i].level = .Some(ev.get("currentTarget").get("value").number())
+        }
+        .Levelled { key } => {
+            let i = a.remotes.bar(key)
+            if a.remotes.bars[i].level is .Some(level) { a.remote_act(key, .Volume { level: level.to_u8() }) }
+            a.remotes.bars[i].level = .None
+        }
+        .Sources { key } => {
+            a.remotes.open = if a.remotes.open == key { "" } else { key }
+            a.stream_drop(.Cast)
+        }
+        .Pressed => {
+            a.quiet = true
+            if a.remotes.open.is_empty() || !web.keys.Press.of(ev).is_back() { return }
+            let _ = ev.call("preventDefault", [])
+            let _ = ev.call("stopPropagation", [])
+            a.quiet = false
+            a.remotes_close()
+        }
+    }
+}
+
+/// The room the bars take at the end of the page, and the bars. Nothing twice when none shows.
+fn remotes_view(a: App) -> (web.dom.Node, web.dom.Node) needs { Page } {
+    let shown = a.shown_casts()
+    if shown.is_empty() { return (none(), none()) }
+    let bars: Vec<web.dom.Node> = []
+    for c in shown {
+        let key = key_of(c)
+        let bar = match a.remotes.bars.find_index({ b => b.key == key }) { .Some(i) => a.remotes.bars[i].clone(), .None => Bar { key: key.clone() } }
+        let volume = a.casts.list.tvs.any { tv => tv.id == c.tv && tv.volume }
+        bars.push(bar_view(a, c, bar, volume).keyed(key))
+    }
+    (
+        el("div", "h-28", [set("aria-hidden", "true")], []),
+        div("fixed inset-x-0 bottom-0 z-20 border-t border-rule bg-raised/95 pb-[env(safe-area-inset-bottom)] backdrop-blur", move bars),
+    )
+}
+
+fn act(key: str, action: core.CastAction) -> Msg { .Remotes(.Act { key: key.clone(), action }) }
+
+fn bar_view(a: App, c: core.Cast, bar: Bar, volume: bool) -> web.dom.Node needs { Page } {
+    let key = bar.key
+    if c.state is .Ended { error } {
+        return el("div", "mx-auto flex max-w-4xl items-start gap-3 px-4 py-3 sm:px-6", [set("role", "alert")], [
+            svg(web.icon.tv_20(), "mt-0.5 size-5 shrink-0 fill-error"),
+            div("flex min-w-0 flex-1 flex-col", [
+                say("p", "text-sm text-ink", "${c.name} stopped on ${c.tv_name}"),
+                if error is .Some(e) { say("p", "text-sm text-pretty text-soft", web.format.sentence(e.message)) } else { none() },
+            ]),
+            control("Dismiss", web.icon.x_mark_20(), "size-8 *:[svg]:size-4", .Remotes(.Dismiss { key: key.clone() }), []),
+        ])
+    }
+    let started = c.state is .Playing | .Paused
+    let paused = c.state is .Paused
+    let at = c.position ?? 0.0
+    let position = bar.scrub ?? at
+    let status = match c.state {
+        .Finding => "Finding a source for ${c.name}",
+        .Loading => "Starting on ${c.tv_name}",
+        _ => "On ${c.tv_name}",
+    }
+    let line: Vec<web.dom.Node> = [
+        if started { svg(web.icon.tv_20(), "size-5 shrink-0 fill-action") } else { spinner("size-4 text-soft") },
+        div("flex min-w-0 flex-1 flex-col", [
+            say("p", "truncate text-sm font-medium text-ink", c.name.clone()),
+            say("p", "truncate text-xs text-soft", status),
+        ]),
+    ]
+    if started {
+        line.push(control("Back 10 seconds", web.icon.backward_20(), "max-sm:hidden", act(key, .Seek { position: std.f64.max(0.0, at - 10.0) }), []))
+        line.push(control(if paused { "Resume" } else { "Pause" }, if paused { web.icon.play_24() } else { web.icon.pause_24() }, "*:[svg]:size-6", act(key, if paused { .Resume } else { .Pause }), []))
+        line.push(control("Forward 30 seconds", web.icon.forward_20(), "max-sm:hidden", act(key, .Seek { position: std.f64.min(c.duration ?? std.f64.INFINITY, at + 30.0) }), []))
+        line.push(if c.video.is_some() { cast_sources(a, c, key) } else { none() })
+    } else {
+        // Stop keeps its place, and the focus, when the video starts.
+        line.append_move([none(), none(), none(), none()])
+    }
+    line.push(control("Stop", web.icon.stop_20(), "", act(key, .Stop), []))
+    let kids: Vec<web.dom.Node> = [div("flex items-center gap-3", move line)]
+    if started { kids.push(bar_times(c, bar, position, volume).keyed("times")) }
+    if c.switching.is_some() {
+        kids.push(el("div", "flex items-center gap-2 text-xs text-soft", [set("role", "status")], [
+            spinner("size-3.5"),
+            say("p", "flex-1 text-pretty", if started { "Getting another source ready. This one plays until then." } else { "Starting the other source." }),
+            button(.Quiet, .Small, "Cancel", .Remotes(.Stay { key: key.clone() })),
+        ]).keyed("switching"))
+    } else if c.switch_error is .Some(e) && !bar.read {
+        kids.push(el("div", "flex items-center gap-2 text-xs text-soft", [set("role", "status")], [
+            say("p", "flex-1 text-pretty", "The other source did not play, so this is the one you had. ${web.format.sentence(e.message)}"),
+            button(.Quiet, .Small, "Dismiss", .Remotes(.Read { key: key.clone() })),
+        ]).keyed("stayed"))
+    }
+    if bar.error is .Some(error) { kids.push(say("p", "text-xs text-pretty text-error", error.clone()).keyed("error")) }
+    el("section", "relative mx-auto flex max-w-4xl flex-col gap-1.5 px-4 py-2.5 sm:px-6", [set("aria-label", "Playing on ${c.tv_name}")], move kids)
+}
+
+/// A slider that sends `moved` while it moves and `done` once it is let go. Its filled part is `level` percent.
+fn slider(name: str, label: str, classes: str, most: f64, value: f64, level: f64, move moved: Msg, move done: Msg) -> web.dom.Node {
+    let done_too = done.clone()
+    el("input", classes, [
+        set("type", "range"), set("name", name), set("aria-label", label), set("min", "0"), set("max", web.text.number(most)), set("step", "1"),
+        .Text { name: "value", value: web.text.number(value) },
+        on("input", move moved), on("pointerup", move done), on("keyup", move done_too),
+        style("--level", percentage(level)),
+    ], [])
+}
+
+fn bar_times(c: core.Cast, bar: Bar, position: f64, volume: bool) -> web.dom.Node {
+    let key = bar.key
+    let duration = c.duration ?? 0.0
+    let level = bar.level ?? (c.volume ?? 0).to_f64()
+    div("flex items-center gap-3 text-xs text-soft tabular-nums", [
+        if c.position.is_some() { say("span", "", web.format.clock(position)) } else { none() },
+        if duration != 0.0 {
+            slider("position", "Position", "slider min-w-0 flex-1", duration, position, position / duration * 100.0, .Remotes(.Scrub { key: key.clone() }), .Remotes(.Scrubbed { key: key.clone() }))
+        } else {
+            div("flex-1", [])
+        },
+        if duration != 0.0 { say("span", "", web.format.clock(duration)) } else { none() },
+        if volume {
+            box("label", "flex items-center gap-1.5", [
+                svg(web.icon.speaker_wave_20(), "size-4 fill-soft"),
+                slider("volume", "TV volume", "slider w-20 sm:w-28", 100.0, level, level, .Remotes(.Level { key: key.clone() }), .Remotes(.Levelled { key: key.clone() })),
+            ])
+        } else {
+            none()
+        },
+    ])
+}
+
+/// The other sources of what a TV plays, those it can decode, above the bar that controls it.
+fn cast_sources(a: App, c: core.Cast, key: str) -> web.dom.Node needs { Page } {
+    let open = a.remotes.open == key
+    let playing: Vec<str> = match c.download { .Some(d) => [d.clone()], .None => [] }
+    let switching = match c.switching { .Some(id) => id.text(), .None => "" }
+    let kids: Vec<web.dom.Node> = [say("h2", "px-3 pt-1.5 pb-1 text-sm font-medium text-ink", "Sources")]
+    if open { kids.append_move(source_choices(a, .Cast, .None, playing, switching)) }
+    el("div", "", [on("keydown", .Remotes(.Pressed))], [
+        control("Switch source", web.icon.square_3_stack_3_d_20(), "", .Remotes(.Sources { key: key.clone() }), [set("aria-haspopup", "dialog"), set("aria-expanded", word(open))]),
+        if open {
+            el("div", "absolute right-4 bottom-full z-30 mb-2 max-h-[min(60vh,--spacing(120))] w-88 max-w-[calc(100vw-2rem)] animate-pop overflow-y-auto overscroll-contain rounded-xl bg-raised p-1.5 shadow-xl inset-ring inset-ring-white/10 motion-reduce:animate-none", [
+                set("role", "dialog"), set("aria-label", "Sources"), set("data-overlay", ""),
+            ], move kids)
+        } else {
+            none()
+        },
+    ])
+}

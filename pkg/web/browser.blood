@@ -1,0 +1,47 @@
+/// What the app asks of the browser besides its page: the time, how it is driven, and words and dates
+/// as only it knows them.
+namespace web
+
+pub service Browser {
+    /// This browser is a TV driven by a remote: arrow keys move focus anywhere on the page, Back goes
+    /// back, and everything is drawn to be read from across a room.
+    fn tv() -> bool;
+    /// Unix seconds.
+    fn now() -> f64;
+    /// Milliseconds on a clock that never goes back.
+    fn steady() -> f64;
+    /// A language's English name, by its ISO 639-1 code.
+    fn language(code: str) -> str;
+    /// The year, month from 1, and day of the month a Unix time falls on in the browser's time zone.
+    fn day(unix: f64) -> (i64, u64, u64);
+}
+
+/// `names` is an `Intl.DisplayNames` of languages.
+pub layer Browser.Live(on_tv: bool, names: web.js.Val): Browser needs { web.js.Js } {
+    fn tv() -> bool { on_tv }
+    fn now() -> f64 { web.js.GLOBAL.get("Date").call("now", []).number() / 1000.0 }
+    fn steady() -> f64 { web.js.GLOBAL.get("performance").call("now", []).number() }
+    fn language(code: str) -> str {
+        let name = names.call("of", [web.js.text(code)])
+        if name.exists() { name.to_text() } else { code.clone() }
+    }
+    fn day(unix: f64) -> (i64, u64, u64) {
+        let date = web.js.GLOBAL.get("Date").make([web.js.num(unix * 1000.0)])
+        (date.call("getFullYear", []).number().to_i64(), date.call("getMonth", []).number().to_u64() + 1, date.call("getDate", []).number().to_u64())
+    }
+}
+
+/// What tests run with: a computer at Unix time 0, the core's names of languages, and days in UTC.
+pub layer Browser.Fixed: Browser {
+    fn tv() -> bool { false }
+    fn now() -> f64 { 0.0 }
+    fn steady() -> f64 { 0.0 }
+    fn language(code: str) -> str { match core.Language.from_locale(code) { .Some(l) => l.name(), .None => code.clone() } }
+    fn day(unix: f64) -> (i64, u64, u64) {
+        let of = core.text.split(core.units.timestamp(unix.to_i64())[0..10], "-")
+        ((core.text.parse_u64(of[0]) ?? 0).to_i64(), core.text.parse_u64(of[1]) ?? 0, core.text.parse_u64(of[2]) ?? 0)
+    }
+}
+
+/// What a page runs in.
+pub bundle Page = { web.js.Js, Browser }

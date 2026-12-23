@@ -1,0 +1,78 @@
+/// Whether a browser is a TV, and what a remote's keys mean.
+namespace web.tv
+
+/// What a browser says about its screen and how it is driven.
+pub struct Signals {
+    pub user_agent: str
+    /// The screen's width in CSS pixels. TV browsers report 960, 1280, or 1920.
+    pub width: f64
+    pub touch: bool
+    /// No pointing device at all, as a browser driven only by a remote's arrow keys reports.
+    pub pointerless: bool
+}
+
+/// The names TV browsers put in their user agent: LG webOS, Samsung Tizen, Sony, Hisense, Google TV.
+const NAMES: [str; 11] = ["web0s", "webos", "tizen", "smarttv", "smart-tv", "bravia", "netcast", "hbbtv", "vidaa", "googletv", "android tv"]
+
+/// A big screen without touch, whose browser either has no pointer or names a TV platform.
+pub fn looks_like_tv(s: Signals) -> bool {
+    if s.width < 960.0 || s.touch { return false }
+    if s.pointerless { return true }
+    let agent = core.text.ascii_lower(s.user_agent)
+    for name in NAMES { if std.text.contains(agent, name) { return true } }
+    false
+}
+
+const CHOICE: str = "torrential:tv"
+
+/// `?tv=on` or `?tv=off` in any address settles the question for this browser, and `?tv=auto` asks the
+/// signals again.
+fn chosen() -> Option<bool> needs { web.js.Js } {
+    let search = web.js.GLOBAL.get("location").get("search")
+    let asked = web.js.GLOBAL.get("URLSearchParams").make([search]).call("get", [web.js.text("tv")]).to_text()
+    if asked == "on" || asked == "off" { web.storage.put(CHOICE, asked) }
+    if asked == "auto" { web.storage.forget(CHOICE) }
+    let kept = web.storage.get(CHOICE)
+    // A browser that refuses storage still follows the address it was opened with.
+    for said in [kept ?? "", asked] { if said == "on" || said == "off" { return .Some(said == "on") } }
+    .None
+}
+
+/// Whether this browser is one. Asked once, when the page opens.
+pub fn is_tv() -> bool needs { web.js.Js } {
+    if chosen() is .Some(c) { return c }
+    let navigator = web.js.GLOBAL.get("navigator")
+    looks_like_tv(Signals {
+        user_agent: navigator.get("userAgent").to_text(),
+        width: web.js.GLOBAL.get("screen").get("width").number(),
+        touch: navigator.get("maxTouchPoints").number() > 0.0,
+        pointerless: web.js.media("(any-pointer: none)"),
+    })
+}
+
+const LG: str = "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36"
+const SAMSUNG: str = "Mozilla/5.0 (SMART-TV; LINUX; Tizen 8.0) AppleWebKit/537.36 (KHTML, like Gecko) 108.0.5359.1/8.0 TV Safari/537.36"
+const MAC: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+const IPHONE: str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
+
+fn signals(user_agent: str, width: f64, touch: bool, pointerless: bool) -> Signals {
+    Signals { user_agent: user_agent.clone(), width, touch, pointerless }
+}
+
+test "the LG and Samsung TV browsers on a 1920 screen are TVs" {
+    assert looks_like_tv(signals(LG, 1920.0, false, false))
+    assert looks_like_tv(signals(SAMSUNG, 1920.0, false, false))
+}
+
+test "a TV browser that reports a 960 pixel wide screen is a TV" { assert looks_like_tv(signals(LG, 960.0, false, false)) }
+
+test "a big screen with no pointer is a TV whatever its browser calls itself" { assert looks_like_tv(signals(MAC, 1920.0, false, true)) }
+
+test "a desktop browser with a mouse is not a TV, however wide its screen" { assert !looks_like_tv(signals(MAC, 2560.0, false, false)) }
+
+test "a TV name on a touchscreen or a small screen is not enough" {
+    assert !looks_like_tv(signals(LG, 1920.0, true, false))
+    assert !looks_like_tv(signals(LG, 800.0, false, true))
+}
+
+test "a phone is not a TV" { assert !looks_like_tv(signals(IPHONE, 390.0, true, false)) }

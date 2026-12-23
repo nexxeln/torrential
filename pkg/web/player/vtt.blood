@@ -1,0 +1,228 @@
+/// Reads WebVTT, the form every subtitle track arrives in.
+namespace web.vtt
+
+/// A run of cue text in one style.
+@derive(Eq, Show)
+pub struct Span { pub text: str, pub italic: bool, pub bold: bool, pub underline: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Place { Top, Middle, Bottom }
+
+@derive(Eq, Show)
+pub struct Cue {
+    /// Seconds.
+    pub start: f64
+    pub end: f64
+    /// Lines, top to bottom.
+    pub lines: Vec<Vec<Span>>
+    /// Where the cue asks to sit. Most ask for nothing and go to the bottom.
+    pub place: Place
+    /// The words alone, to tell cues apart.
+    pub text: str
+}
+
+fn byte(s: str, i: u64) -> u8 { if i < s.len() { std.text.byte(s, i) } else { 0 } }
+fn digits(s: str, at: u64) -> u64 { std.text.skip_bytes(s, at, { b => web.text.is_digit(b) }) - at }
+fn is_word(b: u8) -> bool { web.text.is_digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' }
+fn number(s: str) -> f64 { core.text.parse_decimal(s) ?? std.f64.NAN }
+
+/// The seconds of `00:01:02.500` or `01:02,500` at `at`, and where it ends.
+fn stamp(s: str, at: u64) -> Option<(f64, u64)> {
+    let first = digits(s, at)
+    let hours = 0.0
+    let from = at
+    if first > 0 && byte(s, at + first) == ':' && digits(s, at + first + 1) == 2 && byte(s, at + first + 3) == ':' {
+        hours = number(s[at..at + first])
+        from = at + first + 1
+    }
+    if digits(s, from) != 2 || byte(s, from + 2) != ':' || digits(s, from + 3) != 2 { return .None }
+    let point = byte(s, from + 5)
+    if point != '.' && point != ',' || digits(s, from + 6) < 3 { return .None }
+    let seconds = number("${s[from + 3..from + 5]}.${s[from + 6..from + 9]}")
+    .Some(((hours * 60.0 + number(s[from..from + 2])) * 60.0 + seconds, from + 9))
+}
+
+/// The start and the end a row such as `00:01.000 --> 00:02.000 line:10%` gives, and the settings after them.
+fn timing(row: str) -> Option<(f64, f64, str)> {
+    let (start, after) = match stamp(row, 0) { .Some(s) => s, .None => return .None }
+    let arrow = web.text.skip(row, after, { c => web.text.is_space(c) })
+    if arrow == after || !std.text.matches_at(row, arrow, "-->") { return .None }
+    let next = web.text.skip(row, arrow + 3, { c => web.text.is_space(c) })
+    if next == arrow + 3 { return .None }
+    let (end, rest) = match stamp(row, next) { .Some(s) => s, .None => return .None }
+    let settings = row[rest..row.len()].clone()
+    if std.text.contains(settings, "\u{2028}") || std.text.contains(settings, "\u{2029}") { return .None }
+    .Some((start, end, settings))
+}
+
+/// The ASS alignment code `{\an8}` gives, of the numeric keypad: 7 8 9 are the top row, 4 5 6 the middle.
+fn keypad(body: str) -> u8 {
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(body, "{\\a", from) ?? body.len()
+        if at >= body.len() { return 0 }
+        let code = if byte(body, at + 3) == 'n' { at + 4 } else { at + 3 }
+        let b = byte(body, code)
+        if b >= '1' && b <= '9' && (std.text.find_from(body, "}", code) ?? body.len()) < body.len() { return b - '0' }
+        from = at + 1
+    }
+}
+
+fn place(settings: str, body: str) -> Place {
+    let keypad = keypad(body)
+    if keypad >= 7 { return .Top }
+    if keypad >= 4 { return .Middle }
+    // WebVTT's `line` is a percentage from the top, or a line number where negative counts from the bottom.
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(settings, "line:", from) ?? settings.len()
+        if at >= settings.len() { return .Bottom }
+        from = at + 5
+        let negative = byte(settings, from) == '-'
+        let start = if negative { from + 1 } else { from }
+        let end = std.text.skip_bytes(settings, std.num.min<u64>(start, settings.len()), { b => web.text.is_digit(b) || b == '.' })
+        if at > 0 && is_word(byte(settings, at - 1)) || end <= start { continue }
+        let size = number(settings[start..end])
+        let value = if negative { 0.0 - size } else { size }
+        if byte(settings, end) == '%' { return if value < 35.0 { .Top } else if value < 65.0 { .Middle } else { .Bottom } }
+        return if value >= 0.0 && value < 6.0 { .Top } else { .Bottom }
+    }
+}
+
+/// How many tags of each style are open.
+struct Open { i: u64, b: u64, u: u64 }
+
+fn opened(count: u64, closing: bool) -> u64 { if !closing { count + 1 } else if count > 0 { count - 1 } else { 0 } }
+
+fn unescaped(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let amp = std.text.find_from(s, "&", at) ?? s.len()
+        std.text.push(mut out, s[at..amp])
+        if amp >= s.len() { break }
+        let end = std.text.skip_bytes(s, amp + 1, { b => is_word(b) })
+        let known: Option<str> = if byte(s, end) != ';' { .None } else {
+            match s[amp + 1..end] {
+                "amp" => .Some("&"),
+                "lt" => .Some("<"),
+                "gt" => .Some(">"),
+                "nbsp" => .Some("\u{a0}"),
+                "lrm" | "rlm" => .Some(""),
+                "quot" => .Some("\""),
+                "apos" => .Some("'"),
+                _ => .None,
+            }
+        }
+        if known is .Some(k) {
+            std.text.push(mut out, k)
+            at = end + 1
+        } else {
+            std.text.push(mut out, "&")
+            at = amp + 1
+        }
+    }
+    out
+}
+
+fn add_run(mut runs: Vec<Span>, text: str, open: Open) {
+    if text.is_empty() { return }
+    let said = unescaped(text)
+    if !said.is_empty() { runs.push(Span { text: said, italic: open.i > 0, bold: open.b > 0, underline: open.u > 0 }) }
+}
+
+/// Splits one line into styled runs. Italic, bold, and underline tags style; every other tag is dropped.
+fn spans(line: str, mut open: Open) -> Vec<Span> {
+    let runs: Vec<Span> = []
+    let at: u64 = 0
+    while at < line.len() {
+        let tag = std.text.find_from(line, "<", at) ?? line.len()
+        let close = std.text.find_from(line, ">", tag) ?? line.len()
+        if close >= line.len() { break }
+        add_run(mut runs, line[at..tag], open)
+        at = close + 1
+        let closing = byte(line, tag + 1) == '/'
+        let name = if closing { tag + 2 } else { tag + 1 }
+        if is_word(byte(line, name + 1)) { continue }
+        match std.text.ascii_lower(byte(line, name)) {
+            'i' => open.i = opened(open.i, closing),
+            'b' => open.b = opened(open.b, closing),
+            'u' => open.u = opened(open.u, closing),
+            _ => {}
+        }
+    }
+    add_run(mut runs, line[at..line.len()], open)
+    runs
+}
+
+/// `body` without ASS override blocks, which leak through converters: `{\an8}` places the cue, `{\i1}` and
+/// the rest are noise here.
+fn cleaned(body: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let block = std.text.find_from(body, "{\\", at) ?? body.len()
+        let end = std.text.find_from(body, "}", block) ?? body.len()
+        if end >= body.len() { break }
+        std.text.push(mut out, body[at..block])
+        at = end + 1
+    }
+    std.text.push(mut out, body[at..body.len()])
+    std.text.replace(out, "\\N", "\n")
+}
+
+fn cue(block: str) -> Option<Cue> {
+    let rows = core.text.split(block, "\n")
+    let at = match rows.find_index({ r => std.text.contains(r, "-->") }) { .Some(i) => i, .None => return .None }
+    let (start, end, settings) = match timing(web.text.trim(rows[at])) { .Some(t) => t, .None => return .None }
+    let body = core.text.join(rows.slice(at + 1, rows.len()), "\n")
+    let open = Open { i: 0, b: 0, u: 0 }
+    let lines: Vec<Vec<Span>> = []
+    let text = ""
+    for row in core.text.split(cleaned(body), "\n") {
+        let runs = spans(web.text.trim(row), mut open)
+        if runs.is_empty() { continue }
+        if !lines.is_empty() { std.text.push(mut text, "\n") }
+        for run in runs { std.text.push(mut text, run.text) }
+        lines.push(move runs)
+    }
+    if lines.is_empty() { return .None }
+    .Some(Cue { start, end, lines, place: place(settings, body), text })
+}
+
+/// Reads WebVTT as it arrives. Blocks end at a blank line, so the last one waits for `finish`.
+pub struct Parser { rest: str = "" }
+
+/// The cues completed by `chunk`.
+pub fn Parser.feed(mut p: Parser, chunk: str) -> Vec<Cue> {
+    std.text.push(mut p.rest, std.text.replace(std.text.replace(chunk, "\r\n", "\n"), "\r", "\n"))
+    let cues: Vec<Cue> = []
+    let at: u64 = 0
+    loop {
+        let end = std.text.find_from(p.rest, "\n\n", at) ?? p.rest.len()
+        if end >= p.rest.len() { break }
+        if cue(p.rest[at..end]) is .Some(c) { cues.push(c) }
+        at = end + 2
+    }
+    if at > 0 { p.rest = p.rest[at..p.rest.len()].clone() }
+    cues
+}
+
+pub fn Parser.finish(mut p: Parser) -> Option<Cue> { cue(std.mem.take(mut p.rest)) }
+
+/// A cue's lines as WebVTT cue text, styles as tags, for a text track the browser draws itself.
+pub fn Cue.markup(c: Cue) -> str {
+    let lines: Vec<str> = []
+    for line in c.lines {
+        let out = ""
+        for span in line {
+            let text = std.text.replace(std.text.replace(std.text.replace(span.text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+            if span.underline { text = "<u>$text</u>" }
+            if span.bold { text = "<b>$text</b>" }
+            if span.italic { text = "<i>$text</i>" }
+            std.text.push(mut out, text)
+        }
+        lines.push(out)
+    }
+    core.text.join(lines, "\n")
+}

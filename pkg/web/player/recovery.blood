@@ -1,0 +1,68 @@
+/// Whether the playing source still serves the playhead. Only title sessions leave `Watching`.
+namespace web.recovery
+
+@derive(Eq, Show)
+pub enum Recovery {
+    Watching,
+    /// Waiting, under 1 s buffered ahead, and no bytes arriving, since `since` (milliseconds).
+    Suspect { since: f64 },
+    /// Asked the engine for the next source, at `at` seconds into the video. The current source keeps playing.
+    Switching { at: f64 },
+    /// No other source plays. Keep waiting on this one, and say so.
+    Exhausted { error: web.api.Error },
+}
+
+/// What the player sees, about once a second.
+@derive(Copy)
+pub struct Sample {
+    /// Milliseconds, from any steady clock.
+    pub now: f64
+    /// The playhead, in seconds.
+    pub time: f64
+    /// The video waits for data to go on.
+    pub waiting: bool
+    /// Seconds buffered ahead of the playhead.
+    pub ahead: f64
+    /// The download receives bytes, or has them all.
+    pub receiving: bool
+    /// The download stopped with an error.
+    pub failed: bool
+}
+
+pub enum Event {
+    Sample(Sample),
+    /// Another source plays, from the playhead.
+    Playing,
+    /// The engine found no other source that plays.
+    Failed(web.api.Error),
+    /// The person chose another source themselves.
+    Chosen,
+    /// The person asks to look for another source again.
+    Retry { now: f64 },
+}
+
+/// A source waiting this long with nothing buffered and no bytes arriving has stalled for good.
+pub const STALLED_MS: f64 = 45000.0
+/// Less than this many seconds ahead of the playhead is nothing to play.
+const STARVED_S: f64 = 1.0
+
+/// The next state.
+pub fn recover(state: Recovery, event: Event) -> Recovery {
+    match event {
+        .Sample(s) => {
+            let starved = s.waiting && s.ahead < STARVED_S && !s.receiving
+            match state {
+                .Watching => if s.failed { .Switching { at: s.time } } else if starved { .Suspect { since: s.now } } else { .Watching },
+                .Suspect { since } => if s.failed || starved && s.now - since >= STALLED_MS { .Switching { at: s.time } }
+                    else if starved { .Suspect { since } } else { .Watching },
+                .Switching { at } => .Switching { at },
+                // Bytes arriving again mean this source came back by itself.
+                .Exhausted { error } => if s.receiving { .Watching } else { .Exhausted { error: error.clone() } },
+            }
+        }
+        .Playing => if state is .Switching { .. } { .Watching } else { state.clone() },
+        .Failed(error) => if state is .Switching { .. } { .Exhausted { error: error.clone() } } else { state.clone() },
+        .Chosen => .Watching,
+        .Retry { now } => if state is .Exhausted { .. } { .Suspect { since: now } } else { state.clone() },
+    }
+}

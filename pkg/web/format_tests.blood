@@ -1,0 +1,79 @@
+/// `crates/core/tests/fixtures/format.json`, which the other screens read too, as a table.
+namespace web.format
+
+test "sizes read as the shared vectors say" {
+    let rows: [(f64, str); 11] = [
+        (0.0f64, "0 B"),
+        (512.0f64, "512 B"),
+        (1023.0f64, "1.0 KiB"),
+        (1024.0f64, "1.0 KiB"),
+        (1536.0f64, "1.5 KiB"),
+        (10240.0f64, "10.0 KiB"),
+        (1048576.0f64, "1.0 MiB"),
+        (104857600.0f64, "100 MiB"),
+        (1072693248.0f64, "1.0 GiB"),
+        (1610612736.0f64, "1.5 GiB"),
+        (5497558138880.0f64, "5.0 TiB"),
+    ]
+    for (count, text) in rows { assert bytes(count) == text }
+}
+
+test "ages read as the shared vectors say" {
+    let rows: [(f64, str); 17] = [
+        (0.0f64, "now"),
+        (30.0f64, "now"),
+        (59.0f64, "now"),
+        (60.0f64, "1m"),
+        (119.0f64, "1m"),
+        (3599.0f64, "59m"),
+        (3600.0f64, "1h"),
+        (7199.0f64, "1h"),
+        (86399.0f64, "23h"),
+        (86400.0f64, "1d"),
+        (172800.0f64, "2d"),
+        (5097600.0f64, "59d"),
+        (5184000.0f64, "60d"),
+        (31449600.0f64, "364d"),
+        (31536000.0f64, "1y"),
+        (63072000.0f64, "2y"),
+        (94608000.0f64, "3y"),
+    ]
+    for (seconds, text) in rows { assert age(0.0, seconds) == text }
+}
+
+test "percents read as the shared vectors say" {
+    let rows: [(f64, f64, str); 5] = [
+        (0.0f64, 1000.0f64, "0%"),
+        (1.0f64, 3.0f64, "33%"),
+        (999.0f64, 1000.0f64, "99%"),
+        (9999.0f64, 10000.0f64, "99%"),
+        (1000.0f64, 1000.0f64, "100%"),
+    ]
+    for (done, size, text) in rows { assert percent(done / size) == text }
+}
+
+test "clocks read as the shared vectors say" {
+    let rows: [(f64, str); 7] = [
+        (0.0f64, "0:00"),
+        (7.0f64, "0:07"),
+        (247.0f64, "4:07"),
+        (3599.0f64, "59:59"),
+        (3600.0f64, "1:00:00"),
+        (3847.0f64, "1:04:07"),
+        (36000.0f64, "10:00:00"),
+    ]
+    for (seconds, text) in rows { assert clock(seconds) == text }
+}
+
+test "a video is finished where the shared vectors say" {
+    let rows: [(f64, f64, bool); 7] = [
+        (0.0f64, 5400.0f64, false),
+        (5000.0f64, 5400.0f64, false),
+        (5250.0f64, 5400.0f64, true),
+        (5380.0f64, 5400.0f64, true),
+        (100.0f64, 110.0f64, true),
+        (80.0f64, 110.0f64, false),
+        (0.0f64, 0.0f64, false),
+    ]
+    for (position, duration, finished) in rows { assert core.is_finished(position, .Some(duration)) == finished }
+}

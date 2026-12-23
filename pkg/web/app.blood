@@ -1,192 +1,403 @@
-/// torrential's web app. The page calls `start` once, and `call` for everything the browser says
-/// after that. Each call changes the app's state and draws the page again.
+/// torrential's web app. The page calls `start` once, and `call` for everything the browser says after
+/// that. Each call changes the app's state and draws the page again.
 namespace web
 
 /// Everything that can happen.
 pub enum Msg {
     /// A request to the engine moved on.
     Net { id: u32, stage: web.net.Stage },
-    /// The engine answered with the download of the video to play.
-    Played,
-    /// The engine said what is in the video's file.
-    MediaRead,
-    /// The video element is on the page.
-    VideoReady,
-    /// The video element said something.
-    VideoSaid,
-    /// Starts the video.
-    Play,
-    Plays,
-    PlayRefused,
-    Retry,
-    Back,
-    Pressed,
+    Idle,
+    /// A link was clicked.
+    Follow { to: str, replace: bool },
+    /// The browser went back or forward.
+    Moved,
+    /// A key was pressed anywhere, after whatever has focus heard it.
+    Key,
+    /// A click anywhere, before what it landed on hears it.
+    Click,
+    /// The screen became as narrow as a phone's, or wider.
+    Resized,
+    /// An element that takes focus is on the page.
+    Focus,
+    /// A list of sources is on the page, and its current or first one takes focus.
+    FocusFirst,
+    /// A source was chosen from a list.
+    Choose { owner: Owner, id: str },
+    Remote(RemoteMsg),
+    Jobs(JobsMsg),
+    /// The engine said whether this browser is on its own machine.
+    OnMac,
+    Notice(NoticeMsg),
+    Picture(PictureMsg),
+    Field(FieldMsg),
+    /// A search's stream said something.
+    Found { owner: Owner },
+    /// What this browser decodes is known.
+    SearchFor { owner: Owner, key: str },
+    Decoded { codec: u64 },
+    Cast(CastMsg),
+    Remotes(RemotesMsg),
+    /// The engine answered about a title.
+    TitleRead { id: str },
+    Home(HomeMsg),
+    Title(TitleMsg),
+    Torrents(TorrentsMsg),
+    Downloads(DownloadsMsg),
+    Devices(DevicesMsg),
 }
 
-/// The steps between opening a video and having something to play.
-pub enum Stage {
-    Starting,
-    Reading { play: web.api.PlayInfo },
-    Ready { play: web.api.PlayInfo, media: web.api.MediaInfo },
-    Failed { error: web.api.Error, name: Option<str> },
-}
+/// A `setTimeout` or `setInterval` under way.
+@derive(Copy)
+pub struct Timer { id: f64, slot: u32 }
 
 pub struct App {
     page: web.dom.Mounted
+    /// The end of the document's body, for a sheet that lies over everything.
+    sheets: web.dom.Mounted
     slots: web.dom.Slots
     net: web.net.Net
-    /// The release or download to watch, and its file.
-    target: str
-    file: Option<u64>
-    stage: Stage
-    video: web.video.Video = web.video.Video {}
-    /// The browser refused to start without a click.
-    needs_click: bool = false
+    tv: bool
+    names: web.js.Val
+    /// The browser is on the machine the engine runs on, by the address it opened.
+    local: bool
+    href: str
+    route: web.route.Route
+    /// Counts pages, whose requests end with them.
+    scope: u32 = 1
+    /// Heard once the page is up to date.
+    later: Vec<Msg> = []
+    /// What happened shows nowhere, so the page is not drawn again.
+    quiet: bool = false
+    remote: Remote = Remote {}
+    jobs: Jobs = Jobs {}
+    on_mac: bool = false
+    mac_asked: bool = false
+    notice: Notice = Notice {}
+    pictures: Pictures = Pictures {}
+    field: Field = Field {}
+    streams: Vec<Stream> = [Stream {}, Stream {}, Stream {}, Stream {}]
+    decoding: Decoding = Decoding {}
+    casts: Casts = Casts {}
+    picker: Picker = Picker {}
+    remotes: Remotes = Remotes {}
+    kept: Kept = Kept {}
+    home: HomePage = HomePage {}
+    title: TitleView = TitleView {}
+    torrents: TorrentsPage = TorrentsPage {}
+    downloads: DownloadsPage = DownloadsPage {}
+    devices: DevicesPage = DevicesPage {}
 }
 
-@derive(std.Json)
-struct PlayAsk {
-    r#ref: str
-    @std.Json(omit_empty: true) file: Option<u64>
+/// Asks the engine something the page needs, which ends with the page.
+pub fn App.ask(mut a: App, path: str, move on: Msg) -> u32 needs { Page } {
+    a.net.send(mut a.slots, web.net.Ask { path: path.clone(), scope: a.scope }, move on)
 }
 
-fn begin(mut a: App) needs { web.js.Js } {
-    a.stage = .Starting
-    a.needs_click = false
-    let ask = std.json.encode(PlayAsk { r#ref: a.target.clone(), file: a.file })
-    let _ = a.net.send(mut a.slots, "/api/play", ask, .Played)
+/// Asks the engine something whose answer counts on any page.
+pub fn App.ask_on(mut a: App, path: str, body: str, move on: Msg) -> u32 needs { Page } {
+    a.net.send(mut a.slots, web.net.Ask { path: path.clone(), body: body.clone() }, move on)
 }
 
-fn update(mut a: App, move msg: Msg, value: web.js.Val, move reply: web.api.Reply) needs { web.js.Js } {
+pub fn App.stop(mut a: App, request: u32) needs { Page } { a.net.stop(mut a.slots, request) }
+
+pub fn App.after(mut a: App, ms: f64, move on: Msg) -> Option<Timer> needs { Page } {
+    let (callback, slot) = a.slots.once(move on)
+    .Some(Timer { id: web.js.GLOBAL.call("setTimeout", [callback, web.js.num(ms)]).number(), slot })
+}
+
+pub fn App.every(mut a: App, ms: f64, move on: Msg) -> Option<Timer> needs { Page } {
+    let (callback, slot) = a.slots.always(move on)
+    .Some(Timer { id: web.js.GLOBAL.call("setInterval", [callback, web.js.num(ms)]).number(), slot })
+}
+
+/// Stops a timer. One that went off already is let be.
+pub fn App.clear(mut a: App, timer: Option<Timer>) needs { Page } {
+    if timer is .Some(t) {
+        a.slots.drop(t.slot)
+        let _ = web.js.GLOBAL.call("clearTimeout", [web.js.num(t.id)])
+    }
+}
+
+pub fn App.then(mut a: App, move on: Msg) { a.later.push(move on) }
+
+pub fn name_tab(name: str) needs { Page } { web.js.document().set("title", web.js.text(name)) }
+
+fn update(mut a: App, move msg: Msg, ev: web.js.Val, move reply: web.api.Reply) needs { Page } {
     match move msg {
         .Net { id, stage } => {
-            if a.net.step(mut a.slots, id, stage, value) is .Some(ended) {
-                let (then, said) = move ended
-                update(mut a, move then, value, move said)
-            }
-        }
-        .Played => match (try reply.read<web.api.PlayInfo>()) {
-            .Ok(play) => {
-                web.js.document().set("title", web.js.text("${web.names.readable(play.name).title} · torrential"))
-                let _ = a.net.send(mut a.slots, "/api/media?id=${play.id}&file=${play.video.index}", "", .MediaRead)
-                a.stage = .Reading { play }
-            }
-            .Err(error) => a.stage = .Failed { error, name: .None },
-        },
-        .MediaRead => {
-            let was = std.mem.replace(mut a.stage, .Starting)
-            if move was is .Reading { play } {
-                a.stage = match (try reply.read<web.api.MediaInfo>()) {
-                    .Ok(media) => .Ready { play, media },
-                    .Err(error) => .Failed { error, name: Option.Some(play.name) },
+            for next in move a.net.step(mut a.slots, id, stage, ev) {
+                let (then, said) = move next
+                // A phone or TV that was removed on the engine's machine goes to the page that pairs it again.
+                if said is .Answer { status, .. } && status == 401 {
+                    let _ = web.js.GLOBAL.get("location").call("assign", [web.js.text("/pair")])
                 }
+                update(mut a, move then, ev, move said)
             }
         }
-        .VideoReady => {
-            a.video.element.release()
-            a.video = web.video.Video { element: value.keep() }
-            if a.stage is .Ready { play, .. } { a.video.element.set("src", web.js.text(play.video.url)) }
-            update(mut a, .Play, value, .Broken)
+        .Idle => {}
+        .Follow { to, replace } => follow(mut a, ev, to, replace),
+        .Moved => arrive(mut a),
+        .Key => key(mut a, ev),
+        .Click => clicked(mut a, ev),
+        .Resized => a.picker_resized(),
+        .Focus => {
+            a.quiet = true
+            let _ = ev.call("focus", [])
         }
-        .Play => {
-            let _ = a.slots.settle(a.video.element.call("play", []), .Plays, .PlayRefused)
+        .FocusFirst => {
+            a.quiet = true
+            focus_still(ev.call("querySelector", [web.js.text("button")]))
         }
-        .Plays => a.needs_click = false,
-        .PlayRefused => a.needs_click = value.get("name").to_text() == "NotAllowedError",
-        .VideoSaid => a.video.heard(value.get("type").to_text()),
-        .Retry => begin(mut a),
-        .Back => {
-            let history = web.js.GLOBAL.get("history")
-            if history.get("state").get("inApp").truthy() {
-                let _ = history.call("back", [])
-            } else {
-                web.js.GLOBAL.get("location").set("href", web.js.text("/"))
-            }
-        }
-        .Pressed => if value.get("key").to_text() == "Escape" && !(a.stage is .Ready { .. }) {
-            let _ = value.call("preventDefault", [])
-            update(mut a, .Back, value, .Broken)
+        .Choose { owner, id } => match owner {
+            .Cast => a.remote_chose(id),
+            _ => {}
         },
+        .Remote(m) => a.remote_heard(m, ev),
+        .Jobs(m) => a.jobs_heard(m, ev),
+        .OnMac => match (try reply.read<web.api.Me>()) { .Ok(me) => a.on_mac = me.asker == "mac", .Err(_) => a.mac_asked = false },
+        .Notice(m) => a.notice_heard(m, reply),
+        .Picture(m) => a.picture_heard(move m, ev),
+        .Field(m) => a.field_heard(m, ev),
+        .Found { owner } => a.stream_heard(owner, reply),
+        .SearchFor { owner, key } => a.stream_open(owner, key),
+        .Decoded { codec } => a.decoded(codec, ev),
+        .Cast(m) => a.cast_heard(move m, ev, reply),
+        .Remotes(m) => a.remotes_heard(move m, ev, reply),
+        .TitleRead { id } => a.title_read(id, reply),
+        .Home(m) => a.home_heard(move m, ev, reply),
+        .Title(m) => a.title_heard(move m, ev, reply),
+        .Torrents(m) => a.torrents_heard(move m, ev),
+        .Downloads(m) => a.downloads_heard(move m, reply),
+        .Devices(m) => a.devices_heard(move m, reply),
     }
 }
 
-fn view(a: App) -> Vec<web.dom.Node> {
-    let heading: Option<web.chrome.Heading> = .None
-    let inner = match a.stage {
-        .Starting => web.chrome.starting(0, .None, web.dom.none()),
-        .Reading { play } => web.chrome.starting(1, .Some(play.name.clone()), web.chrome.readout(play.job)),
-        .Failed { error, name } => {
-            if name is .Some(n) { heading = .Some(web.chrome.release_heading(n)) }
-            web.chrome.problem("This video cannot start", error, .Retry, .Back)
+fn key(mut a: App, ev: web.js.Val) needs { Page } {
+    a.quiet = true
+    match a.route {
+        .Home { .. } => slash(ev),
+        .Torrents { .. } => {
+            slash(ev)
+            a.torrents_key(ev)
         }
-        .Ready { play, .. } => {
-            let v = a.video
-            let starting = !v.started && v.waiting
-            if !starting { heading = .Some(web.chrome.release_heading(play.name)) }
-            let attrs: Vec<web.dom.Attr> = [web.dom.set("playsinline", ""), web.dom.class("absolute inset-0 size-full"), .Ready { message: .VideoReady }]
-            for event in web.video.EVENTS { attrs.push(web.dom.on(event, .VideoSaid)) }
-            let cover = if starting { web.chrome.starting(2, .Some(play.name.clone()), web.chrome.readout(play.job)) } else { web.dom.none() }
-            // Shown while it waits too: iOS buffers nothing until a tap starts the video.
-            let start = if v.paused && a.needs_click {
-                web.dom.el("button", [
-                    web.dom.set("type", "button"),
-                    web.dom.set("aria-label", "Play"),
-                    web.dom.on("click", .Play),
-                    web.dom.class("absolute top-1/2 left-1/2 flex size-20 -translate-1/2 items-center justify-center rounded-full bg-black/55 inset-ring inset-ring-white/20 backdrop-blur-sm hover:bg-black/70"),
-                ], [web.dom.svg(web.icon.play_24(), "size-6 fill-ink")])
-            } else {
-                web.dom.none()
-            }
-            web.dom.div("relative size-full overflow-hidden bg-black select-none", [web.dom.el("video", move attrs, []), cover, start])
+        _ => {}
+    }
+}
+
+fn clicked(mut a: App, ev: web.js.Val) needs { Page } {
+    a.quiet = true
+    a.picker_outside(ev)
+    a.remotes_outside(ev)
+}
+
+/// Follows a link without loading the page. Modified clicks keep their browser meaning.
+fn follow(mut a: App, ev: web.js.Val, to: str, replace: bool) needs { Page } {
+    a.quiet = true
+    if ev.get("defaultPrevented").truthy() || ev.get("button").number() != 0.0 { return }
+    for held in ["metaKey", "ctrlKey", "shiftKey", "altKey"] { if ev.get(held).truthy() { return } }
+    let _ = ev.call("preventDefault", [])
+    navigate(mut a, to, replace)
+}
+
+fn history() -> web.js.Val needs { Page } { web.js.GLOBAL.get("history") }
+
+/// Opens another page. One opened without `replace` knows the page before it is the app's, for `go_back`.
+pub fn navigate(mut a: App, to: str, replace: bool) needs { Page } {
+    if replace {
+        let _ = history().call("replaceState", [history().get("state"), web.js.text(""), web.js.text(to)])
+    } else {
+        let _ = history().call("pushState", [web.js.object([("inApp", web.js.TRUE)]), web.js.text(""), web.js.text(to)])
+    }
+    arrive(mut a)
+}
+
+/// Puts another address on the page that shows, which stays as it is. It is what a reload opens, such as
+/// the source the person switched to.
+pub fn rename(mut a: App, to: str) needs { Page } {
+    let _ = history().call("replaceState", [history().get("state"), web.js.text(""), web.js.text(to)])
+    a.href = web.js.GLOBAL.get("location").get("href").to_text()
+}
+
+/// Returns to the page that led here, or to `fallback` when this page was opened directly.
+pub fn go_back(mut a: App, fallback: str) needs { Page } {
+    if history().get("state").get("inApp").truthy() {
+        let _ = history().call("back", [])
+    } else {
+        navigate(mut a, fallback, true)
+    }
+}
+
+fn here() -> web.route.Route needs { Page } {
+    let location = web.js.GLOBAL.get("location")
+    web.route.parse(location.get("pathname").to_text(), location.get("search").to_text())
+}
+
+/// Shows the page of the address, when it changed.
+fn arrive(mut a: App) needs { Page } {
+    let href = web.js.GLOBAL.get("location").get("href").to_text()
+    if href == a.href { return }
+    a.quiet = false
+    a.href = href
+    let route = here()
+    if route == a.route { return }
+    let stays = route.place() == a.route.place()
+    if stays {
+        a.route = route
+        match a.route {
+            .Home { .. } => a.home_asked(),
+            .Torrents { .. } => a.torrents_asked(),
+            _ => {}
+        }
+        a.remote_arrived()
+        return
+    }
+    a.net.leave(mut a.slots, a.scope)
+    a.scope += 1
+    for owner in [Owner.Torrents, Owner.Title, Owner.Player] { a.stream_drop(owner) }
+    a.field_leave()
+    a.picker_leave()
+    match a.route {
+        .Devices => a.devices_leave(),
+        .Torrents { .. } => a.torrents_leave(),
+        _ => {}
+    }
+    let was_live = a.jobs.link == Link.Live
+    a.jobs_stop()
+    a.route = route
+    mounted(mut a)
+    // 0.8.1 asks once more on a page opened from one whose downloads were live, and leaves that request at once.
+    if was_live && has_header(a) {
+        a.notice_ask()
+        a.notice_rest()
+        if a.route is .Home { .. } && a.home.shelf_shown { a.shelf_ask() }
+    }
+}
+
+fn has_header(a: App) -> bool { !(a.route is .Missing) && !a.route.is_player() }
+
+/// Starts the page of the route, with nothing yet on it.
+fn mounted(mut a: App) needs { Page } {
+    if has_header(a) {
+        a.jobs_follow()
+        a.notice_mounted()
+        if !a.mac_asked {
+            a.mac_asked = true
+            let _ = a.ask_on("/api/me", "", .OnMac)
         }
     }
-    [web.dom.el("main", [web.dom.class("fixed inset-0 bg-black text-soft")], [
-        web.dom.div("relative size-full", [
-            inner,
-            web.dom.div("absolute inset-x-0 top-0 z-10", [web.chrome.top_bar(heading, web.dom.none(), .Back)]),
+    match a.route {
+        .Home { .. } => a.home_mounted(),
+        .Title { .. } => a.title_mounted(),
+        .Torrents { .. } => a.torrents_mounted(),
+        .Downloads => a.downloads_mounted(),
+        .Devices => a.devices_mounted(),
+        _ => {}
+    }
+    a.remote_arrived()
+}
+
+fn view(a: App) -> Vec<web.dom.Node> needs { Page } {
+    let page = match a.route {
+        .Home { query } => home_view(a, query),
+        .Title { id, season, sources } => title_view(a, id, season, sources),
+        .Torrents { query, everything } => torrents_view(a, query, everything),
+        .Downloads => downloads_view(a),
+        .Devices => devices_view(a),
+        _ => box("main", "mx-auto flex min-h-dvh max-w-4xl flex-col items-start justify-center gap-2 px-page", [
+            say("h1", "text-lg font-medium text-ink", "There is no page here"),
+            link("/", "relative hit-area rounded-sm text-sm text-action hover:text-ink", [], [txt("Go to search")]),
         ]),
-    ])]
+    }
+    let bar = remotes_view(a)
+    [page.keyed(a.route.place()), bar.0, bar.1]
+}
+
+/// Puts what depends on the page in step with it before it is drawn.
+fn settle(mut a: App) needs { Page } {
+    match a.route {
+        .Title { .. } => a.title_settle(),
+        .Torrents { .. } => a.torrents_settle(),
+        .Downloads => a.downloads_settle(),
+        _ => {}
+    }
+    a.remotes_settle()
 }
 
 /// Draws the page, and lets the app hear what drawing told until there is no more to tell.
-fn draw(mut a: App) needs { web.js.Js } {
+fn draw(mut a: App) needs { Page } {
     loop {
+        settle(mut a)
         let told: Vec<web.dom.Told> = []
         let tree = view(a)
         a.page.show(mut a.slots, move tree, mut told)
-        if told.is_empty() { break }
-        for t in move told { update(mut a, move t.message, t.element, .Broken) }
+        let sheet = picker_sheet(a)
+        a.sheets.show(mut a.slots, move sheet, mut told)
+        let later = std.mem.take(mut a.later)
+        if told.is_empty() && later.is_empty() { break }
+        a.quiet = false
+        let still = true
+        for t in move told {
+            a.quiet = false
+            update(mut a, move t.message, t.element, .Broken)
+            if !a.quiet { still = false }
+        }
+        for m in move later {
+            a.quiet = false
+            update(mut a, move m, web.js.UNDEFINED, .Broken)
+            if !a.quiet { still = false }
+        }
+        if still && a.later.is_empty() { break }
     }
 }
 
 /// Starts the app on the page. Answers the handle that `call` takes.
 pub fn start() -> u64 needs { web.js.Js } {
-    let root = web.js.document().call("getElementById", [web.js.text("root")])
-    let here = web.js.GLOBAL.get("location")
-    let path = here.get("pathname").to_text()
-    let asked = web.js.GLOBAL.get("URLSearchParams").make([here.get("search")]).call("get", [web.js.text("file")])
-    let target = if path.starts_with("/watch/") { path[7..path.len()].clone() } else { "" }
-    let a = App {
-        page: web.dom.mount(root),
-        slots: web.dom.Slots.new(),
-        net: web.net.Net.new(),
-        target: web.js.GLOBAL.call("decodeURIComponent", [web.js.text(target)]).to_text(),
-        file: if asked.exists() { .Some(asked.number().to_u64()) } else { .None },
-        stage: .Starting,
+    let tv = web.tv.is_tv()
+    let document = web.js.document()
+    let _ = document.get("documentElement").call("toggleAttribute", [web.js.text("data-tv"), web.js.bool(tv)])
+    let options = web.js.object([("type", web.js.text("language"))])
+    let names = web.js.GLOBAL.get("Intl").get("DisplayNames").make([web.js.text("en"), options]).keep()
+    provide { Browser.Live(tv, names) } {
+        let host = web.js.GLOBAL.get("location").get("hostname").to_text()
+        let a = App {
+            page: web.dom.mount(document.call("getElementById", [web.js.text("root")])),
+            sheets: web.dom.mount(document.get("body")),
+            slots: web.dom.Slots.new(),
+            net: web.net.Net.new(),
+            tv,
+            names,
+            local: host == "127.0.0.1" || host == "localhost" || host == "[::1]",
+            href: web.js.GLOBAL.get("location").get("href").to_text(),
+            route: here(),
+        }
+        a.hear("popstate", .Moved, false)
+        a.hear("keydown", .Key, false)
+        a.hear("click", .Click, true)
+        let (resized, _) = a.slots.always(.Resized)
+        let _ = web.js.GLOBAL.call("matchMedia", [web.js.text(NARROW)]).call("addEventListener", [web.js.text("change"), resized])
+        a.remote_start()
+        mounted(mut a)
+        a.casts_poll()
+        draw(mut a)
+        std.hot.box_new(move a)
     }
-    let (pressed, _) = a.slots.always(.Pressed)
-    let _ = web.js.GLOBAL.call("addEventListener", [web.js.text("keydown"), pressed])
-    begin(mut a)
-    draw(mut a)
-    std.hot.box_new(move a)
+}
+
+/// Hears a window's event for as long as the page lives.
+pub fn App.hear(mut a: App, event: str, move on: Msg, capture: bool) needs { Page } {
+    let (callback, _) = a.slots.always(move on)
+    let _ = web.js.GLOBAL.call("addEventListener", [web.js.text(event), callback, web.js.bool(capture)])
 }
 
 /// Hears a call from the browser: the callback's number, and the array of what it was given.
 pub fn call(app: u64, id: u32, args: u32) needs { web.js.Js } {
     std.hot.with_box_mut<App, ()>(app) { mut a =>
         if a.slots.take(id) is .Some(message) {
-            update(mut a, move message, web.js.Val { raw: args }.at(0), .Broken)
-            draw(mut a)
+            provide { Browser.Live(a.tv, a.names) } {
+                a.quiet = false
+                update(mut a, move message, web.js.Val { raw: args }.at(0), .Broken)
+                if !a.quiet || !a.later.is_empty() { draw(mut a) }
+            }
         }
     }
 }

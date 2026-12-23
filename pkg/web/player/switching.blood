@@ -1,0 +1,83 @@
+/// A switch to a source the person chose, from the choice until it is over.
+namespace web.switching
+
+@derive(Eq, Show)
+pub enum Switching {
+    Idle,
+    /// Finding `to` and its video at the playhead, while the source before plays on.
+    Finding { to: core.Release },
+    /// `to` is on screen since `at` seconds into the video, and has yet to play. It has waited for data since
+    /// `stuck` (milliseconds).
+    Starting { to: core.Release, at: f64, stuck: Option<f64> },
+    /// `to` did not play, or the person takes the switch back, so the source before goes back on.
+    Returning { to: core.Release, error: Option<web.api.Error> },
+    Switched { to: core.Release, from: core.Release },
+    /// `to` did not play. The source before does.
+    Failed { to: core.Release, error: web.api.Error },
+}
+
+/// What the player sees, about once a second. `still` is a paused video that shows a frame.
+@derive(Copy)
+pub struct Sample { pub now: f64, pub time: f64, pub waiting: bool, pub still: bool }
+
+pub enum Event {
+    Choose { to: core.Release },
+    /// `to` takes over the picture, at `at` seconds.
+    Swapped { at: f64 },
+    Sample { seen: Sample, from: core.Release },
+    /// `to` was not found, or did not send its video.
+    Failed(web.api.Error),
+    /// The source on screen cannot go on.
+    Stuck(web.api.Error),
+    /// The person keeps the source before.
+    Cancel,
+    /// The source before is back on screen.
+    Returned,
+    /// The notice of how it went has been up long enough.
+    Seen,
+}
+
+/// A source that plays this many seconds stays. One the browser cannot decode may show its first frame.
+const PROVEN_S: f64 = 2.0
+/// A source that waits this long for data before it has played gives way to the one before.
+pub const UNSTARTED_MS: f64 = 30000.0
+
+/// A switch is under way, so the player's own recovery stands by.
+pub fn Switching.under_way(s: Switching) -> bool { s is .Finding { .. } | .Starting { .. } | .Returning { .. } }
+
+fn apart(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
+
+/// The next state.
+pub fn change(state: Switching, event: Event) -> Switching {
+    match event {
+        .Choose { to } => if state is .Starting { .. } | .Returning { .. } { state.clone() } else { .Finding { to: to.clone() } },
+        .Swapped { at } => if state is .Finding { to } { .Starting { to: to.clone(), at, stuck: .None } } else { state.clone() },
+        .Sample { seen, from } => match state {
+            .Starting { to, at, stuck } => {
+                if !seen.waiting {
+                    if seen.still || apart(seen.time, at) >= PROVEN_S { return .Switched { to: to.clone(), from: from.clone() } }
+                    return .Starting { to: to.clone(), at, stuck: .None }
+                }
+                match stuck {
+                    .None => .Starting { to: to.clone(), at, stuck: .Some(seen.now) },
+                    .Some(since) => if seen.now - since >= UNSTARTED_MS {
+                        .Returning { to: to.clone(), error: .Some(web.api.Error { code: web.api.STREAM_FAILED, message: "It sent no video." }) }
+                    } else { state.clone() },
+                }
+            }
+            _ => state.clone(),
+        },
+        .Failed(error) => if state is .Finding { to } { .Failed { to: to.clone(), error: error.clone() } } else { state.clone() },
+        .Stuck(error) => if state is .Starting { to, .. } { .Returning { to: to.clone(), error: .Some(error.clone()) } } else { state.clone() },
+        .Cancel => match state {
+            .Finding { .. } => .Idle,
+            .Starting { to, .. } => .Returning { to: to.clone(), error: .None },
+            _ => state.clone(),
+        },
+        .Returned => match state {
+            .Returning { to, error } => match error { .Some(e) => .Failed { to: to.clone(), error: e.clone() }, .None => .Idle },
+            _ => state.clone(),
+        },
+        .Seen => if state is .Switched { .. } | .Failed { .. } { .Idle } else { state.clone() },
+    }
+}

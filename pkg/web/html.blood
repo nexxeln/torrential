@@ -1,0 +1,60 @@
+/// Short names for the nodes and attributes the pages are written with.
+namespace web
+
+pub fn el(tag: str, classes: str, move attrs: Vec<web.dom.Attr>, move kids: Vec<web.dom.Node>) -> web.dom.Node {
+    if !classes.is_empty() { attrs.push(set("class", classes)) }
+    web.dom.Node { tag: tag.clone(), attrs, kids }
+}
+
+pub fn box(tag: str, classes: str, move kids: Vec<web.dom.Node>) -> web.dom.Node { el(tag, classes, [], move kids) }
+pub fn div(classes: str, move kids: Vec<web.dom.Node>) -> web.dom.Node { box("div", classes, move kids) }
+/// An element that holds words alone.
+pub fn say(tag: str, classes: str, move words: str) -> web.dom.Node { box(tag, classes, [txt(move words)]) }
+pub fn txt(move words: str) -> web.dom.Node { web.dom.Node { tag: "", text: words } }
+
+/// A place that shows nothing. The nodes after it keep theirs.
+pub fn none() -> web.dom.Node { web.dom.Node { tag: web.dom.NOTHING } }
+
+pub fn web.dom.Node.keyed(move n: web.dom.Node, key: str) -> web.dom.Node {
+    n.key = key.clone()
+    move n
+}
+
+pub fn web.dom.Node.with(move n: web.dom.Node, move a: web.dom.Attr) -> web.dom.Node {
+    n.attrs.push(move a)
+    move n
+}
+
+pub fn set(name: str, value: str) -> web.dom.Attr { .Set { name: name.clone(), value: value.clone() } }
+/// The attribute when `there`, and nothing otherwise.
+pub fn set_if(there: bool, name: str, value: str) -> web.dom.Attr { if there { set(name, value) } else { .No } }
+pub fn style(name: str, value: str) -> web.dom.Attr { .Style { name: name.clone(), value: value.clone() } }
+pub fn on(event: str, move message: Msg) -> web.dom.Attr { .On { event: event.clone(), message } }
+pub fn word(b: bool) -> str { if b { "true" } else { "false" } }
+
+/// An icon that says what it is to a screen reader.
+pub fn svg_named(icon: web.icon.Icon, classes: str, label: str) -> web.dom.Node { drawn(icon, classes, [set("aria-label", label)]) }
+
+pub fn svg(icon: web.icon.Icon, classes: str) -> web.dom.Node { drawn(icon, classes, []) }
+
+fn drawn(icon: web.icon.Icon, classes: str, move attrs: Vec<web.dom.Attr>) -> web.dom.Node {
+    let paths: Vec<web.dom.Node> = []
+    for p in icon.paths {
+        paths.push(if icon.outline {
+            el("path", "", [set("stroke-linecap", "round"), set("stroke-linejoin", "round"), set("d", p.d)], [])
+        } else {
+            el("path", "", [set_if(p.even_odd, "fill-rule", "evenodd"), set("d", p.d), set_if(p.even_odd, "clip-rule", "evenodd")], [])
+        })
+    }
+    let fill = if icon.outline { "none" } else { "currentColor" }
+    attrs.append_move([
+        set("xmlns", "http://www.w3.org/2000/svg"),
+        set("viewBox", icon.box),
+        set("fill", fill),
+        set_if(icon.outline, "stroke-width", "1.5"),
+        set_if(icon.outline, "stroke", "currentColor"),
+        set("aria-hidden", "true"),
+        set("data-slot", "icon"),
+    ])
+    el("svg", classes, move attrs, move paths)
+}

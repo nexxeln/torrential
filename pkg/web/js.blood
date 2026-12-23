@@ -95,3 +95,12 @@ pub fn object(members: [(str, Val)]) -> Val needs { Js } {
     for m in members { made.set(m.0, m.1) }
     made
 }
+
+/// Whether a media query holds now.
+pub fn media(query: str) -> bool needs { Js } { GLOBAL.call("matchMedia", [text(query)]).get("matches").truthy() }
+
+/// The first element on the page that `selector` names, or null.
+pub fn find(selector: str) -> Val needs { Js } { document().call("querySelector", [text(selector)]) }
+
+/// Whether this element is `selector`, or is inside one.
+pub fn Val.within(v: Val, selector: str) -> bool needs { Js } { v.call("closest", [text(selector)]).exists() }
