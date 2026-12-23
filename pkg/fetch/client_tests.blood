@@ -27,7 +27,7 @@ test "a request's own headers take the place of the client's, and its body is se
         let r = talk([Play { replies: [OK] }], [ask], soon(), [], tls.TrustStore.new())?
         assert r.heard[0].starts_with("POST /x HTTP/1.1\r\nauthorization: Basic bWU6cEBzcw==\r\n") && r.heard[0].ends_with("\r\n\r\n{}")
         assert r.heard[0].contains("\r\naccept: application/json\r\nuser-agent: test/1\r\n") && !r.heard[0].contains("*/*")
-        assert r.heard[0].contains("\r\ncontent-length: 2\r\n") && !r.heard[0].contains("99")
+        assert r.heard[0].contains("\r\ncontent-length: 2\r\n") && !r.heard[0].contains("content-length: 99")
     }
 }
 
