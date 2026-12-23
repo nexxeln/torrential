@@ -1,8 +1,13 @@
 /// Search sources, the title catalogue, online subtitles, and how releases rank. The network is the service
-/// `search.Web`, so nothing here opens a connection.
+/// `search.Web`, whose layer `Web.Live` is the only code here that opens a connection.
 Package {
     name: "search"
-    caps: [.Clock, .Fs, .Scheduler]
-    test_caps: [.Clock, .Fs, .Scheduler]
-    deps: [Dep { name: "core" }]
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "fetch", caps: [.Clock, .Env, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "brotli", source: .Blood }
+    ]
 }
