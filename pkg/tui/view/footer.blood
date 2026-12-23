@@ -1,0 +1,146 @@
+/// The keys: the footer's few, and the help screen's all.
+namespace tui.view
+
+fn help_sections() -> Vec<(str, Vec<(str, str)>)> {
+    [
+        ("move", [("j k", "up, down"), ("g G", "first, last"), ("pgup pgdn", "page"), ("d r", "downloads, results")]),
+        ("typing", [("/", "search"), ("enter", "search again"), ("ctrl+u", "clear"), ("tab", "into the list")]),
+        ("results", [("enter", "files"), ("D", "download"), ("P", "play"), ("s", "sort"), ("h l", "close, open")]),
+        ("files", [("space", "pick"), ("a", "all or none"), ("h l", "fold folders"), ("enter", "download")]),
+        ("download", [
+            ("enter", "files"), ("space", "pause, resume"), ("P", "play"), ("v", "verify"), ("x", "remove"), ("o", "open"),
+            ("y", "copy path"),
+        ]),
+        ("always", [("? f1", "keys"), ("esc", "back"), ("t", "films and shows"), ("S", "ranking"), ("q", "quit"), ("ctrl+c", "quit")]),
+    ]
+}
+
+const NOTES: [str; 4] = [
+    "Typing filters the results already loaded.",
+    "Downloads keep running after you quit.",
+    "Downloads stop at 100% and never seed.",
+    "Removing a download keeps its files.",
+]
+
+fn help(mut buf: tui.draw.Buffer, screen: tui.layout.Screen, sections: Vec<(str, Vec<(str, str)>)>, notes: [str]) {
+    let at = screen.at
+    let bottom = screen.list.bottom()
+    let pencil = fg(tui.theme.PENCIL)
+    rule(mut buf, at, screen.list.y, bottom)
+    let room = screen.right - at.content
+    let start = if at.narrow() { at.detail } else { at.content }
+    let y = screen.list.y
+    for section in sections {
+        if at.narrow() {
+            if y >= bottom { return }
+            put(mut buf, at.content, y, room, section.0, pencil)
+            y += 1
+        }
+        if y >= bottom { return }
+        margin(mut buf, at, y, section.0, pencil)
+        let x = start
+        for pair in section.1 {
+            let w = (tui.format.width(pair.0) + 1 + tui.format.width(pair.1)).to_u16()
+            if x > start && x + w > at.content + room {
+                y += 1
+                x = start
+            }
+            x += put(mut buf, x, y, room, pair.0, fg(tui.theme.INK))
+            x += put(mut buf, x, y, room, " ${pair.1}", pencil) + 3
+        }
+        y += 1
+    }
+    for note in notes {
+        y += 1
+        if y >= bottom { return }
+        put(mut buf, at.content, y, room, note, pencil)
+    }
+}
+
+@overflow(wrap)
+fn hints_width(pairs: Vec<(str, str)>) -> u16 {
+    let cells: u64 = pairs.len().saturating_sub(1) * 3
+    for p in pairs { cells += tui.format.width(p.0) + 1 + tui.format.width(p.1) }
+    cells.to_u16()
+}
+
+/// The room to leave for `pairs` beside a note.
+fn reserve(pairs: Vec<(str, str)>) -> u16 { if pairs.is_empty() { 0 } else { hints_width(pairs) + 4 } }
+
+/// Writes the keys that fit in `room`, and those in `kept` in any case.
+fn hints(mut buf: tui.draw.Buffer, right: u16, y: u16, room: u16, move pairs: Vec<(str, str)>, kept: Vec<(str, str)>) {
+    while hints_width(pairs) > room {
+        let last: Option<u64> = .None
+        for i in 0..pairs.len() { if !kept.contains(pairs[i]) { last = .Some(i) } }
+        let .Some(last) = last else { break }
+        pairs = [pairs[i].clone() for i in 0..pairs.len() if i != last]
+    }
+    let x = tui.layout.less(right, hints_width(pairs))
+    for i in 0..pairs.len() {
+        if i > 0 { x += 3 }
+        x += put(mut buf, x, y, tui.layout.less(right, x), pairs[i].0, fg(tui.theme.TEXT))
+        x += put(mut buf, x, y, tui.layout.less(right, x), " ${pairs[i].1}", fg(tui.theme.PENCIL))
+    }
+}
+
+@overflow(wrap)
+fn footer(mut buf: tui.draw.Buffer, s: tui.State, screen: tui.layout.Screen) {
+    let y = screen.footer
+    let pairs = match s.page { .Titles => tui.titles.hints(s, screen), .Downloads => download_hints(s, screen) }
+    let room = screen.right - screen.at.content
+    // A toast may cover any key but the first.
+    let essential = [p.clone() for p in pairs if s.toast.is_none() && (p.0 == "esc" || p.0 == "?" || p.0 == "f1")]
+    let kept = [pairs[i].clone() for i in 0..pairs.len() if i == 0 || essential.contains(pairs[i])]
+    let reserved = reserve(kept)
+    let must = reserve(essential)
+    let text = ""
+    let color = tui.theme.PENCIL
+    if s.toast is .Some(toast) {
+        text = toast.text.clone()
+        color = match toast.tone { .Info => tui.theme.TEXT, .Success => tui.theme.ACTION, .Warning | .Error => tui.theme.ERROR }
+    } else if s.titles.play is .Some(.Starting { step, .. }) {
+        text = "$step${s.spinner()}"
+    } else if s.upgrade is .Some(.Available(latest)) {
+        let typing = match s.page { .Titles => s.titles.typing, .Downloads => s.focus == .Query }
+        let texts: Vec<str> = if typing { ["torrential $latest available", "$latest available"] }
+            else { ["torrential $latest available · U update", "$latest available · U update", "U update to $latest"] }
+        let shortest = texts[texts.len() - 1].clone()
+        let fits = tui.format.first_fit(texts, tui.layout.less(room, reserved).to_u64())
+        reserved = must
+        if fits is .Some(fit) { text = fit.clone() } else if tui.format.width(shortest).to_u16() + must <= room { text = shortest }
+    } else if s.upgrade is .Some(.Installing(latest)) {
+        text = "Updating to $latest${s.spinner()}"
+    }
+    let noted = !text.is_empty() || s.toast.is_some()
+    if noted {
+        let used = put(mut buf, screen.at.content, y, tui.layout.less(room, reserved), text, fg(color))
+        room = tui.layout.less(room, used + 4)
+    }
+    if !pairs.is_empty() { hints(mut buf, screen.right, y, room, pairs, kept) }
+}
+
+/// The keys the footer offers on the downloads page, most useful first.
+fn download_hints(s: tui.State, screen: tui.layout.Screen) -> Vec<(str, str)> {
+    let pause = "pause"
+    let downloaded = false
+    match s.cursor {
+        .Some(.Download(id)) => if s.job(id) is .Some(i) { if s.downloads[i].status is .Paused | .Error { .. } { pause = "resume" } },
+        .Some(.Result(.Torrent(id))) => downloaded = s.job(id).is_some(),
+        _ => {}
+    }
+    if s.confirm.is_some() { return [] }
+    if s.ranking.is_some() { return [("enter", "save"), ("esc", "close"), (if screen.narrow() { "h l" } else { "← →" }, "choose")] }
+    if s.help { return [("esc", "close")] }
+    match s.focus {
+        .Query => if s.items().is_empty() { [("enter", "search"), ("f1", "keys")] }
+            else { [("enter", "search"), (if screen.narrow() { "tab" } else { "↓" }, "list"), ("f1", "keys")] },
+        .Files => if s.cursor is .Some(.Download(_)) { [("space", pause), ("esc", "back"), ("o", "open"), ("?", "keys")] }
+            else { [("space", "pick"), ("enter", "download"), ("a", "all"), ("esc", "back"), ("?", "keys")] },
+        .List => match s.cursor {
+            .Some(.Download(_)) => [("space", pause), ("P", "play"), ("x", "remove"), ("o", "open"), ("?", "keys")],
+            .Some(.Result(_)) => if downloaded { [("d", "downloads"), ("s", "sort"), ("?", "keys")] }
+                else { [("enter", "files"), ("D", "download"), ("P", "play"), ("s", "sort"), ("?", "keys")] },
+            .None => [("/", "search"), ("?", "keys")],
+        },
+    }
+}

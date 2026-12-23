@@ -1,0 +1,370 @@
+/// How the films and shows draw: one list of rows under the search line, scrolled to keep the cursor in view.
+namespace tui.titles
+
+/// The most rows a synopsis takes. The last one ends in an ellipsis when there is more.
+const SYNOPSIS_ROWS: u64 = 3
+
+/// One row of the list, ready to draw.
+@derive(Eq, Show)
+pub struct Line {
+    /// The word in the margin, on the first row of a group.
+    pub word: Option<(str, tui.draw.Color)> = .None
+    /// What the row plays or opens, when the cursor can rest on it.
+    pub pick: Option<Pick> = .None
+    pub left: Vec<(str, tui.draw.Style)> = []
+    pub right: Vec<(str, tui.draw.Style)> = []
+}
+
+fn Line.is_blank(l: Line) -> bool { l.word.is_none() && l.pick.is_none() && l.left.is_empty() && l.right.is_empty() }
+
+/// Rows as they are added. A group's word goes in the margin of its first row, or on a row of its own on a
+/// screen too narrow for a margin.
+struct Sheet { narrow: bool, word: Option<(str, tui.draw.Color)> = .None, lines: Vec<Line> = [] }
+
+fn Sheet.word(mut sheet: Sheet, word: str, color: tui.draw.Color) {
+    if sheet.narrow {
+        sheet.lines.push(Line { left: [(word.clone(), tui.view.fg(color))] })
+    } else {
+        sheet.word = .Some((word.clone(), color))
+    }
+}
+
+fn Sheet.row(mut sheet: Sheet, move pick: Option<Pick>, move left: Vec<(str, tui.draw.Style)>, right: str) {
+    let word = sheet.word.take()
+    let right: Vec<(str, tui.draw.Style)> = if right.is_empty() { [] } else { [(right.clone(), tui.view.fg(tui.theme.PENCIL))] }
+    sheet.lines.push(Line { word: move word, pick: move pick, left: move left, right: move right })
+}
+
+fn Sheet.text(mut sheet: Sheet, text: str, color: tui.draw.Color) { sheet.row(.None, [(text.clone(), tui.view.fg(color))], "") }
+
+fn Sheet.gap(mut sheet: Sheet) {
+    let n = sheet.lines.len()
+    if n > 0 && !sheet.lines[n - 1].is_blank() { sheet.lines.push(Line {}) }
+}
+
+/// A sentence that stands in for a list: what happened, and what to do about it.
+fn Sheet.note(mut sheet: Sheet, word: str, alarm: bool, first: str, second: str) {
+    sheet.word(word, if alarm { tui.theme.ERROR } else { tui.theme.PENCIL })
+    sheet.text(first, if alarm { tui.theme.ERROR } else { tui.theme.TEXT })
+    sheet.text(second, tui.theme.PENCIL)
+}
+
+/// Every row of the titles screen that shows, top to bottom.
+pub fn lines(s: tui.State, screen: tui.layout.Screen) -> Vec<Line> {
+    let sheet = Sheet { narrow: screen.narrow() }
+    let room = (screen.right - screen.at.content).to_u64()
+    if s.titles.play is .Some(.Failed { error, .. }) {
+        failed_lines(mut sheet, error, room)
+    } else if s.titles.open is .Some(open) {
+        title_lines(mut sheet, s, open, room)
+    } else if s.titles.found is .Some(found) {
+        found_lines(mut sheet, found)
+    } else {
+        home_lines(mut sheet, s)
+    }
+    sheet.lines
+}
+
+/// Why the last play did not play: what failed, each source it moved past, and what to do, such as the address
+/// to open in a player when none is installed.
+fn failed_lines(mut sheet: Sheet, error: core.Error, room: u64) {
+    sheet.word("play", tui.theme.ERROR)
+    for row in wrap("Playback failed: ${error.message}", room, std.u64.MAX) { sheet.text(row, tui.theme.ERROR) }
+    if error.details is .Some(details) {
+        if details.tried is .Some(tried) {
+            for t in tried { for row in wrap("Skipped ${short(t.release)}: ${t.reason.text()}", room, std.u64.MAX) { sheet.text(row, tui.theme.PENCIL) } }
+        }
+    }
+    if error.hint is .Some(hint) { for row in wrap(hint, room, std.u64.MAX) { sheet.text(row, tui.theme.PENCIL) } }
+}
+
+/// A release's ID as the lists show it: its first hex digits, after the `u` of a locator.
+fn short(release: core.ReleaseId) -> str {
+    let id = release.text()
+    id[0..core.SHORT_ID + (if id.starts_with("u") { 1 } else { 0 })].clone()
+}
+
+fn home_lines(mut sheet: Sheet, s: tui.State) {
+    let .Ready(home) = s.titles.home else {
+        if s.engine is .Unreachable(error) {
+            let why = match error.hint { .Some(hint) => hint.clone(), .None => "Films and shows are unavailable until the engine is running." }
+            sheet.note("engine", true, "Cannot reach the engine.", why)
+        } else if s.titles.home is .Failed(error) {
+            sheet.note("titles", true, error.message, match error.hint { .Some(hint) => hint.clone(), .None => "" })
+        }
+        return
+    }
+    if home.going_on.is_empty() && home.saved.is_empty() {
+        sheet.text("Search for a film or a show to watch.", tui.theme.TEXT)
+        sheet.text("It plays in your player while it downloads.", tui.theme.PENCIL)
+        return
+    }
+    if !home.going_on.is_empty() { sheet.word("continue", tui.theme.PENCIL) }
+    for item in home.going_on {
+        let left: Vec<(str, tui.draw.Style)> = match item.episode {
+            .Some(e) => {
+                let name = match e.name { .Some(name) => " · $name", .None => "" }
+                [(item.title.name.clone(), tui.view.fg(tui.theme.TEXT)), ("  ${e.episode.text()}$name", tui.view.fg(tui.theme.PENCIL))]
+            }
+            .None => [(core.title_name(item.title, .None), tui.view.fg(tui.theme.TEXT))],
+        }
+        let right = if item.episode.is_some() { "next episode" } else { "not started" }
+        if item.resume_at is .Some(at) { if item.duration is .Some(duration) { if duration > 0.0 { right = time_left(at, duration) } } }
+        sheet.row(.Some(.Continue(item.video.clone())), left, right)
+    }
+    sheet.gap()
+    if !home.saved.is_empty() { sheet.word("saved", tui.theme.PENCIL) }
+    for card in home.saved { card_row(mut sheet, .Saved(card.id.clone()), card) }
+}
+
+fn found_lines(mut sheet: Sheet, found: Found) {
+    match found.titles {
+        .Loading => {}
+        .Failed(error) => sheet.note("titles", true, error.message, match error.hint { .Some(hint) => hint.clone(), .None => "Press enter to search again." }),
+        .Ready(cards) => {
+            if cards.is_empty() {
+                sheet.note("titles", false, "No films or shows named \"${found.words}\".", "Try fewer or different words.")
+                return
+            }
+            sheet.word("titles", tui.theme.PENCIL)
+            for card in cards { card_row(mut sheet, .Found(card.id.clone()), card) }
+        }
+    }
+}
+
+/// A film with its year, or a series with its first year and that it is one.
+fn card_row(mut sheet: Sheet, move pick: Pick, card: core.TitleCard) {
+    let facts: Vec<str> = []
+    if card.year is .Some(year) { facts.push("$year") }
+    if card.kind == .Series { facts.push("series") }
+    sheet.row(.Some(move pick), [(card.name.clone(), tui.view.fg(tui.theme.TEXT))], "")
+    let last = sheet.lines.len() - 1
+    sheet.lines[last].right = [(core.text.join(facts, " · "), tui.view.fg(tui.theme.PENCIL))]
+}
+
+fn title_lines(mut sheet: Sheet, s: tui.State, open: Opened, room: u64) {
+    sheet.word(open.card.kind.word(), tui.theme.PENCIL)
+    sheet.row(.None, [(open.card.name.clone(), tui.view.bold(tui.theme.INK))], "")
+    let .Ready(page) = open.page else {
+        if open.page is .Failed(error) {
+            sheet.text(error.message, tui.theme.ERROR)
+            sheet.text(match error.hint { .Some(hint) => hint.clone(), .None => "" }, tui.theme.PENCIL)
+        } else {
+            sheet.text("looking up the title${s.spinner()}", tui.theme.PENCIL)
+        }
+        return
+    }
+    sheet.text(tui.view.fitted(about(page), room.to_u16()), tui.theme.PENCIL)
+    if page.details.synopsis is .Some(synopsis) { for row in wrap(synopsis, room, SYNOPSIS_ROWS) { sheet.text(row, tui.theme.TEXT) } }
+    sheet.gap()
+    let listed = episodes(page)
+    play_row(mut sheet, page, listed, s.clock)
+    let season: Option<u32> = .None
+    for info in listed {
+        let e = info.episode
+        if season != Option.Some(e.season) {
+            season = .Some(e.season)
+            sheet.gap()
+            sheet.word(if e.season == 0 { "specials" } else { "season ${e.season}" }, tui.theme.PENCIL)
+        }
+        let video = core.VideoRef { title: page.details.card.id.clone(), episode: .Some(e) }
+        let facts: Vec<str> = []
+        let watched = page.watched.find_index({ w => w.video == video })
+        if info.aired is .Some(aired) {
+            if aired > s.clock {
+                facts.push("airs in ${tui.format.age(s.clock, aired)}")
+            } else if watched is .Some(i) {
+                let w: view core.Watched = page.watched[i]
+                if w.finished() {
+                    facts.push("watched")
+                } else if w.position > 0.0 {
+                    if w.duration is .Some(duration) { if duration > 0.0 { facts.push(time_left(w.position, duration)) } }
+                }
+            }
+        } else {
+            facts.push("not announced")
+        }
+        if page.next is .Some(next) { if next.video == video { facts.push("up next") } }
+        let number = "${if e.episode < 10 { " " } else { "" }}${e.episode}  "
+        let name = match info.name { .Some(name) => name.clone(), .None => "Episode ${e.episode}" }
+        let ink = if info.aired_by(s.clock) { tui.theme.TEXT } else { tui.theme.PENCIL }
+        sheet.row(.Some(.Episode(e)), [(number, tui.view.fg(tui.theme.PENCIL)), (name, tui.view.fg(ink))], "")
+        let last = sheet.lines.len() - 1
+        sheet.lines[last].right = [(core.text.join(facts, " · "), tui.view.fg(tui.theme.PENCIL))]
+    }
+}
+
+/// What a title is, in a few words: its year, how many seasons, how long, its genres, its rating.
+fn about(page: core.TitlePage) -> Vec<str> {
+    let d: view core.TitleDetails = page.details
+    let out: Vec<str> = []
+    if d.card.year is .Some(year) { out.push("$year") }
+    let seasons: u64 = 0
+    for season in d.seasons { if season.number > 0 { seasons += 1 } }
+    if d.card.kind == .Series && seasons > 0 { out.push(core.units.count(seasons, "season")) }
+    if d.runtime_min is .Some(minutes) { out.push("$minutes min") }
+    if !d.genres.is_empty() { out.push(core.text.join(d.genres, ", ")) }
+    // 0.8.1 keeps ratings in 32 bits, and rounds what those hold.
+    if d.card.rating is .Some(rating) { out.push("rated ${std.text.fmt_f64_fixed_ties_even(rating.to_f32().to_f64(), 1)}") }
+    out
+}
+
+/// The Play row: what plays, and how much of it is left when it resumes.
+fn play_row(mut sheet: Sheet, page: core.TitlePage, listed: Vec<core.EpisodeInfo>, now: i64) {
+    let text = tui.view.fg(tui.theme.TEXT)
+    let target: Option<core.Next> = if page.next.is_some() { page.next.clone() } else { restart(page, listed, now) }
+    let .Some(next) = target else {
+        sheet.row(.Some(.Next), [("Play", text)], "")
+        return
+    }
+    let resuming: Option<f64> = .None
+    if next.resume_at is .Some(at) { if at > 0.0 { resuming = .Some(at) } }
+    let verb = if resuming.is_some() { "Resume" } else { "Play" }
+    let left: Vec<(str, tui.draw.Style)> = []
+    match next.video.episode {
+        .None => left.push((verb, text)),
+        .Some(e) => {
+            left.push(("$verb ${e.text()}", text))
+            if listed.find_index({ info => info.episode == e }) is .Some(i) {
+                if listed[i].name is .Some(name) { left.push(("  $name", tui.view.fg(tui.theme.PENCIL))) }
+            }
+        }
+    }
+    let duration: Option<f64> = .None
+    if page.watched.find_index({ w => w.video == next.video }) is .Some(i) { duration = page.watched[i].duration }
+    if duration.is_none() { if page.details.runtime_min is .Some(minutes) { duration = .Some(minutes.to_f64() * 60.0) } }
+    let right = ""
+    if resuming is .Some(at) { if duration is .Some(duration) { right = time_left(at, duration) } }
+    sheet.row(.Some(.Next), left, right)
+}
+
+/// What Play starts once a film is finished or a series is caught up: the film again, or the first aired
+/// episode.
+fn restart(page: core.TitlePage, listed: Vec<core.EpisodeInfo>, now: i64) -> Option<core.Next> {
+    let title = page.details.card.id.clone()
+    if page.details.card.kind == .Film { return .Some(core.Next { video: core.VideoRef { title, episode: .None }, resume_at: .None }) }
+    for info in listed {
+        if info.episode.season > 0 && info.aired_by(now) {
+            return .Some(core.Next { video: core.VideoRef { title, episode: .Some(info.episode) }, resume_at: .None })
+        }
+    }
+    .None
+}
+
+fn time_left(position: f64, duration: f64) -> str { "${core.units.duration(whole_seconds(duration - position))} left" }
+
+/// `text` in rows at most `room` cells wide, broken between words. A word wider than a row, such as an address,
+/// is broken inside, so all of it shows. Past `most` rows, the last row holds the rest, for `put` to end in an
+/// ellipsis.
+fn wrap(text: str, room: u64, most: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for word in std.text.split_whitespace(text) {
+        let wide = tui.format.width(word)
+        let n = rows.len()
+        let last = if n > 0 { tui.format.width(rows[n - 1]) } else { 0 }
+        if n > 0 && (n == most || last + 1 + wide <= room) {
+            rows[n - 1].push(" ")
+            rows[n - 1].push(word)
+            continue
+        }
+        if wide <= room {
+            rows.push(word.clone())
+            continue
+        }
+        if n > 0 && last + 2 <= room { rows[n - 1].push(" ") } else { rows.push("") }
+        for c in word.chars() {
+            if rows.len() < most && tui.format.width(rows[rows.len() - 1]) + tui.format.char_width(c) > room { rows.push("") }
+            let at = rows.len() - 1
+            std.text.push_scalar(mut rows[at], c)
+        }
+    }
+    rows
+}
+
+pub fn search(mut buf: tui.draw.Buffer, s: tui.State, screen: tui.layout.Screen) -> Option<tui.draw.Position> {
+    let typing = s.titles.typing && !s.help
+    let hint = if typing { "type a film or a show, then press enter" } else { "press / to search" }
+    tui.view.search_box(mut buf, screen, s.titles.query, typing, hint, search_status(s, false), search_status(s, true))
+}
+
+fn search_status(s: tui.State, short: bool) -> Vec<(str, tui.draw.Style)> {
+    let pencil = tui.view.fg(tui.theme.PENCIL)
+    let .Some(found) = s.titles.found else { return [] }
+    match found.titles {
+        .Loading => [("searching", pencil), (s.spinner(), pencil)],
+        .Ready(cards) => [(core.units.count(cards.len(), "title"), pencil)],
+        .Failed(_) => [(if short { "failed" } else { "search failed" }, tui.view.fg(tui.theme.ERROR))],
+    }
+}
+
+pub fn list(mut buf: tui.draw.Buffer, s: tui.State, screen: tui.layout.Screen) {
+    let at = screen.at
+    let area = screen.list
+    tui.view.rule(mut buf, at, area.y, area.bottom())
+    let rows = lines(s, screen)
+    let height = area.height.to_u64()
+    let scroll = std.num.min(s.titles.scrolled().to_u64(), rows.len().saturating_sub(height))
+    let cursor: Option<Pick> = if s.titles.typing { .None } else { s.pick() }
+    for i in scroll..std.num.min(scroll + height, rows.len()) {
+        let line: view Line = rows[i]
+        let y = area.y + (i - scroll).to_u16()
+        if line.word is .Some(word) { tui.view.margin(mut buf, at, y, word.0, tui.view.fg(word.1)) }
+        let here = cursor.is_some() && line.pick == cursor
+        if here { tui.view.mark(mut buf, at, y) }
+        let end = screen.right
+        let gap: u16 = 0
+        if !line.right.is_empty() {
+            end = tui.view.spans_right(mut buf, screen.right, y, line.right)
+            gap = 2
+        }
+        let left = [(p.0.clone(), if here && p.1.fg == tui.theme.TEXT { tui.view.bold(tui.theme.INK) } else { p.1 }) for p in line.left]
+        tui.view.spans(mut buf, at.content, y, tui.layout.less(end, at.content + gap), left)
+    }
+    if carried(rows, scroll) is .Some(word) { tui.view.margin(mut buf, at, area.y, word.0, tui.view.fg(word.1)) }
+    if scroll > 0 { tui.view.arrow(mut buf, at, area.y, "↑") }
+    if scroll + height < rows.len() { tui.view.arrow(mut buf, at, area.bottom() - 1, "↓") }
+}
+
+/// The word of the group the top row belongs to, when the list is scrolled past the row that carries it. A gap
+/// ends a group.
+fn carried(rows: Vec<Line>, scroll: u64) -> Option<(str, tui.draw.Color)> {
+    if scroll >= rows.len() || rows[scroll].word.is_some() { return .None }
+    let i = scroll
+    loop {
+        if rows[i].is_blank() { return .None }
+        if rows[i].word.is_some() { return rows[i].word.clone() }
+        if i == 0 { return .None }
+        i -= 1
+    }
+}
+
+/// The keys the footer offers on the titles screen, most useful first.
+pub fn hints(s: tui.State, screen: tui.layout.Screen) -> Vec<(str, str)> {
+    if s.help { return [("esc", "close")] }
+    if s.titles.typing {
+        if s.titles.picks().is_empty() { return [("enter", "search"), ("f1", "keys")] }
+        return [("enter", "search"), (if screen.narrow() { "tab" } else { "↓" }, "list"), ("f1", "keys")]
+    }
+    if s.titles.play_failed() { return [("esc", "close"), ("/", "search"), ("d", "downloads"), ("?", "keys")] }
+    match s.pick() {
+        .Some(.Next) | .Some(.Episode(_)) => [("enter", "play"), ("esc", "back"), ("d", "downloads"), ("?", "keys")],
+        .Some(.Continue(_)) => [("enter", "play"), ("l", "open"), ("/", "search"), ("d", "downloads"), ("?", "keys")],
+        .Some(.Saved(_)) | .Some(.Found(_)) => [("enter", "open"), ("P", "play"), ("/", "search"), ("d", "downloads"), ("?", "keys")],
+        .None => [("/", "search"), ("d", "downloads"), ("?", "keys")],
+    }
+}
+
+pub fn help_sections() -> Vec<(str, Vec<(str, str)>)> {
+    [
+        ("move", [("j k", "up, down"), ("g G", "first, last"), ("pgup pgdn", "page")]),
+        ("typing", [("/", "search"), ("enter", "search"), ("ctrl+u", "clear"), ("tab", "into the list")]),
+        ("titles", [("enter", "play or open"), ("P", "play"), ("l", "open"), ("h", "close")]),
+        ("always", [("? f1", "keys"), ("esc", "back"), ("d", "downloads"), ("q", "quit"), ("ctrl+c", "quit")]),
+    ]
+}
+
+pub const NOTES: [str; 3] = [
+    "A film or an episode plays in your player while it downloads.",
+    "Play resumes where you stopped, or starts the next episode.",
+    "Downloads keep running after you quit.",
+]

@@ -1,0 +1,225 @@
+/// The rows of the downloads.
+namespace tui.view
+
+/// Where the columns of a download's row are. `tail` starts what is left of it, on a screen with room for that.
+@derive(Copy)
+struct Grid { at: tui.layout.Indent, rule: u16, rule_cells: u16, percent: u16, tail: Option<u16>, right: u16 }
+
+fn Grid.of(screen: tui.layout.Screen) -> Grid {
+    let at = screen.at
+    let right = screen.right
+    let content = right - at.content
+    if at.narrow() {
+        let rule_cells: u16 = if content >= 40 { 10 } else { 6 }
+        return Grid { at, rule: right - 5 - rule_cells, rule_cells, percent: right, tail: .None, right }
+    }
+    let rule_cells: u16 = if content >= 80 { 16 } else if content >= 70 { 12 } else { 8 }
+    let percent = right - 14
+    Grid { at, rule: percent - 6 - rule_cells, rule_cells, percent, tail: .Some(right - 12), right }
+}
+
+/// The eighths that arrived of each run of pieces a download wants, while its data comes in.
+fn pieces(s: tui.State, job: core.Job) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if job.progress.piece_map is .Some(map) {
+        if s.getting(job) { for slice in map.slices { if slice is .Wanted(eighths) { out.push(eighths) } } }
+    }
+    out
+}
+
+/// Draws how much of `size` has arrived as a line.
+fn share_mark(mut buf: tui.draw.Buffer, x: u16, y: u16, cells: u16, verified: u64, size: Option<u64>, getting: bool) {
+    let ink = if getting { tui.theme.ACTION } else { tui.theme.PENCIL }
+    let fraction = match size {
+        .Some(size) => if size == 0 { 1.0 } else { verified.to_f64() / size.to_f64() },
+        .None => 0.0,
+    }
+    let halves = (std.num.clamp(fraction, 0.0, 1.0) * cells.to_f64() * 2.0).to_u16()
+    for i in 0..cells {
+        let left = tui.layout.less(halves, i * 2)
+        let glyph = if left == 0 { "─" } else if left == 1 { "╸" } else { "━" }
+        put(mut buf, x + i, y, 1, glyph, fg(if left == 0 { tui.theme.RULE } else { ink }))
+    }
+}
+
+const BARS: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+
+/// Draws where the data of a download has arrived, a bar to each run of pieces.
+fn pieces_mark(mut buf: tui.draw.Buffer, x: u16, y: u16, cells: u16, wanted: Vec<u8>) {
+    let n = cells.to_u64()
+    for i in 0..n {
+        let from = i * wanted.len() / n
+        let to = std.num.max((i + 1) * wanted.len() / n, from + 1)
+        let got: u32 = 0
+        for k in from..to { got += wanted[k].to_u32() }
+        let bar: u64 = match core.Slice.of(got, 8 * (to - from).to_u32()) { .Wanted(eighths) => eighths.to_u64(), .Unwanted => 0 }
+        put(mut buf, x + i.to_u16(), y, 1, BARS[bar.saturating_sub(1)], fg(if bar > 0 { tui.theme.ACTION } else { tui.theme.RULE }))
+    }
+}
+
+@overflow(wrap)
+fn download_row(mut buf: tui.draw.Buffer, s: tui.State, job: core.Job, g: Grid, y: u16) {
+    let content = g.at.content
+    let is_selected = selected(s, .Download(job.id))
+    if is_selected && s.focus == .List { mark(mut buf, g.at, y) }
+    let done = job.status is .Done { .. }
+    let ink = if is_selected { bold(tui.theme.INK) } else { fg(if done { tui.theme.PENCIL } else { tui.theme.TEXT }) }
+    let name = match job.name { .Some(name) => name.clone(), .None => job.id.hex() }
+    if done {
+        let total = match job.progress.size { .Some(size) => tui.format.size(size), .None => "–" }
+        let end = match g.tail { .Some(tail) => tail, .None => g.right - tui.format.width(total).to_u16() }
+        let room: u16 = end - 2 - content
+        put(mut buf, content, y, room, tui.format.name(name, room.to_u64()), ink)
+        put_right(mut buf, g.right, y, total, ink)
+        return
+    }
+    let why = ""
+    if job.status is .Error { error } { if g.tail.is_none() { why = failure(error.code) } }
+    let bar_end = g.rule + g.rule_cells
+    let name_end = if why.is_empty() { g.rule } else { std.num.min(g.rule, tui.layout.less(bar_end, tui.format.width(why).to_u16())) }
+    // Wraps where a long failure leaves the name no room, and then the failure covers the name's end.
+    let room: u16 = name_end - 2 - content
+    put(mut buf, content, y, room, tui.format.name(name, room.to_u64()), ink)
+    let pending: Vec<(str, tui.draw.Style)> = match s.pending.lookup(job.id) {
+        .Some(action) => [(tui.progressive(action), fg(tui.theme.PENCIL)), (s.spinner(), fg(tui.theme.PENCIL))],
+        .None => [],
+    }
+    if !pending.is_empty() && g.tail.is_none() {
+        spans(mut buf, g.rule, y, g.right - g.rule, pending)
+        return
+    }
+    let wanted = pieces(s, job)
+    if !why.is_empty() {
+        put_right(mut buf, bar_end, y, why, fg(tui.theme.ERROR))
+    } else if wanted.is_empty() {
+        share_mark(mut buf, g.rule, y, g.rule_cells, job.progress.verified, job.progress.size, s.getting(job))
+    } else {
+        pieces_mark(mut buf, g.rule, y, g.rule_cells, wanted)
+    }
+    let percent = match job.progress.size { .Some(size) => tui.format.percent(job.progress.verified, size), .None => "–" }
+    put_right(mut buf, g.percent, y, percent, ink)
+    let .Some(tail) = g.tail else { return }
+    if !pending.is_empty() {
+        spans(mut buf, tail, y, g.right - tail, pending)
+        return
+    }
+    let style = if job.status is .Error { .. } { fg(tui.theme.ERROR) } else if is_selected { ink } else { fg(tui.theme.PENCIL) }
+    let _ = put_right(mut buf, g.right, y, tail_text(s, job), style)
+}
+
+fn failure(code: core.ErrorCode) -> str {
+    match code {
+        .StorageError => "disk error",
+        .VerificationFailed => "bad data",
+        .MetadataTimeout => "no metadata",
+        .NetworkUnavailable => "offline",
+        .NoSelection => "no files",
+        .InvalidTorrent => "bad torrent",
+        .PathConflict => "path conflict",
+        .SandboxNetworkBlocked | .SandboxWriteBlocked => "sandboxed",
+        _ => code.word().replace("_", " "),
+    }
+}
+
+/// What is left of a download, or what holds it up.
+fn tail_text(s: tui.State, job: core.Job) -> str {
+    if job.waiting_for is .Some(interface) { return "waiting for ${core.text.sanitize(interface)}" }
+    match job.status {
+        .Downloading => {
+            if job.progress.eta is .Some(secs) { if job.progress.down_rate >= 1024 { return "${core.units.duration(secs)} left" } }
+            if s.stalled(job) { "stalled" } else { "" }
+        }
+        .Metadata => core.units.count(job.progress.peers.to_u64(), "peer"),
+        .Error { error } => failure(error.code),
+        _ => "",
+    }
+}
+
+/// What a download's second row says of it.
+fn download_facts(s: tui.State, job: core.Job, narrow: bool) -> Vec<str> {
+    let p = job.progress
+    let facts: Vec<str> = []
+    let size: Option<u64> = if job.status is .Metadata { .None } else { p.size }
+    if size is .Some(total) {
+        if job.status is .Done { finished_at } {
+            facts.push(tui.format.size(total))
+            facts.push("finished ${core.units.ago(tui.format.since(finished_at, s.clock))}")
+        } else {
+            facts.push("${tui.format.size(p.verified)} of ${tui.format.size(total)}")
+        }
+    } else {
+        facts.push("fetching the file list from peers")
+    }
+    if job.status is .Downloading {
+        facts.push(tui.format.rate(p.down_rate))
+        let left = tail_text(s, job)
+        if narrow && !left.is_empty() { facts.push(left) }
+    }
+    if job.status is .Downloading | .Metadata { facts.push(core.units.count(p.peers.to_u64(), "peer")) }
+    facts
+}
+
+/// `facts` in one line, without the last ones where they do not fit in `room`.
+pub fn fitted(move facts: Vec<str>, room: u16) -> str {
+    loop {
+        let line = core.text.join(facts, " · ")
+        if facts.len() <= 1 || tui.format.width(line) <= room.to_u64() { return line }
+        facts.truncate(facts.len() - 1)
+    }
+}
+
+@overflow(wrap)
+fn download_detail(mut buf: tui.draw.Buffer, s: tui.State, job: core.Job, g: Grid, y: u16, viewport: u16) {
+    let at = g.at
+    let detail = at.detail
+    let room = g.right - detail
+    let pencil = fg(tui.theme.PENCIL)
+    let row = y
+    if s.confirm == Option.Some(job.id) {
+        let text = "Files are kept in ${tui.format.home_path(job.dir, s.home)}."
+        let keys: Vec<(str, tui.draw.Style)> = [("enter", fg(tui.theme.INK)), (" remove   ", pencil), ("esc", fg(tui.theme.INK)), (" cancel", pencil)]
+        if at.narrow() {
+            put(mut buf, detail, row, room, text, fg(tui.theme.TEXT))
+            row += 1
+            spans(mut buf, detail, row, room, keys)
+        } else {
+            let keys_x = spans_right(mut buf, g.right, row, keys)
+            put(mut buf, detail, row, tui.layout.less(keys_x, detail + 2), text, fg(tui.theme.TEXT))
+        }
+        row += 1
+    }
+    let path = tui.format.home_path(match job.path { .Some(path) => path.clone(), .None => job.dir.clone() }, s.home)
+    put(mut buf, detail, row, room, tui.format.middle(path, room.to_u64()), pencil)
+    put(mut buf, detail, row + 1, room, fitted(download_facts(s, job, at.narrow()), room), pencil)
+    row += 2
+    if job.status is .Error { error } {
+        put(mut buf, detail, row, room, error.message, fg(tui.theme.ERROR))
+        row += 1
+        if error.hint is .Some(hint) {
+            put(mut buf, detail, row, room, hint, pencil)
+            row += 1
+        }
+    }
+    let (shown, more) = tui.layout.download_file_rows(s, job, viewport)
+    let .Some(files) = s.download_files.get_view(job.id) else { return }
+    let picked = files.picked()
+    let inside = tui.layout.in_files(s, job.id)
+    let skip = if inside { files.scroll } else { 0 }
+    let first = row
+    for k in skip..std.num.max(std.num.min(skip + shown, picked.len()), skip) {
+        let file: view core.TorrentFile = files.files[picked[k]]
+        let here = inside && k == files.cursor
+        if inside && row == first { margin(mut buf, at, row, "files", pencil) }
+        if here { mark(mut buf, at, row) }
+        let name_room = g.rule - 2 - detail
+        let name = tui.format.middle(tui.leaf(file.path), name_room.to_u64())
+        put(mut buf, detail, row, name_room, name, if here { bold(tui.theme.INK) } else { fg(tui.theme.TEXT) })
+        share_mark(mut buf, g.rule, row, g.rule_cells, file.verified, .Some(file.size), s.getting(job))
+        put_right(mut buf, g.percent, row, tui.format.percent(file.verified, file.size), pencil)
+        if !at.narrow() { put_right(mut buf, g.right, row, tui.format.size(file.size), pencil) }
+        row += 1
+    }
+    if skip > 0 { arrow(mut buf, at, first, "↑") }
+    if inside && skip + shown < picked.len() { arrow(mut buf, at, row - 1, "↓") }
+    if more { let _ = put(mut buf, detail, row, room, "and ${core.units.count(picked.len() - shown, "more file")} · press enter to list them", pencil) }
+}

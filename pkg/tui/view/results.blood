@@ -1,0 +1,228 @@
+/// The rows of a search's results.
+namespace tui.view
+
+/// Where the columns of the results end, or start for the flag and the quality.
+@derive(Copy)
+struct Columns {
+    at: tui.layout.Indent
+    names: u16
+    flag: Option<u16> = .None
+    quality: Option<u16> = .None
+    size: u16
+    seeds: Option<u16> = .None
+    age: Option<u16> = .None
+    right: u16
+}
+
+fn Columns.of(screen: tui.layout.Screen, with_quality: bool) -> Columns {
+    let at = screen.at
+    let right = screen.right
+    if at.narrow() {
+        let quality: Option<u16> = if with_quality && right - 15 >= at.content + 17 { .Some(right - 15) } else { .None }
+        return Columns { at, names: if quality.is_some() { right - 16 } else { right - 10 }, quality, size: right, right }
+    }
+    let seeds = right - 6
+    let size = seeds - 7
+    let at_quality = size - 15
+    let names = tui.layout.less(at_quality - 10, at.content + 2)
+    let quality: Option<u16> = if with_quality && names >= 20 { .Some(at_quality) } else { .None }
+    let flag = (if quality.is_some() { at_quality } else { size - 8 }) - 10
+    Columns { at, names: flag - 2, flag: .Some(flag), quality, size, seeds: .Some(seeds), age: .Some(right), right }
+}
+
+fn Columns.before_size(c: Columns) -> u16 { c.size - 10 }
+
+fn heads(mut buf: tui.draw.Buffer, s: tui.State, c: Columns, y: u16) {
+    let pencil = fg(tui.theme.PENCIL)
+    margin(mut buf, c.at, y, "results", pencil)
+    let room = c.size - 6 - c.at.content
+    let order = match s.sort {
+        .BestMatch => ranked_for(s, room.to_u64()),
+        .Seeds => "most seeds first",
+        .Size => "largest first",
+        .Age => "newest first",
+    }
+    put(mut buf, c.at.content, y, room, order, pencil)
+    put_right(mut buf, c.size, y, "size", pencil)
+    if c.seeds is .Some(x) { put_right(mut buf, x, y, "seeds", pencil) }
+    if c.age is .Some(x) { let _ = put_right(mut buf, x, y, "age", pencil) }
+}
+
+/// What the results are ranked for, in as many words as fit.
+fn ranked_for(s: tui.State, room: u64) -> str {
+    let saved = match s.ranking { .Some(r) => if r.picks != r.saved { " (saved)" } else { "" }, .None => "" }
+    let fit = room.saturating_sub(11 + saved.len())
+    if s.search is .Some(search) {
+        if search.ranked_for is .Some(ranked) {
+            if tui.format.first_fit(ranked_lines(ranked), fit) is .Some(line) { return "ranked for $line$saved" }
+        }
+    }
+    "best match first"
+}
+
+fn ranked_lines(ranked: tui.RankedFor) -> Vec<str> {
+    let shorter = tui.format.shortenings(ranked.profile)
+    let .Some(overrides) = ranked.overrides else { return shorter }
+    let out = ["$profile · overrides: $overrides" for profile in shorter]
+    out.push(shorter[shorter.len() - 1].clone())
+    out
+}
+
+/// The flag that says the most, of those a release has.
+fn first_flag(release: core.Release) -> Option<core.Flag> {
+    let rank: Vec<core.Flag> = [.Cam, .Official, .PublicDomain, .CreativeCommons, .Trusted, .Adult]
+    for f in rank { if core.has_flag(release.flags, f) { return .Some(f) } }
+    .None
+}
+
+fn flag_words(flag: core.Flag) -> str {
+    match flag {
+        .Official => "official release",
+        .Trusted => "trusted uploader",
+        .PublicDomain => "public domain",
+        .CreativeCommons => "creative commons",
+        .Cam => "camera recording",
+        .Adult => "adult",
+    }
+}
+
+fn result_row(mut buf: tui.draw.Buffer, s: tui.State, release: core.Release, c: Columns, y: u16) {
+    let is_selected = selected(s, .Result(release.id))
+    if is_selected && s.focus == .List { mark(mut buf, c.at, y) }
+    let text = if is_selected { bold(tui.theme.INK) } else { fg(tui.theme.TEXT) }
+    let pencil = if is_selected { text } else { fg(tui.theme.PENCIL) }
+    let room = c.names - c.at.content
+    put(mut buf, c.at.content, y, room, tui.format.name(release.name, room.to_u64()), text)
+    if c.flag is .Some(x) {
+        if first_flag(release) is .Some(flag) {
+            let style = match flag { .Cam => fg(tui.theme.ERROR), .Trusted | .Adult => pencil, _ => text }
+            put(mut buf, x, y, 8, flag.short(), style)
+        }
+    }
+    if c.quality is .Some(x) { if release.quality().resolution is .Some(r) { put(mut buf, x, y, 5, r.word(), text) } }
+    put_right(mut buf, c.size, y, match release.size { .Some(n) => tui.format.size(n), .None => "–" }, text)
+    if c.seeds is .Some(x) {
+        let seeders = release.seeders
+        let style = if seeders == Option.Some(0) { fg(tui.theme.ERROR) } else if (seeders ?? 0) < 10 { pencil } else { text }
+        let web = seeders.is_none() && release.sources.contains("archive.org")
+        put_right(mut buf, x, y, if web { "web" } else { tui.format.seeds(seeders) }, style)
+    }
+    if c.age is .Some(x) {
+        let _ = put_right(mut buf, x, y, match release.published { .Some(at) => tui.format.age(at, s.clock), .None => "–" }, pencil)
+    }
+}
+
+fn result_detail(mut buf: tui.draw.Buffer, s: tui.State, id: core.ReleaseId, c: Columns, y: u16, height: u16) {
+    let detail = c.at.detail
+    let room = c.right - detail
+    let pencil = fg(tui.theme.PENCIL)
+    let files: Option<tui.Files> = s.files.lookup(id)
+    if s.focus == .Files {
+        match files {
+            .Some(.Ready(tree)) => file_tree(mut buf, s, tree, c, y, height),
+            .Some(.Loading { since, .. }) => {
+                margin(mut buf, c.at, y, "files", pencil)
+                let text = fg(tui.theme.TEXT)
+                let used = spans(mut buf, detail, y, room, [("fetching the file list", text), (s.spinner(), text)])
+                let secs = s.now.saturating_sub(since) / tui.SECOND
+                put(mut buf, detail + used, y, tui.layout.less(room, used), " ${secs}s", pencil)
+                put(mut buf, detail, y + 1, room, "A magnet link has no file list until a peer sends one.", pencil)
+            }
+            .Some(.Failed(error)) => {
+                margin(mut buf, c.at, y, "files", fg(tui.theme.ERROR))
+                put(mut buf, detail, y, room, error.message, fg(tui.theme.ERROR))
+                put(mut buf, detail, y + 1, room, match error.hint { .Some(hint) => hint.clone(), .None => "Press enter to try again." }, pencil)
+            }
+            .None => {}
+        }
+        return
+    }
+    if id is .Torrent(t) {
+        if s.job(t).is_some() {
+            put(mut buf, detail, y, room, "in downloads · press d to view it", pencil)
+            return
+        }
+    }
+    let .Some(release) = s.release(id) else { return }
+    let who = [source.clone() for source in release.sources]
+    for flag in release.flags { who.push(flag_words(flag)) }
+    let what: Vec<str> = []
+    let quality = release.quality().text()
+    if !quality.is_empty() { what.push(quality) }
+    if c.at.narrow() {
+        if release.seeders is .Some(n) { what.push(core.units.count(n.to_u64(), "seed")) }
+        if release.published is .Some(at) {
+            let age = tui.format.age(at, s.clock)
+            what.push(if age == "now" { "just published" } else { "$age ago" })
+        }
+    }
+    if files is .Some(.Ready(tree)) { what.push(core.units.count(tree.files.len(), "file")) }
+    if files is .Some(.Loading { .. }) { what.push("counting files${s.spinner()}") }
+    let line = y
+    if c.at.narrow() {
+        put(mut buf, detail, y, room, core.text.join(who, " · "), pencil)
+        line = y + 1
+    } else {
+        for word in what { who.push(word.clone()) }
+        what = move who
+    }
+    let used = put(mut buf, detail, line, room, core.text.join(what, " · "), pencil)
+    if files is .Some(.Failed(error)) {
+        let _ = put(mut buf, detail + used + 3, line, tui.layout.less(room, used + 3), error.message, fg(tui.theme.ERROR))
+    }
+}
+
+/// A result's files, with what is picked of them and how much space that takes.
+@overflow(wrap)
+fn file_tree(mut buf: tui.draw.Buffer, s: tui.State, tree: tui.Tree, c: Columns, y: u16, height: u16) {
+    let pencil = fg(tui.theme.PENCIL)
+    let rows = (height - 2).to_u64()
+    let visible = tree.visible()
+    for k in 0..std.num.min(rows, visible.len().saturating_sub(tree.scroll)) {
+        let n = visible[tree.scroll + k]
+        let row = y + k.to_u16()
+        if k == 0 { margin(mut buf, c.at, row, "files", pencil) }
+        let here = n == tree.cursor
+        if here { mark(mut buf, c.at, row) }
+        let at = c.at.detail + tree.nodes[n].depth * 2
+        let check = tree.check(n)
+        match check {
+            .All => put(mut buf, at, row, 1, "✓", fg(tui.theme.ACTION)),
+            .Some => put(mut buf, at, row, 1, "–", fg(tui.theme.ACTION)),
+            .None => put(mut buf, at, row, 1, "·", pencil),
+        }
+        let end = c.before_size()
+        let name_x = at + 2
+        match tree.nodes[n].kind {
+            .Folder(_) => {
+                put(mut buf, at + 2, row, 1, if tree.folded[n] { "▸" } else { "▾" }, pencil)
+                name_x = at + 4
+            }
+            .File(i) => {
+                put_right(mut buf, c.size, row, tui.format.size(tree.files[i].size), pencil)
+                if tree.is_risky(i) { end = tui.layout.less(put_right(mut buf, end, row, "executable", fg(tui.theme.ERROR)), 2) }
+            }
+        }
+        let style = if here { bold(tui.theme.INK) } else if check == .None { pencil } else { fg(tui.theme.TEXT) }
+        let room = tui.layout.less(end, name_x)
+        put(mut buf, name_x, row, room, tui.format.middle(tree.nodes[n].name, room.to_u64()), style)
+    }
+    let detail = c.at.detail
+    let ruled = y + rows.to_u16()
+    let left_out = tree.risky_left_out()
+    if left_out > 0 {
+        put(mut buf, detail, ruled, c.before_size() - detail, "${core.units.count(left_out, "executable")} excluded", fg(tui.theme.ERROR))
+    }
+    put_right(mut buf, c.size, ruled, "────────", pencil)
+    let total = ruled + 1
+    let picked = tree.picked_count()
+    let size = tree.picked_size()
+    let summary = if picked == 0 { "nothing picked" } else { "$picked of ${core.units.count(tree.files.len(), "file")}" }
+    let used = put(mut buf, detail, total, c.before_size() - detail, summary, fg(tui.theme.TEXT))
+    if s.free_space is .Some(free) {
+        let short = size > free
+        let text = if short { " · ${tui.format.size(size - free)} short of space" } else { " · ${tui.format.size(free)} free" }
+        put(mut buf, detail + used, total, tui.layout.less(c.before_size(), detail + used), text, if short { fg(tui.theme.ERROR) } else { pencil })
+    }
+    let _ = put_right(mut buf, c.size, total, tui.format.size(size), bold(tui.theme.INK))
+}
