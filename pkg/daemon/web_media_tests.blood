@@ -487,56 +487,26 @@ fn once_for_everyone(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, build: daemon.f
     expect(fetching(ctx) == [READY] && times(asked) == 1)
 }
 
-// The engine listens on the network from the start, as a server's does. A cloud machine that forwards each port on 127.0.0.1 at
-// its own address would hold the port before the pairing moves the engine there.
+@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
+@tag("home")
 test "a paired device may fetch ffmpeg and a stranger may not" {
     provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle, NoSearch } { provide { Disk.Fake(plenty()) } {
-        rigged(0, { root, swarm => stocked("$root/depot", "true", { build, asked => went(try { serve(root, Setting { fetch: .Build(build.clone()) }, swarm, Exposure { server: true }, { _, ctx => a_device_may(ctx, asked) })? }) })? })? } }
+        rigged(0, { root, swarm => stocked("$root/depot", "true", { build, asked => went(try { serve(root, Setting { fetch: .Build(build.clone()) }, swarm, Exposure {}, { _, ctx => went(try { a_device_may(ctx, asked)? }) })? }) })? })? } }
 }
 
-/// Whether the engine takes connections at `ip` within ten seconds.
-fn listening(ctx: Ctx, ip: std.sys.Ipv4Addr) -> bool needs { Served } {
-    let until = soon()
-    loop {
-        let reached: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.V4 { ip, port: ctx.http_port }, .Some(std.os.Timespec { sec: 1, nsec: 0 }))
-        match move reached { .Some(fd) => { std.sys.Net.close_quiet(move fd); return true }, .None => {} }
-        if std.sys.Clock.now() > until { return false }
-        nap(20)
-    }
-}
-
-/// The cookie and address of a phone paired with the engine over this machine's own address on the network. None on a machine that
-/// has no such address.
-fn paired(ctx: Ctx) -> Option<(str, str)> needs { Served } {
-    let names = daemon.names.Names.read()
-    if names.lan.is_empty() { return .None }
-    let ip = "${names.lan[0]}"
-    let list: Option<core.DeviceList> = try ctx.devices.add(ctx.http_port, daemon.log.now())
-    let code = match (list ?? return .None).offer { .Some(offer) => offer.code.clone(), .None => return .None }
-    expect(listening(ctx, names.lan[0]))
-    let page = Page.to(ctx, ip)
-    page.send("POST", "/api/pair", [TYPED], "{\"code\":\"$code\"}")
-    let a = page.answer(false)
-    page.close()
-    expect(a.status == 200)
-    .Some((core.text.split(a.header("set-cookie") ?? "", ";")[0].clone(), ip))
-}
-
-fn a_device_may(ctx: Ctx, asked: std.sync.Atomic<u64>) needs { Served } {
-    let (cookie, ip) = paired(ctx) ?? { daemon.log.say("this machine is on no network, so no phone was paired"); return }
-    let stranger = Page.to(ctx, ip)
-    stranger.send("POST", "/api/ffmpeg", [TYPED], "{}")
-    let (status, code, _) = refusal(stranger.answer(false))
-    stranger.close()
+fn a_device_may(ctx: Ctx, asked: std.sync.Atomic<u64>) needs { Served } fails { core.Error } {
+    let ip = home()
+    let offer = add_device(ctx)?
+    listening(ctx, ip, true)
+    let phone = Phone.on(ctx, ip)
+    expect(phone.pair(ctx, offer.code).status == 200)
+    let (status, code, _) = refusal(Phone.on(ctx, ip).send(ctx, "POST", "/api/ffmpeg", [], "{}"))
     expect(status == 401 && code == "not_paired")
     // A form another website can send is refused.
     expect(status_of(ctx, "POST", "/api/ffmpeg", ["Content-Type: text/plain"], "{}") == 415)
     // Neither starts a download.
     expect(times(asked) == 0)
-    let phone = Page.to(ctx, ip)
-    phone.send("POST", "/api/ffmpeg", [TYPED, "Cookie: $cookie"], "{}")
-    let a = phone.answer(false)
-    phone.close()
+    let a = phone.send(ctx, "POST", "/api/ffmpeg", [], "{}")
     expect(a.status == 200 && last_of(lines_of(a.body)) == READY && times(asked) == 1)
 }
 
@@ -752,14 +722,14 @@ fn generated(dir: str, tools: daemon.ffmpeg.Tools) -> Option<Vec<u8>> needs { st
     if film.is_empty() { .None } else { .Some(film) }
 }
 
+@skip("needs an ffmpeg on the PATH that encodes H.264 and AC-3; remove this line to run it")
+@tag("ffmpeg")
 test "a Matroska film plays from any second with its own timestamps" {
     provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm =>
             let tools = daemon.ffmpeg.Tools.find(Env.from_process())
-            match generated("$root/making", tools) {
-                .Some(film) => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => filmed(try { from_any_second(r, ctx, swarm, tools, film)? }) })?,
-                .None => daemon.log.say("this machine has no ffmpeg that makes H.264 and AC-3, so no film was played"),
-            }
+            let film = generated("$root/making", tools) ?? { daemon.log.say("this machine's ffmpeg does not make the test film"); expect(false); [] }
+            serve(root, Setting {}, swarm, Exposure {}, { r, ctx => filmed(try { from_any_second(r, ctx, swarm, tools, film)? }) })?
         })? } }
 }
 
