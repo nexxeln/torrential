@@ -1,0 +1,56 @@
+namespace daemon.names
+
+fn v4(text: str) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.parse(text) ?? std.sys.Ipv4Addr.UNSPECIFIED }
+
+test "a host name becomes the name Bonjour answers for" {
+    assert dot_local("Studio-Mac") == Option.Some("studio-mac.local")
+    assert dot_local("studio-mac.local\n") == Option.Some("studio-mac.local")
+    assert dot_local("media.home.arpa") == Option.Some("media.local")
+    // A name with spaces is not one a browser opens.
+    for name in ["Living Room Mac", "", "-mac", "mac-", ".local", "médias", "a".repeat(64)] { assert dot_local(name).is_none() }
+}
+
+test "the home network comes before a public address, a tailnet and a bare link" {
+    let ips = [v4(ip) for ip in ["169.254.3.4", "100.64.0.7", "127.0.0.1", "203.0.113.7", "192.168.1.23", "0.0.0.0", "10.0.0.2", "192.168.1.23"]]
+    assert [ip.text() for ip in lan_of(ips)] == ["192.168.1.23", "10.0.0.2", "203.0.113.7", "100.64.0.7", "169.254.3.4"]
+}
+
+fn status(state: str, name: str) -> Option<Tailnet> {
+    Tailnet.from_status("{\"Version\":\"1.90.4\",\"BackendState\":\"$state\",\"Self\":{\"ID\":\"n1\",\"HostName\":\"box\",\"DNSName\":\"$name\",\"TailscaleIPs\":[\"100.101.102.103\",\"fd7a:115c:a1e0::4d01:6667\"]},\"MagicDNSSuffix\":\"tail1234.ts.net\"}")
+}
+
+test "tailscale status gives the MagicDNS name and the IPv4 address" {
+    let ip = std.sys.IpAddr.V4(v4("100.101.102.103"))
+    let running = status("Running", "Box.tail1234.ts.net.")
+    assert running == Option.Some(Tailnet { name: .Some("box.tail1234.ts.net"), ip })
+    assert (match running { .Some(t) => t.host(), .None => "" }) == "box.tail1234.ts.net"
+    let unnamed = status("Running", "")
+    assert unnamed == Option.Some(Tailnet { name: .None, ip })
+    assert (match unnamed { .Some(t) => t.host(), .None => "" }) == "100.101.102.103"
+    assert status("Stopped", "box.tail1234.ts.net.").is_none()
+    assert Tailnet.from_status("{\"BackendState\":\"NeedsLogin\",\"Self\":null}").is_none()
+    let six = Tailnet { name: .None, ip: std.sys.IpAddr.parse("fd7a:115c:a1e0::4d01:6667")? }
+    assert six.host() == "[fd7a:115c:a1e0::4d01:6667]"
+    assert tailnet_range(v4("100.64.0.1")) && tailnet_range(v4("100.127.255.254"))
+    assert !tailnet_range(v4("100.128.0.1")) && !tailnet_range(v4("100.63.0.1"))
+}
+
+test "this machine reads its own names, and an unknown program says nothing" {
+    provide { std.sys.SystemProcess, host.NetworkCalls } {
+        for ip in Names.read().lan { assert !is_loopback(ip) }
+        assert said_by("no-such-program-here", []).is_none()
+        assert said_by("false", []).is_none()
+        assert (said_by("echo", ["hi"]) ?? []) == b"hi\n"
+    }
+}
+
+test "no status makes the reader fail" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let good = "{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"a.b.\",\"TailscaleIPs\":[\"100.64.0.1\"]}}"
+    for _ in 0..200 {
+        let bytes: Vec<u8> = std.bytes.of_str(good)
+        for _ in 0..1 + rng.below(3) { bytes[rng.below(bytes.len())] = rng.below(256).to_u8() }
+        let _ = Tailnet.from_status(bytes)
+    }
+    assert Tailnet.from_status(good).is_some()
+}

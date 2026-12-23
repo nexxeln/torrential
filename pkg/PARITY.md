@@ -105,7 +105,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/media/tracks.rs` | 533 | To do |
 | `daemon/metainfo.rs` | 85 | To do |
 | `daemon/mod.rs` | 485 | To do |
-| `daemon/names.rs` | 271 | To do |
+| `daemon/names.rs` | 271 | Done |
 | `daemon/owner.rs` | 2115 | To do |
 | `daemon/owner/deleter.rs` | 1139 | To do |
 | `daemon/owner/holds.rs` | 124 | To do |

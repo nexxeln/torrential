@@ -1,0 +1,141 @@
+/// The names a phone or TV on the home network reaches this machine by: its .local name, which Bonjour or Avahi
+/// answers for, and its addresses. Away from home, a device on the same Tailscale network reaches it by its
+/// tailnet name or address.
+namespace daemon.names
+
+@derive(Eq, Show)
+pub struct Names {
+    /// Lowercase, such as `studio-mac.local`. None when the machine has no host name.
+    pub local: Option<str> = .None
+    /// IPv4 addresses on the home network, the most likely to be reachable first.
+    pub lan: Vec<std.sys.Ipv4Addr> = []
+}
+
+pub fn Names.read() -> Names needs { std.sys.Process, host.NetworkCalls } { Names { local: local_name(), lan: lan_of(up_ipv4()) } }
+
+/// This machine on a Tailscale network.
+@derive(Eq, Show)
+pub struct Tailnet {
+    /// Its MagicDNS name, such as `box.tail1234.ts.net`, when the tailnet has MagicDNS.
+    pub name: Option<str>
+    /// Its address there, in 100.64.0.0/10 or fd7a:115c:a1e0::/48.
+    pub ip: std.sys.IpAddr
+}
+
+/// What `tailscale status --json` says that this reads.
+@derive(std.Json)
+struct Status {
+    @std.Json(rename: "BackendState") backend_state: str
+    @std.Json(rename: "Self") me: Option<Peer> = .None
+}
+
+@derive(std.Json)
+struct Peer {
+    @std.Json(rename: "DNSName") dns_name: str = ""
+    @std.Json(rename: "TailscaleIPs") tailscale_ips: Vec<str> = []
+}
+
+/// This machine on its tailnet while Tailscale runs: what `tailscale status` says, or, with no `tailscale`
+/// command to ask, an address of this machine in the tailnet range.
+pub fn Tailnet.read() -> Option<Tailnet> needs { std.sys.Process, host.NetworkCalls } {
+    if said_by("tailscale", ["status", "--json"]) is .Some(json) { return Tailnet.from_status(json) }
+    for ip in up_ipv4() { if tailnet_range(ip) { return .Some(Tailnet { name: .None, ip: .V4(ip) }) } }
+    .None
+}
+
+fn Tailnet.from_status(json: [u8]) -> Option<Tailnet> {
+    let text: Option<str> = try std.text.from_utf8_slice(json)
+    let status = match (try std.json.decode<Status>(text ?? "")) { .Ok(status) => status, .Err(_) => return .None }
+    let ips: Vec<std.sys.IpAddr> = []
+    let me = match status.me { .Some(me) => me.clone(), .None => return .None }
+    for ip in me.tailscale_ips {
+        let read: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(ip)
+        match read { .Some(ip) => ips.push(ip), .None => return .None }
+    }
+    if status.backend_state != "Running" || ips.is_empty() { return .None }
+    let ip = for ip in ips { if ip is .V4(_) { break ip } } else { ips[0] }
+    let end = me.dns_name.len()
+    while end > 0 && std.text.byte(me.dns_name, end - 1) == '.' { end -= 1 }
+    let name = core.text.ascii_lower(me.dns_name[0..end])
+    .Some(Tailnet { name: if name.is_empty() { .None } else { .Some(name) }, ip })
+}
+
+/// The name, or else the address, a browser on the tailnet opens.
+pub fn Tailnet.host(t: Tailnet) -> str {
+    match t.name {
+        .Some(name) => name.clone(),
+        .None => match t.ip { .V4(ip) => ip.text(), .V6(ip) => "[${ip.text()}]" },
+    }
+}
+
+/// What `program` writes when it succeeds, or None when it fails or is not here.
+fn said_by(program: str, args: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    match (try std.sys.run_bytes(command, 0)) {
+        .Ok(out) => if out.status == std.sys.Exit.Code(0) { .Some(out.stdout.clone()) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+/// 100.64.0.0/10, the shared address space Tailscale gives its machines IPv4 addresses from.
+fn tailnet_range(ip: std.sys.Ipv4Addr) -> bool { in_net(ip, 0x6440_0000, 10) }
+
+fn in_net(ip: std.sys.Ipv4Addr, net: u32, bits: u32) -> bool { (ip.bits() ^ net) >> (32 - bits) == 0 }
+
+/// 10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16.
+pub fn is_private(ip: std.sys.Ipv4Addr) -> bool { in_net(ip, 0x0a00_0000, 8) || in_net(ip, 0xac10_0000, 12) || in_net(ip, 0xc0a8_0000, 16) }
+
+/// 169.254.0.0/16.
+pub fn is_link_local(ip: std.sys.Ipv4Addr) -> bool { in_net(ip, 0xa9fe_0000, 16) }
+
+/// 127.0.0.0/8.
+pub fn is_loopback(ip: std.sys.Ipv4Addr) -> bool { in_net(ip, 0x7f00_0000, 8) }
+
+/// The name Bonjour answers for on macOS: the Local Hostname in System Settings, Sharing. Elsewhere Avahi
+/// answers for the host name with `.local` after it.
+fn local_name() -> Option<str> needs { std.sys.Process, host.NetworkCalls } {
+    if std.os.macos() {
+        if said_by("/usr/sbin/scutil", ["--get", "LocalHostName"]) is .Some(said) {
+            if dot_local(std.text.from_utf8_lossy(said)) is .Some(name) { return .Some(name) }
+        }
+    }
+    match host.name() { .Some(name) => dot_local(name), .None => .None }
+}
+
+/// `name.local` from a host name's first label, if that label is one a browser can type.
+fn dot_local(name: str) -> Option<str> {
+    let label = core.text.ascii_lower(core.text.split(core.text.trim(name), ".")[0])
+    if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return .None }
+    for i in 0..label.len() {
+        let b = std.text.byte(label, i)
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-') { return .None }
+    }
+    .Some("$label.local")
+}
+
+/// `ips` once each, the home network's first, without those that lead back to this machine.
+fn lan_of(ips: Vec<std.sys.Ipv4Addr>) -> Vec<std.sys.Ipv4Addr> {
+    let found: Vec<std.sys.Ipv4Addr> = []
+    for of_rank in 0..4u8 {
+        for ip in ips {
+            if is_loopback(ip) || ip == std.sys.Ipv4Addr.UNSPECIFIED || rank(ip) != of_rank || found.contains(ip) { continue }
+            found.push(ip)
+        }
+    }
+    found
+}
+
+/// The IPv4 addresses of the network interfaces that are up, but for the bridges Docker, LXD and libvirt add
+/// for their containers and machines, which no phone or TV reaches this machine by.
+fn up_ipv4() -> Vec<std.sys.Ipv4Addr> needs { host.NetworkCalls } { [i.ip for i in host.interfaces() if !is_bridge(i)] }
+
+fn is_bridge(i: host.Interface) -> bool {
+    i.named("docker") || i.named("br-") || i.named("veth") || i.named("virbr") || i.named("lxdbr") || i.named("cni")
+}
+
+/// Private addresses are the home network. Then come public addresses, then the tailnet's shared address space,
+/// which a device off the tailnet cannot reach. A link-local address is all a machine has without a router.
+fn rank(ip: std.sys.Ipv4Addr) -> u8 {
+    if is_private(ip) { 0 } else if is_link_local(ip) { 3 } else if tailnet_range(ip) { 2 } else { 1 }
+}
