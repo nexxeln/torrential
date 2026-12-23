@@ -1,0 +1,31 @@
+/// What a cast asks of the engine's downloads, over the context every part of the engine shares.
+namespace daemon.cast
+
+fn no_titles() -> core.Error { core.Error.internal("this engine cannot cast a film or a series by its title yet") }
+
+pub layer Engine.Live(ctx: daemon.Ctx): Engine needs { daemon.Working } {
+    fn open() fails { core.Error } {
+        let opened: Result<(), core.Error> = ctx.hub.with { h => try h.playing.open() }
+        opened?
+    }
+    fn done() { ctx.hub.with { h => h.playing.over() } }
+    fn stream(id: core.TorrentId, file: u32) -> u64 fails { core.Error } { ctx.stream(id, file)?.1 }
+    fn release(stream: u64) { ctx.hub.with { h => h.end_lease(stream) } }
+    fn let_go(id: core.TorrentId) { ctx.let_go(id) }
+    fn keep(_cast: u64, _video: core.VideoRef) {}
+    fn leave(_cast: u64, _video: core.VideoRef) {}
+    fn save(_cast: u64, _watched: core.Watched) fails { core.Error } { fail no_titles() }
+    fn resume_at(_video: core.VideoRef) -> Option<f64> fails { core.Error } { .None }
+    fn card(_title: core.TitleId) -> core.TitleCard fails { core.Error } { fail no_titles() }
+    fn pinned(_video: core.VideoRef, _prefix: str) -> core.Release fails { core.Error } { fail no_titles() }
+    fn play(_ask: PlayTitle, _report: |core.AttemptEvent| -> ()) -> Played fails { core.Error } { fail no_titles() }
+    fn begin(target: core.Target, file: Option<u32>, until: u64, refuse: |str| -> Option<core.Error>) -> Begun fails { core.Error } {
+        let (source, metainfo, playable) = ctx.prepare(target, file, until)?
+        let path = core.text.sanitize(metainfo.files[playable.video.to_u64()].path)
+        if refuse(path) is .Some(error) { fail error }
+        let (job, _) = ctx.begin(source, playable, until)?
+        Begun { id: job.id, file: playable.video, path, title: job.title.clone() }
+    }
+    fn metainfo(id: core.TorrentId, until: u64) -> daemon.Metainfo fails { core.Error } { ctx.metadata(.Job(id), until)?.metainfo.clone() }
+    fn duration(id: core.TorrentId, file: u32) -> Option<f64> { ctx.media.probed(id, file)?.duration }
+}
