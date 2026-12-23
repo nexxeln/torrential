@@ -10,7 +10,7 @@ fn searching(move made_up: daemon.fake.Search, body: |std.sync.Shared<daemon.fak
 
 /// Posts `request` as the command line does, and leaves its frames to `Page.frame`. The status is 200 when it has any.
 fn Page.post(mut p: Page, token: Option<str>, request: core.Request, wire: u32) -> u32 needs { Served } {
-    let body = std.json.encode(request)
+    let body = core.json.encode(request)
     let bearer = match token { .Some(t) => "Authorization: Bearer $t\r\n", .None => "" }
     p.raw("POST ${daemon.wire.PATH}?version=0.1.0&wire=$wire HTTP/1.0\r\nHost: ${p.host}\r\n${bearer}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
     p.head().status
@@ -41,7 +41,7 @@ fn frames(ctx: Ctx, request: core.Request) -> Vec<str> needs { Served } {
 fn reply_to(ctx: Ctx, request: core.Request) -> core.Response needs { Served } {
     let all = frames(ctx, request)
     expect(all.len() == 1)
-    let read: Option<core.Response> = try std.json.decode<core.Response>(all[0])
+    let read: Option<core.Response> = try core.json.decode<core.Response>(all[0])
     read ?? core.Response.Ok
 }
 
@@ -88,8 +88,8 @@ fn told(result: core.SearchResult) -> str {
 fn as_sources_answer(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     let seen: Vec<str> = []
     for text in frames(ctx, .Search { query: core.SearchQuery.new("dead"), stream: true }) {
-        let update: Option<core.Event> = try std.json.decode<core.Event>(text)
-        let last: Option<core.Response> = try std.json.decode<core.Response>(text)
+        let update: Option<core.Event> = try core.json.decode<core.Event>(text)
+        let last: Option<core.Response> = try core.json.decode<core.Response>(text)
         if update is .Some(.SearchUpdate { result, pending }) { seen.push("update ${told(result)}, pending ${std.text.join(pending, ", ")}") }
         if last is .Some(.Search { result }) { seen.push("search ${told(result)}") }
     }
@@ -115,13 +115,13 @@ fn started_later(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     ctx.hub.with { h => went(try { let _ = r.get(h, by_file(before), [])? }) }
     let p = Page.to(ctx, LOCAL)
     expect(p.post(.Some(ctx.devices.local_token()), .Watch { refs: [] }, core.WIRE_VERSION) == 200)
-    let first: Option<core.Event> = try std.json.decode<core.Event>(p.frame() ?? "")
+    let first: Option<core.Event> = try core.json.decode<core.Event>(p.frame() ?? "")
     expect(match first { .Some(.Snapshot { jobs }) => jobs.len() == 1, _ => false })
     ctx.hub.with { h => went(try { let _ = r.get(h, by_file(later), [])? }) }
     let name: Option<str> = .None
     while name.is_none() {
         let text = p.frame() ?? break
-        let event: Option<core.Event> = try std.json.decode<core.Event>(text)
+        let event: Option<core.Event> = try core.json.decode<core.Event>(text)
         if event is .Some(.Job { job }) { if job.id == later.info_hash.id() { name = job.name.clone() } }
     }
     expect(name == .Some("later.iso"))

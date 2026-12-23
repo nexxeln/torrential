@@ -240,7 +240,7 @@ pub fn Ctx.streams(c: Ctx, id: core.TorrentId, metainfo: Metainfo, files: Vec<u3
 }
 
 /// A file the engine serves while it downloads.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct StreamedFile {
     pub index: u32
     pub path: str

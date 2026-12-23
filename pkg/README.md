@@ -88,7 +88,7 @@ The tests read recordings and expected answers under `crates/`, so those folders
 ## Conventions
 
 - **Core's types are the wire types.** Use them as they are. If one lacks something, add it to `core` in a commit of its own, with a test.
-- **JSON is byte for byte what serde wrote.** Derive `std.Json` where the shape allows it. Where it does not, write a private `…Wire` struct and convert, as `core/job.blood` does. A type written by the thousand writes its members with `core.codec.member`, which copies nothing.
+- **JSON is byte for byte what serde wrote.** Derive `core.Wire` where the shape allows it. It takes the attributes of `std.Json` and reads, writes and refuses the same, with one reader for all types where `std.Json` writes out each in full, which came to 1.1 MB of the program. Where the shape does not allow it, write a private `…Wire` struct and convert, as `core/job.blood` does. A type written by the thousand writes its members one by one, which copies nothing. `core/json_tests.blood` holds `core.Wire` to `std.Json`.
 - **The words of an enum live in its JSON**, once. `core.codec.word` and `core.codec.of_word` give them.
 - **Quote what a person typed with `core.text.quoted`**, which writes what Rust's `{:?}` writes.
 - **The outside world is a service** (`needs { … }`), so that tests give a fake one. Nothing reads the clock or the network in passing.
@@ -103,13 +103,13 @@ The tests read recordings and expected answers under `crates/`, so those folders
 - `s[a..b]` is a view: `.clone()` it to keep it. There is no `.unwrap()`: `x.get()?` in a test.
 - `match (try f()) { .Ok(v) => …, .Err(e) => … }` needs the parentheses. A call that can fail in two ways has to be read into an `Option`: `let n: Option<u64> = try std.text.parse_u64(s)`.
 - `.Some(x)` and `.None` need a type from around them: annotate the `let`.
-- `@std.Json(omit_empty: true)` does not take a `bool`: use an `Option<bool>`.
-- `@std.Json(flatten: true)` takes a struct, not an enum. `@std.Json(tag: "type")` on an enum writes serde's tagged form, and a flattened struct inside a variant works.
+- `@core.Wire(omit_empty: true)` does not take a `bool`: use an `Option<bool>`.
+- `@core.Wire(flatten: true)` takes a struct, not an enum. `@core.Wire(tag: "type")` on an enum writes serde's tagged form, and a flattened struct inside a variant works.
 - A `Vec` has no `unwrap`, `iter` or `extend_from_slice`: use comprehensions, `for`, `push_bytes`, `find_index`.
 - `Map` and `Set` hash without a seed. For keys that strangers choose, use `std.SecureMap`.
 - `Task.cancel` cancels the task's whole `scope`, siblings and the scope's own body included. Give a task that ends alone a scope of its own, and cancel last in it.
 - Text built one character at a time, and words copied out of a name, made the title rules slower than Rust. Find where a run ends and push or keep the slice: a `Vec<view str>` holds words without a copy, as `core.name.word_views` gives them.
-- A derived `std.Json` goes over a record twice when a member is flattened or has a default that is not a plain literal, `= .None` included. An `Option` member needs no default to be left out.
+- An `Option` member needs no default to be left out of the JSON that is read.
 - `blood build X` builds what `X` reaches, so it can pass while `pkg/check.sh` refuses something else. Run both.
 
 Compare with the Rust version whenever the code has an answer that can be printed: feed both the same inputs, damaged ones too, and compare every line. The core was checked this way on 45,650 release names and 21,641 JSON documents.

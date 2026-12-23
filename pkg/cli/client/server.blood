@@ -2,7 +2,7 @@
 /// nothing paired, and lets paired devices in by any address.
 namespace cli.client
 
-@derive(std.Json)
+@derive(core.Wire)
 struct ServerReport {
     /// What it did: `installed`, `already_installed`, `uninstalled` or `not_installed`.
     result: str

@@ -18,7 +18,7 @@ fn Home.ask_as(h: Home, version: str, wire: u32, request: core.Request) -> std.j
     let access: Option<daemon.wire.Access> = try { daemon.wire.Access.read(h.token_file())? } catch { _ => .None }
     match access {
         .Some(a) => match (try daemon.wire.ask(a, daemon.wire.Client { version: version.clone(), wire }, request)) {
-            .Ok(reply) => read_json(std.json.encode(reply))?,
+            .Ok(reply) => read_json(core.json.encode(reply))?,
             .Err(_) => fail std.Malformed { at: 0 },
         },
         .None => fail std.Malformed { at: 0 },

@@ -47,7 +47,7 @@ fn App.devices_poll(mut a: App) needs { Page } {
     let _ = a.ask("/api/devices", .Devices(.Listed { asked: a.devices.latest }))
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct DeviceId { id: str }
 
 fn App.devices_act(mut a: App, path: str, body: str) needs { Page } {
@@ -72,7 +72,7 @@ fn App.devices_heard(mut a: App, move m: DevicesMsg, reply: web.api.Reply) needs
             a.devices.state = match (try reply.read<web.api.DeviceList>()) { .Ok(list) => .Ready(list), .Err(error) => .Failed(error) }
         }
         .Add => a.devices_act("/api/devices/add", "{}"),
-        .Remove { id } => a.devices_act("/api/devices/remove", std.json.encode(DeviceId { id })),
+        .Remove { id } => a.devices_act("/api/devices/remove", core.json.encode(DeviceId { id })),
         .Acted { visit, asked } => {
             if visit != a.scope { return }
             match (try reply.read<web.api.DeviceList>()) {

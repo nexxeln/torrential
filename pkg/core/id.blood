@@ -19,15 +19,17 @@ impl std.Show for TorrentId {
     fn show(x: Self, mut s: str) { std.text.push(mut s, x.hex()) }
 }
 
-impl std.Json for TorrentId {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { core.codec.put_hex(mut out, mut at, x.bytes) }
-    fn from_json(bytes: [u8], mut at: u64) -> TorrentId fails { std.json.Bad } { TorrentId.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TorrentId fails { std.json.Bad } {
-        if core.codec.get_hex20(bytes, mut at) is .Some(id) { return TorrentId { bytes: id } }
-        let start = std.json.skip_ws(bytes, at)
-        match TorrentId.of_hex(std.json.get_str(bytes, mut at)?) { .Some(id) => id, .None => fail core.codec.bad(start, "a torrent ID", .Str) }
+impl core.Wire for TorrentId {
+    fn blank() -> TorrentId { TorrentId { bytes: [0; 20] } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        if r.hex20(src) is .Some(bytes) {
+            x = TorrentId { bytes }
+            return
+        }
+        let start = r.at
+        match TorrentId.of_hex(r.text(src)) { .Some(id) => x = id, .None => r.refuse_text(src, start, "a torrent ID") }
     }
-    fn absent() -> TorrentId fails { std.json.Bad } { fail core.codec.missing("a torrent ID") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_hex(mut out, x.bytes) }
 }
 
 pub fn hex20(s: str) -> Option<[u8; 20]> {
@@ -72,46 +74,40 @@ pub fn InfoHash.id(h: InfoHash) -> TorrentId {
     }
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct InfoHashWire {
-    @std.Json(omit_empty: true) v1: Option<str>
-    @std.Json(omit_empty: true) v2: Option<str>
+    @core.Wire(omit_empty: true) v1: Option<str>
+    @core.Wire(omit_empty: true) v2: Option<str>
 }
 
-const WANTED: str = "a v1 or v2 infohash"
-
-impl std.Json for InfoHash {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.json.put(mut out, mut at, "{")
+impl core.Wire for InfoHash {
+    fn blank() -> InfoHash { .V1([0; 20]) }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let w = core.json.read<InfoHashWire>(src, mut r)
+        match w.hash() { .Some(hash) => x = hash, .None => r.refuse(src, start, "a v1 or v2 infohash", .Str) }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
+        core.json.put(mut out, "{")
         if x.v1() is .Some(v1) {
-            std.json.put(mut out, mut at, "\"v1\":")
-            core.codec.put_hex(mut out, mut at, v1)
-            if x.v2().is_some() { std.json.put(mut out, mut at, ",") }
+            core.json.put(mut out, "\"v1\":")
+            core.json.put_hex(mut out, v1)
         }
         if x.v2() is .Some(v2) {
-            std.json.put(mut out, mut at, "\"v2\":")
-            core.codec.put_hex(mut out, mut at, v2)
+            core.json.put_key(mut out, ",\"v2\":")
+            core.json.put_hex(mut out, v2)
         }
-        std.json.put(mut out, mut at, "}")
+        core.json.put(mut out, "}")
     }
-    fn from_json(bytes: [u8], mut at: u64) -> InfoHash fails { std.json.Bad } { InfoHash.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> InfoHash fails { std.json.Bad } {
-        let start = at
-        let wire = InfoHashWire.from_json_at(bytes, mut at, depth)?
-        let v1: Option<[u8; 20]> = match wire.v1 {
-            .Some(s) => match hex20(s) { .Some(b) => .Some(b), .None => fail core.codec.bad(start, WANTED, .Str) },
-            .None => .None,
-        }
-        let v2: Option<[u8; 32]> = match wire.v2 {
-            .Some(s) => match hex32(s) { .Some(b) => .Some(b), .None => fail core.codec.bad(start, WANTED, .Str) },
-            .None => .None,
-        }
-        match v1 {
-            .Some(a) => match v2 { .Some(b) => .Hybrid { v1: a, v2: b }, .None => .V1(a) },
-            .None => match v2 { .Some(b) => .V2(b), .None => fail core.codec.bad(start, WANTED, .Str) },
-        }
+}
+
+fn InfoHashWire.hash(w: InfoHashWire) -> Option<InfoHash> {
+    let v1: Option<[u8; 20]> = match w.v1 { .Some(s) => .Some(hex20(s)?), .None => .None }
+    let v2: Option<[u8; 32]> = match w.v2 { .Some(s) => .Some(hex32(s)?), .None => .None }
+    match v1 {
+        .Some(a) => .Some(match v2 { .Some(b) => .Hybrid { v1: a, v2: b }, .None => .V1(a) }),
+        .None => .Some(.V2(v2?)),
     }
-    fn absent() -> InfoHash fails { std.json.Bad } { fail core.codec.missing("an infohash") }
 }
 
 /// The ID of a search result: a torrent, or a locator until its `.torrent` is fetched. A locator names
@@ -132,15 +128,17 @@ pub fn ReleaseId.of_text(s: str) -> Option<ReleaseId> {
     match TorrentId.of_hex(s) { .Some(t) => .Some(.Torrent(t)), .None => .None }
 }
 
-impl std.Json for ReleaseId {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
-    fn from_json(bytes: [u8], mut at: u64) -> ReleaseId fails { std.json.Bad } { ReleaseId.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ReleaseId fails { std.json.Bad } {
-        if core.codec.get_hex20(bytes, mut at) is .Some(id) { return .Torrent(TorrentId { bytes: id }) }
-        let start = std.json.skip_ws(bytes, at)
-        match ReleaseId.of_text(std.json.get_str(bytes, mut at)?) { .Some(id) => id, .None => fail core.codec.bad(start, "a release ID", .Str) }
+impl core.Wire for ReleaseId {
+    fn blank() -> ReleaseId { .Torrent(core.Wire.blank()) }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        if r.hex20(src) is .Some(bytes) {
+            x = .Torrent(TorrentId { bytes })
+            return
+        }
+        let start = r.at
+        match ReleaseId.of_text(r.text(src)) { .Some(id) => x = id, .None => r.refuse_text(src, start, "a release ID") }
     }
-    fn absent() -> ReleaseId fails { std.json.Bad } { fail core.codec.missing("a release ID") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.text()) }
 }
 
 /// A unique-prefix reference: 4 to 40 lowercase hex characters, optionally led by `u` for a locator ID.

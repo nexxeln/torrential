@@ -48,7 +48,7 @@ fn failed_of(e: fetch.Error) -> Failed {
 
 /// What the engine writes in its state folder for this user's torrential: where it listens, and the token that lets a
 /// request in.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Access {
     /// The engine's HTTP port on 127.0.0.1.
     pub port: u16
@@ -83,7 +83,7 @@ impl daemon.record.Record for Access {
 
 /// Writes this to `path`, so that only this user can read it.
 pub fn Access.write(a: Access, path: str) needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
-    let text: [u8] = std.json.encode(a)
+    let text: [u8] = core.json.encode(a)
     daemon.files.write_private(path, text)?
 }
 
@@ -205,15 +205,14 @@ pub fn Address.text(a: Address) -> str {
     "https://$authority"
 }
 
-impl std.Json for Address {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
-    fn from_json(bytes: [u8], mut at: u64) -> Address fails { std.json.Bad } { Address.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Address fails { std.json.Bad } {
-        let start = std.json.skip_ws(bytes, at)
-        let text = std.json.get_str(bytes, mut at)?
-        try { Address.parse(text)?.0 } catch { NotAddress { why } => fail core.codec.bad(start, why, .Str) }
+impl core.Wire for Address {
+    fn blank() -> Address { Address.local(0) }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let read: Result<Address, NotAddress> = try { Address.parse(r.text(src))?.0 }
+        match read { .Ok(a) => x = a, .Err(e) => r.refuse_text(src, start, e.why) }
     }
-    fn absent() -> Address fails { std.json.Bad } { fail core.codec.missing("an engine's address") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.text()) }
 }
 
 impl daemon.record.Record for Address {
@@ -286,7 +285,7 @@ fn Reader.line(mut r: Reader) -> str needs { std.sys.Net, std.sys.Poll, std.sys.
 }
 
 /// The next frame, or None when the engine closed the connection between frames.
-pub fn Reader.frame<T: std.Json>(mut r: Reader) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+pub fn Reader.frame<T: core.Wire>(mut r: Reader) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
     if r.held.len() == 0 && !r.more()? { return .None }
     loop {
         let place = try { core.next_frame(r.held.view_of(), 0)? } catch { bad => fail Failed.Unreadable { why: bad.text() } }
@@ -376,7 +375,7 @@ pub fn post(address: Address, token: str, client: Client, request: core.Request,
     let version = ""
     std.url.encode_form(mut version, client.version)
     let headers = [("Authorization", "Bearer $token"), ("Content-Type", "application/json")]
-    let body: [u8] = std.json.encode(request)
+    let body: [u8] = core.json.encode(request)
     let (head, reader) = exchange(address, "POST", "$PATH?version=$version&wire=${client.wire}", headers, body, within)?
     if head.status == 200 { return Answer.Frames(reader) }
     reader.close()

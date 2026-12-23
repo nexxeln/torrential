@@ -184,7 +184,7 @@ fn cast_on(ctx: Ctx, request: core.CastRequest) -> core.Cast needs { Served } fa
     while p.frame() is .Some(text) { all.push(text) }
     p.close()
     expect(!all.is_empty())
-    let read: Option<core.Response> = try std.json.decode<core.Response>(all[all.len() - 1])
+    let read: Option<core.Response> = try core.json.decode<core.Response>(all[all.len() - 1])
     match read { .Some(.Cast { cast }) => cast.clone(), .Some(.Error { error }) => fail error.clone(), _ => fail core.Error.internal("not a cast") }
 }
 
@@ -282,7 +282,7 @@ test "a cast plays a download on the TV through its grant, and the TV's requests
 fn plays_through(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
     let film = film_done(r, ctx, 80, [("Night.mkv", 4 * MI), ("Night.srt", 1000)])?
     let list = tvs(ctx, true)?.tvs
-    expect(std.json.encode(list) == "[{\"id\":\"uuid:fake-tv@${t.ip}\",\"name\":\"Fake TV\",\"address\":\"${t.ip}\",\"plays\":[\"mkv\",\"mp4\"],\"decodes\":\"h264\",\"volume\":true}]")
+    expect(core.json.encode(list) == "[{\"id\":\"uuid:fake-tv@${t.ip}\",\"name\":\"Fake TV\",\"address\":\"${t.ip}\",\"plays\":[\"mkv\",\"mp4\"],\"decodes\":\"h264\",\"volume\":true}]")
 
     let playing = cast_on(ctx, core.CastRequest { tv: .Some("fake"), video: .Some(night_video()?), subtitle: .Some(1), ..of(film) })?
     expect(playing.name == "Night of the Living Dead (1968)" && playing.state == .Playing && playing.subtitle == .Some("Night.srt") && playing.file == .Some(0))
@@ -343,7 +343,7 @@ fn resumes_from_tv(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs
     let until = std.sys.Clock.now() + 12 * SECOND
     while kept_place(ctx)? != length_in(1200.0) { expect(std.sys.Clock.now() < until); nap(100) }
     let all = frames(ctx, .PlayTitle { title: core.TitleRequest { video: night_video()?, source: .None } })
-    let read: Option<core.Response> = try std.json.decode<core.Response>(all[all.len() - 1])
+    let read: Option<core.Response> = try core.json.decode<core.Response>(all[all.len() - 1])
     expect(match read { .Some(.PlayTitle { title, .. }) => title.resume_at == .Some(1200.0), _ => false })
     let _ = control(ctx, .Stop)?
 }

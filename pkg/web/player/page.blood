@@ -138,8 +138,8 @@ pub struct Player {
 
 pub enum Kind { Torrent, Film, Episode }
 
-@derive(std.Json)
-struct PlayAsk { @std.Json(rename: "ref") reference: str, @std.Json(omit_empty: true) file: Option<u32> }
+@derive(core.Wire)
+struct PlayAsk { @core.Wire(rename: "ref") reference: str, @core.Wire(omit_empty: true) file: Option<u32> }
 
 pub fn App.player_mounted(mut a: App) needs { Page } {
     a.jobs_follow()
@@ -164,7 +164,7 @@ fn App.player_open(mut a: App, source: Option<str>) needs { Page } {
     let turn = a.errand_start(.Open)
     match a.route {
         .Watch { target, file } => {
-            let body = std.json.encode(PlayAsk { reference: target.clone(), file })
+            let body = core.json.encode(PlayAsk { reference: target.clone(), file })
             a.player.coming[0].request = a.net.send(mut a.slots, web.net.Ask { path: "/api/play", body, scope: a.scope }, .Player(.Began { turn }))
         }
         .Play { video, .. } => {
@@ -652,10 +652,10 @@ fn App.player_save(mut a: App, time: f64, length: Option<f64>, starts: bool) nee
     }
     let release: Option<str> = match current.started.release { .Some(r) => .Some(r.id.text()), .None => .None }
     let entry = web.api.Position { video: current.started.video, position: time, duration: known, release, tab: a.player.tab.clone(), starts }
-    let _ = a.net.send(mut a.slots, web.net.Ask { path: "/api/watched", body: std.json.encode(entry), keepalive: true }, .Idle)
+    let _ = a.net.send(mut a.slots, web.net.Ask { path: "/api/watched", body: core.json.encode(entry), keepalive: true }, .Idle)
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Forget { video: str }
 
 fn App.player_forget(mut a: App) needs { Page } {
@@ -663,7 +663,7 @@ fn App.player_forget(mut a: App) needs { Page } {
     if current.started.release.is_none() {
         web.storage.forget_position(current.started.play.id, current.started.play.video.index)
     } else {
-        let _ = a.ask_on("/api/watched/forget", std.json.encode(Forget { video: current.started.video }), .Idle)
+        let _ = a.ask_on("/api/watched/forget", core.json.encode(Forget { video: current.started.video }), .Idle)
     }
 }
 
@@ -857,7 +857,7 @@ pub fn App.player_heard(mut a: App, move m: PlayerMsg, ev: web.js.Val, reply: we
             if turn != a.player.coming[i].turn { return }
             if a.player.coming[i].ask.clone() is .Some(ask) {
                 ask.viewer = .Some(a.viewer())
-                a.player.coming[i].request = a.net.send(mut a.slots, web.net.Ask { path: "/api/title/play", body: std.json.encode(ask), want: .Lines, scope: a.scope }, .Player(.Said { errand, turn }))
+                a.player.coming[i].request = a.net.send(mut a.slots, web.net.Ask { path: "/api/title/play", body: core.json.encode(ask), want: .Lines, scope: a.scope }, .Player(.Said { errand, turn }))
             }
         }
         .Said { errand, turn } => if turn == a.player.coming[errand.at()].turn { a.errand_said(errand, reply) },
@@ -866,7 +866,7 @@ pub fn App.player_heard(mut a: App, move m: PlayerMsg, ev: web.js.Val, reply: we
         .Keep(ask) => {
             a.quiet = true
             ask.viewer = .Some(a.viewer())
-            let _ = a.net.send(mut a.slots, web.net.Ask { path: "/api/title/play", body: std.json.encode(ask), want: .Lines }, .Idle)
+            let _ = a.net.send(mut a.slots, web.net.Ask { path: "/api/title/play", body: core.json.encode(ask), want: .Lines }, .Idle)
         }
         .Prime { turn, step } => if turn == a.player.coming[2].turn { a.prime_heard(step, ev) },
         .Back => a.player_back(),

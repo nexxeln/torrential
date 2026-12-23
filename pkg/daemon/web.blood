@@ -36,8 +36,8 @@ fn respond(ctx: daemon.Ctx, request: daemon.http.Request, route: str, asker: dae
         (.Get, "devices") => devices_list(ctx, asker)?,
         (.Post, "devices/add") => devices_add(ctx, asker)?,
         (.Post, "devices/remove") => devices_remove(ctx, asker, body<RemoveDevice>(request)?)?,
-        (.Get, "tvs") => std.json.encode(ctx.casts.list()),
-        (.Post, "tvs") => std.json.encode(ctx.casts.search(body<Fresh>(request)?.fresh)),
+        (.Get, "tvs") => core.json.encode(ctx.casts.list()),
+        (.Post, "tvs") => core.json.encode(ctx.casts.search(body<Fresh>(request)?.fresh)),
         (.Post, "cast") => cast_start(ctx, body<CastStart>(request)?)?,
         (.Post, "cast/switch") => cast_switch(ctx, body<CastSwitch>(request)?)?,
         (.Post, "cast/control") => cast_control(ctx, body<CastControl>(request)?, body<core.CastAction>(request)?)?,
@@ -46,32 +46,32 @@ fn respond(ctx: daemon.Ctx, request: daemon.http.Request, route: str, asker: dae
         (.Post, "watched") => watched(ctx, body<Position>(request)?)?,
         (.Post, "watched/forget") => forget(ctx, body<Forget>(request)?)?,
         (.Post, "library") => shelve(ctx, body<Shelve>(request)?)?,
-        (.Get, "home") => std.json.encode(daemon.titles.home(ctx)?),
-        (.Post, "play") => std.json.encode(play(ctx, body<Play>(request)?)?),
-        (.Get, "version") => std.json.encode(Version { version: ctx.version.clone(), notice: ctx.news.line() }),
+        (.Get, "home") => core.json.encode(daemon.titles.home(ctx)?),
+        (.Post, "play") => core.json.encode(play(ctx, body<Play>(request)?)?),
+        (.Get, "version") => core.json.encode(Version { version: ctx.version.clone(), notice: ctx.news.line() }),
         (.Get, "media") => {
             let (id, file) = file_of(request)?
-            std.json.encode(daemon.media.tracks_of(ctx, id, file)?)
+            core.json.encode(daemon.media.tracks_of(ctx, id, file)?)
         }
-        (.Get, "subtitles/online") => std.json.encode(online_list(ctx, request)?),
+        (.Get, "subtitles/online") => core.json.encode(online_list(ctx, request)?),
         (.Get, "pieces") => {
             let (id, file) = file_of(request)?
-            std.json.encode(FilePieces { pieces: ctx.pieces(id, file)? })
+            core.json.encode(FilePieces { pieces: ctx.pieces(id, file)? })
         }
-        (.Get, "jobs") => std.json.encode(Jobs { jobs: ctx.jobs([])? }),
-        (.Post, "files") => std.json.encode(ctx.files(target(body<Ref>(request)?.reference)?, daemon.METADATA_WAIT)?),
+        (.Get, "jobs") => core.json.encode(Jobs { jobs: ctx.jobs([])? }),
+        (.Post, "files") => core.json.encode(ctx.files(target(body<Ref>(request)?.reference)?, daemon.METADATA_WAIT)?),
         (.Post, "pause" | "resume" | "remove") => {
             let asked = body<Refs>(request)?
             if asked.refs.is_empty() { fail core.Error.new(.Usage, "refs names no download") }
             let changes = match route { "pause" => ctx.pause(asked.refs)?, "resume" => ctx.resume(asked.refs, false)?, _ => ctx.remove(asked.refs, asked.delete)? }
-            std.json.encode(Changes { changes })
+            core.json.encode(Changes { changes })
         }
         _ => fail core.Error.new(.NotFound, "the engine has no ${request.method.text()} /api/$route"),
     }
 }
 
 /// `GET /api/version`.
-@derive(std.Json)
+@derive(core.Wire)
 struct Version {
     version: str
     /// What the update board says, if anything.
@@ -79,35 +79,35 @@ struct Version {
 }
 
 /// `GET /api/pieces`: one character a run of the file, as `Ctx.pieces` writes them.
-@derive(std.Json)
+@derive(core.Wire)
 struct FilePieces { pieces: str }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Jobs { jobs: Vec<core.Job> }
 
 /// `POST /api/pause`, `/api/resume` and `/api/remove`.
-@derive(std.Json)
+@derive(core.Wire)
 struct Changes { changes: Vec<core.Change> }
 
 /// The body of every failed request.
-@derive(std.Json)
+@derive(core.Wire)
 struct ErrorBody { error: core.Error }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Refs {
     refs: Vec<str>
     /// With `remove`, deletes the files of a download in a folder the person chose too.
     delete: bool = false
 }
 
-@derive(std.Json)
-struct Ref { @std.Json(rename: "ref") reference: str }
+@derive(core.Wire)
+struct Ref { @core.Wire(rename: "ref") reference: str }
 
-pub fn failed(e: core.Error) -> str { std.json.encode(ErrorBody { error: e.clone() }) }
+pub fn failed(e: core.Error) -> str { core.json.encode(ErrorBody { error: e.clone() }) }
 
 /// The body of `request`, which names what the route takes.
-fn body<T: std.Json>(request: daemon.http.Request) -> T fails { core.Error } {
-    match (try std.json.decode_bytes<T>(request.body)) {
+fn body<T: core.Wire>(request: daemon.http.Request) -> T fails { core.Error } {
+    match (try core.json.decode_bytes<T>(request.body)) {
         .Ok(read) => read,
         .Err(e) => fail core.Error.new(.Usage, "the request body is not the JSON this route takes: ${core.codec.why(e, request.body)}"),
     }
@@ -169,11 +169,11 @@ fn daemon.http.Connection.whole(mut c: daemon.http.Connection, ctx: daemon.Ctx, 
 
 /// What `POST /api/search` takes. A search can fetch .torrent files and keep fetching after it answers, so it is a JSON POST, which
 /// another website cannot make without a preflight.
-@derive(std.Json)
+@derive(core.Wire)
 struct Search { q: str, category: Option<str> = .None, limit: Option<u16> = .None, fresh: bool = false }
 
 /// A line of `POST /api/search`: the results so far as each source answers, then the last.
-@derive(std.Json) @std.Json(tag: "type", rename_all: "snake_case")
+@derive(core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
 enum SearchLine {
     Update { result: core.SearchResult, pending: Vec<str> },
     Done { result: core.SearchResult },
@@ -201,8 +201,8 @@ fn results(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.
     c.end(ctx)?
 }
 
-fn line<T: std.Json>(message: T) -> Vec<u8> {
-    let text: [u8] = "${std.json.encode(message)}\n"
+fn line<T: core.Wire>(message: T) -> Vec<u8> {
+    let text: [u8] = "${core.json.encode(message)}\n"
     text.to_vec()
 }
 

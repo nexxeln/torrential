@@ -2,7 +2,7 @@
 namespace daemon
 
 fn refused_as(a: Answered) -> str {
-    let error = match (try std.json.decode<daemon.web.ErrorBody>(a.body)) { .Ok(b) => b.error, .Err(_) => return "${a.status} ${a.body}" }
+    let error = match (try core.json.decode<daemon.web.ErrorBody>(a.body)) { .Ok(b) => b.error, .Err(_) => return "${a.status} ${a.body}" }
     "${a.status} ${core.codec.word(error.code)}: ${error.message}"
 }
 
@@ -91,15 +91,15 @@ test "a search tells each source's results as they come, with names made safe" {
     }
 }
 
-@derive(std.Json)
-struct Line { @std.Json(rename: "type") kind: str, result: core.SearchResult, pending: Option<Vec<str>> = .None }
+@derive(core.Wire)
+struct Line { @core.Wire(rename: "type") kind: str, result: core.SearchResult, pending: Option<Vec<str>> = .None }
 
 fn names_as_they_come(ctx: Ctx) needs { Served } {
     let a = posted(ctx, "/api/search", "{\"q\":\"dead\",\"limit\":5}")
     expect(a.status == 200 && a.header("content-type") == .Some("application/x-ndjson"))
     let told: Vec<str> = []
     for text in core.text.split(core.text.trim(a.body), "\n") {
-        let line: Option<Line> = try std.json.decode<Line>(text)
+        let line: Option<Line> = try core.json.decode<Line>(text)
         match line {
             .Some(l) => told.push("${l.kind} ${[r.name.clone() for r in l.result.releases]} pending ${l.pending ?? []}"),
             .None => told.push(text.clone()),
@@ -119,7 +119,7 @@ test "play picks the video and its subtitles and says where they are" {
 }
 
 fn played(a: Answered) -> daemon.web.PlayInfo fails { core.Error } {
-    std.json.decode<daemon.web.PlayInfo>(a.body) catch { _ => fail core.Error.internal("not a play: ${a.status} ${a.body}") }
+    core.json.decode<daemon.web.PlayInfo>(a.body) catch { _ => fail core.Error.internal("not a play: ${a.status} ${a.body}") }
 }
 
 fn picks_the_video(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } fails { core.Error } {

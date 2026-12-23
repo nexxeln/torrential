@@ -1,7 +1,7 @@
 /// `torrential web`: opens the web app the engine serves.
 namespace cli.client
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Web {
     url: str
     /// False when `--no-open` or `--json` kept the browser closed.

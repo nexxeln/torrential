@@ -48,10 +48,10 @@ fn update_notice(paths: daemon.Paths, env: daemon.Env, to: daemon.update.Audienc
     .Some(to.out(env.version(), latest))
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct CheckReport { current: str, latest: str, update_available: bool, policy: daemon.config.Policy }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct UpdateReport { current: str, latest: str, result: str }
 
 pub fn update_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {

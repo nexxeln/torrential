@@ -158,7 +158,7 @@ fn usage_error(why: str, words: Vec<str>) -> core.Error {
     core.Error.new(.Usage, why).hinted(hint).then(hint)
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Completions { shell: str, rc_file: str, line: str }
 
 fn completions(m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Stdio, std.sys.Process } {

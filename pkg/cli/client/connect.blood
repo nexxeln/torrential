@@ -61,7 +61,7 @@ pub fn lost_here(why: daemon.wire.Failed, log: str) -> core.Error {
 /// The answer of an engine that closed the connection where a frame should be.
 fn cut() -> daemon.wire.Failed { daemon.wire.Failed.Ended { why: "unexpected end of file" } }
 
-pub fn unexpected(reply: core.Response) -> core.Error { core.Error.internal("the engine sent an unexpected reply: ${std.json.encode(reply)}") }
+pub fn unexpected(reply: core.Response) -> core.Error { core.Error.internal("the engine sent an unexpected reply: ${core.json.encode(reply)}") }
 
 /// An engine that answered, and how to ask it more. Each request opens a connection of its own.
 @derive(Eq, Show)
@@ -70,17 +70,19 @@ pub struct Conn { pub engine: Engine, token: str, version: str, pub engine_versi
 /// One frame of a streamed reply: an update while the engine works, or the reply that ends it.
 pub enum Frame<U> { Update(U), Reply(core.Response) }
 
-impl<U: std.Json> std.Json for Frame<U> {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { match x { .Update(u) => u.to_json(mut out, mut at), .Reply(r) => r.to_json(mut out, mut at) } }
-    fn from_json(bytes: [u8], mut at: u64) -> Frame<U> fails { std.json.Bad } { Frame.from_json_at<U>(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Frame<U> fails { std.json.Bad } {
-        let start = at
-        match (try U.from_json_at(bytes, mut at, depth)) {
-            .Ok(update) => Frame.Update(update),
-            .Err(_) => { at = start; Frame.Reply(core.Response.from_json_at(bytes, mut at, depth)?) }
+impl<U: core.Wire> core.Wire for Frame<U> {
+    fn blank() -> Frame<U> { .Reply(core.Wire.blank()) }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.place()
+        let update = core.json.read<U>(src, mut r)
+        if !r.failed() {
+            x = .Update(move update)
+            return
         }
+        r.back_to(start)
+        x = .Reply(core.json.read<core.Response>(src, mut r))
     }
-    fn absent() -> Frame<U> fails { std.json.Bad } { fail core.codec.missing("a frame of a reply") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { match x { .Update(u) => core.Wire.write_json(u, mut out), .Reply(reply) => reply.write_json(mut out) } }
 }
 
 /// Sends `request` and answers the reader of its reply, which waits at most the request's limit for each frame.
@@ -112,7 +114,7 @@ fn Conn.replied(c: Conn, move read: Result<Option<core.Response>, daemon.wire.Fa
 
 /// Sends `request`, hands each update the engine sends to `on_update`, and answers the reply that ends the stream. Each
 /// frame comes within the request's limit.
-pub fn Conn.stream<U: std.Json>(c: Conn, request: core.Request, on_update: |U| -> ()) -> core.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+pub fn Conn.stream<U: core.Wire>(c: Conn, request: core.Request, on_update: |U| -> ()) -> core.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
     let reader = c.follow(request)?
     let read: Result<Option<core.Response>, daemon.wire.Failed> = try {
         let last: Option<core.Response> = .None

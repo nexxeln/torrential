@@ -659,7 +659,7 @@ fn power(n: i64) -> f64 {
 /// A number as `serde_json` writes it.
 pub fn Num.text(n: Num) -> str { match n { .Whole(n) => "$n", .Negative(n) => "$n", .Float(f) => float_text(f) } }
 
-fn float_text(f: f64) -> str { std.json.encode(f) }
+fn float_text(f: f64) -> str { core.json.encode(f) }
 
 // ---- what nobody asked for ----
 

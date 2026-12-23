@@ -33,18 +33,18 @@ pub fn stranger(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.
     c.send(ctx, "200 OK", "text/html; charset=utf-8", PAGE_HEADERS, bytes, request)?
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Pair { code: str }
 
 /// `POST /api/pair`: the device a code paired.
-@derive(std.Json)
+@derive(core.Wire)
 struct Paired { device: core.Device }
 
 fn pair(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request) -> bool needs { daemon.http.Serving } fails { daemon.http.Gone } {
     let code = match (try body<Pair>(request)) { .Ok(p) => p.code.clone(), .Err(e) => return c.json(ctx, "400 Bad Request", failed(e), request)? }
     match (try ctx.devices.pair(code, request.agent, c.peer.ip(), daemon.log.now())) {
         .Ok(paired) => {
-            let text = std.json.encode(Paired { device: paired.0.clone() })
+            let text = core.json.encode(Paired { device: paired.0.clone() })
             let headers = "Cache-Control: no-store\r\n${set_cookie(paired.1, ctx.devices.addressing().exposure.secure(request.host()))}"
             let bytes: [u8] = text
             c.send(ctx, "200 OK", "application/json", headers, bytes, request)?
@@ -54,12 +54,12 @@ fn pair(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Req
 }
 
 /// `GET /api/me`: whether the browser asking is this machine or a paired device.
-@derive(std.Json)
-@std.Json(tag: "asker", rename_all: "snake_case")
+@derive(core.Wire)
+@core.Wire(tag: "asker", rename_all: "snake_case")
 enum Me { Device { device: Option<core.Device> }, Mac }
 
 fn me(ctx: daemon.Ctx, asker: daemon.devices.Asker) -> str {
-    std.json.encode(match asker { .Device { id } => Me.Device { device: ctx.devices.device(id) }, _ => Me.Mac })
+    core.json.encode(match asker { .Device { id } => Me.Device { device: ctx.devices.device(id) }, _ => Me.Mac })
 }
 
 /// `GET /api/devices`.
@@ -74,7 +74,7 @@ fn devices_add(ctx: daemon.Ctx, asker: daemon.devices.Asker) -> str needs { daem
     shown(ctx.devices.add(ctx.http_port, daemon.log.now())?)
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct RemoveDevice { id: str }
 
 /// `POST /api/devices/remove`.
@@ -89,12 +89,12 @@ fn local_only(asker: daemon.devices.Asker) fails { core.Error } {
 }
 
 /// The devices as the web app shows them, with the offer's QR code.
-@derive(std.Json)
+@derive(core.Wire)
 struct ShownDevices { devices: Vec<core.Device>, offer: Option<ShownOffer>, unreachable: Option<str> }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct ShownOffer {
-    @std.Json(flatten)
+    @core.Wire(flatten)
     offer: core.PairingOffer
     /// Rows of `1` and `0`, without the quiet zone.
     qr: Vec<str>
@@ -102,5 +102,5 @@ struct ShownOffer {
 
 fn shown(list: core.DeviceList) -> str {
     let offer: Option<ShownOffer> = match list.offer { .Some(o) => .Some(ShownOffer { offer: o.clone(), qr: daemon.qr.qr(o.url) }), .None => .None }
-    std.json.encode(ShownDevices { devices: list.devices.clone(), offer, unreachable: list.unreachable.clone() })
+    core.json.encode(ShownDevices { devices: list.devices.clone(), offer, unreachable: list.unreachable.clone() })
 }

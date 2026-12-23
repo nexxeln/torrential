@@ -43,7 +43,7 @@ fn line_text(line: str) -> str {
         let (video, id, file, at) = (part(line, "video"), part(line, "play.id"), part(line, "play.video.index"), part(line, "resume_at"))
         return "playing ${unquoted(video)} ${unquoted(id)[0..6]} file $file at $at"
     }
-    let step: Option<core.AttemptEvent> = try std.json.decode<core.AttemptEvent>(line)
+    let step: Option<core.AttemptEvent> = try core.json.decode<core.AttemptEvent>(line)
     match step { .Some(s) => step_text(s), .None => "not a step: $line" }
 }
 
@@ -77,7 +77,7 @@ fn going_on() -> str {
 }
 
 /// The home the command line reads, as the web app reads it.
-fn home_by_socket(ctx: Ctx) -> str needs { Served } { match reply_to(ctx, .Home) { .Home { home } => std.json.encode(home), other => "$other" } }
+fn home_by_socket(ctx: Ctx) -> str needs { Served } { match reply_to(ctx, .Home) { .Home { home } => core.json.encode(home), other => "$other" } }
 
 fn gone_from_the_engine(ctx: Ctx, id: core.TorrentId) needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now() + 5 * SECOND
@@ -348,7 +348,7 @@ fn web_matroska(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Sh
     let skipped = "b1b1b1 {\"reason\":\"unplayable\",\"container\":\"mkv\",\"text\":\"its .mkv file needs ffmpeg, which is not installed\"}"
     alike([line_text(l) for l in web_play(ctx, NIGHT_ASK)], [
         "resolved tt0063350 Night of the Living Dead", "searched 1", "trying 1 of 1 ${film.name}", "check file_list", "skipped $skipped",
-        "failed no_source: no source of Night of the Living Dead (1968) plays in the browser without ffmpeg [${std.json.encode(skipped)}]",
+        "failed no_source: no source of Night of the Living Dead (1968) plays in the browser without ffmpeg [${core.json.encode(skipped)}]",
     ])
     match final_reply(ctx, .PlayTitle { title: title_request(.None)? }) {
         .PlayTitle { reply, title } => {
@@ -403,7 +403,7 @@ fn web_failed_last(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync
     alike(sources_listed(ctx), after)
     // The command line lists the same order.
     match reply_to(ctx, .Sources { video: core.VideoRef.parse("tt0063350")? }) {
-        .Sources { sources } => alike(["\"${r.name}\" ${match r.failed { .Some(why) => std.json.encode(why), .None => "-" }}" for r in sources.result.releases], after),
+        .Sources { sources } => alike(["\"${r.name}\" ${match r.failed { .Some(why) => core.json.encode(why), .None => "-" }}" for r in sources.result.releases], after),
         other => alike(["$other"], ["sources"]),
     }
     // The download that played plays again first.
@@ -422,7 +422,7 @@ fn web_same_page(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.S
     let _ = posted(ctx, "/api/watched", seen_at("tt0063350", "60.0", "5760.0"))
     let page = gets(ctx, "/api/title?id=tt0063350")
     expect(page.status == 200)
-    match reply_to(ctx, .Title { id: core.TitleId.parse("tt0063350")? }) { .Title { title } => alike([std.json.encode(title)], [page.body.clone()]), other => alike(["$other"], ["a title"]) }
+    match reply_to(ctx, .Title { id: core.TitleId.parse("tt0063350")? }) { .Title { title } => alike([core.json.encode(title)], [page.body.clone()]), other => alike(["$other"], ["a title"]) }
     let at = part(page.body, "watched.0.at")
     expect(core.text.parse_u64(at).is_some())
     let whole: Vec<(str, str)> = [
@@ -491,7 +491,7 @@ fn ranked_as(ctx: Ctx, phone: Phone, path: str) -> str needs { Served } {
 
 /// What the last search was ranked for, as `ranked_as` reads it.
 fn played_as(made_up: std.sync.Shared<daemon.fake.Search>) -> str {
-    let profile = std.json.encode(made_up.with { s => s.ranked_for() })
+    let profile = core.json.encode(made_up.with { s => s.ranked_for() })
     "${part(profile, "screen")} ${part(profile, "playback")}"
 }
 
@@ -554,7 +554,7 @@ fn web_no_display(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.
     let decoders = "{\"h264\":\"software\",\"hevc\":\"no\",\"av1\":\"no\"}"
     let _ = plays_on(ctx, mac(ctx), asked_on("{\"width\":800,\"height\":600,\"scale\":1,\"playback\":\"h264\",\"decoders\":$decoders}"))
     reads(played_as(made_up), headless)
-    reads(part(std.json.encode(made_up.with { s => s.ranked_for() }), "player"), "{\"kind\":\"browser\",\"playback\":\"h264\",\"measured\":\"sd\",\"decoders\":$decoders}")
+    reads(part(core.json.encode(made_up.with { s => s.ranked_for() }), "player"), "{\"kind\":\"browser\",\"playback\":\"h264\",\"measured\":\"sd\",\"decoders\":$decoders}")
 }
 
 test "title web: a browser on a machine without a display ranks for the screen it measured and how it decodes" {

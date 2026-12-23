@@ -9,7 +9,7 @@ pub fn arch() -> Option<core.Arch> { match std.os.host_cpu() { .Aarch64 => .Some
 
 pub fn detect(env: daemon.Env) -> core.Machine needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Error } {
     if env.hook(daemon.hooks.MACHINE) is .Some(json) {
-        return try { std.json.decode<core.Machine>(json)? } catch {
+        return try { core.json.decode<core.Machine>(json)? } catch {
             e => fail core.Error.new(.Usage, "${daemon.hooks.MACHINE} is not a machine: $e"),
         }
     }
@@ -57,24 +57,24 @@ priv fn first_apple_language(list: str) -> Option<core.Language> {
     .None
 }
 
-@derive(std.Json)
-priv struct Profiler { @std.Json(rename: "SPDisplaysDataType") gpus: Vec<Gpu> = [] }
+@derive(core.Wire)
+priv struct Profiler { @core.Wire(rename: "SPDisplaysDataType") gpus: Vec<Gpu> = [] }
 
-@derive(std.Json)
-priv struct Gpu { @std.Json(rename: "spdisplays_ndrvs") displays: Vec<Profiled> = [] }
+@derive(core.Wire)
+priv struct Gpu { @core.Wire(rename: "spdisplays_ndrvs") displays: Vec<Profiled> = [] }
 
-@derive(std.Json)
+@derive(core.Wire)
 priv struct Profiled {
     /// The panel, as `spdisplays_3024x1964Retina`.
-    @std.Json(rename: "spdisplays_pixelresolution") panel: Option<str> = .None
+    @core.Wire(rename: "spdisplays_pixelresolution") panel: Option<str> = .None
     /// The frame the desktop draws, as `3600 x 2338`, which a scaled mode makes larger than the panel.
-    @std.Json(rename: "_spdisplays_pixels") pixels: Option<str> = .None
+    @core.Wire(rename: "_spdisplays_pixels") pixels: Option<str> = .None
     /// As `spdisplays_built-in-liquid-retina-xdr`.
-    @std.Json(rename: "spdisplays_display_type") kind: Option<str> = .None
+    @core.Wire(rename: "spdisplays_display_type") kind: Option<str> = .None
 }
 
 priv fn profiled_display(json: str) -> Option<core.Display> {
-    let read: Result<Profiler, std.json.Bad> = try std.json.decode<Profiler>(json)
+    let read: Result<Profiler, std.json.Bad> = try core.json.decode<Profiler>(json)
     let profiler = match read { .Ok(p) => p.clone(), .Err(_) => return .None }
     let best: Option<core.Display> = .None
     for gpu in profiler.gpus {

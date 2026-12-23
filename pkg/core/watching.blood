@@ -38,23 +38,22 @@ pub fn Watched.finished(w: Watched) -> bool { is_finished(w.position, w.duration
 
 /// Where a person stopped, as it goes on the wire: whether they finished, and not the release. A read has no
 /// release.
-@derive(std.Json)
-struct WatchedWire { video: VideoRef, position: f64, duration: Option<f64>, @std.Json(raw) finished: str = "null", at: i64 }
+@derive(core.Wire)
+struct WatchedWire { video: VideoRef, position: f64, duration: Option<f64>, @core.Wire(raw) finished: str = "null", at: i64 }
 
-impl std.Json for Watched {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        WatchedWire { video: x.video.clone(), position: x.position, duration: x.duration, finished: std.json.encode(x.finished()), at: x.at }.to_json(mut out, mut at)
+impl core.Wire for Watched {
+    fn blank() -> Watched { Watched { video: core.Wire.blank(), position: 0.0, duration: .None, at: 0 } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let WatchedWire { video, position, duration, at, .. } = core.json.read<WatchedWire>(src, mut r)
+        x = Watched { video, position, duration, at }
     }
-    fn from_json(bytes: [u8], mut at: u64) -> Watched fails { std.json.Bad } { Watched.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Watched fails { std.json.Bad } {
-        let w = WatchedWire.from_json_at(bytes, mut at, depth)?
-        Watched { video: w.video.clone(), position: w.position, duration: w.duration, at: w.at }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
+        WatchedWire { video: x.video.clone(), position: x.position, duration: x.duration, finished: core.json.encode(x.finished()), at: x.at }.write_json(mut out)
     }
-    fn absent() -> Watched fails { std.json.Bad } { fail core.codec.missing("where a person stopped") }
 }
 
 /// What Play on a title page plays.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Next {
     pub video: VideoRef
     /// Seconds to resume at, or None to start from the beginning.
@@ -145,7 +144,7 @@ fn unfinished(watched: [Watched], video: VideoRef) -> Option<Next> {
 }
 
 /// The title a download was made for, and what of it the download holds.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct TitleLink {
     pub title: TitleId
     pub span: Span
@@ -154,7 +153,7 @@ pub struct TitleLink {
 }
 
 /// One step of a title play. The web app reads these as NDJSON lines, and the last is `playing` or `failed`.
-@derive(Eq, Show, std.Json) @std.Json(tag: "type", rename_all: "snake_case")
+@derive(Eq, Show, core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
 pub enum AttemptEvent {
     Resolved { video: VideoRef, title: TitleCard, episode: Option<EpisodeInfo> },
     Searched { found: u32, sources: Vec<SourceReport> },
@@ -167,5 +166,5 @@ pub enum AttemptEvent {
 }
 
 /// What a play waits for from the source under test.
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum Check { FileList, Start, FirstBytes }

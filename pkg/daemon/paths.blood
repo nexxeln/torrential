@@ -140,7 +140,7 @@ pub fn Paths.startup_error(p: Paths) -> str { daemon.files.join(p.state, "engine
 /// Keeps why the engine could not start, for the client that started it to report.
 pub fn Paths.record_startup_error(p: Paths, error: core.Error) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let file = p.startup_error()
-    let text: [u8] = std.json.encode(error)
+    let text: [u8] = core.json.encode(error)
     try { std.sys.Fs.write(file, text.to_vec())? } catch {
         std.sys.IoError { kind, path } => daemon.log.lost("write $file", daemon.files.why(std.sys.IoError { kind, path })),
     }
@@ -150,7 +150,7 @@ pub fn Paths.record_startup_error(p: Paths, error: core.Error) needs { std.sys.C
 /// error.
 pub fn Paths.recorded_startup_error(p: Paths) -> Option<core.Error> needs { std.sys.Fs } fails { std.json.Bad } {
     match daemon.files.text(p.startup_error()) {
-        .Some(text) => .Some(std.json.decode<core.Error>(text)?),
+        .Some(text) => .Some(core.json.decode<core.Error>(text)?),
         .None => .None,
     }
 }

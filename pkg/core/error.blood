@@ -2,7 +2,7 @@
 namespace core
 
 /// Every failure torrential reports. The code is the contract; messages are for people.
-@derive(Copy, Eq, Hash, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Hash, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum ErrorCode {
     Usage,
     ConfirmationRequired,
@@ -48,41 +48,41 @@ pub const ERROR_CODES: [ErrorCode; 27] = [
 pub fn ErrorCode.word(c: ErrorCode) -> str { core.codec.word(c) }
 
 /// What an `ambiguous_ref` candidate is.
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, core.Wire)
 pub enum CandidateKind {
-    @std.Json(rename: "download") Download,
-    @std.Json(rename: "search result") SearchResult,
+    @core.Wire(rename: "download") Download,
+    @core.Wire(rename: "search result") SearchResult,
 }
 
 /// One candidate listed by an `ambiguous_ref` error.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Candidate { pub id: str, pub name: str, pub kind: CandidateKind }
 
-@derive(Eq, Show, std.Json) pub struct Space { pub required: u64, pub available: u64 }
-@derive(Eq, Show, std.Json) pub struct Sandbox { pub signal: str, pub harness: Option<str> }
-@derive(Eq, Show, std.Json) pub struct Versions { pub client: str, pub daemon: str }
+@derive(Eq, Show, core.Wire) pub struct Space { pub required: u64, pub available: u64 }
+@derive(Eq, Show, core.Wire) pub struct Sandbox { pub signal: str, pub harness: Option<str> }
+@derive(Eq, Show, core.Wire) pub struct Versions { pub client: str, pub daemon: str }
 
 /// Structured context that lets an agent act on an error without parsing its message. One of its
 /// members is set, and names what the error carries.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Details {
-    @std.Json(omit_empty: true) pub candidates: Option<Vec<Candidate>> = .None
-    @std.Json(omit_empty: true) pub sources: Option<Vec<SourceReport>> = .None
-    @std.Json(omit_empty: true) pub space: Option<Space> = .None
-    @std.Json(omit_empty: true) pub sandbox: Option<Sandbox> = .None
-    @std.Json(omit_empty: true) pub versions: Option<Versions> = .None
-    @std.Json(omit_empty: true) pub paths: Option<Vec<str>> = .None
+    @core.Wire(omit_empty: true) pub candidates: Option<Vec<Candidate>> = .None
+    @core.Wire(omit_empty: true) pub sources: Option<Vec<SourceReport>> = .None
+    @core.Wire(omit_empty: true) pub space: Option<Space> = .None
+    @core.Wire(omit_empty: true) pub sandbox: Option<Sandbox> = .None
+    @core.Wire(omit_empty: true) pub versions: Option<Versions> = .None
+    @core.Wire(omit_empty: true) pub paths: Option<Vec<str>> = .None
     /// The releases a title play tried, and why each did not start.
-    @std.Json(omit_empty: true) pub tried: Option<Vec<Tried>> = .None
+    @core.Wire(omit_empty: true) pub tried: Option<Vec<Tried>> = .None
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Error {
     pub code: ErrorCode
     pub message: str
-    @std.Json(omit_empty: true) pub hint: Option<str>
-    @std.Json(omit_empty: true) pub details: Option<Details>
-    @std.Json(omit_empty: true) pub next: Option<str>
+    @core.Wire(omit_empty: true) pub hint: Option<str>
+    @core.Wire(omit_empty: true) pub details: Option<Details>
+    @core.Wire(omit_empty: true) pub next: Option<str>
 }
 
 pub fn Error.new(code: ErrorCode, message: str) -> Error {
@@ -129,18 +129,27 @@ pub fn Outcome.is_ok(o: Outcome) -> bool { o is .Ok { .. } | .Cached { .. } }
 pub struct SourceReport { pub source: str, pub outcome: Outcome, pub elapsed_ms: u32 }
 
 /// A report as it goes on the wire, with the outcome's own members beside the source's.
-@derive(std.Json)
+@derive(core.Wire)
 struct ReportWire {
     source: str
     outcome: str
-    @std.Json(omit_empty: true) results: Option<u32> = .None
-    @std.Json(omit_empty: true) status: Option<u16> = .None
-    @std.Json(omit_empty: true) reason: Option<str> = .None
+    @core.Wire(omit_empty: true) results: Option<u32> = .None
+    @core.Wire(omit_empty: true) status: Option<u16> = .None
+    @core.Wire(omit_empty: true) reason: Option<str> = .None
     elapsed_ms: u32
 }
 
-impl std.Json for SourceReport {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+impl core.Wire for SourceReport {
+    fn blank() -> SourceReport { SourceReport { source: "", outcome: .Timeout, elapsed_ms: 0 } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let w = core.json.read<ReportWire>(src, mut r)
+        match w.outcome() {
+            .Some(outcome) => x = SourceReport { source: w.source.clone(), outcome, elapsed_ms: w.elapsed_ms },
+            .None => r.refuse(src, start, "a source's outcome", .Str),
+        }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
         let w = ReportWire { source: x.source.clone(), outcome: "", elapsed_ms: x.elapsed_ms }
         match x.outcome {
             .Ok { results } => { w.outcome = "ok"; w.results = .Some(results) }
@@ -151,26 +160,21 @@ impl std.Json for SourceReport {
             .BadResponse { reason } => { w.outcome = "bad_response"; w.reason = .Some(reason.clone()) }
             .Irrelevant => w.outcome = "irrelevant",
         }
-        w.to_json(mut out, mut at)
+        w.write_json(mut out)
     }
-    fn from_json(bytes: [u8], mut at: u64) -> SourceReport fails { std.json.Bad } { SourceReport.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SourceReport fails { std.json.Bad } {
-        let start = at
-        let w = ReportWire.from_json_at(bytes, mut at, depth)?
-        let bad = core.codec.bad(start, "a source's outcome", .Str)
-        let outcome: Outcome = match w.outcome {
-            "ok" => match w.results { .Some(results) => .Ok { results }, .None => fail bad },
-            "cached" => match w.results { .Some(results) => .Cached { results }, .None => fail bad },
-            "timeout" => .Timeout,
-            "http" => match w.status { .Some(status) => .Http { status }, .None => fail bad },
-            "connect" => match w.reason { .Some(reason) => .Connect { reason: reason.clone() }, .None => fail bad },
-            "bad_response" => match w.reason { .Some(reason) => .BadResponse { reason: reason.clone() }, .None => fail bad },
-            "irrelevant" => .Irrelevant,
-            _ => fail bad,
-        }
-        SourceReport { source: w.source.clone(), outcome, elapsed_ms: w.elapsed_ms }
+}
+
+fn ReportWire.outcome(w: ReportWire) -> Option<Outcome> {
+    match w.outcome {
+        "ok" => .Some(.Ok { results: w.results? }),
+        "cached" => .Some(.Cached { results: w.results? }),
+        "timeout" => .Some(.Timeout),
+        "http" => .Some(.Http { status: w.status? }),
+        "connect" => .Some(.Connect { reason: w.reason.clone()? }),
+        "bad_response" => .Some(.BadResponse { reason: w.reason.clone()? }),
+        "irrelevant" => .Some(.Irrelevant),
+        _ => .None,
     }
-    fn absent() -> SourceReport fails { std.json.Bad } { fail core.codec.missing("a source's report") }
 }
 
 /// Why a play moved past a source.
@@ -204,17 +208,23 @@ pub fn Skip.text(s: Skip) -> str {
 }
 
 /// A skip as it goes on the wire: with `text`, which says it in plain words. A read leaves that out.
-@derive(std.Json)
+@derive(core.Wire)
 struct SkipWire {
     reason: str
-    @std.Json(omit_empty: true) waited_s: Option<u32> = .None
-    @std.Json(omit_empty: true) container: Option<str> = .None
-    @std.Json(omit_empty: true) error: Option<Error> = .None
-    @std.Json(omit_empty: true) text: Option<str> = .None
+    @core.Wire(omit_empty: true) waited_s: Option<u32> = .None
+    @core.Wire(omit_empty: true) container: Option<str> = .None
+    @core.Wire(omit_empty: true) error: Option<Error> = .None
+    @core.Wire(omit_empty: true) text: Option<str> = .None
 }
 
-impl std.Json for Skip {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+impl core.Wire for Skip {
+    fn blank() -> Skip { .NoVideo }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let w = core.json.read<SkipWire>(src, mut r)
+        match w.skip() { .Some(s) => x = s, .None => r.refuse(src, start, "why a source was skipped", .Str) }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
         let w = SkipWire { reason: "", text: .Some(x.text()) }
         match x {
             .NoFileList { waited_s } => { w.reason = "no_file_list"; w.waited_s = .Some(waited_s) }
@@ -226,27 +236,23 @@ impl std.Json for Skip {
             .Stalled => w.reason = "stalled",
             .Failed { error } => { w.reason = "failed"; w.error = .Some(error.clone()) }
         }
-        w.to_json(mut out, mut at)
+        w.write_json(mut out)
     }
-    fn from_json(bytes: [u8], mut at: u64) -> Skip fails { std.json.Bad } { Skip.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Skip fails { std.json.Bad } {
-        let start = at
-        let w = SkipWire.from_json_at(bytes, mut at, depth)?
-        let bad = core.codec.bad(start, "why a source was skipped", .Str)
-        match w.reason {
-            "no_file_list" => match w.waited_s { .Some(waited_s) => .NoFileList { waited_s }, .None => fail bad },
-            "no_video" => .NoVideo,
-            "unplayable" => match w.container { .Some(c) => .Unplayable { container: c.clone() }, .None => fail bad },
-            "not_on_tv" => match w.container { .Some(c) => .NotOnTv { container: c.clone() }, .None => fail bad },
-            "too_large" => match w.error { .Some(e) => .TooLarge { error: e.clone() }, .None => fail bad },
-            "no_data" => match w.waited_s { .Some(waited_s) => .NoData { waited_s }, .None => fail bad },
-            "stalled" => .Stalled,
-            "failed" => match w.error { .Some(e) => .Failed { error: e.clone() }, .None => fail bad },
-            _ => fail bad,
-        }
-    }
-    fn absent() -> Skip fails { std.json.Bad } { fail core.codec.missing("why a source was skipped") }
 }
 
-@derive(Eq, Show, std.Json)
+fn SkipWire.skip(w: SkipWire) -> Option<Skip> {
+    match w.reason {
+        "no_file_list" => .Some(.NoFileList { waited_s: w.waited_s? }),
+        "no_video" => .Some(.NoVideo),
+        "unplayable" => .Some(.Unplayable { container: w.container.clone()? }),
+        "not_on_tv" => .Some(.NotOnTv { container: w.container.clone()? }),
+        "too_large" => .Some(.TooLarge { error: w.error.clone()? }),
+        "no_data" => .Some(.NoData { waited_s: w.waited_s? }),
+        "stalled" => .Some(.Stalled),
+        "failed" => .Some(.Failed { error: w.error.clone()? }),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show, core.Wire)
 pub struct Tried { pub release: ReleaseId, pub reason: Skip }

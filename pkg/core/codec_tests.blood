@@ -1,11 +1,11 @@
 namespace core.codec
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Asked { q: str, limit: u32 = 10 }
 
 fn said(src: str) -> str {
     let bytes: [u8] = src
-    match (try std.json.decode_bytes<Asked>(bytes)) { .Ok(_) => "read", .Err(e) => why(e, bytes) }
+    match (try core.json.decode_bytes<Asked>(bytes)) { .Ok(_) => "read", .Err(e) => why(e, bytes) }
 }
 
 test "a client reads why its JSON was refused" {

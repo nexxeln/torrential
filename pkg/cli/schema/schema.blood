@@ -1,7 +1,7 @@
 /// Every command, flag, exit code, and error code as JSON, for programs that drive torrential.
 namespace cli.schema
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Schema {
     version: str
     commands: Vec<Command>
@@ -11,37 +11,37 @@ struct Schema {
     fields: Vec<Field>
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Command {
     name: str
     about: str
     arguments: Vec<Argument>
     flags: Vec<Flag>
-    @std.Json(omit_empty: true) subcommands: Vec<Command>
+    @core.Wire(omit_empty: true) subcommands: Vec<Command>
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Argument { name: str, help: str, required: bool, repeatable: bool }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Flag {
     name: str
     help: str
     takes_value: bool
     repeatable: bool
-    @std.Json(omit_empty: true) value_name: Option<str>
-    @std.Json(omit_empty: true) values: Vec<str>
-    @std.Json(omit_empty: true) default: Option<str>
+    @core.Wire(omit_empty: true) value_name: Option<str>
+    @core.Wire(omit_empty: true) values: Vec<str>
+    @core.Wire(omit_empty: true) default: Option<str>
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Exit { code: u8, meaning: str }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Failure { code: str, exit: u8, retryable: bool }
 
 /// A member of the JSON other commands print, and what it says.
-@derive(std.Json)
+@derive(core.Wire)
 struct Field { name: str, help: str }
 
 /// The document `torrential schema` prints, for a torrential of `version`.

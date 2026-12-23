@@ -64,7 +64,7 @@ struct Hashes {
     saving: std.sync.Semaphore
 }
 
-@derive(Eq, std.Json)
+@derive(Eq, core.Wire)
 struct StoredHash { url: str, modified: Option<i64>, hash: core.InfoHash, size: Option<u64>, trackers: Vec<str> }
 
 fn Hashes.new(move known: std.BTreeMap<HashKey, Metainfo>) -> Hashes {
@@ -117,7 +117,7 @@ fn stored_hashes(store: Store) -> std.BTreeMap<HashKey, Metainfo> needs { std.sy
 }
 
 fn read_hashes(body: [u8]) -> Vec<StoredHash> {
-    let all: Option<Vec<StoredHash>> = try std.json.decode_bytes<Vec<StoredHash>>(body)
+    let all: Option<Vec<StoredHash>> = try core.json.decode_bytes<Vec<StoredHash>>(body)
     all ?? []
 }
 
@@ -133,7 +133,7 @@ fn Stores.save(s: Stores) needs { std.sys.Fs, std.sys.Clock } {
         // The map is in the order 0.8.1 writes them: by address, then by time.
         let rows: Vec<StoredHash> = []
         all.for_each { key, meta => rows.push(StoredHash { url: key.url.clone(), modified: key.modified, hash: meta.hash, size: meta.size, trackers: meta.trackers.clone() }) }
-        if !s.store.put(HASHES, std.bytes.of_str(std.json.encode_pretty(rows))) { s.hashes.unsaved.store(true, .SeqCst) }
+        if !s.store.put(HASHES, std.bytes.of_str(core.json.encode_pretty(rows))) { s.hashes.unsaved.store(true, .SeqCst) }
     }
     s.hashes.saving.release(1)
 }

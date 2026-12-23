@@ -84,7 +84,7 @@ pub fn job_doc(job: core.Job) -> cli.output.Doc {
 pub fn status_run(conn: Conn, refs: Vec<str>, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     let detail = refs.len() == 1
     match conn.ask(.Status { refs: refs.clone() })? {
-        .Jobs { jobs } => cli.output.emit(mode, if detail { job_doc(jobs[0]) } else { jobs_doc(jobs) }, std.json.encode(core.Response.Jobs { jobs })),
+        .Jobs { jobs } => cli.output.emit(mode, if detail { job_doc(jobs[0]) } else { jobs_doc(jobs) }, core.json.encode(core.Response.Jobs { jobs })),
         other => fail unexpected(other),
     }
 }

@@ -60,7 +60,7 @@ pub struct Picker {
     turn: u32 = 0
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Fresh { fresh: bool }
 
 pub struct CastReply { pub cast: core.Cast }
@@ -95,12 +95,12 @@ pub fn App.cast_changed(mut a: App, cast: core.Cast) needs { Page } {
 
 /// Looks for TVs, so each source of a list can go to one. A search in the last 30 seconds answers at once.
 pub fn App.tvs_find(mut a: App) needs { Page } {
-    let _ = a.ask_on("/api/tvs", std.json.encode(Fresh { fresh: false }), .Cast(.Searched))
+    let _ = a.ask_on("/api/tvs", core.json.encode(Fresh { fresh: false }), .Cast(.Searched))
 }
 
 fn App.picker_look(mut a: App, fresh: bool) needs { Page } {
     a.picker.looking = .Now
-    let _ = a.ask_on("/api/tvs", std.json.encode(Fresh { fresh }), .Cast(.Looked { turn: a.picker.turn }))
+    let _ = a.ask_on("/api/tvs", core.json.encode(Fresh { fresh }), .Cast(.Looked { turn: a.picker.turn }))
 }
 
 fn App.picker_shut(mut a: App) needs { Page } {
@@ -188,7 +188,7 @@ fn App.cast_heard(mut a: App, move m: CastMsg, ev: web.js.Val, reply: web.api.Re
             start.tv = .Some(tv)
             let back: Option<str> = .None
             if a.picker.look == Place.Player { a.player_cast(mut start, mut back) }
-            let _ = a.ask_on("/api/cast", std.json.encode(start), .Cast(.Sent { turn: a.picker.turn, back }))
+            let _ = a.ask_on("/api/cast", core.json.encode(start), .Cast(.Sent { turn: a.picker.turn, back }))
         }
         .Sent { turn, back } => match (try reply.read<CastReply>()) {
             .Ok(r) => {

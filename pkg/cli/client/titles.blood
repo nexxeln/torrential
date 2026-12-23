@@ -244,14 +244,14 @@ fn findable(e: core.Error, video: core.VideoRef) -> core.Error {
 pub fn titles_run(conn: Conn, words: Vec<str>, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     let words = core.text.join(words, " ")
     match conn.ask(.Titles { words: words.clone() })? {
-        .Titles { titles } => cli.output.emit(mode, titles_doc(titles, words), std.json.encode(core.Response.Titles { titles })),
+        .Titles { titles } => cli.output.emit(mode, titles_doc(titles, words), core.json.encode(core.Response.Titles { titles })),
         other => fail unexpected(other),
     }
 }
 
 pub fn title_run(conn: Conn, video: core.VideoRef, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     match (try conn.ask(.Title { id: video.title.clone() })) {
-        .Ok(.Title { title }) => cli.output.emit(mode, title_doc(title), std.json.encode(core.Response.Title { title: title.clone() })),
+        .Ok(.Title { title }) => cli.output.emit(mode, title_doc(title), core.json.encode(core.Response.Title { title: title.clone() })),
         .Ok(other) => fail findable(unexpected(other), video),
         .Err(e) => fail findable(e, video),
     }

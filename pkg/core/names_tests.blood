@@ -158,9 +158,9 @@ test "a language goes by its code, its name or a locale" {
     let names: Vec<(str, str)> = [("en-IN", "English"), ("fr_FR.UTF-8", "French"), ("zh-Hans-CN", "Chinese"), ("sw-KE", "sw")]
     for n in names { assert Language.from_locale(n.0).get()?.name() == n.1 }
     for code in CODES { assert Language.of(code).get()?.track_codes().len() > 1 }
-    let ml = std.json.decode<Language>("\"ml\"")?
+    let ml = core.json.decode<Language>("\"ml\"")?
     assert ml.name() == "Malayalam"
-    assert std.json.encode(ml) == "\"ml\""
+    assert core.json.encode(ml) == "\"ml\""
 }
 
 test "names say their architectures" {

@@ -111,21 +111,21 @@ struct Place {
 }
 
 /// A line from the player that says a property changed. `data` is as the player wrote it.
-@derive(std.Json)
-struct Said { event: str = "", name: str = "", @std.Json(raw) data: str = "null" }
+@derive(core.Wire)
+struct Said { event: str = "", name: str = "", @core.Wire(raw) data: str = "null" }
 
 /// Takes in one line from the player. Answers true when the player resumes.
 fn Place.heard(mut p: Place, line: str) -> bool {
-    let said: Option<Said> = try std.json.decode<Said>(line)
+    let said: Option<Said> = try core.json.decode<Said>(line)
     let said = said ?? return false
     if said.event != "property-change" { return false }
-    let number: Option<f64> = try std.json.decode<f64>(said.data)
+    let number: Option<f64> = try core.json.decode<f64>(said.data)
     let seconds: Option<f64> = match number { .Some(at) => if at >= 0.0 && at <= std.f64.MAX { .Some(at) } else { .None }, .None => .None }
     match said.name {
         "time-pos" => if seconds.is_some() { p.position = seconds },
         "duration" => if seconds is .Some(length) { if length > 0.0 { p.duration = seconds } },
         "pause" => {
-            let now: Option<bool> = try std.json.decode<bool>(said.data)
+            let now: Option<bool> = try core.json.decode<bool>(said.data)
             let paused = now ?? p.paused
             let resumed = p.paused && !paused
             p.paused = paused

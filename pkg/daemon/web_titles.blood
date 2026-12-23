@@ -8,24 +8,24 @@ const ART_CACHE: str = "Cache-Control: private, max-age=2592000\r\n"
 const LONGEST: f64 = 3_600_000.0
 
 /// What `GET /api/titles` answers.
-@derive(std.Json)
+@derive(core.Wire)
 struct TitlesFound {
     titles: Vec<core.TitleCard>
     /// True when title lookups are off in config.yaml, and else left out.
-    @std.Json(omit_empty: true) offline: Option<bool> = .None
+    @core.Wire(omit_empty: true) offline: Option<bool> = .None
 }
 
 /// `GET /api/titles?q=`: films and series named like the words. With title lookups off in config.yaml it finds none, and says it
 /// is offline.
 fn titles_named(request: daemon.http.Request) -> str needs { daemon.titles.Catalog } fails { core.Error } {
     let words = required(request, "q")?
-    if !daemon.titles.Catalog.online() { return std.json.encode(TitlesFound { titles: [], offline: .Some(true) }) }
-    std.json.encode(TitlesFound { titles: daemon.titles.Catalog.search(core.text.trim(words))? })
+    if !daemon.titles.Catalog.online() { return core.json.encode(TitlesFound { titles: [], offline: .Some(true) }) }
+    core.json.encode(TitlesFound { titles: daemon.titles.Catalog.search(core.text.trim(words))? })
 }
 
 /// `GET /api/title?id=`.
 fn title_page(ctx: daemon.Ctx, request: daemon.http.Request) -> str needs { daemon.http.Serving } fails { core.Error } {
-    std.json.encode(daemon.titles.page(ctx, core.TitleId.parse(required(request, "id")?)?)?)
+    core.json.encode(daemon.titles.page(ctx, core.TitleId.parse(required(request, "id")?)?)?)
 }
 
 /// `GET /api/title/art?id=&kind=[&season=&episode=]`: a picture, which the browser keeps.
@@ -99,7 +99,7 @@ fn Listing.line(l: Listing, ctx: daemon.Ctx, releases: Vec<core.Release>, ffmpeg
 }
 
 /// The screen that pressed play and what its player decodes, as the web app measures them.
-@derive(std.Json)
+@derive(core.Wire)
 struct Measured {
     /// The screen in device pixels.
     width: u32
@@ -159,7 +159,7 @@ fn player(viewer: Option<core.Viewer>, playback: Option<core.Playback>, asker: d
 }
 
 /// What `POST /api/title/play` takes.
-@derive(std.Json)
+@derive(core.Wire)
 struct TitleStart {
     /// `tt0063350`, `tt0903747:3:5`, or a series for its next episode.
     video: core.VideoRef
@@ -223,7 +223,7 @@ fn last(ctx: daemon.Ctx, outcome: daemon.titles.Outcome) -> Vec<u8> needs { std.
 }
 
 /// The `playing` line of a title play: the video, and where the player gets it.
-@derive(std.Json) @std.Json(tag: "type", rename_all: "snake_case")
+@derive(core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
 enum PlayingLine {
     Playing {
         video: core.VideoRef
@@ -236,7 +236,7 @@ enum PlayingLine {
 }
 
 /// What `POST /api/watched` takes.
-@derive(std.Json)
+@derive(core.Wire)
 struct Position {
     video: core.VideoRef
     /// Seconds.
@@ -250,7 +250,7 @@ struct Position {
 }
 
 /// What `POST /api/watched` answers.
-@derive(std.Json)
+@derive(core.Wire)
 struct Kept {
     watched: core.Watched
     /// False while another screen keeps the place.
@@ -266,10 +266,10 @@ fn watched(ctx: daemon.Ctx, asked: Position) -> str needs { daemon.titles.Catalo
     let screen: daemon.titles.Screen = .Tab(asked.tab.clone())
     if asked.starts { ctx.titles.start(screen, asked.video) }
     let watched = core.Watched { video: asked.video.clone(), position: asked.position, duration: asked.duration, release: asked.release, at: now }
-    std.json.encode(Kept { kept: ctx.titles.save(screen, watched)?, watched })
+    core.json.encode(Kept { kept: ctx.titles.save(screen, watched)?, watched })
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Forget { video: core.VideoRef }
 
 /// `POST /api/watched/forget`: forgets where a film or episode stopped, so it plays from the beginning and leaves Continue.
@@ -287,15 +287,15 @@ fn check_times(position: f64, duration: Option<f64>) fails { core.Error } {
     if position > length { fail usage("position ${daemon.media.decimal(position)} is past the end of a video ${daemon.media.decimal(length)} seconds long") }
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Shelve { title: core.TitleId, saved: bool }
 
 /// What `POST /api/library` answers.
-@derive(std.Json)
+@derive(core.Wire)
 struct Shelved { saved: bool }
 
 /// `POST /api/library`: saves a title, or takes it out.
 fn shelve(ctx: daemon.Ctx, asked: Shelve) -> str needs { daemon.titles.Catalog } fails { core.Error } {
     ctx.shelve(if asked.saved { .Save(daemon.titles.Catalog.title(asked.title)?.card) } else { .Unsave(asked.title.clone()) })?
-    std.json.encode(Shelved { saved: asked.saved })
+    core.json.encode(Shelved { saved: asked.saved })
 }

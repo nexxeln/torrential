@@ -39,7 +39,7 @@ fn plays_and_changes(ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } fails 
     let id = film.info_hash.id().hex()
     let started = posted(ctx, "/api/play", "{\"ref\":\"magnet:?xt=urn:btih:$id&dn=film\"}")
     expect(started.status == 200)
-    let info = std.json.decode<daemon.web.PlayInfo>(started.body) catch { _ => fail core.Error.internal("not a play: ${started.body}") }
+    let info = core.json.decode<daemon.web.PlayInfo>(started.body) catch { _ => fail core.Error.internal("not a play: ${started.body}") }
     expect(info.id == id && info.video == StreamedFile { index: 1, path: "film.mkv", size: 4 * MI, url: "/$id/1/film.mkv", offset: 100 })
     expect(info.subtitles == [StreamedFile { index: 2, path: "film.srt", size: 2000, url: "/$id/2/film.srt", offset: 100 + 4 * MI }])
     let _ = ctx.hub.with { h => h.until_all(["done"]) }

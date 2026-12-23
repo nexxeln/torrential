@@ -1,7 +1,7 @@
 /// `torrential setup`: the preferences in config.yaml, and what torrential ranks for.
 namespace cli.client
 
-@derive(std.Json)
+@derive(core.Wire)
 struct SetupReport { result: str, profile: core.Profile, updates: daemon.config.Policy, file: str }
 
 pub fn setup_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {

@@ -173,7 +173,7 @@ test "a crash before the first skill file lands reads as missing" {
         let dir = std.r#test.TempDir.with_prefix("skill")?
         defer dir.close()?
         let l = Layout.under(dir.path())
-        put("${l.copy}/.torrential.json", std.json.encode(now().sidecar()))?
+        put("${l.copy}/.torrential.json", core.json.encode(now().sidecar()))?
         assert states(l)? == "agents missing, claude missing"
         assert said(l.install(.All, false, now(), writes(false))?) == "agents installed, claude installed"
     }

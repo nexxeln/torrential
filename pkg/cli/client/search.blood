@@ -60,7 +60,7 @@ pub fn search_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode) -> u8 
         fresh: m.has("fresh"),
     }
     match conn.ask(.Search { query, stream: false })? {
-        .Search { result } => cli.output.emit(mode, search_doc(result, daemon.log.now()), std.json.encode(core.Response.Search { result })),
+        .Search { result } => cli.output.emit(mode, search_doc(result, daemon.log.now()), core.json.encode(core.Response.Search { result })),
         other => fail unexpected(other),
     }
 }

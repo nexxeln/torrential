@@ -24,11 +24,11 @@ fn all<T: Wire>(v: std.json.Value, name: str) -> Vec<T> fails { std.json.Bad } {
 }
 
 /// One of the words a small enum is written as.
-fn word<T: std.Json>(v: std.json.Value) -> T fails { std.json.Bad } { std.json.decode<T>(std.json.encode(text(v)?))? }
-fn need_word<T: std.Json>(v: std.json.Value, name: str) -> T fails { std.json.Bad } {
+fn word<T: core.Wire>(v: std.json.Value) -> T fails { std.json.Bad } { core.json.decode<T>(std.json.encode(text(v)?))? }
+fn need_word<T: core.Wire>(v: std.json.Value, name: str) -> T fails { std.json.Bad } {
     match v.get_view(name) { .Some(x) => word(x)?, .None => fail bad(name) }
 }
-fn maybe_word<T: std.Json>(v: std.json.Value, name: str) -> Option<T> fails { std.json.Bad } {
+fn maybe_word<T: core.Wire>(v: std.json.Value, name: str) -> Option<T> fails { std.json.Bad } {
     match v.get_view(name) { .Some(x) => if x.is_null() { .None } else { .Some(word(x)?) }, .None => .None }
 }
 
@@ -186,7 +186,7 @@ impl Wire for core.Spoken {
 impl Wire for core.Release {
     fn of(v: std.json.Value) -> core.Release fails { std.json.Bad } {
         let flags: Vec<core.Flag> = []
-        for f in need<Vec<str>>(v, "flags")? { core.add_flag(mut flags, std.json.decode<core.Flag>(std.json.encode(f))?) }
+        for f in need<Vec<str>>(v, "flags")? { core.add_flag(mut flags, core.json.decode<core.Flag>(std.json.encode(f))?) }
         core.Release {
             id: need(v, "id")?, name: need(v, "name")?, size: maybe(v, "size")?, seeders: maybe(v, "seeders")?, leechers: maybe(v, "leechers")?,
             published: maybe(v, "published")?, category: maybe_word(v, "category")?, flags, sources: need(v, "sources")?, magnet: maybe(v, "magnet")?,
@@ -264,7 +264,7 @@ impl Wire for Files { fn of(v: std.json.Value) -> Files fails { std.json.Bad } {
 
 impl Wire for core.Tv {
     fn of(v: std.json.Value) -> core.Tv fails { std.json.Bad } {
-        let plays: core.Containers = match v.get_view("plays") { .Some(x) => std.json.decode<core.Containers>(std.json.encode(x))?, .None => fail bad("plays") }
+        let plays: core.Containers = match v.get_view("plays") { .Some(x) => core.json.decode<core.Containers>(std.json.encode(x))?, .None => fail bad("plays") }
         core.Tv { id: need(v, "id")?, name: need(v, "name")?, address: need(v, "address")?, plays, decodes: need_word(v, "decodes")?, volume: need(v, "volume")? }
     }
 }
@@ -413,7 +413,7 @@ test "a download reads as the generated reader reads it" {
     let id = std.text.repeat("a1", 20)
     let text = "{\"id\":\"$id\",\"info_hash\":{\"v1\":\"$id\"},\"name\":\"x\",\"dir\":\"/d\",\"path\":null,\"state\":\"done\",\"finished_at\":3,\"progress\":{\"size\":9,\"verified\":9,\"down_rate\":0,\"up_rate\":0,\"peers\":0,\"seeds\":0,\"eta\":null},\"selection\":{\"kind\":\"all\"},\"added_at\":1,\"place\":\"plays\"}"
     let read: core.Job = read(text)?
-    assert read == std.json.decode<core.Job>(text)?
+    assert read == core.json.decode<core.Job>(text)?
 }
 
 test "a play's message that lacks a field is refused" {

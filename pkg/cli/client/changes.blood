@@ -56,7 +56,7 @@ fn removed_files(changes: Vec<core.Change>, ids: Vec<str>) -> Vec<str> {
 
 pub fn changes_run(conn: Conn, request: core.Request, action: core.JobAction, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     match conn.ask(request)? {
-        .Changed { changes } => cli.output.emit(mode, changes_doc(action, changes), std.json.encode(core.Response.Changed { changes })),
+        .Changed { changes } => cli.output.emit(mode, changes_doc(action, changes), core.json.encode(core.Response.Changed { changes })),
         other => fail unexpected(other),
     }
 }

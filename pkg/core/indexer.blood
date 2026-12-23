@@ -3,7 +3,7 @@
 namespace core
 
 /// An indexer's API key. Nothing prints it: not `Show`, logs, errors, or `--json` output.
-@derive(Eq, std.Json) @std.Json(transparent)
+@derive(Eq, core.Wire) @core.Wire(transparent)
 pub struct ApiKey { priv key: str }
 
 /// None for an empty key.
@@ -18,7 +18,7 @@ pub fn ApiKey.expose(k: ApiKey) -> str { k.key.clone() }
 impl std.Show for ApiKey { fn show(_x: Self, mut s: str) { std.text.push(mut s, "ApiKey(<redacted>)") } }
 
 /// A `sources.torznab` entry, as `torrential indexers` lists it.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Indexer {
     /// The `--source` name.
     pub name: str
@@ -40,31 +40,31 @@ pub enum KeyFrom {
     Env(str),
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct KeyFromEnv { env: str }
 
-impl std.Json for KeyFrom {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+impl core.Wire for KeyFrom {
+    fn blank() -> KeyFrom { .None }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let at = std.json.skip_ws(src, start)
+        if at < src.len && src[at] == '{' {
+            let KeyFromEnv { env } = core.json.read<KeyFromEnv>(src, mut r)
+            x = .Env(move env)
+            return
+        }
+        match r.text(src) { "none" => x = .None, "config" => x = .Config, _ => r.refuse_text(src, start, "where a key comes from") }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
         match x {
-            .None => std.json.put_str(mut out, mut at, "none"),
-            .Config => std.json.put_str(mut out, mut at, "config"),
-            .Env(name) => KeyFromEnv { env: name.clone() }.to_json(mut out, mut at),
+            .None => core.json.put(mut out, "\"none\""),
+            .Config => core.json.put(mut out, "\"config\""),
+            .Env(name) => KeyFromEnv { env: name.clone() }.write_json(mut out),
         }
     }
-    fn from_json(bytes: [u8], mut at: u64) -> KeyFrom fails { std.json.Bad } { KeyFrom.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> KeyFrom fails { std.json.Bad } {
-        let start = std.json.skip_ws(bytes, at)
-        if start < bytes.len && bytes[start] == '{' { return .Env(KeyFromEnv.from_json_at(bytes, mut at, depth)?.env.clone()) }
-        match std.json.get_str(bytes, mut at)? {
-            "none" => .None,
-            "config" => .Config,
-            _ => fail core.codec.bad(start, "where a key comes from", .Str),
-        }
-    }
-    fn absent() -> KeyFrom fails { std.json.Bad } { fail core.codec.missing("where a key comes from") }
 }
 
-@derive(Eq, Show, std.Json) @std.Json(tag: "state", rename_all: "snake_case")
+@derive(Eq, Show, core.Wire) @core.Wire(tag: "state", rename_all: "snake_case")
 pub enum IndexerCheck {
     /// It answered as a Torznab indexer, with these top-level categories.
     Answers { categories: Vec<IndexerCategory> },
@@ -73,11 +73,11 @@ pub enum IndexerCheck {
 }
 
 /// A Newznab category an indexer lists, such as 2000 Movies or 5000 TV.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct IndexerCategory { pub id: u32, pub name: str }
 
 /// The indexers in config.yaml after a request, and the names an add wrote.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct IndexerList {
     pub indexers: Vec<Indexer>
     /// The entries an add wrote, new or with a new key. Empty for any other request.

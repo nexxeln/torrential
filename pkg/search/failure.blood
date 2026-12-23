@@ -36,7 +36,7 @@ fn clean(reason: str) -> str { core.text.truncate(core.text.sanitize(reason), 16
 
 /// A `.torrent` link from a configured Torznab source, as an engine saves it for the next one: without the API
 /// key it was issued under. `Search.torrent_url` puts the source's current key back.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct SavedLink {
     /// The source's name in the config.
     pub source: str

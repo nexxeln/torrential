@@ -23,7 +23,7 @@ pub struct Config {
 pub const PLAYS_MAX: u64 = 21_474_836_480
 
 /// What `updates:` in config.yaml asks for.
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum Policy {
     /// Show a notice when a newer version is available.
     Notify,

@@ -159,7 +159,7 @@ fn in_bin(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } 
 /// A release that says it is 0.1.1. Asked to run an engine, it says the test's own at `port` is it, and ends with `code`
 /// once that one is asked to stop.
 fn release(port: u16, stop: str, code: u32) -> str {
-    let access = std.json.encode(daemon.wire.Access { port, token: "abc" })
+    let access = core.json.encode(daemon.wire.Access { port, token: "abc" })
     core.text.join([
         "#!/bin/sh",
         "case \"$$1\" in",

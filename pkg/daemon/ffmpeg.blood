@@ -9,7 +9,7 @@ pub struct Tools { pub ffmpeg: Option<str> = .None, pub ffprobe: Option<str> = .
 pub struct Programs { pub ffmpeg: str, pub ffprobe: str }
 
 /// Whether the engine converts a file now, once it has fetched ffmpeg, or not at all.
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum Readiness { Ready, Fetch, Missing }
 
 /// Looks in each folder of `env`'s `PATH`, then in the folders ffmpeg is usually installed to, which a `PATH` from

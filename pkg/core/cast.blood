@@ -29,17 +29,13 @@ pub fn Containers.takes(c: Containers, path: str) -> bool {
     match Container.of_path(path) { .Some(container) => c.contains(container), .None => false }
 }
 
-impl std.Json for Containers {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.list().to_json(mut out, mut at) }
-    fn from_json(bytes: [u8], mut at: u64) -> Containers fails { std.json.Bad } { Containers.from_json_at(bytes, mut at, 0)? }
+impl core.Wire for Containers {
+    fn blank() -> Containers { Containers { bits: 0 } }
     /// A name this version does not know is left out.
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Containers fails { std.json.Bad } {
-        let names: Vec<str> = std.Json.from_json_at(bytes, mut at, depth)?
-        let bits: u16 = 0
-        for name in names { if core.codec.of_word<Container>(name) is .Some(c) { bits = bits | container_bit(c) } }
-        Containers { bits }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        for name in core.json.read<Vec<str>>(src, mut r) { if core.codec.of_word<Container>(name) is .Some(c) { x.bits = x.bits | container_bit(c) } }
     }
-    fn absent() -> Containers fails { std.json.Bad } { fail core.codec.missing("a list of containers") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { x.list().write_json(mut out) }
 }
 
 /// What a screen plays: the files it opens as they are, whether ffmpeg converts the others for it, and the codec
@@ -105,7 +101,7 @@ pub fn Plays.preferred(p: Plays, videos: [(u64, str)]) -> Option<u64> {
 }
 
 /// A TV, or another media renderer, that answered a search of the home network.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Tv {
     /// The renderer's UDN and its address, such as `uuid:6a3e…@192.168.1.40`. A device that copies a TV's UDN from
     /// another address is another TV, and so is the TV at a new address.
@@ -173,7 +169,7 @@ pub fn Cast.ended(c: Cast) -> bool { c.state is .Ended { .. } }
 
 /// A cast as it goes on the wire, where the error it ended with is null when it ended as asked, and is left out
 /// while it plays.
-@derive(std.Json)
+@derive(core.Wire)
 struct CastWire {
     tv: str
     tv_name: str
@@ -183,7 +179,7 @@ struct CastWire {
     file: Option<u32>
     subtitle: Option<str>
     state: str
-    @std.Json(omit_empty: true) error: Option<ErrorOrNull> = .None
+    @core.Wire(omit_empty: true) error: Option<ErrorOrNull> = .None
     position: Option<f64>
     duration: Option<f64>
     volume: Option<u8>
@@ -192,11 +188,28 @@ struct CastWire {
     switch_error: Option<Error> = .None
 }
 
-@derive(std.Json) @std.Json(transparent)
+@derive(core.Wire) @core.Wire(transparent)
 struct ErrorOrNull { error: Option<Error> }
 
-impl std.Json for Cast {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+impl core.Wire for Cast {
+    fn blank() -> Cast { (core.Wire.blank<CastWire>()).cast(.Finding) }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let w = core.json.read<CastWire>(src, mut r)
+        let state: CastState = match w.state {
+            "finding" => .Finding,
+            "loading" => .Loading,
+            "playing" => .Playing,
+            "paused" => .Paused,
+            "ended" => .Ended { error: match w.error { .Some(e) => e.error.clone(), .None => .None } },
+            _ => {
+                r.refuse(src, start, "a cast's state", .Str)
+                return
+            }
+        }
+        x = w.cast(state)
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
         let w = CastWire {
             tv: x.tv.clone(), tv_name: x.tv_name.clone(), name: x.name.clone(), video: x.video.clone(), download: x.download.clone(),
             file: x.file, subtitle: x.subtitle.clone(), state: x.state.word(),
@@ -204,35 +217,21 @@ impl std.Json for Cast {
             position: x.position, duration: x.duration, volume: x.volume, started_at: x.started_at, switching: x.switching,
             switch_error: x.switch_error.clone(),
         }
-        w.to_json(mut out, mut at)
+        w.write_json(mut out)
     }
-    fn from_json(bytes: [u8], mut at: u64) -> Cast fails { std.json.Bad } { Cast.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Cast fails { std.json.Bad } {
-        let start = at
-        let w = CastWire.from_json_at(bytes, mut at, depth)?
-        let state: CastState = match w.state {
-            "finding" => .Finding,
-            "loading" => .Loading,
-            "playing" => .Playing,
-            "paused" => .Paused,
-            "ended" => .Ended { error: match w.error { .Some(e) => e.error.clone(), .None => .None } },
-            _ => fail core.codec.bad(start, "a cast's state", .Str),
-        }
-        Cast {
-            tv: w.tv.clone(), tv_name: w.tv_name.clone(), name: w.name.clone(), video: w.video.clone(), download: w.download.clone(),
-            file: w.file, subtitle: w.subtitle.clone(), state, position: w.position, duration: w.duration, volume: w.volume,
-            started_at: w.started_at, switching: w.switching, switch_error: w.switch_error.clone(),
-        }
-    }
-    fn absent() -> Cast fails { std.json.Bad } { fail core.codec.missing("a cast") }
+}
+
+fn CastWire.cast(move w: CastWire, move state: CastState) -> Cast {
+    let CastWire { tv, tv_name, name, video, download, file, subtitle, position, duration, volume, started_at, switching, switch_error, .. } = move w
+    Cast { tv, tv_name, name, video, download, file, subtitle, state, position, duration, volume, started_at, switching, switch_error }
 }
 
 /// The TVs found on the home network, and the casts playing or just ended.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct TvList { pub tvs: Vec<Tv>, pub casts: Vec<Cast> }
 
 /// What a remote control asks a cast to do.
-@derive(Copy, Eq, Show, std.Json) @std.Json(tag: "action", rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(tag: "action", rename_all: "snake_case")
 pub enum CastAction {
     Pause,
     Resume,
@@ -244,7 +243,7 @@ pub enum CastAction {
 }
 
 /// A cast to start.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct CastRequest {
     /// A TV's ID or address, or a part of its name. None picks the only TV on the network.
     pub tv: Option<str>

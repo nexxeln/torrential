@@ -51,35 +51,44 @@ pub fn not_a_torrent(video: VideoRef, taker: str) -> Error {
         .then("torrential sources $v")
 }
 
-@derive(std.Json)
-struct TargetWire { kind: str, @std.Json(raw) value: str }
+@derive(core.Wire)
+struct TargetWire { kind: str, @core.Wire(raw) value: str }
 
-impl std.Json for Target {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        let w = match x {
-            .Prefix(s) => TargetWire { kind: "prefix", value: std.json.encode(s) },
-            .InfoHash(h) => TargetWire { kind: "info_hash", value: std.json.encode(h) },
-            .Magnet(s) => TargetWire { kind: "magnet", value: std.json.encode(s) },
-            .TorrentUrl(s) => TargetWire { kind: "torrent_url", value: std.json.encode(s) },
-            .TorrentFile(s) => TargetWire { kind: "torrent_file", value: std.json.encode(s) },
-            .Title(v) => TargetWire { kind: "title", value: std.json.encode(v) },
-        }
-        w.to_json(mut out, mut at)
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> Target fails { std.json.Bad } { Target.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Target fails { std.json.Bad } {
-        let start = at
-        let w = TargetWire.from_json_at(bytes, mut at, depth)?
-        if w.kind == "info_hash" { return .InfoHash(std.json.decode<InfoHash>(w.value)?) }
-        if w.kind == "title" { return .Title(std.json.decode<VideoRef>(w.value)?) }
-        let text = std.json.decode<str>(w.value)?
-        match w.kind {
-            "prefix" => .Prefix(text),
-            "magnet" => .Magnet(text),
-            "torrent_url" => .TorrentUrl(text),
-            "torrent_file" => .TorrentFile(text),
-            _ => fail core.codec.bad(start, "a target", .Str),
+impl core.Wire for Target {
+    fn blank() -> Target { .Prefix("") }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let w = core.json.read<TargetWire>(src, mut r)
+        if r.failed() { return }
+        let read: Result<Option<Target>, std.json.Bad> = try w.target()
+        match move read {
+            .Ok(.Some(t)) => x = t,
+            .Ok(.None) => r.refuse(src, start, "a target", .Str),
+            .Err(bad) => r.stop(src, move bad),
         }
     }
-    fn absent() -> Target fails { std.json.Bad } { fail core.codec.missing("a target") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
+        let (kind, value) = match x {
+            .Prefix(s) => ("prefix", core.json.encode(s)),
+            .InfoHash(h) => ("info_hash", core.json.encode(h)),
+            .Magnet(s) => ("magnet", core.json.encode(s)),
+            .TorrentUrl(s) => ("torrent_url", core.json.encode(s)),
+            .TorrentFile(s) => ("torrent_file", core.json.encode(s)),
+            .Title(v) => ("title", core.json.encode(v)),
+        }
+        TargetWire { kind, value }.write_json(mut out)
+    }
+}
+
+fn TargetWire.target(w: TargetWire) -> Option<Target> fails { std.json.Bad } {
+    if w.kind == "info_hash" { return .Some(.InfoHash(core.json.decode<InfoHash>(w.value)?)) }
+    if w.kind == "title" { return .Some(.Title(core.json.decode<VideoRef>(w.value)?)) }
+    let text = core.json.decode<str>(w.value)?
+    match w.kind {
+        "prefix" => .Some(.Prefix(text)),
+        "magnet" => .Some(.Magnet(text)),
+        "torrent_url" => .Some(.TorrentUrl(text)),
+        "torrent_file" => .Some(.TorrentFile(text)),
+        _ => .None,
+    }
 }

@@ -68,9 +68,9 @@ fn spans(release: str) -> Vec<str> { ["${n.name}|${year_text(n.year)}|${n.span.t
 
 test "a span reads and writes its text" {
     let all: Vec<Span> = [.Film, .Episode(Episode { season: 3, episode: 5 }), .Season(3), .Seasons { first: 1, last: 5 }, .Complete]
-    let json = std.json.encode(all)
+    let json = core.json.encode(all)
     assert json == "[\"film\",\"s3e5\",\"s3\",\"s1-5\",\"complete\"]"
-    assert std.json.decode<Vec<Span>>(json)? == all
+    assert core.json.decode<Vec<Span>>(json)? == all
     for bad in ["", "s", "e5", "s3e", "s1-", "3", "season 3", "s+3"] {
         assert Span.of_text(bad).is_none()
         match (try Span.parse(bad)) { .Ok(_) => assert false, .Err(e) => assert e.code == ErrorCode.Usage }

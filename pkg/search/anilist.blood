@@ -3,13 +3,13 @@
 /// IMDb lists. AniList's API needs no key. Nothing else sees its JSON.
 namespace search.anilist
 
-@derive(std.Json) struct Question { query: str, variables: Variables }
-@derive(std.Json) struct Variables { search: str }
+@derive(core.Wire) struct Question { query: str, variables: Variables }
+@derive(core.Wire) struct Variables { search: str }
 
 /// Asks for the anime named like `name`, best match first.
 pub fn question(name: str) -> str {
     let query = "query($$search:String){Page(perPage:10){media(search:$$search,type:ANIME,sort:SEARCH_MATCH){format startDate{year} title{romaji english}}}}"
-    std.json.encode(Question { query, variables: Variables { search: name.clone() } })
+    core.json.encode(Question { query, variables: Variables { search: name.clone() } })
 }
 
 struct Media { format: Option<str> = .None, year: Option<u16> = .None, romaji: Option<str> = .None, english: Option<str> = .None }

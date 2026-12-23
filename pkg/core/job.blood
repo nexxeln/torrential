@@ -26,7 +26,7 @@ pub struct Job {
 
 /// A job as it is read from the wire, with the status's own members beside the job's. They are not a flattened
 /// `StatusWire`, and the one default is a plain word, since the derived reader goes over any other record twice.
-@derive(std.Json)
+@derive(core.Wire)
 struct JobWire {
     id: TorrentId
     info_hash: InfoHash
@@ -34,54 +34,92 @@ struct JobWire {
     dir: str
     path: Option<str>
     state: str
-    @std.Json(omit_empty: true) finished_at: Option<i64>
-    @std.Json(omit_empty: true) error: Option<Error>
+    @core.Wire(omit_empty: true) finished_at: Option<i64>
+    @core.Wire(omit_empty: true) error: Option<Error>
     progress: Progress
     selection: Selection
     added_at: i64
-    @std.Json(omit_empty: true) title: Option<TitleLink>
+    @core.Wire(omit_empty: true) title: Option<TitleLink>
     place: str = "folder"
-    @std.Json(omit_empty: true) waiting_for: Option<str>
+    @core.Wire(omit_empty: true) waiting_for: Option<str>
 }
 
-impl std.Json for Job {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.json.put(mut out, mut at, "{\"id\":")
-        x.id.to_json(mut out, mut at)
-        core.codec.member(mut out, mut at, "info_hash", x.info_hash)
-        core.codec.member(mut out, mut at, "name", x.name)
-        core.codec.member(mut out, mut at, "dir", x.dir)
-        core.codec.member(mut out, mut at, "path", x.path)
-        core.codec.member(mut out, mut at, "state", x.status.name())
+impl core.Wire for Job {
+    fn blank() -> Job {
+        Job {
+            id: core.Wire.blank(), info_hash: core.Wire.blank(), name: .None, dir: "", path: .None, status: .Queued, progress: core.Wire.blank(),
+            selection: .All, added_at: 0,
+        }
+    }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let w: JobWire = core.Wire.blank()
+        w.read_json(src, mut r)
+        if r.failed() { return }
+        let .Some(status) = (StatusWire { state: w.state.clone(), finished_at: w.finished_at, error: std.mem.replace(mut w.error, .None) }).read() else {
+            r.refuse(src, start, "a download's state", .Str)
+            return
+        }
+        match w.place {
+            "folder" => x.place = .Folder,
+            "plays" => x.place = .Plays,
+            _ => {
+                r.refuse(src, start, "Place", .Str)
+                return
+            }
+        }
+        x.id = w.id
+        x.info_hash = w.info_hash
+        x.name = std.mem.replace(mut w.name, .None)
+        x.dir = std.mem.replace(mut w.dir, "")
+        x.path = std.mem.replace(mut w.path, .None)
+        x.status = move status
+        x.progress = w.progress
+        x.selection = std.mem.replace(mut w.selection, .All)
+        x.added_at = w.added_at
+        x.title = std.mem.replace(mut w.title, .None)
+        x.waiting_for = std.mem.replace(mut w.waiting_for, .None)
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
+        core.json.put(mut out, "{\"id\":")
+        x.id.write_json(mut out)
+        core.json.put(mut out, ",\"info_hash\":")
+        x.info_hash.write_json(mut out)
+        core.json.put(mut out, ",\"name\":")
+        x.name.write_json(mut out)
+        core.json.put(mut out, ",\"dir\":")
+        x.dir.write_json(mut out)
+        core.json.put(mut out, ",\"path\":")
+        x.path.write_json(mut out)
+        core.json.put(mut out, ",\"state\":")
+        x.status.name().write_json(mut out)
         match x.status {
-            .Done { finished_at } => core.codec.member(mut out, mut at, "finished_at", finished_at),
-            .Error { error } => core.codec.member(mut out, mut at, "error", error),
+            .Done { finished_at } => {
+                core.json.put(mut out, ",\"finished_at\":")
+                finished_at.write_json(mut out)
+            }
+            .Error { error } => {
+                core.json.put(mut out, ",\"error\":")
+                error.write_json(mut out)
+            }
             _ => {}
         }
-        core.codec.member(mut out, mut at, "progress", x.progress)
-        core.codec.member(mut out, mut at, "selection", x.selection)
-        core.codec.member(mut out, mut at, "added_at", x.added_at)
-        core.codec.known_member(mut out, mut at, "title", x.title)
-        core.codec.member(mut out, mut at, "place", x.place)
-        core.codec.known_member(mut out, mut at, "waiting_for", x.waiting_for)
-        std.json.put(mut out, mut at, "}")
+        core.json.put(mut out, ",\"progress\":")
+        x.progress.write_json(mut out)
+        core.json.put(mut out, ",\"selection\":")
+        x.selection.write_json(mut out)
+        core.json.put(mut out, ",\"added_at\":")
+        x.added_at.write_json(mut out)
+        core.json.put_known(mut out, ",\"title\":", x.title)
+        core.json.put(mut out, ",\"place\":")
+        x.place.write_json(mut out)
+        core.json.put_known(mut out, ",\"waiting_for\":", x.waiting_for)
+        core.json.put(mut out, "}")
     }
-    fn from_json(bytes: [u8], mut at: u64) -> Job fails { std.json.Bad } { Job.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Job fails { std.json.Bad } {
-        let start = at
-        let w = JobWire.from_json_at(bytes, mut at, depth)?
-        let JobWire {
-            id, info_hash, name, dir, path, state, finished_at, error, progress, selection, added_at, title, place, waiting_for,
-        } = move w
-        let status = match (StatusWire { state, finished_at, error }).read() { .Some(s) => s, .None => fail core.codec.bad(start, "a download's state", .Str) }
-        let home: Place = match place { "folder" => .Folder, "plays" => .Plays, _ => fail core.codec.bad(start, "Place", .Str) }
-        Job { id, info_hash, name, dir, path, status, progress, selection, added_at, title, place: home, waiting_for }
-    }
-    fn absent() -> Job fails { std.json.Bad } { fail core.codec.missing("a download") }
 }
 
 /// Where a download's files live, which says who deletes them.
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum Place {
     /// The downloads folder or a folder the person chose. Its files stay until the person deletes them.
     Folder,
@@ -104,11 +142,11 @@ pub enum JobStatus {
     Error { error: Error },
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct StatusWire {
     state: str
-    @std.Json(omit_empty: true) finished_at: Option<i64> = .None
-    @std.Json(omit_empty: true) error: Option<Error> = .None
+    @core.Wire(omit_empty: true) finished_at: Option<i64> = .None
+    @core.Wire(omit_empty: true) error: Option<Error> = .None
 }
 
 pub fn JobStatus.name(s: JobStatus) -> str {
@@ -147,23 +185,22 @@ fn StatusWire.read(w: StatusWire) -> Option<JobStatus> {
     }
 }
 
-impl std.Json for JobStatus {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.wire().to_json(mut out, mut at) }
-    fn from_json(bytes: [u8], mut at: u64) -> JobStatus fails { std.json.Bad } { JobStatus.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> JobStatus fails { std.json.Bad } {
-        let start = at
-        match StatusWire.from_json_at(bytes, mut at, depth)?.read() { .Some(s) => s, .None => fail core.codec.bad(start, "a download's state", .Str) }
+impl core.Wire for JobStatus {
+    fn blank() -> JobStatus { .Queued }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        match (core.json.read<StatusWire>(src, mut r)).read() { .Some(s) => x = s, .None => r.refuse(src, start, "a download's state", .Str) }
     }
-    fn absent() -> JobStatus fails { std.json.Bad } { fail core.codec.missing("a download's state") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { x.wire().write_json(mut out) }
 }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, core.Wire)
 pub struct Progress {
     /// Bytes selected for download. None until metadata arrives.
     pub size: Option<u64> = .None
     /// Selected bytes in pieces that passed their hash check.
     pub verified: u64
-    @std.Json(omit_empty: true) pub piece_map: Option<PieceMap> = .None
+    @core.Wire(omit_empty: true) pub piece_map: Option<PieceMap> = .None
     /// Payload bytes per second.
     pub down_rate: u64
     pub up_rate: u64
@@ -237,21 +274,13 @@ pub fn PieceMap.of_text(s: str) -> Option<PieceMap> {
 
 impl std.Show for PieceMap { fn show(x: Self, mut s: str) { std.text.push(mut s, x.text()) } }
 
-impl std.Json for PieceMap {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.json.put(mut out, mut at, "\"")
-        for s in x.slices {
-            if at < out.len { out[at] = s.symbol() }
-            at += 1
-        }
-        std.json.put(mut out, mut at, "\"")
+impl core.Wire for PieceMap {
+    fn blank() -> PieceMap { PieceMap { slices: [Slice.Unwanted; 64] } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        match PieceMap.of_text(r.text(src)) { .Some(v) => x = v, .None => r.refuse_text(src, start, "64 characters of 0 to 8 or -") }
     }
-    fn from_json(bytes: [u8], mut at: u64) -> PieceMap fails { std.json.Bad } { PieceMap.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PieceMap fails { std.json.Bad } {
-        let start = std.json.skip_ws(bytes, at)
-        match PieceMap.of_text(std.json.get_str(bytes, mut at)?) { .Some(m) => m, .None => fail core.codec.bad(start, "64 characters of 0 to 8 or -", .Str) }
-    }
-    fn absent() -> PieceMap fails { std.json.Bad } { fail core.codec.missing("a piece map") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.text()) }
 }
 
 /// Which files to download. Patterns apply once the file list is known.
@@ -262,38 +291,34 @@ pub enum Selection {
     Patterns(Vec<str>),
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct SelectionWire {
     kind: str
-    @std.Json(omit_empty: true) value: Option<Vec<str>>
+    @core.Wire(omit_empty: true) value: Option<Vec<str>>
 }
 
-impl std.Json for Selection {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+impl core.Wire for Selection {
+    fn blank() -> Selection { .All }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let SelectionWire { kind, value } = core.json.read<SelectionWire>(src, mut r)
+        if kind == "all" { return }
+        if kind == "patterns" { if move value is .Some(p) { x = .Patterns(move p); return } }
+        r.refuse(src, start, "a selection of files", .Str)
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
         match x {
-            .All => std.json.put(mut out, mut at, "{\"kind\":\"all\"}"),
+            .All => core.json.put(mut out, "{\"kind\":\"all\"}"),
             .Patterns(p) => {
-                std.json.put(mut out, mut at, "{\"kind\":\"patterns\"")
-                core.codec.member(mut out, mut at, "value", p)
-                std.json.put(mut out, mut at, "}")
+                core.json.put(mut out, "{\"kind\":\"patterns\",\"value\":")
+                p.write_json(mut out)
+                core.json.put(mut out, "}")
             }
         }
     }
-    fn from_json(bytes: [u8], mut at: u64) -> Selection fails { std.json.Bad } { Selection.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Selection fails { std.json.Bad } {
-        let start = at
-        let w = SelectionWire.from_json_at(bytes, mut at, depth)?
-        if w.kind == "all" { return .All }
-        if w.kind == "patterns" {
-            let SelectionWire { value, .. } = move w
-            if move value is .Some(p) { return .Patterns(move p) }
-        }
-        fail core.codec.bad(start, "a selection of files", .Str)
-    }
-    fn absent() -> Selection fails { std.json.Bad } { fail core.codec.missing("a selection of files") }
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct TorrentFile {
     pub index: u32
     /// Relative to the torrent's folder, sanitized.
@@ -301,10 +326,10 @@ pub struct TorrentFile {
     pub size: u64
     pub selected: bool
     pub verified: u64
-    @std.Json(omit_empty: true) pub risk: Option<FileRisk> = .None
+    @core.Wire(omit_empty: true) pub risk: Option<FileRisk> = .None
 }
 
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum FileRisk {
     /// A program or script inside a torrent that otherwise holds media.
     Executable,

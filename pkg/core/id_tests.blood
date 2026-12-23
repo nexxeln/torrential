@@ -51,16 +51,16 @@ test "the shortest unique prefix grows past collisions" {
 
 test "release IDs round trip through JSON" {
     let locator: ReleaseId = .Locator([0x0f; 20])
-    let json = std.json.encode(locator)
+    let json = core.json.encode(locator)
     assert json == "\"u${std.text.repeat("0f", 20)}\""
-    assert std.json.decode<ReleaseId>(json)? == locator
+    assert core.json.decode<ReleaseId>(json)? == locator
 }
 
 test "infohashes round trip through JSON and need a digest" {
     let hash: InfoHash = .Hybrid { v1: id_of(ARCH).bytes, v2: [0xab; 32] }
-    assert std.json.decode<InfoHash>(std.json.encode(hash))? == hash
-    assert std.json.encode(InfoHash.V1(id_of(ARCH).bytes)) == "{\"v1\":\"$ARCH\"}"
-    let none: Option<InfoHash> = try std.json.decode<InfoHash>("{}")
+    assert core.json.decode<InfoHash>(core.json.encode(hash))? == hash
+    assert core.json.encode(InfoHash.V1(id_of(ARCH).bytes)) == "{\"v1\":\"$ARCH\"}"
+    let none: Option<InfoHash> = try core.json.decode<InfoHash>("{}")
     assert none.is_none()
 }
 
@@ -71,27 +71,27 @@ test "error codes write as their documented names" {
     assert words[26] == "internal"
     for c in ERROR_CODES {
         assert core.codec.of_word<ErrorCode>(c.word()) == Option.Some(c)
-        assert std.json.encode(c) == "\"${c.word()}\""
+        assert core.json.encode(c) == "\"${c.word()}\""
     }
 }
 
 test "errors write with optional parts left out" {
     let e = Error.new(.NotFound, "no download matches 9b52").hinted("run torrential status")
-    assert std.json.encode(e) == "{\"code\":\"not_found\",\"message\":\"no download matches 9b52\",\"hint\":\"run torrential status\"}"
+    assert core.json.encode(e) == "{\"code\":\"not_found\",\"message\":\"no download matches 9b52\",\"hint\":\"run torrential status\"}"
 }
 
 test "an error's details write under their own name" {
     let e = Error.new(.AmbiguousRef, "two").detailed(Details { candidates: .Some([Candidate { id: "9b52", name: "a", kind: .SearchResult }]) })
-    let json = std.json.encode(e)
+    let json = core.json.encode(e)
     assert json == "{\"code\":\"ambiguous_ref\",\"message\":\"two\",\"details\":{\"candidates\":[{\"id\":\"9b52\",\"name\":\"a\",\"kind\":\"search result\"}]}}"
-    assert std.json.decode<Error>(json)? == e
+    assert core.json.decode<Error>(json)? == e
 }
 
 test "source reports flatten their outcome" {
     let report = SourceReport { source: "apibay", outcome: .Http { status: 503 }, elapsed_ms: 412 }
-    let json = std.json.encode(report)
+    let json = core.json.encode(report)
     assert json == "{\"source\":\"apibay\",\"outcome\":\"http\",\"status\":503,\"elapsed_ms\":412}"
-    assert std.json.decode<SourceReport>(json)? == report
+    assert core.json.decode<SourceReport>(json)? == report
 }
 
 test "skips say why in words, which a read leaves out" {
@@ -105,7 +105,7 @@ test "skips say why in words, which a read leaves out" {
         (.Stalled, "{\"reason\":\"stalled\",\"text\":\"it stalled\"}"),
     ]
     for c in cases {
-        assert std.json.encode(c.0) == c.1
-        assert std.json.decode<Skip>(c.1)? == c.0
+        assert core.json.encode(c.0) == c.1
+        assert core.json.decode<Skip>(c.1)? == c.0
     }
 }

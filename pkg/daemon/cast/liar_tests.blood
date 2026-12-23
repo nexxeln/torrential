@@ -223,7 +223,7 @@ test "a flood of answers and huge descriptions cannot crowd out a TV or fill the
             for n in 0..300u64 { answers.push(("http://$here:$liar/d/$n.xml", "uuid:flood-$n")) }
             answers
         })?
-        let listed = ["${tv.name} ${std.json.encode(tv.plays)}" for tv in told.tvs.tvs]
+        let listed = ["${tv.name} ${core.json.encode(tv.plays)}" for tv in told.tvs.tvs]
         // Four answers from one address at most, a huge description refused, and a huge answer to GetProtocolInfo unread.
         assert listed == ["Fake TV [\"mkv\",\"mp4\"]", "Flood 0 [\"mkv\",\"mp4\"]", "Flood 1 [\"mkv\",\"mp4\"]"]
         assert [a.clone() for a in told.liar if a.starts_with("GET ")].len() == 3

@@ -1,15 +1,15 @@
 /// `POST /api/play`: starts or joins a download and fetches one video first, in playing order.
 namespace daemon.web
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Play {
     /// A download or search result ID, an infohash, a magnet link, or the URL of a .torrent file.
-    @std.Json(rename: "ref") reference: str
+    @core.Wire(rename: "ref") reference: str
     /// The index of the file to watch. Without it, the engine picks the main video.
     file: Option<u32> = .None
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 pub struct PlayInfo {
     pub id: str
     pub name: str

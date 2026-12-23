@@ -47,10 +47,10 @@ pub fn wait_row(secs: u64, f: Followed) -> Vec<cli.output.Cell> {
     row
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct ProgressLine { elapsed: u64, job: core.Job }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct ResultLine { outcome: str, elapsed: u64, jobs: Vec<core.Job> }
 
 /// The line that says where a download is `secs` into the wait.

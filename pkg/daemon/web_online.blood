@@ -31,7 +31,7 @@ pub fn State.close(move s: State) {
 struct Searched { found: search.FoundSubtitles = search.FoundSubtitles {}, hashed: bool = false }
 
 /// What `GET /api/subtitles/online` answers.
-@derive(std.Json)
+@derive(core.Wire)
 struct OnlineSubtitles {
     /// What the names in the torrent say the video is.
     title: Option<OnlineTitle>
@@ -41,10 +41,10 @@ struct OnlineSubtitles {
     hashed: bool
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct OnlineTitle { name: str, year: Option<u16>, season: Option<u32>, episode: Option<u32> }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct OnlineSubtitle { id: str, language: str, name: Option<str>, exact: bool, source: str }
 
 /// `GET /api/subtitles/online`: what the engine found for the file, by the names in its torrent and, once both of its ends have

@@ -261,7 +261,7 @@ test "an address is a Torznab endpoint, a Prowlarr or a Jackett, or none of them
         let (keyless, _) = site.probe("/keyless", "")
         assert keyless is .Err(e) && e.message == "${site.base()}/keyless: it needs an API key"
         let (closed, closes) = site.probe("/closed", "k3y")
-        assert closed is .Err(e) && e.message == "${site.base()}/closed: it refused the API key" && !std.json.encode(e).contains("k3y")
+        assert closed is .Err(e) && e.message == "${site.base()}/closed: it refused the API key" && !core.json.encode(e).contains("k3y")
         assert closes == .Fails { reason: "it refused the API key" }
         let (broken, _) = site.probe("/broken", "")
         assert broken is .Err(e) && e.message == "${site.base()}/broken does not answer as a Torznab indexer: it answered HTTP 500"

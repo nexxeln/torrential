@@ -57,12 +57,12 @@ fn step_text(step: core.AttemptEvent) -> str {
         .Trying { rank, of, release } => "trying $rank of $of ${release.name}",
         .Check { check } => "check ${core.codec.word(check)}",
         .Skipped { release, reason } => "skipped ${skip_text(release, reason)}",
-        .Playing { video, job, file, resume_at, .. } => "playing ${video.text()} ${short(job)} file $file at ${std.json.encode(resume_at)}",
-        .Failed { error, tried } => "failed ${error.line()} [${core.text.join([std.json.encode(skip_text(t.release, t.reason)) for t in tried], ", ")}]",
+        .Playing { video, job, file, resume_at, .. } => "playing ${video.text()} ${short(job)} file $file at ${core.json.encode(resume_at)}",
+        .Failed { error, tried } => "failed ${error.line()} [${core.text.join([core.json.encode(skip_text(t.release, t.reason)) for t in tried], ", ")}]",
     }
 }
 
-fn skip_text(release: core.ReleaseId, reason: core.Skip) -> str { "${release.text()[0..6]} ${std.json.encode(reason)}" }
+fn skip_text(release: core.ReleaseId, reason: core.Skip) -> str { "${release.text()[0..6]} ${core.json.encode(reason)}" }
 
 fn jot(notes: std.sync.Mutex<Vec<str>>, note: str) { notes.with { mut n => n.push(note.clone()) } }
 
@@ -102,7 +102,7 @@ fn Ctx.stand(ctx: Ctx) -> Vec<str> fails { core.Error } {
 /// What the engine answers the command line's `request`, after any steps.
 fn final_reply(ctx: Ctx, request: core.Request) -> core.Response needs { Served } {
     let all = frames(ctx, request)
-    let read: Option<core.Response> = if all.is_empty() { .None } else { try std.json.decode<core.Response>(all[all.len() - 1]) }
+    let read: Option<core.Response> = if all.is_empty() { .None } else { try core.json.decode<core.Response>(all[all.len() - 1]) }
     read ?? core.Response.Error { error: core.Error.internal("no reply") }
 }
 
@@ -562,7 +562,7 @@ fn nothing_else(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Sh
     let id = film.info_hash.id()
     let _ = ctx.hub.with { h => h.until("it is past its check", { jobs => [j.status.name() for j in jobs if j.id == id] == ["downloading"] }) }
     let before = ctx.job(id)?
-    let tried = [std.json.encode(t) for t in ["a1a1a1 $NO_LIST", "a2a2a2 $NOT_VIDEO", "a3a3a3 $NO_BYTES"]]
+    let tried = [core.json.encode(t) for t in ["a1a1a1 $NO_LIST", "a2a2a2 $NOT_VIDEO", "a3a3a3 $NO_BYTES"]]
     alike([end_of(ctx.titled("tt0063350", .None, .Some(film))?)], ["failed no_source: no other source of Night of the Living Dead (1968) plays now [${core.text.join(tried, ", ")}]"])
     let after = ctx.job(id)?
     expect(after.status.name() == before.status.name() && after.selection == before.selection && after.title == before.title)
@@ -581,7 +581,7 @@ fn pinned_only(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Sha
     let film = of_night(swarm)[2].clone()
     alike(ctx.titled("tt0063350", .Some(film), .None)?, [
         "resolved tt0063350 Night of the Living Dead", "searched 4", "trying 1 of 1 Night.of.the.Living.Dead.1968.1080p.WEB.x264", "check file_list", "check start", "check first_bytes",
-        "skipped a3a3a3 $NO_BYTES", "failed no_source: this source of Night of the Living Dead (1968) does not play now [${std.json.encode("a3a3a3 $NO_BYTES")}]",
+        "skipped a3a3a3 $NO_BYTES", "failed no_source: this source of Night of the Living Dead (1968) does not play now [${core.json.encode("a3a3a3 $NO_BYTES")}]",
     ])
     let _ = ctx.all_are([])
 }

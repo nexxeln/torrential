@@ -1,12 +1,12 @@
 /// What `torrential play` prints: the files it plays, and why playback waits.
 namespace cli.client
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Playing {
     pub name: str
-    @std.Json(flatten: true) pub reply: core.PlayReply
+    @core.Wire(flatten: true) pub reply: core.PlayReply
     /// For a film or an episode, the source that plays and those that did not.
-    @std.Json(omit_empty: true) pub title: Option<core.TitlePlayed> = .None
+    @core.Wire(omit_empty: true) pub title: Option<core.TitlePlayed> = .None
 }
 
 /// Why the player has not started yet. Waits are in nanoseconds.

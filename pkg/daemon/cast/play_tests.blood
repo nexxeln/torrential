@@ -88,7 +88,7 @@ test "a cast plays a download on the TV through its grant, and the grant ends wi
         on_tv({ (c: Casts) -> Result<(), core.Error> => try {
             Stage.tape(Tape { id: 80, files: [("Night/Night.mkv", 4_194_304), ("Night/Night.srt", 1_000)] })
             let tvs = c.search(true).tvs
-            check(1, std.json.encode(tvs) == "[{\"id\":\"uuid:fake-tv@$TV\",\"name\":\"Fake TV\",\"address\":\"$TV\",\"plays\":[\"mkv\",\"mp4\"],\"decodes\":\"h264\",\"volume\":true}]")?
+            check(1, core.json.encode(tvs) == "[{\"id\":\"uuid:fake-tv@$TV\",\"name\":\"Fake TV\",\"address\":\"$TV\",\"plays\":[\"mkv\",\"mp4\"],\"decodes\":\"h264\",\"volume\":true}]")?
             let number = c.start(core.CastRequest { tv: .Some("fake"), subtitle: .Some(1), ..film(80)? })?
             let playing = c.playing(number)?
             check(2, playing.name == "Night of the Living Dead (1968)" && playing.state is .Playing)?

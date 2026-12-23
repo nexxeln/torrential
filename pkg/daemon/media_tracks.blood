@@ -2,7 +2,7 @@
 namespace daemon.media
 
 /// The JSON of `GET /api/media`.
-@derive(Eq, std.Json)
+@derive(Eq, core.Wire)
 pub struct Media {
     /// Seconds.
     pub duration: Option<f64>
@@ -18,7 +18,7 @@ pub struct Media {
     pub chapters: Vec<Chapter>
 }
 
-@derive(Eq, std.Json)
+@derive(Eq, core.Wire)
 pub struct Chapter {
     /// Seconds.
     pub start: f64
@@ -26,7 +26,7 @@ pub struct Chapter {
     pub title: Option<str>
 }
 
-@derive(Eq, std.Json)
+@derive(Eq, core.Wire)
 pub struct Video {
     pub stream: u32
     pub codec: str
@@ -39,7 +39,7 @@ pub struct Video {
     pub fps: Option<f64>
 }
 
-@derive(Eq, std.Json)
+@derive(Eq, core.Wire)
 pub struct Audio {
     pub stream: u32
     pub codec: str
@@ -49,7 +49,7 @@ pub struct Audio {
     pub default: bool
 }
 
-@derive(Eq, std.Json)
+@derive(Eq, core.Wire)
 pub struct Subtitle {
     pub stream: u32
     pub codec: str
@@ -61,17 +61,17 @@ pub struct Subtitle {
     pub text: bool
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Probe { streams: Vec<Stream> = [], format: Format = Format {}, chapters: Vec<Marked> = [] }
 
 /// A chapter as ffprobe prints it.
-@derive(std.Json)
+@derive(core.Wire)
 struct Marked { start_time: Option<str> = .None, end_time: Option<str> = .None, tags: Tags = Tags {} }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Format { format_name: str = "", duration: Option<str> = .None }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Stream {
     index: u32 = 0
     codec_name: str = ""
@@ -89,18 +89,18 @@ struct Stream {
     tags: Tags = Tags {}
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Disposition { default: u8 = 0, forced: u8 = 0, attached_pic: u8 = 0 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Tags {
-    @std.Json(alias: "LANGUAGE") language: Option<str> = .None
-    @std.Json(alias: "TITLE") title: Option<str> = .None
+    @core.Wire(alias: "LANGUAGE") language: Option<str> = .None
+    @core.Wire(alias: "TITLE") title: Option<str> = .None
 }
 
 /// Reads the JSON `ffprobe -show_format -show_streams` printed about the file named `name`.
 pub fn Media.from_ffprobe(json: [u8], name: str) -> Media fails { core.Error } {
-    let probe = match (try std.json.decode_bytes<Probe>(json)) {
+    let probe = match (try core.json.decode_bytes<Probe>(json)) {
         .Ok(probe) => probe,
         .Err(e) => fail core.Error.new(.Internal, "ffprobe printed JSON that does not parse: $e"),
     }

@@ -10,17 +10,17 @@ const LINK: str = "../../.agents/skills/torrential"
 @derive(Copy, Eq, Show)
 pub enum Agent { Agents, Claude, All }
 
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum Scope { User, Project }
 
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum Target { Agents, Claude }
 
 pub fn Target.word(t: Target) -> str { core.codec.word(t) }
 
 pub fn Agent.covers(a: Agent, t: Target) -> bool { a == .All || (if t == .Agents { a == .Agents } else { a == .Claude }) }
 
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum State {
     Missing,
     UpToDate,
@@ -37,14 +37,14 @@ pub fn State.word(s: State) -> str { core.codec.word(s) }
 /// The skill a binary holds.
 pub struct Shipped { pub text: str, pub version: str }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Installed { pub target: Target, pub path: str, pub state: State, pub version: Option<str> }
 
 /// What a command did to one target.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Change { pub target: Target, pub path: str, pub result: str }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 struct Sidecar { managed_by: str, version: str, sha256: str }
 
 fn Shipped.sidecar(s: Shipped) -> Sidecar {
@@ -52,7 +52,7 @@ fn Shipped.sidecar(s: Shipped) -> Sidecar {
 }
 
 fn Sidecar.pretty(s: Sidecar) -> str {
-    "{\n  \"managed_by\": ${std.json.encode(s.managed_by)},\n  \"version\": ${std.json.encode(s.version)},\n  \"sha256\": ${std.json.encode(s.sha256)}\n}"
+    "{\n  \"managed_by\": ${core.json.encode(s.managed_by)},\n  \"version\": ${core.json.encode(s.version)},\n  \"sha256\": ${core.json.encode(s.sha256)}\n}"
 }
 
 /// Where the copy and the link to it go.
@@ -187,7 +187,7 @@ fn make_folder(path: str, writes: daemon.files.Writes) needs { std.sys.Fs } fail
 /// What stands in the copy's folder, and what the note beside it says.
 fn copy_state(dir: str, shipped: Shipped) -> (State, Option<Sidecar>) needs { std.sys.Fs } fails { core.Error } {
     let sidecar: Option<Sidecar> = try {
-        let read = std.json.decode_bytes<Sidecar>(std.sys.Fs.read(daemon.files.join(dir, SIDECAR))?)?
+        let read = core.json.decode_bytes<Sidecar>(std.sys.Fs.read(daemon.files.join(dir, SIDECAR))?)?
         if read.managed_by == "torrential" { .Some(move read) } else { .None }
     } catch { _ => .None }
     let path = daemon.files.join(dir, FILE)

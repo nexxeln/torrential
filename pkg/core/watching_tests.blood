@@ -23,10 +23,10 @@ test "the credits count as finished" {
 test "a place writes whether it is finished and not the release" {
     let entry = stopped("tt0903747:3:5", 1290.4, .Some(2820.0), 1762990000)?
     entry.release = ReleaseId.of_text(HASH)
-    let json = std.json.encode(entry)
+    let json = core.json.encode(entry)
     assert json == "{\"video\":\"tt0903747:3:5\",\"position\":1290.4,\"duration\":2820.0,\"finished\":false,\"at\":1762990000}"
-    assert std.json.decode<Watched>(json)?.release.is_none()
-    assert std.json.encode(stopped("tt0063350", 12.0, .None, 1762990000)?) == "{\"video\":\"tt0063350\",\"position\":12.0,\"duration\":null,\"finished\":false,\"at\":1762990000}"
+    assert core.json.decode<Watched>(json)?.release.is_none()
+    assert core.json.encode(stopped("tt0063350", 12.0, .None, 1762990000)?) == "{\"video\":\"tt0063350\",\"position\":12.0,\"duration\":null,\"finished\":false,\"at\":1762990000}"
 }
 
 fn title(card: TitleCard, seasons: Vec<Season>) -> TitleDetails {

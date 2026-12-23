@@ -15,7 +15,7 @@ pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, http: daemon.http.
         (.Some(version), .Some(speaks)) => (version, speaks),
         _ => return c.empty(ctx, "400 Bad Request", "", false)?,
     }
-    let request: Result<core.Request, std.json.Bad> = try std.json.decode_bytes<core.Request>(http.body)
+    let request: Result<core.Request, std.json.Bad> = try core.json.decode_bytes<core.Request>(http.body)
     c.begin(ctx, daemon.wire.FRAMES, http)?
     if asker is .Device { id } && request is .Ok(asked) {
         if asked.refused_to_device() is .Some(error) {
@@ -46,7 +46,7 @@ fn other_protocol(speaks: u32) -> core.Error {
 }
 
 /// Sends one frame.
-fn daemon.http.Connection.frame<T: std.Json>(mut c: daemon.http.Connection, ctx: daemon.Ctx, message: T)
+fn daemon.http.Connection.frame<T: core.Wire>(mut c: daemon.http.Connection, ctx: daemon.Ctx, message: T)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { daemon.http.Gone } {
     let bytes = core.encode_frame(message)
     c.chunk(ctx, bytes)?

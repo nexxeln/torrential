@@ -229,7 +229,7 @@ test "torznab keys stay out of results but resolve for the engine" {
 
         assert result.releases.len() == 2
         assert !"$result".contains("k3y")
-        assert !std.json.encode(result).contains("k3y")
+        assert !core.json.encode(result).contains("k3y")
         let resolved = search.cache.find(core.HexPrefix.parse(locator_in(result)?.id.text())?)
         assert resolved[0].torrent_url == .Some(PRIVATE_LINK)
     }
@@ -583,7 +583,7 @@ test "a torrent fetch failure never quotes the link" {
         assert got[2] is .Err(huge) && huge.message == "could not fetch the .torrent file: larger than 16 MiB"
         assert got[3] is .Err(refused) && refused.message.starts_with("could not fetch the .torrent file: ")
         assert got[4] is .Err(other) && other.message == "a .torrent URL must start with http:// or https://"
-        for i in 1..5u64 { if got[i] is .Err(e) { assert !std.json.encode(e).contains("k3y") } }
+        for i in 1..5u64 { if got[i] is .Err(e) { assert !core.json.encode(e).contains("k3y") } }
     }
 }
 

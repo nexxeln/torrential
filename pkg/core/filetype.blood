@@ -8,7 +8,7 @@ namespace core
 pub enum FileKind { Video, Subtitle }
 
 /// A video container, which a TV takes or does not. Its codecs are another matter.
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "lowercase")
 pub enum Container { Mkv, Mp4, WebM, Avi, Ts, Mov, Mpeg, Wmv }
 
 /// Every container, in the order a TV's list of them is written.

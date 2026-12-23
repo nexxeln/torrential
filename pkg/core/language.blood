@@ -173,18 +173,17 @@ pub fn Language.named_in(name: str, query_words: [str]) -> Vec<Language> { Spoke
 
 impl std.Show for Language { fn show(x: Self, mut s: str) { std.text.push(mut s, x.code) } }
 
-impl std.Json for Language {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.code) }
-    fn from_json(bytes: [u8], mut at: u64) -> Language fails { std.json.Bad } { Language.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Language fails { std.json.Bad } {
-        let start = std.json.skip_ws(bytes, at)
-        match Language.from_locale(std.json.get_str(bytes, mut at)?) { .Some(l) => l, .None => fail core.codec.bad(start, "a language code", .Str) }
+impl core.Wire for Language {
+    fn blank() -> Language { Language { code: "" } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        match Language.from_locale(r.text(src)) { .Some(v) => x = v, .None => r.refuse_text(src, start, "a language code") }
     }
-    fn absent() -> Language fails { std.json.Bad } { fail core.codec.missing("a language code") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.code) }
 }
 
 /// What a release's name says of its audio.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Spoken {
     /// The languages it marks. Empty when it marks none, which says nothing of what it is in.
     pub languages: Vec<Language>

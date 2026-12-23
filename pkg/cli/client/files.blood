@@ -1,14 +1,14 @@
 /// `torrential files`: the files of a torrent or a download.
 namespace cli.client
 
-@derive(std.Json)
+@derive(core.Wire)
 pub struct Files {
     pub files: core.FilesReply
-    @std.Json(omit_empty: true) pub matched: Option<FileMatch> = .None
+    @core.Wire(omit_empty: true) pub matched: Option<FileMatch> = .None
 }
 
 /// What `--files` picked.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct FileMatch { pub patterns: Vec<str>, pub total_files: u64, pub size: u64 }
 
 const MAX_FILE_ROWS: u64 = 200

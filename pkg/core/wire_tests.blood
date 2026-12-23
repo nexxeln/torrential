@@ -3,7 +3,7 @@ namespace core
 const HASH: str = "9b521219bc48550140a666f74a29048ed78e933b"
 
 /// Whether `x` writes as `json` and `json` reads as `x`.
-fn both_ways<T: std.Json + std.Eq>(x: T, json: str) -> bool fails { std.json.Bad } { std.json.encode(x) == json && std.json.decode<T>(json)? == x }
+fn both_ways<T: core.Wire + std.Eq>(x: T, json: str) -> bool fails { std.json.Bad } { core.json.encode(x) == json && core.json.decode<T>(json)? == x }
 
 fn has(json: str, part: str) -> bool { std.text.contains(json, part) }
 
@@ -26,9 +26,9 @@ test "a country reads from its code" {
     let both = Countries.of([Country.Nz, Country.Uk])
     assert both.contains(.Uk)
     assert !both.contains(.Us)
-    assert std.json.encode(both) == "[\"UK\",\"NZ\"]"
-    assert std.json.decode<Countries>("[\"US\",\"ca\",\"US\"]")? == Countries.of([Country.Us, Country.Ca])
-    let unknown: Option<Countries> = try std.json.decode<Countries>("[\"FR\"]")
+    assert core.json.encode(both) == "[\"UK\",\"NZ\"]"
+    assert core.json.decode<Countries>("[\"US\",\"ca\",\"US\"]")? == Countries.of([Country.Us, Country.Ca])
+    let unknown: Option<Countries> = try core.json.decode<Countries>("[\"FR\"]")
     assert unknown.is_none()
 }
 
@@ -56,11 +56,11 @@ test "a piece map is one character per slice in JSON" {
     assert map.slices[19].is_complete()
     assert map.slices[20] == Slice.Unwanted
     let progress = Progress.none()
-    assert !has(std.json.encode(progress), "piece_map")
+    assert !has(core.json.encode(progress), "piece_map")
     progress.piece_map = .Some(map)
-    let json = std.json.encode(progress)
+    let json = core.json.encode(progress)
     assert has(json, "\"piece_map\":\"$text\"")
-    assert std.json.decode<Progress>(json)? == progress
+    assert core.json.decode<Progress>(json)? == progress
     for bad in [std.text.repeat("8", 63), std.text.repeat("9", 64), "${std.text.repeat("0", 63)}x"] { assert PieceMap.of_text(bad).is_none() }
 }
 
@@ -85,8 +85,8 @@ test "a job names a title only when playing one made it, and holds its status be
     linked.title = .Some(TitleLink { title: TitleId.parse("tt0063350")?, span: .Film, release: .None })
     assert both_ways(linked, "$start,\"state\":\"queued\",$end,\"title\":{\"title\":\"tt0063350\",\"span\":\"film\",\"release\":null},\"place\":\"folder\"}")?
     // From an engine that knows no places.
-    assert std.json.decode<Job>("$start,\"state\":\"queued\",$end}")?.place == Place.Folder
-    assert std.json.decode<Job>("$start,\"state\":\"queued\",$end,\"place\":\"plays\"}")?.place == Place.Plays
+    assert core.json.decode<Job>("$start,\"state\":\"queued\",$end}")?.place == Place.Folder
+    assert core.json.decode<Job>("$start,\"state\":\"queued\",$end,\"place\":\"plays\"}")?.place == Place.Plays
 }
 
 fn target(input: str) -> Target fails { Error } { Target.parse(input, "/srv", { p => p == "/srv/film" || p == "/srv/9b5212" || p == "/srv/./9b5212" })? }
@@ -132,7 +132,7 @@ test "a raw search result writes no span or wanted title, and a title's sources 
     let raw = answer([found("Night of the Living Dead (1968)", .Some(.Video))])
     let locator = "u${std.text.repeat("0", 40)}"
     let release = "{\"id\":\"$locator\",\"name\":\"Night of the Living Dead (1968)\",\"size\":null,\"seeders\":null,\"leechers\":null,\"published\":null,\"category\":\"video\",\"quality\":{\"resolution\":null,\"codec\":null,\"hdr\":false},\"flags\":[],\"sources\":[],\"magnet\":null,\"torrent_url\":null,\"info_url\":null"
-    let profile = std.json.encode(Profile {})
+    let profile = core.json.encode(Profile {})
     let query = "{\"text\":\"x\",\"sources\":[],\"category\":null,\"min_seeds\":null,\"max_size\":null,\"sort\":\"relevance\",\"limit\":10,\"timeout_ms\":6000,\"adult\":false,\"fresh\":false,\"profile\":$profile"
     let rest = "\"total\":1,\"hidden_adult\":0,\"sources\":[],\"elapsed_ms\":0}"
     assert both_ways(raw, "{\"query\":$query},\"releases\":[$release}],$rest")?
@@ -171,7 +171,7 @@ test "each step of a play writes the JSON the web app reads" {
     ]
     for s in steps { assert both_ways(s.0, s.1)? }
     let checks: Vec<Check> = [.FileList, .Start, .FirstBytes]
-    assert std.json.encode(checks) == "[\"file_list\",\"start\",\"first_bytes\"]"
+    assert core.json.encode(checks) == "[\"file_list\",\"start\",\"first_bytes\"]"
     let skips: Vec<(Skip, str)> = [
         (.NoFileList { waited_s: 20 }, "{\"reason\":\"no_file_list\",\"waited_s\":20,\"text\":\"no peer sent its file list in 20s\"}"),
         (.NoVideo, "{\"reason\":\"no_video\",\"text\":\"none of its files is the video\"}"),
@@ -189,9 +189,9 @@ test "the containers a TV plays read and write as their names" {
     assert plays.takes("film.mkv")
     assert plays.takes("film.MP4")
     assert !plays.takes("film.avi")
-    assert std.json.encode(plays) == "[\"mkv\",\"mp4\"]"
+    assert core.json.encode(plays) == "[\"mkv\",\"mp4\"]"
     // A name this version does not know is left out.
-    assert std.json.decode<Containers>("[\"mp4\",\"ogg\",\"mkv\"]")? == plays
+    assert core.json.decode<Containers>("[\"mp4\",\"ogg\",\"mkv\"]")? == plays
 }
 
 test "a cast reads as one flat document" {
@@ -263,7 +263,7 @@ test "a paired device may not stop the engine, manage devices or name a path on 
 }
 
 test "a search without stream is the non-streaming search" {
-    match std.json.decode<Request>("{\"op\":\"search\",\"query\":{\"text\":\"arch\",\"limit\":10,\"timeout_ms\":6000}}")? {
+    match core.json.decode<Request>("{\"op\":\"search\",\"query\":{\"text\":\"arch\",\"limit\":10,\"timeout_ms\":6000}}")? {
         .Search { query, stream } => {
             assert query.text == "arch"
             assert !stream
@@ -280,7 +280,7 @@ test "a device list reads as one flat document" {
 
 test "a stop from torrential 0.4 reads as one nobody asked for" {
     assert both_ways(Request.Shutdown { asked: true }, "{\"op\":\"shutdown\",\"asked\":true}")?
-    assert std.json.decode<Request>("{\"op\":\"shutdown\"}")? == Request.Shutdown { asked: false }
+    assert core.json.decode<Request>("{\"op\":\"shutdown\"}")? == Request.Shutdown { asked: false }
 }
 
 test "frames carry a big-endian length, round trip, and wait for the rest of a frame" {
@@ -325,7 +325,7 @@ fn added_in(r: Request) -> u32 {
 /// Why `{"op": name}` alone does not read, or "read".
 fn op_says(name: str) -> str {
     let src: [u8] = "{\"op\":\"$name\"}"
-    match (try std.json.decode_bytes<Request>(src)) { .Ok(_) => "read", .Err(e) => core.codec.why(e, src) }
+    match (try core.json.decode_bytes<Request>(src)) { .Ok(_) => "read", .Err(e) => core.codec.why(e, src) }
 }
 
 test "a new request comes with a new wire version" {

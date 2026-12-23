@@ -1,13 +1,13 @@
 /// What a release's name says of its picture.
 namespace core
 
-@derive(Copy, Eq, Ord, Show, std.Json)
+@derive(Copy, Eq, Ord, Show, core.Wire)
 pub enum Resolution {
     /// 576 lines or fewer, such as a DVD rip.
-    @std.Json(rename: "sd") Sd,
-    @std.Json(rename: "720p") P720,
-    @std.Json(rename: "1080p") P1080,
-    @std.Json(rename: "2160p") P2160,
+    @core.Wire(rename: "sd") Sd,
+    @core.Wire(rename: "720p") P720,
+    @core.Wire(rename: "1080p") P1080,
+    @core.Wire(rename: "2160p") P2160,
 }
 
 pub fn Resolution.word(r: Resolution) -> str { core.codec.word(r) }
@@ -26,7 +26,7 @@ fn dimensions(token: str) -> Option<Resolution> {
     match core.text.parse_u32(token[0..x]) { .Some(w) => .Some(Resolution.of_width(w)), .None => .None }
 }
 
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "lowercase")
 pub enum Codec {
     /// x264, H.264, or AVC.
     H264,
@@ -37,7 +37,7 @@ pub enum Codec {
 
 pub fn Codec.word(c: Codec) -> str { core.codec.word(c) }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, core.Wire)
 pub struct Quality {
     /// None when the name carries no resolution tag.
     pub resolution: Option<Resolution> = .None

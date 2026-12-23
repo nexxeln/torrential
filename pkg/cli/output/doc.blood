@@ -98,7 +98,7 @@ fn aligned(cells: Vec<Cell>, widths: Vec<u64>) -> str {
 }
 
 /// `body`, an object, as JSON with the kind of document it is.
-pub fn typed<T: std.Json>(kind: str, body: T) -> str { with_first("type", std.json.encode(kind), std.json.encode(body)) }
+pub fn typed<T: core.Wire>(kind: str, body: T) -> str { with_first("type", core.json.encode(kind), core.json.encode(body)) }
 
 /// The JSON object `object` with the member `key` before its own.
 fn with_first(key: str, value: str, object: str) -> str {
@@ -112,7 +112,7 @@ pub fn json_line(payload: str) -> str { "${with_first("schema", "${core.SCHEMA_V
 /// `payload` as the last or only JSON a command prints, with the command to run next.
 pub fn json_document(payload: str, next: Option<str>) -> str {
     let line = json_line(payload)
-    "${line[..line.len() - 2]},\"next\":${std.json.encode(next)}}\n"
+    "${line[..line.len() - 2]},\"next\":${core.json.encode(next)}}\n"
 }
 
 /// `doc` as `mode` prints it. `payload` is the JSON that says the same.
@@ -123,7 +123,7 @@ pub fn render(mode: Mode, doc: Doc, payload: str) -> str {
 /// What an error prints on each stream.
 pub struct ErrorOutput { pub stdout: str, pub stderr: str }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct ErrorDocument { error: core.Error }
 
 pub fn error(mode: Mode, e: core.Error) -> ErrorOutput {

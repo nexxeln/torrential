@@ -8,7 +8,7 @@ const READ_WITHIN: u64 = 30 * SECOND
 const TRIES: u32 = 4
 
 /// A file this pull copied.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 struct Pulled {
     /// Where it is on this machine.
     path: str
@@ -17,7 +17,7 @@ struct Pulled {
     resumed_at: u64
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct PulledFiles { id: str, files: Vec<Pulled> }
 
 pub fn pull_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env, cwd: str) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {

@@ -1,65 +1,16 @@
 /// How types with a form of their own read from JSON and write to it.
 namespace core.codec
 
-pub fn bad(at: u64, expected: str, found: std.json.Token) -> std.json.Bad {
-    std.json.Bad { at, field: .None, expected: expected.clone(), found }
-}
-
-/// The failure of a type that a document must hold.
-pub fn missing(expected: str) -> std.json.Bad { bad(0, expected, .Missing) }
-
-/// Writes a member of an object after the ones before it. A type written by the thousand writes its members
-/// with this, since a `…Wire` struct would need a copy of each.
-pub fn member<T: std.Json>(mut out: [u8], mut at: u64, name: str, value: T) {
-    std.json.put(mut out, mut at, ",\"")
-    std.json.put(mut out, mut at, name)
-    std.json.put(mut out, mut at, "\":")
-    value.to_json(mut out, mut at)
-}
-
-/// `member` for one that is left out when it is None.
-pub fn known_member<T: std.Json>(mut out: [u8], mut at: u64, name: str, value: Option<T>) {
-    if value is .Some(v) { member(mut out, mut at, name, v) }
-}
-
-/// Writes `bytes` as a string of lowercase hex.
-pub fn put_hex(mut out: [u8], mut at: u64, bytes: [u8]) {
-    std.json.put(mut out, mut at, "\"")
-    for b in bytes {
-        if at + 2 <= out.len {
-            out[at] = std.enc.hex_digit_lower((b >> 4).to_u64())
-            out[at + 1] = std.enc.hex_digit_lower((b & 15).to_u64())
-        }
-        at += 2
-    }
-    std.json.put(mut out, mut at, "\"")
-}
-
-/// The 20 bytes the string at `at` writes as 40 characters of hex, with `at` moved past it. None for any other
-/// value, with `at` as it was.
-pub fn get_hex20(bytes: [u8], mut at: u64) -> Option<[u8; 20]> {
-    let start = std.json.skip_ws(bytes, at)
-    if start + 42 > bytes.len || bytes[start] != '"' || bytes[start + 41] != '"' { return .None }
-    let out: [u8; 20] = [0; 20]
-    for i in 0..20u64 {
-        let .Some(high) = std.enc.hex_nibble(bytes[start + 1 + 2 * i]) else { return .None }
-        let .Some(low) = std.enc.hex_nibble(bytes[start + 2 + 2 * i]) else { return .None }
-        out[i] = high << 4 | low
-    }
-    at = start + 42
-    .Some(out)
-}
-
 /// The word of a value that writes as one, such as `not_found` for an error's code. The JSON is the
 /// one table of these words.
-pub fn word<T: std.Json>(x: T) -> str {
-    let quoted = std.json.encode(x)
+pub fn word<T: core.Wire>(x: T) -> str {
+    let quoted = core.json.encode(x)
     quoted[1..quoted.len() - 1].clone()
 }
 
 /// The value whose word is `text`.
-pub fn of_word<T: std.Json>(text: str) -> Option<T> {
-    match (try std.json.decode<T>(std.json.encode(text))) { .Ok(v) => .Some(v), .Err(_) => .None }
+pub fn of_word<T: core.Wire>(text: str) -> Option<T> {
+    match (try core.json.decode<T>(core.json.encode(text))) { .Ok(v) => .Some(v), .Err(_) => .None }
 }
 
 /// Why `src` is not the JSON asked for, as a client reads it: "missing field `q` at line 1 column 18". A missing field is

@@ -7,7 +7,7 @@ const PAIR_WITHIN: u64 = 15 * SECOND
 
 /// The engines on other machines this torrential paired with, and the one it drives. Each token lets requests in, so
 /// only this user can read the file.
-@derive(std.Json)
+@derive(core.Wire)
 pub struct Remotes {
     /// The engine every command drives, or None for this machine's.
     using: Option<daemon.wire.Address> = .None
@@ -15,7 +15,7 @@ pub struct Remotes {
 }
 
 /// An engine on another machine, and the device token it gave this machine.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Remote {
     pub address: daemon.wire.Address
     pub token: str
@@ -69,7 +69,7 @@ fn Remotes.read(paths: daemon.Paths) -> Remotes needs { std.sys.Fs } fails { cor
 
 fn Remotes.write(r: Remotes, paths: daemon.Paths) needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
     let file = paths.remotes()
-    let text: [u8] = std.json.encode_pretty(r)
+    let text: [u8] = core.json.encode_pretty(r)
     try {
         daemon.files.make_folders(paths.state, 0o777)?
         daemon.files.write_private(file, text)?
@@ -93,7 +93,7 @@ pub fn local_only(paths: daemon.Paths, why: str, instead: str) needs { std.sys.F
     if Remotes.using(paths)? is .Some(chosen) { fail core.Error.new(.LocalOnly, "$why, and this torrential drives the engine at ${chosen.address.text()}").hinted(instead) }
 }
 
-@derive(std.Json) @std.Json(tag: "engine", rename_all: "snake_case")
+@derive(core.Wire) @core.Wire(tag: "engine", rename_all: "snake_case")
 enum Connected { Local, Remote { address: daemon.wire.Address, device: str, version: str } }
 
 pub fn connect_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
@@ -164,14 +164,14 @@ fn read_line() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.text.from_utf8_lossy(typed.view_of())
 }
 
-@derive(std.Json) struct PairCode { code: str }
-@derive(std.Json) struct PairedDevice { device: core.Device }
-@derive(std.Json) struct PairFailed { error: core.Error }
+@derive(core.Wire) struct PairCode { code: str }
+@derive(core.Wire) struct PairedDevice { device: core.Device }
+@derive(core.Wire) struct PairFailed { error: core.Error }
 
 /// Pairs as a phone does: posts the code to the engine's pairing route, which answers with the device it added and its
 /// token in a cookie.
 fn pair(address: daemon.wire.Address, code: str) -> Remote needs { std.sys.Host } fails { core.Error } {
-    let body: [u8] = std.json.encode(PairCode { code: code.clone() })
+    let body: [u8] = core.json.encode(PairCode { code: code.clone() })
     let answer = std.bytes.Bytes.new()
     let head: daemon.wire.Head = try {
         let (head, reader) = daemon.wire.exchange(address, "POST", "/api/pair", [("Content-Type", "application/json")], body, PAIR_WITHIN)?
@@ -184,11 +184,11 @@ fn pair(address: daemon.wire.Address, code: str) -> Remote needs { std.sys.Host 
         .Some(cookie) => core.text.after(core.text.trim(core.text.split(cookie, ";")[0]), "${daemon.devices.COOKIE}="),
         .None => .None,
     }
-    let device: Option<PairedDevice> = try std.json.decode_bytes<PairedDevice>(answer.view_of())
+    let device: Option<PairedDevice> = try core.json.decode_bytes<PairedDevice>(answer.view_of())
     if head.status == 200 {
         if token is .Some(token) { if device is .Some(d) { return Remote { address: address.clone(), token, device: d.device.id.clone() } } }
     }
-    let refused: Option<PairFailed> = try std.json.decode_bytes<PairFailed>(answer.view_of())
+    let refused: Option<PairFailed> = try core.json.decode_bytes<PairFailed>(answer.view_of())
     if refused is .Some(f) { fail f.error.clone() }
     let first = core.text.split(std.text.from_utf8_lossy(answer.view_of()), "\n")[0].clone()
     let why = if first.ends_with("\r") { first[0..first.len() - 1].clone() } else { first }

@@ -297,7 +297,7 @@ const REPORT_EVERY: u64 = 200_000_000
 const MOST_UNPACKED: u64 = 1_073_741_824
 
 /// What a fetch left in its folder: the build it unpacked, and the SHA-256 of each program as it came out of the archive.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 struct Manifest { build: str, ffmpeg: str, ffprobe: str }
 
 /// What the manifest in `folder` says when its programs are those of `build`, as they are now. Fails when a program is a
@@ -340,13 +340,13 @@ fn check(root: str, pin: Build) -> Option<daemon.ffmpeg.Programs> needs { std.sy
         kept?
     }
     let bytes: Option<Vec<u8>> = try std.sys.Fs.read(daemon.files.join(folder, MANIFEST))
-    let recorded: Option<Manifest> = try std.json.decode_bytes<Manifest>(bytes?)
+    let recorded: Option<Manifest> = try core.json.decode_bytes<Manifest>(bytes?)
     let there: Option<Manifest> = try Manifest.of(folder, pin)
     if recorded? == there? { .Some(programs(folder)) } else { .None }
 }
 
 /// The build Windows would not run, and what the person read about it.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 struct Blocked {
     /// The archive's SHA-256, so a new pin is fetched again.
     build: str
@@ -356,7 +356,7 @@ struct Blocked {
 /// Why Windows blocked `pin`, when a fetch of it in `root` said so.
 fn Blocked.read(root: str, pin: Build) -> Option<core.Error> needs { std.sys.Fs } {
     let bytes: Option<Vec<u8>> = try std.sys.Fs.read(daemon.files.join(root, BLOCKED))
-    let blocked: Option<Blocked> = try std.json.decode_bytes<Blocked>(bytes?)
+    let blocked: Option<Blocked> = try core.json.decode_bytes<Blocked>(bytes?)
     let Blocked { build, error } = blocked?
     if build == pin.sha256 { .Some(error) } else { .None }
 }
@@ -419,7 +419,7 @@ fn fill(build: Build, root: str, partial: str, proxies: fetch.Proxies, report: |
     try { download(build, archive, proxies, report)? } catch { e => fail Failure.Again(e) }
     try {
         unpack(archive, build.packing, build.bin, partial)?
-        let manifest = std.json.encode(Manifest.of(partial, build)?)
+        let manifest = core.json.encode(Manifest.of(partial, build)?)
         try { write_new(daemon.files.join(partial, MANIFEST), manifest)? } catch { e => fail unusable(e) }
     } catch { Unusable { why } =>
         fail Failure.Again(core.Error.new(.StorageError, "cannot unpack ffmpeg into $root: $why").hinted("free some space or fix the folder's permissions, then try again"))
@@ -427,7 +427,7 @@ fn fill(build: Build, root: str, partial: str, proxies: fetch.Proxies, report: |
     for program in ["ffmpeg", "ffprobe"] {
         let ran: Result<(), Failure> = try { runs(daemon.files.join(partial, daemon.files.program(program)))? }
         if ran is .Err(.Blocked(error)) {
-            let noted: Result<(), std.sys.IoError> = try { write_new(daemon.files.join(root, BLOCKED), std.json.encode(Blocked { build: build.sha256.clone(), error: error.clone() }))? }
+            let noted: Result<(), std.sys.IoError> = try { write_new(daemon.files.join(root, BLOCKED), core.json.encode(Blocked { build: build.sha256.clone(), error: error.clone() }))? }
             if noted is .Err(e) { daemon.log.say("cannot note that Windows blocked ffmpeg: ${daemon.files.why(e)}") }
         }
         ran?

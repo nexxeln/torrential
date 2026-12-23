@@ -83,7 +83,7 @@ fn App.title_heard(mut a: App, move m: TitleMsg, ev: web.js.Val, reply: web.api.
             if a.kept.pages.get_cloned_str(id) is .Some(page) {
                 let wanted = !page.saved
                 a.title_saved(id, wanted)
-                let _ = a.ask_on("/api/library", std.json.encode(SaveAsk { title: id.clone(), saved: wanted }), .Title(.Saved { id, wanted }))
+                let _ = a.ask_on("/api/library", core.json.encode(SaveAsk { title: id.clone(), saved: wanted }), .Title(.Saved { id, wanted }))
             }
         }
         .Saved { id, wanted } => match (try reply.read<SaveReply>()) {
@@ -108,7 +108,7 @@ fn App.title_heard(mut a: App, move m: TitleMsg, ev: web.js.Val, reply: web.api.
     }
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct SaveAsk { title: str, saved: bool }
 
 struct SaveReply { saved: bool }

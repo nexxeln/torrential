@@ -72,8 +72,8 @@ pub fn App.stream_drop(mut a: App, owner: Owner) needs { Page } {
     a.stream_set(owner, "")
 }
 
-@derive(std.Json)
-struct SearchAsk { q: str, @std.Json(omit_empty: true) category: Option<core.Category>, limit: u32 }
+@derive(core.Wire)
+struct SearchAsk { q: str, @core.Wire(omit_empty: true) category: Option<core.Category>, limit: u32 }
 
 fn App.stream_open(mut a: App, owner: Owner, key: str) needs { Page } {
     let i = owner.at()
@@ -82,7 +82,7 @@ fn App.stream_open(mut a: App, owner: Owner, key: str) needs { Page } {
     match owner {
         .Torrents => {
             ask.path = "/api/search"
-            ask.body = std.json.encode(SearchAsk {
+            ask.body = core.json.encode(SearchAsk {
                 q: key[1..key.len()].clone(), category: if key.starts_with("v") { .Some(.Video) } else { .None }, limit: web.api.SEARCH_LIMIT,
             })
         }

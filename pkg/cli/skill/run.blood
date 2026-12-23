@@ -1,12 +1,12 @@
 namespace cli.skill
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Shown { version: str, text: str }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Status { version: str, scope: Scope, targets: Vec<Installed> }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Changes { scope: Scope, changes: Vec<Change> }
 
 /// `torrential skill` and its commands.

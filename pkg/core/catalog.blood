@@ -21,23 +21,22 @@ pub fn TitleId.parse(text: str) -> TitleId fails { Error } {
 
 impl std.Show for TitleId { fn show(x: Self, mut s: str) { std.text.push(mut s, x.id) } }
 
-impl std.Json for TitleId {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.id) }
-    fn from_json(bytes: [u8], mut at: u64) -> TitleId fails { std.json.Bad } { TitleId.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TitleId fails { std.json.Bad } {
-        let start = std.json.skip_ws(bytes, at)
-        match TitleId.of_text(std.json.get_str(bytes, mut at)?) { .Some(t) => t, .None => fail core.codec.bad(start, "a title ID", .Str) }
+impl core.Wire for TitleId {
+    fn blank() -> TitleId { TitleId { id: "" } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        match TitleId.of_text(r.text(src)) { .Some(v) => x = v, .None => r.refuse_text(src, start, "a title ID") }
     }
-    fn absent() -> TitleId fails { std.json.Bad } { fail core.codec.missing("a title ID") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.id) }
 }
 
-@derive(Copy, Eq, Hash, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Hash, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum TitleKind { Film, Series }
 
 /// `film` or `series`, as a person reads it.
 pub fn TitleKind.word(k: TitleKind) -> str { match k { .Film => "film", .Series => "series" } }
 
-@derive(Copy, Eq, Ord, Hash, std.Json)
+@derive(Copy, Eq, Ord, Hash, core.Wire)
 pub struct Episode { pub season: u32, pub episode: u32 }
 
 /// An episode as people write it, such as S03E05.
@@ -69,19 +68,18 @@ pub fn VideoRef.parse(text: str) -> VideoRef fails { Error } {
 
 impl std.Show for VideoRef { fn show(x: Self, mut s: str) { std.text.push(mut s, x.text()) } }
 
-impl std.Json for VideoRef {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
-    fn from_json(bytes: [u8], mut at: u64) -> VideoRef fails { std.json.Bad } { VideoRef.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> VideoRef fails { std.json.Bad } {
-        let start = std.json.skip_ws(bytes, at)
-        let read: Option<VideoRef> = try VideoRef.parse(std.json.get_str(bytes, mut at)?)
-        match read { .Some(v) => v, .None => fail core.codec.bad(start, "a film or episode", .Str) }
+impl core.Wire for VideoRef {
+    fn blank() -> VideoRef { VideoRef { title: core.Wire.blank(), episode: .None } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let read: Option<VideoRef> = try VideoRef.parse(r.text(src))
+        match read { .Some(v) => x = v, .None => r.refuse_text(src, start, "a film or episode") }
     }
-    fn absent() -> VideoRef fails { std.json.Bad } { fail core.codec.missing("a film or episode") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.text()) }
 }
 
 /// Enough of a title to list it.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct TitleCard {
     pub id: TitleId
     pub kind: TitleKind
@@ -97,9 +95,9 @@ pub fn one_decimal(rating: f64) -> f64 { std.f64.round(rating * 10.0) / 10.0 }
 
 /// One title as the catalog describes it. Pictures are served by title ID, so only whether each exists
 /// shows here.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct TitleDetails {
-    @std.Json(flatten: true) pub card: TitleCard
+    @core.Wire(flatten: true) pub card: TitleCard
     pub synopsis: Option<str>
     pub genres: Vec<str>
     pub runtime_min: Option<u32>
@@ -165,37 +163,30 @@ pub fn Countries.list(c: Countries) -> Vec<Country> {
     out
 }
 
-impl std.Json for Countries {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        let codes = [c.code() for c in x.list()]
-        codes.to_json(mut out, mut at)
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> Countries fails { std.json.Bad } { Countries.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Countries fails { std.json.Bad } {
-        let start = std.json.skip_ws(bytes, at)
-        let codes: Vec<str> = std.Json.from_json_at(bytes, mut at, depth)?
-        let bits: u8 = 0
-        for code in codes {
-            match Country.of_code(code) { .Some(c) => bits = bits | c.bit(), .None => fail core.codec.bad(start, "a country code", .Str) }
+impl core.Wire for Countries {
+    fn blank() -> Countries { Countries { bits: 0 } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        for code in core.json.read<Vec<str>>(src, mut r) {
+            match Country.of_code(code) { .Some(c) => x.bits = x.bits | c.bit(), .None => r.refuse_text(src, start, "a country code") }
         }
-        Countries { bits }
     }
-    fn absent() -> Countries fails { std.json.Bad } { Countries { bits: 0 } }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { [c.code() for c in x.list()].write_json(mut out) }
 }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, core.Wire)
 pub struct Art { pub poster: bool, pub background: bool, pub logo: bool }
 
 /// One picture of a title.
 @derive(Copy, Eq, Hash, Show)
 pub enum ArtKind { Poster, Background, Logo, Thumbnail(Episode) }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Season { pub number: u32, pub episodes: Vec<EpisodeInfo> }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct EpisodeInfo {
-    @std.Json(flatten: true) pub episode: Episode
+    @core.Wire(flatten: true) pub episode: Episode
     pub name: Option<str>
     /// Unix seconds. None when no date is announced.
     pub aired: Option<i64>

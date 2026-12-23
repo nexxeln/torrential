@@ -25,7 +25,7 @@ fn events(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.R
 }
 
 pub fn server_sent(event: core.Event) -> Vec<u8> {
-    let text: [u8] = "data: ${std.json.encode(event)}\n\n"
+    let text: [u8] = "data: ${core.json.encode(event)}\n\n"
     text.to_vec()
 }
 
@@ -179,7 +179,7 @@ fn hear(mut child: std.sys.IoChild, mut said: std.bytes.Bytes, wait: u64) -> boo
 }
 
 /// A line of `POST /api/ffmpeg`.
-@derive(std.Json) @std.Json(tag: "type", rename_all: "snake_case")
+@derive(core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
 enum FfmpegLine {
     Progress { done: u64, size: u64 },
     Ready,

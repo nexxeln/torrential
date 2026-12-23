@@ -123,8 +123,8 @@ fn stored(r: Row) -> StoredJob fails { Unreadable } {
 }
 
 /// `text` as JSON, or None when it is not there or does not read.
-fn json_of<T: std.Json>(text: Option<str>) -> Option<T> {
-    match text { .Some(text) => { let read: Option<T> = try std.json.decode<T>(text); read }, .None => .None }
+fn json_of<T: core.Wire>(text: Option<str>) -> Option<T> {
+    match text { .Some(text) => { let read: Option<T> = try core.json.decode<T>(text); read }, .None => .None }
 }
 
 fn linked(r: Row) -> Option<Linked> fails { Unreadable } {
@@ -146,15 +146,15 @@ fn signed(n: u64) -> bsqlite.OwnedVal { .Int(n.cast_signed()) }
 
 fn intent_word(intent: Intent) -> str { match intent { .Running => "running", .Paused => "paused", .Done { .. } => "done", .Failed { .. } => "failed" } }
 fn intent_at(intent: Intent) -> bsqlite.OwnedVal { match intent { .Done { finished_at } => .Int(finished_at), _ => .Null } }
-fn intent_error(intent: Intent) -> bsqlite.OwnedVal { match intent { .Failed { error } => text(std.json.encode(error)), _ => .Null } }
+fn intent_error(intent: Intent) -> bsqlite.OwnedVal { match intent { .Failed { error } => text(core.json.encode(error)), _ => .Null } }
 
 fn map_text(map: Option<core.PieceMap>) -> bsqlite.OwnedVal { match map { .Some(m) => text(m.text()), .None => .Null } }
-fn files_text(files: Option<Vec<u64>>) -> bsqlite.OwnedVal { match files { .Some(f) => text(std.json.encode(f)), .None => .Null } }
+fn files_text(files: Option<Vec<u64>>) -> bsqlite.OwnedVal { match files { .Some(f) => text(core.json.encode(f)), .None => .Null } }
 
 pub fn Store.insert(mut s: Store, r: JobRecord, metainfo: Option<Vec<u8>>, now: i64) needs { std.sys.Fs } fails { core.Error } {
     kept<()>(s.path, try { s.conn.transaction<()>({ mut tx =>
         put(mut tx, "INSERT INTO jobs (id, info_hash, name, dir, selection, max_size, magnet, intent, finished_at, error, added_at, verified, piece_map, files_verified, max_size_from_setup) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)", [
-            hex(r.id), text(std.json.encode(r.info_hash)), text_or_null(r.name), path_bytes(r.dir), text(std.json.encode(r.selection)), signed(r.cap.bytes), text_or_null(r.magnet),
+            hex(r.id), text(core.json.encode(r.info_hash)), text_or_null(r.name), path_bytes(r.dir), text(core.json.encode(r.selection)), signed(r.cap.bytes), text_or_null(r.magnet),
             text(intent_word(r.intent)), intent_at(r.intent), intent_error(r.intent), .Int(r.added_at), signed(r.verified), map_text(r.piece_map), files_text(r.files_verified), bsqlite.OwnedVal.bool(r.cap.from_setup),
         ])?
         insert_aliases(mut tx, r.id, r.info_hash)?
@@ -195,7 +195,7 @@ pub fn Store.record_check(mut s: Store, id: core.TorrentId, intent: Option<Inten
 }
 
 pub fn Store.set_selection(mut s: Store, id: core.TorrentId, selection: core.Selection) needs { std.sys.Fs } fails { core.Error } {
-    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put(mut tx, "UPDATE jobs SET selection = ?2 WHERE id = ?1", [hex(id), text(std.json.encode(selection))])? })? })?
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put(mut tx, "UPDATE jobs SET selection = ?2 WHERE id = ?1", [hex(id), text(core.json.encode(selection))])? })? })?
 }
 
 pub fn Store.set_cap(mut s: Store, id: core.TorrentId, cap: daemon.admission.Cap) needs { std.sys.Fs } fails { core.Error } {
@@ -205,7 +205,7 @@ pub fn Store.set_cap(mut s: Store, id: core.TorrentId, cap: daemon.admission.Cap
 /// Saves the name and file list a magnet's download learned from its peers.
 pub fn Store.learn(mut s: Store, id: core.TorrentId, name: str, hash: core.InfoHash, bytes: Vec<u8>, now: i64) needs { std.sys.Fs } fails { core.Error } {
     kept<()>(s.path, try { s.conn.transaction<()>({ mut tx =>
-        put(mut tx, "UPDATE jobs SET name = ?2, info_hash = ?3 WHERE id = ?1", [hex(id), text(name), text(std.json.encode(hash))])?
+        put(mut tx, "UPDATE jobs SET name = ?2, info_hash = ?3 WHERE id = ?1", [hex(id), text(name), text(core.json.encode(hash))])?
         insert_aliases(mut tx, id, hash)?
         upsert_metainfo(mut tx, id, bytes, now)?
     })? })?
@@ -310,7 +310,7 @@ pub fn Store.use_plays_folder(mut s: Store, folder: host.Identity, stopped: core
 pub fn Store.stop_plays(mut s: Store, stopped: core.Error) needs { std.sys.Fs } fails { core.Error } { kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => stop(mut tx, stopped)? })? })? }
 
 fn stop(mut tx: Link, stopped: core.Error) needs { std.sys.Fs } fails { bsqlite.Error } {
-    put(mut tx, "UPDATE jobs SET intent = 'failed', finished_at = NULL, error = ?1 WHERE intent != 'done' AND id IN (SELECT job FROM plays)", [text(std.json.encode(stopped))])?
+    put(mut tx, "UPDATE jobs SET intent = 'failed', finished_at = NULL, error = ?1 WHERE intent != 'done' AND id IN (SELECT job FROM plays)", [text(core.json.encode(stopped))])?
 }
 
 /// Notes that someone pressed play on a play, or streamed it, at `at`, in Unix milliseconds.
@@ -362,8 +362,8 @@ pub fn Store.alias_owners(mut s: Store, info_hash: core.InfoHash) -> Vec<core.To
 pub fn Store.record_results(mut s: Store, found: Vec<(core.Release, Option<search.SavedLink>)>, now: i64) needs { std.sys.Fs } fails { core.Error } {
     kept<()>(s.path, try { s.conn.transaction<()>({ mut tx =>
         for f in found {
-            let link: bsqlite.OwnedVal = match f.1 { .Some(link) => text(std.json.encode(link)), .None => .Null }
-            put(mut tx, "INSERT OR REPLACE INTO results (id, release, seen_at, link) VALUES (?1, ?2, ?3, ?4)", [text(f.0.id.text()), text(std.json.encode(f.0)), .Int(now), link])?
+            let link: bsqlite.OwnedVal = match f.1 { .Some(link) => text(core.json.encode(link)), .None => .Null }
+            put(mut tx, "INSERT OR REPLACE INTO results (id, release, seen_at, link) VALUES (?1, ?2, ?3, ?4)", [text(f.0.id.text()), text(core.json.encode(f.0)), .Int(now), link])?
         }
         put(mut tx, "DELETE FROM results WHERE seen_at < ?1", [.Int(now - RESULTS_SECS)])?
     })? })?

@@ -49,7 +49,7 @@ pub fn get_title_doc(reply: core.GetReply, name: str) -> cli.output.Doc {
     cli.output.Doc { body, summary: doc.summary.clone(), next: doc.next.clone() }
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Got { reply: core.GetReply, title: core.TitlePlayed }
 
 pub fn get_run(m: cli.args.Matches, mut s: Session, interrupts: Interrupts) -> u8
@@ -65,7 +65,7 @@ pub fn get_run(m: cli.args.Matches, mut s: Session, interrupts: Interrupts) -> u
     let dry_run = m.has("dry_run")
     match conn.ask(.Get { get: core.GetRequest { target, dir: dir.clone(), files, max_size: size_of(m, "max_size"), dry_run } })? {
         .Get { reply } => {
-            let exit = cli.output.emit(s.mode, get_doc(reply, dir), std.json.encode(core.Response.Get { reply: reply.clone() }))
+            let exit = cli.output.emit(s.mode, get_doc(reply, dir), core.json.encode(core.Response.Get { reply: reply.clone() }))
             if dry_run { exit } else { follow_job(exit, reply.job, mut s, interrupts)? }
         }
         other => fail unexpected(other),

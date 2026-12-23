@@ -31,10 +31,10 @@ pub struct DownloadsPage {
     notice: Option<str> = .None
 }
 
-@derive(std.Json)
-pub struct Reference { @std.Json(rename: "ref") pub reference: str }
+@derive(core.Wire)
+pub struct Reference { @core.Wire(rename: "ref") pub reference: str }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct ChangeAsk { refs: Vec<str>, delete: bool }
 
 struct ChangeReply { changes: Vec<core.Change> }
@@ -65,7 +65,7 @@ fn App.downloads_settle(mut a: App) needs { Page } {
         if saves && !a.downloads.rows[i].listed {
             a.downloads.rows[i].listed = true
             a.downloads.rows[i].request = a.net.send(mut a.slots, web.net.Ask {
-                path: "/api/files", body: std.json.encode(Reference { reference: id.clone() }), scope: a.scope,
+                path: "/api/files", body: core.json.encode(Reference { reference: id.clone() }), scope: a.scope,
             }, .Downloads(.Files { id }))
         } else if !saves && a.downloads.rows[i].listed {
             a.stop(a.downloads.rows[i].request)
@@ -83,7 +83,7 @@ fn App.downloads_heard(mut a: App, move m: DownloadsMsg, reply: web.api.Reply) n
             a.downloads.rows[i].asking = false
             let name = match a.job(id) { .Some(j) => job_name(j).title, .None => "" }
             let path = match deed { .Pause => "/api/pause", .Resume => "/api/resume", _ => "/api/remove" }
-            let body = std.json.encode(ChangeAsk { refs: [id.clone()], delete: deed == JobDeed.Delete })
+            let body = core.json.encode(ChangeAsk { refs: [id.clone()], delete: deed == JobDeed.Delete })
             let _ = a.ask_on(path, body, .Downloads(.Acted { visit: a.scope, id, deed, name }))
         }
         .Acted { visit, id, deed, name } => {

@@ -76,12 +76,12 @@ test "a profile describes what ranking used and what overrode it" {
 
 test "a profile's JSON carries each value with its source and reads back" {
     let tv = Profile { detected: .Some(mac()), preferences: Preferences { screen: .Some(.Tv4k) }, room: .Some(1099511627776) }
-    let json = std.json.encode(tv)
+    let json = core.json.encode(tv)
     assert json == "{\"screen\":{\"value\":\"2160p\",\"source\":\"override\"},\"playback\":null,\"max_size\":null,\"room\":1099511627776,\"arch\":\"arm64\",\"language\":\"en\",\"detected\":{\"os\":\"macos\",\"display\":{\"width\":3024,\"height\":1964,\"hdr\":true},\"arch\":\"arm64\",\"language\":\"en\"},\"preferences\":{\"screen\":\"tv-4k\",\"max_size\":null,\"playback\":null}}"
-    assert std.json.decode<Profile>(json)? == tv
+    assert core.json.decode<Profile>(json)? == tv
     let phone = Profile { detected: .Some(mac()), player: .Device(Viewer.measured(1170, 2532, 3.0, .Hevc)) }
-    let json = std.json.encode(phone)
+    let json = core.json.encode(phone)
     assert std.text.contains(json, "\"screen\":{\"value\":\"720p\",\"source\":\"viewer\"},\"playback\":{\"value\":\"hevc\",\"source\":\"viewer\"}")
     assert std.text.contains(json, "\"player\":{\"kind\":\"device\",\"screen\":\"720p\",\"playback\":\"hevc\"}")
-    assert std.json.decode<Profile>(json)? == phone
+    assert core.json.decode<Profile>(json)? == phone
 }

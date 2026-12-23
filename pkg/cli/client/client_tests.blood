@@ -59,7 +59,7 @@ test "search with a failed source" {
         core.Release { seeders: .Some(3), size: .Some(2 * GIB), published: .Some(NOW - 3 * 365 * DAY), ..torrent("9b5213", "arch\u{1b}[31m linux\tISO\u{202e}gpj.exe") },
     ], 14, [report("archlinux", .Ok { results: 1 }), report("knaben", .Ok { results: 12 }), report("apibay", .Http { status: 503 }), report("nyaa", .Timeout)])
     r.hidden_adult = 1
-    provide { std.sys.SystemFs } { assert against("search_with_a_failed_source", both(search_doc(r, NOW), std.json.encode(core.Response.Search { result: r }))?)? == "" }
+    provide { std.sys.SystemFs } { assert against("search_with_a_failed_source", both(search_doc(r, NOW), core.json.encode(core.Response.Search { result: r }))?)? == "" }
 }
 
 fn film_release(lead: str, name: str, size: u64) -> core.Release {
@@ -127,7 +127,7 @@ fn film_files() -> core.FilesReply {
 
 test "files from a torrent URL mark executables" {
     let reply = film_files()
-    provide { std.sys.SystemFs } { assert against("files_from_a_torrent_url_mark_executables", both(files_doc(reply, .None), std.json.encode(core.Response.Files { files: reply }))?)? == "" }
+    provide { std.sys.SystemFs } { assert against("files_from_a_torrent_url_mark_executables", both(files_doc(reply, .None), core.json.encode(core.Response.Files { files: reply }))?)? == "" }
 }
 
 test "files matching globs list only those" {
@@ -165,7 +165,7 @@ test "files of a download show progress per file" {
         metadata_source: .Download,
         elapsed_ms: 3,
     }
-    provide { std.sys.SystemFs } { assert against("files_of_a_download_show_progress_per_file", both(files_doc(reply, .None), std.json.encode(core.Response.Files { files: reply }))?)? == "" }
+    provide { std.sys.SystemFs } { assert against("files_of_a_download_show_progress_per_file", both(files_doc(reply, .None), core.json.encode(core.Response.Files { files: reply }))?)? == "" }
 }
 
 test "a one-file torrent counts one file" {
@@ -241,7 +241,7 @@ test "get outcomes" {
         let dir: Option<str> = if c.0.ends_with("--dir") { .Some("/Users/ada/Movies") } else { .None }
         let reply = c.1.clone()
         let doc = get_doc(reply, dir)
-        out.push("=== ${c.0}\n${both(doc, std.json.encode(core.Response.Get { reply }))?}")
+        out.push("=== ${c.0}\n${both(doc, core.json.encode(core.Response.Get { reply }))?}")
     }
     provide { std.sys.SystemFs } { assert against("get_outcomes", out)? == "" }
 }
@@ -261,7 +261,7 @@ fn fleet() -> Vec<core.Job> fails { std.json.Bad } {
 
 test "status lists every state" {
     let jobs = fleet()?
-    provide { std.sys.SystemFs } { assert against("status_lists_every_state", both(jobs_doc(jobs), std.json.encode(core.Response.Jobs { jobs }))?)? == "" }
+    provide { std.sys.SystemFs } { assert against("status_lists_every_state", both(jobs_doc(jobs), core.json.encode(core.Response.Jobs { jobs }))?)? == "" }
 }
 
 test "status offers resume for failed downloads" {
@@ -301,7 +301,7 @@ test "pause, resume, rm and verify" {
         let name = match c.0 { .Pause => "Pause", .Resume => "Resume", .Remove => "Remove", .Verify => "Verify" }
         let changes = c.1.clone()
         let doc = changes_doc(c.0, changes)
-        out.push("=== $name\n${both(doc, std.json.encode(core.Response.Changed { changes }))?}")
+        out.push("=== $name\n${both(doc, core.json.encode(core.Response.Changed { changes }))?}")
     }
     provide { std.sys.SystemFs } { assert against("pause_resume_rm_and_verify", out)? == "" }
 }

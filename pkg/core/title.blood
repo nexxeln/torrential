@@ -215,14 +215,13 @@ fn plain_number(text: str) -> Option<u32> { if core.text.is_digits(text) { core.
 
 impl std.Show for Span { fn show(x: Self, mut s: str) { std.text.push(mut s, x.text()) } }
 
-impl std.Json for Span {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
-    fn from_json(bytes: [u8], mut at: u64) -> Span fails { std.json.Bad } { Span.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Span fails { std.json.Bad } {
-        let start = std.json.skip_ws(bytes, at)
-        match Span.of_text(std.json.get_str(bytes, mut at)?) { .Some(s) => s, .None => fail core.codec.bad(start, "a span", .Str) }
+impl core.Wire for Span {
+    fn blank() -> Span { .Film }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        match Span.of_text(r.text(src)) { .Some(v) => x = v, .None => r.refuse_text(src, start, "a span") }
     }
-    fn absent() -> Span fails { std.json.Bad } { fail core.codec.missing("a span") }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.text()) }
 }
 
 /// A release's name read as a title.

@@ -583,7 +583,7 @@ fn crowded() -> Vec<Vec<Observation>> {
 }
 
 /// A release and where its link came from, whole.
-fn whole(l: Linked) -> str { "${std.json.encode(l.release)} ${l.source ?? "-"}" }
+fn whole(l: Linked) -> str { "${core.json.encode(l.release)} ${l.source ?? "-"}" }
 
 test "a thousand shuffles give one order" (seed: u64) {
     let query = core.SearchQuery { limit: 100, ..core.SearchQuery.new("night of the living dead 1968") }

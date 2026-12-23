@@ -3,11 +3,11 @@
 namespace web.api
 
 /// A failed request's error: the engine's, or one this app names when the engine cannot answer.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Error {
     pub code: str
     pub message: str
-    @std.Json(omit_empty: true) pub hint: Option<str> = .None
+    @core.Wire(omit_empty: true) pub hint: Option<str> = .None
 }
 
 /// The engine did not answer, or a proxy in front of it answered for it.
@@ -61,7 +61,7 @@ pub fn Reply.read<T: web.wire.Wire>(r: Reply) -> T fails { Error } {
 }
 
 /// One file of a torrent, as the engine serves it.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Streamed {
     pub index: u32
     pub path: str
@@ -71,7 +71,7 @@ pub struct Streamed {
     pub offset: u64
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct PlayInfo {
     pub id: str
     pub name: str
@@ -82,10 +82,10 @@ pub struct PlayInfo {
     pub subtitles: Vec<Streamed>
 }
 
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "lowercase")
 pub enum Readiness { Ready, Fetch, Missing }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct VideoTrack {
     pub stream: u32
     pub codec: str
@@ -98,7 +98,7 @@ pub struct VideoTrack {
     pub fps: Option<f64>
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct AudioTrack {
     pub stream: u32
     pub codec: str
@@ -108,7 +108,7 @@ pub struct AudioTrack {
     pub default: bool
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct SubtitleTrack {
     pub stream: u32
     pub codec: str
@@ -121,10 +121,10 @@ pub struct SubtitleTrack {
 }
 
 /// Seconds.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Chapter { pub start: f64, pub end: f64, pub title: Option<str> }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct MediaInfo {
     /// Seconds.
     pub duration: Option<f64>
@@ -140,13 +140,13 @@ pub struct MediaInfo {
     pub chapters: Vec<Chapter>
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct OnlineTitle { pub name: str, pub year: Option<u32>, pub season: Option<u32>, pub episode: Option<u32> }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct OnlineSubtitle { pub id: str, pub language: str, pub name: Option<str>, pub exact: bool, pub source: str }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct OnlineSubtitles {
     /// What the names in the torrent say the video is.
     pub title: Option<OnlineTitle>
@@ -157,10 +157,10 @@ pub struct OnlineSubtitles {
 }
 
 /// How much of each equal run of a file's bytes is on disk, as `0` to `8`.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct FilePieces { pub pieces: str }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Version {
     pub version: str
     /// What the update board says, if anything.
@@ -168,7 +168,7 @@ pub struct Version {
 }
 
 /// What a search found.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Results {
     /// Ranked, filtered, and cut to the search's limit.
     pub releases: Vec<core.Release>
@@ -180,21 +180,21 @@ pub struct Results {
 }
 
 /// One line of a search stream. `Update` repeats with the results so far as each source answers.
-@derive(Eq, Show, std.Json) @std.Json(tag: "type", rename_all: "snake_case")
+@derive(Eq, Show, core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
 pub enum SearchMessage {
     Update { result: Results, pending: Vec<str> },
     Done { result: Results },
     Error { error: Error },
 }
 
-@derive(Eq, Show, std.Json) @std.Json(tag: "type", rename_all: "snake_case")
+@derive(Eq, Show, core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
 pub enum FfmpegMessage {
     Progress { done: u64, size: u64 },
     Ready,
     Error { error: Error },
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct TitleSearch {
     pub titles: Vec<core.TitleCard>
     /// Title lookups are off in config.yaml.
@@ -202,7 +202,7 @@ pub struct TitleSearch {
 }
 
 /// The screen that pressed play and what its browser decodes.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Viewer {
     /// The screen in device pixels.
     pub width: u32
@@ -210,24 +210,24 @@ pub struct Viewer {
     /// Device pixels to a CSS pixel.
     pub scale: f64
     pub playback: core.Playback
-    @std.Json(omit_empty: true) pub decoders: Option<core.Decoders> = .None
+    @core.Wire(omit_empty: true) pub decoders: Option<core.Decoders> = .None
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct PlayTitle {
     /// `tt0063350`, `tt0903747:3:5`, or a series for its next episode.
     pub video: str
     /// Play only this release.
-    @std.Json(omit_empty: true) pub source: Option<str> = .None
+    @core.Wire(omit_empty: true) pub source: Option<str> = .None
     /// The download that stalled.
-    @std.Json(omit_empty: true) pub replace: Option<str> = .None
+    @core.Wire(omit_empty: true) pub replace: Option<str> = .None
     /// The download the person switches away from to `source`, which stops once the new one plays.
-    @std.Json(omit_empty: true) pub leaving: Option<str> = .None
-    @std.Json(omit_empty: true) pub viewer: Option<Viewer> = .None
+    @core.Wire(omit_empty: true) pub leaving: Option<str> = .None
+    @core.Wire(omit_empty: true) pub viewer: Option<Viewer> = .None
 }
 
 /// One line of a title play's stream. The last is `Playing` or `Failed`.
-@derive(Eq, Show, std.Json) @std.Json(tag: "type", rename_all: "snake_case")
+@derive(Eq, Show, core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
 pub enum PlayMessage {
     Resolved { video: core.VideoRef, title: core.TitleCard, episode: Option<core.EpisodeInfo> },
     Searched { found: u32, sources: Vec<core.SourceReport> },
@@ -239,7 +239,7 @@ pub enum PlayMessage {
     Failed { error: Error, tried: Vec<core.Tried> },
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Position {
     pub video: str
     /// Seconds.
@@ -252,39 +252,39 @@ pub struct Position {
     pub starts: bool
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Saved {
     pub watched: core.Watched
     /// False while another screen keeps the place.
     pub kept: bool
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Offer {
     /// Rows of `1` and `0`, without the quiet zone.
     pub qr: Vec<str>
-    @std.Json(flatten: true) pub offer: core.PairingOffer
+    @core.Wire(flatten: true) pub offer: core.PairingOffer
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct DeviceList { pub devices: Vec<core.Device>, pub offer: Option<Offer>, pub unreachable: Option<str> }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Me { pub asker: str }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct CastStart {
     /// A TV's ID. Without it, the only TV on the network.
-    @std.Json(omit_empty: true) pub tv: Option<str> = .None
+    @core.Wire(omit_empty: true) pub tv: Option<str> = .None
     /// A film or an episode to play, or with `ref`, the one the torrent holds.
-    @std.Json(omit_empty: true) pub video: Option<str> = .None
+    @core.Wire(omit_empty: true) pub video: Option<str> = .None
     /// For a film or an episode, the one release to try.
-    @std.Json(omit_empty: true) pub source: Option<str> = .None
+    @core.Wire(omit_empty: true) pub source: Option<str> = .None
     /// A download or search result ID, an infohash, a magnet link, or the URL of a .torrent file.
-    @std.Json(rename: "ref", omit_empty: true) pub reference: Option<str> = .None
-    @std.Json(omit_empty: true) pub file: Option<u32> = .None
-    @std.Json(omit_empty: true) pub subtitle: Option<u32> = .None
-    @std.Json(omit_empty: true) pub start_at: Option<f64> = .None
+    @core.Wire(rename: "ref", omit_empty: true) pub reference: Option<str> = .None
+    @core.Wire(omit_empty: true) pub file: Option<u32> = .None
+    @core.Wire(omit_empty: true) pub subtitle: Option<u32> = .None
+    @core.Wire(omit_empty: true) pub start_at: Option<f64> = .None
 }
 
 /// Results a search answers with at most.

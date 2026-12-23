@@ -23,16 +23,16 @@ pub struct Tailnet {
 }
 
 /// What `tailscale status --json` says that this reads.
-@derive(std.Json)
+@derive(core.Wire)
 struct Status {
-    @std.Json(rename: "BackendState") backend_state: str
-    @std.Json(rename: "Self") me: Option<Peer> = .None
+    @core.Wire(rename: "BackendState") backend_state: str
+    @core.Wire(rename: "Self") me: Option<Peer> = .None
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Peer {
-    @std.Json(rename: "DNSName") dns_name: str = ""
-    @std.Json(rename: "TailscaleIPs") tailscale_ips: Vec<str> = []
+    @core.Wire(rename: "DNSName") dns_name: str = ""
+    @core.Wire(rename: "TailscaleIPs") tailscale_ips: Vec<str> = []
 }
 
 /// This machine on its tailnet while Tailscale runs: what `tailscale status` says, or, with no `tailscale`
@@ -45,7 +45,7 @@ pub fn Tailnet.read() -> Option<Tailnet> needs { std.sys.Process, host.NetworkCa
 
 fn Tailnet.from_status(json: [u8]) -> Option<Tailnet> {
     let text: Option<str> = try std.text.from_utf8_slice(json)
-    let status = match (try std.json.decode<Status>(text ?? "")) { .Ok(status) => status, .Err(_) => return .None }
+    let status = match (try core.json.decode<Status>(text ?? "")) { .Ok(status) => status, .Err(_) => return .None }
     let ips: Vec<std.sys.IpAddr> = []
     let me = match status.me { .Some(me) => me.clone(), .None => return .None }
     for ip in me.tailscale_ips {

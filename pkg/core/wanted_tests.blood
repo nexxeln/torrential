@@ -355,7 +355,7 @@ test "a wanted title writes its runtime in seconds" {
     let wanted = from(episode_of("Breaking Bad", 2008, .None, 3, 5), [Country.Us])
     wanted.runtime_s = .Some(2820)
     wanted.season_episodes = .Some(13)
-    let json = std.json.encode(wanted)
+    let json = core.json.encode(wanted)
     assert json == "{\"name\":\"Breaking Bad\",\"year\":2008,\"episode\":{\"season\":3,\"episode\":5},\"namesakes\":\"none\",\"runtime_s\":2820,\"season_episodes\":13,\"countries\":[\"US\"]}"
-    assert std.json.decode<Wanted>(json)? == wanted
+    assert core.json.decode<Wanted>(json)? == wanted
 }

@@ -21,10 +21,10 @@ test "a terminal without TERM shows colours on Windows and not elsewhere" {
     }
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Ok { ok: bool }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Nothing {}
 
 test "a JSON document leads with the schema and ends with next" {
@@ -52,20 +52,20 @@ test "a path in a hint stays on the hint's line" {
     assert error(.Plain, e).stderr == "error[storage_error]: cannot write SKILL.md\nhint: run it in a terminal: cd '/src/my repo' && torrential skill install\n"
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct AgeCase { seconds: i64, text: str }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct PercentCase { done: u64, size: Option<u64>, cli: str }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Vectors { age: Vec<AgeCase>, percent: Vec<PercentCase> }
 
 fn progress(verified: u64, size: Option<u64>) -> core.Progress { core.Progress { size, verified, ..core.Progress.none() } }
 
 test "ages and percents read as the shared vectors say" {
     let text = provide { std.sys.SystemFs } { std.sys.Fs.read_text("crates/core/tests/fixtures/format.json")? }
-    let v = std.json.decode<Vectors>(text)?
+    let v = core.json.decode<Vectors>(text)?
     assert v.age.len() > 0 && v.percent.len() > 0
     for c in v.age { assert age(.Some(0), c.seconds) == c.text }
     for c in v.percent { assert percent(progress(c.done, c.size)) == c.cli }

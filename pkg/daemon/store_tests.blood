@@ -204,7 +204,7 @@ fn from_0_4_0(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error 
     {
         defer Store.close(move old)
         // The plays came with a later version, so what one download keeps is written as that version did.
-        let wrote = try old.conn.execute("INSERT INTO jobs (id, info_hash, name, dir, selection, max_size, intent, added_at, max_size_from_setup) VALUES (?1, ?2, 'job 1', x'2f646c', ?3, 7, 'running', 100, 1)", [hex(id_of(1)), text(std.json.encode(stored_job(1).info_hash)), text(std.json.encode(stored_job(1).selection))])
+        let wrote = try old.conn.execute("INSERT INTO jobs (id, info_hash, name, dir, selection, max_size, intent, added_at, max_size_from_setup) VALUES (?1, ?2, 'job 1', x'2f646c', ?3, 7, 'running', 100, 1)", [hex(id_of(1)), text(core.json.encode(stored_job(1).info_hash)), text(core.json.encode(stored_job(1).selection))])
         expect(wrote is .Ok(_))
         old.cache_metainfo(id_of(1), b("torrent"), 100)?
     }

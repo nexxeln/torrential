@@ -85,7 +85,7 @@ pub fn Archive.asset(a: Archive, target: str) -> str { match a { .TarGz => "torr
 /// The binary's name in the archive.
 pub fn Archive.binary(a: Archive) -> str { match a { .TarGz => "torrential", .Zip => "torrential.exe" } }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Checked {
     pub latest: Option<str> = .None
     pub checked_at: Option<i64> = .None
@@ -140,7 +140,7 @@ pub fn Checked.install_due(c: Checked, current: str, now: i64) -> bool { c.newer
 pub fn due(last: Option<i64>, now: i64) -> bool { match last { .Some(at) => now < at || now >= at.wrapping_add(DAY), .None => true } }
 
 /// What an update installed, for the next command to say.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Updated { pub from: str, pub to: str }
 
 const UPDATED_FIELDS: [str; 2] = ["from", "to"]
@@ -194,8 +194,8 @@ pub fn read_json<T: daemon.record.Record>(path: str) -> Option<T> needs { std.sy
     }
 }
 
-pub fn write_json<T: std.Json>(path: str, value: T) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
-    let text: [u8] = std.json.encode(value)
+pub fn write_json<T: core.Wire>(path: str, value: T) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let text: [u8] = core.json.encode(value)
     try {
         if daemon.files.parent(path) is .Some(dir) { if dir != "" { daemon.files.make_folders(dir, 0o777)? } }
         daemon.files.write_atomic(path, text)?

@@ -48,7 +48,7 @@ test "an installed ffmpeg wins over the fetched one" {
             for program in ["ffmpeg", "ffprobe"] { std.sys.Fs.close(new_file("$folder/$program", true)?)? }
         }
         let manifest = Manifest.of(fetched, build) ?? Manifest { build: "", ffmpeg: "", ffprobe: "" }
-        write_new("$fetched/$MANIFEST", std.json.encode(manifest))?
+        write_new("$fetched/$MANIFEST", core.json.encode(manifest))?
         assert std.sys.Fs.read_text("$fetched/$MANIFEST")? == "{\"build\":\"${build.sha256}\",\"ffmpeg\":\"${daemon.files.sha256([])}\",\"ffprobe\":\"${daemon.files.sha256([])}\"}"
 
         let system = daemon.ffmpeg.Tools { ffmpeg: .Some("$installed/ffmpeg"), ffprobe: .Some("$installed/ffprobe") }
@@ -77,7 +77,7 @@ test "a build Windows blocked is not fetched again, but a new pin or an installe
         std.sys.Fs.create_dir_mode(root, 0o700)?
         let build = some_build("9.0.1", "ab", .Zip)
         let error = daemon.ffmpeg.blocked_error(.FetchFailed, "the ffprobe.exe torrential fetched")
-        write_new("$root/$BLOCKED", std.json.encode(Blocked { build: build.sha256.clone(), error: error.clone() }))?
+        write_new("$root/$BLOCKED", core.json.encode(Blocked { build: build.sha256.clone(), error: error.clone() }))?
         {
             let blocked = Ffmpeg.new(.Given(daemon.ffmpeg.Tools {}), root, .Build(build.clone()), fetch.Proxies.none())
             defer blocked.close()

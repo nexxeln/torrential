@@ -3,7 +3,7 @@ namespace core
 
 /// Whether other titles of the same kind share the wanted one's name, as Dune 1984 and Dune 2021 do. A
 /// release that names no year can only be the one the catalog lists first.
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum Namesakes {
     None,
     /// Others share the name, and the catalog lists this one first.
@@ -58,7 +58,7 @@ pub fn absolute(details: TitleDetails, episode: Episode) -> Option<u32> {
 }
 
 /// The film or episode a person wants, as the catalog names it, to tell its releases from others.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Wanted {
     pub name: str
     /// A film's year, or the year a series began.
@@ -74,15 +74,15 @@ pub struct Wanted {
     pub countries: Countries = Countries.none()
     /// The wanted episode's number counted from the series' first episode on, as `absolute` gives it. None
     /// for a film and for a special.
-    @std.Json(omit_empty: true) pub absolute: Option<u32> = .None
+    @core.Wire(omit_empty: true) pub absolute: Option<u32> = .None
     /// Other names the title's releases go by, as an anime's romaji title: `Sousou no Frieren` for
     /// Frieren: Beyond Journey's End. A release under one of them fits as under `name`.
-    @std.Json(omit_empty: true) pub aliases: Vec<str> = []
+    @core.Wire(omit_empty: true) pub aliases: Vec<str> = []
     /// True for an anime, whose fansub packs often name no season, and left out for any other title.
-    @std.Json(omit_empty: true) pub anime: Option<bool> = .None
+    @core.Wire(omit_empty: true) pub anime: Option<bool> = .None
     /// The languages the title was made in, which it plays in unless the person chose another. Empty when
     /// they are not known.
-    @std.Json(omit_empty: true) pub languages: Vec<Language> = []
+    @core.Wire(omit_empty: true) pub languages: Vec<Language> = []
 }
 
 /// How to tell the releases of `episode` of the title `details` describes, or of the film, from others.

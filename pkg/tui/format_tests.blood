@@ -1,20 +1,20 @@
 namespace tui.format
 
-@derive(std.Json)
+@derive(core.Wire)
 struct SizeCase { bytes: u64, text: str }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct AgeCase { seconds: i64, text: str }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct PercentCase { done: u64, size: u64, tui: str }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct Vectors { size: Vec<SizeCase>, age: Vec<AgeCase>, percent: Vec<PercentCase> }
 
 test "sizes ages and percents read as the shared vectors say" {
     let text = provide { std.sys.SystemFs } { std.sys.Fs.read_text("crates/core/tests/fixtures/format.json")? }
-    let v = std.json.decode<Vectors>(text)?
+    let v = core.json.decode<Vectors>(text)?
     assert v.size.len() > 0 && v.age.len() > 0 && v.percent.len() > 0
     for c in v.size { assert size(c.bytes) == c.text }
     for c in v.age { assert age(0, c.seconds) == c.text }

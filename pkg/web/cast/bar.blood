@@ -75,17 +75,17 @@ pub fn App.remotes_settle(mut a: App) needs { Page } {
     a.stream_set(.Cast, key)
 }
 
-@derive(std.Json)
-struct SwitchAsk { tv: str, @std.Json(omit_empty: true) source: Option<str> }
+@derive(core.Wire)
+struct SwitchAsk { tv: str, @core.Wire(omit_empty: true) source: Option<str> }
 
-@derive(std.Json)
-struct ActAsk { tv: str, @std.Json(flatten: true) action: ActWire }
+@derive(core.Wire)
+struct ActAsk { tv: str, @core.Wire(flatten: true) action: ActWire }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct ActWire {
     action: str
-    @std.Json(omit_empty: true) position: Option<f64> = .None
-    @std.Json(omit_empty: true) level: Option<u8> = .None
+    @core.Wire(omit_empty: true) position: Option<f64> = .None
+    @core.Wire(omit_empty: true) level: Option<u8> = .None
 }
 
 fn wire_of(action: core.CastAction) -> ActWire {
@@ -105,14 +105,14 @@ fn App.remote_ask(mut a: App, key: str, path: str, body: str) needs { Page } {
 }
 
 fn App.remote_act(mut a: App, key: str, action: core.CastAction) needs { Page } {
-    if a.cast_with(key) is .Some(c) { a.remote_ask(key, "/api/cast/control", std.json.encode(ActAsk { tv: c.tv.clone(), action: wire_of(action) })) }
+    if a.cast_with(key) is .Some(c) { a.remote_ask(key, "/api/cast/control", core.json.encode(ActAsk { tv: c.tv.clone(), action: wire_of(action) })) }
 }
 
 fn App.remote_switch(mut a: App, key: str, source: Option<str>) needs { Page } {
     if a.cast_with(key) is .Some(c) {
         let i = a.remotes.bar(key)
         a.remotes.bars[i].read = false
-        a.remote_ask(key, "/api/cast/switch", std.json.encode(SwitchAsk { tv: c.tv.clone(), source: source.clone() }))
+        a.remote_ask(key, "/api/cast/switch", core.json.encode(SwitchAsk { tv: c.tv.clone(), source: source.clone() }))
     }
 }
 

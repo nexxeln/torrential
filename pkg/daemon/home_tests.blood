@@ -85,7 +85,7 @@ fn Page.rest(mut p: Page, within: u64) -> Option<str> needs { Served } {
 fn from_machine(ctx: Ctx, ip: str, token: str, request: core.Request) -> (u32, Option<core.Response>) needs { Served } {
     let p = Page.to(ctx, ip)
     let status = p.post(.Some(token.clone()), request, core.WIRE_VERSION)
-    let reply: Option<core.Response> = if status == 200 { try std.json.decode<core.Response>(p.frame() ?? "") } else { .None }
+    let reply: Option<core.Response> = if status == 200 { try core.json.decode<core.Response>(p.frame() ?? "") } else { .None }
     p.close()
     (status, reply)
 }
@@ -411,11 +411,11 @@ fn reach_the_indexers(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     let _ = laptop.pair(ctx, offer.code)
     let token = laptop.token()
 
-    let reply = std.json.encode(from_machine(ctx, ip, token, .Indexers).1)
+    let reply = core.json.encode(from_machine(ctx, ip, token, .Indexers).1)
     expect(reply.contains("\"name\":\"filelist\"") && !reply.contains("k3y"))
     let remove: core.Request = .RemoveIndexer { name: "filelist" }
     // A machine with no token, one with a token no device holds, and this machine's token from another machine.
-    expect(Phone.on(ctx, ip).send(ctx, "POST", hello_path(), [], std.json.encode(remove)).status == 401)
+    expect(Phone.on(ctx, ip).send(ctx, "POST", hello_path(), [], core.json.encode(remove)).status == 401)
     expect(from_machine(ctx, ip, "0".repeat(64), remove).0 == 401 && from_machine(ctx, ip, ctx.devices.local_token(), remove).0 == 401)
     // No refused request changed config.yaml.
     let kept: Option<str> = try std.sys.Fs.read_text(config)
@@ -637,7 +637,7 @@ fn loopback_checks(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     let mac = mac(ctx)
     expect(mac.get(ctx, "/api/me").body == "{\"asker\":\"mac\"}")
     expect(mac.get(ctx, "/api/devices").body == "{\"devices\":[],\"offer\":null,\"unreachable\":null}")
-    let read: Option<OpenedPage> = try std.json.decode<OpenedPage>(mac.send(ctx, "POST", "/api/devices/add", [], "{}").body)
+    let read: Option<OpenedPage> = try core.json.decode<OpenedPage>(mac.send(ctx, "POST", "/api/devices/add", [], "{}").body)
     let opened = read ?? fail core.Error.internal("no offer")
     expect(opened.offer.qr.len() >= 21)
     for row in opened.offer.qr { expect(row.len() == opened.offer.qr.len()) }
@@ -660,10 +660,10 @@ fn loopback_checks(_r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     }
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct OpenedPage { offer: OpenedOffer }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct OpenedOffer { code: str, url: str, address: str, qr: Vec<str> }
 
 /// Waits until the device list gives `why` no phone or TV can reach the engine.

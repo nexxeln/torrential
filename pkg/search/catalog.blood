@@ -165,7 +165,7 @@ pub fn Catalog.anime(c: Catalog, details: core.TitleDetails) -> Option<Vec<str>>
     let name = "$ALIASES/${details.card.id.text()}.json"
     let stale: Option<Vec<str>> = .None
     if c.store.get(name) is .Some(kept) {
-        let read: Result<Option<Vec<str>>, std.json.Bad> = try { std.json.decode_bytes<Option<Vec<str>>>(kept.bytes)? }
+        let read: Result<Option<Vec<str>>, std.json.Bad> = try { core.json.decode_bytes<Option<Vec<str>>>(kept.bytes)? }
         if read is .Ok(names) {
             if kept.age() < (if names.is_some() { ALIASES_FOR } else { NO_ALIASES_FOR }) { return names.clone() }
             stale = names.clone()
@@ -178,7 +178,7 @@ pub fn Catalog.anime(c: Catalog, details: core.TitleDetails) -> Option<Vec<str>>
     let body: Vec<u8> = match asked { .Ok(r) => r.body.clone(), .Err(_) => return stale }
     let read: Result<Option<Vec<str>>, Unread> = try { anilist.aliases(body, details.card)? }
     let names: Option<Vec<str>> = match read { .Ok(names) => names.clone(), .Err(_) => return stale }
-    let _ = c.store.put(name, std.bytes.of_str(std.json.encode(names)))
+    let _ = c.store.put(name, std.bytes.of_str(core.json.encode(names)))
     c.store.trim(ALIASES, ALIASES_BUDGET)
     names
 }
@@ -203,7 +203,7 @@ fn Catalog.known_languages(c: Catalog, id: core.TitleId, within: u64) -> Vec<cor
     let name = "$LANGUAGES/${id.text()}.json"
     let stale: Vec<core.Language> = []
     if c.store.get(name) is .Some(kept) {
-        let read: Option<Vec<core.Language>> = try std.json.decode_bytes<Vec<core.Language>>(kept.bytes)
+        let read: Option<Vec<core.Language>> = try core.json.decode_bytes<Vec<core.Language>>(kept.bytes)
         if read is .Some(languages) {
             if kept.age() < (if languages.is_empty() { NO_LANGUAGES_FOR } else { LANGUAGES_FOR }) { return languages.clone() }
             stale = languages.clone()
@@ -211,7 +211,7 @@ fn Catalog.known_languages(c: Catalog, id: core.TitleId, within: u64) -> Vec<cor
     }
     if !c.online { return stale }
     let languages: Vec<core.Language> = c.ask_languages(id, std.sys.Clock.now() + within) ?? return stale
-    let _ = c.store.put(name, std.bytes.of_str(std.json.encode(languages)))
+    let _ = c.store.put(name, std.bytes.of_str(core.json.encode(languages)))
     c.store.trim(LANGUAGES, LANGUAGES_BUDGET)
     languages
 }

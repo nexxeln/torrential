@@ -2,7 +2,7 @@
 namespace core
 
 /// What the engine detected. Each part is None when detection found nothing.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Machine {
     pub os: Os
     /// The largest display. None on a machine without one, such as a server.
@@ -11,7 +11,7 @@ pub struct Machine {
     pub language: Option<Language>
 }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, core.Wire)
 pub struct Display {
     /// Pixels on the panel, not the scaled size the desktop uses.
     pub width: u32
@@ -30,12 +30,12 @@ fn panel_target(width: u32, height: u32) -> Resolution {
 
 /// The device that pressed play, such as a phone or a TV: the resolution that suits its screen and what its
 /// player decodes.
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, core.Wire)
 pub struct Viewer {
     pub screen: Resolution
     pub playback: Playback
     /// How its browser decodes each codec, when it reported that.
-    @std.Json(omit_empty: true) pub decoders: Option<Decoders> = .None
+    @core.Wire(omit_empty: true) pub decoders: Option<Decoders> = .None
 }
 
 /// CSS pixels across the shorter side below which a screen is a phone's. Phones measure 320 to 480, and the
@@ -67,36 +67,39 @@ pub enum Player {
     Device(Viewer),
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct PlayerWire {
     kind: str
-    @std.Json(omit_empty: true) screen: Option<Resolution> = .None
-    @std.Json(omit_empty: true) playback: Option<Playback> = .None
-    @std.Json(omit_empty: true) measured: Option<Resolution> = .None
-    @std.Json(omit_empty: true) decoders: Option<Decoders> = .None
+    @core.Wire(omit_empty: true) screen: Option<Resolution> = .None
+    @core.Wire(omit_empty: true) playback: Option<Playback> = .None
+    @core.Wire(omit_empty: true) measured: Option<Resolution> = .None
+    @core.Wire(omit_empty: true) decoders: Option<Decoders> = .None
 }
 
-impl std.Json for Player {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+impl core.Wire for Player {
+    fn blank() -> Player { .External }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let w = core.json.read<PlayerWire>(src, mut r)
+        match w.player() { .Some(p) => x = p, .None => r.refuse(src, start, "a player", .Str) }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
         let w = match x {
             .External => PlayerWire { kind: "external" },
             .Browser { playback, measured, decoders } => PlayerWire { kind: "browser", playback: .Some(playback), measured, decoders },
             .Device(v) => PlayerWire { kind: "device", screen: .Some(v.screen), playback: .Some(v.playback), decoders: v.decoders },
         }
-        w.to_json(mut out, mut at)
+        w.write_json(mut out)
     }
-    fn from_json(bytes: [u8], mut at: u64) -> Player fails { std.json.Bad } { Player.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Player fails { std.json.Bad } {
-        let start = at
-        let w = PlayerWire.from_json_at(bytes, mut at, depth)?
-        if w.kind == "external" { return .External }
-        if w.playback is .Some(playback) {
-            if w.kind == "browser" { return .Browser { playback, measured: w.measured, decoders: w.decoders } }
-            if w.screen is .Some(screen) { if w.kind == "device" { return .Device(Viewer { screen, playback, decoders: w.decoders }) } }
-        }
-        fail core.codec.bad(start, "a player", .Str)
+}
+
+fn PlayerWire.player(w: PlayerWire) -> Option<Player> {
+    match w.kind {
+        "external" => .Some(.External),
+        "browser" => .Some(.Browser { playback: w.playback?, measured: w.measured, decoders: w.decoders }),
+        "device" => .Some(.Device(Viewer { screen: w.screen?, playback: w.playback?, decoders: w.decoders })),
+        _ => .None,
     }
-    fn absent() -> Player fails { std.json.Bad } { .External }
 }
 
 /// The screen ranking aims for, when the player reported the one that decides.
@@ -130,17 +133,17 @@ pub fn Player.plays(p: Player, quality: Quality) -> bool {
 /// Size and bitrate do not count, since the file costs no download.
 pub fn Player.reuses(p: Player, quality: Quality, ffmpeg: bool) -> bool { ffmpeg || p.plays(quality) }
 
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum Os { Macos, Linux, Other }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, core.Wire)
 pub enum Arch {
-    @std.Json(rename: "x86_64") X86_64,
-    @std.Json(rename: "arm64") Arm64,
+    @core.Wire(rename: "x86_64") X86_64,
+    @core.Wire(rename: "arm64") Arm64,
     /// 32-bit x86: i386 and i686.
-    @std.Json(rename: "x86") X86,
+    @core.Wire(rename: "x86") X86,
     /// 32-bit ARM, which Debian calls armhf.
-    @std.Json(rename: "arm") Arm,
+    @core.Wire(rename: "arm") Arm,
 }
 
 pub fn Arch.word(a: Arch) -> str { core.codec.word(a) }
@@ -169,7 +172,7 @@ pub fn Arch.named_in(name: str) -> Vec<Arch> {
     out
 }
 
-@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
 pub enum Source {
     Detected,
     /// What the browser that pressed play reported.
@@ -178,8 +181,8 @@ pub enum Source {
     Override,
 }
 
-@derive(Copy, Eq, Show, std.Json) pub struct ScreenSetting { pub value: Resolution, pub source: Source }
-@derive(Copy, Eq, Show, std.Json) pub struct PlaybackSetting { pub value: Playback, pub source: Source }
+@derive(Copy, Eq, Show, core.Wire) pub struct ScreenSetting { pub value: Resolution, pub source: Source }
+@derive(Copy, Eq, Show, core.Wire) pub struct PlaybackSetting { pub value: Playback, pub source: Source }
 
 /// What one search ranked for. A client sends the user's preferences, and the engine adds what it detected and
 /// the room on disk before it ranks.
@@ -262,7 +265,7 @@ pub fn Profile.overrides(p: Profile) -> Option<str> {
 
 /// The values ranking used, each with where it came from, then what was detected, the preferences, and the
 /// player when it is a browser. Reading it back keeps only the last three and the room.
-@derive(std.Json)
+@derive(core.Wire)
 struct ProfileWire {
     screen: Option<ScreenSetting>
     playback: Option<PlaybackSetting>
@@ -272,10 +275,10 @@ struct ProfileWire {
     language: Option<Language>
     detected: Option<Machine>
     preferences: Preferences
-    @std.Json(omit_empty: true) player: Option<Player>
+    @core.Wire(omit_empty: true) player: Option<Player>
 }
 
-@derive(std.Json)
+@derive(core.Wire)
 struct ProfileRead {
     detected: Option<Machine> = .None
     preferences: Preferences = Preferences {}
@@ -283,8 +286,13 @@ struct ProfileRead {
     player: Player = .External
 }
 
-impl std.Json for Profile {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+impl core.Wire for Profile {
+    fn blank() -> Profile { Profile {} }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let ProfileRead { detected, preferences, room, player } = core.json.read<ProfileRead>(src, mut r)
+        x = Profile { detected, preferences, room, player }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
         let w = ProfileWire {
             screen: x.screen(),
             playback: x.playback(),
@@ -296,12 +304,6 @@ impl std.Json for Profile {
             preferences: x.preferences.clone(),
             player: if x.player.streams() { .Some(x.player) } else { .None },
         }
-        w.to_json(mut out, mut at)
+        w.write_json(mut out)
     }
-    fn from_json(bytes: [u8], mut at: u64) -> Profile fails { std.json.Bad } { Profile.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Profile fails { std.json.Bad } {
-        let r = ProfileRead.from_json_at(bytes, mut at, depth)?
-        Profile { detected: r.detected.clone(), preferences: r.preferences.clone(), room: r.room, player: r.player }
-    }
-    fn absent() -> Profile fails { std.json.Bad } { Profile {} }
 }

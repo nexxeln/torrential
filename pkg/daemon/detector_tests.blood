@@ -63,7 +63,7 @@ test "the engine learns its machine and the room on the disk in the background" 
             std.tasks.Task.join_ok(move running)
             (first, second, last)
         }
-        assert first.detected == Option.Some(std.json.decode<core.Machine>(MAC)?)
+        assert first.detected == Option.Some(core.json.decode<core.Machine>(MAC)?)
         assert first.room == Option.Some(10 * GIB) && second.room == Option.Some(GIB) && last.room.is_none()
     } }
 }
@@ -71,7 +71,7 @@ test "the engine learns its machine and the room on the disk in the background" 
 test "a disk with less free than the reserve has no room" {
     provide { Room.Mem } { provide { RoomDisk } {
         Room.set(GIB)
-        let d = Detector.detected(std.json.decode<core.Machine>(MAC)?, "/downloads")
+        let d = Detector.detected(core.json.decode<core.Machine>(MAC)?, "/downloads")
         defer d.close()
         assert d.profile(core.Preferences {}, .External).room == Option.Some(0)
     } }

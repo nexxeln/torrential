@@ -3,7 +3,7 @@ namespace core
 
 /// A browser on the home network that this machine let in. It holds a token in a cookie, which the engine keeps
 /// only hashed.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct Device {
     /// Eight hex digits, which `torrential devices remove` takes.
     pub id: str
@@ -19,7 +19,7 @@ pub struct Device {
 }
 
 /// A short code that lets one device in, open for a few minutes.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct PairingOffer {
     /// Six digits.
     pub code: str
@@ -39,7 +39,7 @@ pub struct PairingOffer {
 }
 
 /// The devices this machine let in, and the pairing offer open now.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, core.Wire)
 pub struct DeviceList {
     /// The most recently added last.
     pub devices: Vec<Device>

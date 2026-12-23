@@ -241,7 +241,7 @@ pub fn parse_decimal(s: str) -> Option<f64> {
     let from = std.text.skip_bytes(whole, 0, { b => b == '0' })
     let kept = if from == whole.len() { "0" } else { whole[from..whole.len()].clone() }
     let text = if rest.is_empty() { kept } else { "$kept.$rest" }
-    match (try std.json.decode<f64>(text)) { .Ok(n) => .Some(n), .Err(_) => .None }
+    match (try core.json.decode<f64>(text)) { .Ok(n) => .Some(n), .Err(_) => .None }
 }
 
 /// A whole number as Rust reads one: digits, which one `+` may lead.

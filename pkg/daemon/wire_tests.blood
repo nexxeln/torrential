@@ -26,9 +26,9 @@ test "an address is read from a pairing link, a URL, a host and port, or a name"
     ]
     for c in cases { assert read(c.0) == c.1 }
     let tailnet = Address.parse("my-server.tail1234.ts.net")?.0
-    assert std.json.encode(tailnet) == "\"http://my-server.tail1234.ts.net:47919\""
-    assert std.json.decode<Address>("\"http://my-server.tail1234.ts.net:47919\"")? == tailnet
-    assert (try std.json.decode<Address>("\"ftp://nas\"")) is .Err(_)
+    assert core.json.encode(tailnet) == "\"http://my-server.tail1234.ts.net:47919\""
+    assert core.json.decode<Address>("\"http://my-server.tail1234.ts.net:47919\"")? == tailnet
+    assert (try core.json.decode<Address>("\"ftp://nas\"")) is .Err(_)
     assert Address.local(47919).authority() == "127.0.0.1:47919"
 }
 
@@ -96,7 +96,7 @@ fn with_engine(says: Vec<u8>, hold: bool, then: |Access| -> str) -> (str, str)
 
 fn told(r: Result<core.Response, Failed>) -> str {
     match r {
-        .Ok(reply) => std.json.encode(reply),
+        .Ok(reply) => core.json.encode(reply),
         .Err(.Late) => "late", .Err(.Ended { why }) => "ended: $why", .Err(.Denied { why }) => "denied: $why",
         .Err(.Unreadable { why }) => "unreadable: $why", .Err(.Other { why }) => "other: $why",
     }
@@ -114,7 +114,7 @@ test "a request is a POST with the token, and its reply is one frame" {
         let says = bytes("HTTP/1.0 200 OK\r\nContent-Type: $FRAMES\r\n\r\n")
         says.push_bytes(core.encode_frame(reply))
         let (answered, heard) = asked(says)?
-        assert answered == std.json.encode(reply)
+        assert answered == core.json.encode(reply)
         let lines = core.text.split(heard, "\r\n")
         assert lines[0] == "POST /engine?version=0.8.1%2B%C3%A9&wire=12 HTTP/1.0"
         assert lines[1].starts_with("Host: 127.0.0.1:") && lines[2].starts_with("User-Agent: torrential/0.8.1 (")
