@@ -18,6 +18,9 @@ pub struct Painter {
 
 pub fn Painter.new(width: u16, height: u16, plain: bool) -> Painter { Painter { shown: Buffer.empty(width, height), plain } }
 
+/// Something else drew on the terminal, so the next frame clears it and draws every cell.
+pub fn Painter.forget(mut p: Painter) { p.shown = Buffer.empty(0, 0) }
+
 /// Adds to `out` what turns the terminal's screen into `next`, with the caret at `cursor` or hidden.
 pub fn Painter.frame(mut p: Painter, move next: Buffer, cursor: Option<Position>, mut out: std.bytes.Bytes) {
     if next.width != p.shown.width || next.height != p.shown.height {

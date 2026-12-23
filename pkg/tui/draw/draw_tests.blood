@@ -1,0 +1,61 @@
+namespace tui.draw
+
+test "widths follow the terminal, not the number of characters" {
+    let cases: Vec<(str, u64)> = [
+        ("", 0), ("abc", 3), ("東京", 4), ("é", 1), ("e\u{301}", 1), ("👩", 2), ("👨\u{200d}👩\u{200d}👧", 2), ("🇯🇵", 2), ("☀", 1),
+        ("☀\u{fe0f}", 2), ("👍🏽", 2), ("\u{200b}", 0), ("\t", 1), ("ｶﾞ", 1), ("Ａ", 2),
+    ]
+    for c in cases { assert width(c.0) == c.1 }
+    // A cell of its own for the sound mark, which Unicode gives no width.
+    assert cluster_width("ｶﾞ") == 2
+}
+
+test "what is drawn as one stays together" {
+    assert clusters("ae\u{301}👨\u{200d}👩🇯🇵🇫🇷\r\nक्ष") == ["a", "e\u{301}", "👨\u{200d}👩", "🇯🇵", "🇫🇷", "\r\n", "क्ष"]
+}
+
+fn plain() -> Style { Style { fg: .Reset } }
+
+fn painted(mut p: Painter, move next: Buffer, cursor: Option<Position>) -> str {
+    let out = std.bytes.Bytes.new()
+    p.frame(move next, cursor, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+const RESET: str = "\x1b[39m\x1b[49m\x1b[59m\x1b[0m"
+
+test "a wide character takes two cells and is never cut" {
+    let b = Buffer.empty(3, 1)
+    b.write(0, 0, "東京", 3, plain())
+    assert b.symbol(0, 0) == "東" && b.symbol(2, 0) == " "
+}
+
+test "a frame sends only what changed" {
+    let p = Painter.new(6, 2, false)
+    let one = Buffer.empty(6, 2)
+    one.write(0, 0, "hello", 6, plain())
+    assert painted(mut p, one.clone(), .None) == "\x1b[1;1Hhello$RESET\x1b[?25l" && p.cursor_hidden
+    let two = one.clone()
+    two.write(1, 0, "u", 6, Style { fg: .Rgb(1, 2, 3), bold: true })
+    two.write(0, 1, "東", 6, plain())
+    assert painted(mut p, two.clone(), .Some(Position { x: 2, y: 1 }))
+        == "\x1b[1;2H\x1b[1m\x1b[38;2;1;2;3;49mu\x1b[2;1H\x1b[22m\x1b[39;49m東$RESET\x1b[?25h\x1b[2;3H"
+    assert painted(mut p, two.clone(), .None) == "$RESET\x1b[?25l"
+}
+
+test "a new size or another program's output draws the whole screen again" {
+    let p = Painter.new(4, 1, false)
+    let _ = painted(mut p, Buffer.empty(4, 1), .None)
+    let small = Buffer.empty(2, 1)
+    small.write(0, 0, "ok", 2, plain())
+    assert painted(mut p, small.clone(), .None).contains("\x1b[2J\x1b[1;1Hok")
+    p.forget()
+    assert painted(mut p, small.clone(), .None).contains("\x1b[2J\x1b[1;1Hok")
+}
+
+test "without colour no colour is written" {
+    let p = Painter.new(2, 1, true)
+    let b = Buffer.empty(2, 1)
+    b.write(0, 0, "x", 2, Style { fg: .Red })
+    assert painted(mut p, move b, .None) == "\x1b[1;1H\x1b[;mx\x1b[m\x1b[m\x1b[m\x1b[0m\x1b[?25l"
+}
