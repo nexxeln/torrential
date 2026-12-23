@@ -107,7 +107,7 @@ fn unescaped(s: str) -> str {
                 "amp" => .Some("&"),
                 "lt" => .Some("<"),
                 "gt" => .Some(">"),
-                "nbsp" => .Some("\u{a0}"),
+                "nbsp" => .Some(" "),
                 "lrm" | "rlm" => .Some(""),
                 "quot" => .Some("\""),
                 "apos" => .Some("'"),

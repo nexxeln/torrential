@@ -58,8 +58,25 @@ pub fn number(x: f64) -> str {
     if std.f64.is_infinite(x) { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
     if x == 0.0 { return "0" }
     if std.f64.fract(x) == 0.0 && x < 9.0e15 && x > -9.0e15 { return "${x.to_i64()}" }
+    let short = ""
+    std.text.push_f64_shortest_compact(mut short, x)
+    let e = std.text.find(short, "e") ?? return short
+    let sign = if x < 0.0 { "-" } else { "" }
+    let digits = std.text.replace(short[sign.len()..e].clone(), ".", "")
+    let power = std.text.parse_i64(short[e + 1..short.len()]) ?? 0
+    let count = digits.len().to_i64()
+    if power >= 0 && power < 21 {
+        if count <= power + 1 { return "$sign$digits${zeros(power + 1 - count)}" }
+        return "$sign${digits[0..(power + 1).to_u64()]}.${digits[(power + 1).to_u64()..digits.len()]}"
+    }
+    if power < 0 && power >= -6 { return "${sign}0.${zeros(-power - 1)}$digits" }
+    let rest = if count > 1 { ".${digits[1..digits.len()]}" } else { "" }
+    "$sign${digits[0..1]}${rest}e${if power > 0 { "+" } else { "" }}$power"
+}
+
+fn zeros(n: i64) -> str {
     let out = ""
-    std.text.push_f64_shortest_compact(mut out, x)
+    for _ in 0..n { std.text.push(mut out, "0") }
     out
 }
 

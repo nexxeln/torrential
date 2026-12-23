@@ -14,7 +14,7 @@ fn is_about(title: str) -> bool {
     let at: u64 = 0
     while at < lower.len() {
         let end = std.text.skip_bytes(lower, at, { b => std.text.is_ascii_alnum(b) || b == '_' })
-        if lower[at..end] == "ad" { return true }
+        if end - at == 2 && std.text.byte(lower, at) == 'a' && std.text.byte(lower, at + 1) == 'd' { return true }
         at = end + 1
     }
     false
@@ -65,4 +65,10 @@ test "a commentary in the language is not the film" {
 test "a file whose tracks do not say, or are in other languages, keeps its own choice" {
     assert spoken([first(track(1, .Some("hin"))), track(2, .Some("und")), track(3, .None)], ["ml"]) == .None
     assert spoken([first(track(1, .Some("hin"))), track(2, .Some("mal"))], []) == .None
+}
+
+test "a title in another script is read whole" {
+    assert !is_about("Комментарий é")
+    assert is_about("é ad")
+    assert !is_about("é bad")
 }
