@@ -84,7 +84,7 @@ impl<U: std.Json> std.Json for Frame<U> {
 }
 
 /// Sends `request` and answers the reader of its reply, which waits at most the request's limit for each frame.
-pub fn Conn.follow(c: Conn, request: core.Request) -> daemon.wire.Reader needs { std.sys.Host } fails { core.Error } {
+pub fn Conn.follow(c: Conn, request: core.Request) -> daemon.wire.Reader needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
     let sender = daemon.wire.Client { version: c.version.clone(), wire: core.WIRE_VERSION }
     match (try daemon.wire.post(c.engine.address(), c.token, sender, request, request.within_ms() * MS)) {
         .Ok(.Frames(reader)) => reader,
@@ -94,7 +94,7 @@ pub fn Conn.follow(c: Conn, request: core.Request) -> daemon.wire.Reader needs {
 }
 
 /// Sends `request` and reads its reply within the request's limit. An error the engine answers fails.
-pub fn Conn.ask(c: Conn, request: core.Request) -> core.Response needs { std.sys.Host } fails { core.Error } {
+pub fn Conn.ask(c: Conn, request: core.Request) -> core.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
     let reader = c.follow(request)?
     let read: Result<Option<core.Response>, daemon.wire.Failed> = try { reader.frame<core.Response>()? }
     reader.close()
@@ -112,7 +112,7 @@ fn Conn.replied(c: Conn, move read: Result<Option<core.Response>, daemon.wire.Fa
 
 /// Sends `request`, hands each update the engine sends to `on_update`, and answers the reply that ends the stream. Each
 /// frame comes within the request's limit.
-pub fn Conn.stream<U: std.Json>(c: Conn, request: core.Request, on_update: |U| -> ()) -> core.Response needs { std.sys.Host } fails { core.Error } {
+pub fn Conn.stream<U: std.Json>(c: Conn, request: core.Request, on_update: |U| -> ()) -> core.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
     let reader = c.follow(request)?
     let read: Result<Option<core.Response>, daemon.wire.Failed> = try {
         let last: Option<core.Response> = .None
@@ -143,7 +143,7 @@ fn read_access(file: str) -> Option<daemon.wire.Access> needs { std.sys.Fs } fai
 
 /// The engine that runs now, whatever its version, for reports and for stops the person asks for. It is the one at the
 /// port in the token file, which the engine writes before it answers there.
-pub fn running(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { std.sys.Host } fails { core.Error } {
+pub fn running(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } fails { core.Error } {
     let file = paths.engine_token()
     let access = match read_access(file)? { .Some(a) => a, .None => return .None }
     let hello = core.Request.Hello
@@ -174,7 +174,7 @@ pub fn running(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { std
 /// The engine, for a command to use. A client never stops a newer engine, and uses one only when it is newer by its
 /// patch number alone: a newer minor release runs code this torrential does not know, which the person restarts this
 /// torrential to run too. Every connection a command uses comes from here.
-pub fn existing(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { std.sys.Host } fails { core.Error } {
+pub fn existing(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } fails { core.Error } {
     let found = running(paths, env)?
     if found is .Some(conn) {
         if daemon.update.newer_minor(conn.engine_version, env.version()) {
@@ -186,7 +186,7 @@ pub fn existing(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { st
 
 /// The engine on another machine that `chosen` names. One that does not answer is an error that says so, since this
 /// torrential never starts an engine in its place.
-pub fn remote(chosen: Remote, env: daemon.Env) -> Conn needs { std.sys.Host } fails { core.Error } {
+pub fn remote(chosen: Remote, env: daemon.Env) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
     let asking = Conn { engine: .Remote(chosen.address.clone()), token: chosen.token.clone(), version: env.version(), engine_version: "", wire: 0, pid: 0 }
     let reply = asking.ask(.Hello)?
     let conn = asking.greeted(reply)?
@@ -199,7 +199,7 @@ pub fn remote(chosen: Remote, env: daemon.Env) -> Conn needs { std.sys.Host } fa
 
 /// The engine a command uses, without starting one: the one on another machine that `torrential connect` chose, or this
 /// machine's when it runs.
-pub fn found(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { std.sys.Host } fails { core.Error } {
+pub fn found(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } fails { core.Error } {
     match Remotes.using(paths)? { .Some(chosen) => .Some(remote(chosen, env)?), .None => existing(paths, env)? }
 }
 

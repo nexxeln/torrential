@@ -119,3 +119,255 @@ pub fn live_message(job: core.Job) -> str {
 pub fn heartbeat_ms(timeout: Option<u64>) -> u64 {
     match timeout { .Some(ms) => std.num.min<u64>(std.num.max<u64>(ms / 20, 60000), 240000), .None => 240000 }
 }
+
+/// How long a wait lasts when no person watches it, in milliseconds.
+const DEFAULT_WAIT: u64 = 100_000
+
+pub fn wait_run(m: cli.args.Matches, mut s: Session, interrupts: Interrupts) -> u8
+    needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
+    let refs = job_refs(m.texts("references"), s.cwd)?
+    let human = s.mode == .Human
+    let timeout: Option<u64> = match duration_of(m, "timeout") { .Some(ms) => .Some(ms), .None => if human { .None } else { .Some(DEFAULT_WAIT) } }
+    let conn = s.engine()?
+    let engines = Engines { paths: daemon.Paths.from_process(s.env)?, env: s.env.clone() }
+    let until: Until = if m.text("until") == Option.Some("metadata") { .Metadata } else { .Done }
+    follow(conn, engines, refs, until, timeout, if human { Shown.bars() } else { Shown.lines(s.mode, timeout) }, interrupts)?
+}
+
+/// Where to find the engine again when the connection to it ends.
+pub struct Engines { pub paths: daemon.Paths, pub env: daemon.Env }
+
+/// What the task that listens to the engine hears.
+enum Heard { Event(core.Event), Lost(core.Error) }
+
+fn stopped_waiting() -> core.Error { core.Error.new(.DaemonUnavailable, "the engine stopped while waiting") }
+
+/// Asks the engine to follow `refs` and reads the snapshot it answers with.
+fn watch_jobs(conn: Conn, refs: Vec<str>) -> (Vec<core.Job>, daemon.wire.Reader) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    let reader = conn.follow(.Watch { refs: refs.clone() })?
+    let first: Result<Vec<core.Job>, core.Error> = try {
+        let odd = core.Error.internal("the engine sent an unexpected first watch event")
+        match (try reader.frame<Frame<core.Event>>()) {
+            .Ok(.Some(.Update(.Snapshot { jobs }))) => jobs.clone(),
+            .Ok(.Some(.Reply(.Error { error }))) => fail error.clone(),
+            .Ok(.Some(_)) => fail odd,
+            .Ok(.None) => fail conn.engine.lost(cut()),
+            .Err(e) => fail conn.engine.lost(e),
+        }
+    }
+    match move first {
+        .Ok(jobs) => (jobs, reader),
+        .Err(e) => { reader.close(); fail e }
+    }
+}
+
+/// Hands on what the engine says of `refs`, and follows them again when the engine restarts.
+fn listen(conn: Conn, refs: Vec<str>, engines: Engines, heard: std.sync.Channel<Heard>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
+    let ids: Vec<str> = []
+    let asking: Option<Conn> = .Some(conn.clone())
+    loop {
+        let watched: Result<(Vec<core.Job>, daemon.wire.Reader), core.Error> = match asking {
+            .Some(conn) => try watch_jobs(conn, refs),
+            .None => try watch_again(engines, ids),
+        }
+        asking = .None
+        match move watched {
+            .Ok((jobs, reader)) => {
+                ids = [j.id.hex() for j in jobs]
+                let going = heard.try_send(.Event(.Snapshot { jobs })) is .Ok(_)
+                let broken: Option<core.Error> = if going { hand_on(mut reader, heard) } else { .None }
+                reader.close()
+                if broken is .Some(e) { let _ = heard.try_send(.Lost(e.clone())); return }
+                if !going { return }
+            }
+            .Err(e) => { let _ = heard.try_send(.Lost(e)); return }
+        }
+        if std.tasks.scope_cancelled() { return }
+    }
+}
+
+/// Hands on each event until the connection ends, and answers why no engine can be followed any more, if that is so.
+fn hand_on(mut r: daemon.wire.Reader, heard: std.sync.Channel<Heard>) -> Option<core.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        match (try r.frame<core.Event>()) {
+            .Ok(.Some(event)) => { let _ = heard.try_send(.Event(event)) }
+            .Err(.Unreadable { why }) => return .Some(core.Error.internal("the engine sent an event this torrential cannot read: $why")),
+            .Ok(.None) | .Err(_) => return .None,
+        }
+    }
+}
+
+/// Follows the downloads `ids` again once the engine answers. An engine that is restarting leaves its token file and
+/// refuses connections for a few seconds, so this tries again for a short while, as it does for an engine on another
+/// machine. One on this machine that was stopped removes its token file, and a newer one is not for this torrential to use;
+/// either ends the wait at once.
+fn watch_again(engines: Engines, ids: Vec<str>) -> (Vec<core.Job>, daemon.wire.Reader)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } fails { core.Error } {
+    let started = std.sys.Clock.now()
+    loop {
+        match (try found(engines.paths, engines.env)) {
+            .Ok(.Some(conn)) => match move (try watch_jobs(conn, ids)) {
+                .Ok(followed) => return followed,
+                .Err(e) => if e.code != .DaemonUnavailable { fail e },
+            },
+            .Ok(.None) => if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(engines.paths.engine_token()))) is .Err(_) { fail stopped_waiting() },
+            .Err(e) => if e.code != .DaemonUnavailable { fail e },
+        }
+        let waited = std.sys.Clock.now() - started
+        if waited > BACK_WITHIN { fail stopped_waiting() }
+        let pause = std.time.Duration { ns: std.num.clamp<u64>(waited / 10, 2 * MS, 20 * MS).to_i64() }
+        if (try std.tasks.sleep(pause)) is .Err(_) { fail stopped_waiting() }
+    }
+}
+
+/// How a wait shows the downloads it follows: in lines on standard output, one for each download when the wait starts, each
+/// time one changes state, and every `every` nanoseconds, or as `bars` on standard error, redrawn twice a second.
+pub struct Shown {
+    bars: bool
+    mode: cli.output.Mode
+    every: u64
+    beat: u64
+    /// The state each download's last line showed, or what is said beside its bar.
+    printed: Vec<str> = []
+    live: cli.output.Live
+    /// Each download's bar as it was last drawn.
+    each: Vec<Vec<str>> = []
+}
+
+pub fn Shown.lines(mode: cli.output.Mode, timeout: Option<u64>) -> Shown needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    Shown { bars: false, mode, every: heartbeat_ms(timeout) * MS, beat: std.sys.Clock.now(), live: cli.output.Live.new(false) }
+}
+
+pub fn Shown.bars() -> Shown needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    Shown { bars: true, mode: .Human, every: 500 * MS, beat: 0, live: cli.output.Live.new(true) }
+}
+
+fn line_out(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
+
+fn Shown.start(mut s: Shown, jobs: Vec<Followed>, interrupts: Interrupts) needs { std.sys.Stdio } {
+    if s.bars {
+        interrupts.say("The download continues in the background.")
+        s.each = [[] for _ in jobs]
+        return
+    }
+    if s.mode != .Json { line_out(WAIT_HEADER) }
+    for f in jobs { line_out(wait_line(s.mode, 0, f)) }
+    s.printed = [state_name(f.job) for f in jobs]
+}
+
+/// Shows that download `i` changed, `secs` into the wait.
+fn Shown.changed(mut s: Shown, jobs: Vec<Followed>, i: u64, secs: u64) needs { std.sys.Stdio } {
+    let state = state_name(jobs[i].job)
+    if s.bars || state == s.printed[i] { return }
+    s.printed[i] = state
+    line_out(wait_line(s.mode, secs, jobs[i]))
+}
+
+/// Shows the downloads again if it is time, and says when it is time next.
+fn Shown.tick(mut s: Shown, jobs: Vec<Followed>, secs: u64) -> u64 needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    if s.bars {
+        for i in 0..jobs.len() { s.redraw(i, jobs[i]) }
+        return std.sys.Clock.now() + s.every
+    }
+    let now = std.sys.Clock.now()
+    if now >= s.beat + s.every {
+        s.beat = now
+        for f in jobs { line_out(wait_line(s.mode, secs, f)) }
+    }
+    s.beat + s.every
+}
+
+/// Moves the bar of download `i`, then changes its message. Each is a drawing of its own, which a limit may leave out.
+fn Shown.redraw(mut s: Shown, i: u64, f: Followed) needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    let share = match f.job.progress.fraction() { .Some(part) => (part * 1000.0).to_u64(), .None => 0 }
+    for said in [s.printed.get_cloned(i) ?? "", live_message(f.job)] {
+        s.each[i] = cli.output.download_bar(s.live, f.id, share, said)
+        s.live.draw(all_lines(s.each, 0))
+        if i < s.printed.len() { s.printed[i] = said.clone() } else { s.printed.push(said.clone()) }
+    }
+}
+
+fn all_lines(each: Vec<Vec<str>>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..each.len() { for line in each[i] { out.push(line.clone()) } }
+    out
+}
+
+fn Shown.end(mut s: Shown, end: WaitEnd, secs: u64, jobs: Vec<Followed>) needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if !s.bars { line_out(wait_result(s.mode, end, secs, jobs)); return }
+    s.live.paint([], [])
+    let (summary, next) = wait_end(end, secs, jobs)
+    cli.output.print(cli.output.Doc { body: .Fields { title: [], fields: [] }, summary, next }.human())
+}
+
+/// Shows that the engine no longer has a download the wait follows.
+fn Shown.removed(mut s: Shown, end: WaitEnd, secs: u64, jobs: Vec<Followed>) needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if !s.bars { s.end(end, secs, jobs); return }
+    if end is .Stopped { id } { std.sys.Stdio.eprintln("$id was removed") }
+}
+
+/// Takes the bars away, one after the other.
+fn Shown.leave(mut s: Shown) needs { std.sys.Stdio, std.os.Libc } { for i in 0..s.each.len() { s.live.paint([], all_lines(s.each, i + 1)) } }
+
+/// Follows `refs` until `until` holds for each, one fails or stops, or `timeout` milliseconds pass.
+pub fn follow(conn: Conn, engines: Engines, refs: Vec<str>, until: Until, timeout: Option<u64>, move shown: Shown, interrupts: Interrupts) -> u8
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { core.Error } {
+    let started = std.sys.Clock.now()
+    let heard = std.sync.Channel.unbounded<Heard>()
+    defer std.sync.Channel.release(move heard)
+    scope {
+        let listening = fork { listen(conn, refs, engines, heard) }
+        defer listening.cancel()
+        let ended: Result<u8, core.Error> = try { follow_heard(heard, started, until, timeout, mut shown, interrupts)? }
+        shown.leave()
+        ended?
+    }
+}
+
+fn follow_heard(heard: std.sync.Channel<Heard>, started: u64, until: Until, timeout: Option<u64>, mut shown: Shown, interrupts: Interrupts) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.Clock } fails { core.Error } {
+    let jobs = match (try heard.recv()) {
+        .Ok(.Event(.Snapshot { jobs })) => followed(jobs),
+        .Ok(.Lost(e)) => fail e.clone(),
+        _ => fail stopped_waiting(),
+    }
+    shown.start(jobs, interrupts)
+    let deadline: Option<u64> = match timeout { .Some(ms) => .Some(started.saturating_add(ms.saturating_mul(MS))), .None => .None }
+    loop {
+        let secs = (std.sys.Clock.now() - started) / SECOND
+        let over: Option<WaitEnd> = evaluate(jobs, until)
+        if over.is_none() { if deadline is .Some(at) { if std.sys.Clock.now() >= at { over = .Some(.Timeout) } } }
+        if over is .Some(end) {
+            shown.end(end, secs, jobs)
+            return end.exit()
+        }
+        let wake = shown.tick(jobs, secs)
+        if deadline is .Some(at) { wake = std.num.min<u64>(wake, at) }
+        match move heard.recv_timeout(wake.saturating_sub(std.sys.Clock.now())) {
+            .Ok(.Event(event)) => match event {
+                .Job { job } => if place_of(jobs, job.id) is .Some(i) {
+                    jobs[i].job = job.clone()
+                    shown.changed(jobs, i, (std.sys.Clock.now() - started) / SECOND)
+                },
+                .Snapshot { jobs: now } => for job in now { if place_of(jobs, job.id) is .Some(i) { jobs[i].job = job.clone() } },
+                .Removed { id } => for f in jobs {
+                    if f.job.id.hex() == core.text.ascii_lower(id) {
+                        let end = WaitEnd.Stopped { id: f.id.clone() }
+                        shown.removed(end, (std.sys.Clock.now() - started) / SECOND, jobs)
+                        return end.exit()
+                    }
+                },
+                .Heartbeat { .. } | .SearchUpdate { .. } => {}
+            },
+            .Ok(.Lost(e)) => fail e,
+            .Err(.Timeout) => {}
+            .Err(.Closed) => fail stopped_waiting(),
+        }
+    }
+}
+
+fn place_of(jobs: Vec<Followed>, id: core.TorrentId) -> Option<u64> {
+    for i in 0..jobs.len() { if jobs[i].job.id == id { return .Some(i) } }
+    .None
+}

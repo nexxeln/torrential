@@ -1,0 +1,54 @@
+/// What Ctrl-C does while a command follows a download.
+namespace cli.client
+
+/// How often the watch looks whether the command has ended.
+const LOOK: u64 = 20_000_000
+
+/// What a command says when Ctrl-C ends it. Until it says something, Ctrl-C ends it silently.
+pub struct Interrupts { said: std.sync.Mutex<Option<str>> }
+
+pub fn Interrupts.say(i: Interrupts, text: str) { i.said.with { mut said => if said.is_none() { said = .Some(text.clone()) } } }
+
+/// Waits until `fd`, which the system tells of signals through, has one.
+fn Interrupts.watch(i: Interrupts, fd: std.os.BorrowedFd) needs { std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let caught: Result<bool, std.sys.IoError> = try { wait_readable(fd)? }
+    if caught != Result.Ok(true) { return }
+    if i.said.with({ mut said => said.clone() }) is .Some(text) { std.sys.Stdio.eprintln("\n$text") }
+    std.sys.Process.exit(130)
+}
+
+/// Waits until there is something to read from `fd`, and answers false when the command ended first.
+fn wait_readable(fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) catch { _ => {} }
+    std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() { if std.sys.Poll.wait(mut poll, mut events, .Some(LOOK))? > 0 { return true } }
+    false
+}
+
+/// Runs the command `m` names, which follows a download, and ends the program when Ctrl-C comes first. The signal is taken
+/// before any other thread starts, since a thread from before would still die of it.
+fn interruptible(m: cli.args.Matches, mut s: Session) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
+    let i = Interrupts { said: std.sync.Mutex.new<Option<str>>(.None) }
+    defer (move i).close()
+    if s.mode != .Human { return following(m, mut s, i)? }
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([.Int])
+    let watcher = match move opened { .Ok(w) => w, .Err(_) => return following(m, mut s, i)? }
+    defer std.sys.Signals.close(move watcher) catch { _ => {} }
+    let fd = match std.sys.Signals.poll_fd(watcher) { .Some(fd) => fd, .None => return following(m, mut s, i)? }
+    scope {
+        let watching = fork { i.watch(fd) }
+        defer watching.cancel()
+        following(m, mut s, i)?
+    }
+}
+
+fn following(m: cli.args.Matches, mut s: Session, i: Interrupts) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
+    match m.command { "get" => get_run(m, mut s, i)?, "play" => play_run(m, mut s, i)?, _ => wait_run(m, mut s, i)? }
+}
+
+fn Interrupts.close(move i: Interrupts) {
+    let Interrupts { said } = i
+    let _ = std.sync.Mutex.into_inner(move said)
+}

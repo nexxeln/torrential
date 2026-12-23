@@ -69,3 +69,51 @@ pub fn cast_doc(c: core.Cast) -> cli.output.Doc {
     }
     cli.output.Doc { body: .Fields { title: [], fields }, summary, next }
 }
+
+pub fn tv_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode, cwd: str) -> u8
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { core.Error } {
+    let action: core.CastAction = match m.command {
+        "tv play" => return cast_shown(cast_start(conn, m, mode, cwd)?, mode)?,
+        "tv pause" => .Pause,
+        "tv resume" => .Resume,
+        "tv seek" => .Seek { position: try { cli.args.read_time(m.text("time") ?? "")? } catch { _ => 0.0 } },
+        "tv volume" => .Volume { level: (whole(m, "level") ?? 0).to_u8() },
+        "tv stop" => .Stop,
+        _ => match conn.ask(.Tvs { fresh: true })? {
+            .Tvs { list } => return cli.output.emit(mode, tvs_doc(list), cli.output.typed("tvs", list)),
+            other => fail unexpected(other),
+        },
+    }
+    cast_shown(conn.ask(.CastControl { tv: m.text("tv"), action })?, mode)?
+}
+
+fn cast_shown(reply: core.Response, mode: cli.output.Mode) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { core.Error } {
+    match reply {
+        .Cast { cast } => cli.output.emit(mode, cast_doc(cast), cli.output.typed("cast", cast)),
+        other => fail unexpected(other),
+    }
+}
+
+fn cast_start(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode, cwd: str) -> core.Response
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { core.Error } {
+    let words = m.texts("words")
+    let video = named_video(words)?
+    let target: core.Target = match video {
+        .Some(video) => .Title(video.clone()),
+        .None => {
+            if words.len() != 1 {
+                fail core.Error.new(.Usage, "${core.text.join(words, " ")} names no title or torrent")
+                    .hinted("name a title ID such as tt0063350, or a download ID from torrential status")
+            }
+            read_target(words[0], cwd)?
+        }
+    }
+    if video.is_none() && m.has("source") { fail for_a_title("--source") }
+    if video is .Some(video) { if m.has("file") { fail core.not_a_torrent(video, "--file") } }
+    let start_at: Option<f64> = match m.text("at") { .Some(text) => try cli.args.read_time(text), .None => .None }
+    let request = core.Request.Cast { cast: core.CastRequest { tv: m.text("tv"), target, source: m.text("source"), file: index_of(m, "file"), subtitle: index_of(m, "subtitle"), start_at } }
+    match video { .Some(video) => shown_steps(conn, request, video, mode, "Casting")?, .None => conn.ask(request)? }
+}
+
+/// The place of a file in its torrent, as the person gave it.
+fn index_of(m: cli.args.Matches, id: str) -> Option<u32> { match whole(m, id) { .Some(n) => .Some(n.to_u32()), .None => .None } }

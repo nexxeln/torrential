@@ -48,3 +48,54 @@ pub fn get_title_doc(reply: core.GetReply, name: str) -> cli.output.Doc {
     }
     cli.output.Doc { body, summary: doc.summary.clone(), next: doc.next.clone() }
 }
+
+@derive(std.Json)
+struct Got { reply: core.GetReply, title: core.TitlePlayed }
+
+pub fn get_run(m: cli.args.Matches, mut s: Session, interrupts: Interrupts) -> u8
+    needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
+    let target = read_target(m.text("reference") ?? "", s.cwd)?
+    if target is .Title(_) { return get_title_run(m, mut s, interrupts)? }
+    let conn = s.engine()?
+    if m.has("episode") { fail for_a_title("an episode") }
+    if m.has("source") { fail for_a_title("--source") }
+    let files = m.texts("files")
+    if !files.is_empty() { let _ = daemon.selection.compile(files)? }
+    let dir: Option<str> = match m.text("dir") { .Some(d) => .Some(absolute(d, s.cwd, s.env)), .None => .None }
+    let dry_run = m.has("dry_run")
+    match conn.ask(.Get { get: core.GetRequest { target, dir: dir.clone(), files, max_size: size_of(m, "max_size"), dry_run } })? {
+        .Get { reply } => {
+            let exit = cli.output.emit(s.mode, get_doc(reply, dir), std.json.encode(core.Response.Get { reply: reply.clone() }))
+            if dry_run { exit } else { follow_job(exit, reply.job, mut s, interrupts)? }
+        }
+        other => fail unexpected(other),
+    }
+}
+
+/// Downloads a film or an episode from the first of its sources that starts. The flags that pick files and folders take a
+/// torrent.
+fn get_title_run(m: cli.args.Matches, mut s: Session, interrupts: Interrupts) -> u8
+    needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
+    let video = read_video(m.text("reference") ?? "", m.text("episode"))?
+    for f in [("files", "--files"), ("dir", "--dir"), ("max_size", "--max-size"), ("dry_run", "--dry-run")] {
+        if m.has(f.0) { fail core.not_a_torrent(video, f.1) }
+    }
+    let conn = s.engine()?
+    match shown_steps(conn, .GetTitle { title: core.TitleRequest { video: video.clone(), source: m.text("source") } }, video, s.mode, "Downloading")? {
+        .GetTitle { reply, title } => {
+            let exit = cli.output.emit(s.mode, get_title_doc(reply, title.name), cli.output.typed("get", Got { reply: reply.clone(), title: title.clone() }))
+            follow_job(exit, reply.job, mut s, interrupts)?
+        }
+        other => fail unexpected(other),
+    }
+}
+
+/// In a terminal, follows a download `get` started until it finishes.
+fn follow_job(exit: u8, job: core.Job, mut s: Session, interrupts: Interrupts) -> u8
+    needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
+    if s.mode != .Human || job.status.is_stopped() { return exit }
+    std.sys.Stdio.eprintln("Press Ctrl-C to stop watching. The download continues in the background.")
+    let paths = daemon.Paths.from_process(s.env)?
+    let conn = s.engine()?
+    follow(conn, Engines { paths, env: s.env.clone() }, [job.id.hex()], .Done, .None, Shown.bars(), interrupts)?
+}

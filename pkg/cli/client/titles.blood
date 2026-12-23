@@ -264,3 +264,54 @@ pub fn sources_run(conn: Conn, video: core.VideoRef, mode: cli.output.Mode) -> u
         .Err(e) => fail findable(e, video),
     }
 }
+
+/// Sends a title play and hands each of its steps to `each` until the reply. When no source of the title is found, a
+/// search for its name comes next.
+pub fn title_steps(conn: Conn, request: core.Request, video: core.VideoRef, each: |core.AttemptEvent| -> ()) -> core.Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    let search: Option<str> = .None
+    let answered: Result<core.Response, core.Error> = try conn.stream<core.TitleStep>(request, { s =>
+        if s.step is .Resolved { video, title, .. } { search = .Some(search_for(core.title_name(title, video.episode))) }
+        each(s.step)
+    })
+    match move answered {
+        .Ok(reply) => reply,
+        .Err(e) => {
+            if search is .Some(next) { if e.code == .NoSource && e.next.is_none() { fail e.clone().then(next) } }
+            fail findable(e, video)
+        }
+    }
+}
+
+/// A title play as it goes: a line for each step on standard error, and in a terminal a spinner that says what the play
+/// waits for.
+pub fn shown_steps(conn: Conn, request: core.Request, video: core.VideoRef, mode: cli.output.Mode, started: str) -> core.Response
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { core.Error } {
+    let colors = cli.output.has_color(2)
+    let answered: Result<core.Response, core.Error> = cli.output.spinning(mode == .Human, "Looking up the title", { spinner =>
+        try title_steps(conn, request, video, { step => show_step(spinner, step, mode, started, colors) })
+    })
+    answered?
+}
+
+fn show_step(spinner: cli.output.Spinner, step: core.AttemptEvent, mode: cli.output.Mode, started: str, colors: bool)
+    needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    if mode == .Json { return }
+    if spinner.shown() { if step is .Check { check } { spinner.say(check_line(check)) } }
+    let line = step_line(step, started) ?? return
+    let line = match step {
+        .Skipped { .. } => cli.output.paint(.Muted, line),
+        .Playing { .. } => cli.output.paint(.Mint, line),
+        _ => line,
+    }
+    if spinner.shown() { spinner.print(line) } else { let _ = try std.sys.Stdio.write_err_bytes("${if colors { line.clone() } else { cli.output.plain(line) }}\n") }
+}
+
+/// Plays a film or an episode from the first of its sources that starts.
+pub fn title_play(conn: Conn, request: core.TitleRequest, mode: cli.output.Mode) -> Playing
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { core.Error } {
+    match shown_steps(conn, .PlayTitle { title: request.clone() }, request.video, mode, "Playing")? {
+        .PlayTitle { reply, title } => Playing { name: title.name.clone(), reply, title: .Some(title) },
+        other => fail unexpected(other),
+    }
+}
