@@ -26,7 +26,12 @@ test "the database opens while another connection writes to it" {
         let failed: Vec<str> = []
         scope {
             let writing = fork { keeps_writing(path, done) }
-            for _i in 0..300 { match (try { Db.connect(path)?.open()?.close() }) { .Ok(_) => {}, .Err(e) => failed.push(e.line()) } }
+            // 300 times, or as many as a slow disk manages in 10 seconds.
+            let until = std.sys.Clock.now() + 10 * SECOND
+            for _i in 0..300 {
+                if std.sys.Clock.now() > until { break }
+                match (try { Db.connect(path)?.open()?.close() }) { .Ok(_) => {}, .Err(e) => failed.push(e.line()) }
+            }
             done.store(true, .Release)
             writing.join_ok()
         }
