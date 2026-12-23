@@ -1,0 +1,171 @@
+/// Where a person stopped each film and episode, what of a title to play next, and the steps a title play
+/// reports.
+namespace core
+
+/// Where a person stopped one film or episode. Whether it is finished follows from the position.
+@derive(Eq, Show)
+pub struct Watched {
+    pub video: VideoRef
+    /// Seconds.
+    pub position: f64
+    /// Seconds. None until the player knows it.
+    pub duration: Option<f64>
+    /// The release it played from.
+    pub release: Option<ReleaseId> = .None
+    /// Unix seconds of the last update.
+    pub at: i64
+}
+
+/// The share of a video at its end that counts as credits.
+pub const FINISHED_SHARE: f64 = 0.03
+/// Seconds at the end of a video that count as credits, when that is more than the share.
+pub const FINISHED_WITHIN: f64 = 20.0
+/// Seconds at the start of a video too few to keep: a place there plays from the beginning.
+pub const WORTH_SAVING: f64 = 5.0
+/// How often a screen that plays a video saves where it is, in seconds.
+pub const SAVE_EVERY: u64 = 5
+
+/// Whether stopping at `position` of `duration` seconds is in the credits.
+pub fn is_finished(position: f64, duration: Option<f64>) -> bool {
+    match duration {
+        .Some(d) => d > 0.0 && d - position <= (if d * FINISHED_SHARE > FINISHED_WITHIN { d * FINISHED_SHARE } else { FINISHED_WITHIN }),
+        .None => false,
+    }
+}
+
+/// Stopping in the credits finishes the video.
+pub fn Watched.finished(w: Watched) -> bool { is_finished(w.position, w.duration) }
+
+/// Where a person stopped, as it goes on the wire: whether they finished, and not the release. A read has no
+/// release.
+@derive(std.Json)
+struct WatchedWire { video: VideoRef, position: f64, duration: Option<f64>, @std.Json(raw) finished: str = "null", at: i64 }
+
+impl std.Json for Watched {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        WatchedWire { video: x.video.clone(), position: x.position, duration: x.duration, finished: std.json.encode(x.finished()), at: x.at }.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Watched fails { std.json.Bad } { Watched.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Watched fails { std.json.Bad } {
+        let w = WatchedWire.from_json_at(bytes, mut at, depth)?
+        Watched { video: w.video.clone(), position: w.position, duration: w.duration, at: w.at }
+    }
+    fn absent() -> Watched fails { std.json.Bad } { fail core.codec.missing("where a person stopped") }
+}
+
+/// What Play on a title page plays.
+@derive(Eq, Show, std.Json)
+pub struct Next {
+    pub video: VideoRef
+    /// Seconds to resume at, or None to start from the beginning.
+    pub resume_at: Option<f64>
+}
+
+/// Where to resume the video: the place, unless the person finished it or stopped too near the start to keep.
+pub fn Watched.resume_at(w: Watched) -> Option<f64> { if w.position > WORTH_SAVING && !w.finished() { .Some(w.position) } else { .None } }
+
+/// Where in `watched` the person's place in `video` is.
+fn entry(watched: [Watched], video: VideoRef) -> Option<u64> {
+    for i in 0..watched.len { if watched[i].video == video { return .Some(i) } }
+    .None
+}
+
+/// Where the person stopped `video`, of what they `watched`, unless they finished it.
+pub fn resume_at(watched: [Watched], video: VideoRef) -> Option<f64> {
+    match entry(watched, video) { .Some(i) => watched[i].resume_at(), .None => .None }
+}
+
+/// What Play on a title page plays: what comes `next`, or else the film or the first aired episode from the
+/// start. None while no episode of a series has aired.
+pub fn play_target(details: TitleDetails, watched: [Watched], now: i64) -> Option<Next> {
+    let after = next(details, watched, now)
+    if after.is_some() { return after }
+    let title = details.card.id.clone()
+    if details.card.kind == TitleKind.Film { return .Some(Next { video: VideoRef { title, episode: .None }, resume_at: .None }) }
+    match first_aired(details, now) {
+        .Some(e) => .Some(Next { video: VideoRef { title, episode: .Some(e) }, resume_at: .None }),
+        .None => .None,
+    }
+}
+
+/// The aired episodes from season `from` on, in order.
+fn aired(details: TitleDetails, from: u32, now: i64) -> Vec<Episode> {
+    let out: Vec<Episode> = []
+    for s in details.seasons {
+        if s.number < from { continue }
+        for e in s.episodes { if e.aired_by(now) { out.push(e.episode) } }
+    }
+    out.sort()
+    out
+}
+
+/// A series' first aired episode outside the specials.
+pub fn first_aired(details: TitleDetails, now: i64) -> Option<Episode> {
+    let list = aired(details, 1, now)
+    if list.is_empty() { .None } else { .Some(list[0]) }
+}
+
+/// What of a title to play: an unfinished film or episode to resume, or else the first aired episode after the
+/// one finished last that is not finished too. None when the film is finished or the series is caught up.
+/// Specials, in season 0, never come next. An episode the catalog does not list, or that has not aired, counts
+/// as never watched.
+pub fn next(details: TitleDetails, watched: [Watched], now: i64) -> Option<Next> {
+    let title = details.card.id.clone()
+    if details.card.kind == TitleKind.Film { return unfinished(watched, VideoRef { title, episode: .None }) }
+    let listed = aired(details, 0, now)
+    let latest: Option<u64> = .None
+    for i in 0..watched.len {
+        if watched[i].video.title != title { continue }
+        let known = match watched[i].video.episode { .Some(e) => listed.find_index({ l => l == e }).is_some(), .None => false }
+        if !known { continue }
+        if latest is .Some(l) { if watched[i].at < watched[l].at { continue } }
+        latest = .Some(i)
+    }
+    let regular = aired(details, 1, now)
+    let from: u64 = 0
+    if latest is .Some(l) {
+        if !watched[l].finished() { return .Some(Next { video: watched[l].video.clone(), resume_at: watched[l].resume_at() }) }
+        if watched[l].video.episode is .Some(last) {
+            if regular.find_index({ r => r == last }) is .Some(i) { from = i + 1 }
+        }
+    }
+    for i in from..regular.len() {
+        let found = unfinished(watched, VideoRef { title: title.clone(), episode: .Some(regular[i]) })
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+/// Plays `video` from where the person stopped, or None when they finished it.
+fn unfinished(watched: [Watched], video: VideoRef) -> Option<Next> {
+    match entry(watched, video) {
+        .Some(i) => if watched[i].finished() { .None } else { .Some(Next { video: video.clone(), resume_at: watched[i].resume_at() }) },
+        .None => .Some(Next { video: video.clone(), resume_at: .None }),
+    }
+}
+
+/// The title a download was made for, and what of it the download holds.
+@derive(Eq, Show, std.Json)
+pub struct TitleLink {
+    pub title: TitleId
+    pub span: Span
+    /// The search result the download came from.
+    pub release: Option<ReleaseId>
+}
+
+/// One step of a title play. The web app reads these as NDJSON lines, and the last is `playing` or `failed`.
+@derive(Eq, Show, std.Json) @std.Json(tag: "type", rename_all: "snake_case")
+pub enum AttemptEvent {
+    Resolved { video: VideoRef, title: TitleCard, episode: Option<EpisodeInfo> },
+    Searched { found: u32, sources: Vec<SourceReport> },
+    Trying { rank: u32, of: u32, release: Release },
+    Check { check: Check },
+    Skipped { release: ReleaseId, reason: Skip },
+    /// The download and the file that play. The HTTP route adds how to play it.
+    Playing { video: VideoRef, release: Release, job: TorrentId, file: u32, resume_at: Option<f64> },
+    Failed { error: Error, tried: Vec<Tried> },
+}
+
+/// What a play waits for from the source under test.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Check { FileList, Start, FirstBytes }

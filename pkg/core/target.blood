@@ -1,0 +1,85 @@
+/// What a person names: text read as a torrent ID, an ID prefix, a link, a `.torrent` file, or a film or
+/// episode.
+namespace core
+
+/// What a user named on the command line, parsed once at the boundary.
+@derive(Eq, Show)
+pub enum Target {
+    /// A prefix of a torrent ID or locator ID, resolved against downloads and recent results.
+    Prefix(str),
+    /// A full infohash. A recent search result with this ID lends its links; otherwise peers come from the
+    /// DHT.
+    InfoHash(InfoHash),
+    Magnet(str),
+    /// An `http` or `https` URL that serves a `.torrent` file.
+    TorrentUrl(str),
+    /// An absolute path to a `.torrent` file.
+    TorrentFile(str),
+    /// A film or an episode, such as `tt0063350` or `tt0903747:3:5`. A title ID is never an ID prefix, since
+    /// `t` is not hex.
+    Title(VideoRef),
+}
+
+/// Parses user input in a fixed order: magnet link, URL, full infohash, `.torrent` path, title, ID prefix,
+/// then any other existing file. `cwd` resolves relative paths, and `is_file` says whether a path names a
+/// file.
+pub fn Target.parse(input: str, cwd: str, is_file: |str| -> bool) -> Target fails { Error } {
+    let input: str = std.text.trim(input).clone()
+    let lower = core.text.ascii_lower(input)
+    if lower.starts_with("magnet:?") { return .Magnet(input) }
+    if lower.starts_with("http://") || lower.starts_with("https://") { return .TorrentUrl(input) }
+    if parse_infohash(input) is .Some(hash) { return .InfoHash(hash) }
+    let path: str = if input.starts_with("/") { input.clone() } else if cwd.ends_with("/") { "$cwd$input" } else { "$cwd/$input" }
+    if lower.ends_with(".torrent") {
+        if is_file(path) { return .TorrentFile(path) }
+        fail Error.new(.InvalidRef, "no such file: $path")
+    }
+    let video: Option<VideoRef> = try VideoRef.parse(input)
+    if video is .Some(v) { return .Title(v.clone()) }
+    if HexPrefix.of_text(input) is .Some(p) { return .Prefix(if p.locator { "u${p.hex}" } else { p.hex.clone() }) }
+    if is_file(path) { return .TorrentFile(path) }
+    HexPrefix.parse(input)?
+    fail Error.internal("an ID prefix that does not read was read")
+}
+
+/// The error for a command or a flag that takes a torrent and was given a title. Only `play` and `get` take a
+/// title.
+pub fn not_a_torrent(video: VideoRef, taker: str) -> Error {
+    let v = video.text()
+    Error.new(.Usage, "$taker takes a torrent, not a title such as $v")
+        .hinted("run torrential sources $v to list its torrents, and pass the ID of one")
+        .then("torrential sources $v")
+}
+
+@derive(std.Json)
+struct TargetWire { kind: str, @std.Json(raw) value: str }
+
+impl std.Json for Target {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = match x {
+            .Prefix(s) => TargetWire { kind: "prefix", value: std.json.encode(s) },
+            .InfoHash(h) => TargetWire { kind: "info_hash", value: std.json.encode(h) },
+            .Magnet(s) => TargetWire { kind: "magnet", value: std.json.encode(s) },
+            .TorrentUrl(s) => TargetWire { kind: "torrent_url", value: std.json.encode(s) },
+            .TorrentFile(s) => TargetWire { kind: "torrent_file", value: std.json.encode(s) },
+            .Title(v) => TargetWire { kind: "title", value: std.json.encode(v) },
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Target fails { std.json.Bad } { Target.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Target fails { std.json.Bad } {
+        let start = at
+        let w = TargetWire.from_json_at(bytes, mut at, depth)?
+        if w.kind == "info_hash" { return .InfoHash(std.json.decode<InfoHash>(w.value)?) }
+        if w.kind == "title" { return .Title(std.json.decode<VideoRef>(w.value)?) }
+        let text = std.json.decode<str>(w.value)?
+        match w.kind {
+            "prefix" => .Prefix(text),
+            "magnet" => .Magnet(text),
+            "torrent_url" => .TorrentUrl(text),
+            "torrent_file" => .TorrentFile(text),
+            _ => fail core.codec.bad(start, "a target", .Str),
+        }
+    }
+    fn absent() -> Target fails { std.json.Bad } { fail core.codec.missing("a target") }
+}

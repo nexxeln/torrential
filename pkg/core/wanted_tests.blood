@@ -1,0 +1,361 @@
+namespace core
+
+fn film(name: str, year: u16, namesakes: Namesakes) -> Wanted {
+    Wanted { name: name.clone(), year: .Some(year), episode: .None, namesakes, season_episodes: .None }
+}
+
+fn episode_of(name: str, year: u16, namesakes: Namesakes, season: u32, episode: u32) -> Wanted {
+    let w = film(name, year, namesakes)
+    w.episode = .Some(Episode { season, episode })
+    w
+}
+
+fn from(move w: Wanted, countries: [Country]) -> Wanted {
+    w.countries = Countries.of(countries)
+    move w
+}
+
+fn counted(move w: Wanted, absolute: u32, season_episodes: u32) -> Wanted {
+    w.absolute = .Some(absolute)
+    w.season_episodes = .Some(season_episodes)
+    move w
+}
+
+fn also(move w: Wanted, alias: str) -> Wanted {
+    w.aliases = [alias.clone()]
+    move w
+}
+
+/// What `release` holds of the wanted title, or nothing when it is another.
+fn fit(w: Wanted, release: str) -> str { match w.fit(release) { .Some(n) => n.span.text(), .None => "" } }
+
+test "a remake fits only by its own year" {
+    let newer = film("Dune", 2021, .Leading)
+    let older = film("Dune", 1984, .Shadowed)
+    let dune: Vec<(str, str, str)> = [
+        ("Dune.2021.2160p.UHD.BluRay.x265.10bit.HDR.TrueHD.7.1.Atmos-DON", "film", ""),
+        ("Dune.1984.Extended.1080p.BluRay.x264-SADPANDA", "", "film"),
+        ("Dune.1080p.WEB-DL.DD5.1.H264", "film", ""),
+        ("Dune.Part.Two.2024.1080p.WEBRip.x264", "", ""),
+    ]
+    for r in dune {
+        assert fit(newer, r.0) == r.1
+        assert fit(older, r.0) == r.2
+    }
+    let original = film("Night of the Living Dead", 1968, .Leading)
+    let remake = film("Night of the Living Dead", 1990, .Shadowed)
+    let dead: Vec<(str, str, str)> = [
+        ("Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP", "film", ""),
+        ("Night of the Living Dead (1990) 1080p BluRay", "", "film"),
+        ("Night Of The Living Dead ( 1968) English FULL HD", "film", ""),
+        ("night_of_the_living_dead", "film", ""),
+        ("Night.of.the.Living.Dead.1969.720p", "film", ""),
+        ("Living Dead Night Collection", "", ""),
+    ]
+    for r in dead {
+        assert fit(original, r.0) == r.1
+        assert fit(remake, r.0) == r.2
+    }
+    let american = episode_of("The Office", 2005, .Leading, 2, 1)
+    let british = episode_of("The Office", 2001, .Shadowed, 2, 1)
+    let office: Vec<(str, str, str)> = [
+        ("The.Office.S02E01.720p.HDTV.x264", "s2e1", ""),
+        ("The.Office.2005.S02.1080p.BluRay.x264", "s2", ""),
+        ("The.Office.2001.S02E01.DVDRip.XviD", "", "s2e1"),
+        ("The Office (UK) S02 Complete", "", ""),
+        ("The.Office.US.S02E01.720p.WEB-DL.DD5.1.H.264-CtrlHD", "", ""),
+    ]
+    for r in office {
+        assert fit(american, r.0) == r.1
+        assert fit(british, r.0) == r.2
+    }
+}
+
+test "a country after the name tells same-named series apart" {
+    let rows: Vec<(str, u32, u32, str, str)> = [
+        ("The.Office.US.S02E01.720p", 2, 1, "s2e1", ""),
+        ("The Office (UK) S01E01", 1, 1, "", "s1e1"),
+        ("The.Office.S02E01", 2, 1, "s2e1", ""),
+        ("The.Office.UK.S01E01.DVDRip.XviD", 1, 1, "", "s1e1"),
+        ("the.office.us.s02e01.720p.hdtv", 2, 1, "s2e1", ""),
+        ("The Office [US] S02 1080p", 2, 1, "s2", ""),
+        ("The.Office.US.2005.S02E01.1080p", 2, 1, "s2e1", ""),
+        ("The.Office.UK.2005.S02E01.1080p", 2, 1, "", ""),
+        ("The.Office.AU.S01E01.720p", 1, 1, "", ""),
+    ]
+    for r in rows {
+        assert fit(from(episode_of("The Office", 2005, .Leading, r.1, r.2), [Country.Us]), r.0) == r.3
+        assert fit(from(episode_of("The Office", 2001, .Shadowed, r.1, r.2), [Country.Uk]), r.0) == r.4
+    }
+    // With no country known, a code fits only a title no other shares the name with.
+    assert fit(episode_of("The Office", 2005, .None, 2, 1), "The.Office.US.S02E01.720p") == "s2e1"
+    assert fit(episode_of("The Office", 2005, .Leading, 2, 1), "The.Office.US.S02E01.720p") == ""
+    assert from(episode_of("The Office", 2005, .Leading, 2, 1), [Country.Us]).other_words("The.Office.US.S02E01.720p.HDTV.x264") == 0
+}
+
+test "a title that ends in a country code still fits its releases" {
+    let made = film("Made in US", 2020, .None)
+    let us = from(film("Us", 2019, .Leading), [Country.Us])
+    let this = from(episode_of("This Is Us", 2016, .None, 1, 1), [Country.Us])
+    assert fit(made, "Made.in.US.2020.1080p.WEB-DL") == "film"
+    assert fit(made, "Made In US (2020) 720p") == "film"
+    assert fit(us, "Us.2019.1080p.BluRay.x264") == "film"
+    assert fit(us, "Us (2019) [1080p]") == "film"
+    assert fit(this, "This.Is.Us.S01E01.720p.HDTV.x264") == "s1e1"
+    assert fit(this, "This Is Us S01 Complete 1080p") == "s1"
+    assert fit(this, "This.Is.S01E01.720p") == ""
+}
+
+test "a release without a year fits only the title listed first" {
+    let night = "Night of the Living Dead"
+    let yearless = Named { name: "night of the living dead", year: .None, span: .Film, country: .None, counted: .None, pack: false }
+    assert film(night, 1968, .Leading).fit("night_of_the_living_dead") == Option.Some(yearless.clone())
+    assert film(night, 1968, .None).fit("night_of_the_living_dead") == Option.Some(yearless)
+    assert film(night, 1990, .Shadowed).fit("night_of_the_living_dead").is_none()
+    let dated = film(night, 1968, .Leading).fit("Night.of.the.Living.Dead.1968.1080p").get()?
+    assert dated.year == Option.Some(1968)
+    assert dated.span == Span.Film
+}
+
+test "a country stands in for the year only for a series" {
+    let remake = from(film("Night of the Living Dead", 1990, .Shadowed), [Country.Us])
+    assert fit(remake, "Night.of.the.Living.Dead.US.1080p") == ""
+    assert fit(remake, "Night.of.the.Living.Dead.US.1990.1080p") == "film"
+    assert fit(from(episode_of("The Office", 2005, .Shadowed, 1, 1), [Country.Us]), "The Office US S01E01") == "s1e1"
+}
+
+test "a year after a tag or between bars is the release's year" {
+    let original = film("Night of the Living Dead", 1968, .Leading)
+    let remake = film("Night of the Living Dead", 1990, .Shadowed)
+    for r in ["Night Of The Living Dead 720p 1968", "Night of the Living Dead |1968| WebRip US (HD 1080p)"] {
+        assert original.fit(r).get()?.year == Option.Some(1968)
+        assert remake.fit(r).is_none()
+    }
+    assert original.fit("Night.of.the.Living.Dead.720p.BluRay.x264.1990").is_none()
+    assert remake.fit("Night.of.the.Living.Dead.720p.BluRay.x264.1990").get()?.year == Option.Some(1990)
+}
+
+test "a year in the title is part of the name" {
+    let sequel = film("Blade Runner 2049", 2017, .None)
+    let original = film("Blade Runner", 1982, .None)
+    let rows: Vec<(str, str, str)> = [
+        ("Blade.Runner.2049.2017.2160p.UHD.BluRay.x265", "film", ""),
+        ("Blade.Runner.2049.1080p.BluRay.mkv", "film", ""),
+        ("Blade.Runner.1982.Final.Cut.1080p.BluRay", "", "film"),
+    ]
+    for r in rows {
+        assert fit(sequel, r.0) == r.1
+        assert fit(original, r.0) == r.2
+    }
+}
+
+test "an episode fits itself and every pack that holds it" {
+    let wanted = episode_of("Breaking Bad", 2008, .None, 3, 5)
+    let rows: Vec<(str, str)> = [
+        ("Breaking.Bad.S03E05.720p.HDTV.x264-IMMERSE", "s3e5"),
+        ("Breaking.Bad.2008.S03E05.1080p.WEB-DL", "s3e5"),
+        ("Breaking.Bad.S03.1080p.BluRay.x264-ROVERS", "s3"),
+        ("Breaking Bad Season 3 Complete 720p", "s3"),
+        ("Breaking.Bad.S01-S05.1080p.BluRay.x265", "s1-5"),
+        ("Breaking Bad (2008) Season 1-5 S01-S05 Complete 1080p", "s1-5"),
+        ("Breaking.Bad.The.Complete.Series.720p.BluRay", "complete"),
+        ("Breaking.Bad.S03E06.720p.HDTV.x264", ""),
+        ("Breaking.Bad.S02.1080p.BluRay.x264", ""),
+        ("Breaking Bad S01-S02 1080p", ""),
+        ("Breaking.Bad.2013.S03E05.720p", ""),
+        ("Breaking.Bad.Movie.2019.1080p", ""),
+    ]
+    for r in rows { assert fit(wanted, r.0) == r.1 }
+    let pilot = episode_of("Severance", 2022, .None, 2, 2)
+    assert fit(pilot, "Severance.S02E01E02.1080p.WEB.H264-GRP") == "s2e2"
+    assert fit(pilot, "Severance.S02E01-02.1080p") == "s2e2"
+    assert fit(pilot, "Severance.S02E01.1080p") == ""
+}
+
+test "a fansub number is an episode of season one" {
+    let wanted = episode_of("Sousou no Frieren", 2023, .None, 1, 5)
+    assert fit(wanted, "[SubsPlease] Sousou no Frieren - 05 (1080p) [ABCD1234].mkv") == "s1e5"
+    assert fit(wanted, "[Erai-raws] Sousou no Frieren S1 - 05v2 [720p]") == "s1e5"
+    assert fit(wanted, "[SubsPlease] Sousou no Frieren - 06 (1080p) [ABCD1234].mkv") == ""
+    assert fit(wanted, "[SubsPlease] Sousou no Frieren (01-28) (1080p) [Batch]") == ""
+}
+
+test "a number counted from the first episode is a later season's episode" {
+    let later = counted(episode_of("Jujutsu Kaisen", 2020, .None, 2, 5), 29, 23)
+    let first = counted(episode_of("Jujutsu Kaisen", 2020, .None, 1, 5), 5, 24)
+    let rows: Vec<(str, str, str)> = [
+        ("[SubsPlease] Jujutsu Kaisen - 29 (1080p) [ABCD1234].mkv", "s2e5", ""),
+        ("[Judas] Jujutsu Kaisen - S02E05 [1080p][HEVC x265 10bit][Multi-Subs]", "s2e5", ""),
+        ("[LostYears] Jujutsu Kaisen - S02E05 [29] (WEB 1080p HEVC AAC) [Dual-Audio]", "s2e5", ""),
+        ("Jujutsu Kaisen S01E29 1080p WEB H264-GRP", "s2e5", ""),
+        ("[SubsPlease] Jujutsu Kaisen - 05 (1080p) [ABCD1234].mkv", "", "s1e5"),
+        ("[SubsPlease] Jujutsu Kaisen - 30 (1080p) [ABCD1234].mkv", "", ""),
+        ("[SubsPlease] Jujutsu Kaisen (25-47) (1080p) [Batch]", "s2", ""),
+        ("[Group] Jujutsu Kaisen - 01~47 [BD 1080p][HEVC-x265]", "complete", "complete"),
+        ("[SubsPlease] Jujutsu Kaisen (01-24) (1080p) [Batch]", "", "s1"),
+        ("[Group] Jujutsu Kaisen (2020 - 2023) [BD 1080p]", "", ""),
+    ]
+    for r in rows {
+        assert fit(later, r.0) == r.1
+        assert fit(first, r.0) == r.2
+    }
+    let piece = counted(episode_of("One Piece", 1999, .None, 22, 38), 1122, 70)
+    let rows: Vec<(str, str)> = [
+        ("[SubsPlease] One Piece - 1122 (1080p) [ABCD1234].mkv", "s22e38"),
+        ("[Erai-raws] One Piece - 1122 [1080p][HEVC][Multiple Subtitle]", "s22e38"),
+        ("One Piece S01E1122 The Last Lesson REPACK 1080p CR WEB-DL AAC2.0 H 264-VARYG", "s22e38"),
+        ("One Piece S01E1109-E1122 1080p CR WEB-DL AAC2.0 H 264 DUAL-VARYG", "s22"),
+        ("[Group] One Piece (1089-1122) [1080p]", "s22"),
+        ("[Group] One Piece (0001-1122) [1080p]", "complete"),
+        ("[SubsPlease] One Piece - 1123 (1080p) [ABCD1234].mkv", ""),
+        ("One.Piece.S22E38.1080p.WEB.H264-GRP", "s22e38"),
+    ]
+    for r in rows { assert fit(piece, r.0) == r.1 }
+    assert piece.queries() == ["One Piece S22E38", "One Piece S22", "One Piece complete", "One Piece 1122", "One Piece batch"]
+    assert first.queries().slice(3, 5) == ["Jujutsu Kaisen 05", "Jujutsu Kaisen batch"]
+}
+
+test "a release under another name of the title fits and is searched for" {
+    let name = "Frieren: Beyond Journey's End"
+    let unnamed = counted(episode_of(name, 2023, .None, 1, 5), 5, 28)
+    let first = also(unnamed.clone(), "Sousou no Frieren")
+    let rows: Vec<(str, str)> = [
+        ("[SubsPlease] Sousou no Frieren - 05 (1080p) [ABCD1234].mkv", "s1e5"),
+        ("[SubsPlease] Sousou no Frieren (01-28) (1080p) [Batch]", "s1"),
+        ("[Judas] Sousou no Frieren - S01E05 [1080p][HEVC x265 10bit]", "s1e5"),
+        ("Frieren Beyond Journeys End S01E05 1080p WEB H264-GRP", "s1e5"),
+        ("[SubsPlease] Sousou no Frieren S2 - 05 (1080p) [ABCD1234].mkv", ""),
+        ("[SubsPlease] Sousou no Majo - 05 (1080p) [ABCD1234].mkv", ""),
+    ]
+    for r in rows { assert fit(first, r.0) == r.1 }
+    for i in 0..3u64 { assert fit(unnamed, rows[i].0) == "" }
+    // Only the group.
+    assert first.other_words(rows[0].0) == 1
+    assert unnamed.other_words(rows[0].0) == 3
+    assert first.queries().slice(5, 9) == ["Sousou no Frieren 05", "Sousou no Frieren S01E05", "Sousou no Frieren batch", "Sousou no Frieren"]
+    let second = also(counted(episode_of(name, 2023, .None, 2, 5), 33, 28), "Sousou no Frieren")
+    assert fit(second, rows[4].0) == "s2e5"
+    assert second.queries().slice(5, 10)
+        == ["Sousou no Frieren 33", "Sousou no Frieren 05", "Sousou no Frieren S02E05", "Sousou no Frieren batch", "Sousou no Frieren"]
+    let yours = also(film("Your Name.", 2016, .None), "Kimi no Na wa.")
+    assert yours.queries() == ["Your Name. 2016", "Your Name.", "Kimi no Na wa. 2016", "Kimi no Na wa."]
+    assert fit(yours, "[Group] Kimi no Na wa. (2016) [BD 1080p HEVC FLAC]") == "film"
+    assert fit(yours, "[Group] Kimi no Na wa. (2019) [BD 1080p]") == ""
+}
+
+test "an anime's fansub pack under the bare name is the whole series" {
+    let series = also(episode_of("Mushi-Shi", 2005, .None, 1, 5), "Mushishi")
+    series.absolute = .Some(5)
+    let mushishi = series.clone()
+    mushishi.anime = .Some(true)
+    let packs = "[RigAV1] Mushi-Shi S01+S02+Specials+Movie (COMPLETE) (BD 1080p+720p AV1 Opus) [Multi-Subs]"
+    let rows: Vec<(str, str, str)> = [
+        ("[Cleo] Mushishi | Mushi-Shi [Dual Audio 10bit BD1080p][HEVC-x265]", "complete", ""),
+        ("[Judas] Mushishi (Mushi-Shi) (Seasons 1-3 + Movie + Special) [BD 1080p][HEVC x265 10bit][Eng-Subs] (Batch)", "complete", ""),
+        ("[ToshY] Mushishi Batch (BD 1280x720/1920x1080 x264 FLAC)", "complete", ""),
+        (packs.clone(), "s1-2", "s1-2"),
+        ("Mushishi 1080p BluRay x264", "", ""),
+        ("[Group] Mushishi Zoku Shou [BD 1080p]", "", ""),
+        ("[Group] Mushishi (2014) [BD 1080p]", "", ""),
+    ]
+    for r in rows {
+        assert fit(mushishi, r.0) == r.1
+        assert fit(series, r.0) == r.2
+    }
+    let second = episode_of("Mushi-Shi", 2005, .None, 2, 3)
+    second.absolute = .Some(29)
+    assert fit(second, packs) == "s1-2"
+    // Seasons the pack does not name.
+    assert fit(second, "Mushi-Shi S01+S03 1080p") == ""
+    assert fit(episode_of("Mushi-Shi", 2005, .None, 1, 3), "Mushi-Shi S01+S03 1080p") == "s1"
+    let clones = episode_of("Star Wars: The Bad Batch", 2021, .None, 1, 5)
+    assert fit(clones, "Star.Wars.The.Bad.Batch.S01E05.1080p.WEB.h264-GRP") == "s1e5"
+    clones.anime = .Some(true)
+    assert fit(clones, "Star.Wars.The.Bad.Batch.S01E05.1080p.WEB.h264-GRP") == "s1e5"
+    assert mushishi.queries().slice(5, 10) == ["Mushishi 05", "Mushishi S01E05", "Mushishi batch", "Mushishi", "Mushi-Shi"]
+    mushishi.episode = .None
+    mushishi.absolute = .None
+    assert fit(mushishi, rows[0].0) == "film"
+}
+
+fn episodes(season: u32, count: u32) -> Season {
+    let list: Vec<EpisodeInfo> = []
+    for episode in 1..=count {
+        list.push(EpisodeInfo { episode: Episode { season, episode }, name: .None, aired: .None, overview: .None, thumbnail: false })
+    }
+    Season { number: season, episodes: list }
+}
+
+test "an episode's number counts the seasons before it and never a special" {
+    let details = TitleDetails {
+        card: TitleCard { id: TitleId.parse("tt12343534")?, kind: .Series, name: "Jujutsu Kaisen", year: .Some(2020), rating: .None },
+        synopsis: .None, genres: [], runtime_min: .Some(24), cast: [], art: Art { poster: false, background: false, logo: false },
+        seasons: [episodes(1, 24), episodes(2, 23), episodes(0, 3)],
+    }
+    assert absolute(details, Episode { season: 1, episode: 5 }) == Option.Some(5)
+    assert absolute(details, Episode { season: 2, episode: 5 }) == Option.Some(29)
+    assert absolute(details, Episode { season: 0, episode: 1 }).is_none()
+    assert absolute(details, Episode { season: 2, episode: 24 }).is_none()
+    let wanted = Wanted.of(details, [], .Some(Episode { season: 2, episode: 5 }))?
+    assert wanted.absolute == Option.Some(29)
+    assert wanted.season_episodes == Option.Some(23)
+    // A gap shifts the count.
+    details.seasons[0].episodes.remove(1)?
+    assert absolute(details, Episode { season: 1, episode: 1 }) == Option.Some(1)
+    assert absolute(details, Episode { season: 1, episode: 5 }).is_none()
+    assert absolute(details, Episode { season: 2, episode: 5 }).is_none()
+}
+
+test "a release counts the words beyond its title" {
+    let night = film("Night of the Living Dead", 1968, .Leading)
+    let rows: Vec<(str, u64)> = [
+        ("Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP", 0),
+        ("Night of the Living Dead (1968) 1080p BRRip x264 -YTS", 0),
+        ("Night of the Living Dead 1968 1080p MAX WEB-DL DDP2 0 H 264-GPRS", 1),
+        ("Night of the Living Dead (1968) 4K UHD Blu-ray Remux", 0),
+        ("Night Of The Living Dead ( 1968) English FULL HD", 1),
+        ("Night Of The Living Dead (1968) Colorized", 1),
+        ("Night of the Living Dead (1968) [colorised, 4k, 60FPS]", 1),
+        ("Night Of The Living Dead 1968 Svengoolie", 1),
+        ("Night Of The Living Dead (1968) Synthwave Horror Cut", 3),
+        ("Night Of The Living Dead ( 1968) Doblada Al Español FULL HD", 3),
+        ("Night of the Living Dead (1968) Super 8 Transfer Lukassen Transfer", 4),
+    ]
+    for r in rows { assert night.other_words(r.0) == r.1 }
+    let pioneer = episode_of("Pioneer One", 2010, .None, 1, 1)
+    let rows: Vec<(str, u64)> = [
+        ("Pioneer.One.S01E01.720p.x264-VODO", 0), ("Pioneer One Season One Complete XviD", 0), ("Pioneer One S01E01 [720p HD]", 0),
+        ("Pioneer One S01E01 720p x264 VODO", 1),
+    ]
+    for r in rows { assert pioneer.other_words(r.0) == r.1 }
+    assert film("Sintel", 2010, .None).other_words("Sintel.2010.1080p.WEB.H264-CLASSiCALHD") == 0
+    assert episode_of("Grey's Anatomy", 2005, .None, 12, 1).other_words("Grey's Anatomy Season Twelve 720p") == 1
+}
+
+test "a wanted title searches for what its releases are named" {
+    let night = "Night of the Living Dead"
+    assert film(night, 1968, .Leading).queries() == ["Night of the Living Dead 1968", "Night of the Living Dead"]
+    assert film(night, 1968, .None).queries() == ["Night of the Living Dead 1968", "Night of the Living Dead"]
+    assert film(night, 1990, .Shadowed).queries() == ["Night of the Living Dead 1990"]
+    assert episode_of("Breaking Bad", 2008, .None, 3, 5).queries() == ["Breaking Bad S03E05", "Breaking Bad S03", "Breaking Bad complete"]
+    let unknown = film("Sintel", 2010, .None)
+    unknown.year = .None
+    assert unknown.queries() == ["Sintel"]
+    let none: [Country; 0] = []
+    let cases: Vec<(Namesakes, Vec<Country>, Vec<str>)> = [
+        (.Shadowed, [Country.Uk], ["The Office S01E02", "The Office UK S01E02", "The Office S01", "The Office complete"]),
+        (.Leading, [Country.Uk, Country.Us], ["The Office S01E02", "The Office US S01E02", "The Office UK S01E02", "The Office S01", "The Office complete"]),
+        (.None, [Country.Uk], ["The Office S01E02", "The Office S01", "The Office complete"]),
+        (.Leading, [], ["The Office S01E02", "The Office S01", "The Office complete"]),
+    ]
+    for c in cases { assert from(episode_of("The Office", 2001, c.0, 1, 2), c.1).queries() == c.2 }
+}
+
+test "a wanted title writes its runtime in seconds" {
+    let wanted = from(episode_of("Breaking Bad", 2008, .None, 3, 5), [Country.Us])
+    wanted.runtime_s = .Some(2820)
+    wanted.season_episodes = .Some(13)
+    let json = std.json.encode(wanted)
+    assert json == "{\"name\":\"Breaking Bad\",\"year\":2008,\"episode\":{\"season\":3,\"episode\":5},\"namesakes\":\"none\",\"runtime_s\":2820,\"season_episodes\":13,\"countries\":[\"US\"]}"
+    assert std.json.decode<Wanted>(json)? == wanted
+}

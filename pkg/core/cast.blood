@@ -1,0 +1,263 @@
+/// Playing on a TV: the TVs on the home network that play what they are sent, and the casts playing on them.
+/// A TV here is any UPnP media renderer, as LG, Samsung, Sony, and most other smart TVs are.
+namespace core
+
+/// The containers a TV takes, in the order of `CONTAINERS`. Written as their names, such as `["mkv", "mp4"]`.
+@derive(Copy, Eq, Show)
+pub struct Containers { priv bits: u16 }
+
+pub fn Containers.of(list: [Container]) -> Containers {
+    let bits: u16 = 0
+    for c in list { bits = bits | container_bit(c) }
+    Containers { bits }
+}
+
+fn container_bit(c: Container) -> u16 {
+    match c { .Mkv => 1, .Mp4 => 2, .WebM => 4, .Avi => 8, .Ts => 16, .Mov => 32, .Mpeg => 64, .Wmv => 128 }
+}
+
+pub fn Containers.contains(c: Containers, container: Container) -> bool { c.bits & container_bit(container) != 0 }
+
+pub fn Containers.list(c: Containers) -> Vec<Container> {
+    let out: Vec<Container> = []
+    for container in CONTAINERS { if c.contains(container) { out.push(container) } }
+    out
+}
+
+/// Whether a file named `path` goes to the TV as it is.
+pub fn Containers.takes(c: Containers, path: str) -> bool {
+    match Container.of_path(path) { .Some(container) => c.contains(container), .None => false }
+}
+
+impl std.Json for Containers {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.list().to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Containers fails { std.json.Bad } { Containers.from_json_at(bytes, mut at, 0)? }
+    /// A name this version does not know is left out.
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Containers fails { std.json.Bad } {
+        let names: Vec<str> = std.Json.from_json_at(bytes, mut at, depth)?
+        let bits: u16 = 0
+        for name in names { if core.codec.of_word<Container>(name) is .Some(c) { bits = bits | container_bit(c) } }
+        Containers { bits }
+    }
+    fn absent() -> Containers fails { std.json.Bad } { fail core.codec.missing("a list of containers") }
+}
+
+/// What a screen plays: the files it opens as they are, whether ffmpeg converts the others for it, and the codec
+/// it decodes. A title play judges its sources by it.
+@derive(Copy, Eq, Show)
+pub struct Plays {
+    pub opens: Opens
+    /// ffmpeg, when it is here, converts what the screen does not open, as for a browser.
+    pub remux: bool
+    /// The newest codec it decodes, for a screen that refuses the rest, as a TV does. None takes any.
+    pub decodes: Option<Playback>
+}
+
+/// The files a screen opens as they are.
+@derive(Copy, Eq, Show)
+pub enum Opens {
+    /// Any, as mpv, IINA and VLC open, and as a download kept with `get` takes.
+    Any,
+    /// What a browser plays without ffmpeg, by the file-type table.
+    Browser,
+    /// These containers and no other, as a TV lists them.
+    Only(Containers),
+}
+
+/// What mpv, IINA and VLC play, and what a download kept with `get` takes.
+pub fn Plays.any() -> Plays { Plays { opens: .Any, remux: false, decodes: .None } }
+/// What a browser plays: its own files, and the rest once ffmpeg converts them.
+pub fn Plays.browser() -> Plays { Plays { opens: .Browser, remux: true, decodes: .None } }
+/// What `tv` plays: the containers it lists, as they are, in the codecs it decodes.
+pub fn Plays.tv(tv: Tv) -> Plays { Plays { opens: .Only(tv.plays), remux: false, decodes: .Some(tv.decodes) } }
+
+/// Whether a file named `path` plays, with `ffmpeg` here to convert it or not.
+pub fn Plays.opens_file(p: Plays, path: str, ffmpeg: bool) -> bool {
+    if p.remux && ffmpeg { return true }
+    match p.opens {
+        .Any => true,
+        .Browser => match FileType.of(path) { .Some(t) => t.browser.is_some(), .None => false },
+        .Only(containers) => containers.takes(path),
+    }
+}
+
+/// Whether it decodes a video of `quality`, as far as a release's name tells.
+pub fn Plays.takes_quality(p: Plays, quality: Quality) -> bool { match p.decodes { .Some(playback) => playback.plays(quality), .None => true } }
+
+/// Of `videos`, each a size and a path, the place of the one a play opens: the largest, unless one this screen
+/// opens as it is comes within a quarter of its size, which then plays without being converted. So a browser
+/// plays an archive.org film's MP4 rather than its larger Ogg. Archive.org's derivatives of one film come within
+/// a quarter of each other.
+pub fn Plays.preferred(p: Plays, videos: [(u64, str)]) -> Option<u64> {
+    let largest: Option<u64> = .None
+    for i in 0..videos.len {
+        if largest is .Some(l) { if videos[i].0 < videos[l].0 { continue } }
+        largest = .Some(i)
+    }
+    let near = match largest { .Some(l) => videos[l].0 - videos[l].0 / 4, .None => return .None }
+    let best: Option<u64> = .None
+    for i in 0..videos.len {
+        if videos[i].0 < near || !p.opens_file(videos[i].1, false) { continue }
+        if best is .Some(b) { if videos[i].0 < videos[b].0 { continue } }
+        best = .Some(i)
+    }
+    if best.is_some() { best } else { largest }
+}
+
+/// A TV, or another media renderer, that answered a search of the home network.
+@derive(Eq, Show, std.Json)
+pub struct Tv {
+    /// The renderer's UDN and its address, such as `uuid:6a3e…@192.168.1.40`. A device that copies a TV's UDN from
+    /// another address is another TV, and so is the TV at a new address.
+    pub id: str
+    /// The name the TV gives itself, such as `[LG] webOS TV OLED55C1`.
+    pub name: str
+    /// Its IP address on the home network.
+    pub address: str
+    /// The containers a cast sends it as they are.
+    pub plays: Containers
+    /// The newest video codec it says it decodes, which picks the sources a title cast tries.
+    pub decodes: Playback
+    /// Whether torrential can set its volume.
+    pub volume: bool
+}
+
+/// What plays on a TV now.
+@derive(Eq, Show)
+pub enum CastState {
+    /// Finding a source for the film or episode.
+    Finding,
+    /// Sent to the TV, which has not started playing it yet.
+    Loading,
+    Playing,
+    Paused,
+    /// Over. `error` says why when it did not end as asked or at the end of the video.
+    Ended { error: Option<Error> },
+}
+
+pub fn CastState.word(s: CastState) -> str {
+    match s { .Finding => "finding", .Loading => "loading", .Playing => "playing", .Paused => "paused", .Ended { .. } => "ended" }
+}
+
+/// One cast on one TV, from the moment it is asked for until a minute after it ends.
+@derive(Eq, Show)
+pub struct Cast {
+    /// The TV's ID.
+    pub tv: str
+    pub tv_name: str
+    /// The film's name and year, the series' name and the episode, or the file's name.
+    pub name: str
+    /// The film or episode, whose position the watch history keeps.
+    pub video: Option<VideoRef>
+    /// The download it plays from, once a source starts.
+    pub download: Option<str>
+    pub file: Option<u32>
+    /// The subtitle file sent with the video, relative to the torrent's folder.
+    pub subtitle: Option<str>
+    pub state: CastState
+    /// Seconds, as the TV last said.
+    pub position: Option<f64>
+    pub duration: Option<f64>
+    /// From 0 to 100, for a TV whose volume torrential can set.
+    pub volume: Option<u8>
+    /// Unix seconds.
+    pub started_at: i64
+    /// The source the person is switching to, from when they choose it until the TV plays it. The TV plays the
+    /// source before it until the new one is found.
+    pub switching: Option<ReleaseId> = .None
+    /// Why the last switch did not happen, until the next one. The TV plays the source before it.
+    pub switch_error: Option<Error> = .None
+}
+
+pub fn Cast.ended(c: Cast) -> bool { c.state is .Ended { .. } }
+
+/// A cast as it goes on the wire, where the error it ended with is null when it ended as asked, and is left out
+/// while it plays.
+@derive(std.Json)
+struct CastWire {
+    tv: str
+    tv_name: str
+    name: str
+    video: Option<VideoRef>
+    download: Option<str>
+    file: Option<u32>
+    subtitle: Option<str>
+    state: str
+    @std.Json(omit_empty: true) error: Option<ErrorOrNull> = .None
+    position: Option<f64>
+    duration: Option<f64>
+    volume: Option<u8>
+    started_at: i64
+    switching: Option<ReleaseId> = .None
+    switch_error: Option<Error> = .None
+}
+
+@derive(std.Json) @std.Json(transparent)
+struct ErrorOrNull { error: Option<Error> }
+
+impl std.Json for Cast {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = CastWire {
+            tv: x.tv.clone(), tv_name: x.tv_name.clone(), name: x.name.clone(), video: x.video.clone(), download: x.download.clone(),
+            file: x.file, subtitle: x.subtitle.clone(), state: x.state.word(),
+            error: match x.state { .Ended { error } => .Some(ErrorOrNull { error: error.clone() }), _ => .None },
+            position: x.position, duration: x.duration, volume: x.volume, started_at: x.started_at, switching: x.switching,
+            switch_error: x.switch_error.clone(),
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Cast fails { std.json.Bad } { Cast.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Cast fails { std.json.Bad } {
+        let start = at
+        let w = CastWire.from_json_at(bytes, mut at, depth)?
+        let state: CastState = match w.state {
+            "finding" => .Finding,
+            "loading" => .Loading,
+            "playing" => .Playing,
+            "paused" => .Paused,
+            "ended" => .Ended { error: match w.error { .Some(e) => e.error.clone(), .None => .None } },
+            _ => fail core.codec.bad(start, "a cast's state", .Str),
+        }
+        Cast {
+            tv: w.tv.clone(), tv_name: w.tv_name.clone(), name: w.name.clone(), video: w.video.clone(), download: w.download.clone(),
+            file: w.file, subtitle: w.subtitle.clone(), state, position: w.position, duration: w.duration, volume: w.volume,
+            started_at: w.started_at, switching: w.switching, switch_error: w.switch_error.clone(),
+        }
+    }
+    fn absent() -> Cast fails { std.json.Bad } { fail core.codec.missing("a cast") }
+}
+
+/// The TVs found on the home network, and the casts playing or just ended.
+@derive(Eq, Show, std.Json)
+pub struct TvList { pub tvs: Vec<Tv>, pub casts: Vec<Cast> }
+
+/// What a remote control asks a cast to do.
+@derive(Copy, Eq, Show, std.Json) @std.Json(tag: "action", rename_all: "snake_case")
+pub enum CastAction {
+    Pause,
+    Resume,
+    /// To `position` seconds into the video.
+    Seek { position: f64 },
+    Stop,
+    /// From 0 to 100.
+    Volume { level: u8 },
+}
+
+/// A cast to start.
+@derive(Eq, Show, std.Json)
+pub struct CastRequest {
+    /// A TV's ID or address, or a part of its name. None picks the only TV on the network.
+    pub tv: Option<str>
+    /// A film or an episode, or a torrent.
+    pub target: Target
+    /// For a title, an ID prefix of the one release to try.
+    pub source: Option<str> = .None
+    /// For a torrent, the index of the file to play. Without it, the main video plays.
+    pub file: Option<u32> = .None
+    /// For a torrent, the film or episode it holds, whose position the watch history keeps.
+    pub video: Option<VideoRef> = .None
+    /// The index of a subtitle file of the same torrent to show with the video.
+    pub subtitle: Option<u32> = .None
+    /// Seconds to start at, in place of where the person stopped.
+    pub start_at: Option<f64> = .None
+}

@@ -1,0 +1,110 @@
+namespace core
+
+const NOW: i64 = 1762990000
+
+fn stopped(text: str, position: f64, duration: Option<f64>, at: i64) -> Watched fails { Error } { Watched { video: VideoRef.parse(text)?, position, duration, at } }
+
+test "the credits count as finished" {
+    let cases: Vec<(f64, Option<f64>, bool)> = [
+        (3460.0, .Some(3487.0), true), (1290.4, .Some(2820.0), false), (590.0, .Some(600.0), true), (570.0, .Some(600.0), false), (0.0, .None, false),
+        (5.0, .Some(0.0), false),
+        // The vectors the web app shares.
+        (0.0, .Some(5400.0), false),
+        (5000.0, .Some(5400.0), false),
+        (5250.0, .Some(5400.0), true),
+        (5380.0, .Some(5400.0), true),
+        (100.0, .Some(110.0), true),
+        (80.0, .Some(110.0), false),
+        (0.0, .Some(0.0), false),
+    ]
+    for c in cases { assert is_finished(c.0, c.1) == c.2 }
+}
+
+test "a place writes whether it is finished and not the release" {
+    let entry = stopped("tt0903747:3:5", 1290.4, .Some(2820.0), 1762990000)?
+    entry.release = ReleaseId.of_text(HASH)
+    let json = std.json.encode(entry)
+    assert json == "{\"video\":\"tt0903747:3:5\",\"position\":1290.4,\"duration\":2820.0,\"finished\":false,\"at\":1762990000}"
+    assert std.json.decode<Watched>(json)?.release.is_none()
+    assert std.json.encode(stopped("tt0063350", 12.0, .None, 1762990000)?) == "{\"video\":\"tt0063350\",\"position\":12.0,\"duration\":null,\"finished\":false,\"at\":1762990000}"
+}
+
+fn title(card: TitleCard, seasons: Vec<Season>) -> TitleDetails {
+    TitleDetails { card: card.clone(), synopsis: .None, genres: [], runtime_min: .None, cast: [], art: Art { poster: false, background: false, logo: false }, seasons: seasons.clone() }
+}
+
+fn season(number: u32, aired: Vec<Option<i64>>) -> Season {
+    let list: Vec<EpisodeInfo> = []
+    for i in 0..aired.len() {
+        list.push(EpisodeInfo { episode: Episode { season: number, episode: (i + 1).to_u32() }, name: .None, aired: aired[i], overview: .None, thumbnail: false })
+    }
+    Season { number, episodes: list }
+}
+
+/// A series with one special, two episodes in season 1, and in season 2 one aired, one to air tomorrow, and one
+/// with no date.
+fn breaking_bad() -> TitleDetails fails { Error } {
+    let old: Option<i64> = .Some(NOW - 86400)
+    title(card("tt0903747", .Series, "Breaking Bad", 2008)?, [season(0, [old]), season(1, [old, old]), season(2, [old, .Some(NOW + 86400), .None])])
+}
+
+fn night() -> TitleDetails fails { Error } { title(card("tt0063350", .Film, "Night of the Living Dead", 1968)?, []) }
+
+/// What comes next, as `video@place`.
+fn after(details: TitleDetails, watched: [Watched]) -> str { place_text(next(details, watched, NOW)) }
+
+fn place_text(n: Option<Next>) -> str {
+    match n { .Some(n) => match n.resume_at { .Some(at) => "${n.video.text()}@$at", .None => n.video.text() }, .None => "" }
+}
+
+test "a film resumes until it is finished" {
+    let film = night()?
+    let none: [Watched; 0] = []
+    assert after(film, none) == "tt0063350"
+    assert after(film, [stopped("tt0063350", 1834.2, .Some(5760.0), 10)?, stopped("tt0100258", 10.0, .None, 20)?]) == "tt0063350@1834.2"
+    assert after(film, [stopped("tt0063350", 5750.0, .Some(5760.0), 10)?]) == ""
+    let near = [stopped("tt0063350", WORTH_SAVING, .Some(5760.0), 10)?]
+    assert after(film, near) == "tt0063350"
+    assert resume_at(near, VideoRef.parse("tt0063350")?).is_none()
+}
+
+fn done(text: str, at: i64) -> Watched fails { Error } { stopped(text, 2810.0, .Some(2820.0), at)? }
+
+test "a series goes on from the episode finished last" {
+    let series = breaking_bad()?
+    let none: [Watched; 0] = []
+    assert after(series, none) == "tt0903747:1:1"
+    assert after(series, [done("tt0903747:1:1", 10)?]) == "tt0903747:1:2"
+    assert after(series, [done("tt0903747:1:1", 10)?, stopped("tt0903747:1:2", 600.0, .Some(2820.0), 20)?]) == "tt0903747:1:2@600.0"
+    assert after(series, [done("tt0903747:1:1", 10)?, done("tt0903747:1:2", 20)?]) == "tt0903747:2:1"
+    // 2x2 has not aired.
+    assert after(series, [done("tt0903747:2:1", 30)?]) == ""
+    // After a special, from the start.
+    assert after(series, [done("tt0903747:1:1", 10)?, done("tt0903747:0:1", 40)?]) == "tt0903747:1:2"
+    // An older unfinished episode before the last one stays behind.
+    assert after(series, [done("tt0903747:1:2", 50)?, stopped("tt0903747:1:1", 300.0, .Some(2820.0), 5)?]) == "tt0903747:2:1"
+    assert after(series, [stopped("tt0063350", 10.0, .None, 99)?]) == "tt0903747:1:1"
+}
+
+test "Play starts a finished film or a caught-up series over from its first aired episode" {
+    assert place_text(play_target(night()?, [stopped("tt0063350", 5750.0, .Some(5760.0), 10)?], NOW)) == "tt0063350"
+    let series = breaking_bad()?
+    // The first episode, not the special.
+    assert place_text(play_target(series, [done("tt0903747:2:1", 30)?], NOW)) == "tt0903747:1:1"
+    assert place_text(play_target(series, [stopped("tt0903747:1:2", 600.0, .Some(2820.0), 20)?], NOW)) == "tt0903747:1:2@600.0"
+    let upcoming = title(card("tt9999902", .Series, "Upcoming", 2027)?, [season(1, [.Some(NOW + 86400)])])
+    let none: [Watched; 0] = []
+    assert play_target(upcoming, none, NOW).is_none()
+}
+
+test "an episode the catalog does not list or that has not aired is never resumed" {
+    let series = breaking_bad()?
+    for video in ["tt0903747:2:2", "tt0903747:2:3", "tt0903747:9:1"] {
+        assert after(series, [done("tt0903747:1:1", 10)?, stopped(video, 300.0, .Some(2820.0), 20)?]) == "tt0903747:1:2"
+    }
+}
+
+test "an answer says which episodes have aired by its clock" {
+    let seasons = breaking_bad()?.as_of(NOW).seasons
+    assert [e.has_aired for e in seasons[2].episodes] == [true, false, false]
+}

@@ -1,0 +1,85 @@
+/// Torznab indexers the engine searches beside its built-in sources: Jackett, Prowlarr, or bitmagnet endpoints
+/// that reach trackers torrential does not, private ones among them.
+namespace core
+
+/// An indexer's API key. Nothing prints it: not `Show`, logs, errors, or `--json` output.
+@derive(Eq, std.Json) @std.Json(transparent)
+pub struct ApiKey { priv key: str }
+
+/// None for an empty key.
+pub fn ApiKey.new(key: str) -> Option<ApiKey> {
+    let key = std.text.trim(key).clone()
+    if key.is_empty() { .None } else { .Some(ApiKey { key }) }
+}
+
+/// The key itself, for the request that carries it.
+pub fn ApiKey.expose(k: ApiKey) -> str { k.key.clone() }
+
+impl std.Show for ApiKey { fn show(_x: Self, mut s: str) { std.text.push(mut s, "ApiKey(<redacted>)") } }
+
+/// A `sources.torznab` entry, as `torrential indexers` lists it.
+@derive(Eq, Show, std.Json)
+pub struct Indexer {
+    /// The `--source` name.
+    pub name: str
+    /// The Torznab endpoint, which never holds the key.
+    pub url: str
+    pub key: KeyFrom
+    /// What it answered to `t=caps` just now.
+    pub check: IndexerCheck
+}
+
+/// Where an indexer's API key comes from.
+@derive(Eq, Show)
+pub enum KeyFrom {
+    /// It takes none.
+    None,
+    /// `api_key` in config.yaml.
+    Config,
+    /// `api_key_env`: the engine's environment variable of this name.
+    Env(str),
+}
+
+@derive(std.Json)
+struct KeyFromEnv { env: str }
+
+impl std.Json for KeyFrom {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .None => std.json.put_str(mut out, mut at, "none"),
+            .Config => std.json.put_str(mut out, mut at, "config"),
+            .Env(name) => KeyFromEnv { env: name.clone() }.to_json(mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> KeyFrom fails { std.json.Bad } { KeyFrom.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> KeyFrom fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len && bytes[start] == '{' { return .Env(KeyFromEnv.from_json_at(bytes, mut at, depth)?.env.clone()) }
+        match std.json.get_str(bytes, mut at)? {
+            "none" => .None,
+            "config" => .Config,
+            _ => fail core.codec.bad(start, "where a key comes from", .Str),
+        }
+    }
+    fn absent() -> KeyFrom fails { std.json.Bad } { fail core.codec.missing("where a key comes from") }
+}
+
+@derive(Eq, Show, std.Json) @std.Json(tag: "state", rename_all: "snake_case")
+pub enum IndexerCheck {
+    /// It answered as a Torznab indexer, with these top-level categories.
+    Answers { categories: Vec<IndexerCategory> },
+    /// It did not, and why, in plain words.
+    Fails { reason: str },
+}
+
+/// A Newznab category an indexer lists, such as 2000 Movies or 5000 TV.
+@derive(Eq, Show, std.Json)
+pub struct IndexerCategory { pub id: u32, pub name: str }
+
+/// The indexers in config.yaml after a request, and the names an add wrote.
+@derive(Eq, Show, std.Json)
+pub struct IndexerList {
+    pub indexers: Vec<Indexer>
+    /// The entries an add wrote, new or with a new key. Empty for any other request.
+    pub added: Vec<str> = []
+}

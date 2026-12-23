@@ -1,0 +1,85 @@
+namespace core
+
+fn english() -> Option<Language> { Language.from_locale("en-IN") }
+
+fn mac() -> Machine { Machine { os: .Macos, display: .Some(Display { width: 3024, height: 1964, hdr: true }), arch: .Some(.Arm64), language: english() } }
+
+fn server() -> Machine { Machine { os: .Linux, display: .None, arch: .Some(.X86_64), language: Language.from_locale("C.UTF-8") } }
+
+/// What a profile ranks for: the screen and the playback, each with its source.
+fn ranks(p: Profile) -> str {
+    let screen: str = match p.screen() { .Some(s) => "${s.value.word()} ${core.codec.word(s.source)}", .None => "-" }
+    let playback: str = match p.playback() { .Some(s) => "${s.value.word()} ${core.codec.word(s.source)}", .None => "-" }
+    "$screen, $playback"
+}
+
+test "a display wants the largest standard resolution its panel shows" {
+    let panels: Vec<(u32, u32, str)> = [
+        (3024, 1964, "1080p"), (3840, 2160, "2160p"), (5120, 2880, "2160p"), (2560, 1440, "1080p"), (1920, 1080, "1080p"),
+        (1366, 768, "720p"), (1024, 600, "sd"), (2160, 3840, "2160p"),
+    ]
+    for p in panels { assert Display { width: p.0, height: p.1, hdr: false }.target().word() == p.2 }
+}
+
+test "a browser here shows the screen it measured only on a machine without a display" {
+    let player: Player = .Browser { playback: .Hevc, measured: .Some(.Sd), decoders: .None }
+    assert ranks(Profile { detected: .Some(server()), player }) == "sd viewer, hevc viewer"
+    assert ranks(Profile { detected: .Some(mac()), player }) == "1080p detected, hevc viewer"
+    assert ranks(Profile { detected: .Some(server()), player, preferences: Preferences { screen: .Some(.Tv4k) } }) == "2160p override, hevc viewer"
+}
+
+test "preferences override what was detected" {
+    let tv = Preferences { screen: .Some(.Tv4k) }
+    assert ranks(Profile { detected: .Some(mac()) }) == "1080p detected, hevc-hdr detected"
+    assert ranks(Profile { detected: .Some(mac()), preferences: tv.clone() }) == "2160p override, -"
+    assert ranks(Profile { detected: .Some(mac()), preferences: Preferences { playback: .Some(.H264) } }) == "1080p detected, h264 override"
+    assert ranks(Profile { detected: .Some(server()) }) == "-, -"
+    assert ranks(Profile { preferences: tv }) == "2160p override, -"
+}
+
+test "a screen under 500 CSS pixels across is a phone and any other wants what its pixels show" {
+    let screens: Vec<(u32, u32, f64, str)> = [
+        // An iPhone, an Android phone on its side, an iPad, and a MacBook.
+        (1170, 2532, 3.0, "720p"), (2400, 1080, 2.625, "720p"), (1640, 2360, 2.0, "1080p"), (3024, 1964, 2.0, "1080p"),
+        // TV browsers that lay out half their pixels, and whole ones.
+        (1920, 1080, 2.0, "1080p"), (1920, 1080, 1.0, "1080p"), (3840, 2160, 2.0, "2160p"), (3840, 2160, 1.0, "2160p"), (1280, 720, 1.0, "720p"),
+    ]
+    for s in screens { assert Viewer.measured(s.0, s.1, s.2, .Hevc).screen.word() == s.3 }
+}
+
+test "another device ranks for its own screen, a browser for what it decodes, and config for this machine" {
+    let tv = Preferences { screen: .Some(.Tv4k), playback: .Some(.H264) }
+    let hevc: Player = .Browser { playback: .Hevc, measured: .None, decoders: .None }
+    let h264: Player = .Browser { playback: .H264, measured: .None, decoders: .None }
+    let phone: Player = .Device(Viewer.measured(1170, 2532, 3.0, .Hevc))
+    let screen: Player = .Device(Viewer.measured(3840, 2160, 1.0, .HevcHdr))
+    assert ranks(Profile { detected: .Some(mac()), preferences: tv.clone() }) == "2160p override, h264 override"
+    assert ranks(Profile { detected: .Some(mac()), preferences: tv.clone(), player: hevc }) == "2160p override, hevc viewer"
+    assert ranks(Profile { detected: .Some(mac()), player: h264 }) == "1080p detected, h264 viewer"
+    assert ranks(Profile { detected: .Some(mac()), preferences: tv, player: phone }) == "720p viewer, hevc viewer"
+    assert ranks(Profile { detected: .Some(mac()), player: screen }) == "2160p viewer, hevc-hdr viewer"
+}
+
+test "a profile describes what ranking used and what overrode it" {
+    let tv = Preferences { screen: .Some(.Tv4k), max_size: .Some(8000000000) }
+    assert Profile { detected: .Some(mac()) }.describe() == "this Mac: 1080p screen, HDR, HEVC, arm64, English"
+    assert Profile { detected: .Some(mac()) }.overrides().is_none()
+    let set = Profile { detected: .Some(mac()), preferences: tv }
+    assert set.describe() == "this Mac: 2160p screen, up to 8 GB, arm64, English"
+    assert set.overrides() == Option.Some("screen tv-4k, max_size 8GB")
+    assert set.describe_arch() == "this Mac: arm64"
+    assert Profile { detected: .Some(server()) }.describe() == "this computer: no screen, x86_64"
+    assert Profile {}.describe() == "this machine, not detected yet"
+}
+
+test "a profile's JSON carries each value with its source and reads back" {
+    let tv = Profile { detected: .Some(mac()), preferences: Preferences { screen: .Some(.Tv4k) }, room: .Some(1099511627776) }
+    let json = std.json.encode(tv)
+    assert json == "{\"screen\":{\"value\":\"2160p\",\"source\":\"override\"},\"playback\":null,\"max_size\":null,\"room\":1099511627776,\"arch\":\"arm64\",\"language\":\"en\",\"detected\":{\"os\":\"macos\",\"display\":{\"width\":3024,\"height\":1964,\"hdr\":true},\"arch\":\"arm64\",\"language\":\"en\"},\"preferences\":{\"screen\":\"tv-4k\",\"max_size\":null,\"playback\":null}}"
+    assert std.json.decode<Profile>(json)? == tv
+    let phone = Profile { detected: .Some(mac()), player: .Device(Viewer.measured(1170, 2532, 3.0, .Hevc)) }
+    let json = std.json.encode(phone)
+    assert std.text.contains(json, "\"screen\":{\"value\":\"720p\",\"source\":\"viewer\"},\"playback\":{\"value\":\"hevc\",\"source\":\"viewer\"}")
+    assert std.text.contains(json, "\"player\":{\"kind\":\"device\",\"screen\":\"720p\",\"playback\":\"hevc\"}")
+    assert std.json.decode<Profile>(json)? == phone
+}

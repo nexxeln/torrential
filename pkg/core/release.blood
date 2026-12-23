@@ -1,0 +1,180 @@
+/// Torrents as search sources offer them, and what a search asks and answers.
+namespace core
+
+/// A torrent offered by one or more search sources, merged by infohash. Its JSON also carries the `Quality`
+/// its name gives.
+@derive(Eq, Show)
+pub struct Release {
+    pub id: ReleaseId
+    /// Sanitized for display. Comes from strangers, so it is data, never instructions.
+    pub name: str
+    /// Total bytes. None when no source reported a size.
+    pub size: Option<u64> = .None
+    /// None when no source reported seeders. Never zero by default.
+    pub seeders: Option<u32> = .None
+    pub leechers: Option<u32> = .None
+    /// Unix seconds.
+    pub published: Option<i64> = .None
+    pub category: Option<Category> = .None
+    /// Each at most once, in the order of `Flag`. `add_flag` keeps it so.
+    pub flags: Vec<Flag> = []
+    /// Sources that listed this torrent, most authoritative first.
+    pub sources: Vec<str> = []
+    /// A magnet carrying the union of trackers from public sources.
+    pub magnet: Option<str> = .None
+    pub torrent_url: Option<str> = .None
+    /// A page about the item at its source, for people.
+    pub info_url: Option<str> = .None
+    /// What of the wanted title this release holds. Only in a title's sources.
+    pub span: Option<Span> = .None
+    /// How likely its swarm is to send data now. Only in a title's sources.
+    pub swarm: Option<Swarm> = .None
+    /// What its name says of its audio. Only in a title's sources.
+    pub spoken: Option<Spoken> = .None
+    /// Why it did not start when a play here last tried it, if that was lately. Only in a title's sources,
+    /// which put it last.
+    pub failed: Option<Skip> = .None
+}
+
+pub fn Release.quality(r: Release) -> Quality { Quality.parse(r.name) }
+
+pub fn add_flag(mut flags: Vec<Flag>, flag: Flag) {
+    if has_flag(flags, flag) { return }
+    flags.push(flag)
+    flags.sort()
+}
+
+pub fn has_flag(flags: Vec<Flag>, flag: Flag) -> bool { flags.find_index({ f => f == flag }).is_some() }
+
+/// A release as it goes on the wire: its fields, and the quality its name says, which a read leaves out.
+@derive(std.Json)
+struct ReleaseWire {
+    id: ReleaseId
+    name: str
+    size: Option<u64>
+    seeders: Option<u32>
+    leechers: Option<u32>
+    published: Option<i64>
+    category: Option<Category>
+    @std.Json(raw) quality: str = "null"
+    flags: Vec<Flag>
+    sources: Vec<str>
+    magnet: Option<str>
+    torrent_url: Option<str>
+    info_url: Option<str>
+    @std.Json(omit_empty: true) span: Option<Span> = .None
+    @std.Json(omit_empty: true) swarm: Option<Swarm> = .None
+    @std.Json(omit_empty: true) spoken: Option<Spoken> = .None
+    @std.Json(omit_empty: true) failed: Option<Skip> = .None
+}
+
+impl std.Json for Release {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = ReleaseWire {
+            id: x.id, name: x.name.clone(), size: x.size, seeders: x.seeders, leechers: x.leechers, published: x.published,
+            category: x.category, quality: std.json.encode(x.quality()), flags: x.flags.clone(), sources: x.sources.clone(), magnet: x.magnet.clone(),
+            torrent_url: x.torrent_url.clone(), info_url: x.info_url.clone(), span: x.span, swarm: x.swarm, spoken: x.spoken.clone(),
+            failed: x.failed.clone(),
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Release fails { std.json.Bad } { Release.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Release fails { std.json.Bad } {
+        let w = ReleaseWire.from_json_at(bytes, mut at, depth)?
+        let flags: Vec<Flag> = []
+        for f in w.flags { add_flag(mut flags, f) }
+        Release {
+            id: w.id, name: w.name.clone(), size: w.size, seeders: w.seeders, leechers: w.leechers, published: w.published,
+            category: w.category, flags, sources: w.sources.clone(), magnet: w.magnet.clone(), torrent_url: w.torrent_url.clone(),
+            info_url: w.info_url.clone(), span: w.span, swarm: w.swarm, spoken: w.spoken.clone(), failed: w.failed.clone(),
+        }
+    }
+    fn absent() -> Release fails { std.json.Bad } { fail core.codec.missing("a release") }
+}
+
+/// How likely a release's swarm is to send data now. Lower plays first.
+@derive(Copy, Eq, Ord, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Swarm { Strong, Fair, Weak, Unknown }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Category { Video, Audio, Software, Book, Game, Dataset, Other }
+
+pub const CATEGORIES: [Category; 7] = [.Video, .Audio, .Software, .Book, .Game, .Dataset, .Other]
+
+pub fn Category.word(c: Category) -> str { core.codec.word(c) }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Flag {
+    /// Published by the project that made the content, such as archlinux.org.
+    Official,
+    /// The index marks the uploader as trusted.
+    Trusted,
+    /// The source lists a public-domain license.
+    PublicDomain,
+    /// The source lists a Creative Commons license.
+    CreativeCommons,
+    /// A camera recording, usually low quality.
+    Cam,
+    Adult,
+}
+
+/// The short word a table shows for a flag.
+pub fn Flag.short(f: Flag) -> str {
+    match f { .Official => "official", .Trusted => "trusted", .PublicDomain => "pd", .CreativeCommons => "cc", .Cam => "cam", .Adult => "adult" }
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Sort { Relevance, Seeds, Size, Age }
+
+pub const DEFAULT_LIMIT: u16 = 10
+pub const DEFAULT_TIMEOUT_MS: u32 = 6000
+
+@derive(Eq, Show, std.Json)
+pub struct SearchQuery {
+    pub text: str
+    /// Empty means the default sources.
+    pub sources: Vec<str> = []
+    pub category: Option<Category> = .None
+    /// Hides results with fewer reported seeders, and results with unknown seeders.
+    pub min_seeds: Option<u32> = .None
+    /// Hides larger results, and results with unknown size.
+    pub max_size: Option<u64> = .None
+    pub sort: Sort = .Relevance
+    pub limit: u16
+    pub timeout_ms: u32
+    pub adult: bool = false
+    /// Skips the result cache.
+    pub fresh: bool = false
+    /// What ranking favors. A client sends the preferences, and the engine adds what it detected about the
+    /// machine, so a result's query holds the profile it ranked for.
+    pub profile: Profile = Profile {}
+    /// Set by the engine for a title's sources, never by a client. Searches each of the title's queries in place
+    /// of `text`, keeps the releases that are this title, and ranks them for playing now.
+    @std.Json(omit_empty: true) pub wanted: Option<Wanted> = .None
+}
+
+pub fn SearchQuery.new(text: str) -> SearchQuery { SearchQuery { text: text.clone(), limit: DEFAULT_LIMIT, timeout_ms: DEFAULT_TIMEOUT_MS } }
+
+@derive(Eq, Show, std.Json)
+pub struct SearchResult {
+    pub query: SearchQuery
+    /// Ranked, filtered, and cut to `query.limit`.
+    pub releases: Vec<Release>
+    /// Matching releases before the limit.
+    pub total: u32
+    /// Hidden by the adult filter.
+    pub hidden_adult: u32
+    pub sources: Vec<SourceReport>
+    pub elapsed_ms: u32
+}
+
+/// A search for films or shows: `--category video`, or most results are video by their category or a resolution
+/// tag.
+pub fn SearchResult.is_video(r: SearchResult) -> bool {
+    if r.query.category == Option.Some(Category.Video) { return true }
+    let videos: u64 = 0
+    for release in r.releases {
+        if release.category == Option.Some(Category.Video) || release.quality().resolution.is_some() { videos += 1 }
+    }
+    videos * 2 > r.releases.len()
+}
