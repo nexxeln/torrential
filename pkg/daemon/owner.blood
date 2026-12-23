@@ -145,8 +145,8 @@ linear struct Records { store: Store, shelf: Shelf, deleter: Deleter }
 
 /// The deleter is opened first, for a plays folder other than the one used before changes what the plays are.
 fn open_records(db: Connections, config: OwnerConfig) -> Records needs { host.FolderCalls, Owning } fails { core.Error } {
-    let store = Store.on(db.open()?, db.db)
-    let shelf = match (try db.open()) { .Ok(conn) => Shelf.on(move conn, db.db), .Err(e) => { store.close(); fail e } }
+    let store = Store.on(db.open(), db.db)
+    let shelf = Shelf.on(db.open(), db.db)
     match (try Deleter.open(config.plays.root, config.trash, mut store)) {
         .Ok(d) => Records { store: move store, shelf: move shelf, deleter: move d },
         .Err(e) => { store.close(); shelf.close(); fail e },

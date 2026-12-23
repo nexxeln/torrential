@@ -134,6 +134,7 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     let made_up = env.fake_engine()
     let fresh = !(std.sys.Fs.exists(paths.database()) ?? false)
     let db = Db.connect(paths.database())?
+    db.empty_log()?
     let downloads = settings.downloads_dir(paths)
     if made_up && fresh {
         let store = Store.open(db)?
@@ -296,7 +297,7 @@ fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub, std.sync.C
 
 fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, conns: Connections, hub: std.sync.Shared<Hub>, torrents: |Hub, std.sync.Channel<()>| -> () from {}) -> u8
     needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
-    let devices = daemon.devices.Devices.on(conns.open()?, conns.db, plan.settings.exposure)?
+    let devices = daemon.devices.Devices.on(conns.open(), conns.db, plan.settings.exposure)?
     errdefer devices.close()
     let bound: Result<daemon.http.Listener, std.sys.IoError> = try daemon.http.bind(plan.ports, devices.reach().0)
     let listener: daemon.http.Listener = match move bound { .Ok(l) => l, .Err(e) => fail core.Error.internal("cannot listen for players and the web app: ${daemon.files.why(e)}") }
@@ -307,7 +308,7 @@ fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, conns: Connections, hub
         .Ok(_) => {},
         .Err(e) => fail core.Error.new(.StateCorrupt, "cannot write $token: ${daemon.files.why(e)}"),
     }
-    let titles = daemon.titles.Titles.new(Shelf.on(conns.open()?, conns.db), timing_of(plan.env))
+    let titles = daemon.titles.Titles.new(Shelf.on(conns.open(), conns.db), timing_of(plan.env))
     errdefer titles.close()
     let casts = daemon.cast.Casts.new(plan.find, port)?
     let installs = daemon.ffmpeg.fetch.Fetch.from_env(plan.env, plan.settings.fetch_ffmpeg)

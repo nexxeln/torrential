@@ -297,16 +297,16 @@ test "the library keeps each saved title card until it is unsaved" { provide { s
 fn lent_store(conns: Connections) -> Store needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let lent = conns.share()
     defer lent.close()
-    Store.on(lent.open()?, lent.db)
+    Store.on(lent.open(), lent.db)
 }
 
-/// Two parts of an engine on one connection, as on Windows.
+/// Two parts of an engine on one connection.
 fn on_one_connection(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let conns = Connections.shared(Db.connect(path)?)?
+    let conns = Connections.new(Db.connect(path)?)?
     defer conns.close()
     let store = lent_store(conns)?
     defer store.close()
-    let shelf = Shelf.on(conns.open()?, conns.db)
+    let shelf = Shelf.on(conns.open(), conns.db)
     defer shelf.close()
     let three: Vec<u8> = [1, 2, 3]
     store.cache_metainfo(id_of(1), three, 10)?

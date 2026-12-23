@@ -25,7 +25,7 @@ fn real_or_null(x: Option<f64>) -> bsqlite.OwnedVal { match x { .Some(x) => .Rea
 pub fn Shelf.watch(mut s: Shelf, w: core.Watched) needs { std.sys.Fs } fails { core.Error } {
     let video = w.video.text()
     let done: Result<(), bsqlite.Error> = try {
-        s.conn.transaction_immediate<()>({ mut tx =>
+        s.conn.transaction<()>({ mut tx =>
             let release: bsqlite.OwnedVal = .Null
             if w.release is .Some(id) { release = text(id.text()) } else {
                 let before = tx.query_params("SELECT release FROM watched WHERE video = ?1", [text(video)])?

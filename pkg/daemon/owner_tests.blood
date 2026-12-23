@@ -42,27 +42,25 @@ fn rig_config(root: str, s: Setting) -> OwnerConfig {
 
 fn own(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, root: str, setting: Setting) -> Option<Ended> needs { host.FolderCalls, Owning } {
     let ready = hub.share()
-    let ended: Option<Ended> = match (try owner_at(move hub, asks, answers, root, setting)) {
-        .Ok(o) => {
-            let ended = o.run()
-            o.close()
-            .Some(ended)
-        },
-        .Err(e) => { daemon.log.say("the owner did not start: ${e.line()}"); .None },
-    }
+    let ended: Result<Ended, core.Error> = try owned(move hub, asks, answers, root, setting)
+    if ended is .Err(e) { daemon.log.say("the owner did not start: ${e.line()}") }
     ready.with { h => h.owner_over() }
     std.sync.Shared.release_with(move ready, { move h => h.close() })
-    ended
+    match ended { .Ok(e) => .Some(e), .Err(_) => .None }
 }
 
-fn owner_at(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, root: str, setting: Setting) -> Owner needs { host.FolderCalls, Owning } fails { core.Error } {
+/// Runs an owner until it ends. It uses the connection until then.
+fn owned(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, root: str, setting: Setting) -> Ended needs { host.FolderCalls, Owning } fails { core.Error } {
     let opened: Result<Connections, core.Error> = try { Connections.new(Db.connect("$root/state.db")?)? }
     let conns = match move opened {
         .Ok(conns) => move conns,
         .Err(e) => { asks.close(); std.sync.Shared.release_with(move hub, { move h => h.close() }); fail e },
     }
     defer conns.close()
-    Owner.new(move hub, conns, Reach.new(asks, answers, ["$root/plays"]), rig_config(root, setting))?
+    let o = Owner.new(move hub, conns, Reach.new(asks, answers, ["$root/plays"]), rig_config(root, setting))?
+    let ended = o.run()
+    o.close()
+    ended
 }
 
 /// Runs `body` against an engine whose home is `root`. The engine crashes when `body` ends, so what it had not saved is lost.

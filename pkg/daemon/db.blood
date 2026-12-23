@@ -17,7 +17,7 @@ fn migrations() -> Vec<str> {
 }
 
 /// The engine's database file, checked and migrated to this version's schema. The store, the shelf and the
-/// devices each open their own connection to it, so none can reach it unmigrated.
+/// devices reach it only through this, so none can reach it unmigrated.
 pub struct Db { pub path: str }
 
 /// Opens the database at `path`, making it if it is not there, checks one that was, and migrates it. Before
@@ -26,7 +26,7 @@ pub fn Db.connect(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { c
 
 fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let existed = std.sys.Fs.exists(path) ?? false
-    let conn = match (try unlocked(path)) { .Ok(conn) => move conn, .Err(e) => fail corrupt(path, bsqlite.error_text(e)) }
+    let conn = match (try unlocked(path, false)) { .Ok(conn) => move conn, .Err(e) => fail if e is .Busy { sql_error(path, e) } else { corrupt(path, bsqlite.error_text(e)) } }
     defer bsqlite.Database.close(move conn)
     let mode = first_text(path, mut conn, "PRAGMA journal_mode = WAL")?
     if core.text.ascii_lower(mode) != "wal" {
@@ -44,11 +44,12 @@ fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs, std.sys.Cl
 /// How long a new connection waits for another that is writing, until `configure` says otherwise.
 const OPEN_WAIT: u64 = 5 * SECOND
 
-/// A new connection. bsqlite reads the database as it opens it, and fails at once while another connection writes to it.
-fn unlocked(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+/// A new connection. bsqlite reads the database as it opens it, and fails at once while another connection writes to it. It walks
+/// every page too, and keeps counts of them, unless the file is `checked` already.
+fn unlocked(path: str, checked: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let deadline = std.sys.Clock.now() + OPEN_WAIT
     loop {
-        match move (try bsqlite.Database.open_rw(path)) {
+        match move (if checked { try bsqlite.Database.open_rw_trusted(path) } else { try bsqlite.Database.open_rw(path) }) {
             .Ok(conn) => {
                 conn.set_busy_timeout(std.time.nanos(OPEN_WAIT))
                 return move conn
@@ -61,10 +62,18 @@ fn unlocked(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } f
 
 /// A new connection, set up like every other.
 pub fn Db.open(db: Db) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let conn = match (try unlocked(db.path)) { .Ok(conn) => move conn, .Err(e) => fail db.fault(e) }
+    let conn = match (try unlocked(db.path, true)) { .Ok(conn) => move conn, .Err(e) => fail db.fault(e) }
     errdefer bsqlite.Database.close(move conn)
     configure(db.path, mut conn)?
     move conn
+}
+
+/// Empties the write-ahead log the last engine left. SQLite does so when the last connection closes, and bsqlite does not: each
+/// connection that opens beside a log holds a buffer for it.
+pub fn Db.empty_log(db: Db) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let conn = db.open()?
+    let _ = try first_value(mut conn, "PRAGMA wal_checkpoint(TRUNCATE)")
+    bsqlite.Database.close(move conn)
 }
 
 /// A connection to the engine's database. More than one part of the engine may hold it, and one uses it at a time: whoever does
@@ -114,21 +123,10 @@ pub fn Conn.execute(c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs 
     conn.exec_params(sql, params)?
 }
 
-/// Runs `body` in a transaction, which is undone when `body` or the commit fails.
+/// Runs `body` in a transaction, which is undone when `body` or the commit fails. It holds the database for writing from the start:
+/// bsqlite waits for another connection there, but a transaction that begins by reading fails at once when it comes to write.
 @inline
 pub fn Conn.transaction<T>(c: Conn, body: |mut bsqlite.Database| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { bsqlite.Error, E } {
-    let conn = c.take()?
-    defer c.give(move conn)
-    let _ = conn.exec("BEGIN")?
-    defer undo(mut conn)
-    let value = body(mut conn)?
-    let _ = conn.exec("COMMIT")?
-    value
-}
-
-/// The same, holding the database for writing from the start.
-@inline
-pub fn Conn.transaction_immediate<T>(c: Conn, body: |mut bsqlite.Database| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { bsqlite.Error, E } {
     let conn = c.take()?
     defer c.give(move conn)
     let _ = conn.exec("BEGIN IMMEDIATE")?
@@ -140,37 +138,29 @@ pub fn Conn.transaction_immediate<T>(c: Conn, body: |mut bsqlite.Database| -> T 
 
 fn undo(mut conn: bsqlite.Database) needs { std.sys.Fs } { if conn.is_in_transaction() { let _ = try conn.exec("ROLLBACK") } }
 
-/// Where the parts of one engine get their connections.
-pub linear struct Connections { pub db: Db, priv one: Option<Conn> }
+/// Where the parts of one engine get their connection to its database. They share one and take turns. With one each, Blood's SQLite
+/// empties the write-ahead log only where no other part reads at that moment, so a busy engine's log grew until no write fitted in
+/// it. On Windows it also keeps the whole file for a connection that has written until that connection closes.
+pub linear struct Connections { pub db: Db, priv one: Conn }
 
-/// Each part gets a connection of its own. On Windows they share one: there Blood's SQLite keeps the whole file for a connection
-/// that has written until that connection closes.
-pub fn Connections.new(db: Db) -> Connections needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
-    if std.os.target() is .Windows { Connections.shared(db)? } else { Connections { db: db.clone(), one: .None } }
-}
+pub fn Connections.new(db: Db) -> Connections needs { std.sys.Clock, std.sys.Fs } fails { core.Error } { Connections { db: db.clone(), one: Conn.own(db.open()?) } }
 
-fn Connections.shared(db: Db) -> Connections needs { std.sys.Clock, std.sys.Fs } fails { core.Error } { Connections { db: db.clone(), one: .Some(Conn.own(db.open()?)) } }
+pub fn Connections.open(c: Connections) -> Conn { c.one.share() }
 
-pub fn Connections.open(c: Connections) -> Conn needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
-    match c.one { .Some(one) => one.share(), .None => Conn.own(c.db.open()?) }
-}
-
-/// The same connections, for a part of the engine that runs in a task of its own. It closes them before the engine closes its own.
-pub fn Connections.share(c: Connections) -> Connections {
-    let one: Option<Conn> = match c.one { .Some(one) => .Some(one.share()), .None => .None }
-    Connections { db: c.db.clone(), one: move one }
-}
+/// The same connection, for a part of the engine that runs in a task of its own. It closes its share before the engine closes its own.
+pub fn Connections.share(c: Connections) -> Connections { Connections { db: c.db.clone(), one: c.one.share() } }
 
 pub fn Connections.close(move c: Connections) needs { std.sys.Fs } {
     let Connections { one, .. } = move c
-    match move one { .Some(conn) => conn.close(), .None => {} }
+    one.close()
 }
 
 pub fn Db.fault(db: Db, e: bsqlite.Error) -> core.Error { sql_error(db.path, e) }
 
+/// Sets up a connection as 0.8.1 does. SQLite caches 2 MB by default, and bsqlite more.
 fn configure(path: str, mut conn: bsqlite.Database) needs { std.sys.Fs } fails { core.Error } {
     conn.set_busy_timeout(std.time.seconds(1))
-    match (try conn.exec("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")) { .Ok(_) => {}, .Err(e) => fail sql_error(path, e) }
+    match (try conn.exec("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -2000;")) { .Ok(_) => {}, .Err(e) => fail sql_error(path, e) }
 }
 
 fn migrate(path: str, mut conn: bsqlite.Database, steps: Vec<str>) needs { std.sys.Fs } fails { core.Error } {
@@ -180,7 +170,7 @@ fn migrate(path: str, mut conn: bsqlite.Database, steps: Vec<str>) needs { std.s
     if version > steps.len() { fail newer(path, version, steps.len()) }
     if version == steps.len() { return }
     if version > 0 { back_up(path, mut conn, backup_path(path, version))? }
-    let batch = "BEGIN;\n"
+    let batch = "BEGIN IMMEDIATE;\n"
     for i in version..steps.len() { batch = "$batch${steps[i]}\n" }
     match (try conn.exec("${batch}PRAGMA user_version = ${steps.len()};\nCOMMIT;")) {
         .Ok(_) => {}
