@@ -10,6 +10,8 @@ struct Desk {
     seen: u64 = 0
     entered: bool = false
     left: bool = false
+    /// Whether the cursor was shown again, after that.
+    cursor: bool = false
     /// Waits that brought nothing. A test that never ends has thousands.
     idle: u64 = 0
     asked: Vec<str> = []
@@ -51,6 +53,7 @@ layer Terminal.Desk(desk: std.sync.Shared<std.sync.Mutex<Desk>>): tui.term.Termi
         std.sync.Shared.with_mutex(desk, { mut d => d.written = "${d.written}$text" })
     }
     fn leave(tty: tui.term.Tty) fails { std.os.Errno } { std.sync.Shared.with_mutex(desk, { mut d => d.left = true }) }
+    fn show_cursor(tty: tui.term.Tty) fails { std.os.Errno } { std.sync.Shared.with_mutex(desk, { mut d => d.cursor = d.left }) }
     fn copy(text: str) -> bool { false }
 }
 
@@ -89,7 +92,7 @@ layer Backend.Desk(desk: std.sync.Shared<std.sync.Mutex<Desk>>, newer: Option<st
 
 layer Ending.Desk(desk: std.sync.Shared<std.sync.Mutex<Desk>>): Ending {
     fn ended(how: Result<Exit, str>) {
-        std.sync.Shared.with_mutex(desk, { mut d => d.ended = "${if d.left { "restored" } else { "raw" }} ${match how { .Ok(exit) => "$exit", .Err(e) => e }}" })
+        std.sync.Shared.with_mutex(desk, { mut d => d.ended = "${if d.left && d.cursor { "restored" } else { "raw" }} ${match how { .Ok(exit) => "$exit", .Err(e) => e }}" })
     }
 }
 

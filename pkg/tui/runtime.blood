@@ -58,7 +58,9 @@ pub fn run(colors: ColorMode, home: Option<str>)
             .Ok(ui.state)
         } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
         if (try tui.term.Terminal.leave(tty)) is .Err(e) { std.sys.Stdio.eprintln("Failed to restore terminal: ${why(e)}") }
-        Ending.ended(match ended { .Ok(state) => .Ok(goodbye(state)), .Err(e) => .Err(why(e)) })
+        let how: Result<Exit, str> = match ended { .Ok(state) => .Ok(goodbye(state)), .Err(e) => .Err(why(e)) }
+        let _ = try tui.term.Terminal.show_cursor(tty)
+        Ending.ended(how)
         std.tasks.scope_token().cancel()
         for thread in move threads { thread.join_ok() }
     }

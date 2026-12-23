@@ -36,7 +36,10 @@ pub service Terminal {
     /// What was typed, as much as `into` holds. 0 when nothing more will come.
     fn read(tty: Tty, mut into: [u8]) -> u64;
     fn write(tty: Tty, bytes: [u8]) fails { std.os.Errno };
+    /// Puts the terminal back as it was, but for the cursor, which stays hidden.
     fn leave(tty: Tty) fails { std.os.Errno };
+    /// Shows the cursor again, once what the UI says at its end is written.
+    fn show_cursor(tty: Tty) fails { std.os.Errno };
     /// Gives `text` to the desktop's own clipboard program. False where there is none.
     fn copy(text: str) -> bool;
 }
@@ -71,6 +74,8 @@ pub layer Terminal.Live: Terminal needs { std.os.Libc, std.sys.Clock, std.sys.Pr
     fn read(tty: Tty, mut into: [u8]) -> u64 { if std.os.target() is .Windows { read_console(mut into) } else { provide { Bridge } { read_live(tty, mut into) } } }
     fn write(tty: Tty, bytes: [u8]) fails { std.os.Errno } { if std.os.target() is .Windows { write_console(bytes)? } else { provide { Bridge } { write_live(tty, bytes)? } } }
     fn leave(tty: Tty) fails { std.os.Errno } { if std.os.target() is .Windows { leave_console(tty)? } else { provide { Bridge } { leave_live(tty)? } } }
+    // `leave_console` has done it, while the console still reads escapes.
+    fn show_cursor(tty: Tty) fails { std.os.Errno } { if !(std.os.target() is .Windows) { provide { Bridge } { write_live(tty, tui.draw.SHOW_CURSOR)? } } }
     fn copy(text: str) -> bool { std.os.macos() && pbcopy(text) }
 }
 
@@ -95,6 +100,8 @@ fn is_terminal(fd: i32) -> bool needs { std.os.Libc } {
 
 /// What puts the screen back: out of the alternate screen, with the cursor on.
 const BACK: str = "\x1b[?1049l\x1b[?25h"
+/// The one step of putting the screen back that a later one replaces, which `std` calls its inline property.
+const REPLACED: i32 = 4
 
 fn enter_live() -> Tty needs { std.os.Libc, std.os.TermExitBridge } fails { std.os.Errno } {
     let input: i32 = if is_terminal(0) { 0 } else { std.os.Libc.open("/dev/tty", std.os.O_RDWR | std.os.O_CLOEXEC, 0)? }
@@ -103,7 +110,7 @@ fn enter_live() -> Tty needs { std.os.Libc, std.os.TermExitBridge } fails { std.
     let (bell, refused) = std.os.term_wake_open()
     let tty = Tty { input, held, bell: bell.to_u64() }
     let on = tui.draw.ENTER
-    let failed = if refused != 0 { refused } else if held == 1 { std.os.term_exit_step_for(held, 1, on, BACK) } else { 0 }
+    let failed = if refused != 0 { refused } else if held == 1 { std.os.term_exit_set_prop_for(held, REPLACED, 1, on, BACK) } else { 0 }
     if failed != 0 { let _ = std.os.term_abort() }
     checked(failed)?
     if held != 1 { write_live(tty, on)? }
@@ -141,8 +148,10 @@ fn leave_live(tty: Tty) needs { std.os.Libc, std.os.TermExitBridge } fails { std
     let _ = std.os.term_wake_close()
     // Without a terminal named, what was typed ahead stays for the shell.
     let _ = std.os.term_leave(-1)
+    // Should this fail, the cursor shows a moment early.
+    if tty.held == 1 { let _ = std.os.term_exit_set_prop_for(1, REPLACED, 1, "", tui.draw.LEAVE) }
     checked(std.os.term_exit_finish_for(tty.held, 1))?
-    if tty.held != 1 { write_live(tty, BACK)? }
+    if tty.held != 1 { write_live(tty, tui.draw.LEAVE)? }
 }
 
 fn pbcopy(text: str) -> bool needs { std.sys.Process } {
