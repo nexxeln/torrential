@@ -95,6 +95,25 @@ pub struct Checked {
     pub refused: Option<str> = .None
 }
 
+const CHECKED_FIELDS: [str; 5] = ["latest=", "checked_at=", "failed_at=", "install_failed_at=", "refused="]
+
+impl daemon.record.Record for Checked {
+    fn read(mut r: search.json.Reader) -> Checked fails { search.Unread } {
+        let c = Checked {}
+        r.object("Checked")?
+        loop {
+            match r.field("Checked", CHECKED_FIELDS)? {
+                .Some(0) => c.latest = r.maybe_text()?,
+                .Some(1) => c.checked_at = r.maybe_i64()?,
+                .Some(2) => c.failed_at = r.maybe_i64()?,
+                .Some(3) => c.install_failed_at = r.maybe_i64()?,
+                .Some(_) => c.refused = r.maybe_text()?,
+                .None => return c,
+            }
+        }
+    }
+}
+
 pub fn Checked.read(paths: daemon.Paths) -> Checked needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     read_json<Checked>(daemon.files.join(paths.state, CHECKED)) ?? Checked {}
 }
@@ -124,6 +143,22 @@ pub fn due(last: Option<i64>, now: i64) -> bool { match last { .Some(at) => now 
 @derive(Eq, Show, std.Json)
 pub struct Updated { pub from: str, pub to: str }
 
+const UPDATED_FIELDS: [str; 2] = ["from", "to"]
+
+impl daemon.record.Record for Updated {
+    fn read(mut r: search.json.Reader) -> Updated fails { search.Unread } {
+        let u = Updated { from: "", to: "" }
+        r.object("Updated")?
+        loop {
+            match r.field("Updated", UPDATED_FIELDS)? {
+                .Some(0) => u.from = r.text()?,
+                .Some(_) => u.to = r.text()?,
+                .None => return u,
+            }
+        }
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub enum Audience { Person, Agent }
 
@@ -142,7 +177,7 @@ pub fn Audience.notice_file(a: Audience, paths: daemon.Paths) -> str {
 
 /// The record at `path`, or None when there is none. One that cannot be read is logged and read as none, so the next
 /// write replaces it.
-pub fn read_json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn read_json<T: daemon.record.Record>(path: str) -> Option<T> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let bytes = match (try std.sys.Fs.read(path)) {
         .Ok(bytes) => bytes,
         .Err(e) => {
@@ -150,10 +185,10 @@ pub fn read_json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Clock, std
             return .None
         }
     }
-    match (try std.json.decode_bytes<T>(bytes)) {
+    match (try daemon.record.of<T>(bytes)) {
         .Ok(value) => .Some(value),
         .Err(e) => {
-            daemon.log.say("cannot read $path: $e")
+            daemon.log.say("cannot read $path: ${e.why}")
             .None
         }
     }

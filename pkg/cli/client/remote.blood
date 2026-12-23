@@ -23,10 +23,45 @@ pub struct Remote {
     pub device: str
 }
 
+const REMOTES_FIELDS: [str; 2] = ["using?", "paired"]
+const REMOTE_FIELDS: [str; 3] = ["address", "token", "device"]
+
+impl daemon.record.Record for Remotes {
+    fn read(mut r: search.json.Reader) -> Remotes fails { search.Unread } {
+        let all = Remotes { paired: [] }
+        r.object("Remotes")?
+        loop {
+            match r.field("Remotes", REMOTES_FIELDS)? {
+                .Some(0) => all.using = if r.null()? { .None } else { .Some(daemon.wire.Address.read(mut r)?) },
+                .Some(_) => {
+                    r.list()?
+                    while r.more()? { all.paired.push(Remote.read(mut r)?) }
+                }
+                .None => return all,
+            }
+        }
+    }
+}
+
+impl daemon.record.Record for Remote {
+    fn read(mut r: search.json.Reader) -> Remote fails { search.Unread } {
+        let one = Remote { address: daemon.wire.Address.local(0), token: "", device: "" }
+        r.object("Remote")?
+        loop {
+            match r.field("Remote", REMOTE_FIELDS)? {
+                .Some(0) => one.address = daemon.wire.Address.read(mut r)?,
+                .Some(1) => one.token = r.text()?,
+                .Some(_) => one.device = r.text()?,
+                .None => return one,
+            }
+        }
+    }
+}
+
 fn Remotes.read(paths: daemon.Paths) -> Remotes needs { std.sys.Fs } fails { core.Error } {
     let file = paths.remotes()
     let why = match (try std.sys.Fs.read(file)) {
-        .Ok(bytes) => match (try std.json.decode_bytes<Remotes>(bytes)) { .Ok(remotes) => return remotes, .Err(bad) => "$bad" },
+        .Ok(bytes) => match (try daemon.record.of<Remotes>(bytes)) { .Ok(remotes) => return remotes, .Err(e) => e.why },
         .Err(e) => if e.kind is .NotFound { return Remotes { paired: [] } } else { daemon.files.why(e) },
     }
     fail core.Error.new(.StateCorrupt, "cannot read $file: $why").hinted("run torrential connect --local, or connect to the engine again")

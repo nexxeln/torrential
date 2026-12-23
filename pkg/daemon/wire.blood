@@ -62,7 +62,23 @@ pub fn Access.read(path: str) -> Option<Access> needs { std.sys.Fs } fails { Fai
         .Ok(bytes) => bytes,
         .Err(e) => if e.kind is .NotFound { return .None } else { fail Failed.Other { why: daemon.files.why(e) } },
     }
-    match (try std.json.decode_bytes<Access>(bytes)) { .Ok(access) => .Some(access), .Err(e) => fail Failed.Unreadable { why: "$e" } }
+    match (try daemon.record.of<Access>(bytes)) { .Ok(access) => .Some(access), .Err(e) => fail Failed.Unreadable { why: e.why } }
+}
+
+const ACCESS_FIELDS: [str; 2] = ["port", "token"]
+
+impl daemon.record.Record for Access {
+    fn read(mut r: search.json.Reader) -> Access fails { search.Unread } {
+        let a = Access { port: 0, token: "" }
+        r.object("Access")?
+        loop {
+            match r.field("Access", ACCESS_FIELDS)? {
+                .Some(0) => a.port = r.u16()?,
+                .Some(_) => a.token = r.text()?,
+                .None => return a,
+            }
+        }
+    }
 }
 
 /// Writes this to `path`, so that only this user can read it.
@@ -198,6 +214,13 @@ impl std.Json for Address {
         try { Address.parse(text)?.0 } catch { NotAddress { why } => fail core.codec.bad(start, why, .Str) }
     }
     fn absent() -> Address fails { std.json.Bad } { fail core.codec.missing("an engine's address") }
+}
+
+impl daemon.record.Record for Address {
+    fn read(mut r: search.json.Reader) -> Address fails { search.Unread } {
+        let text = r.text()?
+        try { Address.parse(text)?.0 } catch { NotAddress { why } => fail r.about(why) }
+    }
 }
 
 /// Who sends a request: the torrential release, and the protocol it speaks.

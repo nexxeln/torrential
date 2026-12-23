@@ -49,7 +49,7 @@ fn Reader.ahead(r: Reader, why: str) -> search.Unread { r.place(why, std.num.min
 
 /// Something wrong with a value that reads as JSON. `serde_json` says where only once it has tried to close
 /// what the value is in.
-fn Reader.about(mut r: Reader, why: str) -> search.Unread {
+pub fn Reader.about(mut r: Reader, why: str) -> search.Unread {
     if !r.open.is_empty() {
         let list = r.open[r.open.len() - 1].list
         let next = r.look() ?? 0

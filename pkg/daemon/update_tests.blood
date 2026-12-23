@@ -63,3 +63,28 @@ test "a check is kept, and one that cannot be read is none" {
         assert Checked.read(paths) == Checked {}
     }
 }
+
+test "a damaged check is described in the words of 0.8.1" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("damaged")?
+        defer dir.close()?
+        let paths = daemon.Paths.resolve(daemon.Env.of([("HOME", dir.path()), ("TORRENTIAL_HOME", dir.path())]), 501, .None)?
+        daemon.files.make_folders(paths.state, 0o700)?
+        let cases: Vec<(str, str)> = [
+            ("", "EOF while parsing a value at line 1 column 0"),
+            ("{broken", "key must be a string at line 1 column 2"),
+            ("null", "invalid type: null, expected struct Checked at line 1 column 4"),
+            ("{\"latest\":5}", "invalid type: integer `5`, expected a string at line 1 column 11"),
+            ("{\"checked_at\":1.5}", "invalid type: floating point `1.5`, expected i64 at line 1 column 17"),
+            ("{\"latest\":null,\"latest\":null}", "duplicate field `latest` at line 1 column 23"),
+            ("{} x", "trailing characters at line 1 column 4"),
+        ]
+        for i in 0..cases.len() {
+            std.sys.Fs.write("${paths.state}/update.json", std.bytes.of_str(cases[i].0))?
+            assert Checked.read(paths) == Checked {}
+            assert std.sys.Stdio.Capture.stderr_text()?.ends_with(" cannot read ${paths.state}/update.json: ${cases[i].1}\n")
+        }
+        std.sys.Fs.write("${paths.state}/update.json", std.bytes.of_str("[\"0.1.1\",7]"))?
+        assert Checked.read(paths) == Checked { latest: .Some("0.1.1"), checked_at: .Some(7) }
+    }
+}

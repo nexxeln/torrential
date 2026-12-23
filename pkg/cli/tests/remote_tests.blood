@@ -117,3 +117,29 @@ test "pull copies a finished download from the engine on another machine, and ag
         assert at(laptop.json("pull 4c1e9a --dir $into")?, "files.0.resumed_at") == "50176"
     }
 }
+
+test "a damaged state file is described in the words of 0.8.1" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !asked_for() { return }
+        let home = Home.fake("")?
+        defer (move home).close()
+        home.set("CLAUDECODE", "1")
+        home.write_config("updates: notify\n")?
+        let run = home.say("status")?
+        assert run.code == 0
+        put("${home.state()}/update.json", "{broken")?
+        assert home.say("status")?.err.ends_with(" cannot read ${home.state()}/update.json: key must be a string at line 1 column 2\n")
+        std.sys.Fs.remove("${home.state()}/update.json")?
+        for (file, text, why) in [
+            ("engine-token", "{\"port\":70000,\"token\":\"a\"}", "invalid value: integer `70000`, expected u16 at line 1 column 13"),
+            ("remotes.json", "{\"using\":null}", "missing field `paired` at line 1 column 14"),
+            ("remotes.json", "{\"using\":\"ftp://x\",\"paired\":[]}", "ftp://x is not an address: torrential speaks http and https, not ftp at line 1 column 18"),
+        ] {
+            let path = "${home.state()}/$file"
+            let kept = text_at(path)
+            put(path, text)?
+            assert lines(home.say("engine status")?.err)[0] == "error[state_corrupt]: cannot read $path: $why"
+            if kept == "" { std.sys.Fs.remove(path)? } else { put(path, kept)? }
+        }
+    }
+}
