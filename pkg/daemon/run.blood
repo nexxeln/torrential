@@ -150,6 +150,8 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
         let seeded: Result<(), core.Error> = try daemon.fake.seed(mut store, downloads, daemon.log.now())
         store.close()
         seeded?
+        // What was read is from before there were any.
+        read = .None
     }
     let written: Option<Vec<u8>> = try std.sys.Fs.read(paths.http_port())
     let last: Option<u16> = match written { .Some(bytes) => port_of(std.text.from_utf8_lossy(bytes)), .None => .None }
