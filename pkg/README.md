@@ -9,10 +9,11 @@ curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
 sudo apt-get install -y clang-20 lld-20 llvm-20
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=clang-20
 git submodule update --init vendor/btorrent
+blood pkg fetch
 pkg/check.sh && blood test core
 ```
 
-`vendor/btorrent` is the torrent engine, a library of its own and private for now. `pkg/check.sh` checks every package here. A bare `blood check` also checks btorrent's own tests, and refuses some that only its workspace can check.
+`vendor/btorrent` is the torrent engine, a library of its own. `pkg/check.sh` checks every package here. A bare `blood check` also checks btorrent's own tests, and refuses some that only its workspace can check.
 
 `workspace.blood` pins the version of Blood. `ld.lld` and `wasm-ld` on the path must be version 20.
 

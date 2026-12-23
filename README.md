@@ -28,13 +28,22 @@ The engine starts at login and keeps running, so your phone and TV can always re
 <details>
 <summary>Build from source</summary>
 
-You need Rust, and Nix with flakes turned on.
+torrential is written in [Blood](https://github.com/anomalyco/blood). These commands build it on Ubuntu 24.04 with an Intel Haswell, AMD Zen or newer processor. The last one puts it at `~/.local/bin/torrential`:
 
 ```sh
-git clone --recursive https://github.com/nexxeln/torrential
+sudo apt-get install -y git curl clang-20 lld-20 llvm-20
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh | sh -s -- --version 0.0.19
+export PATH="$HOME/.blood/bin:/usr/lib/llvm-20/bin:$PATH" BLOOD_CC=clang-20
+
+git clone https://github.com/nexxeln/torrential
 cd torrential
-nix develop -c cargo install --path crates/torrential
+git submodule update --init vendor/btorrent
+blood pkg fetch
+pkg/wasm/build.sh target/web && pkg/assets/embed.sh target/web
+mkdir -p ~/.local/bin && blood build cli.main --release -o ~/.local/bin/torrential
 ```
+
+With Nix, run `nix develop` in the cloned folder in place of the `apt-get` and `export` lines. There is no Nix package yet. [pkg/README.md](pkg/README.md) says how to make a release build and run the tests.
 
 </details>
 
