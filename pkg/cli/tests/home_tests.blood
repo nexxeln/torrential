@@ -19,12 +19,14 @@ struct Home { program: str, built: str, dir: str, vars: Map<str, str>, temp: std
 @derive(Eq, Show)
 struct Run { code: u8, out: str, err: str }
 
-/// A home of its own on a loopback network.
+/// A home of its own on a loopback network. Its engine takes a port of its own: on the usual one, a client whose engine
+/// ended keeps offering its old token to the engine of another test that took the port since, which then turns everyone on
+/// this machine away for a minute.
 fn Home.new() -> Home needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix("home")?
     let dir = temp.path()
     let vars: Map<str, str> = Map.new()
-    for p in [("HOME", dir.clone()), ("TORRENTIAL_HOME", "$dir/th"), (daemon.hooks.NETWORK, "loopback"), (daemon.hooks.MACHINE, MAC.clone())] { let _ = vars.insert(p.0.clone(), p.1.clone()) }
+    for p in [("HOME", dir.clone()), ("TORRENTIAL_HOME", "$dir/th"), (daemon.hooks.NETWORK, "loopback"), (daemon.hooks.HTTP_PORT, "0"), (daemon.hooks.MACHINE, MAC.clone())] { let _ = vars.insert(p.0.clone(), p.1.clone()) }
     for name in ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"] { if std.sys.Env.var(name) is .Some(v) { let _ = vars.insert(name.clone(), v) } }
     let built = std.sys.Env.var(PROGRAM) ?? ""
     Home { program: built.clone(), built, dir, vars, temp }
