@@ -29,6 +29,7 @@ test "text truncates with an ellipsis" {
 
 test "text quotes what a person typed as Rust does" {
     assert core.text.quoted("a\"b\\c\n\t\u{1b}é\u{202e}") == "\"a\\\"b\\\\c\\n\\t\\u{1b}é\\u{202e}\""
+    assert core.text.quoted("\u{7f}\u{80}\u{85}\u{a0}¡\u{ad}®") == "\"\\u{7f}\\u{80}\\u{85}\\u{a0}¡\\u{ad}®\""
 }
 
 test "text lowers a sigma at the end of a word as Rust does" {
