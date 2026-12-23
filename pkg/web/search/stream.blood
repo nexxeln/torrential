@@ -76,9 +76,6 @@ pub fn App.stream_drop(mut a: App, owner: Owner) needs { Page } {
     a.stream_set(owner, "")
 }
 
-@derive(core.Wire)
-struct SearchAsk { q: str, @core.Wire(omit_empty: true) category: Option<core.Category>, limit: u32 }
-
 fn App.stream_open(mut a: App, owner: Owner, key: str) needs { Page } {
     let i = owner.at()
     if a.streams[i].key != key { return }
@@ -86,22 +83,24 @@ fn App.stream_open(mut a: App, owner: Owner, key: str) needs { Page } {
     match owner {
         .Torrents => {
             ask.path = "/api/search"
-            ask.body = core.json.encode(SearchAsk {
-                q: key[1..key.len()].clone(), category: if key.starts_with("v") { .Some(.Video) } else { .None }, limit: web.api.SEARCH_LIMIT,
-            })
+            let w = web.wire.Writer.new()
+            w.text("q", key[1..key.len()])
+            if key.starts_with("v") { w.text("category", "video") }
+            w.count("limit", web.api.SEARCH_LIMIT)
+            ask.body = w.done()
         }
         .Cast => {
             let (video, tv) = core.text.split_once(key, " ") ?? (key.clone(), "")
-            ask.path = "/api/title/sources?video=${web.text.form(video)}&tv=${web.text.form(tv)}"
+            ask.path = web.text.glue(["/api/title/sources?video=", web.text.form(video), "&tv=", web.text.form(tv)])
         }
         .Title | .Player => {
             let v = a.viewer()
-            let screen = "width=${v.width}&height=${v.height}&scale=${web.text.number(v.scale)}&playback=${v.playback.word()}"
+            let screen = web.text.glue(["width=", web.text.whole(v.width.to_u64()), "&height=", web.text.whole(v.height.to_u64()), "&scale=", web.text.number(v.scale), "&playback=", playback_word(v.playback)])
             let decoders = match v.decoders {
-                .Some(d) => "&h264=${core.codec.word(d.h264)}&hevc=${core.codec.word(d.hevc)}&av1=${core.codec.word(d.av1)}",
+                .Some(d) => web.text.glue(["&h264=", decoding_word(d.h264), "&hevc=", decoding_word(d.hevc), "&av1=", decoding_word(d.av1)]),
                 .None => "",
             }
-            ask.path = "/api/title/sources?video=${web.text.form(key)}&$screen$decoders"
+            ask.path = web.text.glue(["/api/title/sources?video=", web.text.form(key), "&", screen, decoders])
         }
     }
     a.streams[i].request = a.net.send(mut a.slots, ask, .Found { owner })
@@ -111,11 +110,11 @@ fn App.stream_heard(mut a: App, owner: Owner, reply: web.api.Reply) needs { Page
     let i = owner.at()
     a.streams[i].turn += 1
     match reply {
-        .Text(line) => match (try web.wire.read<web.api.SearchMessage>(line)) {
-            .Ok(.Update { result, pending }) => a.streams[i].state = .Looking { result: .Some(result), pending, stale: false },
-            .Ok(.Done { result }) => a.streams[i].state = .Done { result },
-            .Ok(.Error { error }) => a.streams[i].state = .Failed { error },
-            .Err(_) => {
+        .Text(line) => match web.wire.read<web.api.SearchMessage>(line) {
+            .Some(.Update { result, pending }) => a.streams[i].state = .Looking { result: .Some(result), pending, stale: false },
+            .Some(.Done { result }) => a.streams[i].state = .Done { result },
+            .Some(.Error { error }) => a.streams[i].state = .Failed { error },
+            .None => {
                 a.stop(a.streams[i].request)
                 a.streams[i].state = .Failed { error: web.api.unreachable() }
             }
@@ -151,7 +150,7 @@ pub fn App.when_decoding_known(mut a: App, move on: Msg) needs { Page } {
             a.decoding.left = 3
             for codec in 0..PROBES.len {
                 let video = web.js.object([
-                    ("contentType", web.js.text("video/mp4; codecs=\"${PROBES[codec]}\"")),
+                    ("contentType", web.js.text(web.text.glue(["video/mp4; codecs=\"", PROBES[codec], "\""]))),
                     ("width", web.js.num(1920.0)), ("height", web.js.num(1080.0)),
                     ("bitrate", web.js.num(8000000.0)), ("framerate", web.js.num(24.0)),
                 ])
@@ -180,9 +179,12 @@ pub fn media_source() -> web.js.Val needs { Page } {
     if own.exists() { own } else { web.js.GLOBAL.get("ManagedMediaSource") }
 }
 
+pub fn playback_word(p: core.Playback) -> str { match p { .HevcHdr => "hevc-hdr", .Hevc => "hevc", .H264 => "h264" } }
+pub fn decoding_word(d: core.Decoding) -> str { match d { .Hardware => "hardware", .Software => "software", .No => "no" } }
+
 fn playback() -> core.Playback needs { Page } {
     let source = media_source()
-    let decodes = [source.exists() && source.call("isTypeSupported", [web.js.text("video/mp4; codecs=\"$codec\"")]).truthy() for codec in ["hvc1.1.6.L120.90", "hvc1.2.4.L120.90"]]
+    let decodes = [source.exists() && source.call("isTypeSupported", [web.js.text(web.text.glue(["video/mp4; codecs=\"", codec, "\""]))]).truthy() for codec in ["hvc1.1.6.L120.90", "hvc1.2.4.L120.90"]]
     if !decodes[0] { return .H264 }
     if decodes[1] && web.js.media("(dynamic-range: high)") { .HevcHdr } else { .Hevc }
 }

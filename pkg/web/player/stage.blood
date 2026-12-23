@@ -491,11 +491,11 @@ fn App.stage_wire(mut a: App) needs { Page } {
     }
     let key = match a.stage.plan {
         .Direct => "direct",
-        .Remux { kind, convert } => "$kind $convert",
+        .Remux { kind, convert } => web.text.glue([kind, " ", "${convert}"]),
         _ => "",
     }
     let duration = match a.stage.media.duration { .Some(d) => web.text.number(d), .None => "" }
-    let wired = if key.is_empty() { "" } else { "$key ${a.stage.heard() ?? 0} $duration ${a.stage.attempt}" }
+    let wired = if key.is_empty() { "" } else { web.text.glue([key, " ", web.text.whole((a.stage.heard() ?? 0).to_u64()), " ", duration, " ", web.text.whole(a.stage.attempt.to_u64())]) }
     if wired == a.stage.wired { return }
     if !a.stage.wired.is_empty() { a.source_close() }
     a.stage.wired = wired.clone()
@@ -580,7 +580,7 @@ fn App.save_volume(mut a: App) needs { Page } {
     p.volume = v.get_number("volume")
     p.muted = v.get("muted").truthy()
     web.storage.save_preferences(p)
-    let says = if p.muted || p.volume == 0.0 { "Muted" } else { "Volume ${web.text.number(web.text.round(p.volume * 100.0))}%" }
+    let says = if p.muted || p.volume == 0.0 { "Muted" } else { web.text.glue(["Volume ", web.text.number(web.text.round(p.volume * 100.0)), "%"]) }
     a.stage_note(says, .Some(if p.muted { 0.0 } else { p.volume }))
 }
 
@@ -591,7 +591,7 @@ fn App.set_speed(mut a: App, speed: f64) needs { Page } {
     let p = web.storage.preferences()
     p.speed = speed
     web.storage.save_preferences(p)
-    a.stage_note(if speed == 1.0 { "Normal speed" } else { "${web.text.number(speed)}× speed" }, .None)
+    a.stage_note(if speed == 1.0 { "Normal speed" } else { web.text.glue([web.text.number(speed), "× speed"]) }, .None)
 }
 
 fn App.chapter_by(mut a: App, on: bool) needs { Page } {
@@ -619,7 +619,7 @@ fn App.chapter_by(mut a: App, on: bool) needs { Page } {
         return
     }
     a.seek_to(chapters[to].start)
-    a.stage_note(chapters[to].title ?? "Chapter ${to + 1}", .None)
+    a.stage_note(chapters[to].title ?? web.text.glue(["Chapter ", web.text.whole(to + 1)]), .None)
 }
 
 fn App.fill_screen(mut a: App) needs { Page } {
@@ -660,7 +660,7 @@ fn App.stage_shift(mut a: App, seconds: f64) needs { Page } {
     if next != a.stage.offset { a.stage.hint_until = web.Browser.steady() + HINT_MS }
     a.stage.offset = next
     web.storage.save_subtitle_offset(a.stage.id, a.stage.file, key, next)
-    a.stage_note(if next == 0.0 { "Subtitles in sync" } else { "Subtitles ${offset_text(next)}" }, .None)
+    a.stage_note(if next == 0.0 { "Subtitles in sync" } else { web.text.glue(["Subtitles ", offset_text(next)]) }, .None)
     a.native_again()
 }
 
@@ -668,7 +668,7 @@ fn App.stage_hear(mut a: App, i: u64) needs { Page } {
     let track = a.stage.media.audio[i].clone()
     a.stage.audio = .Some(track.stream)
     if track.language is .Some(tag) { if web.language.code(tag) is .Some(language) { a.player.language = language } }
-    a.stage_note("Audio: ${audio_label(track)}", .None)
+    a.stage_note(web.text.glue(["Audio: ", audio_label(track)]), .None)
 }
 
 /// Closes the settings. Focus in them goes back to the button that opened them.
@@ -713,8 +713,8 @@ fn App.stage_run(mut a: App, c: web.keys.Command) needs { Page } {
             a.seek_to(playhead(v) + (if on { 1.0 } else { -1.0 }) / fps)
             let time = playhead(v)
             let thousandths = "${std.f64.floor(std.f64.fract(time) * 1000.0).to_u64()}"
-            while thousandths.len() < 3 { thousandths = "0$thousandths" }
-            a.stage_note("${web.format.clock(time)}.$thousandths", .None)
+            while thousandths.len() < 3 { thousandths = web.text.glue(["0", thousandths]) }
+            a.stage_note(web.text.glue([web.format.clock(time), ".", thousandths]), .None)
         },
         .Chapter { on } => a.chapter_by(on),
         .VolumeBy(amount) => a.set_volume((if v.get("muted").truthy() { 0.0 } else { v.get_number("volume") }) + amount),

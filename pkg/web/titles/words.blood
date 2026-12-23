@@ -8,11 +8,11 @@ pub fn card_facts(card: core.TitleCard) -> str {
 }
 
 /// `S3 E5`.
-pub fn episode_code(e: core.Episode) -> str { "S${e.season} E${e.episode}" }
+pub fn episode_code(e: core.Episode) -> str { web.text.glue(["S", web.text.whole(e.season.to_u64()), " E", web.text.whole(e.episode.to_u64())]) }
 
-pub fn episode_name(e: core.EpisodeInfo) -> str { match e.name { .Some(n) => n.clone(), .None => "Episode ${e.episode.episode}" } }
+pub fn episode_name(e: core.EpisodeInfo) -> str { match e.name { .Some(n) => n.clone(), .None => web.text.glue(["Episode ", web.text.whole(e.episode.episode.to_u64())]) } }
 
-pub fn season_name(number: u32) -> str { if number == 0 { "Specials" } else { "Season $number" } }
+pub fn season_name(number: u32) -> str { if number == 0 { "Specials" } else { web.text.glue(["Season ", web.text.whole(number.to_u64())]) } }
 
 pub fn find_episode(seasons: Vec<core.Season>, video: core.VideoRef) -> Option<core.EpisodeInfo> {
     let wanted = match video.episode { .Some(e) => e, .None => return .None }
@@ -45,4 +45,4 @@ pub fn check(c: core.Check) -> str {
 }
 
 /// Why a source was passed over, as a sentence.
-pub fn skipped(s: core.Skip) -> str { web.format.sentence(s.text()) }
+pub fn skipped(s: core.Skip) -> str needs { web.js.Js } { web.format.sentence(s.text()) }

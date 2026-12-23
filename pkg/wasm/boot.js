@@ -102,6 +102,7 @@ const js = {
   js_set: (of, at, length, value) => void (held[of >>> 0][name(at, length)] = held[value >>> 0]),
   js_get_number: (of, at, length) => Number(held[of >>> 0]?.[name(at, length)]),
   js_set_text: (of, at, length, value, size) => void (held[of >>> 0][name(at, length)] = text(value, size)),
+  js_set_number: (of, at, length, value, unit, size) => void (held[of >>> 0][name(at, length)] = value + name(unit, size)),
   js_set_attribute: (of, at, length, value, size) => held[of >>> 0].setAttribute(name(at, length), text(value, size)),
   js_call: (of, at, length, args, count) => attempt(() => held[of >>> 0][name(at, length)](...list(args, count))),
   js_make: (of, args, count) => attempt(() => new held[of >>> 0](...list(args, count))),
@@ -133,10 +134,12 @@ const js = {
     for (let i = 0; i < n; i++) [out[2 * i], out[2 * i + 1]] = [ranges.start(i), ranges.end(i)];
     return n;
   },
+  // One that is kept already gets a handle of its own, so each `keep` has its `release`.
   js_keep(of) {
-    const i = passing.lastIndexOf(of >>> 0);
+    const handle = passing.includes(of >>> 0) ? of >>> 0 : hold(held[of >>> 0]);
+    const i = passing.lastIndexOf(handle);
     if (i >= 0) passing.splice(i, 1);
-    return of;
+    return handle;
   },
   js_release: (of) => void (of >>> 0 > 4 && drop(of >>> 0)),
 };

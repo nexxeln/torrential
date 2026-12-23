@@ -10,25 +10,25 @@ const FRAMES_KEPT: u64 = 80
 struct Range { from: f64, to: f64, color: str }
 
 /// A horizontal gradient that paints each range, in percent, and nothing between them.
-fn paint(ranges: Vec<Range>) -> str {
+fn paint(ranges: Vec<Range>) -> str needs { web.js.Js } {
     if ranges.is_empty() { return "none" }
     let stops: Vec<str> = []
     let cursor = 0.0
     for r in ranges {
-        stops.push("transparent ${percentage(cursor)} ${percentage(r.from)}")
-        stops.push("${r.color} ${percentage(r.from)} ${percentage(r.to)}")
+        stops.push(web.text.glue(["transparent ", percentage(cursor), " ", percentage(r.from)]))
+        stops.push(web.text.glue([r.color, " ", percentage(r.from), " ", percentage(r.to)]))
         cursor = r.to
     }
-    stops.push("transparent ${percentage(cursor)} 100%")
-    "linear-gradient(to right, ${core.text.join(stops, ", ")})"
+    stops.push(web.text.glue(["transparent ", percentage(cursor), " 100%"]))
+    web.text.glue(["linear-gradient(to right, ", core.text.join(stops, ", "), ")"])
 }
 
-fn downloaded_paint(downloaded: Vec<f64>) -> str {
+fn downloaded_paint(downloaded: Vec<f64>) -> str needs { web.js.Js } {
     let ranges: Vec<Range> = []
     let run = 100.0 / downloaded.len().to_f64()
     for i in 0..downloaded.len() {
         if downloaded[i] <= 0.0 { continue }
-        let color = "rgb(255 255 255 / ${web.text.fixed(0.1 + downloaded[i] * 0.22, 2)})"
+        let color = web.text.glue(["rgb(255 255 255 / ", web.text.fixed(0.1 + downloaded[i] * 0.22, 2), ")"])
         let (from, to) = (i.to_f64() * run, (i + 1).to_f64() * run)
         let n = ranges.len()
         if n > 0 && ranges[n - 1].color == color && apart(ranges[n - 1].to, from) < 0.001 { ranges[n - 1].to = to } else { ranges.push(Range { from, to, color }) }
@@ -37,15 +37,15 @@ fn downloaded_paint(downloaded: Vec<f64>) -> str {
 }
 
 /// A mask that cuts a thin gap into the bar where each chapter after the first begins. Empty for no cut.
-fn chapter_mask(chapters: Vec<web.api.Chapter>, duration: f64) -> str {
+fn chapter_mask(chapters: Vec<web.api.Chapter>, duration: f64) -> str needs { web.js.Js } {
     let stops: Vec<str> = []
     for c in chapters {
         let at = c.start / duration * 100.0
         if at <= 0.2 || at >= 99.8 { continue }
         let p = percentage(at)
-        for stop in ["#000 calc($p - 1.5px)", "transparent calc($p - 1.5px)", "transparent calc($p + 1.5px)", "#000 calc($p + 1.5px)"] { stops.push(stop.clone()) }
+        for stop in [web.text.glue(["#000 calc(", p, " - 1.5px)"]), web.text.glue(["transparent calc(", p, " - 1.5px)"]), web.text.glue(["transparent calc(", p, " + 1.5px)"]), web.text.glue(["#000 calc(", p, " + 1.5px)"])] { stops.push(stop.clone()) }
     }
-    if stops.is_empty() { "" } else { "linear-gradient(to right, #000 0, ${core.text.join(stops, ", ")}, #000 100%)" }
+    if stops.is_empty() { "" } else { web.text.glue(["linear-gradient(to right, #000 0, ", core.text.join(stops, ", "), ", #000 100%)"]) }
 }
 
 fn clamp(x: f64) -> f64 { std.f64.min(1.0, std.f64.max(0.0, x)) }
@@ -60,7 +60,7 @@ fn App.bar_frame(mut a: App, time: f64) needs { Page } {
     let reads = (std.f64.floor(left), down)
     if reads.0 != a.stage.drawn_clock.0 || down != a.stage.drawn_clock.1 {
         a.stage.drawn_clock = reads
-        let shown = if down { "−${web.format.clock(left)}" } else { web.format.clock(left) }
+        let shown = if down { web.text.glue(["−", web.format.clock(left)]) } else { web.format.clock(left) }
         for part in [Part.Clock, Part.ClockToo] { if a.player.parts[part.at()].exists() { a.player.parts[part.at()].set_text("textContent", shown) } }
     }
     let bar = a.player.parts[Part.Bar.at()]
@@ -68,8 +68,8 @@ fn App.bar_frame(mut a: App, time: f64) needs { Page } {
     let fraction = clamp(time / length)
     if apart(fraction, a.stage.drawn_at) > 0.00002 {
         a.stage.drawn_at = fraction
-        a.player.parts[Part.Played.at()].set_text("scale", "${web.text.number(fraction)} 1")
-        a.player.parts[Part.Thumb.at()].set_text("left", percentage(fraction * 100.0))
+        a.player.parts[Part.Played.at()].set_number("scale", fraction, " 1")
+        a.player.parts[Part.Thumb.at()].set_number("left", fraction * 100.0, "%")
     }
     let edges: [f64; 128] = [0.0; 128]
     let n = a.player.video.get("buffered").ranges(mut edges)
@@ -90,7 +90,7 @@ fn App.bar_frame(mut a: App, time: f64) needs { Page } {
     if second != a.stage.drawn_second {
         a.stage.drawn_second = second
         bar.set_attribute("aria-valuenow", web.text.number(second))
-        bar.set_attribute("aria-valuetext", "${web.format.clock(time)} of ${web.format.clock(length)}")
+        bar.set_attribute("aria-valuetext", web.text.glue([web.format.clock(time), " of ", web.format.clock(length)]))
     }
 }
 
@@ -137,7 +137,7 @@ fn App.pieces_settle(mut a: App) needs { Page } {
 }
 
 fn App.pieces_ask(mut a: App) needs { Page } {
-    a.stage.pieces_request = a.ask("/api/pieces?id=${a.stage.id}&file=${a.stage.file}", a.on_stage(.Pieces))
+    a.stage.pieces_request = a.ask(web.text.glue(["/api/pieces?id=", a.stage.id, "&file=", web.text.whole(a.stage.file.to_u64())]), a.on_stage(.Pieces))
 }
 
 fn App.pieces_heard(mut a: App, reply: web.api.Reply) needs { Page } {
@@ -170,25 +170,25 @@ fn App.bar_view(a: App) -> web.dom.Node needs { Page } {
     attrs.append_move([
         set("role", "slider"), set("tabindex", "0"), set("aria-label", "Seek"), set("aria-orientation", "horizontal"),
         set("aria-valuemin", "0"), set("aria-valuemax", web.text.number(web.text.round(length))), set("aria-disabled", word(length <= 0.0)),
-        set_if(a.stage.scrub.is_some(), "data-dragging", ""), .Ready { message: a.on_stage(.Shown(.Bar)) },
+        set_if(a.stage.scrub.is_some(), "data-dragging", ""), ready(a.on_stage(.Shown(.Bar))),
     ])
     let track: Vec<web.dom.Attr> = if mask.is_empty() { [] } else { [style("mask-image", mask), style("-webkit-mask-image", mask)] }
     let kids: Vec<web.dom.Node> = [
-        el("div", "absolute inset-x-0 top-1/2 h-1 -translate-y-1/2 overflow-hidden rounded-full bg-black/35 transition-[height] duration-150 group-hover/seek:h-1.75 group-focus-visible/seek:h-1.75 group-data-dragging/seek:h-1.75 motion-reduce:transition-none pointer-coarse:h-1.5", move track, [
+        el("div", "absolute inset-x-0 top-1/2 h-1 -translate-y-1/2 overflow-hidden rounded-full bg-black/35 transition-[height] duration-150 group-hover/seek:h-1.75 group-focus-visible/seek:h-1.75 group-data-dragging/seek:h-1.75 motion-reduce:transition-none pointer-coarse:h-1.5", track, [
             div("absolute inset-0 bg-white/15", []),
             el("div", "absolute inset-0", [style("background", downloaded_paint(downloaded))], []),
-            el("div", "absolute inset-0", [.Ready { message: a.on_stage(.Shown(.Buffered)) }], []),
+            el("div", "absolute inset-0", [ready(a.on_stage(.Shown(.Buffered)))], []),
             over,
-            el("div", "absolute inset-0 origin-left scale-x-0 bg-action", [.Ready { message: a.on_stage(.Shown(.Played)) }], []),
+            el("div", "absolute inset-0 origin-left scale-x-0 bg-action", [ready(a.on_stage(.Shown(.Played)))], []),
         ]),
-        el("div", "pointer-events-none absolute top-1/2 size-3.5 -translate-1/2 scale-0 rounded-full bg-ink ring-1 ring-black/20 transition-transform duration-150 group-hover/seek:scale-100 group-focus-visible/seek:scale-100 group-data-dragging/seek:scale-110 motion-reduce:transition-none pointer-coarse:scale-100 tv:group-focus/seek:scale-100", [.Ready { message: a.on_stage(.Shown(.Thumb)) }], []),
+        el("div", "pointer-events-none absolute top-1/2 size-3.5 -translate-1/2 scale-0 rounded-full bg-ink ring-1 ring-black/20 transition-transform duration-150 group-hover/seek:scale-100 group-focus-visible/seek:scale-100 group-data-dragging/seek:scale-110 motion-reduce:transition-none pointer-coarse:scale-100 tv:group-focus/seek:scale-100", [ready(a.on_stage(.Shown(.Thumb)))], []),
     ]
     kids.append_move(hung)
-    el("div", "group/seek relative h-6 cursor-pointer touch-none rounded-sm aria-disabled:cursor-default pointer-coarse:h-11", move attrs, move kids)
+    el("div", "group/seek relative h-6 cursor-pointer touch-none rounded-sm aria-disabled:cursor-default pointer-coarse:h-11", attrs, kids)
 }
 
 /// What is under the pointer: the time, the chapter, and the picture where the file has it.
-fn App.preview(a: App, at: f64, time: f64) -> web.dom.Node {
+fn App.preview(a: App, at: f64, time: f64) -> web.dom.Node needs { Page } {
     let chapter: str = match (a.stage.media.chapters.find { c => c.start <= time && time < c.end }) { .Some(c) => (c.title ?? "").clone(), .None => "" }
     let aspect = 16.0 / 9.0
     if a.stage.media.video is .Some(v) { if v.height > 0 { aspect = v.width.to_f64() / v.height.to_f64() } }
@@ -283,10 +283,4 @@ fn App.thumb_heard(mut a: App, key: str, step: u32, ev: web.js.Val) needs { Page
             a.quiet = false
         }
     }
-}
-
-test "ranges paint in percent, and nothing between them" {
-    assert paint([]) == "none"
-    assert paint([Range { from: 0.0, to: 12.5, color: "red" }, Range { from: 50.0, to: 75.0, color: "blue" }]) == "linear-gradient(to right, transparent 0% 0%, red 0% 12.5%, transparent 12.5% 50%, blue 50% 75%, transparent 75% 100%)"
-    assert downloaded_paint([1.0, 1.0, 0.0, 0.5]) == "linear-gradient(to right, transparent 0% 0%, rgb(255 255 255 / 0.32) 0% 50%, transparent 50% 75%, rgb(255 255 255 / 0.21) 75% 100%, transparent 100% 100%)"
 }

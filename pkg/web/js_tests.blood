@@ -4,7 +4,7 @@ namespace web.js
 enum Thing { Undefined, Null, Truth(bool), Object, Number(f64), Text(str) }
 
 fn Thing.number(t: Thing) -> f64 {
-    match t { .Number(n) => n, .Undefined | .Object | .Text(_) => std.f64.NAN, .Truth(b) => if b { 1.0 } else { 0.0 }, .Null => 0.0 }
+    match t { .Number(n) => n, .Text(t) => match (try std.json.decode<f64>(t)) { .Ok(n) => n, .Err(_) => std.f64.NAN }, .Undefined | .Object => std.f64.NAN, .Truth(b) => if b { 1.0 } else { 0.0 }, .Null => 0.0 }
 }
 
 struct Things {
@@ -66,10 +66,19 @@ pub layer Js.Fake: Js, FakeBrowser {
         let held = made(state, .Text(words(value)))
         state.with_mutex({ mut s => s.members.insert(name, held) })
     }
+    fn set_number(of: u32, key: [u8], value: f64, unit: [u8]) {
+        let name = "$of.${words(key)}"
+        let held = made(state, .Text("$value${words(unit)}"))
+        state.with_mutex({ mut s => s.members.insert(name, held) })
+    }
     fn set_attribute(_of: u32, _name: [u8], _value: [u8]) {}
     fn call(of: u32, key: [u8], _args: [u32]) -> u32 {
         if of < 2 { return THREW }
         let name = words(key)
+        if name == "toUpperCase" {
+            let shout = state.with_mutex({ mut s => match s.all[of.to_u64()] { .Text(t) => std.text.upper(t), _ => "" } })
+            return made(state, .Text(shout))
+        }
         state.with_mutex({ mut s => s.calls.push(name) })
         0
     }
@@ -84,7 +93,7 @@ pub layer Js.Fake: Js, FakeBrowser {
     }
     fn measure(of: u32) -> u32 {
         state.with_mutex({ mut s =>
-            s.copy = match s.all[of.to_u64()] { .Text(t) => t.clone(), .Undefined => "undefined", _ => "?" }
+            s.copy = match s.all[of.to_u64()] { .Text(t) => t.clone(), .Undefined => "undefined", .Number(n) => written(n), _ => "?" }
             s.copy.len().to_u32()
         })
     }
@@ -98,4 +107,32 @@ pub layer Js.Fake: Js, FakeBrowser {
     fn release(_of: u32) {}
     fn refuse(key: str) { state.with_mutex({ mut s => s.refused.push("${GLOBAL.raw}.$key") }) }
     fn calls() -> Vec<str> { state.with_mutex({ mut s => s.calls.clone() }) }
+}
+
+/// `String(x)`, which the real one leaves to the browser for what takes many digits.
+fn written(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if std.f64.is_infinite(x) { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    if x == 0.0 { return "0" }
+    if std.f64.fract(x) == 0.0 && x < 9.0e15 && x > -9.0e15 { return "${x.to_i64()}" }
+    let short = ""
+    std.text.push_f64_shortest_compact(mut short, x)
+    let e = std.text.find(short, "e") ?? return short
+    let sign = if x < 0.0 { "-" } else { "" }
+    let digits = std.text.replace(short[sign.len()..e].clone(), ".", "")
+    let power = std.text.parse_i64(short[e + 1..short.len()]) ?? 0
+    let count = digits.len().to_i64()
+    if power >= 0 && power < 21 {
+        if count <= power + 1 { return "$sign$digits${zeros(power + 1 - count)}" }
+        return "$sign${digits[0..(power + 1).to_u64()]}.${digits[(power + 1).to_u64()..digits.len()]}"
+    }
+    if power < 0 && power >= -6 { return "${sign}0.${zeros(-power - 1)}$digits" }
+    let rest = if count > 1 { ".${digits[1..digits.len()]}" } else { "" }
+    "$sign${digits[0..1]}${rest}e${if power > 0 { "+" } else { "" }}$power"
+}
+
+fn zeros(n: i64) -> str {
+    let out = ""
+    for _ in 0..n { std.text.push(mut out, "0") }
+    out
 }

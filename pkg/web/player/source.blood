@@ -142,7 +142,7 @@ pub fn media_error(video: web.js.Val) -> web.api.Error needs { Page } {
     let error = video.get("error")
     let code = if error.exists() { error.get_number("code").to_u64() } else { 0 }
     web.api.Error {
-        code: "media_error_$code",
+        code: web.text.glue(["media_error_", web.text.whole(code)]),
         message: match code {
             1 => "Playback was stopped.",
             2 => "The connection to the engine was lost while reading the video.",

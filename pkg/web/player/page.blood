@@ -138,9 +138,6 @@ pub struct Player {
 
 pub enum Kind { Torrent, Film, Episode }
 
-@derive(core.Wire)
-struct PlayAsk { @core.Wire(rename: "ref") reference: str, @core.Wire(omit_empty: true) file: Option<u32> }
-
 pub fn App.player_mounted(mut a: App) needs { Page } {
     a.jobs_follow()
     let source: Option<str> = match a.route { .Play { source, .. } => source.clone(), _ => .None }
@@ -164,7 +161,12 @@ fn App.player_open(mut a: App, source: Option<str>) needs { Page } {
     let turn = a.errand_start(.Open)
     match a.route {
         .Watch { target, file } => {
-            let body = core.json.encode(PlayAsk { reference: target.clone(), file })
+            let body = {
+                let w = web.wire.Writer.new()
+                w.text("ref", target)
+                w.known_count("file", file)
+                w.done()
+            }
             a.player.coming[0].request = a.net.send(mut a.slots, web.net.Ask { path: "/api/play", body, scope: a.scope }, .Player(.Began { turn }))
         }
         .Play { video, .. } => {
@@ -238,7 +240,7 @@ fn App.errand_hears(a: App, errand: Errand) -> Vec<str> {
 fn App.errand_read(mut a: App, errand: Errand) needs { Page } {
     let i = errand.at()
     if a.player.coming[i].begun is .Some(s) {
-        let path = "/api/media?id=${s.play.id}&file=${s.play.video.index}"
+        let path = web.text.glue(["/api/media?id=", s.play.id, "&file=", web.text.whole(s.play.video.index.to_u64())])
         a.player.coming[i].request = a.ask(path, .Player(.Read { errand, turn: a.player.coming[i].turn }))
     }
 }
@@ -438,7 +440,7 @@ fn App.prime_ask(mut a: App) needs { Page } {
         let size = file.size.to_f64()
         let start = match media.duration { .Some(d) => if d > 0.0 { std.f64.min(std.f64.floor(from / d * size), std.f64.max(0.0, size - ENOUGH)) } else { 0.0 }, .None => 0.0 }
         let end = std.f64.min(start + ENOUGH, size) - 1.0
-        options.set("headers", web.js.object([("range", web.js.text("bytes=${web.text.number(start)}-${web.text.number(end)}"))]))
+        options.set("headers", web.js.object([("range", web.js.text(web.text.glue(["bytes=", web.text.number(start), "-", web.text.number(end)])))]))
     }
     a.prime_waits(web.js.GLOBAL.call("fetch", [web.js.text(url), options]), .Answered)
 }
@@ -583,7 +585,7 @@ fn App.player_switch(mut a: App, release: core.Release) needs { Page } {
 fn App.player_watch(mut a: App) needs { Page } {
     if a.player_kind() is .Torrent { return }
     let source = match a.player.before { .Some(b) => b.started.play.id.clone(), .None => "" }
-    let key = "${word(a.player.switching.under_way())} $source"
+    let key = web.text.glue([word(a.player.switching.under_way()), " ", source])
     if key == a.stage.watch_for { return }
     a.stage.watch_for = key
     a.clear(a.stage.watch)
@@ -652,18 +654,15 @@ fn App.player_save(mut a: App, time: f64, length: Option<f64>, starts: bool) nee
     }
     let release: Option<str> = match current.started.release { .Some(r) => .Some(r.id.text()), .None => .None }
     let entry = web.api.Position { video: current.started.video, position: time, duration: known, release, tab: a.player.tab.clone(), starts }
-    let _ = a.net.send(mut a.slots, web.net.Ask { path: "/api/watched", body: core.json.encode(entry), keepalive: true }, .Idle)
+    let _ = a.net.send(mut a.slots, web.net.Ask { path: "/api/watched", body: entry.wire(), keepalive: true }, .Idle)
 }
-
-@derive(core.Wire)
-struct Forget { video: str }
 
 fn App.player_forget(mut a: App) needs { Page } {
     let current = match a.player.current.clone() { .Some(c) => c, .None => return }
     if current.started.release.is_none() {
         web.storage.forget_position(current.started.play.id, current.started.play.video.index)
     } else {
-        let _ = a.ask_on("/api/watched/forget", core.json.encode(Forget { video: current.started.video }), .Idle)
+        let _ = a.ask_on("/api/watched/forget", web.wire.only("video", current.started.video), .Idle)
     }
 }
 
@@ -686,7 +685,7 @@ pub fn App.player_leave_for_tv(mut a: App, to: str) needs { Page } {
 
 /// The page of the title that plays, once the engine said it.
 fn App.player_page(a: App) -> Option<view core.TitlePage> {
-    match a.route { .Play { video, .. } => a.kept.pages.get_view_str(title_of(video)), _ => .None }
+    match a.route { .Play { video, .. } => a.kept.pages.get(title_of(video)), _ => .None }
 }
 
 /// The film or episode that plays, or that the engine tries.
@@ -717,7 +716,7 @@ fn App.player_name(a: App) -> str {
 
 /// Under the title: an episode's number and name, or a film's year.
 fn App.player_detail(a: App) -> str {
-    if a.player_episode() is .Some(e) { return "${web.words.episode_code(e.episode)} · ${web.words.episode_name(e)}" }
+    if a.player_episode() is .Some(e) { return web.text.glue([web.words.episode_code(e.episode), " · ", web.words.episode_name(e)]) }
     let year: Option<u16> = .None
     if a.player_page() is .Some(p) { year = p.details.card.year }
     if a.player.coming[0].attempt.title is .Some(t) { if t.year.is_some() { year = t.year } }
@@ -744,12 +743,12 @@ fn App.neighbor(a: App, next: bool) -> Option<(str, str)> {
     let to = if next { at + 1 } else { at - 1 }
     if to >= order.len() { return .None }
     let e = order[to]
-    .Some(("${web.words.episode_code(e.episode)} · ${web.words.episode_name(e)}", web.route.play("${page.details.card.id.text()}:${e.episode.season}:${e.episode.episode}", .None)))
+    .Some((web.text.glue([web.words.episode_code(e.episode), " · ", web.words.episode_name(e)]), web.route.play(web.text.glue([page.details.card.id.text(), ":", web.text.whole(e.episode.season.to_u64()), ":", web.text.whole(e.episode.episode.to_u64())]), .None)))
 }
 
 fn spaced_name(path: str) -> str {
     let own = web.release.readable(web.release.file_name(path))
-    web.text.trim("${own.title} ${own.tags}")
+    web.text.trim(web.text.glue([own.title, " ", own.tags]))
 }
 
 /// A file of a season by its own name: the episode, without the show's title that its release already says.
@@ -824,9 +823,9 @@ pub fn App.player_settle(mut a: App) needs { Page } {
         if own.is_empty() { "" } else { web.release.readable(own).title }
     } else {
         let title = a.player_name()
-        if title.is_empty() { "" } else { match a.player_episode() { .Some(e) => "$title ${web.words.episode_code(e.episode)}", .None => title } }
+        if title.is_empty() { "" } else { match a.player_episode() { .Some(e) => web.text.glue([title, " ", web.words.episode_code(e.episode)]), .None => title } }
     }
-    name_tab(if name.is_empty() { "torrential" } else { "$name · torrential" })
+    name_tab(if name.is_empty() { "torrential" } else { web.text.glue([name, " · torrential"]) })
 }
 
 /// A key was pressed anywhere. Until the video plays, only Back does something, and a TV's browser is kept from also
@@ -857,7 +856,7 @@ pub fn App.player_heard(mut a: App, move m: PlayerMsg, ev: web.js.Val, reply: we
             if turn != a.player.coming[i].turn { return }
             if a.player.coming[i].ask.clone() is .Some(ask) {
                 ask.viewer = .Some(a.viewer())
-                a.player.coming[i].request = a.net.send(mut a.slots, web.net.Ask { path: "/api/title/play", body: core.json.encode(ask), want: .Lines, scope: a.scope }, .Player(.Said { errand, turn }))
+                a.player.coming[i].request = a.net.send(mut a.slots, web.net.Ask { path: "/api/title/play", body: ask.wire(), want: .Lines, scope: a.scope }, .Player(.Said { errand, turn }))
             }
         }
         .Said { errand, turn } => if turn == a.player.coming[errand.at()].turn { a.errand_said(errand, reply) },
@@ -866,7 +865,7 @@ pub fn App.player_heard(mut a: App, move m: PlayerMsg, ev: web.js.Val, reply: we
         .Keep(ask) => {
             a.quiet = true
             ask.viewer = .Some(a.viewer())
-            let _ = a.net.send(mut a.slots, web.net.Ask { path: "/api/title/play", body: core.json.encode(ask), want: .Lines }, .Idle)
+            let _ = a.net.send(mut a.slots, web.net.Ask { path: "/api/title/play", body: ask.wire(), want: .Lines }, .Idle)
         }
         .Prime { turn, step } => if turn == a.player.coming[2].turn { a.prime_heard(step, ev) },
         .Back => a.player_back(),

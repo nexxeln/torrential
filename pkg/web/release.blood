@@ -89,7 +89,7 @@ pub fn readable(name: str) -> Readable {
     let after = spaced[cut..spaced.len()].clone()
     if !closing.is_empty() {
         let at = std.text.find(after, closing) ?? after.len()
-        if at < after.len() { after = "${after[0..at]}${after[at + 1..after.len()]}" }
+        if at < after.len() { after = web.text.glue([after[0..at], after[at + 1..after.len()]]) }
     }
     let from = web.text.skip(after, 0, { c => web.text.is_space(c) || c == ')' || c == ']' })
     let to = web.text.skip_back(after, after.len(), { c => web.text.is_space(c) || c == '(' || c == '[' })
@@ -113,7 +113,7 @@ pub fn spoken_in(spoken: Option<core.Spoken>) -> Option<str> needs { web.Browser
     let names: Vec<str> = []
     for l in s.languages { names.push(web.language.name(l.code())) }
     let more = if s.several && names.len() == 1 { " and more" } else { "" }
-    .Some("${core.text.join(names, ", ")}$more")
+    .Some(web.text.glue([core.text.join(names, ", "), more]))
 }
 
 /// What tells one source of a title from another in a few words: `Malayalam · 1080p`, or its size when its
@@ -148,4 +148,4 @@ pub fn saved_video(files: Vec<core.TorrentFile>) -> Option<core.TorrentFile> {
 }
 
 /// Where the engine serves a download's file, whole or in ranges, under the file's own name.
-pub fn file_url(id: str, file: core.TorrentFile) -> str { "/$id/${file.index}/${web.text.encoded(file_name(file.path))}" }
+pub fn file_url(id: str, file: core.TorrentFile) -> str { web.text.glue(["/", id, "/", web.text.whole(file.index.to_u64()), "/", web.text.encoded(file_name(file.path))]) }

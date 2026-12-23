@@ -38,7 +38,7 @@ pub fn source_choices(a: App, owner: Owner, current: Option<core.Release>, playi
         ])]).keyed(id))
     }
     let says = match state {
-        .Looking { pending, .. } => if pending.is_empty() { "Looking for sources" } else { "Looking for sources, waiting for ${web.format.list(pending)}" },
+        .Looking { pending, .. } => if pending.is_empty() { "Looking for sources" } else { web.text.glue(["Looking for sources, waiting for ", web.format.list(pending)]) },
         .Done { .. } => if others { "" } else { "No other source was found." },
         .Failed { error } => web.format.sentence(error.message),
         .Idle => "",
@@ -47,13 +47,13 @@ pub fn source_choices(a: App, owner: Owner, current: Option<core.Release>, playi
     [
         // Keyed by whether it lists any, so that the first ones to arrive take the focus.
         el("ul", "flex flex-col gap-px", [
-            set("role", "list"), set("aria-label", "Sources"), if some { .Ready { message: .FocusFirst } } else { .No },
-        ], move items).keyed(word(some)),
+            set("role", "list"), set("aria-label", "Sources"), if some { ready(.FocusFirst) } else { web.dom.NO },
+        ], items).keyed(word(some)),
         el("p", "px-3 py-2 text-xs text-pretty text-pencil", [set("aria-live", "polite")], [txt(says)]),
     ]
 }
 
-fn choice(r: core.Release, playing: bool) -> web.dom.Node needs { web.Browser } {
+fn choice(r: core.Release, playing: bool) -> web.dom.Node needs { Page } {
     let quality = r.quality()
     let spoken = web.release.spoken_in(r.spoken)
     let picture = web.text.joined([
@@ -69,12 +69,12 @@ fn choice(r: core.Release, playing: bool) -> web.dom.Node needs { web.Browser } 
     ], " · ")
     let dot = if picture.is_empty() { "" } else { " · " }
     let title: Vec<web.dom.Node> = match spoken {
-        .Some(s) => [txt("$s$dot$picture")],
-        .None => [txt(picture.clone()), say("span", "font-normal text-soft", "${dot}Language not stated")],
+        .Some(s) => [txt(web.text.glue([s, dot, picture]))],
+        .None => [txt(picture), say("span", "font-normal text-soft", web.text.glue([dot, "Language not stated"]))],
     }
     div("min-w-0 flex-1", [
-        div("truncate font-medium text-ink", move title),
+        div("truncate font-medium text-ink", title),
         say("div", "text-xs text-pretty text-soft tabular-nums", facts),
-        el("div", "truncate text-xs text-pencil", [set("title", r.name)], [txt(r.name.clone())]),
+        el("div", "truncate text-xs text-pencil", [set("title", r.name)], [txt(r.name)]),
     ])
 }

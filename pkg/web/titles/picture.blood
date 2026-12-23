@@ -5,15 +5,15 @@ pub struct Pictures {
     /// Counts changes to what follows that show.
     turn: u64 = 1
     /// Pictures loaded in this visit. One shown again, on any screen, appears at once.
-    loaded: Map<str, bool> = Map.new<str, bool>()
+    loaded: Table<bool> = Table {}
     /// Pictures the engine does not have. Their fallback shows at once instead of after asking again.
-    missing: Map<str, bool> = Map.new<str, bool>()
+    missing: Table<bool> = Table {}
     /// When the pictures on the page that have not loaded were asked for.
-    asked: Map<str, f64> = Map.new<str, f64>()
+    asked: Table<f64> = Table {}
     /// The pictures on the page that fade in.
-    fading: Vec<str> = []
+    fading: Table<bool> = Table {}
     /// Logos measured in this visit.
-    inks: Map<str, Ink> = Map.new<str, Ink>()
+    inks: Table<Ink> = Table {}
 }
 
 pub enum PictureMsg {
@@ -29,36 +29,39 @@ pub enum PictureMsg {
 const CACHED_MS: f64 = 100.0
 
 /// Tells the ways a picture can show apart, for the stamp of the part it is in.
-pub fn Pictures.look(p: Pictures, src: str) -> u64 {
-    if p.missing.contains_str(src) { 1 } else if !p.loaded.contains_str(src) { 0 } else if p.fading.contains(src) { 2 } else { 3 }
+pub fn Pictures.look(p: Pictures, src: str) -> u64 { p.look_of(web.text.hash(src)) }
+
+/// The same by the hash of `src`.
+pub fn Pictures.look_of(p: Pictures, src: u64) -> u64 {
+    if p.missing.holds(src) { 1 } else if !p.loaded.holds(src) { 0 } else if p.fading.holds(src) { 2 } else { 3 }
 }
 
 pub fn App.picture_heard(mut a: App, move m: PictureMsg, ev: web.js.Val) needs { Page } {
     match move m {
         // A picture already decoded in this page shows before the first paint, with no fade.
         .Shown { src, logo } => {
-            a.pictures.asked.insert(src.clone(), web.Browser.steady())
-            if !ev.get("complete").truthy() || ev.get_number("naturalWidth") == 0.0 || a.pictures.loaded.contains_str(src) {
+            a.pictures.asked.put(src, web.Browser.steady())
+            if !ev.get("complete").truthy() || ev.get_number("naturalWidth") == 0.0 || a.pictures.loaded.has(src) {
                 a.quiet = true
                 return
             }
             if logo { a.logo_measure(src, ev) }
-            a.pictures.loaded.insert(src, true)
+            a.pictures.loaded.put(src, true)
         }
         .Loaded { src, logo } => {
             if logo { a.logo_measure(src, ev.get("currentTarget")) }
-            if a.pictures.loaded.contains_str(src) {
+            if a.pictures.loaded.has(src) {
                 a.quiet = !logo
                 return
             }
-            a.pictures.loaded.insert(src.clone(), true)
-            if web.Browser.steady() - (a.pictures.asked.get_cloned_str(src) ?? 0.0) > CACHED_MS { a.pictures.fading.push(src) }
+            a.pictures.loaded.put(src, true)
+            if web.Browser.steady() - (match a.pictures.asked.get(src) { .Some(at) => at.to_owned(), .None => 0.0 }) > CACHED_MS { a.pictures.fading.put(src, true) }
         }
-        .Failed { src } => a.pictures.missing.insert(src, true),
+        .Failed { src } => a.pictures.missing.put(src, true),
         .Gone { src } => {
             a.quiet = true
-            a.pictures.fading.retain { s => s != src }
-            let _ = a.pictures.asked.remove(src)
+            a.pictures.fading.drop(src)
+            a.pictures.asked.drop(src)
         }
     }
 }
@@ -66,30 +69,32 @@ pub fn App.picture_heard(mut a: App, move m: PictureMsg, ev: web.js.Val) needs {
 /// A picture of a title. One that takes a while fades in once it has loaded, and one the browser already
 /// has shows at once. The box around it holds its size, so nothing moves when it arrives or when it turns
 /// out to be missing: `fallback` takes its place.
-pub fn picture(a: App, src: str, classes: str, move fallback: web.dom.Node) -> web.dom.Node {
-    picture_of(a, src, "", classes, false, [], move fallback)
+pub fn picture(a: App, src: str, classes: str, fallback: web.dom.Node) -> web.dom.Node needs { Page } {
+    picture_of(a, src, "", classes, false, [], fallback)
 }
 
-fn picture_of(a: App, src: str, alt: str, classes: str, logo: bool, move attrs: Vec<web.dom.Attr>, move fallback: web.dom.Node) -> web.dom.Node {
-    if src.is_empty() || a.pictures.missing.contains_str(src) { return fallback }
-    attrs.push(set("alt", alt))
-    // Before `src`, which starts the request.
-    attrs.push(set("loading", "lazy"))
-    attrs.push(set("decoding", "async"))
-    attrs.push(on("load", .Picture(.Loaded { src: src.clone(), logo })))
-    attrs.push(on("error", .Picture(.Failed { src: src.clone() })))
-    attrs.push(set_if(a.pictures.loaded.contains_str(src), "data-loaded", ""))
-    attrs.push(set_if(a.pictures.fading.contains(src), "data-fade", ""))
-    attrs.push(set("src", src))
-    attrs.push(.Ready { message: .Picture(.Shown { src: src.clone(), logo }) })
-    attrs.push(.Gone { message: .Picture(.Gone { src: src.clone() }) })
-    el("img", "opacity-0 data-loaded:opacity-100 data-fade:transition-opacity data-fade:duration-300 motion-reduce:transition-none $classes", move attrs, []).keyed(src)
+fn picture_of(a: App, src: str, alt: str, classes: str, logo: bool, styles: [web.dom.Attr], fallback: web.dom.Node) -> web.dom.Node needs { Page } {
+    if src.is_empty() || a.pictures.missing.has(src) { return fallback }
+    // `src` starts the request, so it comes after `loading`.
+    let shown = [
+        set("alt", alt), set("loading", "lazy"), set("decoding", "async"),
+        on("load", .Picture(.Loaded { src: src.clone(), logo })),
+        on("error", .Picture(.Failed { src: src.clone() })),
+        set_if(a.pictures.loaded.has(src), "data-loaded", ""),
+        set_if(a.pictures.fading.has(src), "data-fade", ""),
+        set("src", src),
+        ready(.Picture(.Shown { src: src.clone(), logo })),
+        gone(.Picture(.Gone { src: src.clone() })),
+    ]
+    let img = el("img", web.text.glue(["opacity-0 data-loaded:opacity-100 data-fade:transition-opacity data-fade:duration-300 motion-reduce:transition-none ", classes]), shown, []).keyed(src)
+    for s in styles { let _ = img.with(s) }
+    img
 }
 
 /// A plain tile in place of a picture the catalog does not have, marked with what the title is.
-pub fn blank(kind: core.TitleKind) -> web.dom.Node {
+pub fn blank(kind: core.TitleKind) -> web.dom.Node needs { Page } {
     el("div", "absolute inset-0 flex items-center justify-center bg-linear-to-b from-raised to-white/4", [set("aria-hidden", "true")], [
-        svg(if kind == core.TitleKind.Film { web.icon.film_24() } else { web.icon.tv_24() }, "size-7 stroke-1 text-white/15"),
+        svg(if kind == core.TitleKind.Film { web.icon.FILM_24 } else { web.icon.TV_24 }, "size-7 stroke-1 text-white/15"),
     ])
 }
 
@@ -132,7 +137,7 @@ fn ink_of(pixels: [u8], width: u64, height: u64) -> Ink {
 }
 
 fn App.logo_measure(mut a: App, src: str, image: web.js.Val) needs { Page } {
-    if a.pictures.inks.contains_str(src) { return }
+    if a.pictures.inks.has(src) { return }
     let (width, height) = (image.get("naturalWidth"), image.get("naturalHeight"))
     let canvas = web.js.document().call("createElement", [web.js.text("canvas")])
     canvas.set("width", width)
@@ -143,25 +148,25 @@ fn App.logo_measure(mut a: App, src: str, image: web.js.Val) needs { Page } {
     let _ = context.call("drawImage", [image, zero, zero])
     let pixels = context.call("getImageData", [zero, zero, width, height]).get("data")
     let ink = if w == 0 || h == 0 || !pixels.exists() { whole(w, h) } else { ink_of(pixels.to_bytes(), w, h) }
-    a.pictures.inks.insert(src.clone(), ink)
+    a.pictures.inks.put(src, ink)
 }
 
 /// A title's logo, framed to its drawn part so it lines up with the text beside it. It is at most as tall
 /// as the box the page gives it and as wide as the column.
-pub fn logo(a: App, src: str, alt: str, move fallback: web.dom.Node) -> web.dom.Node {
+pub fn logo(a: App, src: str, alt: str, fallback: web.dom.Node) -> web.dom.Node needs { Page } {
     // Until the logo is measured, the frame stays out of the layout and the picture loads unseen. It is the
     // same picture element afterwards, so it still fades in once framed.
     let frame = "contents data-framed:relative data-framed:block data-framed:aspect-(--ratio) data-framed:w-[min(100%,--spacing(96),--spacing(24)*var(--ratio))] data-framed:overflow-hidden data-framed:drop-shadow-lg sm:data-framed:w-[min(100%,--spacing(96),--spacing(32)*var(--ratio))]"
-    match a.pictures.inks.get_cloned_str(src) {
+    match a.pictures.inks.get(src) {
         .Some(ink) => el("div", frame, [set("data-framed", ""), style("--ratio", web.text.number(ink.ratio))], [
             picture_of(a, src, alt, "absolute max-w-none", true, [
                 style("left", percentage(-ink.left / ink.width * 100.0)),
                 style("top", percentage(-ink.top / ink.height * 100.0)),
                 style("width", percentage(100.0 / ink.width)),
                 style("height", percentage(100.0 / ink.height)),
-            ], move fallback),
+            ], fallback),
         ]),
-        .None => box("div", frame, [picture_of(a, src, alt, "h-24 w-auto sm:h-32", true, [], move fallback)]),
+        .None => box("div", frame, [picture_of(a, src, alt, "h-24 w-auto sm:h-32", true, [], fallback)]),
     }
 }
 

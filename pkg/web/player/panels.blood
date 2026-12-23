@@ -3,13 +3,13 @@ namespace web
 
 const PANEL: str = "absolute inset-y-0 right-0 z-30 flex w-88 max-w-full animate-appear flex-col bg-raised/95 inset-ring inset-ring-white/10 backdrop-blur-md motion-reduce:animate-none"
 
-fn panel(label: str, move title: Vec<web.dom.Node>, move close: Msg, move body: web.dom.Node) -> web.dom.Node {
+fn panel(label: [u8], title: [web.dom.Node], move close: Msg, body: web.dom.Node) -> web.dom.Node needs { Page } {
     el("aside", PANEL, [set("aria-label", label), set("data-overlay", "")], [
         div("flex items-center justify-between py-3 pr-3 pl-5", [
-            box("h2", "truncate text-sm font-medium text-ink", move title),
-            press("relative hit-area flex size-8 items-center justify-center rounded-lg hover:bg-white/10", move close, [set("aria-label", "Close")], [svg(web.icon.x_mark_16(), "size-4 fill-soft")]),
+            box("h2", "truncate text-sm font-medium text-ink", title),
+            press("relative hit-area flex size-8 items-center justify-center rounded-lg hover:bg-white/10", move close, [set("aria-label", "Close")], [svg(web.icon.X_MARK_16, "size-4 fill-soft")]),
         ]),
-        move body,
+        body,
     ])
 }
 
@@ -33,18 +33,18 @@ fn App.files_panel(a: App) -> web.dom.Node needs { Page } {
         let seen = match web.storage.position(a.stage.id, f.index) { .Some(p) => p.finished, .None => false }
         rows.push(box("li", "", [
             link_to(web.route.watch(a.stage.id, .Some(f.index)), true, "group/file flex items-start gap-2 rounded-lg px-3 py-2 text-sm hover:bg-white/10 aria-current:bg-white/10 pointer-coarse:py-3", [
-                set_if(here, "aria-current", "true"), if here { .Ready { message: a.on_stage(.PanelShown) } } else { .No },
+                set_if(here, "aria-current", "true"), if here { ready(a.on_stage(.PanelShown)) } else { web.dom.NO },
             ], [
                 div("min-w-0 flex-1", [
                     say("div", "truncate font-medium text-ink", web.text.trim(whole[shared.len()..whole.len()])),
-                    say("div", "text-xs text-pencil tabular-nums", "${web.format.bytes(f.size.to_f64())}${if here { " · playing" } else { "" }}"),
+                    say("div", "text-xs text-pencil tabular-nums", web.text.glue([web.format.bytes(f.size.to_f64()), if here { " · playing" } else { "" }])),
                 ]),
-                if seen { svg_named(web.icon.check_16(), "size-4 h-lh shrink-0 fill-action", "Watched") } else { none() },
+                if seen { svg_named(web.icon.CHECK_16, "size-4 h-lh shrink-0 fill-action", "Watched") } else { none() },
             ]),
         ]).keyed("${f.index}"))
     }
-    panel("Videos in this torrent", [txt("$shared "), say("span", "font-normal text-pencil", "${videos.len()} videos")], a.on_stage(.CloseFiles),
-        el("ul", "flex-1 overflow-y-auto px-2 pb-2", [set("role", "list")], move rows))
+    panel("Videos in this torrent", [txt(web.text.glue([shared, " "])), say("span", "font-normal text-pencil", web.text.glue([web.text.whole(videos.len()), " videos"]))], a.on_stage(.CloseFiles),
+        el("ul", "flex-1 overflow-y-auto px-2 pb-2", [set("role", "list")], rows))
 }
 
 /// The other sources of the film or episode, to switch to without leaving the player.
@@ -67,13 +67,13 @@ fn App.stats_view(a: App) -> web.dom.Node needs { Page } {
     let job = match a.playing_job() { .Some(j) => j, .None => return none() }
     let picture = "Unknown"
     if media.video is .Some(p) {
-        let fps = match p.fps { .Some(f) => if f == 0.0 { "" } else { " · ${web.text.number(web.text.round(f * 1000.0) / 1000.0)} fps" }, .None => "" }
-        picture = "${std.text.upper(p.codec)} · ${p.width}×${p.height}$fps${if p.hdr { " · HDR" } else { "" }}"
+        let fps = match p.fps { .Some(f) => if f == 0.0 { "" } else { web.text.glue([" · ", web.text.number(web.text.round(f * 1000.0) / 1000.0), " fps"]) }, .None => "" }
+        picture = web.text.glue([web.text.upper(p.codec), " · ", web.text.whole(p.width.to_u64()), "×", web.text.whole(p.height.to_u64()), fps, if p.hdr { " · HDR" } else { "" }])
     }
     let subtitle = "Off"
     if a.stage.subtitles.chosen() is .Some(t) {
         let kind = match t.source { .Some(.File { .. }) => "file", .Some(.Embedded { .. }) => "embedded", .Some(.Online { .. }) => "online", .None => "none" }
-        subtitle = "${t.label} · $kind · ${core.text.ascii_lower(offset_text(a.stage.offset))}"
+        subtitle = web.text.glue([t.label, " · ", kind, " · ", core.text.ascii_lower(offset_text(a.stage.offset))])
     }
     let rows: Vec<(str, str)> = [
         ("Mode", match a.stage.plan {
@@ -82,35 +82,36 @@ fn App.stats_view(a: App) -> web.dom.Node needs { Page } {
             _ => "Cannot play",
         }),
         ("Video", picture),
-        ("Audio", match audio { .Some(i) => "${std.text.upper(media.audio[i].codec)} · ${media.audio[i].channels} channels", .None => "None" }),
+        ("Audio", match audio { .Some(i) => web.text.glue([web.text.upper(media.audio[i].codec), " · ", web.text.whole(media.audio[i].channels.to_u64()), " channels"]), .None => "None" }),
         ("Container", media.container.clone()),
-        ("Buffer", match ahead_around(v) { .Some(s) => "${web.text.fixed(s, 1)} s ahead", .None => "Empty" }),
-        ("Frames", "${web.text.number(frames.get_number("droppedVideoFrames"))} dropped of ${web.text.number(frames.get_number("totalVideoFrames"))}"),
+        ("Buffer", match ahead_around(v) { .Some(s) => web.text.glue([web.text.fixed(s, 1), " s ahead"]), .None => "Empty" }),
+        ("Frames", web.text.glue([web.text.number(frames.get_number("droppedVideoFrames")), " dropped of ", web.text.number(frames.get_number("totalVideoFrames"))])),
         ("Download", match job.status {
-            .Downloading => "${web.format.rate(job.progress.down_rate.to_f64())} from ${web.format.count(job.progress.peers.to_u64(), "peer")}",
+            .Downloading => web.text.glue([web.format.rate(job.progress.down_rate.to_f64()), " from ", web.format.count(job.progress.peers.to_u64(), "peer")]),
             .Queued => "queued", .Metadata => "metadata", .Checking => "checking", .Paused => "paused", .Done { .. } => "done", .Error { .. } => "error",
         }),
         ("Subtitles", subtitle),
     ]
-    el("dl", "absolute top-20 left-(--edge-left) z-10 grid max-w-[calc(100%-(--spacing(6)))] animate-pop grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-xl bg-black/70 px-4 py-3 text-xs tabular-nums backdrop-blur-md motion-reduce:animate-none", [set("aria-label", "Playback details")], [
-        div("col-span-2 grid grid-cols-subgrid", [say("dt", "text-ink/60", r.0.clone()), say("dd", "truncate text-ink", r.1.clone())]) for r in rows
-    ])
+    let shown: Vec<web.dom.Node> = [
+        div("col-span-2 grid grid-cols-subgrid", [say("dt", "text-ink/60", r.0), say("dd", "truncate text-ink", r.1)]) for r in rows
+    ]
+    el("dl", "absolute top-20 left-(--edge-left) z-10 grid max-w-[calc(100%-(--spacing(6)))] animate-pop grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-xl bg-black/70 px-4 py-3 text-xs tabular-nums backdrop-blur-md motion-reduce:animate-none", [set("aria-label", "Playback details")], shown)
 }
 
 /// Every keyboard shortcut of the player, behind `?`.
-fn App.shortcuts_view(a: App) -> web.dom.Node {
+fn App.shortcuts_view(a: App) -> web.dom.Node needs { Page } {
     if !a.stage.sheet { return none() }
     let groups: Vec<web.dom.Node> = []
     for g in web.keys.shortcuts() {
         let rows: Vec<web.dom.Node> = []
         for i in 0..g.keys.len() / 2 {
             rows.push(div("flex items-baseline justify-between gap-4 border-t border-white/8 py-1.5 text-sm first:border-t-0", [
-                say("dt", "text-soft", g.keys[i * 2 + 1].clone()),
-                box("dd", "shrink-0 font-medium whitespace-pre text-ink", [say("kbd", "font-sans", g.keys[i * 2].clone())]),
+                say("dt", "text-soft", g.keys[i * 2 + 1]),
+                box("dd", "shrink-0 font-medium whitespace-pre text-ink", [say("kbd", "font-sans", g.keys[i * 2])]),
             ]))
         }
         groups.push(el("section", "flex flex-col gap-1 first:row-span-2", [set("aria-label", g.title)], [
-            say("h3", "pb-1 text-xs font-medium text-pencil", g.title.clone()), box("dl", "flex flex-col", move rows),
+            say("h3", "pb-1 text-xs font-medium text-pencil", g.title), box("dl", "flex flex-col", rows),
         ]))
     }
     el("div", "absolute inset-0 z-30 flex items-center justify-center bg-black/60 p-4", [set("data-overlay", ""), on("click", a.on_stage(.CloseSheet))], [
@@ -119,9 +120,9 @@ fn App.shortcuts_view(a: App) -> web.dom.Node {
         ], [
             div("flex items-center justify-between py-3 pr-3 pl-6", [
                 el("h2", "text-base font-medium text-ink", [set("id", "shortcuts-title")], [txt("Keyboard shortcuts")]),
-                press("relative flex size-8 items-center justify-center rounded-lg hover:bg-white/10", a.on_stage(.CloseSheet), [set("aria-label", "Close"), .Ready { message: a.on_stage(.PanelShown) }], [svg(web.icon.x_mark_16(), "size-4 fill-soft")]),
+                press("relative flex size-8 items-center justify-center rounded-lg hover:bg-white/10", a.on_stage(.CloseSheet), [set("aria-label", "Close"), ready(a.on_stage(.PanelShown))], [svg(web.icon.X_MARK_16, "size-4 fill-soft")]),
             ]),
-            div("grid gap-x-10 gap-y-6 overflow-y-auto px-6 pb-6 sm:grid-cols-2", move groups),
+            div("grid gap-x-10 gap-y-6 overflow-y-auto px-6 pb-6 sm:grid-cols-2", groups),
         ]),
     ])
 }

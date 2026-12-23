@@ -60,9 +60,13 @@ fn App.link_is(mut a: App, now: Link) needs { Page } {
 }
 
 fn newest_first(mut jobs: Vec<core.Job>) {
-    jobs.sort_by { a, b =>
-        if a.added_at != b.added_at { if a.added_at > b.added_at { .Less } else { .Greater } } else { std.text.cmp(a.id.hex(), b.id.hex()) }
-    }
+    web.sort(mut jobs, { a, b => if a.added_at != b.added_at { a.added_at > b.added_at } else { lower(a.id.bytes, b.id.bytes) } })
+}
+
+/// Whether `a` sorts before `b`.
+fn lower(a: [u8], b: [u8]) -> bool {
+    for i in 0..a.len { if a[i] != b[i] { return a[i] < b[i] } }
+    false
 }
 
 /// Puts the downloads in order, all as if they had changed.
@@ -95,25 +99,25 @@ fn Jobs.put(mut s: Jobs, move job: core.Job) {
 pub fn App.jobs_heard(mut a: App, m: JobsMsg, ev: web.js.Val) needs { Page } {
     a.quiet = true
     match m {
-        .Said => match (try web.wire.read<web.wire.Event>(ev.get("data").to_text())) {
-            .Ok(.Snapshot { jobs }) => {
+        .Said => match web.wire.read<web.wire.Event>(ev.get("data").to_text()) {
+            .Some(.Snapshot { jobs }) => {
                 a.jobs.all = jobs
                 a.jobs.sort()
                 a.quiet = false
                 a.link_is(.Live)
             }
-            .Ok(.Job { job }) => {
+            .Some(.Job { job }) => {
                 a.jobs.put(job)
                 a.quiet = false
                 a.link_is(.Live)
             }
-            .Ok(.Removed { id }) => {
+            .Some(.Removed { id }) => {
                 a.jobs.all.retain { j => j.id.hex() != id }
                 a.jobs.sort()
                 a.quiet = false
                 a.link_is(.Live)
             }
-            .Ok(.Heartbeat { .. }) => if a.jobs.link != Link.Live {
+            .Some(.Heartbeat { .. }) => if a.jobs.link != Link.Live {
                 a.quiet = false
                 a.link_is(.Live)
             },
@@ -154,7 +158,7 @@ pub fn state_word(s: core.JobStatus) -> str {
 
 /// Why a download that needs peers gets none: the network interface torrents are bound to is down.
 pub fn waiting(job: core.Job) -> Option<str> {
-    match job.waiting_for { .Some(link) => if link.is_empty() { .None } else { .Some("Waiting for $link") }, .None => .None }
+    match job.waiting_for { .Some(link) => if link.is_empty() { .None } else { .Some(web.text.glue(["Waiting for ", link])) }, .None => .None }
 }
 
 pub fn is_active(job: core.Job) -> bool { job.status is .Downloading | .Metadata | .Checking | .Queued }

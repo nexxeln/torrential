@@ -36,7 +36,7 @@ pub fn local(files: Vec<web.api.Streamed>, embedded: Vec<web.api.SubtitleTrack>)
         let language = web.language.in_path(f.path)
         let name = web.release.file_name(f.path)
         out.push(Track {
-            key: "file:${f.index}",
+            key: web.text.glue(["file:", web.text.whole(f.index.to_u64())]),
             label: match language { .Some(l) => web.language.name(l), .None => name.clone() },
             detail: if language.is_some() { name } else { "A file in this torrent" },
             language: language.clone(), tag: language, exact: true, source: .Some(.File { index: f.index }),
@@ -49,8 +49,8 @@ pub fn local(files: Vec<web.api.Streamed>, embedded: Vec<web.api.SubtitleTrack>)
         let forced: Option<str> = if t.forced { .Some("forced") } else { .None }
         let notes = web.text.joined([.Some("In the video file"), title, forced], " · ")
         out.push(Track {
-            key: "embedded:${t.stream}",
-            label: match named { .Some(n) => n, .None => match t.title { .Some(n) => n.clone(), .None => "Track ${t.stream}" } },
+            key: web.text.glue(["embedded:", web.text.whole(t.stream.to_u64())]),
+            label: match named { .Some(n) => n, .None => match t.title { .Some(n) => n.clone(), .None => web.text.glue(["Track ", web.text.whole(t.stream.to_u64())]) } },
             detail: if t.text { notes } else { "Picture subtitles, not shown here" },
             language, tag: t.language.clone(), exact: true,
             source: if t.text { .Some(.Embedded { stream: t.stream }) } else { .None },
@@ -60,13 +60,13 @@ pub fn local(files: Vec<web.api.Streamed>, embedded: Vec<web.api.SubtitleTrack>)
 }
 
 /// What the online lookup found, exact matches before the rest, in the engine's order otherwise.
-pub fn online(found: Vec<web.api.OnlineSubtitle>) -> Vec<Track> needs { web.Browser } {
+pub fn online(found: Vec<web.api.OnlineSubtitle>) -> Vec<Track> needs { web.js.Js, web.Browser } {
     let out: Vec<Track> = []
     for exact in [true, false] {
         for s in found {
             if s.exact != exact { continue }
             out.push(Track {
-                key: "online:${s.id}", label: web.language.label(s.language), detail: (s.name ?? "").clone(), language: web.language.code(s.language),
+                key: web.text.glue(["online:", s.id]), label: web.language.label(s.language), detail: (s.name ?? "").clone(), language: web.language.code(s.language),
                 tag: .Some(s.language.clone()), exact, source: .Some(.Online { id: s.id.clone() }),
             })
         }
@@ -200,7 +200,7 @@ pub fn Subtitles.toggle(mut s: Subtitles) -> bool needs { web.js.Js } {
 
 /// An online subtitle the engine listed for Sintel's sintel-2048-surround.mp4.
 fn listed(id: str, tag: str, exact: bool) -> Track {
-    Track { key: "online:$id", label: tag.clone(), detail: "", language: .None, tag: .Some(tag.clone()), exact, source: .Some(.Online { id: id.clone() }) }
+    Track { key: web.text.glue(["online:", id]), label: tag.clone(), detail: "", language: .None, tag: .Some(tag.clone()), exact, source: .Some(.Online { id: id.clone() }) }
 }
 
 fn key_of(t: Option<Track>) -> str { match t { .Some(t) => t.key.clone(), .None => "none" } }

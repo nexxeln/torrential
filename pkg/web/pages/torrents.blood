@@ -42,9 +42,9 @@ fn App.torrents_asked(mut a: App) needs { Page } {
 
 fn App.torrents_look(mut a: App) needs { Page } {
     if a.route is .Torrents { query, everything } {
-        name_tab(if query.is_empty() { "torrential" } else { "$query · torrential" })
+        name_tab(if query.is_empty() { "torrential" } else { web.text.glue([query, " · torrential"]) })
         let words = web.text.trim(query)
-        let key = if words.is_empty() { "" } else if everything { "a$words" } else { "v$words" }
+        let key = if words.is_empty() { "" } else if everything { web.text.glue(["a", words]) } else { web.text.glue(["v", words]) }
         a.stream_set(.Torrents, key)
     }
 }
@@ -81,7 +81,7 @@ fn App.torrents_settle(mut a: App) needs { Page } {
 fn unfinished() -> Vec<web.storage.Position> needs { Page } { [p.clone() for p in web.storage.positions() if !p.finished] }
 
 /// The command that downloads a release the player cannot show.
-pub fn get_command(r: core.Release) -> str { "torrential get ${r.id.text()[0..SHORT_ID]}" }
+pub fn get_command(r: core.Release) -> str { web.text.glue(["torrential get ", r.id.text()[0..SHORT_ID]]) }
 
 fn App.torrents_copy(mut a: App, id: str) needs { Page } {
     if (a.releases(.Torrents).find { r => r.id.text() == id }) is .Some(r) {
@@ -142,7 +142,7 @@ fn App.torrents_heard(mut a: App, move m: TorrentsMsg, _ev: web.js.Val) needs { 
 
 fn silent(sources: Vec<core.SourceReport>) -> Option<str> {
     let names = [s.source.clone() for s in sources if !(s.outcome is .Ok { .. } | .Cached { .. } | .Irrelevant)]
-    if names.is_empty() { .None } else { .Some("${web.format.list(names)} did not answer") }
+    if names.is_empty() { .None } else { .Some(web.text.glue([web.format.list(names), " did not answer"])) }
 }
 
 fn torrents_status(s: Search) -> str {
@@ -151,16 +151,16 @@ fn torrents_status(s: Search) -> str {
         .Looking { result, pending, stale } => {
             if stale { return "Searching" }
             let n = match result { .Some(r) => r.releases.len(), .None => return "Searching" }
-            let waits = if pending.is_empty() { "searching" } else { "waiting for ${web.format.list(pending)}" }
-            "${web.format.count(n, "result")} so far, $waits"
+            let waits = if pending.is_empty() { "searching" } else { web.text.glue(["waiting for ", web.format.list(pending)]) }
+            web.text.glue([web.format.count(n, "result"), " so far, ", waits])
         }
         .Done { result } => {
             let n = result.releases.len()
             let all = web.format.count(result.total.to_u64(), "result")
-            let shown = if result.total.to_u64() > n { "$n of $all" } else { web.format.count(n, "result") }
+            let shown = if result.total.to_u64() > n { web.text.glue([web.text.whole(n), " of ", all]) } else { web.format.count(n, "result") }
             web.text.joined([
-                .Some(if n > 1 { "$shown, ranked for this machine" } else { shown }),
-                if result.hidden_adult > 0 { .Some("${result.hidden_adult} adult hidden") } else { .None },
+                .Some(if n > 1 { web.text.glue([shown, ", ranked for this machine"]) } else { shown }),
+                if result.hidden_adult > 0 { .Some(web.text.glue([web.text.whole(result.hidden_adult.to_u64()), " adult hidden"])) } else { .None },
                 silent(result.sources),
             ], " · ")
         }
@@ -175,11 +175,11 @@ fn torrents_view(a: App, query: str, everything: bool) -> web.dom.Node needs { P
         let kids: Vec<web.dom.Node> = [say("legend", "sr-only", "What to search")]
         for all in [false, true] {
             kids.push(box("label", "cursor-pointer rounded-md px-2 py-0.5 font-medium text-pencil hover:text-ink has-checked:bg-white/8 has-checked:text-ink has-focus-visible:outline-2 has-focus-visible:outline-action pointer-coarse:px-3 pointer-coarse:py-3 tv:has-focus:outline-[0.1875rem] tv:has-focus:outline-ink", [
-                el("input", "sr-only", [set("type", "radio"), set("name", "scope"), .Flag { name: "checked", on: everything == all }, on("change", .Torrents(.Scope { everything: all }))], []),
+                el("input", "sr-only", [set("type", "radio"), set("name", "scope"), flag("checked", everything == all), on("change", .Torrents(.Scope { everything: all }))], []),
                 txt(if all { "Everything" } else { "Video" }),
             ]).keyed(word(all)))
         }
-        scope = box("fieldset", "flex shrink-0 items-center gap-1 text-sm", move kids)
+        scope = box("fieldset", "flex shrink-0 items-center gap-1 text-sm", kids)
     }
     let shown = match state {
         .Idle => recent_view(a).keyed("recent"),
@@ -190,7 +190,7 @@ fn torrents_view(a: App, query: str, everything: bool) -> web.dom.Node needs { P
         ]).keyed("failed"),
         .Done { .. } => if releases.is_empty() {
             div("flex max-w-[60ch] flex-col gap-1", [
-                say("p", "text-base font-medium text-ink sm:text-sm", "Nothing found for “$query”"),
+                say("p", "text-base font-medium text-ink sm:text-sm", web.text.glue(["Nothing found for “", query, "”"])),
                 say("p", "text-base text-pretty text-pencil sm:text-sm", if everything { "Try fewer or different words." } else { "Try fewer or different words, or search everything instead of only video." }),
             ]).keyed("nothing")
         } else {
@@ -230,7 +230,7 @@ pub fn results_view(a: App) -> web.dom.Node needs { Page } {
         let looks = (if id == selected { 1u64 } else { 0 }) + (if id == a.torrents.copied { 2 } else { 0 }) + minute * 4
         rows.push(part("li", id, .Result { i }, a.streams[Owner.Torrents.at()].turn, looks))
     }
-    el("ol", "-mx-3 flex flex-col gap-px aria-busy:opacity-50", [set("role", "list"), set("aria-label", "Results"), set("aria-busy", word(stale))], move rows)
+    el("ol", "-mx-3 flex flex-col gap-px aria-busy:opacity-50", [set("role", "list"), set("aria-label", "Results"), set("aria-busy", word(stale))], rows)
 }
 
 pub fn result_part(a: App, i: u64) -> web.dom.Node needs { Page } {
@@ -242,7 +242,7 @@ pub fn result_part(a: App, i: u64) -> web.dom.Node needs { Page } {
 
 pub fn codec_name(c: core.Codec) -> str { match c { .H264 => "H.264", .Hevc => "HEVC", .Av1 => "AV1" } }
 
-fn flag_chip(f: core.Flag) -> web.dom.Node {
+fn flag_chip(f: core.Flag) -> web.dom.Node needs { Page } {
     match f {
         .Official => chip(.Good, "Published by the project that made it", "Official"),
         .Trusted => chip(.Good, "The index marks the uploader as trusted", "Trusted"),
@@ -272,7 +272,7 @@ struct Row {
 const DASH: str = "–"
 
 /// `action` is another way to play the release, beside the row, such as Play on TV.
-fn result_row(r: core.Release, row: Row, move action: web.dom.Node) -> web.dom.Node needs { Page } {
+fn result_row(r: core.Release, row: Row, action: web.dom.Node) -> web.dom.Node needs { Page } {
     let name = web.release.readable(r.name)
     let quality = r.quality()
     let playable = web.release.is_video(r)
@@ -285,23 +285,23 @@ fn result_row(r: core.Release, row: Row, move action: web.dom.Node) -> web.dom.N
     if quality.codec is .Some(c) { chips.push(chip(.Plain, "", codec_name(c))) }
     if quality.hdr { chips.push(chip(.Plain, "", "HDR")) }
     for f in r.flags { chips.push(flag_chip(f)) }
-    if !playable { chips.push(chip(.Plain, "", match r.category { .Some(c) => core.codec.word(c), .None => "other" })) }
+    if !playable { chips.push(chip(.Plain, "", match r.category { .Some(c) => category_name(c), .None => "other" })) }
     chips.push(say("span", "truncate pl-0.5", core.text.join(r.sources, ", ")))
     let copies = if playable { none() } else if row.copied {
-        svg(web.icon.clipboard_document_check_16(), "size-4 shrink-0 fill-action")
+        svg(web.icon.CLIPBOARD_DOCUMENT_CHECK_16, "size-4 shrink-0 fill-action")
     } else {
-        svg(web.icon.clipboard_document_16(), "size-4 shrink-0 fill-pencil")
+        svg(web.icon.CLIPBOARD_DOCUMENT_16, "size-4 shrink-0 fill-pencil")
     }
     let body: Vec<web.dom.Node> = [
         div("flex min-w-0 flex-col gap-1", [
-            el("div", "truncate text-base font-medium text-ink sm:text-sm", [set("title", r.name)], [txt("${name.title} "), say("span", "font-normal text-pencil", name.tags.clone())]),
-            div("flex flex-wrap items-center gap-1.5 text-sm text-pencil", move chips),
+            el("div", "truncate text-base font-medium text-ink sm:text-sm", [set("title", r.name)], [txt(web.text.glue([name.title, " "])), say("span", "font-normal text-pencil", name.tags)]),
+            div("flex flex-wrap items-center gap-1.5 text-sm text-pencil", chips),
         ]),
         div("flex items-center gap-4 text-sm text-soft tabular-nums sm:justify-end", [
             el("div", "sm:w-20 sm:text-right", [set("title", "Size")], [txt(match r.size { .Some(size) => web.format.bytes(size.to_f64()), .None => DASH.clone() })]),
             el("div", "flex items-center gap-0.5 data-dead:text-error sm:w-16 sm:justify-end", [
                 set_if(r.seeders == Option.Some(0), "data-dead", ""), set("title", "Seeders: peers that have the whole torrent"),
-            ], [svg(web.icon.arrow_up_16(), "size-4 shrink-0 fill-pencil"), txt(match r.seeders { .Some(n) => web.format.grouped(n.to_u64()), .None => DASH.clone() })]),
+            ], [svg(web.icon.ARROW_UP_16, "size-4 shrink-0 fill-pencil"), txt(match r.seeders { .Some(n) => web.format.grouped(n.to_u64()), .None => DASH.clone() })]),
             el("div", "text-pencil sm:w-9 sm:text-right", [set("title", "Published")], [txt(match r.published { .Some(at) => web.format.age(at.to_f64(), web.Browser.now()), .None => DASH.clone() })]),
             copies,
         ]),
@@ -314,10 +314,10 @@ fn result_row(r: core.Release, row: Row, move action: web.dom.Node) -> web.dom.N
         attrs.push(on("pointermove", .Torrents(.Point { id: id.clone() })))
         if row.tv { attrs.push(on("focus", .Torrents(.Point { id: id.clone() }))) }
     }
-    let main = if playable { link(row.href, classes, move attrs, move body) } else {
-        attrs.push(set("aria-label", "Copy the command that downloads ${r.name}"))
-        attrs.push(set("title", "Not a video. Copy \"${get_command(r)}\" to download it from a terminal."))
-        press(classes, if row.listed { .Torrents(.Copy { id }) } else { .Idle }, move attrs, move body)
+    let main = if playable { link(row.href, classes, attrs, body) } else {
+        attrs.push(set("aria-label", web.text.glue(["Copy the command that downloads ", r.name])))
+        attrs.push(set("title", web.text.glue(["Not a video. Copy \"", get_command(r), "\" to download it from a terminal."])))
+        press(classes, if row.listed { .Torrents(.Copy { id }) } else { .Idle }, attrs, body)
     }
     box("li", "flex scroll-my-24 items-center gap-1", [main, action])
 }
@@ -326,19 +326,19 @@ fn result_row(r: core.Release, row: Row, move action: web.dom.Node) -> web.dom.N
 const SHOWN: u64 = 6
 const RECENT: str = "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-1.5 rounded-lg px-3 py-2.5 hover:bg-white/5"
 
-fn unfinished_row(p: web.storage.Position) -> web.dom.Node {
+fn unfinished_row(p: web.storage.Position) -> web.dom.Node needs { Page } {
     let name = web.release.readable(web.release.file_name(p.path))
     box("li", "group/row relative", [
         link(web.route.watch(p.id, .Some(p.file)), "$RECENT pr-12", [], [
             div("flex min-w-0 flex-col gap-1.5", [
-                div("truncate text-base font-medium text-ink sm:text-sm", [txt("${name.title} "), say("span", "font-normal text-pencil", name.tags.clone())]),
+                div("truncate text-base font-medium text-ink sm:text-sm", [txt(web.text.glue([name.title, " "])), say("span", "font-normal text-pencil", name.tags)]),
                 meter(p.time / p.duration, "Watched", false),
             ]),
-            say("div", "text-sm text-soft tabular-nums", "${web.format.clock(p.duration - p.time)} left"),
+            say("div", "text-sm text-soft tabular-nums", web.text.glue([web.format.clock(p.duration - p.time), " left"])),
         ]),
         press("absolute top-1/2 right-0 hit-area flex size-7 -translate-y-1/2 items-center justify-center rounded-md hover:bg-white/10", .Torrents(.Forget { id: p.id.clone(), file: p.file }), [
-            set("aria-label", "Forget where ${name.title} stopped"), set("title", "Forget this position"),
-        ], [svg(web.icon.x_mark_16(), "size-4 fill-pencil")]),
+            set("aria-label", web.text.glue(["Forget where ", name.title, " stopped"])), set("title", "Forget this position"),
+        ], [svg(web.icon.X_MARK_16, "size-4 fill-pencil")]),
     ])
 }
 
@@ -355,7 +355,7 @@ fn job_summary(job: core.Job) -> str {
 }
 
 /// What there is to pick up again, shown before a search: unfinished videos first, then the latest downloads.
-fn recent_view(a: App) -> web.dom.Node {
+fn recent_view(a: App) -> web.dom.Node needs { Page } {
     let kept = a.torrents.unfinished
     let others = [i for i in 0..a.jobs.all.len() if !kept.any { p => p.id == a.jobs.all[i].id.hex() }]
     if kept.is_empty() && others.is_empty() {
@@ -366,14 +366,14 @@ fn recent_view(a: App) -> web.dom.Node {
         })
     }
     let videos: Vec<web.dom.Node> = []
-    for i in 0..kept.len() { if i < SHOWN { videos.push(unfinished_row(kept[i]).keyed("${kept[i].id}:${kept[i].file}")) } }
+    for i in 0..kept.len() { if i < SHOWN { videos.push(unfinished_row(kept[i]).keyed(web.text.glue([kept[i].id, ":", web.text.whole(kept[i].file.to_u64())]))) } }
     let downloads: Vec<web.dom.Node> = []
     for i in 0..others.len() {
         if i >= SHOWN { break }
         let job = a.jobs.all[others[i]]
         let name = job_name(job)
         downloads.push(box("li", "", [link(web.route.watch(job.id.hex(), .None), RECENT, [], [
-            div("truncate text-base font-medium text-ink sm:text-sm", [txt("${name.title} "), say("span", "font-normal text-pencil", name.tags.clone())]),
+            div("truncate text-base font-medium text-ink sm:text-sm", [txt(web.text.glue([name.title, " "])), say("span", "font-normal text-pencil", name.tags)]),
             el("div", "text-sm text-soft tabular-nums data-failed:text-error", [set_if(job.status is .Error { .. }, "data-failed", "")], [txt(job_summary(job))]),
         ])]).keyed(job.id.hex()))
     }
@@ -381,17 +381,21 @@ fn recent_view(a: App) -> web.dom.Node {
         if videos.is_empty() { none() } else {
             el("section", "flex flex-col gap-1", [set("aria-labelledby", "continue")], [
                 el("h2", "text-sm font-medium text-pencil", [set("id", "continue")], [txt("Continue watching")]),
-                el("ul", "-mx-3", [set("role", "list")], move videos),
+                el("ul", "-mx-3", [set("role", "list")], videos),
             ])
         },
         if downloads.is_empty() { none() } else {
             el("section", "flex flex-col gap-1", [set("aria-labelledby", "downloads")], [
                 div("flex items-baseline justify-between", [
                     el("h2", "text-sm font-medium text-pencil", [set("id", "downloads")], [txt("Downloads")]),
-                    if others.len() > SHOWN { link("/downloads", "rounded-sm text-sm text-soft hover:text-ink", [], [txt("All ${a.jobs.all.len()}")]) } else { none() },
+                    if others.len() > SHOWN { link("/downloads", "rounded-sm text-sm text-soft hover:text-ink", [], [txt(web.text.glue(["All ", web.text.whole(a.jobs.all.len())]))]) } else { none() },
                 ]),
-                el("ul", "-mx-3", [set("role", "list")], move downloads),
+                el("ul", "-mx-3", [set("role", "list")], downloads),
             ])
         },
     ])
+}
+
+fn category_name(c: core.Category) -> str {
+    match c { .Video => "video", .Audio => "audio", .Software => "software", .Book => "book", .Game => "game", .Dataset => "dataset", .Other => "other" }
 }

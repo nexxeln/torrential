@@ -34,11 +34,42 @@ pub fn trim(s: str) -> str {
     if from < to { s[from..to].clone() } else { "" }
 }
 
+/// `s.toUpperCase()`
+pub fn upper(s: str) -> str needs { web.js.Js } { web.js.text(s).call("toUpperCase", []).to_text() }
+
 /// `s` with its first character in upper case. One outside the basic plane stays, as `s[0]` is half of it.
-pub fn capitalized(s: str) -> str {
-    if s.is_empty() || std.text.byte(s, 0) >= 0xf0 { return s.clone() }
-    let n = std.text.scalar_len(std.text.byte(s, 0))
-    "${std.text.upper(s[0..n])}${s[n..s.len()]}"
+pub fn capitalized(s: str) -> str needs { web.js.Js } {
+    let first = if s.is_empty() { 0 } else { std.text.byte(s, 0) }
+    if first < 0x80 && !(first >= 'a' && first <= 'z') || first >= 0xf0 { return s.clone() }
+    let n = std.text.scalar_len(first)
+    let rest = s[n..s.len()]
+    if n == 1 {
+        let out = ""
+        std.text.push_byte(mut out, first - 32)
+        std.text.push(mut out, rest)
+        return out
+    }
+    "${upper(s[0..n])}$rest"
+}
+
+/// `s` with every `what` as `with`.
+pub fn swapped(s: str, what: str, with: str) -> str { core.text.join(core.text.split(s, what), with) }
+
+/// Digits with at most one point, as a number, and NaN for anything else. More than fifteen digits may be off by the last.
+pub fn decimal(s: str) -> f64 {
+    let whole: f64 = 0.0
+    let scale: f64 = 1.0
+    let point = false
+    let some = false
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == '.' && !point { point = true } else if is_digit(b) {
+            some = true
+            whole = whole * 10.0 + (b - '0').to_f64()
+            if point { scale *= 10.0 }
+        } else { return std.f64.NAN }
+    }
+    if some { whole / scale } else { std.f64.NAN }
 }
 
 pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
@@ -49,35 +80,43 @@ pub fn round(x: f64) -> f64 {
     if x - whole >= 0.5 { whole + 1.0 } else { whole }
 }
 
-/// `x.toFixed(digits)`
-pub fn fixed(x: f64, digits: u64) -> str { std.text.fmt_f64_fixed(x, digits) }
-
-/// `String(x)`
-pub fn number(x: f64) -> str {
+/// `x.toFixed(digits)`, with at most three digits.
+pub fn fixed(x: f64, digits: u64) -> str {
     if std.f64.is_nan(x) { return "NaN" }
-    if std.f64.is_infinite(x) { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
-    if x == 0.0 { return "0" }
-    if std.f64.fract(x) == 0.0 && x < 9.0e15 && x > -9.0e15 { return "${x.to_i64()}" }
-    let short = ""
-    std.text.push_f64_shortest_compact(mut short, x)
-    let e = std.text.find(short, "e") ?? return short
-    let sign = if x < 0.0 { "-" } else { "" }
-    let digits = std.text.replace(short[sign.len()..e].clone(), ".", "")
-    let power = std.text.parse_i64(short[e + 1..short.len()]) ?? 0
-    let count = digits.len().to_i64()
-    if power >= 0 && power < 21 {
-        if count <= power + 1 { return "$sign$digits${zeros(power + 1 - count)}" }
-        return "$sign${digits[0..(power + 1).to_u64()]}.${digits[(power + 1).to_u64()..digits.len()]}"
+    let bits = x.to_bits()
+    let exponent = (bits >> 52) & 0x7ff
+    let scale: u64 = [1u64, 10, 100, 1000][digits]
+    // The digits of `x` without its point: `x` is this many halves of a power of two, which go in 63 bits.
+    let exact = (bits & 0xf_ffff_ffff_ffff | 0x10_0000_0000_0000) * scale
+    let n: u64 = if exponent >= 1075 { std.f64.abs(x).to_u64() * scale } else {
+        let down = 1075 - exponent
+        if down > 63 { 0 } else { ((exact >> (down - 1)) + 1) >> 1 }
     }
-    if power < 0 && power >= -6 { return "${sign}0.${zeros(-power - 1)}$digits" }
-    let rest = if count > 1 { ".${digits[1..digits.len()]}" } else { "" }
-    "$sign${digits[0..1]}${rest}e${if power > 0 { "+" } else { "" }}$power"
+    pointed(x < 0.0, n, digits)
 }
 
-fn zeros(n: i64) -> str {
-    let out = ""
-    for _ in 0..n { std.text.push(mut out, "0") }
-    out
+/// `n` with a point before its last `after` digits.
+fn pointed(minus: bool, n: u64, after: u64) -> str {
+    let digits = "$n"
+    while digits.len() <= after { digits = "0$digits" }
+    let whole = digits.len() - after
+    let sign = if minus { "-" } else { "" }
+    if after == 0 { "$sign$digits" } else { "$sign${digits[0..whole]}.${digits[whole..digits.len()]}" }
+}
+
+/// `String(x)`. The browser is asked only about what takes more than fifteen digits, or an exponent.
+pub fn number(x: f64) -> str needs { web.js.Js } {
+    let size = std.f64.abs(x)
+    let scale: f64 = 1.0
+    if size < 1.0e15 && (size == 0.0 || size >= 0.000001) {
+        for after in 0..16u64 {
+            let n = std.f64.floor(size * scale + 0.5)
+            if n >= 1.0e15 { break }
+            if n / scale == size { return pointed(x < 0.0, n.to_u64(), after) }
+            scale *= 10.0
+        }
+    }
+    web.js.num(x).to_text()
 }
 
 /// Parts of one line that are there, with `between` in the middle.
@@ -88,18 +127,82 @@ pub fn joined(parts: [Option<str>], between: str) -> str {
 }
 
 /// `encodeURIComponent(s)`
-pub fn encoded(s: str) -> str {
+pub fn encoded(s: str) -> str { escaped(s, "-_.!~*'()") }
+
+/// A value of a query, as `URLSearchParams` writes it.
+pub fn form(s: str) -> str { core.text.join(core.text.split(escaped(s, "*-._ "), " "), "+") }
+
+/// `s` with every byte that is no letter, no digit and not in `kept` as `%` and hex.
+fn escaped(s: str, kept: str) -> str {
     let out = ""
-    std.url.encode_component(mut out, s)
-    for kept in ["!", "'", "(", ")", "*"] {
-        out = std.text.replace(out, "%${std.text.fmt_hex_u64_upper(std.text.byte(kept, 0).to_u64(), 2)}", kept)
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        let stays = is_digit(b) || (b | 32) >= 'a' && (b | 32) <= 'z'
+        for j in 0..kept.len() { if std.text.byte(kept, j) == b { stays = true } }
+        if stays { std.text.push_byte(mut out, b) } else {
+            std.text.push_byte(mut out, '%')
+            for half in [b >> 4, b & 15] { std.text.push_byte(mut out, if half < 10 { '0' + half } else { 'A' + half - 10 }) }
+        }
     }
     out
 }
 
-/// A value of a query, as `URLSearchParams` writes it.
-pub fn form(s: str) -> str {
-    let out = ""
-    std.url.encode_form(mut out, s)
-    out
+/// The bytes of `s` with its `%` escapes undone, and whether each `%` started one.
+pub fn unescaped(s: str) -> (Vec<u8>, bool) {
+    let out: Vec<u8> = []
+    let whole = true
+    let i: u64 = 0
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        i += 1
+        if b == '%' {
+            let high: Option<u8> = if i + 1 < s.len() { std.enc.hex_nibble(std.text.byte(s, i)) } else { .None }
+            let low: Option<u8> = if i + 1 < s.len() { std.enc.hex_nibble(std.text.byte(s, i + 1)) } else { .None }
+            if high is .Some(h) && low is .Some(l) {
+                b = h << 4 | l
+                i += 2
+            } else { whole = false }
+        }
+        out.push(b)
+    }
+    (out, whole)
+}
+
+/// The parts one after another. A string with `$` in it does the same in more than twice the code where it is written.
+@inline(never) pub fn glue(parts: [[u8]]) -> str {
+    let all: Vec<u8> = []
+    for p in parts { all.push_bytes(p) }
+    std.text.from_utf8_lossy(all)
+}
+
+/// A whole number in digits.
+@inline(never) pub fn whole(n: u64) -> str { "$n" }
+
+/// Tells texts apart by a number: a word of eight bytes at a time, each step of which can be undone, so that two texts
+/// that differ in one word never come out alike. `std`'s own hash withstands an attacker, and takes far longer.
+@inline(never) @overflow(wrap) pub fn hash(b: [u8]) -> u64 {
+    let h = b.len * 0x9E3779B97F4A7C15
+    let i: u64 = 0
+    while i + 8 <= b.len {
+        let w = b[i..i + 8]
+        let word = w[0].to_u64() | w[1].to_u64() << 8 | w[2].to_u64() << 16 | w[3].to_u64() << 24
+            | w[4].to_u64() << 32 | w[5].to_u64() << 40 | w[6].to_u64() << 48 | w[7].to_u64() << 56
+        h = (h ^ word) * 0xD6E8FEB86659FD93
+        h = h ^ h >> 32
+        i += 8
+    }
+    let rest: u64 = 0
+    while i < b.len {
+        rest = rest << 8 | b[i].to_u64()
+        i += 1
+    }
+    h = (h ^ rest) * 0xD6E8FEB86659FD93
+    h = (h ^ h >> 32) * 0x9E3779B97F4A7C15
+    h ^ h >> 29
+}
+
+test "a text's hash changes with any of its bytes, their order and their number" {
+    let texts = ["", "a", "b", "ab", "ba", "abcdefgh", "abcdefgi", "bbcdefgh", "abcdefgha", "abcdefghb", "/api/title/art?id=tt0000001&kind=poster", "/api/title/art?id=tt0000010&kind=poster"]
+    for i in 0..texts.len { for j in 0..i { assert hash(texts[i]) != hash(texts[j]) } }
+    assert hash("abcdefgha") == hash(web.text.glue(["abcd", "efgha"]))
 }

@@ -3,37 +3,36 @@
 /// position, and what plays in it for as long as a node with its tag and key stays in its place.
 namespace web.dom
 
-/// What an element has or does.
-pub enum Attr {
-    /// An HTML or SVG attribute.
-    Set { name: str, value: str },
-    /// One property of the element's style. The page's policy refuses whole `style` attributes.
-    Style { name: str, value: str },
-    /// A property of the element, such as an input's `value`, set when it differs from the element's own.
-    Text { name: str, value: str },
-    Flag { name: str, on: bool },
-    /// Sends `message` when the element hears `event`.
-    On { event: str, message: web.Msg },
-    /// Sends `message` with the element once it is on the page.
-    Ready { message: web.Msg },
-    /// Sends `message` when the element has left the page.
-    Gone { message: web.Msg },
-    /// Nothing, for an attribute an element has only sometimes.
-    No,
-}
+/// A node or an attribute that was drawn: its place in the `Draft`. Pages hand these around, and what they name is in one
+/// piece of memory that each drawing uses again.
+@derive(Copy)
+pub struct Node { at: u32 }
+@derive(Copy)
+pub struct Attr { at: u32 }
 
-pub struct Node {
-    /// Empty for text, and `NOTHING` for a place where nothing shows.
-    pub tag: str
-    /// Tells children of one parent apart when they move, come, and go.
-    pub key: str = ""
-    pub text: str = ""
-    pub attrs: Vec<Attr> = []
-    pub kids: Vec<Node> = []
-    /// What to build here, when the page does not show it with `stamp` already. The node then says no more than its tag
-    /// and key.
-    pub part: Option<web.Piece> = .None
-    pub stamp: Stamp = Stamp {}
+const NOWHERE: u32 = 0xFFFF_FFFF
+/// A place where nothing shows. The nodes after it keep theirs.
+pub const GAP: Node = Node { at: NOWHERE }
+/// Nothing, for an attribute an element has only sometimes.
+pub const NO: Attr = Attr { at: NOWHERE }
+
+/// What an attribute of a node is.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// An HTML or SVG attribute.
+    Set,
+    /// One property of the element's style. The page's policy refuses whole `style` attributes.
+    Style,
+    /// A property of the element, such as an input's `value`, set when it differs from the element's own.
+    Text,
+    /// A property that is true when there is a value.
+    Flag,
+    /// Sends its message when the element hears an event.
+    On,
+    /// Sends its message with the element once it is on the page.
+    Ready,
+    /// Sends its message when the element has left the page.
+    Gone,
 }
 
 /// Tells one look of a part from another. A part stays as it is for as long as its stamp does, so the stamp changes with
@@ -41,7 +40,259 @@ pub struct Node {
 @derive(Copy, Eq)
 pub struct Stamp { pub a: u64 = 0, pub b: u64 = 0 }
 
-pub const NOTHING: str = "!"
+/// Bytes of the draft.
+@derive(Copy)
+struct Span { at: u32 = 0, len: u32 = 0 }
+
+/// The tags of what is no element: text, and a gap.
+const WORDS: u32 = 0xFFFF_FFFE
+
+@derive(Copy)
+pub struct Drawn {
+    /// A name.
+    tag: u32 = NOWHERE
+    /// Tells children of one parent apart when they move, come, and go: a hash, or 0 for a child without a key.
+    key: u64 = 0
+    words: Span = Span {}
+    hash: u64 = 0
+    /// Where its attributes start in `Draft.worn`, and how many there are.
+    attrs: Span = Span {}
+    kids: Span = Span {}
+    /// What to build here, when the page does not show it with `stamp` already. The node then says no more than its tag
+    /// and key.
+    part: Option<web.Piece> = .None
+    stamp: Stamp = Stamp {}
+}
+
+@derive(Copy)
+pub struct Wears {
+    kind: Kind
+    /// Of the attribute, the property or the event.
+    name: u32
+    value: Span = Span {}
+    hash: u64 = 0
+    /// Its place among the draft's messages.
+    message: u64 = 0
+}
+
+/// One drawing of the page. Children are drawn before what holds them.
+pub struct Draft {
+    /// The tags, attributes and events the pages use. They stay from one drawing to the next.
+    names: Vec<str> = []
+    bytes: Vec<u8> = []
+    nodes: Vec<Drawn> = []
+    kids: Vec<Node> = []
+    attrs: Vec<Wears> = []
+    worn: Vec<Attr> = []
+    messages: Vec<web.Msg> = []
+    /// What `Browser.Live` answers with, so that nothing has to be handed from one part of a page to the next.
+    pub tv: bool = false
+    pub languages: web.js.Val = web.js.UNDEFINED
+}
+
+fn Draft.name(mut d: Draft, name: [u8]) -> u32 {
+    for i in 0..d.names.len() { if std.slice.eq<u8>(d.names[i], name) { return i.to_u32() } }
+    d.names.push(std.text.from_utf8_lossy(name))
+    (d.names.len() - 1).to_u32()
+}
+
+fn Draft.write(mut d: Draft, bytes: [u8]) -> Span {
+    let at = d.bytes.len().to_u32()
+    d.bytes.push_bytes(bytes)
+    Span { at, len: bytes.len.to_u32() }
+}
+
+fn Draft.read(d: Draft, s: Span) -> [u8] from {d} { d.bytes[s.at.to_u64()..(s.at + s.len).to_u64()] }
+
+fn Draft.node(mut d: Draft, n: Drawn) -> Node {
+    d.nodes.push(n)
+    Node { at: (d.nodes.len() - 1).to_u32() }
+}
+
+fn Draft.attr(mut d: Draft, a: Wears) -> Attr {
+    d.attrs.push(a)
+    Attr { at: (d.attrs.len() - 1).to_u32() }
+}
+
+fn Draft.classes(mut d: Draft, classes: [u8]) -> Attr {
+    let name = d.name("class")
+    let value = d.write(classes)
+    d.attr(Wears { kind: .Set, name, value, hash: web.text.hash(classes) })
+}
+
+/// Draws, and lets `Mounted` read what was drawn.
+pub service Pen {
+    fn element(tag: [u8], classes: [u8], attrs: [Attr], kids: [Node]) -> Node;
+    fn words(words: [u8]) -> Node;
+    fn part(tag: [u8], key: [u8], what: web.Piece, stamp: Stamp) -> Node;
+    fn key(n: Node, key: [u8]);
+    /// Gives a node one more attribute.
+    fn also(n: Node, a: Attr);
+    fn attr(kind: Kind, name: [u8], value: [u8]) -> Attr;
+    fn hears(kind: Kind, event: [u8], move message: web.Msg) -> Attr;
+
+    /// What `Browser.Live` answers with.
+    fn tv() -> bool;
+    fn languages() -> web.js.Val;
+    /// Forgets the last drawing.
+    fn clear();
+    fn drawn(n: Node) -> Drawn;
+    fn kid(n: Drawn, i: u32) -> Node;
+    fn wears(n: Drawn, i: u32) -> Wears;
+    /// A message, which the draft then no longer has.
+    fn message(at: u64) -> web.Msg;
+    /// Makes the element or the text of a node.
+    fn make(n: Drawn) -> web.js.Val;
+    /// Writes a node's text into a text the page has.
+    fn say(n: Drawn, at: web.js.Val);
+    fn put(a: Wears, on: web.js.Val);
+    fn remove(kind: Kind, name: u32, from: web.js.Val);
+    /// Sets a property unless the element already has it so.
+    fn hold(a: Wears, on: web.js.Val);
+    /// Calls `method`, which adds or removes a listener, for the event with this name.
+    fn listen(method: [u8], event: u32, on: web.js.Val, callback: web.js.Val);
+}
+
+const SVG: str = "http://www.w3.org/2000/svg"
+
+fn never<R>(so: bool) -> R requires so { never(so) }
+
+/// Where the one draft of a page is, for `Pen.Live` to reach. `std.hot` works out the key with a slow hash, so it is made
+/// once for each call from the browser and not for every element and attribute.
+pub struct Drafts { at: u64, key: std.hot.BoxKey<Draft> }
+
+/// `at` is what `std.hot.box_new` answered for a `Draft`.
+pub fn Drafts.of(at: u64) -> Drafts { Drafts { at, key: std.hot.box_key<Draft>() } }
+
+fn Drafts.with<R>(s: Drafts, f: |mut Draft| -> R from { f }) -> R {
+    match std.hot.try_box_lease<Draft>(s.at, s.key) {
+        .Claimed(held) => {
+            let (lease, d) = move held
+            let answer = f(mut d)
+            std.hot.box_restore<Draft>(move lease, move d)
+            answer
+        }
+        // Never: nothing drawn calls back into what draws. Stops the page's program if it ever does.
+        .Busy | .Invalid => never(false),
+    }
+}
+
+pub layer Pen.Live(draft: view Drafts): Pen needs { web.js.Js } {
+    fn element(tag: [u8], classes: [u8], attrs: [Attr], kids: [Node]) -> Node {
+        draft.with { mut d =>
+            let from = d.worn.len()
+            for a in attrs { if a.at != NOWHERE { d.worn.push(a) } }
+            if classes.len > 0 {
+                let a = d.classes(classes)
+                d.worn.push(a)
+            }
+            let under = Span { at: d.kids.len().to_u32(), len: kids.len.to_u32() }
+            for k in kids { d.kids.push(k) }
+            let tag = d.name(tag)
+            d.node(Drawn { tag, attrs: Span { at: from.to_u32(), len: (d.worn.len() - from).to_u32() }, kids: under })
+        }
+    }
+    fn words(words: [u8]) -> Node {
+        draft.with { mut d =>
+            let at = d.write(words)
+            d.node(Drawn { tag: WORDS, words: at, hash: web.text.hash(words) })
+        }
+    }
+    fn part(tag: [u8], key: [u8], what: web.Piece, stamp: Stamp) -> Node {
+        draft.with { mut d =>
+            let tag = d.name(tag)
+            d.node(Drawn { tag, key: key_of(key), part: .Some(what), stamp })
+        }
+    }
+    fn key(n: Node, key: [u8]) {
+        if n.at == NOWHERE { return }
+        draft.with { mut d => d.nodes[n.at.to_u64()].key = key_of(key) }
+    }
+    fn also(n: Node, a: Attr) {
+        if a.at == NOWHERE { return }
+        draft.with { mut d =>
+            let had = d.nodes[n.at.to_u64()].attrs
+            let from = had.at
+            if (had.at + had.len).to_u64() != d.worn.len() {
+                from = d.worn.len().to_u32()
+                for i in had.at..had.at + had.len { d.worn.push(d.worn[i.to_u64()]) }
+            }
+            d.worn.push(a)
+            d.nodes[n.at.to_u64()].attrs = Span { at: from, len: had.len + 1 }
+        }
+    }
+    fn attr(kind: Kind, name: [u8], value: [u8]) -> Attr {
+        draft.with { mut d =>
+            let name = d.name(name)
+            let at = d.write(value)
+            d.attr(Wears { kind, name, value: at, hash: web.text.hash(value) })
+        }
+    }
+    fn hears(kind: Kind, event: [u8], move message: web.Msg) -> Attr {
+        let given: Option<web.Msg> = .Some(move message)
+        draft.with { mut d =>
+            let name = d.name(event)
+            if std.mem.replace(mut given, .None) is .Some(m) { d.messages.push(move m) }
+            d.attr(Wears { kind, name, message: d.messages.len() - 1 })
+        }
+    }
+    fn tv() -> bool { draft.with { mut d => d.tv } }
+    fn languages() -> web.js.Val { draft.with { mut d => d.languages } }
+    fn clear() {
+        draft.with { mut d =>
+            d.bytes.clear()
+            d.nodes.clear()
+            d.kids.clear()
+            d.attrs.clear()
+            d.worn.clear()
+            d.messages.clear()
+        }
+    }
+    fn drawn(n: Node) -> Drawn {
+        if n.at == NOWHERE { return Drawn {} }
+        draft.with { mut d => d.nodes[n.at.to_u64()] }
+    }
+    fn kid(n: Drawn, i: u32) -> Node { draft.with { mut d => d.kids[(n.kids.at + i).to_u64()] } }
+    fn wears(n: Drawn, i: u32) -> Wears { draft.with { mut d => d.attrs[d.worn[(n.attrs.at + i).to_u64()].at.to_u64()] } }
+    fn message(at: u64) -> web.Msg { draft.with { mut d => std.mem.replace(mut d.messages[at], web.Msg.Idle) } }
+    fn make(n: Drawn) -> web.js.Val {
+        let doc = web.js.document()
+        draft.with { mut d =>
+            if n.tag == WORDS { doc.call("createTextNode", [web.js.text(d.read(n.words))]) } else {
+                let tag = d.names[n.tag.to_u64()]
+                if tag == "svg" || tag == "path" { doc.call("createElementNS", [web.js.text(SVG), web.js.text(tag)]) } else { doc.call("createElement", [web.js.text(tag)]) }
+            }
+        }
+    }
+    fn say(n: Drawn, at: web.js.Val) { draft.with { mut d => at.set_text("data", d.read(n.words)) } }
+    fn put(a: Wears, on: web.js.Val) {
+        draft.with { mut d =>
+            let name = d.names[a.name.to_u64()]
+            let value = d.read(a.value)
+            if a.kind == Kind.Style { let _ = on.get("style").call("setProperty", [web.js.text(name), web.js.text(value)]) } else { on.set_attribute(name, value) }
+        }
+    }
+    fn remove(kind: Kind, name: u32, from: web.js.Val) {
+        draft.with { mut d =>
+            let name = web.js.text(d.names[name.to_u64()])
+            if kind == Kind.Style { let _ = from.get("style").call("removeProperty", [name]) } else { let _ = from.call("removeAttribute", [name]) }
+        }
+    }
+    fn hold(a: Wears, on: web.js.Val) {
+        draft.with { mut d =>
+            let name = d.names[a.name.to_u64()]
+            let has = on.get(name)
+            if a.kind == Kind.Text {
+                if !std.slice.eq<u8>(has.to_bytes(), d.read(a.value)) { on.set_text(name, d.read(a.value)) }
+            } else if has.truthy() != (a.value.len > 0) { on.set(name, web.js.bool(a.value.len > 0)) }
+        }
+    }
+    fn listen(method: [u8], event: u32, on: web.js.Val, callback: web.js.Val) {
+        draft.with { mut d => let _ = on.call(method, [web.js.text(d.names[event.to_u64()]), callback]) }
+    }
+}
+
+fn key_of(key: [u8]) -> u64 { if key.len == 0 { 0 } else { web.text.hash(key) | 1 } }
 
 /// A message waiting for the browser to call back.
 struct Slot {
@@ -123,17 +374,24 @@ pub fn Slots.settle(mut s: Slots, promise: web.js.Val, move kept: web.Msg, move 
     a
 }
 
-struct Listener { event: str, slot: u32, callback: web.js.Val }
+@derive(Copy)
+struct Listener { event: u32, slot: u32, callback: web.js.Val }
 
-/// A node on the page.
+/// An attribute or a style an element has.
+@derive(Copy)
+struct Worn { kind: Kind, name: u32, hash: u64 }
+
+/// A node on the page. What it says is kept as hashes, which tell when it has to change.
 pub struct Mounted {
-    tag: str
-    key: str
-    text: str = ""
-    attrs: Vec<Attr> = []
+    tag: u32
+    key: u64
+    hash: u64 = 0
+    worn: Vec<Worn> = []
     pub element: web.js.Val
     kids: Vec<Mounted> = []
     listeners: Vec<Listener> = []
+    /// Sent when it leaves the page.
+    gone: Vec<web.Msg> = []
     /// That of the part it shows.
     stamp: Stamp = Stamp {}
 }
@@ -141,51 +399,39 @@ pub struct Mounted {
 /// What drawing asks the app to hear once the page is up to date.
 pub struct Told { pub message: web.Msg, pub element: web.js.Val }
 
-const SVG: str = "http://www.w3.org/2000/svg"
-
 /// A tree that is nowhere.
-pub fn unmounted() -> Mounted { Mounted { tag: "", key: "", element: web.js.UNDEFINED } }
+pub fn unmounted() -> Mounted { Mounted { tag: NOWHERE, key: 0, element: web.js.UNDEFINED } }
 
 /// Puts a tree that starts empty under `root`, an element already on the page.
-pub fn mount(root: web.js.Val) -> Mounted needs { web.js.Js } {
-    Mounted { tag: "div", key: "", element: root.keep() }
-}
+pub fn mount(root: web.js.Val) -> Mounted needs { web.js.Js } { Mounted { tag: NOWHERE, key: 0, element: root.keep() } }
 
 /// Makes the page under `m` read as `kids`, whose parts show `app`.
-pub fn Mounted.show(mut m: Mounted, app: web.App, mut slots: Slots, move kids: Vec<Node>, mut told: Vec<Told>) needs { web.Page } {
-    patch_kids(mut m, app, mut slots, move kids, mut told)
+pub fn Mounted.show(mut m: Mounted, app: web.App, mut slots: Slots, kids: [Node], mut told: Vec<Told>) needs { web.Page } {
+    patch_kids(mut m, app, mut slots, Pen.drawn(Pen.element("div", "", [], kids)), mut told)
 }
 
-fn create(app: web.App, mut slots: Slots, move node: Node, mut told: Vec<Told>) -> Mounted needs { web.Page } {
-    if node.part is .Some(part) {
-        let made = create(app, mut slots, web.part_view(app, part).keyed(node.key), mut told)
-        made.stamp = node.stamp
+fn create(app: web.App, mut slots: Slots, n: Drawn, mut told: Vec<Told>) -> Mounted needs { web.Page } {
+    if n.part is .Some(part) {
+        let made = create(app, mut slots, Pen.drawn(web.part_view(app, part)), mut told)
+        made.key = n.key
+        made.stamp = n.stamp
         return made
     }
-    if node.tag == NOTHING { return Mounted { tag: node.tag, key: node.key, element: web.js.UNDEFINED } }
-    let doc = web.js.document()
-    if node.tag.is_empty() {
-        let element = doc.call("createTextNode", [web.js.text(node.text)]).keep()
-        return Mounted { tag: "", key: node.key, text: node.text, element }
-    }
-    let element = if node.tag == "svg" || node.tag == "path" {
-        doc.call("createElementNS", [web.js.text(SVG), web.js.text(node.tag)]).keep()
-    } else {
-        doc.call("createElement", [web.js.text(node.tag)]).keep()
-    }
-    let made = Mounted { tag: node.tag, key: node.key, element }
-    patch_kids(mut made, app, mut slots, move node.kids, mut told)
-    patch_attrs(mut made, mut slots, move node.attrs)
-    for a in made.attrs {
-        if a is .Ready { message } { told.push(Told { message: message.clone(), element }) }
+    if n.tag == NOWHERE { return Mounted { tag: n.tag, key: 0, element: web.js.UNDEFINED } }
+    let element = Pen.make(n).keep()
+    let made = Mounted { tag: n.tag, key: n.key, hash: n.hash, element }
+    if n.tag == WORDS { return made }
+    patch_kids(mut made, app, mut slots, n, mut told)
+    patch_attrs(mut made, mut slots, n)
+    for i in 0..n.attrs.len {
+        let a = Pen.wears(n, i)
+        if a.kind == Kind.Ready { told.push(Told { message: Pen.message(a.message), element }) }
     }
     made
 }
 
 fn discard(mut slots: Slots, move m: Mounted, mut told: Vec<Told>) needs { web.js.Js } {
-    for a in m.attrs {
-        if a is .Gone { message } { told.push(Told { message: message.clone(), element: web.js.UNDEFINED }) }
-    }
+    for message in move m.gone { told.push(Told { message, element: web.js.UNDEFINED }) }
     for l in m.listeners {
         slots.drop(l.slot)
         l.callback.release()
@@ -194,40 +440,41 @@ fn discard(mut slots: Slots, move m: Mounted, mut told: Vec<Told>) needs { web.j
     m.element.release()
 }
 
-fn patch(mut m: Mounted, app: web.App, mut slots: Slots, move node: Node, mut told: Vec<Told>) needs { web.Page } {
-    if node.part is .Some(part) {
-        if m.stamp == node.stamp { return }
-        patch(mut m, app, mut slots, web.part_view(app, part), mut told)
-        m.stamp = node.stamp
+fn patch(mut m: Mounted, app: web.App, mut slots: Slots, n: Drawn, mut told: Vec<Told>) needs { web.Page } {
+    if n.part is .Some(part) {
+        if m.stamp == n.stamp { return }
+        patch(mut m, app, mut slots, Pen.drawn(web.part_view(app, part)), mut told)
+        m.stamp = n.stamp
         return
     }
     m.stamp = Stamp {}
-    if node.tag == NOTHING { return }
-    if node.tag.is_empty() {
-        if m.text != node.text { m.element.set_text("data", node.text) }
-        m.text = move node.text
+    if n.tag == NOWHERE { return }
+    if n.tag == WORDS {
+        if m.hash != n.hash { Pen.say(n, m.element) }
+        m.hash = n.hash
         return
     }
-    patch_kids(mut m, app, mut slots, move node.kids, mut told)
-    patch_attrs(mut m, mut slots, move node.attrs)
+    patch_kids(mut m, app, mut slots, n, mut told)
+    patch_attrs(mut m, mut slots, n)
 }
 
 /// A child without a key takes the place of the one that stood where it stands, and a child with a
 /// key that of the one with its key, when their tags match.
-fn place_before(old: Vec<Option<Mounted>>, i: u64, node: Node) -> Option<u64> {
-    if node.key.is_empty() {
+fn place_before(old: Vec<Option<Mounted>>, i: u64, n: Drawn) -> Option<u64> {
+    if n.key == 0 {
         if i >= old.len() { return .None }
-        return match old[i] { .Some(o) => if o.key.is_empty() && o.tag == node.tag { .Some(i) } else { .None }, .None => .None }
+        return match old[i] { .Some(o) => if o.key == 0 && o.tag == n.tag { .Some(i) } else { .None }, .None => .None }
     }
     for j in 0..old.len() {
         let at = (i + j) % old.len()
-        if old[at] is .Some(o) { if o.key == node.key && o.tag == node.tag { return .Some(at) } }
+        if old[at] is .Some(o) { if o.key == n.key && o.tag == n.tag { return .Some(at) } }
     }
     .None
 }
 
-fn patch_kids(mut m: Mounted, app: web.App, mut slots: Slots, move kids: Vec<Node>, mut told: Vec<Told>) needs { web.Page } {
-    if kids.is_empty() && m.kids.is_empty() { return }
+fn patch_kids(mut m: Mounted, app: web.App, mut slots: Slots, n: Drawn, mut told: Vec<Told>) needs { web.Page } {
+    if n.kids.len == 0 && m.kids.is_empty() { return }
+    let kids = [Pen.drawn(Pen.kid(n, i)) for i in 0..n.kids.len]
     let old: Vec<Option<Mounted>> = []
     for kid in move std.mem.take(mut m.kids) { old.push(Option.Some(move kid)) }
     // What each new child was before, found first so that what goes leaves the page before anything moves.
@@ -245,13 +492,13 @@ fn patch_kids(mut m: Mounted, app: web.App, mut slots: Slots, move kids: Vec<Nod
         }
     }
     let i: u64 = 0
-    for kid in move kids {
+    for kid in kids {
         match std.mem.take(mut stays[i]) {
             .Some(o) => {
-                patch(mut o, app, mut slots, move kid, mut told)
+                patch(mut o, app, mut slots, kid, mut told)
                 m.kids.push(move o)
             }
-            .None => m.kids.push(create(app, mut slots, move kid, mut told)),
+            .None => m.kids.push(create(app, mut slots, kid, mut told)),
         }
         i += 1
     }
@@ -272,73 +519,46 @@ fn patch_kids(mut m: Mounted, app: web.App, mut slots: Slots, move kids: Vec<Nod
     }
 }
 
-fn style_of(m: Mounted, name: str) -> Option<view str> {
-    for a in m.attrs { if a is .Style { name: n, value } { if n == name { return .Some(value) } } }
-    .None
-}
+/// Which of an element's attributes is `a`, whatever it says.
+fn Mounted.wears(m: Mounted, a: Wears) -> Option<u64> { m.worn.find_index({ w => w.kind == a.kind && w.name == a.name }) }
 
-fn attr_of(m: Mounted, name: str) -> Option<view str> {
-    for a in m.attrs { if a is .Set { name: n, value } { if n == name { return .Some(value) } } }
-    .None
-}
-
-fn patch_attrs(mut m: Mounted, mut slots: Slots, move attrs: Vec<Attr>) needs { web.js.Js } {
+fn patch_attrs(mut m: Mounted, mut slots: Slots, n: Drawn) needs { web.js.Js, Pen } {
+    let worn: Vec<Worn> = []
     let kept: Vec<Listener> = []
-    for a in attrs {
-        match a {
-            .Set { name, value } => {
-                let same = match attr_of(m, name) { .Some(v) => v == value, .None => false }
-                if !same { m.element.set_attribute(name, value) }
+    m.gone.clear()
+    for i in 0..n.attrs.len {
+        let a = Pen.wears(n, i)
+        match a.kind {
+            .Set | .Style => {
+                let same = match m.wears(a) { .Some(at) => m.worn[at].hash == a.hash, .None => false }
+                if !same { Pen.put(a, m.element) }
+                worn.push(Worn { kind: a.kind, name: a.name, hash: a.hash })
             }
-            .Style { name, value } => {
-                let same = match style_of(m, name) { .Some(v) => v == value, .None => false }
-                if !same { let _ = m.element.get("style").call("setProperty", [web.js.text(name), web.js.text(value)]) }
-            }
-            .Text { name, value } => {
-                if m.element.get(name).to_text() != value { m.element.set_text(name, value) }
-            }
-            .Flag { name, on } => {
-                if m.element.get(name).truthy() != on { m.element.set(name, web.js.bool(on)) }
-            }
-            .On { event, message } => {
-                match m.listeners.find_index({ l => l.event == event }) {
-                    .Some(at) => {
-                        let l = m.listeners[at]
-                        slots.slots[(l.slot % PLACES).to_u64()].message = Option.Some(message.clone())
-                        kept.push(Listener { event: event.clone(), slot: l.slot, callback: l.callback })
-                        let _ = m.listeners.try_remove(at)
-                    }
-                    .None => {
-                        let slot = slots.add(message.clone(), false)
-                        let callback = web.js.callback(slot).keep()
-                        let _ = m.element.call("addEventListener", [web.js.text(event), callback])
-                        kept.push(Listener { event: event.clone(), slot, callback })
-                    }
+            .Text | .Flag => Pen.hold(a, m.element),
+            .On => match m.listeners.find_index({ l => l.event == a.name }) {
+                .Some(at) => {
+                    let l = m.listeners[at]
+                    slots.slots[(l.slot % PLACES).to_u64()].message = Option.Some(Pen.message(a.message))
+                    kept.push(l)
+                    let _ = m.listeners.try_remove(at)
                 }
-            }
-            .Ready { .. } => {}
-            .Gone { .. } => {}
-            .No => {}
+                .None => {
+                    let slot = slots.add(Pen.message(a.message), false)
+                    let callback = web.js.callback(slot).keep()
+                    Pen.listen("addEventListener", a.name, m.element, callback)
+                    kept.push(Listener { event: a.name, slot, callback })
+                }
+            },
+            .Gone => m.gone.push(Pen.message(a.message)),
+            .Ready => {}
         }
     }
     for l in m.listeners {
-        let _ = m.element.call("removeEventListener", [web.js.text(l.event), l.callback])
+        Pen.listen("removeEventListener", l.event, m.element, l.callback)
         slots.drop(l.slot)
         l.callback.release()
     }
-    for b in m.attrs {
-        match b {
-            .Set { name, .. } => {
-                let still = attrs.any { a => a is .Set { name: n, .. } && n == name }
-                if !still { let _ = m.element.call("removeAttribute", [web.js.text(name)]) }
-            }
-            .Style { name, .. } => {
-                let still = attrs.any { a => a is .Style { name: n, .. } && n == name }
-                if !still { let _ = m.element.get("style").call("removeProperty", [web.js.text(name)]) }
-            }
-            _ => {}
-        }
-    }
+    for w in m.worn { if !(worn.any { x => x.kind == w.kind && x.name == w.name }) { Pen.remove(w.kind, w.name, m.element) } }
     m.listeners = move kept
-    m.attrs = move attrs
+    m.worn = move worn
 }

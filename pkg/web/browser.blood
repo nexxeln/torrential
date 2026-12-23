@@ -16,12 +16,12 @@ pub service Browser {
     fn day(unix: f64) -> (i64, u64, u64);
 }
 
-/// `names` is an `Intl.DisplayNames` of languages.
-pub layer Browser.Live(on_tv: bool, names: web.js.Val): Browser needs { web.js.Js } {
-    fn tv() -> bool { on_tv }
+pub layer Browser.Live: Browser needs { web.js.Js, web.dom.Pen } {
+    fn tv() -> bool { web.dom.Pen.tv() }
     fn now() -> f64 { web.js.GLOBAL.get("Date").call("now", []).number() / 1000.0 }
     fn steady() -> f64 { web.js.GLOBAL.get("performance").call("now", []).number() }
     fn language(code: str) -> str {
+        let names = web.dom.Pen.languages()
         let name = names.call("of", [web.js.text(code)])
         if name.exists() { name.to_text() } else { code.clone() }
     }
@@ -44,4 +44,4 @@ pub layer Browser.Fixed: Browser {
 }
 
 /// What a page runs in.
-pub bundle Page = { web.js.Js, Browser }
+pub bundle Page = { web.js.Js, Browser, web.dom.Pen }

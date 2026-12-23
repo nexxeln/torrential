@@ -47,9 +47,6 @@ fn App.devices_poll(mut a: App) needs { Page } {
     let _ = a.ask("/api/devices", .Devices(.Listed { asked: a.devices.latest }))
 }
 
-@derive(core.Wire)
-struct DeviceId { id: str }
-
 fn App.devices_act(mut a: App, path: str, body: str) needs { Page } {
     a.devices.busy = true
     a.devices.problem = .None
@@ -72,7 +69,7 @@ fn App.devices_heard(mut a: App, move m: DevicesMsg, reply: web.api.Reply) needs
             a.devices.state = match (try reply.read<web.api.DeviceList>()) { .Ok(list) => .Ready(list), .Err(error) => .Failed(error) }
         }
         .Add => a.devices_act("/api/devices/add", "{}"),
-        .Remove { id } => a.devices_act("/api/devices/remove", core.json.encode(DeviceId { id })),
+        .Remove { id } => a.devices_act("/api/devices/remove", web.wire.only("id", id)),
         .Acted { visit, asked } => {
             if visit != a.scope { return }
             match (try reply.read<web.api.DeviceList>()) {
@@ -85,63 +82,63 @@ fn App.devices_heard(mut a: App, move m: DevicesMsg, reply: web.api.Reply) needs
 }
 
 /// A QR code drawn from the engine's rows, dark on light whatever the page around it.
-fn qr(rows: Vec<str>, label: str) -> web.dom.Node {
+fn qr(rows: Vec<str>, label: [u8]) -> web.dom.Node needs { Page } {
     let size = rows.len() + 2 * QUIET
     let path = ""
     for y in 0..rows.len() {
-        for x in 0..rows[y].len() { if std.text.byte(rows[y], x) == '1' { std.text.push(mut path, "M${x + QUIET} ${y + QUIET}h1v1h-1z") } }
+        for x in 0..rows[y].len() { if std.text.byte(rows[y], x) == '1' { std.text.push(mut path, web.text.glue(["M", web.text.whole(x + QUIET), " ", web.text.whole(y + QUIET), "h1v1h-1z"])) } }
     }
     el("svg", "size-52 shrink-0 rounded-xl bg-white", [
-        set("viewBox", "0 0 $size $size"), set("role", "img"), set("aria-label", label), set("shape-rendering", "crispEdges"),
+        set("viewBox", web.text.glue(["0 0 ", web.text.whole(size), " ", web.text.whole(size)])), set("role", "img"), set("aria-label", label), set("shape-rendering", "crispEdges"),
     ], [el("path", "", [set("d", path), set("fill", "#000")], [])])
 }
 
 /// `482 913`, which reads and types more easily than six digits in a row.
 fn spaced(code: str) -> str {
     let at = std.num.min<u64>(3, code.len())
-    "${code[0..at]} ${code[at..code.len()]}"
+    web.text.glue([code[0..at], " ", code[at..code.len()]])
 }
 
 fn remaining(seconds: f64) -> str {
     let whole = std.f64.max(0.0, std.f64.ceil(seconds)).to_u64()
-    "${whole / 60}:${core.text.two(whole % 60)}"
+    web.text.glue([web.text.whole(whole / 60), ":", core.text.two(whole % 60)])
 }
 
 /// Another address of the engine, when it has one.
-fn other(o: core.PairingOffer, address: Option<str>, before: str, after: str) -> web.dom.Node {
+fn other(o: core.PairingOffer, address: Option<str>, before: str, after: str) -> web.dom.Node needs { Page } {
     match address {
-        .Some(at) => if at.is_empty() || at == o.address { none() } else { box("p", "text-pencil", [txt(before.clone()), say("span", "text-soft", at.clone()), txt(after.clone())]) },
+        .Some(at) => if at.is_empty() || at == o.address { none() } else { box("p", "text-pencil", [txt(before), say("span", "text-soft", at), txt(after)]) },
         .None => none(),
     }
 }
 
-fn offer_view(offer: web.api.Offer, now: f64) -> web.dom.Node {
+fn offer_view(offer: web.api.Offer, now: f64) -> web.dom.Node needs { Page } {
     let o = offer.offer
     el("section", "flex flex-col gap-6 rounded-2xl bg-raised p-5 sm:flex-row sm:items-center", [set("aria-label", "Add a device")], [
-        qr(offer.qr, "QR code for ${o.url}"),
+        qr(offer.qr, web.text.glue(["QR code for ", o.url])),
         div("flex min-w-0 flex-col gap-3 text-base text-pretty sm:text-sm", [
             say("p", "text-ink", "Scan the code with the phone's camera."),
-            box("p", "", [txt("On a TV, open "), say("span", "font-medium text-ink", o.address.clone()), txt(" in its browser and enter")]),
+            box("p", "", [txt("On a TV, open "), say("span", "font-medium text-ink", o.address), txt(" in its browser and enter")]),
             say("p", "font-mono text-4xl font-medium tracking-widest text-ink tabular-nums", spaced(o.code)),
             other(o, o.lan_address, "If the TV cannot open that address, use ", "."),
             other(o, o.tailnet_address, "Away from home, a device on your tailnet opens ", "."),
-            say("p", "text-pencil tabular-nums", "The code works for ${remaining(o.expires_at.to_f64() - now)} more and lets one device in."),
+            say("p", "text-pencil tabular-nums", web.text.glue(["The code works for ", remaining(o.expires_at.to_f64() - now), " more and lets one device in."])),
         ]),
     ])
 }
 
-fn device_row(d: core.Device, now: f64, busy: bool) -> web.dom.Node {
-    let from = match d.seen_from { .Some(f) => if f.is_empty() { "" } else { " from $f" }, .None => "" }
+fn device_row(d: core.Device, now: f64, busy: bool) -> web.dom.Node needs { Page } {
+    let from = match d.seen_from { .Some(f) => if f.is_empty() { "" } else { web.text.glue([" from ", f]) }, .None => "" }
     box("li", "flex items-center justify-between gap-4 py-3", [
         div("flex min-w-0 flex-col", [
-            say("p", "truncate text-base font-medium text-ink sm:text-sm", d.name.clone()),
-            say("p", "text-sm text-pencil tabular-nums", "Added ${web.format.ago(d.added_at.to_f64(), now)} · last seen ${web.format.ago(d.seen_at.to_f64(), now)}$from"),
+            say("p", "truncate text-base font-medium text-ink sm:text-sm", d.name),
+            say("p", "text-sm text-pencil tabular-nums", web.text.glue(["Added ", web.format.ago(d.added_at.to_f64(), now), " · last seen ", web.format.ago(d.seen_at.to_f64(), now), from])),
         ]),
         press(button_class(.Quiet, .Medium), .Devices(.Remove { id: d.id.clone() }), [disabled(busy), set("title", "Locks it out at once. Add it again with a new code.")], [txt("Remove")]),
     ])
 }
 
-fn devices_view(a: App) -> web.dom.Node {
+fn devices_view(a: App) -> web.dom.Node needs { Page } {
     let now = a.devices.now
     let busy = a.devices.busy
     let list: Option<web.api.DeviceList> = match a.devices.state { .Ready(l) => .Some(l.clone()), _ => .None }
@@ -161,7 +158,7 @@ fn devices_view(a: App) -> web.dom.Node {
         kids.push(if open && l.offer is .Some(o) { offer_view(o, now).keyed("offer") } else {
             div("flex flex-col items-start gap-2", [
                 press(button_class(.Primary, .Large), .Devices(.Add), [disabled(busy)], [txt("Add a device")]),
-                say("p", "text-sm text-pencil", "Shows a code that lets one phone or TV in for ${web.api.PAIRING_MINUTES} minutes."),
+                say("p", "text-sm text-pencil", web.text.glue(["Shows a code that lets one phone or TV in for ", web.text.whole(web.api.PAIRING_MINUTES), " minutes."])),
             ]).keyed("add")
         })
         paired = el("section", "flex flex-col", [set("aria-label", "Paired devices")], [
@@ -169,7 +166,8 @@ fn devices_view(a: App) -> web.dom.Node {
             if l.devices.is_empty() {
                 say("p", "pt-2 text-base text-pencil sm:text-sm", "No phone or TV yet. Only this computer can reach torrential.")
             } else {
-                el("ul", "divide-y divide-white/8", [set("role", "list")], [device_row(d, now, busy).keyed(d.id) for d in l.devices])
+                let rows = [device_row(d, now, busy).keyed(d.id) for d in l.devices]
+                el("ul", "divide-y divide-white/8", [set("role", "list")], rows)
             },
         ])
     }
@@ -177,7 +175,7 @@ fn devices_view(a: App) -> web.dom.Node {
     kids.push(paired.keyed("paired"))
     div("mx-auto flex min-h-dvh max-w-4xl flex-col px-4 pb-16 sm:px-6", [
         header(a, .Devices),
-        box("main", "flex flex-col gap-6 pt-[min(8vh,--spacing(16))]", move kids),
+        box("main", "flex flex-col gap-6 pt-[min(8vh,--spacing(16))]", kids),
     ])
 }
 

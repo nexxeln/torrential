@@ -21,10 +21,10 @@ pub enum Route {
 pub fn Route.place(r: Route) -> str {
     match r {
         .Home { .. } => "home",
-        .Title { id, .. } => "title $id",
-        .Play { video, source } => "play $video ${source ?? ""}",
+        .Title { id, .. } => web.text.glue(["title ", id]),
+        .Play { video, source } => web.text.glue(["play ", video, " ", source ?? ""]),
         .Torrents { .. } => "torrents",
-        .Watch { target, file } => match file { .Some(f) => "watch $target $f", .None => "watch $target" },
+        .Watch { target, file } => match file { .Some(f) => web.text.glue(["watch ", target, " ", web.text.whole(f.to_u64())]), .None => web.text.glue(["watch ", target]) },
         .Downloads => "downloads",
         .Devices => "devices",
         .Missing => "missing",
@@ -43,8 +43,9 @@ fn is_video(s: str) -> bool {
 
 /// A path segment as typed. A malformed escape stays as it is, and names no page.
 fn decoded(segment: str) -> str {
-    let out = ""
-    match (try std.url.decode_segment(segment, mut out)) { .Ok(_) => out, .Err(_) => segment.clone() }
+    let (bytes, whole) = web.text.unescaped(segment)
+    let text = std.text.from_utf8_lossy(bytes)
+    if whole && std.slice.eq<u8>(text, bytes) { text } else { segment.clone() }
 }
 
 /// The route of a path and its query, which starts with `?` when there is one.
@@ -85,24 +86,7 @@ pub fn parse(path: str, search: str) -> Route {
 /// The members of a query, as `URLSearchParams` reads them.
 struct Params { all: Vec<(str, str)> }
 
-fn form_decoded(s: str) -> str {
-    let bytes: Vec<u8> = []
-    let i: u64 = 0
-    while i < s.len() {
-        let b = std.text.byte(s, i)
-        if b == '%' && i + 2 < s.len() {
-            let (hi, lo) = (std.enc.hex_nibble(std.text.byte(s, i + 1)), std.enc.hex_nibble(std.text.byte(s, i + 2)))
-            if hi is .Some(h) { if lo is .Some(l) {
-                bytes.push((h.to_u64() * 16 + l.to_u64()).to_u8())
-                i += 3
-                continue
-            } }
-        }
-        bytes.push(if b == '+' { ' ' } else { b })
-        i += 1
-    }
-    std.text.from_utf8_lossy(bytes)
-}
+fn form_decoded(s: str) -> str { std.text.from_utf8_lossy(web.text.unescaped(core.text.join(core.text.split(s, "+"), " ")).0) }
 
 fn Params.of(query: str) -> Params {
     let all: Vec<(str, str)> = []
@@ -119,30 +103,30 @@ fn Params.first(p: Params, name: str) -> Option<str> {
     .None
 }
 
-pub fn home(query: str) -> str { if query.is_empty() { "/" } else { "/?q=${web.text.form(query)}" } }
+pub fn home(query: str) -> str { if query.is_empty() { "/" } else { web.text.glue(["/?q=", web.text.form(query)]) } }
 
 pub fn title(id: str, season: Option<u32>, sources: Option<str>) -> str {
     let query = ""
-    if season is .Some(n) { std.text.push(mut query, "?season=$n") }
-    if sources is .Some(s) { std.text.push(mut query, "${if season.is_none() { "?" } else { "&" }}sources=${web.text.form(s)}") }
-    "/title/$id$query"
+    if season is .Some(n) { std.text.push(mut query, web.text.glue(["?season=", web.text.whole(n.to_u64())])) }
+    if sources is .Some(s) { std.text.push(mut query, web.text.glue([if season.is_none() { "?" } else { "&" }, "sources=", web.text.form(s)])) }
+    web.text.glue(["/title/", id, query])
 }
 
 /// `video` keeps its colons, so an episode reads as `/play/tt0903747:3:5`.
 pub fn play(video: str, source: Option<str>) -> str {
-    match source { .Some(s) => "/play/$video?source=${web.text.form(s)}", .None => "/play/$video" }
+    match source { .Some(s) => web.text.glue(["/play/", video, "?source=", web.text.form(s)]), .None => web.text.glue(["/play/", video]) }
 }
 
 pub fn torrents(query: str, everything: bool) -> str {
     let all: Vec<str> = []
-    if !query.is_empty() { all.push("q=${web.text.form(query)}") }
+    if !query.is_empty() { all.push(web.text.glue(["q=", web.text.form(query)])) }
     if everything { all.push("all=1") }
-    if all.is_empty() { "/torrents" } else { "/torrents?${core.text.join(all, "&")}" }
+    if all.is_empty() { "/torrents" } else { web.text.glue(["/torrents?", core.text.join(all, "&")]) }
 }
 
 pub fn watch(target: str, file: Option<u32>) -> str {
-    let path = "/watch/${web.text.encoded(target)}"
-    match file { .Some(f) => "$path?file=$f", .None => path }
+    let path = web.text.glue(["/watch/", web.text.encoded(target)])
+    match file { .Some(f) => web.text.glue([path, "?file=", web.text.whole(f.to_u64())]), .None => path }
 }
 
 test "addresses name their pages" {

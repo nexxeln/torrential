@@ -88,7 +88,8 @@ pub struct App {
     slots: web.dom.Slots
     net: web.net.Net
     tv: bool
-    names: web.js.Val
+    /// What pages are drawn into.
+    draft: u64
     /// The browser is on the machine the engine runs on, by the address it opened.
     local: bool
     href: str
@@ -383,8 +384,8 @@ fn view(a: App) -> Vec<web.dom.Node> needs { Page } {
     }
     let bar = remotes_view(a)
     // Try again starts a title's page over.
-    let round = if a.route is .Play { .. } { " ${a.player.round}" } else { "" }
-    [page.keyed("${a.route.place()}$round"), bar.0, bar.1]
+    let round = if a.route is .Play { .. } { web.text.glue([" ", web.text.whole(a.player.round.to_u64())]) } else { "" }
+    [page.keyed(web.text.glue([a.route.place(), round])), bar.0, bar.1]
 }
 
 /// What a part of the page shows now.
@@ -404,6 +405,7 @@ pub fn part_view(a: App, part: Piece) -> web.dom.Node needs { Page } {
 /// Puts what depends on the page in step with it before it is drawn.
 fn settle(mut a: App) needs { Page } {
     match a.route {
+        .Home { .. } => a.home_settle(),
         .Title { .. } | .Torrents { .. } => if a.settled != a.turn {
             a.settled = a.turn
             if a.route is .Title { .. } { a.title_settle() } else { a.torrents_settle() }
@@ -420,6 +422,7 @@ fn draw(mut a: App) needs { Page } {
     loop {
         settle(mut a)
         let told: Vec<web.dom.Told> = []
+        web.dom.Pen.clear()
         // Out of the app while its parts are drawn from the rest.
         let slots = std.mem.replace(mut a.slots, web.dom.Slots.new())
         let page = std.mem.replace(mut a.page, web.dom.unmounted())
@@ -454,7 +457,10 @@ pub fn start() -> u64 needs { web.js.Js } {
     let _ = document.get("documentElement").call("toggleAttribute", [web.js.text("data-tv"), web.js.bool(tv)])
     let options = web.js.object([("type", web.js.text("language"))])
     let names = web.js.GLOBAL.get("Intl").get("DisplayNames").make([web.js.text("en"), options]).keep()
-    provide { Browser.Live(tv, names) } {
+    // `languages` is an `Intl.DisplayNames`.
+    let at = std.hot.box_new(web.dom.Draft { tv, languages: names })
+    let draft = web.dom.Drafts.of(at)
+    provide { Browser.Live, web.dom.Pen.Live(draft) } {
         let host = web.js.GLOBAL.get("location").get("hostname").to_text()
         let a = App {
             page: web.dom.mount(document.call("getElementById", [web.js.text("root")])),
@@ -462,7 +468,7 @@ pub fn start() -> u64 needs { web.js.Js } {
             slots: web.dom.Slots.new(),
             net: web.net.Net.new(),
             tv,
-            names,
+            draft: at,
             local: host == "127.0.0.1" || host == "localhost" || host == "[::1]",
             href: web.js.GLOBAL.get("location").get("href").to_text(),
             route: here(),
@@ -496,7 +502,8 @@ pub fn App.hear(mut a: App, event: str, move on: Msg, capture: bool) needs { Pag
 pub fn call(app: u64, id: u32, given: u32) needs { web.js.Js } {
     std.hot.with_box_mut<App, ()>(app) { mut a =>
         if a.slots.take(id) is .Some(message) {
-            provide { Browser.Live(a.tv, a.names) } {
+            let draft = web.dom.Drafts.of(a.draft)
+            provide { Browser.Live, web.dom.Pen.Live(draft) } {
                 a.quiet = false
                 update(mut a, move message, web.js.Val { raw: given }, .Broken)
                 if !a.quiet || !a.later.is_empty() { draw(mut a) }

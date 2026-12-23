@@ -26,7 +26,7 @@ pub fn unreachable() -> Error {
 }
 
 struct Failure { error: Error }
-impl web.wire.Wire for Failure { fn of(v: std.json.Value) -> Failure fails { std.json.Bad } { Failure { error: web.wire.need(v, "error")? } } }
+impl web.wire.Wire for Failure { fn of(mut r: web.wire.Reader, v: u32) -> Failure { Failure { error: web.wire.need(mut r, v, "error") } } }
 
 /// How a request ended.
 pub enum Reply {
@@ -42,20 +42,20 @@ pub enum Reply {
 
 /// The error a failed answer carries. The engine names every failure, so a server error without a name is
 /// a proxy in front of an engine that is not running.
-pub fn error_of(status: u64, body: str) -> Error {
-    let named: Option<Error> = match (try web.wire.read<Failure>(body)) { .Ok(f) => .Some(f.error.clone()), .Err(_) => .None }
+pub fn error_of(status: u64, body: str) -> Error needs { web.js.Js } {
+    let named: Option<Error> = match web.wire.read<Failure>(body) { .Some(f) => .Some(f.error.clone()), .None => .None }
     if named is .Some(e) { return e }
-    if status >= 500 { unreachable() } else { Error { code: "internal", message: "the engine answered $status" } }
+    if status >= 500 { unreachable() } else { Error { code: "internal", message: web.text.glue(["the engine answered ", web.text.whole(status)]) } }
 }
 
 /// What the reply holds, or why there is none.
-pub fn Reply.read<T: web.wire.Wire>(r: Reply) -> T fails { Error } {
+pub fn Reply.read<T: web.wire.Wire>(r: Reply) -> T needs { web.js.Js } fails { Error } {
     match r {
         .Answer { status, body } => {
             if status < 200 || status >= 300 { fail error_of(status, body) }
-            match (try web.wire.read<T>(body)) { .Ok(v) => v, .Err(_) => fail unreachable() }
+            match web.wire.read<T>(body) { .Some(v) => v, .None => fail unreachable() }
         }
-        .Text(line) => match (try web.wire.read<T>(line)) { .Ok(v) => v, .Err(_) => fail unreachable() },
+        .Text(line) => match web.wire.read<T>(line) { .Some(v) => v, .None => fail unreachable() },
         _ => fail unreachable(),
     }
 }
@@ -226,6 +226,30 @@ pub struct PlayTitle {
     @core.Wire(omit_empty: true) pub viewer: Option<Viewer> = .None
 }
 
+pub fn PlayTitle.wire(p: PlayTitle) -> str needs { web.js.Js } {
+    let w = web.wire.Writer.new()
+    w.text("video", p.video)
+    w.known_text("source", p.source)
+    w.known_text("replace", p.replace)
+    w.known_text("leaving", p.leaving)
+    if p.viewer is .Some(v) {
+        let screen = web.wire.Writer.new()
+        screen.count("width", v.width)
+        screen.count("height", v.height)
+        screen.number("scale", v.scale)
+        screen.text("playback", web.playback_word(v.playback))
+        if v.decoders is .Some(d) {
+            let each = web.wire.Writer.new()
+            each.text("h264", web.decoding_word(d.h264))
+            each.text("hevc", web.decoding_word(d.hevc))
+            each.text("av1", web.decoding_word(d.av1))
+            screen.raw("decoders", each.done())
+        }
+        w.raw("viewer", screen.done())
+    }
+    w.done()
+}
+
 /// One line of a title play's stream. The last is `Playing` or `Failed`.
 @derive(Eq, Show, core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
 pub enum PlayMessage {
@@ -250,6 +274,17 @@ pub struct Position {
     pub tab: str
     /// The tab started or resumed the video since its last save, so it keeps the place.
     pub starts: bool
+}
+
+pub fn Position.wire(p: Position) -> str needs { web.js.Js } {
+    let w = web.wire.Writer.new()
+    w.text("video", p.video)
+    w.number("position", p.position)
+    w.raw("duration", match p.duration { .Some(d) => web.text.number(d), .None => "null" })
+    w.raw("release", match p.release { .Some(r) => web.wire.quoted(r), .None => "null" })
+    w.text("tab", p.tab)
+    w.flag("starts", p.starts)
+    w.done()
 }
 
 @derive(Eq, Show, core.Wire)
@@ -287,6 +322,18 @@ pub struct CastStart {
     @core.Wire(omit_empty: true) pub start_at: Option<f64> = .None
 }
 
+pub fn CastStart.wire(c: CastStart) -> str needs { web.js.Js } {
+    let w = web.wire.Writer.new()
+    w.known_text("ref", c.reference)
+    w.known_count("file", c.file)
+    w.known_text("video", c.video)
+    w.known_text("source", c.source)
+    w.known_count("subtitle", c.subtitle)
+    w.known_text("tv", c.tv)
+    w.known_number("start_at", c.start_at)
+    w.done()
+}
+
 /// Results a search answers with at most.
 pub const SEARCH_LIMIT: u32 = 50
 /// Equal runs of a file's bytes in `FilePieces`.
@@ -303,12 +350,12 @@ pub const THUMBNAIL_MARGIN_SHARE: f64 = 0.02
 /// A same-origin image URL. Answers 404 when the catalog has no such picture.
 pub fn art_url(id: str, kind: core.ArtKind) -> str {
     let query = match kind {
-        .Poster => "?id=${web.text.form(id)}&kind=poster",
-        .Background => "?id=${web.text.form(id)}&kind=background",
-        .Logo => "?id=${web.text.form(id)}&kind=logo",
-        .Thumbnail(e) => "?id=${web.text.form(id)}&kind=thumbnail&season=${e.season}&episode=${e.episode}",
+        .Poster => web.text.glue(["?id=", web.text.form(id), "&kind=poster"]),
+        .Background => web.text.glue(["?id=", web.text.form(id), "&kind=background"]),
+        .Logo => web.text.glue(["?id=", web.text.form(id), "&kind=logo"]),
+        .Thumbnail(e) => web.text.glue(["?id=", web.text.form(id), "&kind=thumbnail&season=", web.text.whole(e.season.to_u64()), "&episode=", web.text.whole(e.episode.to_u64())]),
     }
-    "/api/title/art$query"
+    web.text.glue(["/api/title/art", query])
 }
 
 /// A fragmented MP4 of the file from `t` seconds on, for a Media Source buffer. Its timestamps are the
@@ -317,28 +364,28 @@ pub fn art_url(id: str, kind: core.ArtKind) -> str {
 /// the browser cannot decode.
 pub fn stream_url(id: str, file: u32, t: f64, audio: Option<u32>, convert: bool) -> str {
     let video = if convert { "h264" } else { "copy" }
-    let query = "?id=${web.text.form(id)}&file=$file&t=${web.text.fixed(t, 3)}&video=$video"
-    let heard = match audio { .Some(a) => "&audio=$a", .None => "" }
-    "/api/stream$query$heard"
+    let query = web.text.glue(["?id=", web.text.form(id), "&file=", web.text.whole(file.to_u64()), "&t=", web.text.fixed(t, 3), "&video=", video])
+    let heard = match audio { .Some(a) => web.text.glue(["&audio=", web.text.whole(a.to_u64())]), .None => "" }
+    web.text.glue(["/api/stream", query, heard])
 }
 
 /// WebVTT, sent as cues are read: the subtitle track with this stream index inside video `file`, from `t`
 /// seconds on.
 pub fn embedded_subtitle_url(id: str, file: u32, stream: u32, t: f64) -> str {
-    "/api/subtitles?id=${web.text.form(id)}&file=$file&stream=$stream&t=${web.text.fixed(t, 3)}"
+    web.text.glue(["/api/subtitles?id=", web.text.form(id), "&file=", web.text.whole(file.to_u64()), "&stream=", web.text.whole(stream.to_u64()), "&t=", web.text.fixed(t, 3)])
 }
 
 /// WebVTT of a subtitle file of the torrent, converted whole.
-pub fn subtitle_file_url(id: str, file: u32) -> str { "/api/subtitles?id=${web.text.form(id)}&file=$file" }
+pub fn subtitle_file_url(id: str, file: u32) -> str { web.text.glue(["/api/subtitles?id=", web.text.form(id), "&file=", web.text.whole(file.to_u64())]) }
 
 /// WebVTT of one `OnlineSubtitle` of video `file`, whole.
 pub fn online_subtitle_url(id: str, file: u32, subtitle: str) -> str {
-    "/api/subtitles/online/fetch?id=${web.text.form(id)}&file=$file&subtitle=${web.text.form(subtitle)}"
+    web.text.glue(["/api/subtitles/online/fetch?id=", web.text.form(id), "&file=", web.text.whole(file.to_u64()), "&subtitle=", web.text.form(subtitle)])
 }
 
 /// A JPEG of the frame at the start of the `THUMBNAIL_EVERY` seconds that hold `t`, 240 pixels wide. Ask
 /// only where the file has downloaded: the engine answers 404 rather than fetch pieces for a picture.
-pub fn thumbnail_url(id: str, file: u32, t: f64) -> str {
+pub fn thumbnail_url(id: str, file: u32, t: f64) -> str needs { web.js.Js } {
     let at = std.f64.floor(t / THUMBNAIL_EVERY) * THUMBNAIL_EVERY
-    "/api/thumbnail?id=${web.text.form(id)}&file=$file&t=${web.text.number(at)}"
+    web.text.glue(["/api/thumbnail?id=", web.text.form(id), "&file=", web.text.whole(file.to_u64()), "&t=", web.text.number(at)])
 }

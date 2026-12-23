@@ -23,7 +23,7 @@ pkg/wasm/build.sh /tmp/web && pkg/assets/embed.sh /tmp/web
 blood build cli.main -o torrential
 ```
 
-The first command writes the built web app into a folder, each asset named by a hash of its content. The second has the next build of the program carry it. `pkg/web/assets/app.css` is compiled by Tailwind and committed, so neither needs npm. `pkg/web/app.css` says how to compile it again after a change of classes.
+The first command writes the built web app into a folder, each asset named by a hash of its content. It makes the code a seventh smaller where `wasm-opt` of Binaryen is on the path, and says so where it is not. The second has the next build of the program carry it. `pkg/web/assets/app.css` is compiled by Tailwind and committed, so neither needs npm. `pkg/web/app.css` says how to compile it again after a change of classes.
 
 ## A release
 
@@ -128,8 +128,6 @@ These are meant to stay, or wait for Blood or a library. Faults and weaker tests
 - A crash inside a source ends the engine, where 0.8.1 reported "the source adapter crashed" and went on.
 - A `.torrent` file a listing leads to, whose hashing finishes first, does not come first: hashed results keep the order of the listing.
 - A request body the web app's API cannot read is refused with the same status and code, but the reason after "the request body is not the JSON this route takes:" is worded by `std.json`, not serde.
-- In the web app, a sentence that begins with a letter whose capital is several letters, such as `ß`, keeps that letter small. The original wrote `SS`.
-- The web app's requests hold their JSON members in another order, and write a whole number of seconds as `400.0`.
 - The web app refuses an answer of the engine that lacks a field or holds an unknown word. The original checked nothing. The engine writes neither.
 - A state database whose file ends inside its last page, or with some kinds of damage inside an index, does not start the engine. 0.8.1 started, and met the damage later or never. The reason given for a damaged page is SQLite's general one, "database disk image is malformed", where 0.8.1 also named the page.
 - In Chromium 94, which TVs of 2023 have, the web app stays blank: the browser refuses WebAssembly under the page's policy. The original opened there without its styles, as that browser has no cascade layers. In Chromium 108, which TVs of 2024 have, both work.
@@ -153,5 +151,5 @@ These are meant to stay, or wait for Blood or a library. Faults and weaker tests
 - When the engine stops while ffmpeg is fetched, the page's connection closes without the message "the ffmpeg fetch stopped before it finished".
 - Without a network, the search for online subtitles answers at once that there are none. 0.8.1 took 8 s to say the same.
 - When a signal ends or suspends the terminal UI, or a part of it crashes, the terminal is put back first. 0.8.1 left it raw, and after a crash in the background it went on drawing.
-- The web app is larger: 1.4 MB of code where 0.8.1 had 0.4 MB, sent as it is.
+- The web app is larger: 0.73 MB of code where 0.8.1 had 0.43 MB, and 0.31 MB against 0.13 MB as the engine sends it, packed.
 - On Windows, `pull` refuses every file name with `\` or `:`. 0.8.1 read `\` as the end of a folder's name, and refused `:` only behind a drive's letter.

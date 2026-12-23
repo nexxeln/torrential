@@ -34,14 +34,8 @@ pub struct DownloadsPage {
     notice: Option<str> = .None
 }
 
-@derive(core.Wire)
-pub struct Reference { @core.Wire(rename: "ref") pub reference: str }
-
-@derive(core.Wire)
-struct ChangeAsk { refs: Vec<str>, delete: bool }
-
 struct ChangeReply { changes: Vec<core.Change> }
-impl web.wire.Wire for ChangeReply { fn of(v: std.json.Value) -> ChangeReply fails { std.json.Bad } { ChangeReply { changes: web.wire.need(v, "changes")? } } }
+impl web.wire.Wire for ChangeReply { fn of(mut r: web.wire.Reader, v: u32) -> ChangeReply { ChangeReply { changes: web.wire.need(mut r, v, "changes") } } }
 
 fn App.downloads_mounted(mut a: App) needs { Page } {
     name_tab("Downloads · torrential")
@@ -81,7 +75,7 @@ fn App.downloads_settle(mut a: App) needs { Page } {
             let id = of.hex()
             a.downloads.rows[i].listed = true
             a.downloads.rows[i].request = a.net.send(mut a.slots, web.net.Ask {
-                path: "/api/files", body: core.json.encode(Reference { reference: id.clone() }), scope: a.scope,
+                path: "/api/files", body: web.wire.only("ref", id), scope: a.scope,
             }, .Downloads(.Files { id }))
         } else if !saves && a.downloads.rows[i].listed {
             a.stop(a.downloads.rows[i].request)
@@ -100,7 +94,10 @@ fn App.downloads_heard(mut a: App, move m: DownloadsMsg, reply: web.api.Reply) n
             }
             let name = match a.job(id) { .Some(j) => job_name(j).title, .None => "" }
             let path = match deed { .Pause => "/api/pause", .Resume => "/api/resume", _ => "/api/remove" }
-            let body = core.json.encode(ChangeAsk { refs: [id.clone()], delete: deed == JobDeed.Delete })
+            let w = web.wire.Writer.new()
+            w.raw("refs", web.text.glue(["[", web.wire.quoted(id), "]"]))
+            w.flag("delete", deed == JobDeed.Delete)
+            let body = w.done()
             let _ = a.ask_on(path, body, .Downloads(.Acted { visit: a.scope, id, deed, name }))
         }
         .Acted { visit, id, deed, name } => {
@@ -122,17 +119,17 @@ fn App.downloads_heard(mut a: App, move m: DownloadsMsg, reply: web.api.Reply) n
 fn trashed(name: str, change: core.Change) -> str {
     let moved = !change.trashed.is_empty()
     if change.kept.is_empty() || change.kept[0].reason.is_empty() {
-        return if moved { "The files of $name are in the Trash." } else { "$name had no files on disk." }
+        return if moved { web.text.glue(["The files of ", name, " are in the Trash."]) } else { web.text.glue([name, " had no files on disk."]) }
     }
     let why = change.kept[0].reason
-    if moved { "The files of $name are in the Trash, except ${web.format.count(change.kept.len(), "file")} that stayed, for $why." } else { "The files of $name stayed, for $why." }
+    if moved { web.text.glue(["The files of ", name, " are in the Trash, except ", web.format.count(change.kept.len(), "file"), " that stayed, for ", why, "."]) } else { web.text.glue(["The files of ", name, " stayed, for ", why, "."]) }
 }
 
 fn job_facts(job: core.Job) -> str {
     let p = job.progress
     let done = job.status is .Done { .. }
     let have: Option<str> = match p.size {
-        .Some(size) => if done { .Some(web.format.bytes(size.to_f64())) } else { .Some("${web.format.bytes(p.verified.to_f64())} of ${web.format.bytes(size.to_f64())}") },
+        .Some(size) => if done { .Some(web.format.bytes(size.to_f64())) } else { .Some(web.text.glue([web.format.bytes(p.verified.to_f64()), " of ", web.format.bytes(size.to_f64())])) },
         .None => .None,
     }
     let waits = waiting(job)
@@ -142,24 +139,24 @@ fn job_facts(job: core.Job) -> str {
         have,
         if moving { .Some(web.format.rate(p.down_rate.to_f64())) } else { .None },
         if moving { .Some(web.format.count(p.peers.to_u64(), "peer")) } else { .None },
-        match p.eta { .Some(eta) => if moving { .Some("${web.format.span(eta.to_f64())} left") } else { .None }, .None => .None },
+        match p.eta { .Some(eta) => if moving { .Some(web.text.glue([web.format.span(eta.to_f64()), " left"])) } else { .None }, .None => .None },
     ], " · ")
-    if done || share(p).is_none() { facts } else { "$facts · ${web.format.percent(share(p) ?? 0.0)}" }
+    if done || share(p).is_none() { facts } else { web.text.glue([facts, " · ", web.format.percent(share(p) ?? 0.0)]) }
 }
 
 /// One of the things to do about a download.
-fn deed(busy: bool, words: str, title: str, move message: DownloadsMsg) -> web.dom.Node {
-    press(button_class(.Quiet, .Medium), .Downloads(move message), [disabled(busy), set_if(!title.is_empty(), "title", title)], [txt(words.clone())])
+fn deed(busy: bool, words: [u8], title: [u8], move message: DownloadsMsg) -> web.dom.Node needs { Page } {
+    press(button_class(.Quiet, .Medium), .Downloads(move message), [disabled(busy), set_if(!title.is_empty(), "title", title)], [txt(words)])
 }
 
 /// The `i`th download, drawn again when it or what its row remembers changed.
-fn download_part(a: App, i: u64) -> web.dom.Node {
+fn download_part(a: App, i: u64) -> web.dom.Node needs { Page } {
     let row = a.downloads.rows[i]
     let looks = (if row.busy { 1u64 } else { 0 }) + (if row.asking { 2 } else { 0 }) + (if row.file.is_some() { 4 } else { 0 })
     part("li", row.id.hex(), .Download { i }, a.jobs.turns[i], looks)
 }
 
-pub fn download_row(a: App, i: u64) -> web.dom.Node {
+pub fn download_row(a: App, i: u64) -> web.dom.Node needs { Page } {
     let job = a.jobs.all[i]
     let row = a.downloads.rows[i]
     let id = job.id.hex()
@@ -179,7 +176,7 @@ pub fn download_row(a: App, i: u64) -> web.dom.Node {
             link(web.route.watch(id, .None), button_class(.Secondary, .Medium), [], [txt("Watch")]),
             // A plain download of a finished film under its own name, which the browser can resume when the connection drops.
             match row.file {
-                .Some(f) => el("a", button_class(.Quiet, .Medium), [set("href", web.release.file_url(id, f)), set("download", file_name), set("title", "Downloads $file_name to this device.")], [txt("Save to this device")]),
+                .Some(f) => el("a", button_class(.Quiet, .Medium), [set("href", web.release.file_url(id, f)), set("download", file_name), set("title", web.text.glue(["Downloads ", file_name, " to this device."]))], [txt("Save to this device")]),
                 .None => none(),
             },
             if done { none() } else if failed || job.status is .Paused {
@@ -194,17 +191,17 @@ pub fn download_row(a: App, i: u64) -> web.dom.Node {
             },
         ]
     }
-    let title: web.dom.Attr = match job.name { .Some(n) => set("title", n), .None => .No }
+    let title: web.dom.Attr = match job.name { .Some(n) => set("title", n), .None => web.dom.NO }
     box("li", "grid grid-cols-1 items-center gap-x-6 gap-y-2 py-4 sm:grid-cols-[minmax(0,1fr)_--spacing(78)]", [
         div("flex min-w-0 flex-col gap-2", [
-            el("div", "truncate text-base font-medium text-ink sm:text-sm", [title], [txt("${name.title} "), say("span", "font-normal text-pencil", name.tags.clone())]),
+            el("div", "truncate text-base font-medium text-ink sm:text-sm", [title], [txt(web.text.glue([name.title, " "])), say("span", "font-normal text-pencil", name.tags)]),
             meter(if done { 1.0 } else { share(job.progress) ?? 0.0 }, "Downloaded", !(job.status is .Downloading | .Done { .. })),
             div("flex flex-col gap-0.5 text-sm tabular-nums", [
                 say("p", "truncate text-pencil", job_facts(job)),
                 if job.status is .Error { error } {
                     box("p", "text-pretty text-error", [
                         txt(web.format.sentence(error.message)),
-                        if error.hint is .Some(hint) && !hint.is_empty() { say("span", "text-pencil", " ${web.format.sentence(hint)}") } else { none() },
+                        if error.hint is .Some(hint) && !hint.is_empty() { say("span", "text-pencil", web.text.glue([" ", web.format.sentence(hint)])) } else { none() },
                     ])
                 } else {
                     none()
@@ -212,11 +209,11 @@ pub fn download_row(a: App, i: u64) -> web.dom.Node {
             ]),
         ]),
         // The three choices are wider than the column for the buttons, so on a wide screen they take a line of their own.
-        div(if row.asking { "flex items-center gap-1 whitespace-nowrap sm:justify-end sm:col-span-2" } else { "flex items-center gap-1 whitespace-nowrap sm:justify-end" }, move deeds),
+        div(if row.asking { "flex items-center gap-1 whitespace-nowrap sm:justify-end sm:col-span-2" } else { "flex items-center gap-1 whitespace-nowrap sm:justify-end" }, deeds),
     ])
 }
 
-fn downloads_view(a: App) -> web.dom.Node {
+fn downloads_view(a: App) -> web.dom.Node needs { Page } {
     div("mx-auto flex min-h-dvh max-w-4xl flex-col px-page pb-16", [
         header(a, .Downloads),
         box("main", "flex flex-col gap-2 pt-[min(8vh,--spacing(16))]", [
@@ -225,7 +222,7 @@ fn downloads_view(a: App) -> web.dom.Node {
                 say("p", "text-sm text-pencil", "Removing a play deletes it. A download in your own folder asks first."),
             ]),
             match a.downloads.problem { .Some(error) => complaint(error, "text-sm text-pretty text-error"), .None => none() },
-            match a.downloads.notice { .Some(said) => el("p", "text-sm text-pretty text-pencil", [set("role", "status")], [txt(said.clone())]), .None => none() },
+            match a.downloads.notice { .Some(said) => el("p", "text-sm text-pretty text-pencil", [set("role", "status")], [txt(said)]), .None => none() },
             if a.jobs.all.is_empty() {
                 say("p", "max-w-[60ch] pt-4 text-base text-pretty text-pencil sm:text-sm", if a.jobs.link == Link.Connecting {
                     "Connecting to the torrential engine."
@@ -233,7 +230,8 @@ fn downloads_view(a: App) -> web.dom.Node {
                     "Nothing has been downloaded yet. What you watch shows up here."
                 })
             } else {
-                el("ul", "divide-y divide-white/8", [set("role", "list")], [download_part(a, i) for i in 0..a.jobs.all.len()])
+                let rows = [download_part(a, i) for i in 0..a.jobs.all.len()]
+                el("ul", "divide-y divide-white/8", [set("role", "list")], rows)
             },
         ]),
     ])

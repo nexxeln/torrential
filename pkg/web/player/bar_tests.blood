@@ -1,0 +1,9 @@
+namespace web
+
+test "ranges paint in percent, and nothing between them" {
+    provide { web.js.Js.Fake } {
+        assert paint([]) == "none"
+        assert paint([Range { from: 0.0, to: 12.5, color: "red" }, Range { from: 50.0, to: 75.0, color: "blue" }]) == "linear-gradient(to right, transparent 0% 0%, red 0% 12.5%, transparent 12.5% 50%, blue 50% 75%, transparent 75% 100%)"
+        assert downloaded_paint([1.0, 1.0, 0.0, 0.5]) == "linear-gradient(to right, transparent 0% 0%, rgb(255 255 255 / 0.32) 0% 50%, transparent 50% 75%, rgb(255 255 255 / 0.21) 75% 100%, transparent 100% 100%)"
+    }
+}

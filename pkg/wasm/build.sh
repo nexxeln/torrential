@@ -28,7 +28,17 @@ name_in() {
   mv "$work/named" "$1"
 }
 
-blood build wasm --target wasm32-unknown-unknown --emit cdylib --opt z -o "$work/app.wasm"
+blood build wasm --target wasm32-unknown-unknown --emit cdylib --opt z --strip-blame -o "$work/app.wasm"
+# Binaryen's optimiser takes off another seventh. The features are the ones Blood's own output has: with all of them on, it
+# writes a form of WebAssembly no browser reads yet.
+if command -v wasm-opt > /dev/null; then
+  wasm-opt -Oz -Oz --low-memory-unused --enable-bulk-memory --enable-bulk-memory-opt --enable-sign-ext \
+    --enable-nontrapping-float-to-int --enable-mutable-globals --enable-simd --enable-multivalue \
+    "$work/app.wasm" -o "$work/small.wasm"
+  mv "$work/small.wasm" "$work/app.wasm"
+else
+  echo "pkg/wasm/build.sh: no wasm-opt (Binaryen) here, so the web app comes out a seventh larger" >&2
+fi
 cp pkg/web/index.html pkg/wasm/boot.js pkg/web/assets/app.css pkg/web/assets/InterVariable.woff2 "$work/"
 rm -rf "$out/assets" "$out/index.html"
 mkdir "$out/assets"

@@ -1,0 +1,35 @@
+namespace web.wire
+
+test "a download reads as the generated reader reads it" {
+    let id = std.text.repeat("a1", 20)
+    let text = "{\"id\":\"$id\",\"info_hash\":{\"v1\":\"$id\"},\"name\":\"x\",\"dir\":\"/d\",\"path\":null,\"state\":\"done\",\"finished_at\":3,\"progress\":{\"size\":9,\"verified\":9,\"down_rate\":0,\"up_rate\":0,\"peers\":0,\"seeds\":0,\"eta\":null},\"selection\":{\"kind\":\"all\"},\"added_at\":1,\"place\":\"plays\"}"
+    provide { web.js.Js.Fake } { assert read<core.Job>(text) == .Some(core.json.decode<core.Job>(text)?) }
+}
+
+test "a play's message that lacks a field is refused" {
+    let whole = "{\"type\":\"check\",\"check\":\"file_list\"}"
+    provide { web.js.Js.Fake } {
+        assert read<web.api.PlayMessage>(whole) is .Some(.Check { check: .FileList })
+        assert read<web.api.PlayMessage>("{\"type\":\"check\"}") is .None
+    }
+}
+
+test "text reads and writes with its escapes" {
+    provide { web.js.Js.Fake } {
+        let r = Reader.of("{\"a\\\"b\":\"\\u00e9\\ud83d\\ude00\\n\\/\\u0001\"}")
+        assert r.name(1) == "a\"b"
+        let said = "é😀\n/"
+        std.text.push_byte(mut said, 1)
+        assert r.words(1) == said
+        let w = Writer.new()
+        w.text(r.name(1), r.words(1))
+        assert w.done() == "{\"a\\\"b\":\"é😀\\n/\\u0001\"}"
+    }
+}
+
+test "what is no JSON is refused" {
+    provide { web.js.Js.Fake } {
+        for text in ["", "[1", "[1,]", "{\"a\" 1}", "{\"a\":1} 2", "\"a", "nul", "[1 2]"] { assert Reader.of(text).bad }
+        for text in ["[]", " {} ", "[1, -2.5]", "\"a\"", "null", "{\"a\":[{\"b\":true}]}"] { assert !Reader.of(text).bad }
+    }
+}

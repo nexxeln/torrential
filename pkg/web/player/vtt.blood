@@ -24,7 +24,7 @@ pub struct Cue {
 fn byte(s: str, i: u64) -> u8 { if i < s.len() { std.text.byte(s, i) } else { 0 } }
 fn digits(s: str, at: u64) -> u64 { std.text.skip_bytes(s, at, { b => web.text.is_digit(b) }) - at }
 fn is_word(b: u8) -> bool { web.text.is_digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' }
-fn number(s: str) -> f64 { core.text.parse_decimal(s) ?? std.f64.NAN }
+fn number(s: str) -> f64 { web.text.decimal(s) }
 
 /// The seconds of `00:01:02.500` or `01:02,500` at `at`, and where it ends.
 fn stamp(s: str, at: u64) -> Option<(f64, u64)> {
@@ -38,7 +38,7 @@ fn stamp(s: str, at: u64) -> Option<(f64, u64)> {
     if digits(s, from) != 2 || byte(s, from + 2) != ':' || digits(s, from + 3) != 2 { return .None }
     let point = byte(s, from + 5)
     if point != '.' && point != ',' || digits(s, from + 6) < 3 { return .None }
-    let seconds = number("${s[from + 3..from + 5]}.${s[from + 6..from + 9]}")
+    let seconds = number(web.text.glue([s[from + 3..from + 5], ".", s[from + 6..from + 9]]))
     .Some(((hours * 60.0 + number(s[from..from + 2])) * 60.0 + seconds, from + 9))
 }
 
@@ -168,7 +168,7 @@ fn cleaned(body: str) -> str {
         at = end + 1
     }
     std.text.push(mut out, body[at..body.len()])
-    std.text.replace(out, "\\N", "\n")
+    web.text.swapped(out, "\\N", "\n")
 }
 
 fn cue(block: str) -> Option<Cue> {
@@ -195,7 +195,7 @@ pub struct Parser { rest: str = "" }
 
 /// The cues completed by `chunk`.
 pub fn Parser.feed(mut p: Parser, chunk: str) -> Vec<Cue> {
-    std.text.push(mut p.rest, std.text.replace(std.text.replace(chunk, "\r\n", "\n"), "\r", "\n"))
+    std.text.push(mut p.rest, web.text.swapped(web.text.swapped(chunk, "\r\n", "\n"), "\r", "\n"))
     let cues: Vec<Cue> = []
     let at: u64 = 0
     loop {
@@ -216,10 +216,10 @@ pub fn Cue.markup(c: Cue) -> str {
     for line in c.lines {
         let out = ""
         for span in line {
-            let text = std.text.replace(std.text.replace(std.text.replace(span.text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
-            if span.underline { text = "<u>$text</u>" }
-            if span.bold { text = "<b>$text</b>" }
-            if span.italic { text = "<i>$text</i>" }
+            let text = web.text.swapped(web.text.swapped(web.text.swapped(span.text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+            if span.underline { text = web.text.glue(["<u>", text, "</u>"]) }
+            if span.bold { text = web.text.glue(["<b>", text, "</b>"]) }
+            if span.italic { text = web.text.glue(["<i>", text, "</i>"]) }
             std.text.push(mut out, text)
         }
         lines.push(out)

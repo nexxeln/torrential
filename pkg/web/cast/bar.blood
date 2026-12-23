@@ -38,7 +38,7 @@ pub struct Remotes {
     open: str = ""
 }
 
-fn key_of(c: core.Cast) -> str { "${c.tv}:${c.started_at}" }
+fn key_of(c: core.Cast) -> str { web.text.glue([c.tv, ":", "${c.started_at}"]) }
 
 fn App.shown_casts(a: App) -> Vec<core.Cast> {
     if a.route.is_player() { return [] }
@@ -68,34 +68,23 @@ pub fn App.remotes_settle(mut a: App) needs { Page } {
     a.remotes.bars.retain { b => shown.any { c => key_of(c) == b.key } }
     if a.remotes.open.is_empty() { return }
     let key: str = match (shown.find { c => key_of(c) == a.remotes.open && (c.state is .Playing | .Paused) }) {
-        .Some(c) => if c.video is .Some(v) { "${v.text()} ${c.tv}" } else { "" },
+        .Some(c) => if c.video is .Some(v) { web.text.glue([v.text(), " ", c.tv]) } else { "" },
         .None => "",
     }
     if key.is_empty() { a.remotes.open = "" }
     a.stream_set(.Cast, key)
 }
 
-@derive(core.Wire)
-struct SwitchAsk { tv: str, @core.Wire(omit_empty: true) source: Option<str> }
-
-@derive(core.Wire)
-struct ActAsk { tv: str, @core.Wire(flatten: true) action: ActWire }
-
-@derive(core.Wire)
-struct ActWire {
-    action: str
-    @core.Wire(omit_empty: true) position: Option<f64> = .None
-    @core.Wire(omit_empty: true) level: Option<u8> = .None
-}
-
-fn wire_of(action: core.CastAction) -> ActWire {
+fn act_wire(tv: str, action: core.CastAction) -> str needs { Page } {
+    let w = web.wire.Writer.new()
+    w.text("tv", tv)
+    w.text("action", match action { .Pause => "pause", .Resume => "resume", .Seek { .. } => "seek", .Stop => "stop", .Volume { .. } => "volume" })
     match action {
-        .Pause => ActWire { action: "pause" },
-        .Resume => ActWire { action: "resume" },
-        .Seek { position } => ActWire { action: "seek", position: .Some(position) },
-        .Stop => ActWire { action: "stop" },
-        .Volume { level } => ActWire { action: "volume", level: .Some(level) },
+        .Seek { position } => w.number("position", position),
+        .Volume { level } => w.count("level", level.to_u32()),
+        _ => {}
     }
+    w.done()
 }
 
 fn App.remote_ask(mut a: App, key: str, path: str, body: str) needs { Page } {
@@ -105,14 +94,17 @@ fn App.remote_ask(mut a: App, key: str, path: str, body: str) needs { Page } {
 }
 
 fn App.remote_act(mut a: App, key: str, action: core.CastAction) needs { Page } {
-    if a.cast_with(key) is .Some(c) { a.remote_ask(key, "/api/cast/control", core.json.encode(ActAsk { tv: c.tv.clone(), action: wire_of(action) })) }
+    if a.cast_with(key) is .Some(c) { a.remote_ask(key, "/api/cast/control", act_wire(c.tv, action)) }
 }
 
 fn App.remote_switch(mut a: App, key: str, source: Option<str>) needs { Page } {
     if a.cast_with(key) is .Some(c) {
         let i = a.remotes.bar(key)
         a.remotes.bars[i].read = false
-        a.remote_ask(key, "/api/cast/switch", core.json.encode(SwitchAsk { tv: c.tv.clone(), source: source.clone() }))
+        let w = web.wire.Writer.new()
+        w.text("tv", c.tv)
+        w.known_text("source", source)
+        a.remote_ask(key, "/api/cast/switch", w.done())
     }
 }
 
@@ -207,7 +199,7 @@ fn remotes_view(a: App) -> (web.dom.Node, web.dom.Node) needs { Page } {
     }
     (
         el("div", "h-28", [set("aria-hidden", "true")], []),
-        div("fixed inset-x-0 bottom-0 z-20 border-t border-rule bg-raised/95 pb-[env(safe-area-inset-bottom)] backdrop-blur", move bars),
+        div("fixed inset-x-0 bottom-0 z-20 border-t border-rule bg-raised/95 pb-[env(safe-area-inset-bottom)] backdrop-blur", bars),
     )
 }
 
@@ -217,12 +209,12 @@ fn bar_view(a: App, c: core.Cast, bar: Bar, volume: bool) -> web.dom.Node needs 
     let key = bar.key
     if c.state is .Ended { error } {
         return el("div", "mx-auto flex max-w-4xl items-start gap-3 px-4 py-3 sm:px-6", [set("role", "alert")], [
-            svg(web.icon.tv_20(), "mt-0.5 size-5 shrink-0 fill-error"),
+            svg(web.icon.TV_20, "mt-0.5 size-5 shrink-0 fill-error"),
             div("flex min-w-0 flex-1 flex-col", [
-                say("p", "text-sm text-ink", "${c.name} stopped on ${c.tv_name}"),
+                say("p", "text-sm text-ink", web.text.glue([c.name, " stopped on ", c.tv_name])),
                 if error is .Some(e) { say("p", "text-sm text-pretty text-soft", web.format.sentence(e.message)) } else { none() },
             ]),
-            control("Dismiss", web.icon.x_mark_20(), "size-8 *:[svg]:size-4", .Remotes(.Dismiss { key: key.clone() }), []),
+            control("Dismiss", web.icon.X_MARK_20, "size-8 *:[svg]:size-4", .Remotes(.Dismiss { key: key.clone() }), []),
         ])
     }
     let started = c.state is .Playing | .Paused
@@ -230,28 +222,28 @@ fn bar_view(a: App, c: core.Cast, bar: Bar, volume: bool) -> web.dom.Node needs 
     let at = c.position ?? 0.0
     let position = bar.scrub ?? at
     let status = match c.state {
-        .Finding => "Finding a source for ${c.name}",
-        .Loading => "Starting on ${c.tv_name}",
-        _ => "On ${c.tv_name}",
+        .Finding => web.text.glue(["Finding a source for ", c.name]),
+        .Loading => web.text.glue(["Starting on ", c.tv_name]),
+        _ => web.text.glue(["On ", c.tv_name]),
     }
     let line: Vec<web.dom.Node> = [
-        if started { svg(web.icon.tv_20(), "size-5 shrink-0 fill-action") } else { spinner("size-4 text-soft") },
+        if started { svg(web.icon.TV_20, "size-5 shrink-0 fill-action") } else { spinner("size-4 text-soft") },
         div("flex min-w-0 flex-1 flex-col", [
-            say("p", "truncate text-sm font-medium text-ink", c.name.clone()),
+            say("p", "truncate text-sm font-medium text-ink", c.name),
             say("p", "truncate text-xs text-soft", status),
         ]),
     ]
     if started {
-        line.push(control("Back 10 seconds", web.icon.backward_20(), "max-sm:hidden", act(key, .Seek { position: std.f64.max(0.0, at - 10.0) }), []))
-        line.push(control(if paused { "Resume" } else { "Pause" }, if paused { web.icon.play_24() } else { web.icon.pause_24() }, "*:[svg]:size-6", act(key, if paused { .Resume } else { .Pause }), []))
-        line.push(control("Forward 30 seconds", web.icon.forward_20(), "max-sm:hidden", act(key, .Seek { position: std.f64.min(c.duration ?? std.f64.INFINITY, at + 30.0) }), []))
+        line.push(control("Back 10 seconds", web.icon.BACKWARD_20, "max-sm:hidden", act(key, .Seek { position: std.f64.max(0.0, at - 10.0) }), []))
+        line.push(control(if paused { "Resume" } else { "Pause" }, if paused { web.icon.PLAY_24 } else { web.icon.PAUSE_24 }, "*:[svg]:size-6", act(key, if paused { .Resume } else { .Pause }), []))
+        line.push(control("Forward 30 seconds", web.icon.FORWARD_20, "max-sm:hidden", act(key, .Seek { position: std.f64.min(c.duration ?? std.f64.INFINITY, at + 30.0) }), []))
         line.push(if c.video.is_some() { cast_sources(a, c, key) } else { none() })
     } else {
         // Stop keeps its place, and the focus, when the video starts.
         line.append_move([none(), none(), none(), none()])
     }
-    line.push(control("Stop", web.icon.stop_20(), "", act(key, .Stop), []))
-    let kids: Vec<web.dom.Node> = [div("flex items-center gap-3", move line)]
+    line.push(control("Stop", web.icon.STOP_20, "", act(key, .Stop), []))
+    let kids: Vec<web.dom.Node> = [div("flex items-center gap-3", line)]
     if started { kids.push(bar_times(c, bar, position, volume).keyed("times")) }
     if c.switching.is_some() {
         kids.push(el("div", "flex items-center gap-2 text-xs text-soft", [set("role", "status")], [
@@ -261,26 +253,26 @@ fn bar_view(a: App, c: core.Cast, bar: Bar, volume: bool) -> web.dom.Node needs 
         ]).keyed("switching"))
     } else if c.switch_error is .Some(e) && !bar.read {
         kids.push(el("div", "flex items-center gap-2 text-xs text-soft", [set("role", "status")], [
-            say("p", "flex-1 text-pretty", "The other source did not play, so this is the one you had. ${web.format.sentence(e.message)}"),
+            say("p", "flex-1 text-pretty", web.text.glue(["The other source did not play, so this is the one you had. ", web.format.sentence(e.message)])),
             button(.Quiet, .Small, "Dismiss", .Remotes(.Read { key: key.clone() })),
         ]).keyed("stayed"))
     }
-    if bar.error is .Some(error) { kids.push(say("p", "text-xs text-pretty text-error", error.clone()).keyed("error")) }
-    el("section", "relative mx-auto flex max-w-4xl flex-col gap-1.5 px-4 py-2.5 sm:px-6", [set("aria-label", "Playing on ${c.tv_name}")], move kids)
+    if bar.error is .Some(error) { kids.push(say("p", "text-xs text-pretty text-error", error).keyed("error")) }
+    el("section", "relative mx-auto flex max-w-4xl flex-col gap-1.5 px-4 py-2.5 sm:px-6", [set("aria-label", web.text.glue(["Playing on ", c.tv_name]))], kids)
 }
 
 /// A slider that sends `moved` while it moves and `done` once it is let go. Its filled part is `level` percent.
-fn slider(name: str, label: str, classes: str, most: f64, value: f64, level: f64, move moved: Msg, move done: Msg) -> web.dom.Node {
+fn slider(name: [u8], label: [u8], classes: [u8], most: f64, value: f64, level: f64, move moved: Msg, move done: Msg) -> web.dom.Node needs { Page } {
     let done_too = done.clone()
     el("input", classes, [
         set("type", "range"), set("name", name), set("aria-label", label), set("min", "0"), set("max", web.text.number(most)), set("step", "1"),
-        .Text { name: "value", value: web.text.number(value) },
+        holds(web.text.number(value)),
         on("input", move moved), on("pointerup", move done), on("keyup", move done_too),
         style("--level", percentage(level)),
     ], [])
 }
 
-fn bar_times(c: core.Cast, bar: Bar, position: f64, volume: bool) -> web.dom.Node {
+fn bar_times(c: core.Cast, bar: Bar, position: f64, volume: bool) -> web.dom.Node needs { Page } {
     let key = bar.key
     let duration = c.duration ?? 0.0
     let level = bar.level ?? (c.volume ?? 0).to_f64()
@@ -294,7 +286,7 @@ fn bar_times(c: core.Cast, bar: Bar, position: f64, volume: bool) -> web.dom.Nod
         if duration != 0.0 { say("span", "", web.format.clock(duration)) } else { none() },
         if volume {
             box("label", "flex items-center gap-1.5", [
-                svg(web.icon.speaker_wave_20(), "size-4 fill-soft"),
+                svg(web.icon.SPEAKER_WAVE_20, "size-4 fill-soft"),
                 slider("volume", "TV volume", "slider w-20 sm:w-28", 100.0, level, level, .Remotes(.Level { key: key.clone() }), .Remotes(.Levelled { key: key.clone() })),
             ])
         } else {
@@ -311,11 +303,11 @@ fn cast_sources(a: App, c: core.Cast, key: str) -> web.dom.Node needs { Page } {
     let kids: Vec<web.dom.Node> = [say("h2", "px-3 pt-1.5 pb-1 text-sm font-medium text-ink", "Sources")]
     if open { kids.append_move(source_choices(a, .Cast, .None, playing, switching)) }
     el("div", "", [on("keydown", .Remotes(.Pressed))], [
-        control("Switch source", web.icon.square_3_stack_3_d_20(), "", .Remotes(.Sources { key: key.clone() }), [set("aria-haspopup", "dialog"), set("aria-expanded", word(open))]),
+        control("Switch source", web.icon.SQUARE_3_STACK_3_D_20, "", .Remotes(.Sources { key: key.clone() }), [set("aria-haspopup", "dialog"), set("aria-expanded", word(open))]),
         if open {
             el("div", "absolute right-4 bottom-full z-30 mb-2 max-h-[min(60vh,--spacing(120))] w-88 max-w-[calc(100vw-2rem)] animate-pop overflow-y-auto overscroll-contain rounded-xl bg-raised p-1.5 shadow-xl inset-ring inset-ring-white/10 motion-reduce:animate-none", [
                 set("role", "dialog"), set("aria-label", "Sources"), set("data-overlay", ""),
-            ], move kids)
+            ], kids)
         } else {
             none()
         },

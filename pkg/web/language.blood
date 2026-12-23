@@ -83,14 +83,14 @@ pub fn in_path(path: str) -> Option<str> {
 pub fn name(code: str) -> str needs { web.Browser } { web.Browser.language(code) }
 
 /// A name for any language tag a track carries, falling back to the tag itself.
-pub fn label(tag: str) -> str needs { web.Browser } {
+pub fn label(tag: str) -> str needs { web.js.Js, web.Browser } {
     // Subtitle sites' own codes for the regional forms of a language.
     match core.text.lower(tag) {
         "pob" => "Portuguese (Brazil)",
         "spl" => "Spanish (Latin America)",
         "zht" => "Chinese (Traditional)",
         "zhe" => "Chinese (bilingual)",
-        _ => match code(tag) { .Some(c) => name(c), .None => std.text.upper(tag) },
+        _ => match code(tag) { .Some(c) => name(c), .None => web.text.upper(tag) },
     }
 }
 

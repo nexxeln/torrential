@@ -12,7 +12,7 @@ fn App.session_settle(mut a: App) needs { Page } {
     session.set_text("playbackState", if a.stage.seen.paused { "paused" } else { "playing" })
     let (title, album) = a.now_playing()
     let others: [bool; 2] = [a.neighbor(false).is_some(), a.neighbor(true).is_some()]
-    let key = "$title\n$album\n${word(others[0])} ${word(others[1])}"
+    let key = web.text.glue([title, "\n", album, "\n", word(others[0]), " ", word(others[1])])
     if key == a.stage.session { return }
     a.session_over()
     a.stage.session = key

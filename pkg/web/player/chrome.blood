@@ -2,15 +2,15 @@
 namespace web
 
 /// How the download is doing, in a few words. Nothing once it is done.
-fn readout(job: core.Job) -> web.dom.Node {
+fn readout(job: core.Job) -> web.dom.Node needs { Page } {
     if waiting(job) is .Some(says) { return say("div", "", says) }
     let p = job.progress
     match job.status {
         .Downloading => {
-            let done = match share(p) { .Some(s) => " · ${web.format.percent(s)}", .None => "" }
+            let done = match share(p) { .Some(s) => web.text.glue([" · ", web.format.percent(s)]), .None => "" }
             div("flex items-center gap-1 tabular-nums", [
-                svg(web.icon.arrow_down_16(), "size-4 shrink-0 fill-action"),
-                txt("${web.format.rate(p.down_rate.to_f64())} · ${web.format.count(p.peers.to_u64(), "peer")}$done"),
+                svg(web.icon.ARROW_DOWN_16, "size-4 shrink-0 fill-action"),
+                txt(web.text.glue([web.format.rate(p.down_rate.to_f64()), " · ", web.format.count(p.peers.to_u64(), "peer"), done])),
             ])
         }
         .Metadata => say("div", "", "Finding peers"),
@@ -22,19 +22,19 @@ fn readout(job: core.Job) -> web.dom.Node {
     }
 }
 
-fn App.playing_readout(a: App) -> web.dom.Node { match a.playing_job() { .Some(j) => readout(j), .None => none() } }
+fn App.playing_readout(a: App) -> web.dom.Node needs { Page } { match a.playing_job() { .Some(j) => readout(j), .None => none() } }
 
 /// The title at the top left, over a scrim, with the way back and the download's state.
-fn top_bar(heading: (str, str), move state: Option<web.dom.Node>, move back: Msg) -> web.dom.Node {
+fn top_bar(heading: (str, str), state: Option<web.dom.Node>, move back: Msg) -> web.dom.Node needs { Page } {
     box("header", "flex items-start gap-2 bg-linear-to-b from-black/80 via-black/40 to-transparent pt-(--edge-top) pr-(--edge-right) pb-16 pl-(--edge-left)", [
         press("relative flex size-10 shrink-0 items-center justify-center rounded-full hover:bg-white/15 pointer-coarse:size-11", move back, [set("aria-label", "Back (Esc)"), set("title", "Back (Esc)")], [
-            svg(web.icon.arrow_left_16(), "size-4 fill-ink"),
+            svg(web.icon.ARROW_LEFT_16, "size-4 fill-ink"),
         ]),
         div("flex min-w-0 flex-1 flex-col py-0.5 text-over-video", [
-            if heading.0.is_empty() { none() } else { say("h1", "truncate text-base font-medium text-ink", heading.0.clone()) },
-            if heading.1.is_empty() { none() } else { say("p", "truncate text-sm text-ink/60", heading.1.clone()) },
+            if heading.0.is_empty() { none() } else { say("h1", "truncate text-base font-medium text-ink", heading.0) },
+            if heading.1.is_empty() { none() } else { say("p", "truncate text-sm text-ink/60", heading.1) },
         ]),
-        match move state { .Some(node) => div("shrink-0 py-2.5 text-sm text-ink/75 text-over-video max-sm:hidden", [move node]), .None => none() },
+        match state { .Some(node) => div("shrink-0 py-2.5 text-sm text-ink/75 text-over-video max-sm:hidden", [move node]), .None => none() },
     ])
 }
 
@@ -42,7 +42,7 @@ fn top_bar(heading: (str, str), move state: Option<web.dom.Node>, move back: Msg
 struct Step { title: str, detail: Vec<web.dom.Node> }
 
 /// Reading a video once it downloads, then buffering it: the last two steps of every play.
-fn reading() -> Vec<Step> {
+fn reading() -> Vec<Step> needs { Page } {
     [
         Step { title: "Reading the video", detail: [txt("Downloading its first pieces to see what is inside.")] },
         Step { title: "Getting ready to play", detail: [txt("Buffering the first seconds.")] },
@@ -50,27 +50,27 @@ fn reading() -> Vec<Step> {
 }
 
 /// The steps toward the first frame: those done, the one running, and those to come.
-fn steps_view(move steps: Vec<Step>, now: u64) -> web.dom.Node {
+fn steps_view(move steps: Vec<Step>, now: u64) -> web.dom.Node needs { Page } {
     let rows: Vec<web.dom.Node> = []
     let at: u64 = 0
     for step in move steps {
         let state = if at < now { "done" } else if at == now { "now" } else { "next" }
-        let mark = if at < now { svg(web.icon.check_16(), "size-4 fill-action") } else if at == now { spinner("size-4 text-ink") } else { div("size-1.5 rounded-full bg-rule", []) }
+        let mark = if at < now { svg(web.icon.CHECK_16, "size-4 fill-action") } else if at == now { spinner("size-4 text-ink") } else { div("size-1.5 rounded-full bg-rule", []) }
         rows.push(el("li", "group/step flex items-start gap-3 text-base text-pencil data-[state=done]:text-soft data-[state=now]:text-ink", [set_if(at == now, "aria-current", "step"), set("data-state", state)], [
-            div("flex h-lh w-5 shrink-0 items-center justify-center", [move mark]),
+            div("flex h-lh w-5 shrink-0 items-center justify-center", [mark]),
             div("flex min-w-0 flex-col gap-0.5", [
-                say("p", "group-data-[state=now]/step:font-medium", step.title.clone()),
+                say("p", "group-data-[state=now]/step:font-medium", step.title),
                 if at == now && !step.detail.is_empty() { box("p", "max-w-[52ch] text-sm text-pretty text-pencil tabular-nums", step.detail.clone()) } else { none() },
             ]),
         ]))
         at += 1
     }
-    el("ol", "flex flex-col gap-3", [set("role", "list"), set("aria-label", "Starting")], move rows)
+    el("ol", "flex flex-col gap-3", [set("role", "list"), set("aria-label", "Starting")], rows)
 }
 
 /// The screen before the first frame of a torrent's video: what is being played, and which step toward playing is
 /// running: 0 finding the files, 1 reading the video, 2 buffering.
-fn starting_view(step: u64, name: str, move state: web.dom.Node) -> web.dom.Node {
+fn starting_view(step: u64, name: str, state: web.dom.Node) -> web.dom.Node needs { Page } {
     let steps: Vec<Step> = [Step { title: "Finding the files", detail: [txt("Asking peers what is in this torrent. With few peers this can take up to a minute.")] }]
     steps.append_move(reading())
     let named = none()
@@ -83,21 +83,21 @@ fn starting_view(step: u64, name: str, move state: web.dom.Node) -> web.dom.Node
     }
     div("absolute inset-0 flex items-end bg-radial-[at_15%_95%] from-raised to-black to-70% pr-[max(--spacing(6),7vw,env(safe-area-inset-right))] pb-[max(--spacing(8),11vh)] pl-[max(--spacing(6),7vw,env(safe-area-inset-left))]", [
         div("flex max-w-xl animate-appear flex-col gap-8 motion-reduce:animate-none", [
-            move named, steps_view(move steps, step), div("min-h-5 text-sm text-soft", [move state]),
+            named, steps_view(move steps, step), div("min-h-5 text-sm text-soft", [state]),
         ]),
     ])
 }
 
 /// How far the engine's ffmpeg download is, while it fetches the ffmpeg this file needs.
-fn ffmpeg_view(fetching: (u64, u64)) -> web.dom.Node {
+fn ffmpeg_view(fetching: (u64, u64)) -> web.dom.Node needs { Page } {
     let (done, size) = fetching
     if done >= size { return say("div", "", "Unpacking ffmpeg") }
-    say("div", "tabular-nums", "Fetching ffmpeg, which converts this file for the browser · ${web.format.bytes(done.to_f64())} of ${web.format.bytes(size.to_f64())}")
+    say("div", "tabular-nums", web.text.glue(["Fetching ffmpeg, which converts this file for the browser · ", web.format.bytes(done.to_f64()), " of ", web.format.bytes(size.to_f64())]))
 }
 
 /// Shown when playback has to wait in the middle of a video. Says what it is waiting for: pieces arriving at some rate
 /// from some peers, or a swarm that is sending nothing.
-fn App.buffering_view(a: App) -> web.dom.Node {
+fn App.buffering_view(a: App) -> web.dom.Node needs { Page } {
     if !a.stage.impatient { return none() }
     let job = match a.playing_job() { .Some(j) => j, .None => return none() }
     let quiet = a.player.recovery is .Switching { .. } || a.player.switching.under_way()
@@ -107,11 +107,11 @@ fn App.buffering_view(a: App) -> web.dom.Node {
         } else if a.stage.starved {
             "No peer is sending this part right now. Playback continues as soon as one does."
         } else {
-            "Waiting for pieces · ${web.format.rate(job.progress.down_rate.to_f64())} from ${web.format.count(job.progress.peers.to_u64(), "peer")}"
+            web.text.glue(["Waiting for pieces · ", web.format.rate(job.progress.down_rate.to_f64()), " from ", web.format.count(job.progress.peers.to_u64(), "peer")])
         })
     }
     el("div", "pointer-events-none absolute inset-0 flex items-center justify-center p-6 text-center", [set("role", "status")], [
-        div("flex flex-col items-center gap-3 rounded-2xl bg-black/55 px-6 py-5 backdrop-blur-md", [spinner("size-8 text-white"), move says]),
+        div("flex flex-col items-center gap-3 rounded-2xl bg-black/55 px-6 py-5 backdrop-blur-md", [spinner("size-8 text-white"), says]),
     ])
 }
 
@@ -119,14 +119,14 @@ fn App.buffering_view(a: App) -> web.dom.Node {
 fn App.back_word(a: App) -> str { if a.player_kind() is .Torrent { "Back to search" } else { "Back" } }
 
 /// The end of a video. A season goes on to its next episode after a countdown that can be cancelled.
-fn App.ended_view(a: App) -> web.dom.Node {
+fn App.ended_view(a: App) -> web.dom.Node needs { Page } {
     let next = a.neighbor(true)
     let more = next.is_some()
     let counts = a.stage.left.is_some()
     let head = say("h2", "text-lg font-medium text-ink", "The end")
     if next is .Some(n) {
         head = div("flex max-w-[52ch] flex-col gap-1", [
-            el("p", "text-sm text-soft tabular-nums", [set("aria-live", "polite")], [txt(match a.stage.left { .Some(left) => "Up next in $left", .None => "Up next" })]),
+            el("p", "text-sm text-soft tabular-nums", [set("aria-live", "polite")], [txt(match a.stage.left { .Some(left) => web.text.glue(["Up next in ", web.text.whole(left)]), .None => "Up next" })]),
             say("h2", "text-2xl font-semibold tracking-tight text-balance text-ink", n.0),
         ])
     }
@@ -134,7 +134,7 @@ fn App.ended_view(a: App) -> web.dom.Node {
         move head,
         if counts {
             div("h-0.5 w-48 overflow-hidden rounded-full bg-white/15", [
-                el("div", "h-full origin-left animate-countdown bg-ink motion-reduce:animate-none", [style("animation-duration", "${UP_NEXT_SECONDS}s")], []),
+                el("div", "h-full origin-left animate-countdown bg-ink motion-reduce:animate-none", [style("animation-duration", web.text.glue([web.text.whole(UP_NEXT_SECONDS), "s"]))], []),
             ])
         } else { none() },
         div("flex flex-wrap justify-center gap-2", [
@@ -148,7 +148,7 @@ fn App.ended_view(a: App) -> web.dom.Node {
 
 /// Playback cannot go on. Says why in the engine's words, and what to do. `fix` is the command that fixes it, shown to
 /// copy, and `note` another way out under it.
-fn App.problem(a: App, title: str, error: Option<web.api.Error>, move says: web.dom.Node, fix: str, move note: Vec<web.dom.Node>, move retry: Msg) -> web.dom.Node {
+fn App.problem(a: App, title: [u8], error: Option<web.api.Error>, says: web.dom.Node, fix: str, note: [web.dom.Node], move retry: Msg) -> web.dom.Node needs { Page } {
     let why = none()
     let hint = none()
     if error is .Some(e) {
@@ -157,9 +157,9 @@ fn App.problem(a: App, title: str, error: Option<web.api.Error>, move says: web.
     }
     let others = a.stage.on && !(a.player_kind() is .Torrent)
     el("div", "absolute inset-0 flex flex-col items-center justify-center gap-5 bg-black/70 p-6 text-center", [set("role", "alert")], [
-        div("flex max-w-[52ch] flex-col gap-2", [say("h2", "text-lg font-medium text-balance text-ink", title.clone()), move why, move hint, move says]),
-        if fix.is_empty() { none() } else { say("code", "rounded-lg bg-white/5 px-3 py-2 font-mono text-sm text-ink inset-ring inset-ring-white/10 select-all", fix.clone()) },
-        if note.is_empty() { none() } else { box("p", "max-w-[52ch] text-sm text-pretty text-pencil", move note) },
+        div("flex max-w-[52ch] flex-col gap-2", [say("h2", "text-lg font-medium text-balance text-ink", title), move why, move hint, says]),
+        if fix.is_empty() { none() } else { say("code", "rounded-lg bg-white/5 px-3 py-2 font-mono text-sm text-ink inset-ring inset-ring-white/10 select-all", fix) },
+        if note.is_empty() { none() } else { box("p", "max-w-[52ch] text-sm text-pretty text-pencil", note) },
         div("flex gap-2", [
             button(.Primary, .Medium, "Try again", move retry).with(focused(a.tv)),
             if others { button(.Secondary, .Medium, "Other sources", a.on_stage(.OpenSources)) } else { none() },
@@ -173,33 +173,33 @@ fn App.problems(a: App) -> Vec<web.dom.Node> needs { Page } {
     let failed = none()
     if a.stage.failure is .Some(error) { failed = a.problem("The video stopped", .Some(error.clone()), none(), "", [], a.on_stage(.Retry)) }
     let id = a.stage.id
-    let command = say("code", "font-mono", "torrential play ${id[0..std.num.min<u64>(SHORT_ID, id.len())]}")
+    let command = say("code", "font-mono", web.text.glue(["torrential play ", id[0..std.num.min<u64>(SHORT_ID, id.len())]]))
     let no_ffmpeg = none()
     let no_decoder = none()
     if a.stage.plan is .NoFfmpeg {
         let agent = core.text.ascii_lower(web.js.GLOBAL.get("navigator").get("userAgent").to_text())
         let container = if a.stage.media.container == "matroska" { "MKV" } else { a.stage.media.container.clone() }
         no_ffmpeg = a.problem("This file needs ffmpeg", .None,
-            say("p", "text-sm text-pretty text-soft", "Browsers cannot read $container files by themselves. torrential repackages them with ffmpeg as they download. Install it, then try again."),
+            say("p", "text-sm text-pretty text-soft", web.text.glue(["Browsers cannot read ", container, " files by themselves. torrential repackages them with ffmpeg as they download. Install it, then try again."])),
             if std.text.contains(agent, "mac") { "brew install ffmpeg" } else { "sudo apt install ffmpeg" },
             [txt("To watch in a desktop player instead, run "), command.clone(), txt(".")], .Player(.Retry))
     }
     if a.stage.plan is .NoDecoder {
-        let codec = match a.stage.media.video { .Some(v) => std.text.upper(v.codec), .None => "this format" }
+        let codec = match a.stage.media.video { .Some(v) => web.text.upper(v.codec), .None => "this format" }
         no_decoder = a.problem("This browser cannot play the video", .None, box("p", "text-sm text-pretty text-soft", [
-            txt("It has no decoder for $codec. Try another browser, or run "), command, txt(" to watch in a desktop player."),
+            txt(web.text.glue(["It has no decoder for ", codec, ". Try another browser, or run "])), command, txt(" to watch in a desktop player."),
         ]), "", [], .Player(.Retry))
     }
     [failed, no_ffmpeg, no_decoder]
 }
 
 /// What the last action did, drawn over the picture for a moment: a symbol, a jump, or a line of text.
-fn App.feedback_view(a: App) -> web.dom.Node {
+fn App.feedback_view(a: App) -> web.dom.Node needs { Page } {
     let bezel = none()
     if a.stage.bezel is .Some(b) {
         bezel = div("absolute top-1/2 left-1/2 -mt-10 -ml-10 flex size-20 animate-bezel items-center justify-center rounded-full bg-black/55 motion-reduce:animate-none", [
-            svg(if b.1 { web.icon.play_24() } else { web.icon.pause_24() }, "size-6 fill-white"),
-        ]).keyed("bezel ${web.text.number(b.0)}")
+            svg(if b.1 { web.icon.PLAY_24 } else { web.icon.PAUSE_24 }, "size-6 fill-white"),
+        ]).keyed(web.text.glue(["bezel ", web.text.number(b.0)]))
     }
     let jump = none()
     if a.stage.jump is .Some(j) {
@@ -207,14 +207,14 @@ fn App.feedback_view(a: App) -> web.dom.Node {
         jump = el("div", "absolute top-1/2 flex -translate-y-1/2 animate-pop items-center gap-2 rounded-full bg-black/55 py-2.5 pr-4 pl-3 text-base font-semibold text-white tabular-nums data-[side=left]:left-[12%] data-[side=right]:right-[12%] motion-reduce:animate-none", [
             set("data-side", if back { "left" } else { "right" }),
         ], [
-            svg(if back { web.icon.backward_20() } else { web.icon.forward_20() }, "size-5 shrink-0 fill-white"),
-            txt("${web.text.number(std.f64.abs(j.0))} s"),
-        ]).keyed("jump ${word(back)}")
+            svg(if back { web.icon.BACKWARD_20 } else { web.icon.FORWARD_20 }, "size-5 shrink-0 fill-white"),
+            txt(web.text.glue([web.text.number(std.f64.abs(j.0)), " s"])),
+        ]).keyed(web.text.glue(["jump ", word(back)]))
     }
     let note = none()
     if a.stage.note is .Some(n) {
         note = div("flex animate-pop flex-col items-center gap-2 rounded-xl bg-black/65 px-4 py-2.5 text-base font-medium text-white tabular-nums motion-reduce:animate-none", [
-            txt(n.text.clone()),
+            txt(n.text),
             match n.level {
                 .Some(level) => div("h-1 w-36 overflow-hidden rounded-full bg-white/25", [el("div", "h-full w-(--level) rounded-full bg-white", [style("--level", percentage(level * 100.0))], [])]),
                 .None => none(),
@@ -232,16 +232,16 @@ fn App.source_notice(a: App) -> web.dom.Node needs { Page } {
     let turning = spinner("size-4 shrink-0 text-ink")
     let kids: Vec<web.dom.Node> = match a.player.switching {
         .Finding { to } => [
-            turning, say("p", "py-1.5", "Switching to ${web.release.source_name(to)}. This one plays until it is ready."),
+            turning, say("p", "py-1.5", web.text.glue(["Switching to ", web.release.source_name(to), ". This one plays until it is ready."])),
             button(.Quiet, .Small, "Cancel", .Player(.Cancel)),
         ],
-        .Starting { to, .. } => [turning, say("p", "py-1.5", "Starting ${web.release.source_name(to)}."), button(.Quiet, .Small, "Go back", .Player(.Cancel))],
+        .Starting { to, .. } => [turning, say("p", "py-1.5", web.text.glue(["Starting ", web.release.source_name(to), "."])), button(.Quiet, .Small, "Go back", .Player(.Cancel))],
         .Returning { .. } => [turning, say("p", "py-1.5", "Going back to the source before.")],
         .Failed { to, error } => [div("py-1.5 pr-3", [
-            say("p", "", "${web.release.source_name(to)} did not play, so this is the source you had."), say("p", "text-ink/65", web.format.sentence(error.message)),
+            say("p", "", web.text.glue([web.release.source_name(to), " did not play, so this is the source you had."])), say("p", "text-ink/65", web.format.sentence(error.message)),
         ])],
         .Switched { to, from } => [
-            say("p", "py-1.5", "Switched to ${web.release.source_name(to)}."), button(.Quiet, .Small, "Go back", .Player(.Return { id: from.id.text() })),
+            say("p", "py-1.5", web.text.glue(["Switched to ", web.release.source_name(to), "."])), button(.Quiet, .Small, "Go back", .Player(.Return { id: from.id.text() })),
         ],
         .Idle => match a.player.recovery {
             .Switching { .. } => [turning, say("p", "py-1.5 pr-2", "This source stopped sending video. Trying another one.")],
@@ -251,7 +251,7 @@ fn App.source_notice(a: App) -> web.dom.Node needs { Page } {
     }
     el("div", "pointer-events-none absolute inset-x-0 top-[max(--spacing(18),10vh)] z-20 flex justify-center px-4", [set("role", "status")], [
         if kids.is_empty() { none() } else {
-            div("pointer-events-auto flex max-w-full animate-appear items-center gap-3 rounded-xl bg-black/70 py-1 pr-1 pl-4 text-sm text-pretty text-ink backdrop-blur-md motion-reduce:animate-none", move kids)
+            div("pointer-events-auto flex max-w-full animate-appear items-center gap-3 rounded-xl bg-black/70 py-1 pr-1 pl-4 text-sm text-pretty text-ink backdrop-blur-md motion-reduce:animate-none", kids)
         },
     ])
 }

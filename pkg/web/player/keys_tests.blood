@@ -6,7 +6,7 @@ namespace web
 struct Did { left: u64, cancelled: u64 }
 
 /// Presses a key on the player's page: on what it shows until the video starts, or when `on`, on the video.
-fn pressed(key: str, code: f64, meta: bool, on: bool) -> Did needs { web.js.Js, web.js.FakeBrowser, Browser } {
+fn pressed(key: str, code: f64, meta: bool, on: bool) -> Did needs { Page, web.js.FakeBrowser } {
     let state = web.js.object([("inApp", web.js.TRUE)])
     web.js.GLOBAL.set("history", web.js.object([("state", state)]))
     let event = web.js.object([
@@ -14,7 +14,7 @@ fn pressed(key: str, code: f64, meta: bool, on: bool) -> Did needs { web.js.Js, 
     ])
     let a = App {
         page: web.dom.mount(web.js.UNDEFINED), sheets: web.dom.mount(web.js.UNDEFINED), slots: web.dom.Slots.new(), net: web.net.Net.new(),
-        tv: false, names: web.js.UNDEFINED, local: true, href: "", route: .Watch { target: "a", file: .None },
+        tv: false, draft: 0, local: true, href: "", route: .Watch { target: "a", file: .None },
     }
     a.stage.on = on
     a.player_key(event)
@@ -22,18 +22,23 @@ fn pressed(key: str, code: f64, meta: bool, on: bool) -> Did needs { web.js.Js, 
     Did { left: calls.count { c => c == "back" }, cancelled: calls.count { c => c == "preventDefault" } }
 }
 
+fn pressed_with(key: str, code: f64, meta: bool, on: bool) -> Did {
+    let draft = web.dom.Drafts.of(std.hot.box_new(web.dom.Draft {}))
+    provide { web.js.Js.Fake, Browser.Fixed, web.dom.Pen.Live(draft) } { pressed(key, code, meta, on) }
+}
+
 test "Back on an LG remote leaves the starting player once and keeps the TV browser from going back as well" {
-    provide { web.js.Js.Fake, Browser.Fixed } { assert pressed("Unidentified", 461.0, false, false) == Did { left: 1, cancelled: 1 } }
+    assert pressed_with("Unidentified", 461.0, false, false) == Did { left: 1, cancelled: 1 }
 }
 
 test "Escape leaves the starting player the same way" {
-    provide { web.js.Js.Fake, Browser.Fixed } { assert pressed("Escape", 27.0, false, false) == Did { left: 1, cancelled: 1 } }
+    assert pressed_with("Escape", 27.0, false, false) == Did { left: 1, cancelled: 1 }
 }
 
 test "Escape with Command held is left to the browser" {
-    provide { web.js.Js.Fake, Browser.Fixed } { assert pressed("Escape", 27.0, true, false) == Did { left: 0, cancelled: 0 } }
+    assert pressed_with("Escape", 27.0, true, false) == Did { left: 0, cancelled: 0 }
 }
 
 test "Back on an LG remote leaves a video that plays the same way" {
-    provide { web.js.Js.Fake, Browser.Fixed } { assert pressed("Unidentified", 461.0, false, true) == Did { left: 1, cancelled: 1 } }
+    assert pressed_with("Unidentified", 461.0, false, true) == Did { left: 1, cancelled: 1 }
 }

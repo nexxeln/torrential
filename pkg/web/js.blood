@@ -13,6 +13,7 @@ pub service Js {
     fn set(of: u32, key: [u8], value: u32);
     fn get_number(of: u32, key: [u8]) -> f64;
     fn set_text(of: u32, key: [u8], value: [u8]);
+    fn set_number(of: u32, key: [u8], value: f64, unit: [u8]);
     fn set_attribute(of: u32, name: [u8], value: [u8]);
     fn call(of: u32, key: [u8], args: [u32]) -> u32;
     fn make(of: u32, args: [u32]) -> u32;
@@ -37,6 +38,7 @@ pub extern service Bridge {
     fn set(of: u32, key: [u8], value: u32) = "js_set";
     fn get_number(of: u32, key: [u8]) -> f64 = "js_get_number";
     fn set_text(of: u32, key: [u8], value: [u8]) = "js_set_text";
+    fn set_number(of: u32, key: [u8], value: f64, unit: [u8]) = "js_set_number";
     fn set_attribute(of: u32, name: [u8], value: [u8]) = "js_set_attribute";
     fn call(of: u32, key: [u8], args: [u32]) -> u32 = "js_call";
     fn make(of: u32, args: [u32]) -> u32 = "js_make";
@@ -61,6 +63,7 @@ pub layer Js.Live: Js needs { Bridge } {
     fn set(of: u32, key: [u8], value: u32) { Bridge.set(of, key, value) }
     fn get_number(of: u32, key: [u8]) -> f64 { Bridge.get_number(of, key) }
     fn set_text(of: u32, key: [u8], value: [u8]) { Bridge.set_text(of, key, value) }
+    fn set_number(of: u32, key: [u8], value: f64, unit: [u8]) { Bridge.set_number(of, key, value, unit) }
     fn set_attribute(of: u32, name: [u8], value: [u8]) { Bridge.set_attribute(of, name, value) }
     fn call(of: u32, key: [u8], args: [u32]) -> u32 { Bridge.call(of, key, args) }
     fn make(of: u32, args: [u32]) -> u32 { Bridge.make(of, args) }
@@ -93,7 +96,7 @@ const THREW: u32 = 0xFFFF_FFFF
 @derive(Copy)
 pub struct Thrown { pub error: Val }
 
-pub fn text(s: str) -> Val needs { Js } { Val { raw: Js.text(s) } }
+pub fn text(s: [u8]) -> Val needs { Js } { Val { raw: Js.text(s) } }
 pub fn bytes(b: [u8]) -> Val needs { Js } { Val { raw: Js.bytes(b) } }
 pub fn num(n: f64) -> Val needs { Js } { Val { raw: Js.number(n) } }
 pub fn bool(b: bool) -> Val { if b { TRUE } else { FALSE } }
@@ -102,22 +105,25 @@ pub fn callback(id: u32) -> Val needs { Js } { Val { raw: Js.callback(id) } }
 
 pub fn Val.exists(v: Val) -> bool { v.raw > 1 }
 /// A member, or undefined when reading it throws, as `localStorage` does where the browser blocks site data.
-pub fn Val.get(v: Val, key: str) -> Val needs { Js } {
+pub fn Val.get(v: Val, key: [u8]) -> Val needs { Js } {
     let got = Js.get(v.raw, key)
     if got == THREW { UNDEFINED } else { Val { raw: got } }
 }
 pub fn Val.at(v: Val, i: u64) -> Val needs { Js } { v.get("$i") }
-pub fn Val.set(v: Val, key: str, value: Val) needs { Js } { Js.set(v.raw, key, value.raw) }
+pub fn Val.set(v: Val, key: [u8], value: Val) needs { Js } { Js.set(v.raw, key, value.raw) }
 /// `get` and `number` in one call.
-pub fn Val.get_number(v: Val, key: str) -> f64 needs { Js } { Js.get_number(v.raw, key) }
+pub fn Val.get_number(v: Val, key: [u8]) -> f64 needs { Js } { Js.get_number(v.raw, key) }
 /// Sets a member to a string, in one call.
-pub fn Val.set_text(v: Val, key: str, value: str) needs { Js } { Js.set_text(v.raw, key, value) }
+pub fn Val.set_text(v: Val, key: [u8], value: [u8]) needs { Js } { Js.set_text(v.raw, key, value) }
+
+/// Sets a member to a string of a number and its unit, which the browser writes itself.
+pub fn Val.set_number(v: Val, key: [u8], value: f64, unit: [u8]) needs { Js } { Js.set_number(v.raw, key, value, unit) }
 
 /// Sets an element's attribute, in one call.
-pub fn Val.set_attribute(v: Val, name: str, value: str) needs { Js } { Js.set_attribute(v.raw, name, value) }
+pub fn Val.set_attribute(v: Val, name: [u8], value: [u8]) needs { Js } { Js.set_attribute(v.raw, name, value) }
 
 /// With at most eight arguments.
-pub fn Val.try_call(v: Val, name: str, args: [Val]) -> Val needs { Js } fails { Thrown } {
+pub fn Val.try_call(v: Val, name: [u8], args: [Val]) -> Val needs { Js } fails { Thrown } {
     let raw: [u32; 8] = [0; 8]
     for i in 0..args.len { raw[i] = args[i].raw }
     let got = Js.call(v.raw, name, raw[0..args.len])
@@ -126,7 +132,7 @@ pub fn Val.try_call(v: Val, name: str, args: [Val]) -> Val needs { Js } fails { 
 }
 
 /// Calls a method and answers undefined when it throws.
-pub fn Val.call(v: Val, name: str, args: [Val]) -> Val needs { Js } {
+pub fn Val.call(v: Val, name: [u8], args: [Val]) -> Val needs { Js } {
     v.try_call(name, args) ?? UNDEFINED
 }
 
@@ -144,10 +150,10 @@ pub fn Val.keep(v: Val) -> Val needs { Js } { Val { raw: Js.keep(v.raw) } }
 pub fn Val.release(v: Val) needs { Js } { Js.release(v.raw) }
 
 /// Numbers of what the method `name` answers on `v`: the members in `keys`, which spaces part.
-pub fn Val.measure(v: Val, name: str, keys: str, mut into: [f64]) needs { Js } { Js.measures(v.raw, 0, name, keys, mut into) }
+pub fn Val.measure(v: Val, name: [u8], keys: [u8], mut into: [f64]) needs { Js } { Js.measures(v.raw, 0, name, keys, mut into) }
 
 /// The same of each item of a list, one after another, in a single call.
-pub fn Val.measure_each(v: Val, name: str, keys: str, mut into: [f64]) needs { Js } { Js.measures(v.raw, 1, name, keys, mut into) }
+pub fn Val.measure_each(v: Val, name: [u8], keys: [u8], mut into: [f64]) needs { Js } { Js.measures(v.raw, 1, name, keys, mut into) }
 
 /// Where each of a `TimeRanges` starts and ends, by turns, as far as `into` holds them. Answers how many there are.
 pub fn Val.ranges(v: Val, mut into: [f64]) -> u64 needs { Js } { Js.ranges(v.raw, mut into).to_u64() }
@@ -173,10 +179,10 @@ pub fn object(members: [(str, Val)]) -> Val needs { Js } {
 }
 
 /// Whether a media query holds now.
-pub fn media(query: str) -> bool needs { Js } { GLOBAL.call("matchMedia", [text(query)]).get("matches").truthy() }
+pub fn media(query: [u8]) -> bool needs { Js } { GLOBAL.call("matchMedia", [text(query)]).get("matches").truthy() }
 
 /// The first element on the page that `selector` names, or null.
-pub fn find(selector: str) -> Val needs { Js } { document().call("querySelector", [text(selector)]) }
+pub fn find(selector: [u8]) -> Val needs { Js } { document().call("querySelector", [text(selector)]) }
 
 /// Whether this element is `selector`, or is inside one.
-pub fn Val.within(v: Val, selector: str) -> bool needs { Js } { v.call("closest", [text(selector)]).exists() }
+pub fn Val.within(v: Val, selector: [u8]) -> bool needs { Js } { v.call("closest", [text(selector)]).exists() }

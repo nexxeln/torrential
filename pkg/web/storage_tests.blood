@@ -16,3 +16,26 @@ test "a browser that blocks site data remembers nothing, and the app goes on" {
         assert web.js.FakeBrowser.calls().is_empty()
     }
 }
+
+test "what an older version stored still counts" {
+    provide { web.js.Js.Fake } {
+        assert preferences_of("") == Preferences {}
+        assert preferences_of("[1") == Preferences {}
+        let p = preferences_of("{\"volume\":0.4,\"speed\":\"x\",\"subtitles\":\"nl\",\"gone\":[1],\"subtitleStyle\":{\"backing\":\"box\"}}")
+        assert p == Preferences { volume: 0.4, subtitles: .Some("nl"), style: SubtitleStyle { backing: .Box } }
+        assert preferences_of(p.wire()) == p
+        assert preferences_of(std.json.encode(p)) == p
+    }
+}
+
+test "an odd position does not lose the others" {
+    provide { web.js.Js.Fake } {
+        let r = web.wire.Reader.of("{\"b:1\":3,\"a:2\":{\"id\":\"a\",\"file\":2,\"time\":61.5,\"finished\":true}}")
+        let all = [(r.name(v), position_of(r, v)) for v in r.kids(0)]
+        assert all.len() == 2
+        assert all[0].0 == "b:1"
+        let a = all[1].1.clone()
+        assert a.id == "a" && a.file == 2 && a.time == 61.5 && a.finished
+        assert object([("k", a)]) == "{\"k\":{\"id\":\"a\",\"file\":2,\"name\":\"\",\"path\":\"\",\"time\":61.5,\"duration\":0,\"finished\":true,\"at\":0}}"
+    }
+}

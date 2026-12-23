@@ -79,6 +79,13 @@ test "a video is finished where the shared vectors say" {
 }
 
 test "a number is written as JavaScript writes it" {
-    let said: Vec<str> = [web.text.number(x) for x in [0.5f64, 12.0f64, 0.0000026899663032963873f64, 0.00000025f64, 34818275598809124.0f64, 1.5e21f64, -0.000001f64]]
-    assert said == ["0.5", "12", "0.0000026899663032963873", "2.5e-7", "34818275598809124", "1.5e+21", "-0.000001"]
+    provide { web.js.Js.Fake } {
+        let said: Vec<str> = [web.text.number(x) for x in [0.5f64, 12.0f64, 0.0000026899663032963873f64, 0.00000025f64, 34818275598809124.0f64, 1.5e21f64, -0.000001f64]]
+        assert said == ["0.5", "12", "0.0000026899663032963873", "2.5e-7", "34818275598809124", "1.5e+21", "-0.000001"]
+    }
+}
+
+test "a number with fixed digits is written as JavaScript writes it" {
+    let said: Vec<str> = [web.text.fixed(x.0, x.1) for x in [(1.005f64, 2u64), (2.5, 0), (0.05, 1), (-0.04, 1), (1234.5678, 3), (0.0, 3), (0.000244140625, 3), (99.95, 1), (8.345, 2)]]
+    assert said == ["1.00", "3", "0.1", "-0.0", "1234.568", "0.000", "0.000", "100.0", "8.35"]
 }

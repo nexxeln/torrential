@@ -41,7 +41,7 @@ pub fn of(media: web.api.MediaInfo, audio: Option<u32>, direct: bool) -> Plan ne
 
 /// A file with no audio track becomes a video-only stream, and a buffer told to expect audio would refuse it.
 fn type_of(media: web.api.MediaInfo, video: str) -> str {
-    if media.audio.is_empty() { "video/mp4; codecs=\"$video\"" } else { "video/mp4; codecs=\"$video, $AAC\"" }
+    if media.audio.is_empty() { web.text.glue(["video/mp4; codecs=\"", video, "\""]) } else { web.text.glue(["video/mp4; codecs=\"", video, ", $AAC\""]) }
 }
 
 /// `web.audio.spoken`, unless only the file's own choice can play here.

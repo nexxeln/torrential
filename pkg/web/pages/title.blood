@@ -3,7 +3,7 @@ namespace web
 
 /// Titles read in this visit, so going back to one shows it at once while the engine is asked again.
 pub struct Kept {
-    pages: Map<str, core.TitlePage> = Map.new<str, core.TitlePage>()
+    pages: Table<core.TitlePage> = Table {}
     /// Why the title asked for last cannot be shown.
     error: Option<web.api.Error> = .None
 }
@@ -33,12 +33,12 @@ pub struct TitleView {
 /// Asks the engine about a title.
 pub fn App.title_ask(mut a: App, id: str) needs { Page } {
     a.kept.error = .None
-    let _ = a.ask("/api/title?id=${web.text.form(id)}", .TitleRead { id: id.clone() })
+    let _ = a.ask(web.text.glue(["/api/title?id=", web.text.form(id)]), .TitleRead { id: id.clone() })
 }
 
 fn App.title_read(mut a: App, id: str, reply: web.api.Reply) needs { Page } {
     match (try reply.read<core.TitlePage>()) {
-        .Ok(page) => a.kept.pages.insert(id.clone(), page),
+        .Ok(page) => a.kept.pages.put(id, page),
         .Err(error) => a.kept.error = .Some(error),
     }
     if a.route is .Title { .. } { a.title_name() }
@@ -47,10 +47,10 @@ fn App.title_read(mut a: App, id: str, reply: web.api.Reply) needs { Page } {
 fn App.title_id(a: App) -> str { match a.route { .Title { id, .. } => id.clone(), _ => "" } }
 
 fn App.title_name(a: App) needs { Page } {
-    name_tab(match a.kept.pages.get_cloned_str(a.title_id()) {
+    name_tab(match a.kept.pages.get(a.title_id()) {
         .Some(page) => {
-            let year = match page.details.card.year { .Some(y) => if y == 0 { "" } else { " ($y)" }, .None => "" }
-            "${page.details.card.name}$year · torrential"
+            let year = match page.details.card.year { .Some(y) => if y == 0 { "" } else { web.text.glue([" (", web.text.whole(y.to_u64()), ")"]) }, .None => "" }
+            web.text.glue([page.details.card.name, year, " · torrential"])
         }
         .None => "torrential",
     })
@@ -64,7 +64,7 @@ fn App.title_mounted(mut a: App) needs { Page } {
 
 /// The place of the season to show, and the episode or film Play plays. None until the title is known.
 fn App.title_shows(a: App) -> Option<(Option<u64>, str)> {
-    if a.route is .Title { id, season, sources } { if a.kept.pages.get_view_str(id) is .Some(page) {
+    if a.route is .Title { id, season, sources } { if a.kept.pages.get(id) is .Some(page) {
         let next: str = match primary_of(page) { .Some(p) => p.video.clone(), .None => "" }
         let at = season_shown(page.details.seasons, season, sources, next)
         return .Some((at, next))
@@ -95,10 +95,13 @@ fn App.title_heard(mut a: App, move m: TitleMsg, ev: web.js.Val, reply: web.api.
     match move m {
         .Save => {
             let id = a.title_id()
-            if a.kept.pages.get_cloned_str(id) is .Some(page) {
+            if a.kept.pages.get(id) is .Some(page) {
                 let wanted = !page.saved
                 a.title_saved(id, wanted)
-                let _ = a.ask_on("/api/library", core.json.encode(SaveAsk { title: id.clone(), saved: wanted }), .Title(.Saved { id, wanted }))
+                let w = web.wire.Writer.new()
+                w.text("title", id)
+                w.flag("saved", wanted)
+                let _ = a.ask_on("/api/library", w.done(), .Title(.Saved { id, wanted }))
             }
         }
         .Saved { id, wanted } => match (try reply.read<SaveReply>()) {
@@ -123,16 +126,14 @@ fn App.title_heard(mut a: App, move m: TitleMsg, ev: web.js.Val, reply: web.api.
     }
 }
 
-@derive(core.Wire)
-struct SaveAsk { title: str, saved: bool }
-
 struct SaveReply { saved: bool }
-impl web.wire.Wire for SaveReply { fn of(v: std.json.Value) -> SaveReply fails { std.json.Bad } { SaveReply { saved: web.wire.need(v, "saved")? } } }
+impl web.wire.Wire for SaveReply { fn of(mut r: web.wire.Reader, v: u32) -> SaveReply { SaveReply { saved: web.wire.need(mut r, v, "saved") } } }
 
 fn App.title_saved(mut a: App, id: str, saved: bool) {
-    if a.kept.pages.get_cloned_str(id) is .Some(page) {
+    if a.kept.pages.get(id) is .Some(kept) {
+        let page = kept.to_owned()
         page.saved = saved
-        a.kept.pages.insert(id.clone(), page)
+        a.kept.pages.put(id, page)
     }
 }
 
@@ -160,13 +161,13 @@ fn primary_of(page: core.TitlePage) -> Option<Primary> {
     let left = match target.resume_at { .Some(at) => if duration != 0.0 { web.format.minutes_left(at, duration) } else { "" }, .None => "" }
     .Some(Primary {
         video: target.video.text(),
-        label: match episode { .Some(e) => "$verb ${web.words.episode_code(e.episode)}", .None => verb },
+        label: match episode { .Some(e) => web.text.glue([verb, " ", web.words.episode_code(e.episode)]), .None => verb },
         left,
         episode: match episode { .Some(e) => .Some(e.episode), .None => .None },
     })
 }
 
-fn facts_view(page: core.TitlePage) -> web.dom.Node {
+fn facts_view(page: core.TitlePage) -> web.dom.Node needs { Page } {
     let d = page.details
     let seasons = d.seasons.count { s => s.number > 0 }
     let facts: Vec<web.dom.Node> = []
@@ -176,7 +177,7 @@ fn facts_view(page: core.TitlePage) -> web.dom.Node {
     if !d.genres.is_empty() { facts.push(txt(core.text.join(d.genres, ", "))) }
     if d.card.rating is .Some(rating) {
         facts.push(el("span", "inline-flex items-center gap-1", [set("title", "IMDb rating")], [
-            svg(web.icon.star_16(), "size-3.5 fill-pencil"), txt(web.text.fixed(rating, 1)),
+            svg(web.icon.STAR_16, "size-3.5 fill-pencil"), txt(web.text.fixed(rating, 1)),
         ]))
     }
     let kids: Vec<web.dom.Node> = []
@@ -184,11 +185,11 @@ fn facts_view(page: core.TitlePage) -> web.dom.Node {
         if !kids.is_empty() { kids.push(el("span", "text-pencil", [set("aria-hidden", "true")], [txt("·")])) }
         kids.push(f.clone())
     }
-    box("p", "flex flex-wrap items-center gap-x-2 text-sm text-soft tabular-nums", move kids)
+    box("p", "flex flex-wrap items-center gap-x-2 text-sm text-soft tabular-nums", kids)
 }
 
 /// The title's picture across the top of the page, fading into the page.
-fn backdrop(a: App, page: core.TitlePage) -> web.dom.Node {
+fn backdrop(a: App, page: core.TitlePage) -> web.dom.Node needs { Page } {
     let id = page.details.card.id.text()
     el("div", "absolute inset-x-0 top-0 -z-10 h-[min(62vh,--spacing(120))] overflow-hidden sm:h-[min(88vh,--spacing(208))]", [set("aria-hidden", "true")], [
         if page.details.art.background { picture(a, web.api.art_url(id, .Background), "size-full object-cover object-[50%_20%]", none()) } else { none() },
@@ -199,7 +200,7 @@ fn backdrop(a: App, page: core.TitlePage) -> web.dom.Node {
 }
 
 fn title_view(a: App, id: str) -> web.dom.Node needs { Page } {
-    let page = a.kept.pages.get_view_str(id)
+    let page = a.kept.pages.get(id)
     let shown = match page {
         .Some(_) => part("main", "page", .Details, a.turn, a.pictures.turn),
         .None => match a.kept.error {
@@ -219,24 +220,24 @@ fn title_view(a: App, id: str) -> web.dom.Node needs { Page } {
 }
 
 pub fn details_view(a: App) -> web.dom.Node needs { Page } {
-    let page = match a.kept.pages.get_view_str(a.title_id()) { .Some(p) => p, .None => return box("main", "", []) }
+    let page = match a.kept.pages.get(a.title_id()) { .Some(p) => p, .None => return box("main", "", []) }
     let d = page.details
     let id = d.card.id.text()
     let primary = primary_of(page)
-    let named = say("span", "text-4xl font-semibold tracking-tight text-balance text-ink sm:text-5xl", d.card.name.clone())
+    let named = say("span", "text-4xl font-semibold tracking-tight text-balance text-ink sm:text-5xl", d.card.name)
     let play: Vec<web.dom.Node> = match primary {
         .Some(p) => [
             link(web.route.play(p.video, .None), button_class(.Primary, .Large), [], [
-                svg(web.icon.play_16(), "size-4 fill-paper"),
-                txt(p.label.clone()),
-                if p.left.is_empty() { none() } else { say("span", "font-normal text-paper/65 tabular-nums", p.left.clone()) },
+                svg(web.icon.PLAY_16, "size-4 fill-paper"),
+                txt(p.label),
+                if p.left.is_empty() { none() } else { say("span", "font-normal text-paper/65 tabular-nums", p.left) },
             ]),
             cast_button(a, .Page, "page", "Play on TV", web.api.CastStart { video: .Some(p.video.clone()) }),
         ],
         .None => [say("p", "text-sm text-pencil", "No episode has aired yet."), none()],
     }
     play.push(press(button_class(.Secondary, .Large), .Title(.Save), [set("aria-pressed", word(page.saved))], [
-        svg(web.icon.bookmark_16(), if page.saved { "size-4 fill-action" } else { "size-4 fill-soft" }),
+        svg(web.icon.BOOKMARK_16, if page.saved { "size-4 fill-action" } else { "size-4 fill-soft" }),
         txt(if page.saved { "Saved" } else { "Save" }),
     ]))
     let series = d.card.kind == core.TitleKind.Series
@@ -244,23 +245,23 @@ pub fn details_view(a: App) -> web.dom.Node needs { Page } {
         box("section", "flex max-w-xl flex-col gap-5", [
             box("h1", "flex min-h-24 items-end sm:min-h-32", [if d.art.logo { logo(a, web.api.art_url(id, .Logo), d.card.name, named) } else { named }]),
             facts_view(page),
-            match d.synopsis { .Some(s) => if s.is_empty() { none() } else { say("p", "max-w-[60ch] text-base text-pretty text-soft", s.clone()) }, .None => none() },
-            if d.cast.is_empty() { none() } else { say("p", "text-sm text-pretty text-pencil", "Starring ${web.format.list(d.cast)}") },
-            div("flex flex-wrap items-center gap-2 pt-1", move play),
+            match d.synopsis { .Some(s) => if s.is_empty() { none() } else { say("p", "max-w-[60ch] text-base text-pretty text-soft", s) }, .None => none() },
+            if d.cast.is_empty() { none() } else { say("p", "text-sm text-pretty text-pencil", web.text.glue(["Starring ", web.format.list(d.cast)])) },
+            div("flex flex-wrap items-center gap-2 pt-1", play),
         ]),
         if a.title.listed.is_empty() { none() } else { sources_view(a, page, series).keyed(a.title.listed) },
         if series { episodes_view(a, page) } else { none() },
     ])
 }
 
-fn sources_status(s: Search, what: str) -> str {
+fn sources_status(s: Search, what: str) -> str needs { web.js.Js } {
     match s {
         .Idle => "",
-        .Looking { pending, .. } => if pending.is_empty() { "Looking for sources" } else { "Looking for sources, waiting for ${web.format.list(pending)}" },
+        .Looking { pending, .. } => if pending.is_empty() { "Looking for sources" } else { web.text.glue(["Looking for sources, waiting for ", web.format.list(pending)]) },
         .Done { result } => match result.releases.len() {
-            0 => "No source of this $what was found.",
+            0 => web.text.glue(["No source of this ", what, " was found."]),
             1 => "1 source",
-            n => "${web.format.count(n, "source")}, in the order Play tries them",
+            n => web.text.glue([web.format.count(n, "source"), ", in the order Play tries them"]),
         },
         .Failed { error } => {
             let hint = match error.hint { .Some(h) => if h.is_empty() { "" } else { web.format.sentence(h) }, .None => "" }
@@ -281,7 +282,7 @@ fn sources_view(a: App, page: core.TitlePage, series: bool) -> web.dom.Node need
             let r = found[i]
             let id = r.id.text()
             let action = if !a.casts.list.tvs.is_empty() && web.release.is_video(r) {
-                cast_button(a, .Row, id, "Play ${web.release.readable(r.name).title} on TV", web.api.CastStart { video: .Some(video.clone()), source: .Some(id.clone()) })
+                cast_button(a, .Row, id, web.text.glue(["Play ", web.release.readable(r.name).title, " on TV"]), web.api.CastStart { video: .Some(video.clone()), source: .Some(id.clone()) })
             } else {
                 none()
             }
@@ -297,15 +298,15 @@ fn sources_view(a: App, page: core.TitlePage, series: bool) -> web.dom.Node need
         el("h2", "", [set("id", "sources-title")], [press("group/open -mx-2 flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-base font-medium text-ink hover:bg-white/5 sm:text-sm pointer-coarse:min-h-11", .Title(.Sources), [
             set("aria-expanded", word(a.title.open)), set("aria-controls", "sources"),
         ], [
-            svg(web.icon.chevron_right_16(), "size-4 fill-pencil transition-transform group-aria-expanded/open:rotate-90 motion-reduce:transition-none"),
+            svg(web.icon.CHEVRON_RIGHT_16, "size-4 fill-pencil transition-transform group-aria-expanded/open:rotate-90 motion-reduce:transition-none"),
             txt("Sources"),
-            if label.is_empty() { none() } else { say("span", "font-normal text-pencil", "of $label") },
+            if label.is_empty() { none() } else { say("span", "font-normal text-pencil", web.text.glue(["of ", label])) },
         ])]),
         if a.title.open {
             el("div", "flex flex-col gap-2", [set("id", "sources")], [
                 el("p", "text-sm text-pretty text-pencil tabular-nums", [set("aria-live", "polite")], [txt(sources_status(state, if series { "episode" } else { "film" }))]),
                 if items.is_empty() { none() } else {
-                    el("ol", "-mx-3 flex flex-col gap-px aria-busy:opacity-50", [set("role", "list"), set("aria-label", "Sources"), set("aria-busy", word(stale))], move items)
+                    el("ol", "-mx-3 flex flex-col gap-px aria-busy:opacity-50", [set("role", "list"), set("aria-label", "Sources"), set("aria-busy", word(stale))], items)
                 },
             ])
         } else {
@@ -340,7 +341,7 @@ fn season_shown(seasons: Vec<core.Season>, season: Option<u32>, sources: Option<
 
 /// The `i`th episode of the season that shows.
 pub fn episode_part(a: App, i: u64) -> web.dom.Node needs { Page } {
-    let page = match a.kept.pages.get_view_str(a.title_id()) { .Some(p) => p, .None => return box("li", "", []) }
+    let page = match a.kept.pages.get(a.title_id()) { .Some(p) => p, .None => return box("li", "", []) }
     let e = page.details.seasons[a.title.season ?? 0].episodes[i]
     let video = core.VideoRef { title: page.details.card.id.clone(), episode: .Some(e.episode) }
     let watched: Option<core.Watched> = .None
@@ -367,19 +368,19 @@ fn episodes_view(a: App, page: core.TitlePage) -> web.dom.Node needs { Page } {
             el("h2", "text-lg font-medium text-ink", [set("id", "episodes")], [txt("Episodes")]),
             div("inline-grid grid-cols-[1fr_--spacing(8)] text-ink", [
                 el("select", "col-span-full row-start-1 appearance-none rounded-lg bg-raised py-2 pr-8 pl-3 text-base font-medium [color-scheme:dark] inset-ring inset-ring-white/10 hover:bg-white/10 focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-action sm:py-1.5 sm:text-sm pointer-coarse:min-h-11 tv:focus:outline-[0.1875rem] tv:focus:outline-ink", [
-                    set("name", "season"), set("aria-label", "Season"), .Text { name: "value", value: "${shown.number}" }, on("change", .Title(.Season)),
-                ], move options),
+                    set("name", "season"), set("aria-label", "Season"), holds("${shown.number}"), on("change", .Title(.Season)),
+                ], options),
                 el("svg", "pointer-events-none col-start-2 row-start-1 place-self-center", [
                     set("viewBox", "0 0 8 5"), set("width", "8"), set("height", "5"), set("fill", "none"), set("aria-hidden", "true"),
                 ], [el("path", "", [set("d", "M.5.5 4 4 7.5.5"), set("stroke", "currentcolor")], [])]),
             ]),
         ]),
-        el("ol", "-mx-2 flex flex-col gap-1", [set("role", "list"), set("aria-label", web.words.season_name(shown.number))], move rows),
+        el("ol", "-mx-2 flex flex-col gap-1", [set("role", "list"), set("aria-label", web.words.season_name(shown.number))], rows),
     ])
 }
 
 fn episode_facts(e: core.EpisodeInfo, left: str, next: bool) -> str needs { Page } {
-    if !e.has_aired { return match e.aired { .Some(at) => "Airs ${web.format.day(at.to_f64())}", .None => "Not announced yet" } }
+    if !e.has_aired { return match e.aired { .Some(at) => web.text.glue(["Airs ", web.format.day(at.to_f64())]), .None => "Not announced yet" } }
     web.text.joined([.Some(web.format.day((e.aired ?? 0).to_f64())), .Some(left.clone()), if next { .Some("Up next") } else { .None }], " · ")
 }
 
@@ -408,9 +409,9 @@ fn episode_row(a: App, id: str, e: core.EpisodeInfo, video: str, watched: Option
         div("flex min-w-0 flex-col gap-0.5 sm:pt-0.5", [
             div("flex items-start gap-2", [
                 box("p", "min-w-0 flex-1 text-base font-medium text-pretty text-ink sm:text-sm", [
-                    say("span", "text-pencil tabular-nums", "${e.episode.episode}."), txt(" ${web.words.episode_name(e)}"),
+                    say("span", "text-pencil tabular-nums", web.text.glue([web.text.whole(e.episode.episode.to_u64()), "."])), txt(web.text.glue([" ", web.words.episode_name(e)])),
                 ]),
-                if finished { svg_named(web.icon.check_16(), "h-lh w-4 shrink-0 fill-action", "Watched") } else { none() },
+                if finished { svg_named(web.icon.CHECK_16, "h-lh w-4 shrink-0 fill-action", "Watched") } else { none() },
             ]),
             say("p", "text-sm text-pencil tabular-nums", episode_facts(e, left, next)),
         ]),
@@ -421,9 +422,9 @@ fn episode_row(a: App, id: str, e: core.EpisodeInfo, video: str, watched: Option
     let row = "grid grid-cols-[--spacing(32)_minmax(0,1fr)] items-start gap-x-4 gap-y-2 rounded-lg p-2 sm:grid-cols-[--spacing(44)_minmax(0,1fr)]"
     box("li", "", [
         if e.has_aired {
-            link(web.route.play(video, .None), "$row hover:bg-white/5", [set_if(next, "aria-current", "true")], move kids)
+            link(web.route.play(video, .None), web.text.glue([row, " hover:bg-white/5"]), [set_if(next, "aria-current", "true")], kids)
         } else {
-            el("div", "$row opacity-50", [set("aria-disabled", "true"), set("title", "This episode has not aired")], move kids)
+            el("div", web.text.glue([row, " opacity-50"]), [set("aria-disabled", "true"), set("title", "This episode has not aired")], kids)
         },
     ])
 }

@@ -60,11 +60,8 @@ pub struct Picker {
     turn: u32 = 0
 }
 
-@derive(core.Wire)
-struct Fresh { fresh: bool }
-
 pub struct CastReply { pub cast: core.Cast }
-impl web.wire.Wire for CastReply { fn of(v: std.json.Value) -> CastReply fails { std.json.Bad } { CastReply { cast: web.wire.need(v, "cast")? } } }
+impl web.wire.Wire for CastReply { fn of(mut r: web.wire.Reader, v: u32) -> CastReply { CastReply { cast: web.wire.need(mut r, v, "cast") } } }
 
 pub fn App.casts_poll(mut a: App) needs { Page } {
     a.casts.round += 1
@@ -95,12 +92,12 @@ pub fn App.cast_changed(mut a: App, cast: core.Cast) needs { Page } {
 
 /// Looks for TVs, so each source of a list can go to one. A search in the last 30 seconds answers at once.
 pub fn App.tvs_find(mut a: App) needs { Page } {
-    let _ = a.ask_on("/api/tvs", core.json.encode(Fresh { fresh: false }), .Cast(.Searched))
+    let _ = a.ask_on("/api/tvs", "{\"fresh\":false}", .Cast(.Searched))
 }
 
 fn App.picker_look(mut a: App, fresh: bool) needs { Page } {
     a.picker.looking = .Now
-    let _ = a.ask_on("/api/tvs", core.json.encode(Fresh { fresh }), .Cast(.Looked { turn: a.picker.turn }))
+    let _ = a.ask_on("/api/tvs", web.text.glue(["{\"fresh\":", web.word(fresh), "}"]), .Cast(.Looked { turn: a.picker.turn }))
 }
 
 fn App.picker_shut(mut a: App) needs { Page } {
@@ -188,7 +185,7 @@ fn App.cast_heard(mut a: App, move m: CastMsg, ev: web.js.Val, reply: web.api.Re
             start.tv = .Some(tv)
             let back: Option<str> = .None
             if a.picker.look == Place.Player { a.player_cast(mut start, mut back) }
-            let _ = a.ask_on("/api/cast", core.json.encode(start), .Cast(.Sent { turn: a.picker.turn, back }))
+            let _ = a.ask_on("/api/cast", start.wire(), .Cast(.Sent { turn: a.picker.turn, back }))
         }
         .Sent { turn, back } => match (try reply.read<CastReply>()) {
             .Ok(r) => {
@@ -211,17 +208,17 @@ const SHEET: str = "max-sm:fixed max-sm:inset-x-4 max-sm:top-auto max-sm:bottom-
 
 /// "Play on TV": opens a list of the TVs on the home network, and plays on the one chosen. `key` tells the
 /// button from the others on the page, and `label` is what a screen reader calls it.
-pub fn cast_button(a: App, look: Place, key: str, label: str, move start: web.api.CastStart) -> web.dom.Node needs { Page } {
+pub fn cast_button(a: App, look: Place, key: str, label: [u8], move start: web.api.CastStart) -> web.dom.Node needs { Page } {
     let open = a.picker.key == key
     let toggle: Msg = .Cast(.Toggle { key: key.clone(), look, start })
     let popup: Vec<web.dom.Attr> = [set("aria-haspopup", "dialog"), set("aria-expanded", word(open))]
     let shown = match look {
-        .Page => press(button_class(.Secondary, .Large), move toggle, move popup, [svg(web.icon.tv_20(), "size-4 fill-soft"), txt(label.clone())]),
-        .Player => control(label, web.icon.tv_20(), "", move toggle, move popup),
+        .Page => press(button_class(.Secondary, .Large), move toggle, popup, [svg(web.icon.TV_20, "size-4 fill-soft"), txt(label)]),
+        .Player => control(label, web.icon.TV_20, "", move toggle, popup),
         .Row => {
             popup.push(set("aria-label", label))
             popup.push(set("title", "Play on TV"))
-            press("flex size-10 shrink-0 items-center justify-center rounded-full text-pencil hover:bg-white/10 hover:text-ink aria-expanded:bg-white/10 aria-expanded:text-ink pointer-coarse:size-11", move toggle, move popup, [svg(web.icon.tv_20(), "size-5 fill-current")])
+            press("flex size-10 shrink-0 items-center justify-center rounded-full text-pencil hover:bg-white/10 hover:text-ink aria-expanded:bg-white/10 aria-expanded:text-ink pointer-coarse:size-11", move toggle, popup, [svg(web.icon.TV_20, "size-5 fill-current")])
         }
     }
     let here = open && (look == Place.Player || !web.js.media(NARROW))
@@ -238,7 +235,7 @@ fn picker_sheet(a: App) -> Vec<web.dom.Node> needs { Page } {
     [picker_view(a).with(on("keydown", .Cast(.Pressed)))]
 }
 
-fn picker_view(a: App) -> web.dom.Node {
+fn picker_view(a: App) -> web.dom.Node needs { Page } {
     let p = a.picker
     let place = match p.look {
         .Page => "top-full left-0 mt-2 $SHEET",
@@ -252,17 +249,17 @@ fn picker_view(a: App) -> web.dom.Node {
             say("h2", "text-sm font-medium text-ink", "Play on TV"),
             press("flex size-7 items-center justify-center rounded-full text-soft hover:bg-white/10 hover:text-ink disabled:opacity-50", .Cast(.Again), [
                 set("aria-label", "Look for TVs again"), set("title", "Look for TVs again"), disabled(looking),
-            ], [if looking { spinner("size-3.5") } else { svg(web.icon.arrow_path_20(), "size-4 fill-current") }]),
+            ], [if looking { spinner("size-3.5") } else { svg(web.icon.ARROW_PATH_20, "size-4 fill-current") }]),
         ]),
     ]
     let tvs = a.casts.list.tvs
     for tv in tvs {
-        let plays = core.text.join([std.text.ascii_upper_str(core.codec.word(c)) for c in tv.plays.list()], ", ")
+        let plays = core.text.join([container_name(c) for c in tv.plays.list()], ", ")
         kids.push(press("flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-white/10 focus-visible:bg-white/10 focus-visible:outline-none disabled:opacity-60", .Cast(.Send { tv: tv.id.clone() }), [disabled(!p.sending.is_empty())], [
-            svg(web.icon.tv_20(), "size-5 shrink-0 fill-soft"),
+            svg(web.icon.TV_20, "size-5 shrink-0 fill-soft"),
             box("span", "flex min-w-0 flex-1 flex-col", [
-                say("span", "truncate text-sm text-ink", tv.name.clone()),
-                say("span", "truncate text-xs text-pencil", "${tv.address} · Plays $plays"),
+                say("span", "truncate text-sm text-ink", tv.name),
+                say("span", "truncate text-xs text-pencil", web.text.glue([tv.address, " · Plays ", plays])),
             ]),
             if p.sending == tv.id { spinner("size-4 text-soft") } else { none() },
         ]).keyed(tv.id))
@@ -278,7 +275,11 @@ fn picker_view(a: App) -> web.dom.Node {
             hint_of(error, "text-xs text-pretty text-pencil"),
         ]).keyed("error"))
     }
-    el("div", "absolute z-30 flex w-72 max-w-[calc(100vw-2rem)] animate-pop flex-col gap-1 rounded-xl bg-raised p-1.5 shadow-xl inset-ring inset-ring-white/10 motion-reduce:animate-none $place", [
+    el("div", web.text.glue(["absolute z-30 flex w-72 max-w-[calc(100vw-2rem)] animate-pop flex-col gap-1 rounded-xl bg-raised p-1.5 shadow-xl inset-ring inset-ring-white/10 motion-reduce:animate-none ", place]), [
         set("role", "dialog"), set("aria-label", "Play on TV"), set("data-overlay", ""),
-    ], move kids)
+    ], kids)
+}
+
+fn container_name(c: core.Container) -> str {
+    match c { .Mkv => "MKV", .Mp4 => "MP4", .WebM => "WEBM", .Avi => "AVI", .Ts => "TS", .Mov => "MOV", .Mpeg => "MPEG", .Wmv => "WMV" }
 }

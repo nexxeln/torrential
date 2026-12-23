@@ -113,7 +113,7 @@ pub fn slash(ev: web.js.Val) needs { Page } {
 }
 
 /// `status` is what the page says under the field, and `aside` stands beside that.
-pub fn search_field(a: App, label: str, placeholder: str, busy: bool, move status: str, move aside: web.dom.Node) -> web.dom.Node needs { Page } {
+pub fn search_field(a: App, label: [u8], placeholder: [u8], busy: bool, move status: str, aside: web.dom.Node) -> web.dom.Node needs { Page } {
     let text = a.field.text
     let said = if names_torrent(web.text.trim(text)) { "Press Enter to play this torrent" } else { status }
     box("search", "sticky top-0 z-10 -mx-1 flex flex-col gap-2 bg-paper px-1 pt-3 pb-2", [
@@ -126,19 +126,19 @@ pub fn search_field(a: App, label: str, placeholder: str, busy: bool, move statu
                 set("autocomplete", "off"),
                 set("spellcheck", "false"),
                 set("enterkeyhint", "search"),
-                .Text { name: "value", value: text.clone() },
+                holds(text),
                 on("input", .Field(.Typed)),
                 on("keydown", .Field(.Pressed)),
                 focused(!a.tv && web.js.media("(pointer: fine)")),
             ], []),
             div("pointer-events-none col-start-1 row-start-1 flex justify-center", [
-                if busy { spinner("size-4 text-soft") } else { svg(web.icon.magnifying_glass_16(), "size-4 fill-pencil") },
+                if busy { spinner("size-4 text-soft") } else { svg(web.icon.MAGNIFYING_GLASS_16, "size-4 fill-pencil") },
             ]),
             div("col-start-3 row-start-1 flex items-center pr-2", [
                 if text.is_empty() {
                     say("kbd", "pointer-events-none mr-1.5 rounded-md px-1.5 py-0.5 font-sans text-xs font-medium text-pencil inset-ring inset-ring-white/10 max-sm:hidden tv:hidden", "/")
                 } else {
-                    press("relative hit-area flex size-8 items-center justify-center rounded-lg hover:bg-white/10", .Field(.Clear), [set("aria-label", "Clear the search")], [svg(web.icon.x_mark_16(), "size-4 fill-soft")])
+                    press("relative hit-area flex size-8 items-center justify-center rounded-lg hover:bg-white/10", .Field(.Clear), [set("aria-label", "Clear the search")], [svg(web.icon.X_MARK_16, "size-4 fill-soft")])
                 },
             ]),
         ]),

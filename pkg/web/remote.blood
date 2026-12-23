@@ -70,6 +70,8 @@ struct Last { element: web.js.Val, href: str, x: f64, y: f64 }
 
 pub struct Remote {
     last: Option<Last> = .None
+    /// Where the control an arrow has just moved to is. The browser tells of its focus next.
+    landed: Option<Spot> = .None
     /// A new page has nothing to focus yet.
     settling: bool = false
     timer: Option<Timer> = .None
@@ -176,13 +178,13 @@ fn reveal(element: web.js.Val) needs { Page } {
 
 pub fn focus_still(element: web.js.Val) needs { web.js.Js } { let _ = element.call("focus", [web.js.object([("preventScroll", web.js.TRUE)])]) }
 
-/// Focuses `element`. On a page it scrolls toward the middle of the screen when near an edge. In the player,
+/// Focuses `element`, and answers where it is when it did not have to move. On a page it scrolls toward the middle of the screen when near an edge. In the player,
 /// where scrolling the whole screen would move the picture, only its own list scrolls.
-fn land(element: web.js.Val, page: bool) needs { Page } {
+fn land(element: web.js.Val, page: bool) -> Option<Spot> needs { Page } {
     if !page {
         focus_still(element)
         reveal(element)
-        return
+        return .None
     }
     let _ = element.call("focus", [])
     let b = rect(element)
@@ -190,7 +192,9 @@ fn land(element: web.js.Val, page: bool) needs { Page } {
     let margin = height * 0.15
     if b.top < margin || b.bottom > height - margin {
         let _ = element.call("scrollIntoView", [web.js.object([("block", web.js.text("center")), ("inline", web.js.text("nearest"))])])
+        return .None
     }
+    .Some(b)
 }
 
 /// The first thing to focus on a page: what it shows, rather than its search field.
@@ -202,14 +206,14 @@ fn first_in(scope: web.js.Val) -> Option<web.js.Val> needs { Page } {
 /// Where arrow keys move focus from the element with focus, or None when they do something else there: an open
 /// panel or dialog keeps focus to itself, the player seeks with them until one of its controls has focus, and
 /// menus and fields use their own.
-fn scope_of(from: Option<web.js.Val>, way: Way) -> Option<web.js.Val> needs { Page } {
+fn scope_of(from: Option<web.js.Val>, way: Way, in_player: bool) -> Option<web.js.Val> needs { Page } {
     if from is .Some(f) {
         if f.within("[role=menu]") || (way == Way.Left || way == Way.Right) && f.is(SIDEWAYS) { return .None }
     }
     let overlays = web.js.document().call("querySelectorAll", [web.js.text("[data-overlay]")])
     let n = overlays.get_number("length").to_u64()
     if n > 0 { return .Some(overlays.at(n - 1)) }
-    let player = web.js.find("[data-player]")
+    let player = if in_player { web.js.find("[data-player]") } else { web.js.UNDEFINED }
     if player.exists() {
         return if from is .Some(f) && player.call("contains", [f]).truthy() { .Some(player) } else { .None }
     }
@@ -230,7 +234,7 @@ fn App.remote_pressed(mut a: App, ev: web.js.Val) needs { Page } {
     if press.held { return }
     let from = active()
     if way_of(press.key) is .Some(way) {
-        let within = match scope_of(from, way) { .Some(s) => s, .None => return }
+        let within = match scope_of(from, way, a.route.is_player()) { .Some(s) => s, .None => return }
         // The page's own arrow keys, such as the poster grid's, stand down: one rule moves focus everywhere.
         let _ = ev.call("stopPropagation", [])
         let page = within.same(body())
@@ -249,7 +253,7 @@ fn App.remote_pressed(mut a: App, ev: web.js.Val) needs { Page } {
         }
         if target is .Some(t) {
             let _ = ev.call("preventDefault", [])
-            land(t, page)
+            a.remote.landed = land(t, page)
         }
         return
     }
@@ -347,7 +351,8 @@ pub fn App.remote_heard(mut a: App, m: RemoteMsg, ev: web.js.Val) needs { Page }
         .Focused => {
             let element = ev.get("target")
             if !element.get("getBoundingClientRect").exists() { return }
-            let b = rect(element)
+            let b = match a.remote.landed { .Some(spot) => spot, .None => rect(element) }
+            a.remote.landed = .None
             if a.remote.last is .Some(before) { before.element.release() }
             a.remote.last = .Some(Last { element: element.keep(), href: a.href.clone(), x: middle(b.left, b.right), y: middle(b.top, b.bottom) })
         }
