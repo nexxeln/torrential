@@ -24,8 +24,10 @@ pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.ht
         (.Post, "ffmpeg") => return fetch_ffmpeg(mut c, ctx, request)?,
         _ => {}
     }
-    // A browser that leaves, or stops a request, closes the connection. The work stops with it.
-    let reply = c.during<Result<str, core.Error>>(ctx, { => try respond(ctx, request, route, asker) })?
+    // A browser that leaves, or stops a request, closes the connection. The work stops with it. What the engine has at hand is
+    // there sooner than a task of its own would start.
+    let at_hand = match (request.method, route) { (.Get, "version" | "me" | "tvs") => true, _ => false }
+    let reply: Result<str, core.Error> = if at_hand { try respond(ctx, request, route, asker) } else { c.during<Result<str, core.Error>>(ctx, { => try respond(ctx, request, route, asker) })? }
     match reply { .Ok(body) => c.json(ctx, "200 OK", body, request)?, .Err(e) => c.failure(ctx, request, e)? }
 }
 

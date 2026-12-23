@@ -223,7 +223,7 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
             let _: Option<u64> = try std.sys.Poll.wait_timers(mut doors.poll, mut rows.timers, mut doors.events, .Some(within))
             let events = std.mem.replace<Vec<std.sys.PollEvent>>(mut doors.events, [])
             for e in events {
-                if e.token == V4 || e.token == V6 { doors.let_in(ctx, mut rows, e.token == V6); continue }
+                if e.token == V4 || e.token == V6 { wanted += doors.let_in(ctx, hall, mut rows, e.token == V6); continue }
                 match move rows.ready(mut doors.poll, ctx, e) {
                     .Some(c) => { hand_on(hall.ready, move c, { move c => c.close(ctx) }); wanted += 1 },
                     .None => {}
@@ -239,9 +239,10 @@ fn accepting(ctx: daemon.Ctx, mut doors: Doors, waker: std.sys.Waker) needs { Se
     hall.close(ctx)
 }
 
-/// Takes the connections that have come, which wait for their first request.
-fn Doors.let_in(mut d: Doors, ctx: daemon.Ctx, mut rows: Rows, v6: bool) needs { Serving } {
-    let strangers = false
+/// Takes the connections that have come, and answers how many are ready since their first request came with them. The others wait
+/// for it.
+fn Doors.let_in(mut d: Doors, ctx: daemon.Ctx, hall: Hall, mut rows: Rows, v6: bool) -> u64 needs { Serving } {
+    let (strangers, ready) = (false, 0u64)
     for _ in 0..TAKEN_AT_ONCE {
         match move d.accepted(v6) {
             .Some(arrival) => {
@@ -250,13 +251,18 @@ fn Doors.let_in(mut d: Doors, ctx: daemon.Ctx, mut rows: Rows, v6: bool) needs {
                 strangers = strangers || stranger.is_some()
                 let by = std.sys.Clock.now() + REQUEST_WAIT
                 let c = Connection.new(move fd, peer, stranger, by)
-                rows.sit(mut d.poll, ctx, move c, false, by)
+                match (try c.take()) {
+                    .Ok(true) => { hand_on(hall.ready, move c, { move c => c.close(ctx) }); ready += 1 },
+                    .Ok(false) => rows.sit(mut d.poll, ctx, move c, false, by),
+                    .Err(_) => c.close(ctx),
+                }
             }
             .None => break,
         }
     }
     // Each may have taken the place of another.
     if strangers { rows.sweep(mut d.poll, ctx) }
+    ready
 }
 
 /// The next connection, and None when there is none or it cannot be taken.
