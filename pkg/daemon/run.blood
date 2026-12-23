@@ -98,6 +98,8 @@ fn prepare_runtime(dir: str) needs { host.FolderCalls, std.sys.Fs, std.os.Libc, 
 struct Plan {
     env: Env
     paths: Paths
+    /// The database, checked and migrated.
+    db: Db
     settings: daemon.config.Config
     /// The login service starts the engine again after a switch.
     service: bool
@@ -134,7 +136,7 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     let ports: Vec<u16> = match last { .Some(port) => [port], .None => [] }
     ports.push(http_port ?? env.http_port() ?? daemon.wire.PORT)
     let plan = Plan {
-        env: env.clone(), paths: paths.clone(), settings: settings.clone(), service, ports, last, config: owner_config(env, paths, settings, downloads),
+        env: env.clone(), paths: paths.clone(), db, settings: settings.clone(), service, ports, last, config: owner_config(env, paths, settings, downloads),
         find: match env.ssdp()? { .Some(to) => .At { to }, .None => .Multicast }, proxies: fetch.Proxies.from_env(),
     }
     // Before any task starts, or the signal would end the process instead.
@@ -208,7 +210,7 @@ layer MadeUp: Torrents { fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error 
 /// Runs every part of the engine until it is asked to stop. `torrents` downloads and answers the orders in the hub until those
 /// end.
 fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub| -> () from {}) -> u8 needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
-    let db = Db.connect(plan.paths.database())?
+    let db = plan.db.clone()
     let store = Store.open(db)?
     let kept: Result<Vec<(core.Release, Option<search.SavedLink>)>, core.Error> = try store.results(daemon.log.now())
     store.close()
@@ -334,7 +336,7 @@ fn serve_first(ctx: Ctx, doors: std.sync.Channel<daemon.http.Listener>) needs { 
 fn owning(hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, plan: Plan, opened: std.sync.Channel<Option<core.Error>>) -> Ended
     needs { host.FolderCalls, Owning, std.tasks.Tasks } {
     let made: Result<Owner, core.Error> = try {
-        let db = Db.connect(plan.paths.database())?
+        let db = plan.db.clone()
         Owner.new(hub.share(), db, Reach.new(asks, answers, [plan.config.plays.root.clone()]), plan.config)?
     }
     let ended: Ended = match move made {

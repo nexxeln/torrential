@@ -203,8 +203,12 @@ fn Owner.has(o: Owner, id: core.TorrentId) -> bool { o.at(id).is_some() }
 fn Owner.ids(o: Owner) -> Vec<core.TorrentId> { [job.record.id for job in o.jobs] }
 
 fn Owner.enter(mut o: Owner, job: JobEntry) {
-    o.jobs.push(job.clone())
-    o.jobs.sort_by({ a, b => a.record.id.cmp(b.record.id) })
+    let (low, high) = (0u64, o.jobs.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if o.jobs[middle].record.id.cmp(job.record.id) == .Less { low = middle + 1 } else { high = middle }
+    }
+    let _ = try o.jobs.insert(low, job.clone())
 }
 
 /// Has the engine take `id` out, which is draining until it has.
