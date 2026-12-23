@@ -22,6 +22,9 @@ layer RoomDisk: Disk needs { Room } {
     fn identity(path: str) -> host.Identity fails { std.sys.IoError } { fail std.sys.io(.NotFound, path) }
     fn entry(_path: str) -> Option<host.Entry> fails { std.sys.IoError } { .None }
     fn is_link(_path: str) -> bool { false }
+    fn open_folder(path: str) -> host.Folder fails { std.sys.IoError } { fail std.sys.io(.NotFound, path) }
+    fn move_new(_from: host.Folder, name: str, _into: host.Folder, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, name) }
+    fn trashing(_path: str) {}
     fn on_disk(path: str) -> str { path.clone() }
 }
 
