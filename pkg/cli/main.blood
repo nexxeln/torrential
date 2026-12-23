@@ -15,9 +15,9 @@ const SHORT_HELP: str = r#"torrential searches torrent indexes and downloads tor
 Run torrential --help for every command, or torrential schema for JSON.
 "#
 
-pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } { provide { host.Calls, std.tasks.PoolTasks } { program() } }
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } { provide { host.Calls, std.tasks.PoolTasks, std.sys.ProcSys, tui.term.Bell } { program() } }
 
-fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } {
+fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell } {
     let env = daemon.Env.from_process()
     let line: Vec<str> = [match std.sys.Env.arg0_bytes() { .Some(b) => b.to_str() ?? "", .None => "" }]
     for a in std.os.args() { line.push(a.clone()) }
@@ -28,7 +28,7 @@ fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Task
     started(line, env)
 }
 
-fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } {
+fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell } {
     let words = line[1..].to_vec()
     let terminal = std.sys.Stdio.is_tty(1)
     let look = cli.args.Look { width: terminal_width(), color: cli.output.has_color(1) }
@@ -45,7 +45,11 @@ fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.L
     }
     let mode = cli.output.Mode.detect(m.json, terminal, env)
     match m.command {
-        "" => { let _ = try std.sys.Stdio.write_out(SHORT_HELP); return 0 }
+        "" => {
+            if m.json || !terminal || !std.sys.Stdio.is_tty(0) { let _ = try std.sys.Stdio.write_out(SHORT_HELP); return 0 }
+            m.command = "tui"
+            mode = .Human
+        }
         "engine launch" => return cli.client.launch_stage(env),
         "engine interrupt" => {
             if core.text.parse_u32(m.text("pid") ?? "") is .Some(pid) { daemon.process.interrupt(pid) }

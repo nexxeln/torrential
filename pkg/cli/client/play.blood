@@ -249,7 +249,7 @@ pub fn open_player(conn: Conn, player: daemon.player.Player, playing: Playing, e
     })?
     if playing.title is .Some(title) {
         // An engine that cannot follow the player leaves the place to the browser and the TV.
-        if socket is .Some(socket) { let _: Option<core.Response> = try conn.ask(.Follow { video: title.video.clone(), release: .Some(title.release.id.clone()), socket: socket.clone() }) }
+        if socket is .Some(socket) { let _: Option<core.Response> = try conn.ask(.Follow { video: title.video.clone(), release: .Some(title.release.id), socket: socket.clone() }) }
     }
 }
 

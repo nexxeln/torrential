@@ -43,3 +43,147 @@ pub fn skill_check(installed: Vec<cli.skill.Installed>) -> (Finding, Option<str>
     let detail = core.text.join(["${i.target.word()} ${i.state.word()}" for i in installed], ", ")
     (Finding { check: "skill", status, detail }, if fixable && !fresh { .Some("torrential skill install") } else { .None })
 }
+
+pub fn doctor_run(env: daemon.Env, mode: cli.output.Mode, network: bool) -> u8
+    needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
+    let checks: Vec<Finding> = []
+    let fix: Option<str> = .None
+    match sandbox_signal(env, { => send_udp() }) {
+        .Some(signal) => {
+            fix = sandbox_error(.Network { signal: signal.clone() }, env).hint
+            checks.push(Finding { check: "sandbox", status: .Fail, detail: signal })
+        }
+        .None => checks.push(Finding { check: "sandbox", status: .Ok, detail: "no sandbox detected" }),
+    }
+    let paths = match (try daemon.Paths.from_process(env)) {
+        .Ok(paths) => paths,
+        .Err(e) => {
+            checks.push(Finding { check: "state", status: .Fail, detail: e.message })
+            return cli.output.emit(mode, doctor_doc(checks, fix), cli.output.typed("doctor", Findings { checks }))
+        }
+    }
+    let settings: Result<daemon.config.Config, core.Error> = try daemon.config.Config.load(paths, env)
+    checks.push(disk_check(match settings { .Ok(config) => config.downloads_dir(paths), .Err(_) => paths.downloads.clone() }))
+    checks.push(state_check(paths.state))
+    checks.push(engine_check(paths, env))
+    let copies: Result<Vec<cli.skill.Installed>, core.Error> = try { cli.skill.Layout.new(.User, env, "/")?.status(cli.skill.Shipped { text: cli.skill.SKILL, version: env.version() })? }
+    match copies {
+        .Ok(installed) => {
+            let (row, skill_fix) = skill_check(installed)
+            checks.push(row)
+            if fix.is_none() { fix = skill_fix }
+        }
+        .Err(e) => checks.push(Finding { check: "skill", status: .Fail, detail: e.message }),
+    }
+    let machine: Result<core.Machine, core.Error> = try daemon.machine.detect(env)
+    for c in search_checks(paths, settings, network) { checks.push(c.clone()) }
+    checks.push(match settings {
+        .Err(_) => Finding { check: "profile", status: .Skipped, detail: "the config has an error" },
+        .Ok(config) => match machine {
+            .Ok(machine) => profile_check(core.Profile { detected: .Some(machine.clone()), preferences: config.preferences.clone() }),
+            .Err(e) => Finding { check: "profile", status: .Fail, detail: e.message.clone() },
+        },
+    })
+    checks.push(ffmpeg_check(env, paths, match settings { .Ok(config) => config.fetch_ffmpeg, .Err(_) => true }))
+    cli.output.emit(mode, doctor_doc(checks, fix), cli.output.typed("doctor", Findings { checks }))
+}
+
+pub fn profile_check(profile: core.Profile) -> Finding { Finding { check: "profile", status: .Ok, detail: ranked_for(profile) } }
+
+fn disk_check(downloads: str) -> Finding needs { host.Calls, std.os.Libc, std.sys.Clock } {
+    let space: Result<daemon.Space, std.sys.IoError> = try { provide { daemon.Disk.Real(true, 0) } { daemon.Disk.space(downloads)? } }
+    match space {
+        .Ok(space) => Finding { check: "disk", status: if space.free < daemon.reserve(space.total) { .Warn } else { .Ok }, detail: "${core.units.size(space.free)} free in $downloads" },
+        .Err(e) => Finding { check: "disk", status: .Fail, detail: "$downloads: ${daemon.files.why(e)}" },
+    }
+}
+
+fn state_check(state: str) -> Finding needs { host.Calls, std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(state))) is .Ok(_) {
+        if (try daemon.check_state_filesystem(state)) is .Err(e) { return Finding { check: "state", status: .Fail, detail: e.message.clone() } }
+    }
+    Finding { check: "state", status: .Ok, detail: state.clone() }
+}
+
+fn engine_check(paths: daemon.Paths, env: daemon.Env) -> Finding needs { std.sys.Host } {
+    let found: Result<Option<Conn>, core.Error> = try { match Remotes.using(paths)? { .Some(chosen) => .Some(remote(chosen, env)?), .None => running(paths, env)? } }
+    match found {
+        .Ok(.Some(conn)) => Finding {
+            check: "engine",
+            status: .Ok,
+            detail: match conn.engine { .Local { .. } => "running ${conn.engine_version} (pid ${conn.pid})", .Remote(address) => "running ${conn.engine_version} at ${address.text()}" },
+        },
+        .Ok(.None) => Finding { check: "engine", status: .Ok, detail: "not running; the next command starts it" },
+        .Err(e) => Finding { check: "engine", status: .Fail, detail: e.message.clone() },
+    }
+}
+
+/// The config, and the sources it leaves enabled, each asked once with `network`.
+fn search_checks(paths: daemon.Paths, settings: Result<daemon.config.Config, core.Error>, network: bool) -> Vec<Finding>
+    needs { std.sys.Host, std.tasks.Tasks } {
+    let made: Result<search.Search, core.Error> = try {
+        match settings {
+            .Ok(config) => search.Search.new(search.SearchConfig { cache_dir: .Some(daemon.files.join(paths.cache, "search")), ..config.search.clone() }, search.ResultCache.new())?,
+            .Err(e) => fail e.clone(),
+        }
+    }
+    match move made {
+        .Ok(finder) => {
+            let file: Option<str> = match settings { .Ok(config) => config.file.clone(), .Err(_) => .None }
+            let checks: Vec<Finding> = [Finding { check: "config", status: .Ok, detail: match file { .Some(file) => file, .None => "no ${daemon.config.path(paths)}; using the defaults" } }]
+            let enabled = [s.name.clone() for s in finder.sources()]
+            if network { for c in asked_sources(finder, enabled) { checks.push(c.clone()) } } else {
+                checks.push(Finding { check: "sources", status: .Skipped, detail: "${enabled.len()} enabled; run torrential doctor --network to test each one" })
+            }
+            search.ResultCache.close(finder.close())
+            checks
+        }
+        .Err(e) => [Finding { check: "config", status: .Fail, detail: e.message.clone() }, Finding { check: "sources", status: .Skipped, detail: "the config has an error" }],
+    }
+}
+
+fn asked_sources(finder: search.Search, enabled: Vec<str>) -> Vec<Finding> needs { std.sys.Host, std.tasks.Tasks } {
+    let answered: Result<Vec<core.SourceReport>, core.Error> = try {
+        let roots = try { tls.TrustStore.system()? } catch { e => fail core.Error.internal("cannot build an HTTP client: $e") }
+        let query = core.SearchQuery { sources: enabled.clone(), fresh: true, ..core.SearchQuery.new("linux") }
+        let found: Result<core.SearchResult, core.Error> = try { provide { search.Web.Live(roots, fetch.Proxies.from_env()), search.Watch.Nobody } { finder.search(query)? } }
+        match found {
+            .Ok(result) => result.sources.clone(),
+            .Err(e) => match e.details { .Some(d) => match d.sources { .Some(sources) => sources.clone(), .None => fail e.clone() }, .None => fail e.clone() },
+        }
+    }
+    match answered {
+        .Ok(reports) => {
+            let well: u64 = 0
+            for r in reports { if r.outcome.is_ok() { well += 1 } }
+            let out: Vec<Finding> = [Finding { check: "sources", status: if well == reports.len() { .Ok } else { .Fail }, detail: "$well of ${reports.len()} responded" }]
+            for r in reports {
+                let status: Health = if r.outcome.is_ok() { .Ok } else if r.outcome is .Irrelevant { .Warn } else { .Fail }
+                out.push(Finding { check: "source ${r.source}", status, detail: "${cli.output.source_outcome(r.outcome)}, ${r.elapsed_ms} ms" })
+            }
+            out
+        }
+        .Err(e) => [Finding { check: "sources", status: .Fail, detail: e.message.clone() }],
+    }
+}
+
+/// The line about ffmpeg, which the web player uses to play what the browser cannot read on its own.
+pub fn ffmpeg_check(env: daemon.Env, paths: daemon.Paths, allowed: bool) -> Finding needs { std.sys.Env, std.sys.Fs, std.os.Libc, host.Calls } {
+    let ffmpeg = daemon.ffmpeg.fetch.Ffmpeg.new(.Look(env.clone()), daemon.ffmpeg.fetch.root(paths.state), daemon.ffmpeg.fetch.Fetch.from_env(env, allowed), fetch.Proxies.from_env())
+    let found = ffmpeg.found()
+    let refused = ffmpeg.refused()
+    ffmpeg.close()
+    let converts = "the web player converts what the browser cannot read"
+    let reads_itself = "the web player plays only MP4 and WebM files the browser reads itself"
+    let (status, detail): (Health, str) = match found {
+        .Installed(programs) => (.Ok, "${programs.ffmpeg}; $converts"),
+        .Fetched(programs) => (.Ok, "${programs.ffmpeg}, fetched by torrential; $converts"),
+        .Missing(.Build(build)) => match refused {
+            .Some(e) => (.Warn, "${e.message}${match e.hint { .Some(hint) => "; $hint", .None => "" }}"),
+            .None => (.Ok, "not installed; torrential fetches ffmpeg ${build.version} (${core.units.size(build.size)}) the first time a file needs converting"),
+        },
+        .Missing(.Off(_)) => (.Warn, "not installed, and config.yaml turns off fetching it; $reads_itself"),
+        .Missing(.Unavailable) => (.Warn, "ffmpeg and ffprobe not found; $reads_itself"),
+    }
+    Finding { check: "ffmpeg", status, detail }
+}

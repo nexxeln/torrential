@@ -6,6 +6,8 @@ Package {
     deps: [
         Dep { name: "core" },
         Dep { name: "daemon", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "fetch", caps: [.Clock, .Env, .Fs, .Net, .Random] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
         Dep { name: "host", allow_ffi: true, caps: [.Fs, .Net] },
         Dep { name: "tui", allow_ffi: true, caps: [.Clock, .Env, .Process, .Scheduler, .Stdio] },
         Dep { name: "search", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] },

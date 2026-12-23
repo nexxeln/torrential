@@ -1,0 +1,197 @@
+/// `torrential pull`: copies a finished download's files from the engine on another machine to this one through the
+/// engine's file route, and goes on from where a cut transfer stopped.
+namespace cli.client
+
+/// How long a read of the file may wait before the transfer counts as cut.
+const READ_WITHIN: u64 = 30 * SECOND
+/// Cut transfers in a row with nothing received, after which a pull gives up until it runs again.
+const TRIES: u32 = 4
+
+/// A file this pull copied.
+@derive(Eq, Show, std.Json)
+struct Pulled {
+    /// Where it is on this machine.
+    path: str
+    size: u64
+    /// What an earlier, cut pull had already copied, which this one went on from.
+    resumed_at: u64
+}
+
+@derive(std.Json)
+struct PulledFiles { id: str, files: Vec<Pulled> }
+
+pub fn pull_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env, cwd: str) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    let paths = daemon.Paths.from_process(env)?
+    let from = match Remotes.using(paths)? { .Some(from) => from, .None => fail core.Error.internal("no engine on another machine is chosen") }
+    let conn = remote(from, env)?
+    let job = finished_job(conn, m.text("reference") ?? "")?
+    let listing = file_list(conn, .Prefix(job.id.hex()))?
+    listing.files = [f.clone() for f in listing.files if f.selected]
+    let globs = m.texts("files")
+    if !globs.is_empty() { let _ = keep_matching(mut listing, globs)? }
+    let dir = match m.text("dir") {
+        .Some(dir) => absolute(dir, cwd, env),
+        .None => match (try daemon.config.Config.load(paths, env)) { .Ok(config) => config.downloads_dir(paths), .Err(_) => paths.downloads.clone() },
+    }
+    let name = listing.name ?? job.id.hex()
+    let total: u64 = 0
+    for f in listing.files { total += f.size }
+    let bar = cli.output.Transfer.new(mode == .Human, total)
+    let copied: Result<Vec<Pulled>, core.Error> = try { pull_files(from, job.id, listing.files, dir, name, mut bar)? }
+    bar.finish()
+    let pulled = copied?
+    cli.output.emit(mode, pulled_doc(pulled, from.address), cli.output.typed("pull", PulledFiles { id: job.id.hex(), files: pulled }))
+}
+
+fn pull_files(from: Remote, id: core.TorrentId, files: Vec<core.TorrentFile>, dir: str, name: str, mut bar: cli.output.Transfer) -> Vec<Pulled>
+    needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    let pulled: Vec<Pulled> = []
+    for f in files {
+        let path = match inside(dir, name, f.path) {
+            .Some(path) => path,
+            .None => fail core.Error.new(.InvalidTorrent, "the engine named a file outside the download: ${f.path}"),
+        }
+        let resumed_at = copy(from, daemon.wire.file_route(id, f.index, f.path), f.size, path, mut bar)?
+        pulled.push(Pulled { path, size: f.size, resumed_at })
+    }
+    pulled
+}
+
+/// The download `reference` names, once it is done.
+fn finished_job(conn: Conn, reference: str) -> core.Job needs { std.sys.Host } fails { core.Error } {
+    let jobs = match conn.ask(.Status { refs: [reference.clone()] })? { .Jobs { jobs } => jobs, other => fail unexpected(other) }
+    if jobs.is_empty() { fail core.Error.new(.NotFound, "no download $reference") }
+    let job = jobs[0].clone()
+    if !(job.status is .Done { .. }) {
+        let next = "torrential wait $reference"
+        fail core.Error.new(.JobConflict, "the download $reference is not done yet").hinted("run $next, then pull it again").then(next)
+    }
+    job
+}
+
+/// Where file `path` of the download `name` goes in `dir`, laid out as the engine lays it out: a torrent of one file is
+/// that file, and any other is a folder. None for a name or path that would leave `dir`, which an engine that misbehaves
+/// could send.
+fn inside(dir: str, name: str, path: str) -> Option<str> {
+    let parts: Vec<str> = if path == name { [] } else { plain_parts(name)? }
+    for part in plain_parts(path)? { parts.push(part.clone()) }
+    let out = dir.clone()
+    for part in parts {
+        if part.contains("\\") { return .None }
+        out = daemon.files.join(out, part)
+    }
+    .Some(out)
+}
+
+/// The folders and the file `text` names, or None when it has none, starts at the root or here, or goes up.
+fn plain_parts(text: str) -> Option<Vec<str>> {
+    if text.starts_with("/") || text == "." || text.starts_with("./") { return .None }
+    let parts: Vec<str> = [p.clone() for p in core.text.split(text, "/") if p != "" && p != "."]
+    if parts.is_empty() || parts.contains("..") { .None } else { .Some(parts) }
+}
+
+fn unwritten(e: std.sys.IoError, what: str) -> core.Error { core.Error.new(.StorageError, "cannot write $what: ${daemon.files.why(e)}") }
+
+/// Copies the `size` bytes of the file at `route` to `path` through `path.part`, going on from what an earlier pull left
+/// there, and returns how much that was. A file already at `path` at its full size stays as it is. A pull holds `path.part`
+/// locked until it is renamed, and another pull of the same file meanwhile is refused.
+fn copy(from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Transfer) -> u64 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if there is .Some(found) {
+        if found.len == size { bar.advance(size); return size }
+        fail core.Error.new(.PathConflict, "$path is there already, at another size").hinted("move it away, then pull again")
+    }
+    let part = "$path.part"
+    if daemon.files.parent(part) is .Some(up) { try { daemon.files.make_folders(up, 0o777)? } catch { e => fail unwritten(e, up) } }
+    let out = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .ReadWriteCreate, 0o666)? } catch { e => fail unwritten(e, part) }
+    defer std.sys.Fs.close_quiet(move out)
+    try { std.sys.Fs.lock(out, .ExclusiveNonBlocking)? } catch {
+        e => fail if e.kind is .WouldBlock { core.Error.new(.PathConflict, "another torrential pull is copying $path now").hinted("wait for that pull to finish") } else { unwritten(e, part) }
+    }
+    let resumed_at = std.num.min<u64>(length(out, part)?, size)
+    bar.advance(resumed_at)
+    let idle: u32 = 0
+    loop {
+        let have = length(out, part)?
+        if have == size { break }
+        if have > size { have = 0 }
+        if fetch_from(from, route, have, out, mut bar)? > 0 { idle = 0; continue }
+        idle += 1
+        if idle >= TRIES {
+            fail core.Error.new(.DaemonUnavailable, "the engine at ${from.address.text()} stopped sending $path").hinted("run torrential pull again, and it goes on from where it stopped")
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: ((500 << idle.to_u64()) * MS).to_i64() })
+    }
+    // Renamed while still locked, so a pull that opens `path.part` just before never finds it whole and unlocked.
+    try { std.sys.Fs.rename(part, path)? } catch { e => fail unwritten(e, path) }
+    resumed_at
+}
+
+fn length(out: std.os.Fd, part: str) -> u64 needs { std.sys.Fs } fails { core.Error } { try { std.sys.Fs.size(out)? } catch { e => fail unwritten(e, part) } }
+
+/// Asks for the file at `route` from byte `have` on, writes what arrives to `out` from there, and returns how many bytes
+/// that was. A connection that fails or ends early returns what came.
+fn fetch_from(from: Remote, route: str, have: u64, out: std.os.Fd, mut bar: cli.output.Transfer) -> u64 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    let headers: Vec<(str, str)> = [("Cookie", "${daemon.devices.COOKIE}=${from.token}")]
+    if have > 0 { headers.push(("Range", "bytes=$have-")) }
+    let answer: Result<(daemon.wire.Head, daemon.wire.Reader), daemon.wire.Failed> = try { daemon.wire.exchange(from.address, "GET", route, headers, [], READ_WITHIN)? }
+    match move answered(move answer) {
+        .None => 0,
+        .Some((head, reader)) => {
+            let got: Result<u64, core.Error> = try { receive(from.address, head, mut reader, have, out, mut bar)? }
+            reader.close()
+            got?
+        }
+    }
+}
+
+fn answered(move answer: Result<(daemon.wire.Head, daemon.wire.Reader), daemon.wire.Failed>) -> Option<(daemon.wire.Head, daemon.wire.Reader)> {
+    match move answer { .Ok(answer) => .Some(answer), .Err(_) => .None }
+}
+
+fn receive(address: daemon.wire.Address, head: daemon.wire.Head, mut body: daemon.wire.Reader, have: u64, out: std.os.Fd, mut bar: cli.output.Transfer) -> u64
+    needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    let start: u64 = match head.status {
+        200 => 0,
+        206 => {
+            let start = first_byte(head)
+            match start { .Some(n) => if n <= have { n } else { fail unasked() }, .None => fail unasked() }
+        }
+        401 | 303 => fail unpaired(address),
+        status => fail core.Error.new(.DaemonUnavailable, "the engine at ${address.text()} answered HTTP $status for the file"),
+    }
+    let at = start
+    try { std.sys.Fs.truncate(out, start)? } catch { e => fail unwritten(e, "the file") }
+    bar.rewind(have - start)
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        // A read that fails is a cut connection, which the next request goes on from.
+        let more: Option<bool> = try body.read(mut bytes)
+        if more != Option.Some(true) { break }
+        let here: u64 = 0
+        while here < bytes.len() {
+            here += try { std.sys.Fs.write_at(out, at + here, bytes.view_range(here, bytes.len()))? } catch { e => fail unwritten(e, "the file") }
+        }
+        at += here
+        bar.advance(here)
+        bytes.clear()
+    }
+    at - start
+}
+
+fn unasked() -> core.Error { core.Error.internal("the engine sent a part of the file this torrential did not ask for") }
+
+/// Where the part of the file that `head` announces starts.
+fn first_byte(head: daemon.wire.Head) -> Option<u64> {
+    let range = core.text.after(head.header("content-range")?, "bytes ")?
+    core.text.parse_u64(core.text.split(range, "-")[0])
+}
+
+fn pulled_doc(pulled: Vec<Pulled>, from: daemon.wire.Address) -> cli.output.Doc {
+    let rows: Vec<Vec<cli.output.Cell>> = []
+    for f in pulled {
+        let resumed = if f.resumed_at > 0 && f.resumed_at < f.size { "went on from ${core.units.size(f.resumed_at)}" } else { "" }
+        rows.push([cli.output.styled(f.path, .Accent), cli.output.cell(core.units.size(f.size)), cli.output.cell(resumed)])
+    }
+    cli.output.Doc { body: .Table { header: ["PATH", "SIZE", "NOTE"], rows }, summary: ["copied from the engine at ${from.text()}"], next: .None }
+}

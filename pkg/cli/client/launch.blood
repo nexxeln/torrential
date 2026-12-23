@@ -54,7 +54,7 @@ pub fn sandbox_error(blocked: Blocked, env: daemon.Env) -> core.Error {
 fn unavailable(why: str, paths: daemon.Paths) -> core.Error { core.Error.new(.DaemonUnavailable, why).hinted("see ${paths.log()}") }
 
 /// Starts the engine and waits until it answers.
-pub fn start_engine(paths: daemon.Paths, env: daemon.Env) -> Conn needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+pub fn start_engine(paths: daemon.Paths, env: daemon.Env) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
     if sandbox_signal(env, { => send_udp() }) is .Some(signal) { fail sandbox_error(.Network { signal }, env) }
     try { paths.make_state()? } catch { e => fail core.Error.new(.StateCorrupt, "cannot create ${paths.state}: ${daemon.files.why(e)}") }
     let _ = try std.sys.Fs.remove(paths.startup_error())
@@ -79,7 +79,7 @@ pub fn start_engine(paths: daemon.Paths, env: daemon.Env) -> Conn needs { std.sy
 }
 
 /// The engine once it answers. An engine that exited fails with why, which it leaves in its state folder.
-fn started_or_failed(paths: daemon.Paths, env: daemon.Env, pid: u32) -> Option<Conn> needs { std.sys.Host } fails { core.Error } {
+fn started_or_failed(paths: daemon.Paths, env: daemon.Env, pid: u32) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
     if existing(paths, env)? is .Some(conn) { return .Some(conn) }
     if daemon.process.alive(pid) { return .None }
     match (try paths.recorded_startup_error()) {

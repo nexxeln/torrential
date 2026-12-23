@@ -1,0 +1,158 @@
+/// The terminal UI, on the engine this torrential drives.
+namespace cli.client
+
+pub fn tui_run(env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell } fails { core.Error } {
+    let paths = daemon.Paths.from_process(env)?
+    let settings: Option<daemon.config.Config> = try daemon.config.Config.load(paths, env)
+    let downloads = match settings { .Some(config) => config.downloads_dir(paths), .None => paths.downloads.clone() }
+    let colors = tui.ColorMode.detect({ key => env.get(key) })
+    provide { EngineBackend(paths, downloads, env, std.sys.Env.snapshot()), TuiEnding(env), tui.term.Terminal.Live } { tui.run(colors, env.home()) }
+    0
+}
+
+/// Ends the process once the terminal is as it was, or starts the torrential an update installed in its place, since a
+/// question to the engine may still wait for its answer.
+layer TuiEnding(env: daemon.Env): tui.Ending needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    fn ended(how: Result<tui.Exit, str>) {
+        let done: Result<(), core.Error> = try {
+            match how {
+                .Ok(.Quit) => {}
+                .Ok(.Restart) => restart(env.installed()?)?,
+                .Err(why) => fail core.Error.internal("the terminal UI stopped: $why"),
+            }
+        }
+        std.sys.Process.exit(match done { .Ok(_) => 0, .Err(e) => { cli.output.print_error(.Human, e); daemon.exit.code(e.code) } })
+    }
+}
+
+/// Runs the torrential an update installed in place of this one.
+fn restart(exe: str) needs { std.sys.Env, std.sys.ProcSys } fails { core.Error } {
+    let argv: Vec<str> = [exe.clone()]
+    for a in std.os.args() { argv.push(a.clone()) }
+    try { std.sys.exec_replace(exe, argv, std.sys.Env.snapshot())? } catch {
+        std.os.Errno { code } => fail core.Error.internal("cannot start the new torrential at $exe: ${daemon.files.why(std.sys.io_of(code, exe))}"),
+    }
+}
+
+/// Asks the engine on a connection of its own for each question, starting one when none runs.
+/// `vars` is the environment as it was at the start, where an update finds its proxies.
+layer EngineBackend(paths: daemon.Paths, downloads: str, env: daemon.Env, vars: std.sys.EnvMap): tui.Backend
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls } {
+    let opened: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn search(query: core.SearchQuery, partial: |core.SearchResult, Vec<str>| -> ()) -> core.SearchResult fails { core.Error } {
+        let reply = connected(paths, env)?.stream<core.Event>(.Search { query: query.clone(), stream: true }, { update =>
+            if update is .SearchUpdate { result, pending } { partial(result, pending) }
+        })?
+        match reply { .Search { result } => result, other => fail unexpected(other) }
+    }
+
+    fn files(reference: str) -> core.FilesReply fails { core.Error } { file_list(connected(paths, env)?, .Prefix(reference.clone()))? }
+
+    fn get(reference: str, files: Option<Vec<str>>) -> core.GetReply fails { core.Error } {
+        let exact: Vec<str> = match files { .Some(files) => [daemon.glob.escape(path) for path in files], .None => [] }
+        let get = core.GetRequest { target: .Prefix(reference.clone()), dir: .None, files: exact, max_size: .None, dry_run: false }
+        match connected(paths, env)?.ask(.Get { get })? { .Get { reply } => reply, other => fail unexpected(other) }
+    }
+
+    fn play(reference: str) -> str fails { core.Error } {
+        local_only(paths, PLAYS_HERE.0, PLAYS_HERE.1)?
+        let config = daemon.config.Config.load(paths, env)?
+        let conn = connected(paths, env)?
+        let listing = file_list(conn, .Prefix(reference.clone()))?
+        let reply = start_torrent(conn, .Prefix(reference.clone()), listing, .None)?
+        let player = player_for(config, paths, env, reply.streams[0].url)?
+        open_player(conn, player, Playing { name: listing.name ?? short_ref(listing.id), reply }, env, paths, opened.fetch_add(1, .Relaxed))?
+        player.name()
+    }
+
+    fn pause(id: str) -> Vec<core.Change> fails { core.Error } { changed(connected(paths, env)?, .Pause { refs: [id.clone()] })? }
+    fn resume(id: str) -> Vec<core.Change> fails { core.Error } { changed(connected(paths, env)?, .Resume { refs: [id.clone()], all: false })? }
+    fn remove(id: str) -> Vec<core.Change> fails { core.Error } { changed(connected(paths, env)?, .Remove { refs: [id.clone()], delete: false })? }
+    fn verify(id: str) -> Vec<core.Change> fails { core.Error } { changed(connected(paths, env)?, .Verify { reference: id.clone(), repair: false })? }
+
+    fn watch(event: |core.Event| -> ()) fails { core.Error } {
+        let conn = connected(paths, env)?
+        let reader = conn.follow(.Watch { refs: [] })?
+        let ended: Result<(), core.Error> = try {
+            loop {
+                match (try reader.frame<Frame<core.Event>>()) {
+                    .Ok(.Some(.Update(update))) => event(update),
+                    .Ok(.Some(.Reply(.Error { error }))) => fail error.clone(),
+                    .Ok(.Some(.Reply(other))) => fail unexpected(other),
+                    .Ok(.None) => break,
+                    .Err(e) => fail conn.engine.lost(e),
+                }
+            }
+        }
+        reader.close()
+        ended?
+    }
+
+    fn free_space() -> Option<u64> {
+        let here: Result<bool, core.Error> = try { Remotes.using(paths)?.is_none() }
+        if here != Result.Ok(true) { return .None }
+        let space: Result<daemon.Space, std.sys.IoError> = try { provide { daemon.Disk.Real(true, 0) } { daemon.Disk.space(downloads)? } }
+        match space { .Ok(space) => .Some(space.free), .Err(_) => .None }
+    }
+
+    fn preferences() -> core.Preferences fails { core.Error } { daemon.config.preferences(paths)? }
+
+    fn machine() -> Option<core.Machine> { try daemon.machine.detect(env) }
+
+    fn save_preferences(edit: tui.Edit) -> core.Preferences fails { core.Error } {
+        local_only(paths, SETTINGS_HERE.0, SETTINGS_HERE.1)?
+        let preferences = edit.apply(daemon.config.preferences(paths)?)
+        let _ = daemon.config.save_preferences(paths, preferences, daemon.files.Writes.new(env, "torrential setup"))?
+        preferences
+    }
+
+    fn newer_version() -> Option<str> { match available(paths, env) { .Some(latest) => .Some(latest.text()), .None => .None } }
+
+    fn upgrade() -> Option<str> fails { core.Error } {
+        let releases = provide { std.sys.Env.Fixed(vars.clone()) } { daemon.update.release.Releases.required(env)? }
+        match daemon.update.release.install(releases, paths, env, daemon.log.now())? {
+            .Updated(latest) => .Some(latest.text()),
+            .Latest(_) => .None,
+        }
+    }
+
+    fn open(folder: str) fails { core.Error } {
+        local_only(paths, "the download's folder is on the machine that runs the engine", "open it on that machine")?
+        daemon.player.open_url(folder, env)?
+    }
+
+    fn home() -> core.Home fails { core.Error } { match connected(paths, env)?.ask(.Home)? { .Home { home } => home, other => fail unexpected(other) } }
+
+    fn titles(words: str) -> Vec<core.TitleCard> fails { core.Error } {
+        match connected(paths, env)?.ask(.Titles { words: words.clone() })? { .Titles { titles } => titles, other => fail unexpected(other) }
+    }
+
+    fn title(id: core.TitleId) -> core.TitlePage fails { core.Error } {
+        match connected(paths, env)?.ask(.Title { id: id.clone() })? { .Title { title } => title, other => fail unexpected(other) }
+    }
+
+    fn play_title(video: core.VideoRef, step: |core.AttemptEvent| -> ()) -> (str, core.TitlePlayed) fails { core.Error } {
+        local_only(paths, PLAYS_HERE.0, PLAYS_HERE.1)?
+        let config = daemon.config.Config.load(paths, env)?
+        let conn = connected(paths, env)?
+        let (reply, title) = match title_steps(conn, .PlayTitle { title: core.TitleRequest { video: video.clone(), source: .None } }, video, { s => step(s) })? {
+            .PlayTitle { reply, title } => (reply, title),
+            other => fail unexpected(other),
+        }
+        let player = player_for(config, paths, env, reply.streams[0].url)?
+        open_player(conn, player, Playing { name: title.name.clone(), reply, title: .Some(title.clone()) }, env, paths, opened.fetch_add(1, .Relaxed))?
+        (player.name(), title)
+    }
+}
+
+fn connected(paths: daemon.Paths, env: daemon.Env) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+    let mismatch: Option<str> = .None
+    ensure(paths, env, mut mismatch)?
+}
+
+fn changed(conn: Conn, request: core.Request) -> Vec<core.Change>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    match conn.ask(request)? { .Changed { changes } => changes, other => fail unexpected(other) }
+}

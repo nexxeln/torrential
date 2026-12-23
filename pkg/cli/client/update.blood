@@ -47,3 +47,31 @@ fn update_notice(paths: daemon.Paths, env: daemon.Env, to: daemon.update.Audienc
     let _ = try daemon.files.write_atomic(file, "$now")
     .Some(to.out(env.version(), latest))
 }
+
+@derive(std.Json)
+struct CheckReport { current: str, latest: str, update_available: bool, policy: daemon.config.Policy }
+
+@derive(std.Json)
+struct UpdateReport { current: str, latest: str, result: str }
+
+pub fn update_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    let paths = daemon.Paths.from_process(env)?
+    let releases = daemon.update.release.Releases.required(env)?
+    let current = env.version()
+    if m.has("check") {
+        let policy = daemon.config.updates(paths)?
+        let latest = daemon.update.release.check(releases, paths, daemon.log.now())?
+        let update_available = latest.newer_than(current)
+        let doc = cli.output.Doc {
+            body: .Fields { title: [], fields: [("current", cli.output.cell(current)), ("latest", cli.output.cell(latest.text())), ("policy", cli.output.cell(policy.word()))] },
+            summary: [],
+            next: if update_available { .Some("torrential update") } else { .None },
+        }
+        return cli.output.emit(mode, doc, cli.output.typed("update_check", CheckReport { current, latest: latest.text(), update_available, policy }))
+    }
+    let (latest, updated) = match daemon.update.release.install(releases, paths, env, daemon.log.now())? { .Updated(latest) => (latest, true), .Latest(latest) => (latest, false) }
+    line_out(if mode == .Json {
+        cli.output.json_document(cli.output.typed("update", UpdateReport { current: current.clone(), latest: latest.text(), result: if updated { "updated" } else { "up_to_date" } }), .None)
+    } else if updated { "Updated torrential $current → ${latest.text()}.\n" } else { "torrential $current is up to date.\n" })
+    0
+}
