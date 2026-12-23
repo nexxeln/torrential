@@ -543,7 +543,7 @@ test "a title's languages come from Wikidata once, which is told who asks" {
         // Kept languages are not asked for again.
         assert asked.len() == 2
         assert asked[0].contains("tt0000003") && asked[1].contains("Q124636001")
-        assert site.agents()[0] == "torrential/0.8.1 (https://github.com/nexxeln/torrential)"
+        assert site.agents()[0] == "torrential/0.9.0 (https://github.com/nexxeln/torrential)"
         let offline = site.catalog(false, .Some(dir.clone()))?
         defer offline.close()
         assert site.ask(offline, .Languages(drama([])))?.languages == ["ml"]
