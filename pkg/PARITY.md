@@ -238,24 +238,24 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | Module | Lines | State |
 |---|---:|---|
 | `api.ts` | 522 | To do |
-| `cast/CastBar.tsx` | 194 | To do |
-| `cast/CastButton.tsx` | 234 | To do |
-| `cast/CastSources.tsx` | 78 | To do |
-| `cast/casts.ts` | 68 | To do |
-| `devices/DevicesPage.tsx` | 187 | To do |
-| `downloads/DownloadsPage.tsx` | 174 | To do |
-| `downloads/trashed.ts` | 13 | To do |
-| `home/Home.tsx` | 232 | To do |
-| `lib/format.ts` | 95 | To do |
-| `lib/jobs.ts` | 91 | To do |
-| `lib/language.ts` | 92 | To do |
-| `lib/mac.ts` | 23 | To do |
+| `cast/CastBar.tsx` | 194 | Done |
+| `cast/CastButton.tsx` | 234 | Done |
+| `cast/CastSources.tsx` | 78 | Done |
+| `cast/casts.ts` | 68 | Done |
+| `devices/DevicesPage.tsx` | 187 | Done |
+| `downloads/DownloadsPage.tsx` | 174 | Done |
+| `downloads/trashed.ts` | 13 | Done |
+| `home/Home.tsx` | 232 | Done |
+| `lib/format.ts` | 95 | Done |
+| `lib/jobs.ts` | 91 | Done |
+| `lib/language.ts` | 92 | Done |
+| `lib/mac.ts` | 23 | Done |
 | `lib/pieces.ts` | 34 | To do |
-| `lib/release.ts` | 74 | To do |
-| `lib/remote.ts` | 238 | To do |
-| `lib/storage.ts` | 127 | To do |
-| `lib/tv.ts` | 60 | To do |
-| `lib/useLatest.ts` | 22 | To do |
+| `lib/release.ts` | 74 | Done |
+| `lib/remote.ts` | 238 | Done |
+| `lib/storage.ts` | 127 | Done |
+| `lib/tv.ts` | 60 | Done |
+| `lib/useLatest.ts` | 22 | Done |
 | `lib/video.ts` | 24 | To do |
 | `main.tsx` | 53 | To do |
 | `player/Chrome.tsx` | 334 | To do |
@@ -275,49 +275,49 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `player/TitlePlayer.tsx` | 493 | To do |
 | `player/TitleScreens.tsx` | 185 | To do |
 | `player/actions.ts` | 117 | To do |
-| `player/audio.ts` | 24 | To do |
+| `player/audio.ts` | 24 | Done |
 | `player/context.ts` | 39 | To do |
 | `player/cues.ts` | 89 | To do |
 | `player/downloaded.ts` | 63 | To do |
 | `player/feedback.ts` | 54 | To do |
 | `player/ffmpeg.ts` | 47 | To do |
 | `player/frame.ts` | 27 | To do |
-| `player/keys.ts` | 144 | To do |
+| `player/keys.ts` | 144 | Done |
 | `player/page.ts` | 16 | To do |
 | `player/plan.ts` | 88 | To do |
 | `player/prime.ts` | 59 | To do |
-| `player/recovery.ts` | 74 | To do |
-| `player/saving.ts` | 40 | To do |
+| `player/recovery.ts` | 74 | Done |
+| `player/saving.ts` | 40 | Done |
 | `player/session.ts` | 70 | To do |
 | `player/source.ts` | 414 | To do |
-| `player/switching.ts` | 76 | To do |
+| `player/switching.ts` | 76 | Done |
 | `player/system.ts` | 90 | To do |
 | `player/thumbnails.ts` | 49 | To do |
 | `player/titleSession.ts` | 136 | To do |
 | `player/tracks.ts` | 216 | To do |
 | `player/video.ts` | 97 | To do |
-| `player/vtt.ts` | 124 | To do |
-| `router.tsx` | 150 | To do |
-| `search/Recent.tsx` | 131 | To do |
-| `search/ResultRow.tsx` | 155 | To do |
-| `search/SearchField.tsx` | 146 | To do |
-| `search/SearchPage.tsx` | 170 | To do |
-| `search/useSearch.ts` | 53 | To do |
-| `titles/Episodes.tsx` | 117 | To do |
-| `titles/Logo.tsx` | 102 | To do |
-| `titles/Picture.tsx` | 85 | To do |
-| `titles/SourceChoices.tsx` | 83 | To do |
-| `titles/Sources.tsx` | 104 | To do |
-| `titles/TitleGrid.tsx` | 80 | To do |
-| `titles/TitlePage.tsx` | 198 | To do |
-| `titles/useTitle.ts` | 32 | To do |
-| `titles/useTitles.ts` | 48 | To do |
-| `titles/words.ts` | 50 | To do |
-| `ui/Button.tsx` | 29 | To do |
-| `ui/Chip.tsx` | 15 | To do |
-| `ui/ControlButton.tsx` | 14 | To do |
-| `ui/Header.tsx` | 53 | To do |
-| `ui/Meter.tsx` | 21 | To do |
-| `ui/Spinner.tsx` | 9 | To do |
-| `ui/UpdateNotice.tsx` | 72 | To do |
+| `player/vtt.ts` | 124 | Done |
+| `router.tsx` | 150 | Done |
+| `search/Recent.tsx` | 131 | Done |
+| `search/ResultRow.tsx` | 155 | Done |
+| `search/SearchField.tsx` | 146 | Done |
+| `search/SearchPage.tsx` | 170 | Done |
+| `search/useSearch.ts` | 53 | Done |
+| `titles/Episodes.tsx` | 117 | Done |
+| `titles/Logo.tsx` | 102 | Done |
+| `titles/Picture.tsx` | 85 | Done |
+| `titles/SourceChoices.tsx` | 83 | Done |
+| `titles/Sources.tsx` | 104 | Done |
+| `titles/TitleGrid.tsx` | 80 | Done |
+| `titles/TitlePage.tsx` | 198 | Done |
+| `titles/useTitle.ts` | 32 | Done |
+| `titles/useTitles.ts` | 48 | Done |
+| `titles/words.ts` | 50 | Done |
+| `ui/Button.tsx` | 29 | Done |
+| `ui/Chip.tsx` | 15 | Done |
+| `ui/ControlButton.tsx` | 14 | Done |
+| `ui/Header.tsx` | 53 | Done |
+| `ui/Meter.tsx` | 21 | Done |
+| `ui/Spinner.tsx` | 9 | Done |
+| `ui/UpdateNotice.tsx` | 72 | Done |
 | `wire.ts` | 630 | To do |
