@@ -107,7 +107,6 @@ struct Plan {
     config: OwnerConfig
     find: daemon.cast.ssdp.Find
     proxies: fetch.Proxies
-    roots: tls.TrustStore
 }
 
 /// Runs the engine of the home it owns, and answers the exit status.
@@ -136,13 +135,13 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     ports.push(http_port ?? env.http_port() ?? daemon.wire.PORT)
     let plan = Plan {
         env: env.clone(), paths: paths.clone(), settings: settings.clone(), service, ports, last, config: owner_config(env, paths, settings, downloads),
-        find: match env.ssdp()? { .Some(to) => .At { to }, .None => .Multicast }, proxies: fetch.Proxies.from_env(), roots: roots()?,
+        find: match env.ssdp()? { .Some(to) => .At { to }, .None => .Multicast }, proxies: fetch.Proxies.from_env(),
     }
     // Before any task starts, or the signal would end the process instead.
     let signals = match (try daemon.process.watch()) { .Ok(w) => w, .Err(e) => fail core.Error.internal("cannot watch for signals: ${daemon.files.why(e)}") }
     defer std.sys.Signals.close(move signals) catch { _ => {} }
     let pause = env.pause(daemon.hooks.TRASH_PAUSE)
-    provide { Disk.Real(plain_names(env), pause, made_up || env.roomy_disk()), search.Web.Live(plan.roots, plan.proxies) } {
+    provide { Disk.Real(plain_names(env), pause, made_up || env.roomy_disk()), search.Web.Live(roots()?, plan.proxies) } {
         // The catalog of the fake engine is made up too, unless a test asks for the real one.
         if made_up && !env.live(daemon.hooks.CATALOG) { provide { daemon.fake.Films(true) } { with_titles(plan, signals, made_up)? } } else {
             let titles: std.sync.Shared<search.Catalog> = std.sync.Shared.new(search.Catalog.new(search.CatalogConfig { cache_dir: .Some(daemon.files.join(paths.cache, "catalog")), ..settings.catalog.clone() })?)

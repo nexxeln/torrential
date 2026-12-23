@@ -196,7 +196,7 @@ priv struct Hand { priv host: str, priv new: Vec<tls.TlsHandshake> = [], priv ol
 @derive(Eq, Show, Copy)
 priv enum Shaken { Waits, Up, Newer }
 
-priv fn hand_for(host: str, roots: tls.TrustStore, alpn: Vec<str>, versions: Versions) -> Result<Hand, Error> needs { std.sys.Clock, std.sys.Random } {
+priv fn hand_for(host: str, move roots: tls.TrustStore, alpn: Vec<str>, versions: Versions) -> Result<Hand, Error> needs { std.sys.Clock, std.sys.Random } {
     try {
         let bare: str = bare_host(host)
         let name: tls.ServerName = tls.ServerName.parse(bare) ?? fail unreachable("invalid dns name")
@@ -206,9 +206,9 @@ priv fn hand_for(host: str, roots: tls.TrustStore, alpn: Vec<str>, versions: Ver
         drawn.zeroize()
         defer std.mem.volatile_zero(mut seed)
         match versions {
-            .Newest => Hand { host: bare, new: [tls.TlsHandshake.client(tls.ClientConfig { server_name: name, roots: roots.clone(), alpn: alpn.clone() }, seed, std.sys.Clock.wall())] }
+            .Newest => Hand { host: bare, new: [tls.TlsHandshake.client(tls.ClientConfig { server_name: name, roots, alpn: alpn.clone() }, seed, std.sys.Clock.wall())] }
             .Both => {
-                let config = tls12.Config { server_name: name, roots: roots.clone(), alpn: alpn.clone() }
+                let config = tls12.Config { server_name: name, roots, alpn: alpn.clone() }
                 Hand { host: bare, old: [tls12.Handshake.client(config, seed, std.sys.Clock.wall()) ?? fail unreachable("invalid dns name")] }
             }
         }
@@ -264,9 +264,9 @@ priv fn shake(mut s: Stream, mut h: Hand, until: u64) -> Shaken needs { std.sys.
 /// `tls` speaks 1.3 alone and `tls12` 1.2 alone, so the hello that decides comes from
 /// `tls12` and offers both. Nothing but the server's own choice of 1.2 leads to 1.2, and every
 /// failure ends the connection: there is no second try with less.
-priv fn encrypt(mut s: Stream, host: str, roots: tls.TrustStore, alpn: Vec<str>, versions: Versions, until: u64) -> bool
+priv fn encrypt(mut s: Stream, host: str, move roots: tls.TrustStore, alpn: Vec<str>, versions: Versions, until: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let hand: Hand = match move hand_for(host, roots, alpn, versions) { .Ok(hand) => hand, .Err(e) => fail e }
+    let hand: Hand = match move hand_for(host, move roots, alpn, versions) { .Ok(hand) => hand, .Err(e) => fail e }
     let ended: Result<bool, Error> = try {
         let at: Shaken = shake(mut s, mut hand, until)?
         while at == .Waits {

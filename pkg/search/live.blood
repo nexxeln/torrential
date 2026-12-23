@@ -12,15 +12,10 @@ struct Clients {
     pictures: fetch.Client
 }
 
+/// They share one copy of `roots`.
 fn Clients.new(roots: tls.TrustStore, proxies: fetch.Proxies) -> Clients {
-    Clients {
-        engine: client_of(roots, proxies, false), browser: client_of(roots, proxies, false), named: client_of(roots, proxies, false),
-        seeds: client_of(roots, proxies, true), pictures: client_of(roots, proxies, true),
-    }
-}
-
-fn client_of(roots: tls.TrustStore, proxies: fetch.Proxies, only_public: bool) -> fetch.Client {
-    fetch.Client.new(fetch.Options { agent: "", roots: roots.clone(), proxies: proxies.clone(), only_public })
+    let engine = fetch.Client.new(fetch.Options { agent: "", roots: roots.clone(), proxies: proxies.clone() })
+    Clients { browser: engine.beside(false), named: engine.beside(false), seeds: engine.beside(true), pictures: engine.beside(true), engine }
 }
 
 fn Clients.close(move c: Clients) needs { std.sys.Net, std.sys.Poll } {

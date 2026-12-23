@@ -17,7 +17,10 @@ pub struct Options {
 
 /// Many tasks may use one client at once.
 pub struct Client {
+    /// Without its roots, which are in `roots`.
     priv options: Options
+    /// One store for every client that was made beside this one.
+    priv roots: std.sync.Shared<tls.TrustStore>
     priv speakers: std.sync.Mutex<Vec<Speaker>>
     priv idle: std.sync.Mutex<Vec<Idle>>
     /// Requests that would take a connection of `idle`, the longest waiting first.
@@ -32,15 +35,27 @@ priv const MAX_IDLE: u64 = 32
 priv const MAX_IDLE_NS: u64 = 60_000_000_000
 
 pub fn Client.new(move options: Options) -> Client {
+    let roots: tls.TrustStore = std.mem.replace<tls.TrustStore>(mut options.roots, tls.TrustStore.new())
+    client_with(move options, std.sync.Shared.new<tls.TrustStore>(move roots))
+}
+
+/// Another client like `client` that trusts the same certificates, of which there is one copy for both. It shares no
+/// connection with it. Either may be closed first.
+pub fn Client.beside(client: Client, only_public: bool) -> Client {
+    client_with(Options { only_public, ..client.options.clone() }, std.sync.Shared.share<tls.TrustStore>(client.roots))
+}
+
+priv fn client_with(move options: Options, move roots: std.sync.Shared<tls.TrustStore>) -> Client {
     Client {
-        options, speakers: std.sync.Mutex.new<Vec<Speaker>>([]), idle: std.sync.Mutex.new<Vec<Idle>>([])
+        options, roots, speakers: std.sync.Mutex.new<Vec<Speaker>>([]), idle: std.sync.Mutex.new<Vec<Idle>>([])
         waiting: std.sync.Mutex.new<Vec<Waiter>>([]), tickets: std.sync.Atomic.new<u64>(0)
     }
 }
 
 /// Closes the connections that were kept.
 pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Poll } {
-    let Client { speakers, idle, waiting, .. } = client
+    let Client { roots, speakers, idle, waiting, .. } = client
+    std.sync.Shared.release<tls.TrustStore>(move roots)
     let _ = std.sync.Mutex.into_inner(move speakers)
     release_all(move std.sync.Mutex.into_inner(move waiting))
     let kept: Vec<Idle> = std.sync.Mutex.into_inner(move idle)

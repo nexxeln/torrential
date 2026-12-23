@@ -193,7 +193,7 @@ priv fn race_on(client: Client, mut race: Race, mut o: Opening, until: u64) -> O
 priv fn line_on(client: Client, move fd: std.os.Fd, host: str, alpn: Vec<str>, versions: Versions, until: u64) -> Line
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let stream: Stream = stream_of(move fd)?
-    let hand: Hand = match move hand_for(host, client.options.roots, alpn, versions) {
+    let hand: Hand = match move hand_for(host, client.roots.with({ r => r.clone() }), alpn, versions) {
         .Ok(hand) => hand
         .Err(e) => {
             stream.close()
@@ -327,7 +327,7 @@ priv fn open_through(client: Client, place: Place, alpn: Vec<str>, until: u64) -
     let name: str = "${place.host}:${place.port}"
     if spoken_by(client, name) != .New {
         let stream: Stream = reach(client, place, until)?
-        let done: Result<bool, Error> = try { encrypt(mut stream, place.host, client.options.roots, alpn, .Both, until)? }
+        let done: Result<bool, Error> = try { encrypt(mut stream, place.host, client.roots.with({ r => r.clone() }), alpn, .Both, until)? }
         match move done {
             .Ok(true) => return stream
             .Ok(false) => stream.close()
@@ -339,7 +339,7 @@ priv fn open_through(client: Client, place: Place, alpn: Vec<str>, until: u64) -
         note(client, name, .New)
     }
     let stream: Stream = reach(client, place, until)?
-    let done: Result<bool, Error> = try { encrypt(mut stream, place.host, client.options.roots, alpn, .Newest, until)? }
+    let done: Result<bool, Error> = try { encrypt(mut stream, place.host, client.roots.with({ r => r.clone() }), alpn, .Newest, until)? }
     match move done {
         .Ok(_) => stream
         .Err(e) => {
