@@ -1,0 +1,55 @@
+# torrential in Blood
+
+The rewrite of torrential 0.8.1 in [Blood](https://github.com/anomalyco/blood). It does what 0.8.1 does, bugs included: no new features, no redesign. `PARITY.md` lists what is done. The Rust crates and the web app stay in the tree as the reference until everything is ported.
+
+## Set up
+
+```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+sudo apt-get install -y clang-20 lld-20 llvm-20
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=clang-20
+blood check && blood test core
+```
+
+`workspace.blood` pins the version of Blood. `ld.lld` and `wasm-ld` on the path must be version 20.
+
+## Packages
+
+| Package | What it holds |
+|---|---|
+| `core` | Types and rules every part shares, and the messages between the engine and its clients. No files, clock, or network. |
+| `tls12` | A TLS 1.2 client, for the servers that have no 1.3. |
+| `fetch` | The HTTP client. |
+| `search` | Search sources, the title catalogue, subtitles, ranking. |
+| `tui` | The terminal UI. |
+| `web`, `wasm` | The web app, and its WebAssembly build. |
+
+## Conventions
+
+- **Core's types are the wire types.** Use them as they are. If one lacks something, add it to `core` in a commit of its own, with a test.
+- **JSON is byte for byte what serde wrote.** Derive `std.Json` where the shape allows it. Where it does not, write a private `…Wire` struct and convert, as `core/job.blood` does.
+- **The words of an enum live in its JSON**, once. `core.codec.word` and `core.codec.of_word` give them.
+- **Quote what a person typed with `core.text.quoted`**, which writes what Rust's `{:?}` writes.
+- **The outside world is a service** (`needs { … }`), so that tests give a fake one. Nothing reads the clock or the network in passing.
+- **Comments say why**, in `///` on declarations. Port the ones in the Rust source that still hold.
+- **Every Rust test is ported**, next to the code as `…_tests.blood`. A test of a table keeps the whole table.
+- **Every reader of data from the network has a fuzz test.**
+- Conventional commits, small, straight to the `blood` branch after `git pull --rebase`.
+
+## Traps
+
+- A constant array of tuples of strings is copied whole at each use. Use a `match`, or an array of plain strings passed as a view.
+- `s[a..b]` is a view: `.clone()` it to keep it. There is no `.unwrap()`: `x.get()?` in a test.
+- `match (try f()) { .Ok(v) => …, .Err(e) => … }` needs the parentheses. A call that can fail in two ways has to be read into an `Option`: `let n: Option<u64> = try std.text.parse_u64(s)`.
+- `.Some(x)` and `.None` need a type from around them: annotate the `let`.
+- `@std.Json(omit_empty: true)` does not take a `bool`: use an `Option<bool>`.
+- `@std.Json(flatten: true)` takes a struct, not an enum. `@std.Json(tag: "type")` on an enum writes serde's tagged form, and a flattened struct inside a variant works.
+- A `Vec` has no `unwrap`, `iter` or `extend_from_slice`: use comprehensions, `for`, `push_bytes`, `find_index`.
+- `Map` and `Set` hash without a seed. For keys that strangers choose, use `std.SecureMap`.
+- `blood build X` builds what `X` reaches, so it can pass while `blood check` refuses something else. Run both.
+
+Compare with the Rust version whenever the code has an answer that can be printed: feed both the same inputs, damaged ones too, and compare every line. The core was checked this way on 45,650 release names and 21,641 JSON documents.
+
+## Known differences from 0.8.1
+
+- The core refuses or accepts a few damaged JSON documents that serde did not, all of them documents neither version writes: an enum given by its number, a struct given as an array, an error's `details` with no member, a search's `anime` given as null, a key's origin with extra members.
