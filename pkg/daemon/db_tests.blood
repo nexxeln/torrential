@@ -73,3 +73,45 @@ test "a newer schema is refused" {
         assert refused(path).hint == Option.Some("install the newer torrential again, or stop it and replace $path with $backup, the state from before the update")
     }
 }
+
+const COUNT: str = "INSERT INTO tombstones (id, removed_at) VALUES (?1, ?2)"
+
+test "a statement that failed is there to run again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let conn = Conn.own(Db.connect(path)?)?
+        defer conn.close()
+        assert conn.execute(COUNT, [text("a"), .Int(1)])? == 1
+        let same: Result<i64, bsqlite.Error> = try conn.execute(COUNT, [text("a"), .Int(2)])
+        assert same is .Err(.Constraint)
+        let short: Result<i64, bsqlite.Error> = try conn.execute(COUNT, [text("b")])
+        assert short is .Err(.Usage)
+        assert conn.execute(COUNT, [text("b"), .Int(3)])? == 1
+        assert conn.query("SELECT id FROM tombstones", [])?.rows.len() == 2
+    }
+}
+
+fn fill(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error, bsqlite.Error, std.sys.IoError } {
+    let conn = Conn.own(Db.connect(path)?)?
+    defer conn.close()
+    let _ = conn.execute(COUNT, [text("first"), .Int(0)])?
+    let long = std.sys.Fs.stat("$path-wal")?.len
+    for i in 0..20i64 { let _ = conn.execute(COUNT, [text("early $i"), .Int(i)])? }
+    if !(std.os.target() is .Windows) { expect(long > LONGER && std.sys.Fs.stat("$path-wal")?.len == long) }
+    // Enough for bsqlite to empty the log and start it again.
+    for i in 0..1500i64 { conn.transaction<()>({ mut tx => tx.run(COUNT, [text("late $i"), .Int(i)])? })? }
+    expect(std.sys.Fs.stat("$path-wal")?.len < 8 * LONGER)
+}
+
+test "saves fill the room kept at the end of the log, and are all there without the engine that made them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        fill(path)?
+        let _ = Db.connect(path)?
+        assert run(path, "SELECT count(*) FROM tombstones")? == 1521
+    }
+}

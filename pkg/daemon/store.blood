@@ -30,7 +30,7 @@ pub struct Doomed { pub play: PlayName, pub folder: host.Identity, pub bytes: u6
 
 pub linear struct Store { priv conn: Conn, priv path: str }
 
-pub fn Store.open(db: Db) -> Store needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Store.on(Conn.own(db.open()?), db) }
+pub fn Store.open(db: Db) -> Store needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Store.on(Conn.own(db)?, db) }
 
 /// The store on the connection `conn` to `db`.
 pub fn Store.on(move conn: Conn, db: Db) -> Store { Store { conn: move conn, path: db.path.clone() } }
@@ -67,7 +67,7 @@ fn kept<T>(path: str, move done: Result<T, bsqlite.Error>) -> T fails { core.Err
     match move done { .Ok(value) => move value, .Err(e) => fail sql_error(path, e) }
 }
 
-fn put(mut tx: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } { let _ = tx.exec_params(sql, params)? }
+fn put(mut tx: Link, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } { tx.run(sql, params)? }
 
 const JOBS: str = "SELECT j.id, j.info_hash, j.name, j.dir, j.selection, j.max_size, j.magnet, j.intent, j.finished_at, j.error, j.added_at, j.verified, j.piece_map, j.files_verified, m.bytes, j.max_size_from_setup, t.title, t.span, t.release, t.played, p.watched_at, p.by_hand, p.device, p.inode FROM jobs j LEFT JOIN metainfo m ON m.id = j.id LEFT JOIN job_titles t ON t.job = j.id LEFT JOIN plays p ON p.job = j.id ORDER BY j.added_at"
 
@@ -177,11 +177,11 @@ pub fn Store.set_intent(mut s: Store, id: core.TorrentId, intent: Intent) needs 
     kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put_intent(mut tx, id, intent)? })? })?
 }
 
-fn put_intent(mut tx: bsqlite.Database, id: core.TorrentId, intent: Intent) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn put_intent(mut tx: Link, id: core.TorrentId, intent: Intent) needs { std.sys.Fs } fails { bsqlite.Error } {
     put(mut tx, "UPDATE jobs SET intent = ?2, finished_at = ?3, error = ?4 WHERE id = ?1", [hex(id), text(intent_word(intent)), intent_at(intent), intent_error(intent)])?
 }
 
-fn put_progress(mut tx: bsqlite.Database, id: core.TorrentId, verified: u64, map: Option<core.PieceMap>, files: Option<Vec<u64>>) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn put_progress(mut tx: Link, id: core.TorrentId, verified: u64, map: Option<core.PieceMap>, files: Option<Vec<u64>>) needs { std.sys.Fs } fails { bsqlite.Error } {
     put(mut tx, "UPDATE jobs SET verified = ?2, piece_map = ?3, files_verified = ?4 WHERE id = ?1", [hex(id), signed(verified), map_text(map), files_text(files)])?
 }
 
@@ -229,7 +229,7 @@ pub fn Store.save_resume(mut s: Store, id: core.TorrentId, bytes: Vec<u8>, verif
     kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put_resume(mut tx, id, bytes, verified, map, files, now)? })? })?
 }
 
-fn put_resume(mut tx: bsqlite.Database, id: core.TorrentId, bytes: Vec<u8>, verified: u64, map: Option<core.PieceMap>, files: Option<Vec<u64>>, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn put_resume(mut tx: Link, id: core.TorrentId, bytes: Vec<u8>, verified: u64, map: Option<core.PieceMap>, files: Option<Vec<u64>>, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     put(mut tx, "INSERT OR REPLACE INTO resume (job, bytes, saved_at) VALUES (?1, ?2, ?3)", [hex(id), .Blob(bytes.clone()), .Int(now)])?
     put_progress(mut tx, id, verified, map, files)?
 }
@@ -309,7 +309,7 @@ pub fn Store.use_plays_folder(mut s: Store, folder: host.Identity, stopped: core
 /// Stops every play not done with `stopped`, as when the plays folder cannot be used.
 pub fn Store.stop_plays(mut s: Store, stopped: core.Error) needs { std.sys.Fs } fails { core.Error } { kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => stop(mut tx, stopped)? })? })? }
 
-fn stop(mut tx: bsqlite.Database, stopped: core.Error) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn stop(mut tx: Link, stopped: core.Error) needs { std.sys.Fs } fails { bsqlite.Error } {
     put(mut tx, "UPDATE jobs SET intent = 'failed', finished_at = NULL, error = ?1 WHERE intent != 'done' AND id IN (SELECT job FROM plays)", [text(std.json.encode(stopped))])?
 }
 
@@ -388,22 +388,22 @@ fn alias_keys(h: core.InfoHash) -> Vec<str> {
     keys
 }
 
-fn insert_aliases(mut tx: bsqlite.Database, id: core.TorrentId, h: core.InfoHash) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn insert_aliases(mut tx: Link, id: core.TorrentId, h: core.InfoHash) needs { std.sys.Fs } fails { bsqlite.Error } {
     for key in alias_keys(h) { put(mut tx, "INSERT OR IGNORE INTO aliases (hash, job) VALUES (?1, ?2)", [text(key), hex(id)])? }
 }
 
-fn insert_link(mut tx: bsqlite.Database, id: core.TorrentId, link: core.TitleLink, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn insert_link(mut tx: Link, id: core.TorrentId, link: core.TitleLink, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let release: bsqlite.OwnedVal = match link.release { .Some(r) => text(r.text()), .None => .Null }
     put(mut tx, "INSERT OR REPLACE INTO job_titles (job, title, span, release, played, linked_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)", [hex(id), text(link.title.text()), text(link.span.text()), release, .Int(now)])?
 }
 
-fn upsert_metainfo(mut tx: bsqlite.Database, id: core.TorrentId, bytes: Vec<u8>, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn upsert_metainfo(mut tx: Link, id: core.TorrentId, bytes: Vec<u8>, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     put(mut tx, "INSERT OR REPLACE INTO metainfo (id, bytes, saved_at) VALUES (?1, ?2, ?3)", [hex(id), .Blob(bytes.clone()), .Int(now)])?
     evict_metainfo(mut tx, now)?
 }
 
 /// Drops the file lists of torrents that are no download, once they are old or the newer ones fill the budget.
-fn evict_metainfo(mut tx: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn evict_metainfo(mut tx: Link, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     put(mut tx, "DELETE FROM metainfo WHERE id NOT IN (SELECT id FROM jobs) AND saved_at < ?1", [.Int(now - METAINFO_SECS)])?
     put(mut tx, "DELETE FROM metainfo WHERE id IN (SELECT id FROM (SELECT id, sum(length(bytes)) OVER (ORDER BY saved_at DESC, id) AS newer FROM metainfo WHERE id NOT IN (SELECT id FROM jobs)) WHERE newer > ?1)", [.Int(METAINFO_BYTES)])?
 }

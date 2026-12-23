@@ -79,16 +79,18 @@ pub fn Db.empty_log(db: Db) needs { std.sys.Fs, std.sys.Clock } fails { core.Err
 /// A connection to the engine's database. More than one part of the engine may hold it, and one uses it at a time: whoever does
 /// takes it out of `idle` and puts it `back`.
 pub linear struct Conn {
-    priv idle: std.sync.Receiver<bsqlite.Database>
-    priv back: std.sync.Sink<bsqlite.Database>
+    priv idle: std.sync.Receiver<Link>
+    priv back: std.sync.Sink<Link>
     /// Who opened the connection has this, and closes it last.
-    priv own: Option<std.sync.Channel<bsqlite.Database>>
+    priv own: Option<std.sync.Channel<Link>>
 }
 
-pub fn Conn.own(move conn: bsqlite.Database) -> Conn needs { std.sys.Fs } {
-    let own = std.sync.Channel.new<bsqlite.Database>(1)
+/// A new connection to `db`.
+pub fn Conn.own(db: Db) -> Conn needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
+    let link = Link { conn: db.open()?, runs: Vec.new_linear<Kept>(), log: "${db.path}-wal", long: 0 }
+    let own = std.sync.Channel.new<Link>(1)
     let c = Conn { idle: own.with_receiver({ r => r.share() }), back: own.sink(), own: .Some(own) }
-    c.give(move conn)
+    c.give(move link)
     move c
 }
 
@@ -98,52 +100,127 @@ pub fn Conn.close(move c: Conn) needs { std.sys.Fs } {
     let Conn { idle, back, own } = move c
     idle.release()
     back.release()
-    match move own { .Some(ch) => ch.close_drain({ move conn => bsqlite.Database.close(move conn) }), .None => {} }
+    match move own { .Some(ch) => ch.close_drain({ move link => link.close() }), .None => {} }
 }
 
 /// The connection, once whoever uses it is done.
-fn Conn.take(c: Conn) -> bsqlite.Database fails { bsqlite.Error } {
-    match (try c.idle.recv()) { .Ok(conn) => move conn, .Err(_) => fail .Usage }
+fn Conn.take(c: Conn) -> Link fails { bsqlite.Error } {
+    match (try c.idle.recv()) { .Ok(link) => move link, .Err(_) => fail .Usage }
 }
 
-fn Conn.give(c: Conn, move conn: bsqlite.Database) needs { std.sys.Fs } {
+fn Conn.give(c: Conn, move link: Link) needs { std.sys.Fs } {
     // There is room for the one connection, and who opened it holds the channel open.
-    match move c.back.try_send(move conn) { .Ok(_) => {}, .Err(.Closed { item } | .Full { item }) => bsqlite.Database.close(move item) }
+    match move c.back.try_send(move link) { .Ok(_) => {}, .Err(.Closed { item } | .Full { item }) => item.close() }
 }
 
 pub fn Conn.query(c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
-    let conn = c.take()?
-    defer c.give(move conn)
-    conn.query_params(sql, params)?
+    let link = c.take()?
+    defer c.give(move link)
+    link.conn.query_params(sql, params)?
 }
 
 pub fn Conn.execute(c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let conn = c.take()?
-    defer c.give(move conn)
-    conn.exec_params(sql, params)?
+    let link = c.take()?
+    defer c.give(move link)
+    link.run(sql, params)?
+    link.lengthen()
+    link.conn.changes()
 }
 
 /// Runs `body` in a transaction, which is undone when `body` or the commit fails. It holds the database for writing from the start:
 /// bsqlite waits for another connection there, but a transaction that begins by reading fails at once when it comes to write.
 @inline
-pub fn Conn.transaction<T>(c: Conn, body: |mut bsqlite.Database| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { bsqlite.Error, E } {
-    let conn = c.take()?
-    defer c.give(move conn)
-    let _ = conn.exec("BEGIN IMMEDIATE")?
-    defer undo(mut conn)
-    let value = body(mut conn)?
-    let _ = conn.exec("COMMIT")?
+pub fn Conn.transaction<T>(c: Conn, body: |mut Link| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    let link = c.take()?
+    defer c.give(move link)
+    link.run("BEGIN IMMEDIATE", [])?
+    defer link.undo()
+    let value = body(mut link)?
+    link.run("COMMIT", [])?
+    link.lengthen()
     value
 }
 
-fn undo(mut conn: bsqlite.Database) needs { std.sys.Fs } { if conn.is_in_transaction() { let _ = try conn.exec("ROLLBACK") } }
+/// A connection, and what makes the next save on it quick.
+pub linear struct Link {
+    priv conn: bsqlite.Database
+    /// The statements it ran, to run again: bsqlite takes longer to read most of them than to run them. Their texts are
+    /// constants, so there are only so many.
+    priv runs: Vec<Kept>
+    /// The write-ahead log.
+    priv log: str
+    /// How long `lengthen` last made the log.
+    priv long: u64
+}
+
+linear struct Kept { sql: str, run: bsqlite.Statement }
+
+fn Link.close(move l: Link) needs { std.sys.Fs } {
+    let Link { conn, runs, .. } = move l
+    for k in move runs {
+        let Kept { run, .. } = move k
+        let _ = try finish(move run, mut conn)
+    }
+    bsqlite.Database.close(move conn)
+}
+
+/// Where the statement of `sql` is in `runs`.
+fn Link.kept(mut l: Link, sql: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..l.runs.len_linear() { if l.runs[i].sql == sql { return i } }
+    l.runs.push_linear(Kept { sql: sql.clone(), run: l.conn.prepare(sql)? })
+    l.runs.len_linear() - 1
+}
+
+/// Runs `sql`, and answers the first value of its first row.
+pub fn Link.value(mut l: Link, sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.OwnedVal> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let at = l.kept(sql)?
+    let ran = try {
+        if params.len != l.runs[at].run.parameter_count().to_u64() { fail bsqlite.Error.Usage }
+        for i in 0..params.len { l.runs[at].run.bind((i + 1).to_u32(), params[i])? }
+        let value: Option<bsqlite.OwnedVal> = .None
+        while l.runs[at].run.step(mut l.conn)? == .Row { if value.is_none() { value = .Some(l.runs[at].run.column(0)?.to_owned()) } }
+        move value
+    }
+    // A statement that failed says so again here.
+    let ready = try l.runs[at].run.reset(mut l.conn)
+    let value = match move ran { .Ok(value) => move value, .Err(e) => fail e }
+    ready?
+    // What it wrote can be large, and is not to stay in memory.
+    l.runs[at].run.clear_bindings()?
+    value
+}
+
+pub fn Link.run(mut l: Link, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } { let _ = l.value(sql, params)? }
+
+pub fn Link.last_insert_rowid(l: Link) -> i64 { l.conn.last_insert_rowid() }
+
+fn Link.undo(mut l: Link) needs { std.sys.Fs } { if l.conn.is_in_transaction() { let _ = try l.conn.exec("ROLLBACK") } }
+
+const LONGER: u64 = 1 << 20
+
+/// Puts zeros after the end of the log once the saves have passed the last ones, as they do too when bsqlite starts the log again.
+/// SQLite writes over its old log, but bsqlite empties it first, and a sync takes several times as long when the file has grown.
+/// To both, the zeros are a log's unused end. They are only ever added after what is there, so they cannot damage the log, and a
+/// disk without room for them has no more than slower saves. On Windows the log is bsqlite's alone.
+fn Link.lengthen(mut l: Link) needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return }
+    let _: Option<()> = try {
+        let size = std.sys.Fs.stat(l.log)?.len
+        if size == l.long { return }
+        let f = std.sys.Fs.open(l.log, .Append)?
+        let zeros = std.bytes.Bytes.zeroed(LONGER / 16)
+        let written: Option<()> = try { for _ in 0..16u64 { std.sys.Fs.write_all(f, zeros.view_of())? } }
+        std.sys.Fs.close(f)?
+        l.long = if written.is_some() { size + LONGER } else { size }
+    }
+}
 
 /// Where the parts of one engine get their connection to its database. They share one and take turns. With one each, Blood's SQLite
 /// empties the write-ahead log only where no other part reads at that moment, so a busy engine's log grew until no write fitted in
 /// it. On Windows it also keeps the whole file for a connection that has written until that connection closes.
 pub linear struct Connections { pub db: Db, priv one: Conn }
 
-pub fn Connections.new(db: Db) -> Connections needs { std.sys.Clock, std.sys.Fs } fails { core.Error } { Connections { db: db.clone(), one: Conn.own(db.open()?) } }
+pub fn Connections.new(db: Db) -> Connections needs { std.sys.Clock, std.sys.Fs } fails { core.Error } { Connections { db: db.clone(), one: Conn.own(db)? } }
 
 pub fn Connections.open(c: Connections) -> Conn { c.one.share() }
 
@@ -219,12 +296,16 @@ fn first_value(mut conn: bsqlite.Database, sql: str) -> bsqlite.OwnedVal needs {
         while st.step(mut conn)? == .Row { if !seen { value = st.column(0)?.to_owned(); seen = true } }
         move value
     }
+    finish(move st, mut conn)?
+    match move read { .Ok(value) => move value, .Err(e) => fail e }
+}
+
+fn finish(move st: bsqlite.Statement, mut conn: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     match bsqlite.Statement.finish(move st, mut conn) {
         .Closed => {},
         .Failed(e) => fail e,
         .WrongOwner(still) => { give_up(move still); fail .Usage },
     }
-    match move read { .Ok(value) => move value, .Err(e) => fail e }
 }
 
 fn never(wrong: bool) requires !wrong {}

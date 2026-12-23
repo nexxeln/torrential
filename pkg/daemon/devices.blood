@@ -250,7 +250,7 @@ pub struct Devices {
 
 /// The same, on a connection of their own.
 pub fn Devices.open(db: daemon.Db, exposure: daemon.Exposure) -> Devices
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } { Devices.on(daemon.Conn.own(db.open()?), db, exposure)? }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } { Devices.on(daemon.Conn.own(db)?, db, exposure)? }
 
 /// The devices paired before, on the connection `conn` to `db`, reached as `exposure` says.
 pub fn Devices.on(move conn: daemon.Conn, db: daemon.Db, exposure: daemon.Exposure) -> Devices

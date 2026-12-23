@@ -4,7 +4,7 @@ namespace daemon
 /// Watch positions and the library, on a connection of its own to the engine's database.
 pub linear struct Shelf { priv conn: Conn, priv path: str }
 
-pub fn Shelf.open(db: Db) -> Shelf needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Shelf.on(Conn.own(db.open()?), db) }
+pub fn Shelf.open(db: Db) -> Shelf needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Shelf.on(Conn.own(db)?, db) }
 
 /// The shelf on the connection `conn` to `db`.
 pub fn Shelf.on(move conn: Conn, db: Db) -> Shelf { Shelf { conn: move conn, path: db.path.clone() } }
@@ -28,10 +28,9 @@ pub fn Shelf.watch(mut s: Shelf, w: core.Watched) needs { std.sys.Fs } fails { c
         s.conn.transaction<()>({ mut tx =>
             let release: bsqlite.OwnedVal = .Null
             if w.release is .Some(id) { release = text(id.text()) } else {
-                let before = tx.query_params("SELECT release FROM watched WHERE video = ?1", [text(video)])?
-                if before.cell(0, 0) is .Some(kept) { release = kept.to_owned() }
+                release = tx.value("SELECT release FROM watched WHERE video = ?1", [text(video)])? ?? .Null
             }
-            let _ = tx.exec_params("INSERT OR REPLACE INTO watched (video, title, position, duration, release, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", [text(video), text(w.video.title.text()), .Real(w.position), real_or_null(w.duration), release, .Int(w.at)])?
+            tx.run("INSERT OR REPLACE INTO watched (video, title, position, duration, release, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", [text(video), text(w.video.title.text()), .Real(w.position), real_or_null(w.duration), release, .Int(w.at)])?
         })?
     }
     if done is .Err(e) { fail sql_error(s.path, e) }
