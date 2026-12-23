@@ -82,20 +82,12 @@ priv fn Terms.hits(t: Terms, name: str, name_tokens: Vec<str>) -> u64 {
 /// Whether each word of the search is in `name`. Two or three words side by side in either count as one, so
 /// that `spiderman` finds `Spider-Man`.
 priv fn Terms.matches(t: Terms, name: str, name_tokens: Vec<str>) -> Vec<bool> {
-    let held = name_tokens.clone()
-    for run in 2..=3u64 {
-        if name_tokens.len() < run { break }
-        for i in 0..=name_tokens.len() - run {
-            if joinable(name_tokens, i, run) { held.push(joined(name_tokens, i, run)) }
-        }
-    }
-    held.sort()
-    let folded = core.text.lower(name)
-    let hits: Vec<bool> = [if std.text.is_ascii(w) { holds(held, w) } else { folded.contains(w) } for w in t.words]
+    let folded = if t.words.any({ w => !std.text.is_ascii(w) }) { core.text.lower(name) } else { "" }
+    let hits: Vec<bool> = [if std.text.is_ascii(w) { holds(name_tokens, w) } else { folded.contains(w) } for w in t.words]
     for run in 2..=3u64 {
         if t.words.len() < run { break }
         for i in 0..=t.words.len() - run {
-            if joinable(t.words, i, run) && holds(held, joined(t.words, i, run)) {
+            if joinable(t.words, i, run) && holds(name_tokens, joined(t.words, i, run)) {
                 for j in i..i + run { hits[j] = true }
             }
         }
@@ -103,9 +95,17 @@ priv fn Terms.matches(t: Terms, name: str, name_tokens: Vec<str>) -> Vec<bool> {
     hits
 }
 
-fn holds(sorted: Vec<str>, s: str) -> bool {
-    let at: Option<u64> = try sorted.binary_search(s)
-    at.is_some()
+/// Whether `s` is one of `words`, or two or three of them side by side.
+fn holds(words: Vec<str>, s: str) -> bool {
+    for from in 0..words.len() {
+        let at: u64 = 0
+        for run in 1..=3u64 {
+            if from + run > words.len() || !s[at..s.len()].starts_with(words[from + run - 1]) { break }
+            at += words[from + run - 1].len()
+            if at == s.len() && joinable(words, from, run) { return true }
+        }
+    }
+    false
 }
 
 fn joined(words: Vec<str>, from: u64, run: u64) -> str {

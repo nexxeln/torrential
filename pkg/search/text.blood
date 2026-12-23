@@ -6,16 +6,7 @@ namespace search
 pub struct Unread { pub why: str }
 
 /// `s` without the whitespace around it, in any script.
-pub fn trim(s: str) -> str {
-    let from: Option<u64> = .None
-    let to: u64 = 0
-    for (at, c) in s.char_indices() {
-        if std.text.is_whitespace(c) { continue }
-        if from.is_none() { from = .Some(at) }
-        to = at + std.text.from_scalar(c).len()
-    }
-    match from { .Some(at) => s[at..to].clone(), .None => "" }
-}
+pub fn trim(s: str) -> str { core.text.trim(s) }
 
 /// A whole number as Rust reads one: digits, which one sign may lead.
 pub fn parse_i64(s: str) -> Option<i64> {

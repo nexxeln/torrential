@@ -12,15 +12,18 @@ pub fn year(token: str) -> Option<u16> {
 /// The words of a name: its runs of letters and digits, in any script.
 pub fn words(name: str) -> Vec<str> {
     let out: Vec<str> = []
-    let word = ""
-    for c in name.chars() {
-        if std.text.is_alphanumeric(c) {
-            std.text.push_scalar(mut word, c)
-        } else if !word.is_empty() {
-            out.push(std.mem.take(mut word))
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < name.len() {
+        let b = std.text.byte(name, at)
+        let next = at + std.text.scalar_len(b)
+        if !(if b < 0x80 { std.text.is_ascii_alnum(b) } else { std.text.is_alphanumeric(std.text.Char(std.text.scalar_at(name, at))) }) {
+            if at > from { out.push(name[from..at].clone()) }
+            from = next
         }
+        at = next
     }
-    if !word.is_empty() { out.push(move word) }
+    if at > from { out.push(name[from..at].clone()) }
     out
 }
 

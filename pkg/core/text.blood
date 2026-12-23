@@ -111,6 +111,7 @@ pub fn quoted(input: str) -> str {
 
 /// `s` in lower case, in any script.
 pub fn lower(s: str) -> str {
+    if std.text.is_ascii(s) { return ascii_lower(s) }
     let out = std.text.with_capacity(s.len())
     let at: u64 = 0
     while at < s.len() {
@@ -203,14 +204,10 @@ pub fn parse_u32(s: str) -> Option<u32> {
 
 /// `s` without the whitespace around it, in any script. `std.text.trim` takes only ASCII's.
 pub fn trim(s: str) -> str {
-    let from: Option<u64> = .None
-    let to: u64 = 0
-    for (at, c) in s.char_indices() {
-        if std.text.is_whitespace(c) { continue }
-        if from.is_none() { from = .Some(at) }
-        to = at + std.text.scalar_len(std.text.byte(s, at))
-    }
-    match from { .Some(at) => s[at..to].clone(), .None => "" }
+    let to: u64 = trim_end(s).len()
+    let from: u64 = 0
+    while from < to && std.text.is_whitespace(std.text.Char(std.text.scalar_at(s, from))) { from += std.text.scalar_len(std.text.byte(s, from)) }
+    s[from..to].clone()
 }
 
 /// `s` without the whitespace at its end.
