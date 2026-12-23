@@ -39,3 +39,9 @@ pub fn trim_end(s: str) -> str {
     for (at, c) in s.char_indices() { if !std.text.is_whitespace(c) { to = at + std.text.from_scalar(c).len() } }
     s[0..to].clone()
 }
+
+/// `s` without the whitespace before it, in any script.
+pub fn trim_start(s: str) -> str {
+    for (at, c) in s.char_indices() { if !std.text.is_whitespace(c) { return s[at..s.len()].clone() } }
+    ""
+}

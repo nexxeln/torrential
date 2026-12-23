@@ -33,3 +33,15 @@ pub fn Failure.outcome(f: Failure) -> core.Outcome {
 }
 
 fn clean(reason: str) -> str { core.text.truncate(core.text.sanitize(reason), 160) }
+
+/// A `.torrent` link from a configured Torznab source, as an engine saves it for the next one: without the API
+/// key it was issued under. `Search.torrent_url` puts the source's current key back.
+@derive(Eq, Show, std.Json)
+pub struct SavedLink {
+    /// The source's name in the config.
+    pub source: str
+    /// The link without the query parameters whose value was the key.
+    pub url: str
+    /// Those parameters' names, such as `apikey` or Jackett's `jackett_apikey`.
+    pub key_params: Vec<str>
+}

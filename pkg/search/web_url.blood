@@ -88,3 +88,32 @@ pub fn percent(s: str) -> str {
     std.url.encode_component(mut out, s)
     out
 }
+
+/// `url`, an `http` or `https` address, with this path. `path` may hold what a path may not, which is encoded.
+pub fn with_path(url: std.url.Url, path: str) -> std.url.Url {
+    let start = std.text.find_from(url.text, "/", url.scheme.len() + 3) ?? url.text.len()
+    let end = start + url.path.len()
+    let text = url.text[0..start].clone()
+    text.push(replaced(replaced(path, "?", "%3F"), "#", "%23"))
+    text.push(url.text[end..url.text.len()])
+    parse_url(text) ?? url.clone()
+}
+
+/// Encodes every byte but ASCII letters and digits, for one segment of a path.
+pub fn percent_all(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if std.text.is_ascii_alnum(b) { std.text.push_byte(mut out, b) } else { out.push("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}") }
+    }
+    out
+}
+
+fn replaced(s: str, from: str, to: str) -> str { core.text.join(core.text.split(s, from), to) }
+
+/// `s` without the slashes it starts with.
+pub fn past_slashes(s: str) -> str {
+    let from: u64 = 0
+    while from < s.len() && std.text.byte(s, from) == '/' { from += 1 }
+    s[from..s.len()].clone()
+}
