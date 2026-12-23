@@ -1,0 +1,319 @@
+/// What the tests start from: downloads, a search, and the keys a person presses.
+namespace tui
+
+const CLOCK: i64 = 1790000000
+const DAY: i64 = 86400
+const MIB: u64 = 1048576
+const GIB: u64 = 1073741824
+const START: u64 = 1000 * SECOND
+
+fn id(short: str) -> core.TorrentId {
+    let text = "${short}5d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c4a"
+    match core.TorrentId.of_hex(text[0..40]) { .Some(id) => id, .None => core.TorrentId { bytes: [0; 20] } }
+}
+
+fn result_id(short: str) -> core.ReleaseId { .Torrent(id(short)) }
+
+fn job(short: str, name: str, move status: core.JobStatus, size: u64, done: u64, rate: u64, days_ago: i64) -> core.Job {
+    let dir = "/Users/ada/Downloads/torrential"
+    core.Job {
+        id: id(short),
+        info_hash: .V1(id(short).bytes),
+        name: .Some(name.clone()),
+        path: .Some("$dir/$name"),
+        dir,
+        status: move status,
+        progress: core.Progress {
+            size: .Some(size),
+            verified: done,
+            piece_map: .None,
+            down_rate: rate,
+            up_rate: 0,
+            peers: if rate > 0 { 27 } else { 0 },
+            seeds: 0,
+            eta: if rate > 0 { .Some((size - done + rate - 1) / rate) } else { .None },
+        },
+        selection: .All,
+        added_at: CLOCK - days_ago * DAY,
+    }
+}
+
+fn pieces_of(text: str) -> Option<core.PieceMap> { core.PieceMap.of_text(text) }
+
+fn jobs() -> Vec<core.Job> {
+    let failed = core.Error.new(.StorageError, "cannot write openwebtext-2019/urlsf_subset07.tar: permission denied")
+        .hinted("check that the download folder is writable, then press p to resume")
+    let jobs = [
+        job("6f2c81", "wikipedia-en-2026-09-text", .Downloading, 23 * GIB, 23 * GIB / 100 * 23, 10 * MIB, 0),
+        job("a90d44", "openwebtext-2019", .Error { error: failed }, 12 * GIB, 12 * GIB / 100 * 37, 0, 1),
+        job("91fd3b", "stackexchange", .Paused, 38 * GIB, 38 * GIB / 100 * 34, 0, 3),
+        job("5e02c8", "big_buck_bunny_1080p_h264.mov", .Done { finished_at: CLOCK - 5 * DAY }, 691 * MIB, 691 * MIB, 0, 5),
+        job("c7b9e3", "archlinux-2026.09.01-x86_64.iso", .Done { finished_at: CLOCK - 30 * DAY }, 1372 * MIB, 1372 * MIB, 0, 31),
+    ]
+    jobs[0].progress.piece_map = pieces_of("4206224002006442024224020020406220240400262202424020022420000000")
+    jobs[2].progress.piece_map = pieces_of("2464024620426420420226440240426224206024246204224206240262420224")
+    jobs
+}
+
+fn release(short: str, name: str, source: str, flags: Vec<core.Flag>, seeders: Option<u32>, size: u64, days: i64) -> core.Release {
+    core.Release {
+        id: result_id(short), name: name.clone(), size: .Some(size), seeders, published: .Some(CLOCK - days * DAY), category: .Some(.Video),
+        flags: flags.clone(), sources: [source.clone()],
+    }
+}
+
+fn night() -> Vec<core.Release> {
+    [
+        release("4c1e9a", "Night of the Living Dead (1968)", "archive.org", [.PublicDomain], .None, 1366 * MIB, 3300),
+        release("b7f20d", "Night of the Living Dead (1968) [DVD]", "archive.org", [.PublicDomain], .None, 3487 * MIB, 4400),
+        release("e3a915", "Night.of.the.Living.Dead.1968.1080p.BluRay.x264", "knaben", [.Trusted], .Some(214), 7987 * MIB, 1100),
+        release("09cd47", "Night of the Living Dead 4K Restoration", "knaben", [.Official], .Some(88), 21812 * MIB, 700),
+        release("f61b2e", "Night.of.the.Living.Dead.2025.CAM.x264", "torrents-csv", [.Cam], .Some(41), 1452 * MIB, 60),
+        release("7a0c3f", "Night of the Living Dead (1968) colorized", "archive.org", [.PublicDomain], .None, 734 * MIB, 2200),
+        release("c48e01", "Night of the Living Dead, original score FLAC", "knaben", [.CreativeCommons], .Some(12), 178 * MIB, 1500),
+        release("2d9b6a", "Night of the Living Dead 1968 720p WEB", "torrents-csv", [], .Some(0), 2150 * MIB, 1800),
+    ]
+}
+
+/// `night` with the last `n` results moved to the front.
+fn night_led_by_last(n: u64) -> Vec<core.Release> {
+    let all = night()
+    [all[(i + all.len() - n) % all.len()].clone() for i in 0..all.len()]
+}
+
+fn mac() -> core.Machine {
+    core.Machine {
+        os: .Macos, display: .Some(core.Display { width: 3024, height: 1964, hdr: true }), arch: .Some(.Arm64), language: core.Language.from_locale("en-IN"),
+    }
+}
+
+fn result(move releases: Vec<core.Release>, move sources: Vec<core.SourceReport>) -> core.SearchResult {
+    let query = core.SearchQuery { profile: core.Profile { detected: .Some(mac()) }, ..core.SearchQuery.new("night of the living dead") }
+    core.SearchResult { query, total: releases.len().to_u32(), releases: move releases, hidden_adult: 0, sources: move sources, elapsed_ms: 1512 }
+}
+
+fn report(source: str, outcome: core.Outcome) -> core.SourceReport { core.SourceReport { source: source.clone(), outcome: outcome.clone(), elapsed_ms: 400 } }
+
+fn final_sources() -> Vec<core.SourceReport> {
+    [
+        report("archlinux.org", .Ok { results: 0 }), report("archive.org", .Ok { results: 3 }), report("apibay", .Http { status: 503 }),
+        report("knaben", .Ok { results: 3 }), report("torrents-csv", .Ok { results: 2 }), report("nyaa", .Timeout),
+    ]
+}
+
+fn partial() -> core.SearchResult { result([r.clone() for r in night() if r.sources[0] == "archive.org"], final_sources().slice(0, 2)) }
+
+fn pending_sources() -> Vec<str> { ["apibay", "knaben", "torrents-csv", "nyaa"] }
+
+fn file(path: str, size: u64, verified: u64, risky: bool) -> core.TorrentFile {
+    core.TorrentFile { index: 0, path: path.clone(), size, selected: true, verified, risk: if risky { .Some(.Executable) } else { .None } }
+}
+
+fn files_reply(short: str, name: str, total_size: u64, move files: Vec<core.TorrentFile>) -> core.FilesReply {
+    core.FilesReply { id: id(short).hex(), name: .Some(name.clone()), total_size, files: move files, metadata_source: .Download, elapsed_ms: 1 }
+}
+
+fn dvd_files() -> core.FilesReply {
+    let files: Vec<(str, u64)> = [
+        ("Night.mp4", 596399542), ("Night.asr.srt", 52633), ("Night.gif", 325837), ("VTS_01_1.mp4", 1072064102),
+        ("VTS_01_1_512Kb.mp4", 211078758), ("VTS_01_2.mp4", 1035573657), ("VTS_01_2_512Kb.mp4", 204157747), ("VTS_01_3.mp4", 432640819),
+        ("VTS_01_3_512Kb.mp4", 86402662), ("night_of_the_living_dead_files.xml", 10035), ("extras/night_of_the_living_dead_meta.xml", 4300),
+        ("extras/setup.exe", 2202009),
+    ]
+    let total: u64 = 0
+    for f in files { total += f.1 }
+    files_reply("b7f20d", "night_of_the_living_dead_1968_dvd", total, [file(f.0, f.1, 0, f.0.ends_with(".exe")) for f in files])
+}
+
+fn wikipedia_files() -> core.FilesReply {
+    files_reply("6f2c81", "wikipedia-en-2026-09-text", 23 * GIB, [
+        file("enwiki-20260901-pages-articles-multistream.xml.bz2", 21900 * MIB, 5290 * MIB, false),
+        file("enwiki-20260901-pages-articles-multistream-index.txt.bz2", 254 * MIB, 0, false),
+        file("enwiki-20260901-abstract.xml.gz", 1126 * MIB, 0, false),
+    ])
+}
+
+fn stackexchange_files() -> core.FilesReply {
+    files_reply("91fd3b", "stackexchange", 2000 * MIB, [file("part${core.text.two(i)}.7z", 100 * MIB, i * 5 * MIB, false) for i in 1..21u64])
+}
+
+/// The screen as bare `torrential` opens, before the engine answers.
+fn titles_app(size: (u16, u16)) -> State { State.new(START, CLOCK, size, .Some("/Users/ada")) }
+
+/// The screen as the downloads page shows it, before the engine answers.
+fn app(size: (u16, u16)) -> State {
+    let state = titles_app(size)
+    state.page = .Downloads
+    state
+}
+
+fn with_downloads(size: (u16, u16)) -> State {
+    let state = app(size)
+    state.update(.Watch(.Snapshot { jobs: jobs() }))
+    state.update(.FreeSpace(.Some(412 * GIB + 300 * MIB)))
+    state
+}
+
+fn hit(mut state: State, code: KeyCode) -> Vec<Effect> { state.update(.Key(Key { code })) }
+
+fn ctrl(mut state: State, c: u32) -> Vec<Effect> { state.update(.Key(Key { code: .Char(std.text.Char(c)), ctrl: true })) }
+
+/// Presses a key for each character.
+fn press(mut state: State, keys: str) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    for c in keys.chars() { for e in move hit(mut state, .Char(c)) { out.push(move e) } }
+    out
+}
+
+fn files(mut state: State, item: Item, move reply: core.FilesReply) -> Vec<Effect> { state.update(.Files { item, result: .Ok(move reply) }) }
+
+fn searched(size: (u16, u16)) -> State {
+    let state = with_downloads(size)
+    press(mut state, "/night of the living dead")
+    hit(mut state, .Enter)
+    state.update(.SearchUpdate { search: 1, result: partial(), pending: pending_sources() })
+    state.update(.SearchDone { search: 1, result: .Ok(result(night(), final_sources())) })
+    state
+}
+
+fn later(mut state: State, ms: u64) { state.now += ms * MS }
+
+fn cursor_name(state: State) -> str {
+    match state.cursor {
+        .Some(.Download(id)) => match state.job(id) { .Some(i) => state.downloads[i].name.clone() ?? "", .None => "gone" },
+        .Some(.Result(id)) => match state.release(id) { .Some(r) => r.name.clone(), .None => "gone" },
+        .None => "nothing",
+    }
+}
+
+fn toast_text(state: State) -> str { match state.toast { .Some(t) => t.text.clone(), .None => "no toast" } }
+
+fn started_reply(job: core.Job) -> core.GetReply { core.GetReply { outcome: .Started, job: job.clone(), plan: .None } }
+
+fn video(text: str) -> core.VideoRef {
+    core.VideoRef.parse(text) ?? core.VideoRef { title: title_id("tt0000000"), episode: .None }
+}
+
+fn title_id(text: str) -> core.TitleId { match core.TitleId.of_text(text) { .Some(id) => id, .None => title_id("tt0000000") } }
+
+fn card(id: str, kind: core.TitleKind, name: str, year: u16, rating: f64) -> core.TitleCard {
+    core.TitleCard { id: title_id(id), kind, name: name.clone(), year: .Some(year), rating: .Some(rating) }
+}
+
+fn night_card() -> core.TitleCard { card("tt0063350", .Film, "Night of the Living Dead", 1968, 7.8) }
+
+fn harbor() -> core.TitleCard { card("tt9999901", .Series, "Harbor Lights", 2019, 8.1) }
+
+fn sintel() -> core.TitleCard { card("tt1727587", .Film, "Sintel", 2010, 7.4) }
+
+fn episode(season: u32, number: u32, name: str, aired: i64) -> core.EpisodeInfo {
+    core.EpisodeInfo { episode: core.Episode { season, episode: number }, name: .Some(name.clone()), aired: .Some(aired), overview: .None, thumbnail: false }
+}
+
+fn details(card: core.TitleCard, synopsis: str, runtime_min: u32, seasons: Vec<core.Season>) -> core.TitleDetails {
+    core.TitleDetails {
+        card: card.clone(), synopsis: .Some(synopsis.clone()), genres: ["Horror", "Thriller"], runtime_min: .Some(runtime_min), cast: [],
+        art: core.Art { poster: false, background: false, logo: false }, seasons: seasons.clone(),
+    }
+}
+
+fn watched(text: str, position: f64, duration: f64, days_ago: i64) -> core.Watched {
+    core.Watched { video: video(text), position, duration: .Some(duration), release: .None, at: CLOCK - days_ago * DAY }
+}
+
+fn harbor_page() -> core.TitlePage {
+    let first: Vec<core.EpisodeInfo> = [
+        episode(1, 1, "First Light", CLOCK - 400 * DAY), episode(1, 2, "Low Tide", CLOCK - 393 * DAY), episode(1, 3, "Third Light", CLOCK - 386 * DAY),
+        episode(1, 4, "Fog Bank", CLOCK - 379 * DAY),
+    ]
+    let seasons: Vec<core.Season> = [
+        core.Season { number: 0, episodes: [episode(0, 1, "Lighthouse Diaries", CLOCK - 300 * DAY)] },
+        core.Season { number: 1, episodes: first },
+        core.Season { number: 2, episodes: [episode(2, 1, "Return", CLOCK - 2 * DAY), episode(2, 2, "Undertow", CLOCK + 5 * DAY)] },
+    ]
+    core.TitlePage {
+        details: details(harbor(), "A keeper and her daughter tend the last manned lighthouse on the coast.", 44, seasons),
+        saved: false,
+        watched: [
+            watched("tt9999901:1:1", 2630.0, 2640.0, 9), watched("tt9999901:1:2", 2640.0, 2640.0, 8), watched("tt9999901:1:3", 1320.0, 2640.0, 1),
+        ],
+        next: .Some(core.Next { video: video("tt9999901:1:3"), resume_at: .Some(1320.0) }),
+        play_target: .Some(core.Next { video: video("tt9999901:1:3"), resume_at: .Some(1320.0) }),
+        downloads: [],
+    }
+}
+
+fn night_page(watched_at: Option<f64>) -> core.TitlePage {
+    let synopsis = "A ragtag group of Pennsylvanians barricade themselves in an old farmhouse to remain safe from a horde of flesh-eating ghouls that are ravaging the Northeast of the United States."
+    let seen: Vec<core.Watched> = match watched_at { .Some(at) => [watched("tt0063350", at, 5760.0, 3)], .None => [] }
+    let finished = (watched_at ?? 0.0) >= 5700.0
+    let again = core.Next { video: video("tt0063350"), resume_at: if finished { .None } else { watched_at } }
+    core.TitlePage {
+        details: details(night_card(), synopsis, 96, []),
+        saved: true,
+        watched: seen,
+        next: if finished { .None } else { .Some(again.clone()) },
+        play_target: .Some(again.clone()),
+        downloads: [],
+    }
+}
+
+fn home() -> core.Home {
+    let third = episode(1, 3, "Third Light", CLOCK - 386 * DAY)
+    core.Home {
+        going_on: [
+            core.Continue { title: harbor(), video: video("tt9999901:1:3"), episode: .Some(third), resume_at: .Some(1320.0), duration: .Some(2640.0) },
+            core.Continue { title: night_card(), video: video("tt0063350"), episode: .None, resume_at: .Some(2050.0), duration: .Some(5760.0) },
+        ],
+        saved: [night_card(), sintel()],
+    }
+}
+
+fn found() -> Vec<core.TitleCard> {
+    [
+        night_card(), card("tt0100258", .Film, "Night of the Living Dead", 1990, 6.9),
+        card("tt9999902", .Series, "Night of the Living Dead: The Series", 2024, 5.2),
+    ]
+}
+
+fn played(name: str, text: str, resume_at: Option<f64>) -> core.TitlePlayed {
+    core.TitlePlayed { video: video(text), name: name.clone(), release: night()[0].clone(), tried: [], resume_at }
+}
+
+/// Bare `torrential` once the engine has answered with the downloads of `jobs()` and this home.
+fn opened(size: (u16, u16)) -> State {
+    let state = titles_app(size)
+    state.update(.Watch(.Snapshot { jobs: jobs() }))
+    state.update(.Home { ask: 1, result: .Ok(home()) })
+    state
+}
+
+/// Bare `torrential` once the engine has answered with no downloads and an empty home.
+fn empty(size: (u16, u16)) -> State {
+    let state = titles_app(size)
+    state.update(.Watch(.Snapshot { jobs: [] }))
+    state.update(.Home { ask: 1, result: .Ok(core.Home { going_on: [], saved: [] }) })
+    state
+}
+
+fn searching(size: (u16, u16)) -> State {
+    let state = opened(size)
+    press(mut state, "/night of the living dead")
+    hit(mut state, .Enter)
+    state.update(.FoundTitles { search: 1, result: .Ok(found()) })
+    state
+}
+
+fn film(size: (u16, u16)) -> State {
+    let state = searching(size)
+    hit(mut state, .Enter)
+    state.update(.Title { ask: 1, result: .Ok(night_page(.Some(2050.0))) })
+    state
+}
+
+fn series(size: (u16, u16)) -> State {
+    let state = opened(size)
+    press(mut state, "l")
+    state.update(.Title { ask: 1, result: .Ok(harbor_page()) })
+    state
+}

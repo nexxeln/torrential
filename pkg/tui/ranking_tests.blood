@@ -1,0 +1,254 @@
+/// The panel that sets what searches rank for.
+namespace tui
+
+fn tv_4k() -> core.Preferences { core.Preferences { screen: .Some(.Tv4k) } }
+
+fn laptop() -> core.Preferences { core.Preferences { screen: .Some(.Laptop), max_size: .Some(8000000000), playback: .Some(.H264) } }
+
+fn found_with(preferences: core.Preferences) -> core.SearchResult {
+    let found = result(night(), final_sources())
+    found.query.profile.preferences = preferences.clone()
+    found
+}
+
+fn searched_with(preferences: core.Preferences) -> State {
+    let state = with_downloads((100, 30))
+    press(mut state, "/night of the living dead")
+    hit(mut state, .Enter)
+    state.update(.SearchDone { search: 1, result: .Ok(found_with(preferences)) })
+    state
+}
+
+/// What the engine answers once it saved what `effects` ask for over `current`.
+fn save(mut state: State, effects: Vec<Effect>, current: core.Preferences) -> Vec<Effect> {
+    assert effects.len() == 1
+    assert effects[0] is .SavePreferences(_)
+    if effects[0] is .SavePreferences(edit) { return state.update(.Saved { edit: edit.clone(), result: .Ok(edit.apply(current)) }) }
+    []
+}
+
+fn saves(from: core.Preferences, to: core.Preferences) -> Vec<Effect> { [.SavePreferences(Edit { from: from.clone(), to: to.clone() })] }
+
+fn searches_again() -> Vec<Effect> { [.Search { search: 2, query: night_query() }] }
+
+fn right(mut state: State, times: u64) { for _ in 0..times { hit(mut state, .Right) } }
+
+fn picks(state: State) -> Option<core.Preferences> { match state.ranking { .Some(r) => .Some(r.picks.clone()), .None => .None } }
+
+/// The label of what each row of the panel is on.
+fn picked_values(ranking: Ranking) -> Vec<str> { [row.value(ranking.choices(row)[ranking.picked(row)]) for row in ROWS] }
+
+test "nothing but shift s opens the panel" {
+    let state = with_downloads((100, 30))
+    state.update(.Preferences(core.Preferences {}))
+    state.update(.Machine(mac()))
+    press(mut state, "/night of the living dead")
+    hit(mut state, .Enter)
+    let unset = result(night(), final_sources())
+    unset.query.profile.detected = .None
+    state.update(.SearchDone { search: 1, result: .Ok(unset) })
+    later(mut state, 5000)
+    state.update(.Tick)
+    state.update(.Saved { edit: Edit { from: core.Preferences {}, to: core.Preferences {} }, result: .Ok(core.Preferences {}) })
+    // A film search with nothing saved or detected asks nothing.
+    assert state.ranking.is_none()
+
+    let codes: Vec<KeyCode> = [.Char(std.text.Char(c)) for c in 32..127u32 if c != 83]
+    for code in [KeyCode.Enter, KeyCode.Esc, KeyCode.Tab, KeyCode.Up, KeyCode.Down, KeyCode.F(1)] { codes.push(code) }
+    assert codes.len() == 100
+    for code in codes {
+        let state = searched((100, 30))
+        hit(mut state, code)
+        assert state.ranking.is_none()
+    }
+    let typing = searched((100, 30))
+    press(mut typing, "/S")
+    assert typing.ranking.is_none()
+    assert typing.query.text == "night of the living deadS"
+    let opened = searched((100, 30))
+    press(mut opened, "S")
+    assert picks(opened) == Option.Some(core.Preferences {})
+}
+
+test "enter saves a tv 4k screen and searches again" {
+    let state = searched((100, 30))
+    press(mut state, "S")
+    right(mut state, 4)
+    let saving = hit(mut state, .Enter)
+    assert saving == saves(core.Preferences {}, tv_4k())
+    assert state.ranking.is_none()
+    assert save(mut state, saving, core.Preferences {}) == searches_again()
+    assert toast_text(state) == "Saved screen tv-4k."
+    assert state.preferences == Option.Some(tv_4k())
+}
+
+test "esc closes the panel and saves nothing" {
+    let state = searched_with(tv_4k())
+    press(mut state, "S")
+    hit(mut state, .Left)
+    hit(mut state, .Down)
+    right(mut state, 2)
+    assert hit(mut state, .Esc) == []
+    assert state.ranking.is_none()
+    assert state.preferences == Option.Some(tv_4k())
+    // The list has the keys again.
+    assert cursor_name(state) == "Night of the Living Dead (1968)"
+    press(mut state, "S")
+    // The next open starts on what is saved.
+    assert picks(state) == Option.Some(tv_4k())
+    // S closes it too.
+    assert press(mut state, "S") == []
+    assert state.ranking.is_none()
+}
+
+test "enter with nothing changed closes without a save" {
+    let state = searched_with(laptop())
+    press(mut state, "S")
+    hit(mut state, .Right)
+    hit(mut state, .Left)
+    assert hit(mut state, .Enter) == []
+    assert state.ranking.is_none()
+}
+
+test "each row starts on its override and auto clears it" {
+    let state = searched_with(laptop())
+    press(mut state, "S")
+    assert state.ranking.is_some()
+    if state.ranking is .Some(ranking) { assert picked_values(ranking) == ["laptop", "8 GB", "h264"] }
+    press(mut state, "hhhhh")
+    let cleared = core.Preferences { screen: .None, ..laptop() }
+    let saving = hit(mut state, .Enter)
+    assert saving == saves(laptop(), cleared)
+    let effects = save(mut state, saving, laptop())
+    assert state.preferences == Option.Some(cleared)
+    assert effects == searches_again()
+    assert toast_text(state) == "Saved screen auto."
+}
+
+test "a saved cap the panel does not offer is still a choice" {
+    let five = core.Preferences { max_size: .Some(5000000000) }
+    let state = searched_with(five)
+    press(mut state, "Sj")
+    assert state.ranking.is_some()
+    if state.ranking is .Some(ranking) {
+        assert [ranking.row.value(c) for c in ranking.choices(ranking.row)] == ["none", "2 GiB", "5 GB", "8 GiB", "20 GiB"]
+        assert ranking.picked(ranking.row) == 2
+    }
+    press(mut state, "l")
+    assert hit(mut state, .Enter) == saves(five, core.Preferences { max_size: .Some(8 * GIB) })
+}
+
+test "the keys stop at the ends of rows and choices" {
+    let state = searched((100, 30))
+    press(mut state, "S")
+    press(mut state, "kkhh")
+    assert state.ranking == Option.Some(Ranking.new(core.Preferences {}))
+    press(mut state, "jjjjllllll")
+    assert state.ranking == Option.Some(Ranking { row: .Playback, picks: core.Preferences { playback: .Some(.H264) }, saved: core.Preferences {} })
+}
+
+test "shift s before any search opens on the overrides read at start" {
+    let state = with_downloads((100, 30))
+    state.update(.Preferences(laptop()))
+    press(mut state, "S")
+    assert picks(state) == Option.Some(laptop())
+    press(mut state, "l")
+    let saving = hit(mut state, .Enter)
+    assert saving == saves(laptop(), core.Preferences { screen: .Some(.Tv), ..laptop() })
+    // No search to run again.
+    assert save(mut state, saving, laptop()) == []
+}
+
+test "the overrides read at start never replace newer ones" {
+    let state = with_downloads((100, 30))
+    state.update(.Saved { edit: Edit { from: core.Preferences {}, to: laptop() }, result: .Ok(laptop()) })
+    state.update(.Preferences(core.Preferences {}))
+    press(mut state, "S")
+    assert picks(state) == Option.Some(laptop())
+}
+
+test "a save while a search runs starts it again" {
+    let state = with_downloads((100, 30))
+    press(mut state, "/night of the living dead")
+    hit(mut state, .Enter)
+    press(mut state, "S")
+    right(mut state, 4)
+    let saving = hit(mut state, .Enter)
+    // The running search had none.
+    assert save(mut state, saving, core.Preferences {}) == searches_again()
+}
+
+test "a failed save says why and searches nothing" {
+    let state = searched((100, 30))
+    let error = core.Error.new(.StorageError, "cannot write /Users/ada/.config/torrential/config.yaml")
+    assert state.update(.Saved { edit: Edit { from: core.Preferences {}, to: tv_4k() }, result: .Err(error) }) == []
+    assert toast_text(state) == "Save failed: cannot write /Users/ada/.config/torrential/config.yaml"
+    assert state.preferences == Option.Some(core.Preferences {})
+}
+
+fn saved_toast(size: (u16, u16), to: core.Preferences) -> str {
+    let state = app(size)
+    state.update(.Saved { edit: Edit { from: core.Preferences {}, to: to.clone() }, result: .Ok(to.clone()) })
+    toast_text(state)
+}
+
+test "the saved toast names the changes that fit beside the first hint" {
+    let every = core.Preferences { screen: .Some(.Tv4k), max_size: .Some(20000000000), playback: .Some(.H264) }
+    assert saved_toast((100, 30), every) == "Saved screen tv-4k, max size 20 GB, playback h264."
+    assert saved_toast((80, 24), every) == "Saved screen tv-4k, max size 20 GB and 1 more."
+    assert saved_toast((70, 20), every) == "Saved screen tv-4k and 2 more."
+    assert saved_toast((60, 16), every) == "Saved 3 changes."
+    assert saved_toast((60, 16), tv_4k()) == "Saved screen tv-4k."
+}
+
+test "a search reports the machine and the overrides" {
+    let first = searched_with(laptop())
+    assert first.preferences == Option.Some(laptop())
+    assert first.machine == Option.Some(mac())
+    let state = with_downloads((100, 30))
+    state.update(.Machine(mac()))
+    press(mut state, "/night")
+    hit(mut state, .Enter)
+    let pending = result(night(), final_sources())
+    pending.query.profile.detected = .None
+    state.update(.SearchDone { search: 1, result: .Ok(pending) })
+    // A search before detection keeps the machine detected at start.
+    assert state.machine == Option.Some(mac())
+}
+
+test "a save changes only the rows it moved" {
+    let state = with_downloads((100, 30))
+    press(mut state, "S")
+    press(mut state, "jjl")
+    let saving = hit(mut state, .Enter)
+    // The panel opened before the overrides were read.
+    assert saving == saves(core.Preferences {}, core.Preferences { playback: .Some(.HevcHdr) })
+    // Laptop and 8 GB stay.
+    if saving[0] is .SavePreferences(made) {
+        assert made.apply(core.Preferences { playback: .None, ..laptop() }) == core.Preferences { playback: .Some(.HevcHdr), ..laptop() }
+    }
+}
+
+test "a save keeps a typed filter and runs the search again" {
+    let state = searched((100, 30))
+    press(mut state, "/")
+    press(mut state, " 1080p")
+    hit(mut state, .Down)
+    assert cursor_name(state) == "Night.of.the.Living.Dead.1968.1080p.BluRay.x264"
+    press(mut state, "Sllll")
+    let saving = hit(mut state, .Enter)
+    assert save(mut state, saving, core.Preferences {}) == searches_again()
+    assert state.query.text == "night of the living dead 1080p"
+}
+
+test "a reply to the search before the save is dropped" {
+    let state = searched((100, 30))
+    press(mut state, "Sllll")
+    let saving = hit(mut state, .Enter)
+    save(mut state, saving, core.Preferences {})
+    state.update(.SearchDone { search: 1, result: .Ok(result(night(), final_sources())) })
+    // The old search ranked with no overrides.
+    assert state.preferences == Option.Some(tv_4k())
+    state.update(.SearchDone { search: 2, result: .Ok(found_with(tv_4k())) })
+    assert state.preferences == Option.Some(tv_4k())
+}

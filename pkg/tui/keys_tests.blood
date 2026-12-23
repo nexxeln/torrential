@@ -1,0 +1,485 @@
+/// What each key does.
+namespace tui
+
+fn tree(state: State, short: str) -> Tree {
+    match state.files.lookup(result_id(short)) { .Some(.Ready(tree)) => tree, _ => Tree.new("no tree", []) }
+}
+
+fn loading(state: State, short: str) -> bool {
+    match state.files.lookup(result_id(short)) { .Some(.Loading { .. }) => true, _ => false }
+}
+
+/// The row of the screen that the cursor is on.
+fn screen_row(state: State) -> i32 {
+    let placed = tui.layout.blocks(state, tui.layout.list_height(state))
+    let .Some(item) = state.cursor else { return -1 }
+    match tui.layout.span(placed, item) { .Some(at) => at.0.to_i32() - state.scroll.to_i32(), .None => -1 }
+}
+
+/// The groups of downloads that show as one row each.
+fn folds_shown(state: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in tui.layout.blocks(state, tui.layout.list_height(state)) { if p.block is .Folded(word) { out.push(word.clone()) } }
+    out
+}
+
+fn result_names(state: State) -> Vec<str> {
+    match state.search { .Some(search) => [search.releases[i].name.clone() for i in state.results()], .None => [] }
+}
+
+fn change(short: str, result: core.ChangeResult) -> core.Change { core.Change { id: id(short).hex(), name: .None, result } }
+
+fn night_query() -> core.SearchQuery { core.SearchQuery { limit: 50, ..core.SearchQuery.new("night of the living dead") } }
+
+test "opens on the downloads when there are some" {
+    let state = with_downloads((100, 30))
+    assert state.focus == Focus.List
+    assert cursor_name(state) == "wikipedia-en-2026-09-text"
+    let empty = app((100, 30))
+    empty.update(Msg.Watch(core.Event.Snapshot { jobs: [] }))
+    assert empty.focus == Focus.Query
+    assert empty.cursor == .None
+}
+
+test "downloads list active then failed then paused then done" {
+    let state = with_downloads((100, 30))
+    let names = [j.name.clone() ?? "" for j in state.downloads]
+    assert names == [
+        "wikipedia-en-2026-09-text", "openwebtext-2019", "stackexchange", "big_buck_bunny_1080p_h264.mov", "archlinux-2026.09.01-x86_64.iso",
+    ]
+}
+
+test "paused and done downloads fold while the cursor is in the results" {
+    let state = searched((100, 30))
+    assert cursor_name(state) == "Night of the Living Dead (1968)"
+    assert folds_shown(state) == ["paused", "done"]
+    assert state.download_rows().len() == 2
+    press(mut state, "k")
+    assert cursor_name(state) == "archlinux-2026.09.01-x86_64.iso"
+    assert folds_shown(state) == []
+    assert state.download_rows().len() == 5
+    press(mut state, "jj")
+    assert cursor_name(state) == "Night of the Living Dead (1968) [DVD]"
+}
+
+test "moving keys reach every item" {
+    let state = searched((100, 30))
+    press(mut state, "g")
+    assert cursor_name(state) == "wikipedia-en-2026-09-text"
+    press(mut state, "G")
+    assert cursor_name(state) == "Night of the Living Dead 1968 720p WEB"
+    press(mut state, "r")
+    hit(mut state, .PageDown)
+    assert cursor_name(state) == "Night of the Living Dead 1968 720p WEB"
+    hit(mut state, .PageUp)
+    assert cursor_name(state) == "wikipedia-en-2026-09-text"
+    press(mut state, "d")
+    assert cursor_name(state) == "wikipedia-en-2026-09-text"
+    press(mut state, "r")
+    assert cursor_name(state) == "Night of the Living Dead (1968)"
+    hit(mut state, .Tab)
+    assert state.focus == Focus.Query
+    hit(mut state, .Tab)
+    assert state.focus == Focus.List
+    assert cursor_name(state) == "Night of the Living Dead (1968)"
+    hit(mut state, .BackTab)
+    assert cursor_name(state) == "wikipedia-en-2026-09-text"
+    hit(mut state, .BackTab)
+    assert state.focus == Focus.Query
+}
+
+test "h collapses the selected item and l expands it" {
+    let state = with_downloads((100, 30))
+    assert !state.collapsed
+    press(mut state, "h")
+    assert state.collapsed
+    press(mut state, "l")
+    assert !state.collapsed
+    press(mut state, "hj")
+    assert !state.collapsed
+}
+
+test "enter opens the file tree where space and a pick files" {
+    let state = searched((100, 30))
+    press(mut state, "j")
+    assert hit(mut state, .Enter) == [Effect.Files(.Result(result_id("b7f20d")))]
+    assert state.focus == .Files
+    assert loading(state, "b7f20d")
+    files(mut state, .Result(result_id("b7f20d")), dvd_files())
+    assert tree(state, "b7f20d").picked_count() == 11
+    assert tree(state, "b7f20d").risky_left_out() == 1
+    press(mut state, "jj ")
+    assert tree(state, "b7f20d").picked_count() == 10
+    press(mut state, "a")
+    assert tree(state, "b7f20d").picked_count() == 0
+    assert hit(mut state, .Enter) == []
+    assert toast_text(state) == "Nothing picked. Press space to pick a file."
+    press(mut state, "j ")
+    assert hit(mut state, .Enter) == [Effect.Get { release: result_id("b7f20d"), files: .Some(["Night.gif"]) }]
+    assert state.focus == .List
+    assert cursor_name(state) == "Night of the Living Dead (1968) [DVD]"
+}
+
+test "h and l fold folders in the tree" {
+    let state = searched((100, 30))
+    press(mut state, "j")
+    hit(mut state, .Enter)
+    files(mut state, .Result(result_id("b7f20d")), dvd_files())
+    assert tree(state, "b7f20d").visible().len() == 14
+    press(mut state, "h")
+    assert tree(state, "b7f20d").visible().len() == 1
+    hit(mut state, .Right)
+    assert tree(state, "b7f20d").visible().len() == 14
+}
+
+test "shift d without a file list fetches one and downloads the safe files" {
+    let state = searched((100, 30))
+    press(mut state, "j")
+    assert press(mut state, "D") == [Effect.Files(.Result(result_id("b7f20d")))]
+    assert state.focus == .List
+    let effects = files(mut state, .Result(result_id("b7f20d")), dvd_files())
+    let safe = [f.path.clone() for f in dvd_files().files if f.path != "extras/setup.exe"]
+    assert safe.len() == 11
+    assert effects == [Effect.Get { release: result_id("b7f20d"), files: .Some(safe) }]
+}
+
+test "a started download shows at once and keeps the cursor on the result" {
+    let state = searched((100, 30))
+    let job = core.Job { id: id("4c1e9a"), name: .Some("night_of_the_living_dead"), ..jobs()[0].clone() }
+    state.update(.Started { release: result_id("4c1e9a"), result: .Ok(started_reply(job)) })
+    assert state.downloads.len() == 6
+    assert cursor_name(state) == "Night of the Living Dead (1968)"
+    assert toast_text(state) == "Started Night of the Living Dead (1968)"
+    assert press(mut state, "D") == [Effect.Files(.Result(result_id("4c1e9a")))]
+}
+
+test "an existing download accepts another file selection including every file" {
+    let state = searched((100, 30))
+    let release = result_id("b7f20d")
+    state.downloads.push(core.Job { id: id("b7f20d"), ..jobs()[3].clone() })
+    press(mut state, "j")
+    hit(mut state, .Enter)
+    let reply = dvd_files()
+    reply.files.truncate(2)
+    let paths = [f.path.clone() for f in reply.files]
+    files(mut state, .Result(release), reply)
+    press(mut state, "j ")
+    assert hit(mut state, .Enter) == [Effect.Get { release, files: .Some([paths[1].clone()]) }]
+    hit(mut state, .Enter)
+    press(mut state, " ")
+    // Picking every file must expand the existing download's selection.
+    assert hit(mut state, .Enter) == [Effect.Get { release, files: .Some(paths) }]
+}
+
+test "the esc ladder closes help then leaves the tree then returns to the query" {
+    let state = searched((100, 30))
+    press(mut state, "j")
+    hit(mut state, .Enter)
+    state.update(Msg.Files { item: Item.Result(result_id("b7f20d")), result: .Ok(dvd_files()) })
+    press(mut state, "?")
+    assert state.help == true
+    assert state.focus == Focus.Files
+    hit(mut state, .Esc)
+    assert state.help == false
+    assert state.focus == Focus.Files
+    hit(mut state, .Esc)
+    assert state.focus == Focus.List
+    hit(mut state, .Esc)
+    assert state.focus == Focus.Query
+    hit(mut state, .Esc)
+    assert state.focus == Focus.List
+    assert cursor_name(state) == "Night of the Living Dead (1968) [DVD]"
+}
+
+test "esc in an empty query clears it" {
+    let state = app((100, 30))
+    state.update(Msg.Watch(core.Event.Snapshot { jobs: [] }))
+    press(mut state, "arch")
+    hit(mut state, .Esc)
+    assert state.query.text == ""
+    assert state.focus == Focus.Query
+}
+
+test "typing filters loaded results and enter searches" {
+    let state = searched((100, 30))
+    press(mut state, "/")
+    press(mut state, " colorized")
+    assert state.query.text == "night of the living dead colorized"
+    assert result_names(state) == ["Night of the Living Dead (1968) colorized"]
+    ctrl(mut state, 'w')
+    assert state.query.text == "night of the living dead "
+    assert state.results().len() == 8
+    ctrl(mut state, 'u')
+    assert state.query.text == ""
+    press(mut state, "q?/")
+    assert state.query.text == "q?/"
+    assert !state.quit && !state.help
+    let effects = hit(mut state, .Enter)
+    assert effects == [Effect.Search { search: 2, query: core.SearchQuery { limit: 50, ..core.SearchQuery.new("q?/") } }]
+}
+
+test "streaming results follow the top until the user moves" {
+    let state = with_downloads((80, 18))
+    press(mut state, "/")
+    press(mut state, "night of the living dead")
+    assert hit(mut state, .Enter) == [Effect.Search { search: 1, query: night_query() }]
+    state.update(.SearchUpdate { search: 1, result: partial(), pending: pending_sources() })
+    assert cursor_name(state) == "Night of the Living Dead (1968)"
+    press(mut state, "j")
+    assert cursor_name(state) == "Night of the Living Dead (1968) [DVD]"
+    let row = screen_row(state)
+    state.update(.SearchUpdate { search: 1, result: result(night_led_by_last(2), final_sources()), pending: ["nyaa"] })
+    assert cursor_name(state) == "Night of the Living Dead (1968) [DVD]"
+    // The selected row stays on the same screen line.
+    assert screen_row(state) == row
+    // A replaced search's answer is ignored.
+    state.update(.SearchDone { search: 0, result: .Ok(result([], [])) })
+    assert state.results().len() == 8
+}
+
+test "space pauses and the row waits for the engine" {
+    let state = with_downloads((100, 30))
+    let wikipedia = id("6f2c81")
+    assert press(mut state, " ") == [Effect.Job { id: wikipedia, action: .Pause }]
+    assert state.pending.lookup(wikipedia) == Option.Some(core.JobAction.Pause)
+    // A second press waits for the first answer.
+    assert press(mut state, " ") == []
+    state.update(.Changed { id: wikipedia, action: .Pause, result: .Ok([change("6f2c81", .Paused)]) })
+    assert state.pending.is_empty()
+    assert toast_text(state) == "Paused wikipedia-en-2026-09-text"
+    press(mut state, "v")
+    state.update(.Changed { id: wikipedia, action: .Verify, result: .Err(core.Error.new(.NotFound, "no download matches 6f2c81")) })
+    assert toast_text(state) == "Verify failed: no download matches 6f2c81"
+}
+
+test "shift p plays a result or a download and says in what" {
+    let state = searched((100, 30))
+    press(mut state, "j")
+    assert press(mut state, "P") == [Effect.Play(Item.Result(result_id("b7f20d")))]
+    assert toast_text(state) == "Starting the player…"
+    state.update(Msg.Played(.Ok("IINA")))
+    assert toast_text(state) == "Playing in IINA"
+
+    let state = with_downloads((100, 30))
+    assert press(mut state, "P") == [Effect.Play(Item.Download(id("6f2c81")))]
+    let none = core.Error.new(.NoSelection, "wikipedia-en-2026-09-text has no video file")
+    state.update(Msg.Played(.Err(none)))
+    assert toast_text(state) == "Playback failed: wikipedia-en-2026-09-text has no video file"
+    assert press(mut state, "p") == [Effect.Job { id: id("6f2c81"), action: core.JobAction.Pause }]
+}
+
+test "remove asks first and keeps files" {
+    let state = with_downloads((100, 30))
+    press(mut state, "jj")
+    let stackexchange = id("91fd3b")
+    assert press(mut state, "x") == []
+    assert state.confirm == .Some(stackexchange)
+    hit(mut state, .Esc)
+    assert state.confirm == .None
+    press(mut state, "x")
+    let effects = hit(mut state, .Enter)
+    assert effects == [Effect.Job { id: stackexchange, action: core.JobAction.Remove }]
+    state.update(Msg.Changed { id: stackexchange, action: core.JobAction.Remove, result: .Ok([]) })
+    assert toast_text(state) == "Removed from the list. Files are kept in ~/Downloads/torrential."
+    assert state.downloads.len() == 4
+    assert cursor_name(state) == "big_buck_bunny_1080p_h264.mov"
+}
+
+test "remove says what the engine did with the files" {
+    let state = with_downloads((100, 30))
+    let removed: core.Change = change("91fd3b", .Removed)
+    removed.deleted = ["/plays/91fd3b"]
+    state.update(.Changed { id: id("91fd3b"), action: .Remove, result: .Ok([removed]) })
+    assert toast_text(state) == "Removed from the list, and its files were deleted."
+    let left = change("6f2c81", .Removed)
+    left.kept = [core.Kept { path: "/plays/6f2c81", reason: "it holds files torrential did not write" }]
+    state.update(.Changed { id: id("6f2c81"), action: .Remove, result: .Ok([left]) })
+    assert toast_text(state) == "Removed from the list. /plays/6f2c81 stays: it holds files torrential did not write"
+}
+
+test "selecting a download asks for its files once a second while it runs" {
+    let state = app((100, 30))
+    let effects = state.update(Msg.Watch(core.Event.Snapshot { jobs: jobs() }))
+    assert effects == [Effect.Files(Item.Download(id("6f2c81"))), Effect.FreeSpace]
+    let progress = Msg.Watch(core.Event.Job { job: jobs()[0].clone() })
+    assert state.update(progress) == [Effect.FreeSpace]
+    later(mut state, 1100)
+    let progress = Msg.Watch(core.Event.Job { job: jobs()[0].clone() })
+    assert state.update(progress) == [Effect.Files(Item.Download(id("6f2c81")))]
+}
+
+test "ctrl c and q quit but q types in the query" {
+    let state = with_downloads((100, 30))
+    press(mut state, "q")
+    assert state.quit
+    let state = app((100, 30))
+    press(mut state, "q")
+    assert !state.quit
+    ctrl(mut state, 'c')
+    assert state.quit
+}
+
+test "the ellipsis moves on its own beat whatever else arrives" {
+    let state = searched((100, 30))
+    let start = state.started
+    later(mut state, 240)
+    assert state.spinner() == "   "
+    assert state.next_frame() == start + 250 * MS
+    later(mut state, 20)
+    state.update(.Watch(.Job { job: jobs()[0].clone() }))
+    assert state.spinner() == ".  "
+    assert state.next_frame() == start + 500 * MS
+    later(mut state, 500)
+    assert state.spinner() == "..."
+}
+
+test "toasts go away on a tick after their time" {
+    let state = with_downloads((100, 30))
+    press(mut state, "s")
+    assert toast_text(state) == "Sorted by seeds"
+    later(mut state, 4900)
+    state.update(Msg.Tick)
+    assert state.toast.is_some()
+    later(mut state, 200)
+    state.update(Msg.Tick)
+    assert state.toast.is_none()
+}
+
+test "a result with a torrent link fetches its files after the cursor rests" {
+    let state = searched((100, 30))
+    let catalog = night()
+    catalog[1].torrent_url = .Some("https://archive.org/download/dvd/dvd_archive.torrent")
+    state.update(.SearchDone { search: 1, result: .Ok(result(catalog, final_sources())) })
+    press(mut state, "j")
+    later(mut state, 200)
+    assert state.update(.Tick) == []
+    press(mut state, "jk")
+    later(mut state, 200)
+    // Moving on and back restarts the wait.
+    assert state.update(.Tick) == []
+    later(mut state, 150)
+    assert state.update(.Tick) == [Effect.Files(.Result(result_id("b7f20d")))]
+    press(mut state, "k")
+    later(mut state, 400)
+    // A magnet-only result waits for enter.
+    assert state.update(.Tick) == []
+}
+
+test "opening the top result stops the cursor following new top results" {
+    let state = with_downloads((100, 30))
+    press(mut state, "/")
+    press(mut state, "night of the living dead")
+    hit(mut state, .Enter)
+    state.update(.SearchUpdate { search: 1, result: partial(), pending: pending_sources() })
+    hit(mut state, .Enter)
+    assert state.focus == .Files
+    state.update(.SearchUpdate { search: 1, result: result(night_led_by_last(1), final_sources()), pending: ["nyaa"] })
+    assert state.focus == .Files
+    assert cursor_name(state) == "Night of the Living Dead (1968)"
+}
+
+test "enter in a failed file list asks again instead of downloading" {
+    let state = searched((100, 30))
+    hit(mut state, .Enter)
+    let timeout = core.Error.new(.MetadataTimeout, "no peer sent the file list for 4c1e9a in time")
+    state.update(Msg.Files { item: Item.Result(result_id("4c1e9a")), result: .Err(timeout) })
+    let effects = hit(mut state, .Enter)
+    assert effects == [Effect.Files(Item.Result(result_id("4c1e9a")))]
+    assert state.focus == Focus.Files
+    assert hit(mut state, .Enter) == []
+}
+
+test "a requested download starts even after the cursor moves on" {
+    let state = searched((100, 30))
+    press(mut state, "jD")
+    press(mut state, "j")
+    let effects = files(mut state, .Result(result_id("b7f20d")), dvd_files())
+    assert effects.len() == 1
+    assert effects[0] is .Get { .. }
+    if effects[0] is .Get { release, .. } { assert release == result_id("b7f20d") }
+}
+
+test "esc that closes help keeps the query" {
+    let state = with_downloads((100, 30))
+    press(mut state, "?/night")
+    hit(mut state, .Esc)
+    assert state.help == false
+    assert state.query.text == "night"
+}
+
+test "a second file list keeps the picks" {
+    let state = searched((100, 30))
+    press(mut state, "j")
+    hit(mut state, .Enter)
+    files(mut state, .Result(result_id("b7f20d")), dvd_files())
+    press(mut state, "a")
+    files(mut state, .Result(result_id("b7f20d")), dvd_files())
+    assert tree(state, "b7f20d").picked_count() == 0
+}
+
+test "a started toast names the download after the results change" {
+    let state = searched((100, 30))
+    let job = core.Job { id: id("4c1e9a"), name: .Some("night_of_the_living_dead"), ..jobs()[0].clone() }
+    press(mut state, "/x")
+    hit(mut state, .Enter)
+    state.update(.Started { release: result_id("4c1e9a"), result: .Ok(started_reply(job)) })
+    assert toast_text(state) == "Started night_of_the_living_dead"
+}
+
+test "inside a download files space still pauses and h steps back" {
+    let state = with_downloads((100, 30))
+    files(mut state, .Download(id("6f2c81")), wikipedia_files())
+    hit(mut state, .Enter)
+    assert state.focus == .Files
+    press(mut state, "j")
+    assert state.download_files.get_view(id("6f2c81")) is .Some(_)
+    if state.download_files.get_view(id("6f2c81")) is .Some(f) { assert f.cursor == 1 }
+    assert press(mut state, " ") == [Effect.Job { id: id("6f2c81"), action: .Pause }]
+    press(mut state, "h")
+    assert state.focus == .List
+    assert cursor_name(state) == "wikipedia-en-2026-09-text"
+}
+
+test "f1 opens help while typing where question mark types" {
+    let state = with_downloads((100, 30))
+    press(mut state, "/night?")
+    assert state.query.text == "night?"
+    assert state.help == false
+    hit(mut state, .F(1))
+    assert state.query.text == "night?"
+    assert state.help == true
+    assert state.focus == Focus.Query
+    hit(mut state, .F(1))
+    assert !state.help
+}
+
+test "u installs a newer version and quits to restart once it is in place" {
+    let state = with_downloads((100, 30))
+    // U does nothing until a newer version is known.
+    assert press(mut state, "U") == []
+    state.update(.NewerVersion("0.1.1"))
+    assert press(mut state, "U") == [Effect.Upgrade]
+    assert state.upgrade == Option.Some(Upgrade.Installing("0.1.1"))
+    assert state.spinning()
+    state.update(.Upgraded(.Ok(.Some("0.1.1"))))
+    assert state.upgrade == Option.Some(Upgrade.Installed)
+    assert state.quit
+}
+
+test "a failed update says why and u can try again" {
+    let state = with_downloads((100, 30))
+    state.update(.NewerVersion("0.1.1"))
+    press(mut state, "U")
+    state.update(.Upgraded(.Err(core.Error.new(.NetworkUnavailable, "cannot reach github.com"))))
+    assert state.upgrade == Option.Some(Upgrade.Available("0.1.1"))
+    assert toast_text(state) == "Update failed: cannot reach github.com"
+    assert !state.quit
+    assert press(mut state, "U") == [Effect.Upgrade]
+}
+
+test "typing u in the search box types it" {
+    let state = app((100, 30))
+    state.update(.NewerVersion("0.1.1"))
+    assert press(mut state, "U") == []
+    assert state.query.text == "U"
+}
