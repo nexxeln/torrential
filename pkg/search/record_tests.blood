@@ -1,0 +1,33 @@
+/// Recording a source's answers.
+namespace search
+
+fn Site.recorded_from(s: Site, config: SearchConfig, source: str, query: str) -> Result<(str, Vec<(str, Vec<u8>)>), core.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let out: Result<(str, Vec<(str, Vec<u8>)>), core.Error> = .Ok(("", []))
+    s.stopped.store(false, .SeqCst)
+    provide { Web.Live(tls.TrustStore.new(), fetch.Proxies.none()) } {
+        scope {
+            let serving = fork { s.serve() }
+            out = try { record(config, source, query)? }
+            s.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+    out
+}
+
+test "a source's answers are recorded with the addresses they came from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = Site.open([at_path("/apibay/", file("apibay/q.php-ubuntu.json")?)])?
+        defer site.close()
+        let config = site.config(["apibay"])
+        let recorded = site.recorded_from(config, "apibay", "ubuntu")?
+        assert recorded.0.ends_with(" rows") && recorded.0 != "0 rows"
+        assert [std.text.from_utf8_lossy(b.1) for b in recorded.1] == [fixture_text("apibay/q.php-ubuntu.json")?]
+        assert recorded.1[0].0 == "${site.base()}${site.asked()[0]}"
+        assert site.recorded_from(config, "nowhere", "ubuntu") is .Err(e) && e.message == "unknown source \"nowhere\""
+        let down = Site.open([at_path("/", status(404))])?
+        defer down.close()
+        assert down.recorded_from(down.config(["apibay"]), "apibay", "ubuntu")? == ("Http(404)", [])
+    }
+}
