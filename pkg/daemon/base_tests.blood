@@ -66,6 +66,9 @@ test "a leading tilde means the home folder" {
     let env = Env.of([("HOME", "/Users/ada")])
     assert env.expand_home("~") == "/Users/ada"
     assert env.expand_home("~/Movies/films") == "/Users/ada/Movies/films"
+    for home in ["~/", "~//", "~/.", "~/./"] { assert env.expand_home(home) == "/Users/ada" }
+    for x in ["~//x", "~/./x", "~/x/", "~/x/./"] { assert env.expand_home(x) == "/Users/ada/x" }
+    assert env.expand_home("~/a//b/../c") == "/Users/ada/a//b/../c"
     assert env.expand_home("~ada/Movies") == "~ada/Movies"
     assert env.expand_home("/srv/~/films") == "/srv/~/films"
     assert Env.of([]).expand_home("~/Movies") == "~/Movies"

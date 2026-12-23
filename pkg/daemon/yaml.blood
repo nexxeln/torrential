@@ -1,0 +1,260 @@
+/// config.yaml as a tree whose every value knows its line, and what the settings read from it. The messages
+/// are the ones version 0.8.1 gave.
+namespace daemon.yaml
+
+/// What is wrong, and the line it is on when that is known.
+@derive(Eq, Show)
+pub struct Problem { pub line: Option<u64>, pub message: str }
+
+pub struct Node { pub line: u64, pub value: Value }
+
+pub enum Value {
+    /// `plain` is text without quotes, which is null when it is empty, `~` or `null`.
+    Scalar { text: str, plain: bool },
+    List(Vec<Node>),
+    Map(Vec<Entry>),
+}
+
+pub struct Entry { pub key: Node, pub value: Node }
+
+fn wrong(line: u64, message: str) -> Problem { Problem { line: .Some(line), message: message.clone() } }
+
+/// Reads one document. None when it holds nothing.
+pub fn read(text: str) -> Option<Node> fails { Problem } {
+    let options = yaml.Options { validate_aliases: true, max_depth: 64, max_nodes: 100_000, max_alias_expansions: 1000 }
+    let parsed: Result<yaml.Doc, yaml.Error> = try yaml.parse_all_with(text, options)
+    let doc = match move parsed { .Ok(doc) => move doc, .Err(e) => fail syntax(e) }
+    if doc.doc_count() == 0 { return .None }
+    if doc.doc_count() > 1 { fail Problem { line: .None, message: "only single YAML document expected but multiple found" } }
+    let root = match doc.doc_root(0) { .Some(root) => root, .None => return .None }
+    let place = Place { text: text.clone(), at: 0, line: 1 }
+    let budget = Budget { nodes: 10_000, open: [] }
+    .Some(build(doc, root, mut place, mut budget)?)
+}
+
+/// How many more values may be read, which bounds what aliases can grow to, and the aliases being followed.
+struct Budget { nodes: u64, open: Vec<u32> }
+
+fn syntax(e: yaml.Error) -> Problem {
+    let message = match e.kind {
+        .UndefinedAlias => "reference to unknown value",
+        .MultipleDocuments => "only single YAML document expected but multiple found",
+        _ => e.msg,
+    }
+    wrong(e.line, message)
+}
+
+/// Where in the text the next value starts. The document keeps no positions, so they are found by following
+/// the text along with it.
+struct Place { text: str, at: u64, line: u64 }
+
+fn Place.byte(p: Place) -> u8 { if p.at < p.text.len() { std.text.byte(p.text, p.at) } else { 0 } }
+
+fn Place.step(mut p: Place) {
+    if p.byte() == '\n' { p.line += 1 }
+    if p.at < p.text.len() { p.at += 1 }
+}
+
+fn Place.is_line_start(p: Place) -> bool { p.at == 0 || std.text.byte(p.text, p.at - 1) == '\n' }
+
+fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+fn Place.to_line_end(mut p: Place) { while p.at < p.text.len() && p.byte() != '\n' { p.step() } }
+
+fn Place.to_blank(mut p: Place) { while p.at < p.text.len() && !is_blank(p.byte()) && p.byte() != ',' { p.step() } }
+
+/// Passes what stands between values: space, comments, commas, anchors, tags and document marks.
+fn Place.next(mut p: Place) {
+    while p.at < p.text.len() {
+        let b = p.byte()
+        if is_blank(b) || b == ',' { p.step() }
+        else if b == '#' { p.to_line_end() }
+        else if b == '&' || b == '!' { p.to_blank() }
+        else if b == '%' && p.is_line_start() { p.to_line_end() }
+        else if p.is_line_start() && p.text[p.at..].starts_with("---") { p.step(); p.step(); p.step() }
+        else { return }
+    }
+}
+
+fn Place.pass(mut p: Place, b: u8) { p.next(); if p.byte() == b { p.step() } }
+
+/// Passes the text of a scalar, whose letters are in the document in the same order.
+fn Place.pass_letters(mut p: Place, text: str) {
+    let bytes: [u8] = text
+    for b in bytes {
+        if is_blank(b) { continue }
+        while p.at < p.text.len() && is_blank(p.byte()) { p.step() }
+        p.step()
+    }
+}
+
+fn Place.pass_quoted(mut p: Place, quote: u8) {
+    p.step()
+    while p.at < p.text.len() {
+        let b = p.byte()
+        p.step()
+        if b == '\\' && quote == '"' { p.step() }
+        else if b == quote { if quote == '\'' && p.byte() == quote { p.step() } else { return } }
+    }
+}
+
+fn build(doc: yaml.Doc, id: yaml.NodeId, mut p: Place, mut budget: Budget) -> Node fails { Problem } {
+    match doc.kind(id) {
+        .Alias => {
+            p.next()
+            let line = p.line
+            p.to_blank()
+            let target = match doc.resolve(id) { .Some(t) => t, .None => fail wrong(line, "reference to unknown value") }
+            if budget.open.contains(target.idx) || target.idx < id.idx && doc.subtree_end(target) > id.idx { fail wrong(line, "Recursive reference not allowed here") }
+            let elsewhere = Place { text: "", at: 0, line }
+            budget.open.push(target.idx)
+            let node = build_at(doc, target, mut elsewhere, mut budget)?
+            let _ = try budget.open.pop()
+            Node { line, value: node.value }
+        }
+        _ => build_at(doc, id, mut p, mut budget)?,
+    }
+}
+
+fn build_at(doc: yaml.Doc, id: yaml.NodeId, mut p: Place, mut budget: Budget) -> Node fails { Problem } {
+    if budget.nodes == 0 { fail wrong(p.line, "YAML document too large or too complex") }
+    budget.nodes -= 1
+    match doc.kind(id) {
+        .Map => {
+            if doc.is_flow(id) { p.pass('{') } else { p.next() }
+            let line = p.line
+            let entries: Vec<Entry> = []
+            let merged: Vec<Entry> = []
+            let i: u64 = 0
+            let cur = doc.first_child(id)
+            while cur is .Some(k) {
+                p.next()
+                if p.byte() == '?' && p.at + 1 < p.text.len() && is_blank(std.text.byte(p.text, p.at + 1)) { p.step() }
+                let key = build(doc, k, mut p, mut budget)?
+                let v = match doc.next_child(id, k) { .Some(v) => v, .None => break }
+                p.next()
+                if p.byte() == ':' { p.step() }
+                let value = build(doc, v, mut p, mut budget)?
+                if is_merge(key) { merge(mut merged, move value)? } else { entries.push(Entry { key: move key, value: move value }) }
+                cur = doc.next_child(id, v)
+                i += 1
+            }
+            if doc.is_flow(id) { p.pass('}') }
+            for m in move merged {
+                let name = m.key.text() ?? ""
+                if !(for e in entries { if (e.key.text() ?? "") == name { break true } } else { false }) { entries.push(move m) }
+            }
+            Node { line, value: .Map(move entries) }
+        }
+        .Seq => {
+            p.next()
+            let line = p.line
+            let flow = doc.is_flow(id)
+            if flow { p.pass('[') }
+            let items: Vec<Node> = []
+            let cur = doc.first_child(id)
+            while cur is .Some(item) {
+                if !flow { p.pass('-') }
+                items.push(build(doc, item, mut p, mut budget)?)
+                cur = doc.next_child(id, item)
+            }
+            if flow { p.pass(']') }
+            Node { line, value: .List(move items) }
+        }
+        _ => {
+            let text = doc.as_str(id) ?? ""
+            let style = doc.scalar_style(id)
+            if style == yaml.ScalarStyle.Plain && text == "" { return Node { line: p.line, value: .Scalar { text: "", plain: true } } }
+            p.next()
+            let line = p.line
+            match style {
+                .Plain => p.pass_letters(text),
+                .Single => p.pass_quoted('\''),
+                .Double => p.pass_quoted('"'),
+                .Literal | .Folded => { p.to_line_end(); p.pass_letters(text) }
+            }
+            Node { line, value: .Scalar { text, plain: style == yaml.ScalarStyle.Plain } }
+        }
+    }
+}
+
+fn is_merge(key: Node) -> bool { match key.value { .Scalar { text, plain } => plain && text == "<<", _ => false } }
+
+fn merge(mut into: Vec<Entry>, move value: Node) fails { Problem } {
+    let Node { line, value } = move value
+    match move value {
+        .Map(entries) => for e in move entries { into.push(move e) },
+        .List(items) => for item in move items { merge(mut into, move item)? },
+        .Scalar { .. } => fail wrong(line, "YAML merge value must be mapping or sequence of mappings"),
+    }
+}
+
+pub fn Node.is_null(n: Node) -> bool {
+    match n.value {
+        .Scalar { text, plain } => plain && (text == "" || text == "~" || core.text.ascii_lower(text) == "null"),
+        _ => false,
+    }
+}
+
+/// The text of a scalar, whatever it would read as.
+fn Node.text(n: Node) -> Option<str> { match n.value { .Scalar { text, .. } => .Some(text.clone()), _ => .None } }
+
+/// The members of a mapping. Ask `is_null` first: null stands for a mapping with none.
+pub fn Node.entries(n: Node) -> [Entry] from { n } fails { Problem } {
+    match n.value { .Map(entries) => entries[..], _ => fail wrong(n.line, "expected mapping start") }
+}
+
+/// The items of a list. Ask `is_null` first: null stands for a list with none.
+pub fn Node.items(n: Node) -> [Node] from { n } fails { Problem } {
+    match n.value { .List(items) => items[..], _ => fail wrong(n.line, "expected sequence start") }
+}
+
+/// The name of member `i`, which must not have come before.
+pub fn member(entries: [Entry], i: u64) -> str fails { Problem } {
+    let key = entries[i].key
+    let name = match key.text() { .Some(name) => name, .None => fail wrong(key.line, "expected string scalar") }
+    for j in 0..i { if (entries[j].key.text() ?? "") == name { fail wrong(key.line, "duplicate mapping key: $name not allowed here") } }
+    name
+}
+
+pub fn unknown(entry: Entry, name: str, known: str) -> Problem { wrong(entry.key.line, "unknown field `$name`, expected one of $known") }
+
+pub fn missing(n: Node, name: str) -> Problem { wrong(n.line, "missing field `$name`") }
+
+pub fn Node.string(n: Node) -> str fails { Problem } {
+    if n.is_null() { fail wrong(n.line, "null is not allowed here") }
+    match n.value { .Scalar { text, .. } => text.clone(), _ => fail wrong(n.line, "expected string scalar") }
+}
+
+pub fn Node.optional(n: Node) -> Option<str> fails { Problem } { if n.is_null() { .None } else { .Some(n.string()?) } }
+
+/// The words YAML 1.1 reads as true or false.
+pub fn Node.boolean(n: Node) -> Option<bool> fails { Problem } {
+    if n.is_null() { return .None }
+    let word = core.text.ascii_lower(std.text.trim(match n.value { .Scalar { text, .. } => text, _ => fail wrong(n.line, "expected string scalar") }))
+    match word {
+        "true" | "yes" | "y" | "on" => .Some(true),
+        "false" | "no" | "n" | "off" => .Some(false),
+        _ => fail wrong(n.line, "invalid boolean"),
+    }
+}
+
+/// One of `words`, by its place among them.
+pub fn Node.choice(n: Node, words: [str]) -> Option<u64> fails { Problem } {
+    if n.is_null() { return .None }
+    let text = match n.value {
+        .Scalar { text, .. } => text.clone(),
+        .List(_) => fail wrong(n.line, "externally tagged enum expected scalar or mapping"),
+        .Map(entries) => {
+            if entries.len() == 0 { fail wrong(n.line, "expected string key for externally tagged enum") }
+            if entries.len() > 1 || !entries[0].value.is_null() { fail wrong(entries[0].value.line, "unexpected value for unit enum variant") }
+            entries[0].key.text() ?? ""
+        }
+    }
+    let all = ""
+    for i in 0..words.len() {
+        if words[i] == text { return .Some(i) }
+        all = if i == 0 { words[i].clone() } else { "$all, ${words[i]}" }
+    }
+    fail wrong(n.line, "unknown variant `$text`, expected one of $all")
+}
