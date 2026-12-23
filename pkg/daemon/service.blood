@@ -379,15 +379,14 @@ pub const RESTART: u8 = 75
 
 /// Starts the engine of the release an update installed, once this one has let go of its state folder and port. launchd and
 /// systemd do it themselves when the engine exits with `RESTART`. Task Scheduler does not, so on Windows the engine starts it,
-/// on the console it runs on.
-pub fn start_next(env: daemon.Env, paths: daemon.Paths) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// on the console it runs on. What it prints goes where this one's goes, for cmd holds the log and lets no one else write to it.
+pub fn start_next(env: daemon.Env) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if Manager.current() != Manager.TaskScheduler { return }
     let started: Result<(), core.Error> = try {
         let exe = env.installed()?
         let cmd = std.sys.command(exe)
         cmd.args = ["daemon", "run", "--service"]
-        let log = std.sys.Stream.File { path: paths.log(), append: true }
-        let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true }
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
         try { let _ = daemon.process.let_go(std.sys.spawn_io(cmd, options)?)? } catch { e => fail core.Error.internal("cannot start $exe: ${daemon.files.why(e)}") }
     }
     if started is .Err(e) { daemon.log.say("cannot start the next engine: ${e.message}") }

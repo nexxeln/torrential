@@ -416,7 +416,7 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
         if ended == .Restart && plan.service && std.os.target() is .Windows {
             // The next engine takes the state folder once this one has let go of it.
             std.os.close_quiet(std.os.from_raw(plan.lock))
-            daemon.service.start_next(plan.env, plan.paths)
+            daemon.service.start_next(plan.env)
         }
         std.sys.Process.exit(if ended == .Restart && plan.service { daemon.service.RESTART } else { 0 })
     }
