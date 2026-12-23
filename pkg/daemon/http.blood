@@ -1,0 +1,376 @@
+/// What the engine's HTTP server reads: a request's head, who sent it, and which bytes it asks for.
+namespace daemon.http
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Head, Post }
+
+pub fn Method.text(m: Method) -> str { match m { .Get => "GET", .Head => "HEAD", .Post => "POST" } }
+
+const JSON: str = "application/json"
+/// The most headers a request may have.
+const MOST_HEADERS: u64 = 64
+
+pub struct Request {
+    pub method: Method
+    /// Without the query.
+    pub path: str
+    query: str = ""
+    range: Option<str> = .None
+    /// The body of a POST, which the guard has checked is JSON.
+    pub body: Vec<u8> = []
+    from: Sender = Sender {}
+    /// The device token in the request's cookie.
+    pub cookie: Option<str> = .None
+    /// The token in an `Authorization: Bearer` header, which this user's torrential sends.
+    bearer: Option<str> = .None
+    /// The User-Agent, lowercased.
+    pub agent: Option<str> = .None
+    /// The last address in `X-Forwarded-For`, which a reverse proxy adds: the one that connected to it. Unspecified when the
+    /// header holds no address.
+    forwarded: Option<std.sys.IpAddr> = .None
+    keep_alive: bool = true
+    /// HTTP/1.1, which can take a chunked answer.
+    chunks: bool = true
+    length: u64 = 0
+}
+
+/// A query parameter, percent-decoded. An empty value counts as absent.
+pub fn Request.param(r: Request, name: str) -> Option<str> {
+    for pair in search.query_pairs(r.query) { if pair.0 == name { return if pair.1.is_empty() { .None } else { .Some(pair.1.clone()) } } }
+    .None
+}
+
+/// The `Host` header, lowercased.
+pub fn Request.host(r: Request) -> Option<str> { r.from.host.clone() }
+
+/// What the bytes a client has sent so far hold.
+enum Head {
+    /// A whole head, of so many bytes.
+    Whole(Request, u64),
+    /// A whole head that is refused with this status.
+    Refused(str),
+    /// The start of a head.
+    Partial,
+    /// No HTTP at all.
+    Bad,
+}
+
+/// The lines of a request's head, not read further yet.
+struct Lines { method: str, target: str, minor: u8, headers: Vec<Header>, length: u64 }
+
+struct Header { name: str, value: str }
+
+/// The value of the first header with `name`, which is lowercase, lowercased itself.
+fn Lines.header(l: Lines, name: str) -> Option<str> {
+    for h in l.headers { if core.text.ascii_lower(h.name) == name { return .Some(core.text.ascii_lower(core.text.trim(h.value))) } }
+    .None
+}
+
+/// How reading the lines went.
+enum Read { Whole(Lines), Partial, Bad }
+
+fn is_token(b: u8) -> bool {
+    std.text.is_ascii_alnum(b)
+        || match b { '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true, _ => false }
+}
+
+/// Where a line that ends at `at` goes on: past CRLF or LF. None when `bytes` end first, or an error for a CR alone.
+enum Ending { Next(u64), More, Bad }
+
+fn ending(bytes: [u8], at: u64) -> Ending {
+    if at >= bytes.len { return .More }
+    if bytes[at] == '\n' { return .Next(at + 1) }
+    if bytes[at] != '\r' { return .Bad }
+    if at + 1 >= bytes.len { return .More }
+    if bytes[at + 1] == '\n' { .Next(at + 2) } else { .Bad }
+}
+
+/// Reads the lines as the httparse crate does, which 0.8.1 reads them with, so the same requests are taken and refused.
+fn lines(bytes: [u8]) -> Read {
+    let at: u64 = 0
+    while at < bytes.len && (bytes[at] == '\r' || bytes[at] == '\n') {
+        match ending(bytes, at) { .Next(next) => at = next, .More => return .Partial, .Bad => return .Bad }
+    }
+    let start = at
+    while at < bytes.len && is_token(bytes[at]) { at += 1 }
+    if at >= bytes.len { return .Partial }
+    if bytes[at] != ' ' || at == start { return .Bad }
+    let method = std.text.from_utf8_lossy(bytes[start..at])
+    at += 1
+    let path = at
+    while at < bytes.len && bytes[at] > ' ' && bytes[at] != 0x7f { at += 1 }
+    if at >= bytes.len { return .Partial }
+    if bytes[at] != ' ' || at == path { return .Bad }
+    let read: Option<str> = try std.text.from_utf8_slice(bytes[path..at])
+    let target = match read { .Some(text) => text, .None => return .Bad }
+    at += 1
+    let http: [u8] = "HTTP/1."
+    for i in 0..7u64 {
+        if at + i >= bytes.len { return .Partial }
+        // With all eight bytes there, 0.8.1 sees no difference between a wrong start and a wrong end.
+        if bytes[at + i] != http[i] { return .Bad }
+    }
+    if at + 7 >= bytes.len { return .Partial }
+    let minor: u8 = match bytes[at + 7] { '0' => 0, '1' => 1, _ => return .Bad }
+    match ending(bytes, at + 8) { .Next(next) => at = next, .More => return .Partial, .Bad => return .Bad }
+    let headers: Vec<Header> = []
+    loop {
+        if at >= bytes.len { return .Partial }
+        if bytes[at] == '\r' || bytes[at] == '\n' {
+            return match ending(bytes, at) { .Next(next) => .Whole(Lines { method, target, minor, headers, length: next }), .More => .Partial, .Bad => .Bad }
+        }
+        let name = at
+        while at < bytes.len && is_token(bytes[at]) { at += 1 }
+        if at >= bytes.len { return .Partial }
+        if bytes[at] != ':' || at == name { return .Bad }
+        let named = std.text.from_utf8_lossy(bytes[name..at])
+        at += 1
+        while at < bytes.len && (bytes[at] == ' ' || bytes[at] == '\t') { at += 1 }
+        let value = at
+        while at < bytes.len && (bytes[at] >= ' ' && bytes[at] != 0x7f || bytes[at] == '\t') { at += 1 }
+        let end = at
+        match ending(bytes, at) { .Next(next) => at = next, .More => return .Partial, .Bad => return .Bad }
+        if headers.len() == MOST_HEADERS { return .Bad }
+        while end > value && (bytes[end - 1] == ' ' || bytes[end - 1] == '\t') { end -= 1 }
+        headers.push(Header { name: named, value: std.text.from_utf8_lossy(bytes[value..end]) })
+    }
+}
+
+/// The request `bytes` start with.
+fn head(bytes: [u8]) -> Head {
+    let l = match lines(bytes) { .Whole(l) => l, .Partial => return .Partial, .Bad => return .Bad }
+    let (path, query) = core.text.split_once(l.target, "?") ?? (l.target.clone(), "")
+    let from = Sender { host: l.header("host"), site: l.header("sec-fetch-site"), origin: l.header("origin") }
+    let method: Method = match l.method { "GET" => .Get, "HEAD" => .Head, "POST" => .Post, _ => return .Refused("405 Method Not Allowed") }
+    let kind = core.text.split(l.header("content-type") ?? "", ";")
+    if method == .Post && core.text.trim(kind[0]) != JSON { return .Refused("415 Unsupported Media Type") }
+    let length: u64 = match l.header("content-length") {
+        .Some(text) => core.text.parse_u64(text) ?? return .Refused("400 Bad Request"),
+        .None => 0,
+    }
+    if l.header("transfer-encoding").is_some() { return .Refused("411 Length Required") }
+    let connection = l.header("connection") ?? ""
+    .Whole(Request {
+        method, path, query, range: l.header("range"), from, cookie: cookie(l.header("cookie") ?? ""), bearer: bearer(l.header("authorization") ?? ""),
+        agent: l.header("user-agent"), forwarded: forwarded(l.header("x-forwarded-for")),
+        keep_alive: if l.minor == 1 { connection != "close" } else { connection == "keep-alive" }, chunks: l.minor == 1, length,
+    }, l.length)
+}
+
+fn cookie(header: str) -> Option<str> {
+    for one in core.text.split(header, ";") {
+        if core.text.after(core.text.trim(one), daemon.devices.COOKIE) is .Some(rest) { if core.text.after(rest, "=") is .Some(token) { return .Some(token) } }
+    }
+    .None
+}
+
+fn bearer(header: str) -> Option<str> { .Some(core.text.trim(core.text.after(header, "bearer ")?)) }
+
+fn forwarded(header: Option<str>) -> Option<std.sys.IpAddr> {
+    let list = core.text.split(header?, ",")
+    let read: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(core.text.trim(list[list.len() - 1]))
+    .Some(match read { .Some(ip) => canonical(ip), .None => .V4(std.sys.Ipv4Addr.UNSPECIFIED) })
+}
+
+/// An IPv4 address that IPv6 holds, as itself.
+fn canonical(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V4(_) => ip,
+        .V6(six) => {
+            let b = six.octets()
+            for i in 0..10u64 { if b[i] != 0 { return ip } }
+            if b[10] != 0xff || b[11] != 0xff { return ip }
+            .V4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]]))
+        }
+    }
+}
+
+fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip { .V4(four) => four.octets()[0] == 127, .V6(six) => six == std.sys.Ipv6Addr.LOCALHOST }
+}
+
+/// Where a connection comes from.
+@derive(Copy, Eq)
+pub enum Peer {
+    /// This machine, over loopback.
+    Loopback,
+    /// Another machine, or this one by its address on the home network. `local` is the address it connected to.
+    Network { local: std.sys.IpAddr, remote: std.sys.IpAddr },
+}
+
+/// The address the request came from.
+pub fn Peer.ip(p: Peer) -> std.sys.IpAddr { match p { .Loopback => .V4(std.sys.Ipv4Addr.LOCALHOST), .Network { remote, .. } => remote } }
+
+fn Peer.of(local: std.sys.IpAddr, remote: std.sys.IpAddr) -> Peer {
+    let from = canonical(remote)
+    if is_loopback(from) { .Loopback } else { .Network { local: canonical(local), remote: from } }
+}
+
+/// Where `request` comes from. A reverse proxy on this machine, such as Caddy in front of the public address, connects over
+/// loopback, so a request that names the public address or says whom it was forwarded for comes from the network, from that
+/// address.
+fn Peer.of_request(p: Peer, request: Request, addressing: daemon.devices.Addressing) -> Peer {
+    if p is .Network { .. } { return p }
+    let names_public = match addressing.exposure.public_address { .Some(public) => request.from.host == .Some(public.host.clone()), .None => false }
+    if request.forwarded.is_none() && !names_public { return p }
+    .Network { local: .V4(std.sys.Ipv4Addr.LOCALHOST), remote: request.forwarded ?? .V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+}
+
+/// Why a request is refused before anything reads it.
+@derive(Eq, Show)
+enum Refusal {
+    /// Over loopback, a request another website made, or one that names another host.
+    Forbidden,
+    /// A request for `wire.PATH` without this user's token over loopback or a paired device's.
+    Unauthorized,
+    /// From the home network, a request another website made, or one that names another host. It holds the address to open
+    /// instead.
+    Elsewhere(str),
+    /// A cast URL whose grant was dropped, or never made.
+    CastEnded,
+    /// Over loopback, a request that names this machine's .local name. It holds the same path on 127.0.0.1, where browsers say
+    /// which website made a request.
+    Moved(str),
+}
+
+/// Who sent `request`. Over loopback, a request that names this machine's .local name moves to 127.0.0.1 first. At `wire.PATH`,
+/// this user's token over loopback lets a request in, and so does a paired device's token, such as torrential's on another
+/// machine. A cast URL is let in by its grant alone, anything else over loopback is this machine, and from the network a paired
+/// device's cookie lets it in.
+fn ask(peer: Peer, request: Request, port: u16, devices: daemon.devices.Devices, now: i64) -> daemon.devices.Asker needs { std.sys.Fs } fails { Refusal } {
+    let addressing = devices.addressing()
+    match peer {
+        .Loopback => {
+            let named = match request.from.host { .Some(host) => addressing.local == .Some(split_host(host).0), .None => false }
+            if named {
+                if !request.path.starts_with("/") { fail Refusal.Forbidden }
+                let query = if request.query.is_empty() { "" } else { "?${request.query}" }
+                fail Refusal.Moved("http://127.0.0.1:$port${request.path}$query")
+            }
+            if !request.from.loopback_allowed(port) { fail Refusal.Forbidden }
+        }
+        .Network { local, .. } => {
+            if !request.from.home_allowed(port, local, addressing) {
+                let host = addressing.local ?? local.text()
+                fail Refusal.Elsewhere("$host:$port")
+            }
+        }
+    }
+    if request.path == daemon.wire.PATH {
+        let token = request.bearer.clone() ?? fail Refusal.Unauthorized
+        if peer == .Loopback && devices.is_local(token) { return .Local }
+        return match devices.holder(token, peer.ip(), now) { .Some(device) => .Device { id: device.id.clone() }, .None => fail Refusal.Unauthorized }
+    }
+    if request.path.starts_with(daemon.devices.CAST) {
+        return match devices.granted(request.path) { .Some(granted) => .Cast { granted }, .None => fail Refusal.CastEnded }
+    }
+    if peer == .Loopback { return .Local }
+    match request.cookie {
+        .Some(token) => match devices.holder(token, peer.ip(), now) { .Some(device) => .Device { id: device.id.clone() }, .None => .Stranger { removed: true } },
+        .None => .Stranger { removed: false },
+    }
+}
+
+/// What a request says about where it comes from, lowercased.
+struct Sender { host: Option<str> = .None, site: Option<str> = .None, origin: Option<str> = .None }
+
+/// For a request over loopback, false when another website made it through the person's browser. Players, curl, and agents send
+/// none of these headers but `Host`. Only loopback names count, since browsers send Sec-Fetch-Site over plain HTTP to those alone.
+/// A browser that sends neither header passes too, so no GET starts work.
+fn Sender.loopback_allowed(s: Sender, port: u16) -> bool {
+    // A web page that rebinds its own hostname to 127.0.0.1 still names that hostname.
+    if s.host is .Some(host) { if !names_loopback(split_host(host).0) { return false } }
+    if s.cross_site() { return false }
+    match s.origin {
+        .Some(origin) => match core.text.after(origin, "http://") {
+            .Some(rest) => {
+                let (host, at) = split_host(rest)
+                names_loopback(host) && at == .Some(port)
+            }
+            .None => false,
+        },
+        .None => true,
+    }
+}
+
+fn names_loopback(host: str) -> bool { host == "127.0.0.1" || host == "localhost" || host == "::1" }
+
+/// For a request from the network, true when it names this machine by the address it connected to, its .local name or its tailnet
+/// name, on `port`, or by the public address, and no other website made it. A web page that rebinds its own hostname to this
+/// machine's address still names that hostname. A server takes any name and port, since devices reach it by names it cannot know,
+/// such as a forwarded port, and a page that rebinds its name to it holds no device's cookie.
+fn Sender.home_allowed(s: Sender, port: u16, local: std.sys.IpAddr, addressing: daemon.devices.Addressing) -> bool {
+    let host = s.host.clone() ?? return false
+    let (host_name, host_port) = split_host(host)
+    let read: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host_name)
+    let ours = (match read { .Some(ip) => canonical(ip) == local, .None => false })
+        || addressing.local == .Some(host_name.clone()) || addressing.tailnet == .Some(host_name.clone())
+    let origin: Option<str> = match addressing.exposure.public_address { .Some(p) => if p.host == host { .Some(p.origin.clone()) } else { .None }, .None => .None }
+    let named = addressing.exposure.server || origin.is_some() || ours && host_port == .Some(port)
+    let same_origin = match s.origin {
+        .Some(from) => core.text.after(from, "http://") == .Some(host.clone()) || origin == .Some(from.clone()),
+        .None => true,
+    }
+    named && !s.cross_site() && same_origin
+}
+
+fn Sender.cross_site(s: Sender) -> bool { match s.site { .Some(site) => site == "cross-site" || site == "same-site", .None => false } }
+
+/// The name and port of a `Host` header, which brackets an IPv6 address.
+fn split_host(host: str) -> (str, Option<u16>) {
+    let bracketed: Option<(str, str)> = match core.text.after(host, "[") { .Some(rest) => core.text.split_once(rest, "]"), .None => .None }
+    let (name, port): (str, Option<str>) = match bracketed {
+        .Some(parts) => (parts.0.clone(), core.text.after(parts.1, ":")),
+        .None => match core.text.rsplit_once(host, ":") { .Some(parts) => (parts.0.clone(), .Some(parts.1.clone())), .None => (host.clone(), .None) },
+    }
+    (name, match port { .Some(text) => port_of(text), .None => .None })
+}
+
+fn port_of(text: str) -> Option<u16> { match core.text.parse_u32(text) { .Some(n) => if n <= 65535 { .Some(n.to_u16()) } else { .None }, .None => .None } }
+
+/// `http://127.0.0.1:{port}/{torrent ID}/{file index}/{file name}`. The server routes on the ID and index; the name gives the player
+/// a title and an extension.
+pub fn url(port: u16, id: core.TorrentId, index: u32, path: str) -> str { "http://127.0.0.1:$port${daemon.wire.file_route(id, index, path)}" }
+
+/// The torrent ID and file index of a path `url` built.
+fn route(path: str) -> Option<(core.TorrentId, u32)> {
+    let parts = core.text.split(core.text.after(path, "/")?, "/")
+    if parts.len() < 2 { return .None }
+    .Some((core.TorrentId.of_hex(parts[0])?, core.text.parse_u32(parts[1])?))
+}
+
+/// The bytes a `Range` header asks for.
+@derive(Copy, Eq, Show)
+enum Asked {
+    Whole,
+    /// From the first up to the second, which it leaves out.
+    Part(u64, u64),
+    Unsatisfiable,
+}
+
+/// A header this server cannot read, or one with several ranges, gets the whole file, as RFC 9110 allows.
+fn range(header: Option<str>, size: u64) -> Asked {
+    let (from, to) = match header {
+        .Some(h) => match core.text.after(h, "bytes=") { .Some(rest) => core.text.split_once(rest, "-") ?? return .Whole, .None => return .Whole },
+        .None => return .Whole,
+    }
+    if to.contains(",") { return .Whole }
+    let (first, last) = (core.text.trim(from), core.text.trim(to))
+    let (start, end): (u64, u64) = if first.is_empty() {
+        let suffix = core.text.parse_u64(last) ?? return .Whole
+        if suffix == 0 { return .Unsatisfiable }
+        (size.saturating_sub(suffix), size)
+    } else {
+        let start = core.text.parse_u64(first) ?? return .Whole
+        if last.is_empty() { (start, size) } else {
+            let last = core.text.parse_u64(last) ?? return .Whole
+            if last < start { return .Whole }
+            (start, std.num.min<u64>(size, last.saturating_add(1)))
+        }
+    }
+    if start >= size { .Unsatisfiable } else { .Part(start, end) }
+}
+
+fn content_type(path: str) -> str {
+    match core.FileType.of(path) { .Some(t) => match t.served_as { .Some(mime) => mime.text(), .None => "application/octet-stream" }, .None => "application/octet-stream" }
+}
