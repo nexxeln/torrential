@@ -1176,8 +1176,11 @@ fn case_a_folder_that_stops_answering_holds_up_only_what_needs_it(root: str, swa
         let _ = h.until_all(["done"])
         FakeDisk.file("$share/arch.iso", GI)
         into.source = by_file(film)
+        // It must not finish before the pause.
+        swarm.set_rate(0)
         let _ = h.get(into)?
         let _ = h.pause([named(film)])?
+        swarm.set_rate(100 * GI)
         // get of a download there
         FakeDisk.stall(share)
         expect(is_waiting(failure<core.GetReply>(try r.get(h, by_id(iso), [])), share))
