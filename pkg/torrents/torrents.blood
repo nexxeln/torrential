@@ -1,0 +1,188 @@
+/// The real torrents: `.torrent` files as the library reads them, and the words of 0.8.1 for what it refuses.
+///
+/// The library is btorrent, which does what libtorrent 2.1.2 does. The log and the errors still say libtorrent, as they
+/// did in 0.8.1.
+namespace torrents
+
+/// Reads `.torrent` files for the owner.
+pub layer Torrents.Real: daemon.Torrents { fn read(bytes: Vec<u8>) -> daemon.Metainfo fails { core.Error } { parse(bytes)? } }
+
+@derive(Copy, Eq, Show)
+enum Kind {
+    /// No torrent in the session has this ID.
+    UnknownTorrent,
+    /// The call needs the torrent's info dictionary, which has not arrived.
+    NoMetadata,
+    /// The library refused what it was given.
+    InvalidInput,
+    /// Anything else.
+    Native,
+}
+
+/// Why the library refused a call.
+@derive(Eq, Show)
+struct Trouble { kind: Kind, torrent: Option<core.TorrentId>, message: str }
+
+fn Trouble.invalid(message: str) -> Trouble { Trouble { kind: .InvalidInput, torrent: .None, message: message.clone() } }
+
+fn Trouble.about(t: Trouble, id: core.TorrentId) -> Trouble { Trouble { kind: t.kind, torrent: .Some(id), message: t.message.clone() } }
+
+fn Trouble.of(e: btorrent.Error) -> Trouble {
+    match e.kind {
+        .UnknownTorrent => Trouble { kind: .UnknownTorrent, torrent: .None, message: "" },
+        .NoMetadata => Trouble { kind: .NoMetadata, torrent: .None, message: "torrent has no metadata yet" },
+        .InvalidInput => Trouble.invalid(e.message),
+        .NoRoute | .Native => {
+            let message = match e.fault { .Some(f) => "${f.category} ${f.code}: ${f.message}", .None => e.message.clone() }
+            Trouble { kind: .Native, torrent: .None, message }
+        },
+    }
+}
+
+fn Trouble.line(t: Trouble) -> str {
+    let out = match t.kind { .UnknownTorrent => "unknown torrent", .NoMetadata => "no metadata", .InvalidInput => "invalid input", .Native => "libtorrent error" }
+    if t.torrent is .Some(id) { out = "$out: ${id.hex()}" }
+    if t.message.is_empty() { out } else { "$out: ${t.message}" }
+}
+
+fn Trouble.error(t: Trouble) -> core.Error { if t.kind == .InvalidInput { core.Error.new(.InvalidTorrent, t.message) } else { core.Error.internal(t.line()) } }
+
+/// Why a saved session state is refused. Unlike the other refusals it names the error's code.
+fn unreadable_state(f: btorrent.Fault) -> Trouble { Trouble.invalid("session state: ${f.message} [${f.category}:${f.code}]") }
+
+/// An error of the library as the log says it.
+fn told(f: btorrent.Fault) -> str { "${f.message} (${f.category} ${f.code})" }
+
+/// Reads a `.torrent` file.
+pub fn parse(bytes: [u8]) -> daemon.Metainfo fails { core.Error } {
+    match (try read_file(bytes)) {
+        .Ok(p) => listing(p, bytes)?,
+        .Err(t) => fail core.Error.new(.InvalidTorrent, "not a torrent file: ${t.message}"),
+    }
+}
+
+fn read_file(bytes: [u8]) -> btorrent.AddTorrent fails { Trouble } {
+    let p = try { btorrent.AddTorrent.from_torrent(bytes, "")? } catch { f => fail Trouble.invalid("metainfo: ${f.message}") }
+    hashed(p)?
+    p
+}
+
+fn read_magnet(uri: str) -> btorrent.AddTorrent fails { Trouble } {
+    let p = try { btorrent.AddTorrent.from_magnet(uri, "")? } catch { f => fail Trouble.invalid("magnet: ${f.message}") }
+    hashed(p)?
+    p
+}
+
+fn read_resume(bytes: [u8]) -> btorrent.AddTorrent fails { Trouble } {
+    let p = try { btorrent.AddTorrent.from_resume_data(bytes)? } catch { f => fail Trouble.invalid("resume data: ${f.message}") }
+    hashed(p)?
+    p
+}
+
+fn hashed(p: btorrent.AddTorrent) fails { Trouble } { if p.metainfo.is_none() && p.info_hash.is_none() { fail Trouble.invalid("no info hash") } }
+
+/// A file of a torrent, as its list numbers it.
+struct Entry { index: u32, path: str, size: u64 }
+
+/// The files of the torrent. Pad files align the files of v2 and hybrid torrents to pieces. They keep a number and hold no
+/// bytes of the torrent, so they are left out.
+fn entries(layout: btorrent.FileLayout, renamed: Vec<(u32, str)>) -> Vec<Entry> {
+    let names: Map<u32, str> = Map.new()
+    for r in renamed { names.insert(r.0, r.1.clone()) }
+    let out: Vec<Entry> = []
+    for i in 0..layout.files.len() {
+        if layout.files[i].pad { continue }
+        let index = i.to_u32()
+        out.push(Entry { index, path: names.get(index) ?? layout.files[i].path.clone(), size: layout.files[i].size })
+    }
+    out
+}
+
+fn indices(p: btorrent.AddTorrent) -> Vec<u32> {
+    match p.metainfo { .Some(m) => [e.index for e in entries(m.layout, p.renamed_files)], .None => [] }
+}
+
+/// What the `.torrent` file `bytes` lists, which was read as `p`.
+fn listing(p: btorrent.AddTorrent, bytes: [u8]) -> daemon.Metainfo fails { core.Error } {
+    let name = match p.metainfo { .Some(m) => m.layout.name.clone(), .None => p.name.clone() }
+    let hash: Option<btorrent.InfoHash> = match p.metainfo { .Some(m) => .Some(m.info_hash), .None => p.info_hash }
+    let list: Vec<Entry> = match p.metainfo { .Some(m) => entries(m.layout, p.renamed_files), .None => [] }
+    let info_hash = match hash { .Some(h) => hash_of(h), .None => fail Trouble.invalid("no info hash").error() }
+    let single_file = list.len() == 1 && list[0].path == name
+    let files: Vec<daemon.MetaFile> = []
+    for e in list {
+        let path = match (if single_file { Option<str>.Some(name.clone()) } else { inside(e.path, name) }) {
+            .Some(path) => path,
+            .None => fail core.Error.new(.InvalidTorrent, "libtorrent placed ${e.path} outside the torrent's folder"),
+        }
+        files.push(daemon.MetaFile { path, size: e.size })
+    }
+    let m = daemon.Metainfo.new(info_hash, name, move files, single_file, bytes.to_vec())?
+    m.web_seeds = p.all_web_seeds()
+    m
+}
+
+/// `path` below the folder `name`, or None when it is not there.
+fn inside(path: str, name: str) -> Option<str> {
+    if path == name { return .Some("") }
+    core.text.after(path, "$name/")
+}
+
+fn hash_of(h: btorrent.InfoHash) -> core.InfoHash {
+    match h { .V1(a) => .V1(a.bytes), .V2(b) => .V2(b.bytes), .Hybrid { v1, v2 } => .Hybrid { v1: v1.bytes, v2: v2.bytes } }
+}
+
+/// The `.torrent` file of a torrent peers sent: its info dictionary, and the piece hashes of a v2 torrent once they are
+/// here. Trackers and web seeds are left out.
+fn made_file(info: [u8], layers: Option<Vec<([u8; 32], Vec<u8>)>>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(info.len() + 64)
+    out.push_bytes("d4:info")
+    out.push_bytes(info)
+    if layers is .Some(all) {
+        out.push_bytes("12:piece layersd")
+        let sorted = all.clone()
+        sorted.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+        for i in 0..sorted.len() {
+            // Files with the same content share an entry.
+            if i > 0 && sorted[i].0 == sorted[i - 1].0 { continue }
+            out.push_bytes("32:")
+            out.push_bytes(sorted[i].0)
+            out.push_bytes("${sorted[i].1.len()}:")
+            out.push_bytes(sorted[i].1)
+        }
+        out.push_bytes("e")
+    }
+    out.push_bytes("e")
+    out
+}
+
+/// The piece hashes of each file longer than a piece, by the file's root. None in a v1 torrent.
+fn layers_of(m: btorrent.Metainfo) -> Option<Vec<([u8; 32], Vec<u8>)>> {
+    if m.info_hash.v2().is_none() { return .None }
+    let out: Vec<([u8; 32], Vec<u8>)> = []
+    for i in 0..m.layout.files.len() {
+        let f = m.layout.files[i]
+        if f.pad || f.size <= m.layout.piece_length.to_u64() || i >= m.piece_layers.len() { continue }
+        let root = match f.root { .Some(root) => root.bytes, .None => continue }
+        let hashes: Vec<u8> = Vec.with_capacity(m.piece_layers[i].len() * 32)
+        for h in m.piece_layers[i] { hashes.push_bytes(h.bytes) }
+        out.push((root, hashes))
+    }
+    .Some(out)
+}
+
+fn short(id: core.TorrentId) -> str { id.hex()[0..6].clone() }
+
+/// What stops a download whose file the system would not write or read.
+fn storage_error(id: core.TorrentId, file: Option<str>, e: btorrent.Fault) -> core.Error {
+    let errno = e.category == "system" || e.category == "generic"
+    let place = match file { .Some(f) => " ($f)", .None => "" }
+    if errno && (e.code == std.os.ENOSPC || e.code == EDQUOT) {
+        core.Error.new(.DiskFull, "the disk is full$place").hinted("free some space, then run torrential resume ${short(id)}")
+    } else {
+        core.Error.new(.StorageError, "${e.message}$place").hinted("check the download folder, then run torrential resume ${short(id)}")
+    }
+}
+
+/// The code for a full quota.
+const EDQUOT: i32 = if std.os.macos() { 69 } else { 122 }
