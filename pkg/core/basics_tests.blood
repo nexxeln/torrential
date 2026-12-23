@@ -94,6 +94,8 @@ test "units format durations compactly" {
     assert core.units.duration(7860) == "2h11m"
     assert core.units.duration(7500) == "2h05m"
     assert core.units.duration(273600) == "3d4h"
+    assert core.units.clock(4) == "0:04"
+    assert core.units.clock(1780) == "29:40"
     assert core.units.clock(5772) == "1:36:12"
     assert core.units.clock(245) == "4:05"
 }
@@ -107,6 +109,7 @@ test "units write clocks as the shared vectors say" {
 
 test "units write a time in UTC" {
     assert core.units.timestamp(0) == "1970-01-01T00:00:00Z"
+    assert core.units.timestamp(1791976323) == "2026-10-14T11:12:03Z"
     assert core.units.timestamp(1794735000) == "2026-11-15T09:30:00Z"
     assert core.units.timestamp(-1) == "1969-12-31T23:59:59Z"
     assert core.units.timestamp(951782400) == "2000-02-29T00:00:00Z"

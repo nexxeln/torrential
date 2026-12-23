@@ -221,8 +221,14 @@ test "setup writes the updates line, and server the server line, and keep the re
 }
 
 test "reads the public address as an origin" {
-    let a = of("public_address: http://[fd7a:115c:a1e0::1]:47919\n")?.exposure.public_address
-    assert a == Option.Some(daemon.PublicAddress { origin: "http://[fd7a:115c:a1e0::1]:47919", host: "[fd7a:115c:a1e0::1]:47919", https: false })
+    for (text, origin, host, https) in [
+        ("https://TV.example.com/", "https://tv.example.com", "tv.example.com", true),
+        ("https://tv.example.com:443", "https://tv.example.com", "tv.example.com", true),
+        ("http://box.tailnet.ts.net:47919", "http://box.tailnet.ts.net:47919", "box.tailnet.ts.net:47919", false),
+        ("http://[fd7a:115c:a1e0::1]:47919", "http://[fd7a:115c:a1e0::1]:47919", "[fd7a:115c:a1e0::1]:47919", false),
+    ] {
+        assert of("public_address: $text\n")?.exposure.public_address == Option.Some(daemon.PublicAddress { origin: origin.clone(), host: host.clone(), https })
+    }
     for bad in ["tv.example.com", "ftp://tv.example.com", "https://tv.example.com/watch", "https://ada@tv.example.com", "https://tv.example.com/?a=1"] {
         assert wrong("public_address: $bad\n") == "1: public_address \"$bad\" is not an address such as https://tv.example.com or http://box.tailnet.ts.net:47919"
     }

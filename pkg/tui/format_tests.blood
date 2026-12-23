@@ -1,22 +1,24 @@
 namespace tui.format
 
+@derive(std.Json)
+struct SizeCase { bytes: u64, text: str }
+
+@derive(std.Json)
+struct AgeCase { seconds: i64, text: str }
+
+@derive(std.Json)
+struct PercentCase { done: u64, size: u64, tui: str }
+
+@derive(std.Json)
+struct Vectors { size: Vec<SizeCase>, age: Vec<AgeCase>, percent: Vec<PercentCase> }
+
 test "sizes ages and percents read as the shared vectors say" {
-    let sizes: Vec<(u64, str)> = [
-        (0, "0 B"), (512, "512 B"), (1023, "1.0 KiB"), (1024, "1.0 KiB"), (1536, "1.5 KiB"), (10240, "10.0 KiB"),
-        (1048576, "1.0 MiB"), (104857600, "100 MiB"), (1072693248, "1.0 GiB"), (1610612736, "1.5 GiB"),
-        (5497558138880, "5.0 TiB"),
-    ]
-    for c in sizes { assert size(c.0) == c.1 }
-    let ages: Vec<(i64, str)> = [
-        (0, "now"), (30, "now"), (59, "now"), (60, "1m"), (119, "1m"), (3599, "59m"), (3600, "1h"), (7199, "1h"),
-        (86399, "23h"), (86400, "1d"), (172800, "2d"), (5097600, "59d"), (5184000, "60d"), (31449600, "364d"),
-        (31536000, "1y"), (63072000, "2y"), (94608000, "3y"),
-    ]
-    for c in ages { assert age(0, c.0) == c.1 }
-    let percents: Vec<(u64, u64, str)> = [
-        (0, 1000, "0%"), (1, 3, "33%"), (999, 1000, "99%"), (9999, 10000, "99%"), (1000, 1000, "100%"),
-    ]
-    for c in percents { assert percent(c.0, c.1) == c.2 }
+    let text = provide { std.sys.SystemFs } { std.sys.Fs.read_text("crates/core/tests/fixtures/format.json")? }
+    let v = std.json.decode<Vectors>(text)?
+    assert v.size.len() > 0 && v.age.len() > 0 && v.percent.len() > 0
+    for c in v.size { assert size(c.bytes) == c.text }
+    for c in v.age { assert age(0, c.seconds) == c.text }
+    for c in v.percent { assert percent(c.done, c.size) == c.tui }
 }
 
 test "ellipsizes by display width" {

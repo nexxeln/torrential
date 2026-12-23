@@ -768,7 +768,7 @@ test "a browser plays an mp4 before an ogg with the same picture" {
     let ogg = archived(0x73, [("ogv", 500_000_000, 640, 480), ("mp4", 200_000_000, 320, 240)])
     let mp4 = archived(0x74, [("mp4", 500_000_000, 640, 480)])
     let runs: Vec<Run> = [fresh(archive(), [ogg, mp4])]
-    assert order_for(watching_on(800, 600, 1.0), runs) == ["74", "73"]
+    assert order_for(watching_on(1920, 1080, 1.0), runs) == ["74", "73"]
 }
 
 test "a phone plays 720p first a 4k tv 2160p and this mac its 1080p" {
