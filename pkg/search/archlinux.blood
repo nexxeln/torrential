@@ -1,0 +1,97 @@
+/// Arch Linux's releases, from the JSON its web site lists them in.
+namespace search.archlinux
+
+struct Feed { releases: Vec<Listed> = [] }
+
+struct Listed {
+    version: str = ""
+    release_date: Option<str> = .None
+    available: bool = false
+    sha256_sum: Option<str> = .None
+    magnet_uri: Option<str> = .None
+    torrent_url: Option<str> = .None
+    torrent: Option<Torrent> = .None
+}
+
+struct Torrent { file_name: Option<str> = .None, file_length: Option<u64> = .None, info_hash: Option<str> = .None }
+
+const FEED: [str; 1] = ["releases"]
+const RELEASE: [str; 7] = ["version", "release_date?", "available=", "sha256_sum?", "magnet_uri?", "torrent_url?", "torrent?"]
+const TORRENT: [str; 3] = ["file_name?", "file_length?", "info_hash?"]
+
+fn torrent(mut r: search.json.Reader) -> Torrent fails { search.Unread } {
+    let t = Torrent {}
+    r.object("Torrent")?
+    loop {
+        match r.field("Torrent", TORRENT)? {
+            .None => return t,
+            .Some(0) => t.file_name = r.maybe_text()?,
+            .Some(1) => t.file_length = r.maybe_u64()?,
+            .Some(_) => t.info_hash = r.maybe_text()?,
+        }
+    }
+}
+
+fn listed(mut r: search.json.Reader) -> Listed fails { search.Unread } {
+    let l = Listed {}
+    r.object("Release")?
+    loop {
+        match r.field("Release", RELEASE)? {
+            .None => return l,
+            .Some(0) => l.version = r.text()?,
+            .Some(1) => l.release_date = r.maybe_text()?,
+            .Some(2) => l.available = r.truth()?,
+            .Some(3) => l.sha256_sum = r.maybe_text()?,
+            .Some(4) => l.magnet_uri = r.maybe_text()?,
+            .Some(5) => l.torrent_url = r.maybe_text()?,
+            .Some(_) => l.torrent = if r.null()? { .None } else { .Some(torrent(mut r)?) },
+        }
+    }
+}
+
+fn feed(body: [u8]) -> Feed fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let feed = Feed {}
+    r.object("Feed")?
+    while r.field("Feed", FEED)?.is_some() {
+        r.list()?
+        while r.more()? { feed.releases.push(listed(mut r)?) }
+    }
+    r.end()?
+    feed
+}
+
+pub fn is_feed(body: [u8]) -> bool {
+    let read: Result<Feed, search.Unread> = try { feed(body)? }
+    read is .Ok(_)
+}
+
+pub fn parse(body: [u8], base: std.url.Url) -> Vec<search.Observation> fails { search.Unread } {
+    let feed = feed(body) catch { e => fail search.Unread { why: "releng JSON: ${e.why}" } }
+    let out: Vec<search.Observation> = []
+    for l in feed.releases {
+        if !l.available || (l.sha256_sum ?? "").is_empty() { continue }
+        if observation(l, base) is .Some(o) { out.push(o) }
+    }
+    out
+}
+
+fn observation(l: Listed, base: std.url.Url) -> Option<search.Observation> {
+    let magnet: Option<search.Magnet> = match l.magnet_uri { .Some(m) => search.parse_magnet(m), .None => .None }
+    let t: Torrent = match l.torrent { .Some(t) => t.clone(), .None => Torrent {} }
+    let named: Option<core.InfoHash> = match t.info_hash { .Some(h) => search.infohash(h), .None => .None }
+    let hash: core.InfoHash = match named { .Some(h) => h, .None => match magnet { .Some(m) => m.hash, .None => return .None } }
+    let torrent_url: Option<str> = match l.torrent_url {
+        .Some(p) => search.web_url(search.at(base, search.past_slashes(p)).text),
+        .None => .None,
+    }
+    let name = t.file_name ?? "archlinux-${l.version}-x86_64.iso"
+    let o = search.Observation.new(.Hash { hash, torrent_url }, name) ?? return .None
+    o.flag(.Official, true)
+    o.size = t.file_length
+    o.published = match l.release_date { .Some(d) => search.dates.civil(d), .None => .None }
+    o.category = .Some(.Software)
+    o.trackers = match magnet { .Some(m) => m.trackers.clone(), .None => [] }
+    o.info_url = search.web_url(search.at(base, "releng/releases/${l.version}/").text)
+    .Some(o)
+}

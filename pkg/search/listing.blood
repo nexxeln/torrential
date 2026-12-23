@@ -1,0 +1,86 @@
+/// The directory listings Debian and Ubuntu publish their `.torrent` files in.
+namespace search.listing
+
+@derive(Eq, Show)
+pub struct Entry { pub file: str, pub modified: Option<i64> }
+
+pub fn Entry.name(e: Entry) -> str {
+    if e.file.ends_with(".torrent") { e.file[0..e.file.len() - 8].clone() } else { e.file.clone() }
+}
+
+pub fn hrefs(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let start = (std.text.find_from(html, "href=\"", from) ?? break) + 6
+        let end = std.text.find_from(html, "\"", start) ?? break
+        let link = core.text.join(core.text.split(html[start..end], "&amp;"), "&")
+        let leaves = link.contains("://") || link.starts_with("/") || link.starts_with("?") || link.starts_with("#")
+        if !leaves && !out.contains(link) { out.push(link) }
+        from = end
+    }
+    out
+}
+
+pub fn torrents(html: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    // Apache and lighttpd put each file in a table row; nginx prints one per line.
+    let table = html.contains("<tr")
+    let rows = core.text.split(html, if table { "<tr" } else { "\n" })
+    let start: u64 = if table { 1 } else { 0 }
+    for i in start..rows.len() {
+        let file: Option<str> = .None
+        for h in hrefs(rows[i]) { if file.is_none() && h.ends_with(".torrent") && !h.contains("/") { file = .Some(h.clone()) } }
+        let file: str = file ?? continue
+        if out.any({ e => e.file == file }) { continue }
+        out.push(Entry { file, modified: modified(rows[i]) })
+    }
+    out
+}
+
+/// The first cell of a table row that reads as a date.
+fn modified(row: str) -> Option<i64> {
+    let cells = core.text.split(row, "<td")
+    for i in 1..cells.len() {
+        let cell = core.text.split_once(cells[i], ">") ?? continue
+        let text = core.text.split(cell.1, "</td>")[0].clone()
+        let plain: Vec<u8> = []
+        let in_tag = false
+        for i in 0..text.len() {
+            match std.text.byte(text, i) { '<' => in_tag = true, '>' => in_tag = false, b => if !in_tag { plain.push(b) } }
+        }
+        if search.dates.civil(search.trim(std.text.from_utf8_lossy(plain))) is .Some(at) { return .Some(at) }
+    }
+    .None
+}
+
+/// A block page or an error page served with status 200 must not read as an empty directory. Apache's index
+/// links its column sorts, and nginx and lighttpd title theirs "Index of".
+pub fn read(body: [u8]) -> Vec<Entry> fails { search.Unread } {
+    let html = std.text.from_utf8_lossy(body)
+    if !html.contains("?C=N;O=") && !html.contains("Index of") { fail search.Unread { why: "not a directory listing" } }
+    torrents(html)
+}
+
+pub fn is_listing(body: [u8]) -> bool {
+    let read: Result<Vec<Entry>, search.Unread> = try { read(body)? }
+    read is .Ok(_)
+}
+
+/// The release a file on one of these pages stands for, with what its `.torrent` holds once that is known.
+pub fn official(entry: Entry, dir: std.url.Url, url: std.url.Url, meta: Option<search.Metainfo>) -> Option<search.Observation> {
+    let identity: search.Identity = match meta {
+        .Some(m) => .Hash { hash: m.hash, torrent_url: .Some(url.text.clone()) },
+        .None => .Locator { torrent_url: url.text.clone() },
+    }
+    let o = search.Observation.new(identity, entry.name()) ?? return .None
+    o.flag(.Official, true)
+    if meta is .Some(m) {
+        o.size = m.size
+        o.trackers = m.trackers.clone()
+    }
+    o.published = entry.modified
+    o.category = .Some(.Software)
+    o.info_url = .Some(dir.text.clone())
+    .Some(o)
+}

@@ -1,0 +1,122 @@
+/// Knaben's v2 search API, a meta-index of public trackers. Only `/v2/search` is a search: v1 without a
+/// request body returns the latest uploads instead.
+namespace search.knaben
+
+struct Hit {
+    title: Option<str> = .None
+    hash: Option<str> = .None
+    bytes: Option<u64> = .None
+    seeders: Option<i64> = .None
+    peers: Option<i64> = .None
+    live_seeders: Option<i64> = .None
+    live_peers: Option<i64> = .None
+    category_id: Vec<u64> = []
+    date: Option<str> = .None
+    magnet_url: Option<str> = .None
+    link: Option<str> = .None
+    details: Option<str> = .None
+}
+
+const FEED: [str; 1] = ["hits"]
+const HIT: [str; 12] = [
+    "title?", "hash?", "bytes?", "seeders?", "peers?", "liveSeeders?", "livePeers?", "categoryId=", "date?", "magnetUrl?", "link?", "details?",
+]
+
+fn hit(mut r: search.json.Reader) -> Hit fails { search.Unread } {
+    let hit = Hit {}
+    r.object("Hit")?
+    loop {
+        match r.field("Hit", HIT)? {
+            .None => return hit,
+            .Some(0) => hit.title = r.maybe_text()?,
+            .Some(1) => hit.hash = r.maybe_text()?,
+            .Some(2) => hit.bytes = r.maybe_u64()?,
+            .Some(3) => hit.seeders = r.maybe_i64()?,
+            .Some(4) => hit.peers = r.maybe_i64()?,
+            .Some(5) => hit.live_seeders = r.maybe_i64()?,
+            .Some(6) => hit.live_peers = r.maybe_i64()?,
+            .Some(7) => {
+                r.list()?
+                while r.more()? { hit.category_id.push(r.u64()?) }
+            }
+            .Some(8) => hit.date = r.maybe_text()?,
+            .Some(9) => hit.magnet_url = r.maybe_text()?,
+            .Some(10) => hit.link = r.maybe_text()?,
+            .Some(_) => hit.details = r.maybe_text()?,
+        }
+    }
+}
+
+fn hits(body: [u8]) -> Vec<Hit> fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let hits: Vec<Hit> = []
+    r.object("Feed")?
+    while r.field("Feed", FEED)?.is_some() {
+        r.list()?
+        while r.more()? { hits.push(hit(mut r)?) }
+    }
+    r.end()?
+    hits
+}
+
+pub fn parse(body: [u8]) -> Vec<search.Observation> fails { search.Unread } {
+    let hits = hits(body) catch { e => fail search.Unread { why: "search JSON: ${e.why}" } }
+    let out: Vec<search.Observation> = []
+    for hit in hits { if observation(hit) is .Some(o) { out.push(o) } }
+    out
+}
+
+fn observation(hit: Hit) -> Option<search.Observation> {
+    let magnet: Option<search.Magnet> = match hit.magnet_url { .Some(m) => search.parse_magnet(m), .None => .None }
+    let named: Option<core.InfoHash> = match hit.hash { .Some(h) => search.infohash(h), .None => .None }
+    let hash: Option<core.InfoHash> = if named.is_some() { named } else { match magnet { .Some(m) => .Some(m.hash), .None => .None } }
+    let torrent_url: Option<str> = match hit.link { .Some(l) => search.web_url(l), .None => .None }
+    // RuTracker rows come with a `.torrent` link through Knaben and no hash.
+    let identity: search.Identity = match hash {
+        .Some(hash) => .Hash { hash, torrent_url },
+        .None => match torrent_url { .Some(url) => .Locator { torrent_url: url }, .None => return .None },
+    }
+    let (category, adult) = category(hit.category_id)
+    let title: str = hit.title ?? return .None
+    let o = search.Observation.new(identity, search.unescape_html(title)) ?? return .None
+    o.flag(.Adult, adult)
+    // Knaben's own scrape is fresher than the count the origin index reported.
+    o.peers = if hit.live_seeders.is_some() {
+        search.Peers.new(small(hit.live_seeders), small(hit.live_peers))
+    } else {
+        search.Peers.new(small(hit.seeders), small(hit.peers))
+    }
+    o.size = hit.bytes
+    o.published = match hit.date { .Some(d) => search.dates.rfc3339(d), .None => .None }
+    o.category = category
+    o.trackers = match magnet { .Some(m) => m.trackers.clone(), .None => [] }
+    o.info_url = match hit.details { .Some(d) => search.web_url(d), .None => .None }
+    .Some(o)
+}
+
+fn small(n: Option<i64>) -> Option<u32> {
+    match n { .Some(v) => if v >= 0 && v <= 4294967295 { .Some(v.to_u32()) } else { .None }, .None => .None }
+}
+
+/// Knaben IDs are `TTSSS000`: a top-level category times a million plus a subcategory.
+pub fn category(ids: Vec<u64>) -> (Option<core.Category>, bool) {
+    let adult = ids.any { id => id / 1_000_000 == 5 }
+    let least: Option<u64> = .None
+    let specific: Option<u64> = .None
+    for id in ids {
+        if id < (least ?? std.u64.MAX) || least.is_none() { least = .Some(id) }
+        if id % 1_000_000 != 0 && (id < (specific ?? std.u64.MAX) || specific.is_none()) { specific = .Some(id) }
+    }
+    let id = specific ?? (least ?? return (.None, adult))
+    let category: core.Category = match id / 1_000_000 {
+        1 => .Audio,
+        2 | 3 | 5 => .Video,
+        4 => if id == 4_001_000 { .Game } else { .Software },
+        8 => .Software,
+        6 => if id == 6_006_000 { .Book } else if id == 6_007_000 { .Audio } else { .Video },
+        7 => .Game,
+        9 => .Book,
+        _ => .Other,
+    }
+    (.Some(category), adult)
+}

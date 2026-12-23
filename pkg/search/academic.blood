@@ -1,0 +1,22 @@
+/// Academic Torrents publishes its whole catalog as one RSS file and has no search endpoint, so the catalog
+/// is kept on disk for a day and searched locally.
+namespace search.academic
+
+pub fn parse(body: [u8], base: std.url.Url) -> Vec<search.Observation> fails { search.Unread } {
+    let out: Vec<search.Observation> = []
+    for item in search.rss.items(body)? { if observation(item, base) is .Some(o) { out.push(o) } }
+    out
+}
+
+fn observation(item: search.rss.Item, base: std.url.Url) -> Option<search.Observation> {
+    let hash = search.infohash(item.get("infohash") ?? return .None) ?? return .None
+    let torrent_url = search.web_url(search.at(base, "download/${hash.id().hex()}.torrent").text)
+    let o = search.Observation.new(.Hash { hash, torrent_url }, item.get("title") ?? return .None) ?? return .None
+    o.size = match item.get("size") { .Some(s) => core.text.parse_u64(search.trim(s)), .None => .None }
+    o.category = match item.get("category") {
+        .Some(c) => match search.trim(c) { "Dataset" => .Some(.Dataset), "Paper" => .Some(.Book), "Course" => .Some(.Video), _ => .Some(.Other) },
+        .None => .None,
+    }
+    o.info_url = match item.get("link") { .Some(l) => search.web_url(l), .None => .None }
+    .Some(o)
+}

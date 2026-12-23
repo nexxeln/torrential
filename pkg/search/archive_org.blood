@@ -1,0 +1,329 @@
+/// archive.org's search, the files of its items, and the servers that hold them.
+namespace search.archive_org
+
+const FIELDS: [str; 10] = [
+    "identifier", "title", "btih", "item_size", "publicdate", "downloads", "licenseurl", "mediatype", "color", "format",
+]
+
+/// Archive.org's names for video files, most common first.
+const VIDEO_FORMATS: [str; 14] = [
+    "Ogg Video", "h.264", "Cinepack", "MPEG4", "512Kb MPEG4", "h.264 IA", "MPEG2", "Motion JPEG", "DivX", "HiRes MPEG4", "Matroska",
+    "WebM", "QuickTime", "Ogg Theora",
+]
+
+/// Archive.org's video formats by the codec their files hold. An `MPEG4` file is an MP4 that archive.org made
+/// or took in, which holds H.264. A format left out, such as `Matroska` or `QuickTime`, does not say.
+fn codec_of(format: str) -> Option<search.VideoCodec> {
+    match format {
+        "h.264" | "h.264 IA" | "h.264 MPEG4" | "MPEG4" | "512Kb MPEG4" | "HiRes MPEG4" => .Some(.Modern(.H264)),
+        "Ogg Video" | "Ogg Theora" | "MPEG2" | "DivX" | "Cinepack" | "Motion JPEG" => .Some(.Old),
+        _ => .None,
+    }
+}
+
+/// Where a search for `words` is asked.
+pub fn question(base: std.url.Url, words: Vec<str>) -> std.url.Url {
+    let pairs: Vec<(str, str)> = [("q", "title:(${core.text.join(words, " ")}) AND btih:* AND NOT mediatype:collection")]
+    for field in FIELDS { pairs.push(("fl[]", field.clone())) }
+    pairs.push(("sort[]", "downloads desc"))
+    pairs.push(("rows", "50"))
+    pairs.push(("output", "json"))
+    search.with_query(search.at(base, "advancedsearch.php"), pairs)
+}
+
+pub fn files_url(base: std.url.Url, id: str) -> std.url.Url { search.at(base, "metadata/$id/files") }
+
+// ---- the files of an item ----
+
+struct FileDoc {
+    name: str = ""
+    format: Option<str> = .None
+    size: Option<FileNumber> = .None
+    width: Option<FileNumber> = .None
+    height: Option<FileNumber> = .None
+}
+
+/// Archive.org writes a file's numbers as strings, and now and then as numbers.
+struct FileNumber { value: Option<u64> }
+
+const FILES: [str; 1] = ["result="]
+const FILE: [str; 5] = ["name", "format?", "size?", "width?", "height?"]
+
+fn number_of(v: search.json.Value) -> Option<FileNumber> {
+    match v {
+        .Text(s) => .Some(FileNumber { value: core.text.parse_u64(search.trim(s)) }),
+        .Number(n) => match n { .Whole(n) => .Some(FileNumber { value: .Some(n) }), _ => .None },
+        _ => .None,
+    }
+}
+
+fn number(mut r: search.json.Reader) -> Option<FileNumber> fails { search.Unread } {
+    if r.null()? { .None } else { .Some(r.untagged<FileNumber>("Number") { v => number_of(v) }?) }
+}
+
+fn file(mut r: search.json.Reader) -> FileDoc fails { search.Unread } {
+    let f = FileDoc {}
+    r.object("FileDoc")?
+    loop {
+        match r.field("FileDoc", FILE)? {
+            .None => return f,
+            .Some(0) => f.name = r.text()?,
+            .Some(1) => f.format = r.maybe_text()?,
+            .Some(2) => f.size = number(mut r)?,
+            .Some(3) => f.width = number(mut r)?,
+            .Some(_) => f.height = number(mut r)?,
+        }
+    }
+}
+
+fn file_list(body: [u8]) -> Vec<FileDoc> fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let files: Vec<FileDoc> = []
+    r.object("Files")?
+    while r.field("Files", FILES)?.is_some() {
+        r.list()?
+        while r.more()? { files.push(file(mut r)?) }
+    }
+    r.end()?
+    files
+}
+
+/// The files of a list that are videos with a picture, as their names and archive.org's sizes say.
+pub fn video_files(body: [u8]) -> Vec<search.VideoFile> fails { search.Unread } {
+    let files = file_list(body) catch { e => fail search.Unread { why: "files JSON: ${e.why}" } }
+    let out: Vec<search.VideoFile> = []
+    for f in files { if video_file(f) is .Some(v) { out.push(v) } }
+    out
+}
+
+fn video_file(f: FileDoc) -> Option<search.VideoFile> {
+    let kind = core.FileType.of(f.name) ?? return .None
+    if kind.kind != .Some(core.FileKind.Video) { return .None }
+    let width = value(f.width) ?? return .None
+    let height = value(f.height) ?? return .None
+    let size = value(f.size) ?? return .None
+    if width == 0 || height == 0 || width > 4294967295 || height > 4294967295 { return .None }
+    let codec: Option<search.VideoCodec> = match f.format { .Some(format) => codec_of(format), .None => .None }
+    .Some(search.VideoFile { name: f.name.clone(), size, width: width.to_u32(), height: height.to_u32(), codec })
+}
+
+fn value(n: Option<FileNumber>) -> Option<u64> { match n { .Some(n) => n.value, .None => .None } }
+
+// ---- a search's answer ----
+
+struct Doc {
+    identifier: str = ""
+    title: Option<Vec<str>> = .None
+    btih: Option<Vec<str>> = .None
+    item_size: Option<u64> = .None
+    downloads: Option<u64> = .None
+    publicdate: Option<Vec<str>> = .None
+    licenseurl: Option<Vec<str>> = .None
+    mediatype: Option<Vec<str>> = .None
+    color: Option<Vec<str>> = .None
+    format: Option<Vec<str>> = .None
+}
+
+const FEED: [str; 1] = ["response"]
+const RESPONSE: [str; 1] = ["docs"]
+const DOC: [str; 10] = [
+    "identifier", "title?", "btih?", "item_size?", "downloads?", "publicdate?", "licenseurl?", "mediatype?", "color?", "format?",
+]
+
+fn texts_of(v: search.json.Value) -> Option<Vec<str>> {
+    match v {
+        .Text(s) => .Some([s.clone()]),
+        .List(items) => {
+            let out: Vec<str> = []
+            for item in items { match item { .Text(s) => out.push(s.clone()), _ => return .None } }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+/// One text or several: archive.org returns a list where an item has several values for a field.
+fn texts(mut r: search.json.Reader) -> Option<Vec<str>> fails { search.Unread } {
+    if r.null()? { .None } else { .Some(r.untagged<Vec<str>>("Text") { v => texts_of(v) }?) }
+}
+
+fn doc(mut r: search.json.Reader) -> Doc fails { search.Unread } {
+    let d = Doc {}
+    r.object("Doc")?
+    loop {
+        match r.field("Doc", DOC)? {
+            .None => return d,
+            .Some(0) => d.identifier = r.text()?,
+            .Some(1) => d.title = texts(mut r)?,
+            .Some(2) => d.btih = texts(mut r)?,
+            .Some(3) => d.item_size = r.maybe_u64()?,
+            .Some(4) => d.downloads = r.maybe_u64()?,
+            .Some(5) => d.publicdate = texts(mut r)?,
+            .Some(6) => d.licenseurl = texts(mut r)?,
+            .Some(7) => d.mediatype = texts(mut r)?,
+            .Some(8) => d.color = texts(mut r)?,
+            .Some(_) => d.format = texts(mut r)?,
+        }
+    }
+}
+
+fn docs(body: [u8]) -> Vec<Doc> fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let docs: Vec<Doc> = []
+    r.object("Feed")?
+    while r.field("Feed", FEED)?.is_some() {
+        r.object("Response")?
+        while r.field("Response", RESPONSE)?.is_some() {
+            r.list()?
+            while r.more()? { docs.push(doc(mut r)?) }
+        }
+    }
+    r.end()?
+    docs
+}
+
+/// An item an answer lists.
+@derive(Eq, Show)
+pub struct Listed { pub id: str, pub observation: search.Observation }
+
+pub fn items(body: [u8], base: std.url.Url) -> Vec<Listed> fails { search.Unread } {
+    let docs = docs(body) catch { e => fail search.Unread { why: "advancedsearch JSON: ${e.why}" } }
+    let out: Vec<Listed> = []
+    for d in docs { if observation(d, base) is .Some(o) { out.push(Listed { id: d.identifier.clone(), observation: o }) } }
+    out
+}
+
+/// Archive.org identifiers start with a letter or digit, then letters, digits, `-`, `_`, and `.`.
+fn is_identifier(id: str) -> bool {
+    if id.is_empty() || !std.text.is_ascii_alnum(std.text.byte(id, 0)) { return false }
+    for i in 0..id.len() {
+        let b = std.text.byte(id, i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+fn first(texts: Option<Vec<str>>) -> Option<str> {
+    match texts { .Some(all) => if all.is_empty() { .None } else { .Some(all[0].clone()) }, .None => .None }
+}
+
+fn observation(d: Doc, base: std.url.Url) -> Option<search.Observation> {
+    let id = d.identifier.clone()
+    if !is_identifier(id) { return .None }
+    let hash = search.infohash(first(d.btih) ?? return .None) ?? return .None
+    let torrent_url = search.web_url(search.at(base, "download/$id/${id}_archive.torrent").text)
+    let license = core.text.ascii_lower(first(d.licenseurl) ?? "")
+    let o = search.Observation.new(.Hash { hash, torrent_url }, first(d.title) ?? id) ?? return .None
+    o.flag(.PublicDomain, license.contains("publicdomain"))
+    o.flag(.CreativeCommons, !license.contains("publicdomain") && license.contains("creativecommons.org/licenses"))
+    o.size = d.item_size
+    o.downloads = d.downloads
+    o.published = match first(d.publicdate) { .Some(at) => search.dates.rfc3339(at), .None => .None }
+    o.category = category(d)
+    o.info_url = search.web_url(search.at(base, "details/$id").text)
+    .Some(o)
+}
+
+fn category(d: Doc) -> Option<core.Category> {
+    let kind = first(d.mediatype) ?? return .None
+    match kind {
+        "movies" => .Some(.Video),
+        // Archive.org files Big Buck Bunny under audio, with color and video formats.
+        "audio" => .Some(if d.color.is_some() && has_video(d) { .Video } else { .Audio }),
+        "etree" => .Some(.Audio),
+        "software" => .Some(.Software),
+        "texts" => .Some(.Book),
+        "data" => .Some(.Dataset),
+        _ => .Some(.Other),
+    }
+}
+
+fn has_video(d: Doc) -> bool {
+    match d.format { .Some(all) => all.any { f => core.text.has(VIDEO_FORMATS, f) }, .None => false }
+}
+
+// ---- the servers of an item ----
+
+@derive(Eq, Show)
+pub struct Item { pub identifier: str, pub metadata: std.url.Url, scheme: str }
+
+fn item_named(base: std.url.Url, identifier: str) -> Item {
+    Item { identifier: identifier.clone(), metadata: search.at(base, "metadata/$identifier"), scheme: base.scheme.clone() }
+}
+
+/// libtorrent asks a multi-file torrent's web seed for `<seed><torrent name>/<path>`, so a torrent that works
+/// from the download URL is named after its item. Older torrents list it over http.
+pub fn item(base: std.url.Url, name: str, web_seeds: Vec<str>) -> Option<Item> {
+    let download = search.at(base, "download/")
+    let listed = false
+    for seed in web_seeds {
+        let url = search.parse_url(seed) ?? continue
+        if url.host == download.host && url.port == download.port && url.path == download.path { listed = true }
+    }
+    if listed && is_identifier(name) { .Some(item_named(base, name)) } else { .None }
+}
+
+/// The item whose `.torrent` file is at `url`, as archive.org links it:
+/// `<base>download/<identifier>/<file>.torrent`.
+pub fn item_of_link(base: std.url.Url, url: std.url.Url) -> Option<Item> {
+    let download = search.at(base, "download/")
+    if url.scheme != download.scheme || url.host != download.host || url.port != download.port { return .None }
+    let rest = core.text.after(url.path, download.path) ?? return .None
+    let (identifier, file) = core.text.split_once(rest, "/") ?? return .None
+    if is_identifier(identifier) && file.ends_with(".torrent") { .Some(item_named(base, identifier)) } else { .None }
+}
+
+struct Metadata {
+    d1: Option<str> = .None
+    d2: Option<str> = .None
+    /// Where the item lives on each server, such as `/0/items/<identifier>`. Absent for an unknown item, whose
+    /// metadata is `{}`.
+    dir: Option<str> = .None
+}
+
+const METADATA: [str; 3] = ["d1?", "d2?", "dir?"]
+
+fn metadata(body: [u8]) -> Metadata fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let m = Metadata {}
+    r.object("Metadata")?
+    loop {
+        match r.field("Metadata", METADATA)? {
+            .None => break,
+            .Some(0) => m.d1 = r.maybe_text()?,
+            .Some(1) => m.d2 = r.maybe_text()?,
+            .Some(_) => m.dir = r.maybe_text()?,
+        }
+    }
+    r.end()?
+    m
+}
+
+/// The servers' item directories serve each file without a redirect. libtorrent appends the torrent's name,
+/// the identifier, so each seed is the folder that holds the item's directory.
+pub fn mirrors(body: [u8], item: Item) -> Vec<str> fails { search.Unread } {
+    let meta = metadata(body) catch { e => fail search.Unread { why: "metadata JSON: ${e.why}" } }
+    let dir: str = meta.dir ?? fail search.Unread { why: "its metadata has no directory" }
+    let parent = parent_of(dir, item.identifier) ?? fail search.Unread { why: "its directory ${core.text.quoted(dir)} does not hold it by name" }
+    let seeds: Vec<str> = []
+    for host in [meta.d1, meta.d2] { if host is .Some(h) { if is_host(h) { seeds.push("${item.scheme}://$h$parent/") } } }
+    if seeds.is_empty() { fail search.Unread { why: "its metadata names no server" } }
+    seeds
+}
+
+fn parent_of(dir: str, identifier: str) -> Option<str> {
+    let tail = "/$identifier"
+    if !dir.ends_with(tail) { return .None }
+    let parent = dir[0..dir.len() - tail.len()].clone()
+    let rest = core.text.after(parent, "/") ?? return .None
+    for name in core.text.split(rest, "/") { if !is_identifier(name) { return .None } }
+    .Some(parent)
+}
+
+fn is_host(h: str) -> bool {
+    for i in 0..h.len() {
+        let b = std.text.byte(h, i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' && b != ':' { return false }
+    }
+    !h.is_empty()
+}

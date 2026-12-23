@@ -1,0 +1,88 @@
+/// Where a torrent's web seeds send the request for one of its files.
+///
+/// A web seed can answer each file with a redirect to a server that holds it. libtorrent turns each redirect
+/// into a web seed that has only that file, so a piece that spans two files has no source. A redirect that
+/// keeps the file's path names a folder that serves every file, and libtorrent downloads from that folder as
+/// from any web seed.
+namespace search.redirect
+
+/// The names a relative or absolute path is made of, as `std::path::Path` lists them.
+fn names(file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if file.starts_with("/") { out.push("/") }
+    let parts = core.text.split(file, "/")
+    for i in 0..parts.len() {
+        if parts[i].is_empty() || (parts[i] == "." && !(i == 0)) { continue }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+/// The URL libtorrent asks the web seed `seed` for `file`, a path that starts with the torrent's name.
+pub fn request(seed: str, file: str) -> Option<std.url.Url> {
+    let url = search.parse_url(seed) ?? return .None
+    if !search.is_http(url) { return .None }
+    let path = url.path.clone()
+    if path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    for name in names(file) {
+        if name == "." || name == ".." { continue }
+        path.push("/")
+        path.push(segment(name))
+    }
+    if path.is_empty() { path = "/" }
+    .Some(search.with_path(url, path))
+}
+
+/// `name` as one segment of a path. A line break or a tab in it is left out.
+fn segment(name: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..name.len() {
+        let b = std.text.byte(name, i)
+        if b == '\n' || b == '\r' || b == '\t' { continue }
+        let kept = b > ' ' && b < 0x7F && b != '"' && b != '<' && b != '>' && b != '`' && b != '#' && b != '?' && b != '{' && b != '}' && b != '/' && b != '%' && b != '\\'
+        if kept { out.push(b) } else { for d in std.bytes.of_str("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}") { out.push(d) } }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The web seed that serves the torrent from where the request `asked` for `file` landed. None when no redirect
+/// moved the request, and when the redirect leads to that one file only, such as a signed link or a renamed copy.
+pub fn root(file: str, asked: std.url.Url, landed: std.url.Url) -> Option<str> {
+    if landed.text == asked.text || landed.query.is_some() { return .None }
+    let names = names(file)
+    if !landed.path.starts_with("/") { return .None }
+    let segments = core.text.split(landed.path[1..landed.path.len()], "/")
+    if names.is_empty() || segments.len() < names.len() { return .None }
+    let folder = segments.len() - names.len()
+    for i in 0..names.len() { if (decoded(segments[folder + i]) ?? return .None) != names[i] { return .None } }
+    let path = "/"
+    for i in 0..folder {
+        path.push(segments[i])
+        path.push("/")
+    }
+    let end = std.text.find(landed.text, "#") ?? landed.text.len()
+    let bare = search.parse_url(landed.text[0..end]) ?? return .None
+    .Some(search.with_path(bare, path).text.clone())
+}
+
+/// `segment` with its `%XX` read. None when that is not UTF-8.
+fn decoded(segment: str) -> Option<str> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < segment.len() {
+        let b = std.text.byte(segment, i)
+        if b == '%' && i + 2 < segment.len() {
+            if std.enc.hex_nibble(std.text.byte(segment, i + 1)) is .Some(high) {
+                if std.enc.hex_nibble(std.text.byte(segment, i + 2)) is .Some(low) {
+                    out.push(high * 16 + low)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    let read: Option<str> = try std.text.from_utf8_slice(out)
+    read
+}
