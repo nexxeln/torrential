@@ -87,13 +87,15 @@ pub linear struct Reach {
     /// The folders looked in. What is inside one answers with the nearest of them above it.
     looked: std.BTreeMap<str, Answers>
     looks: u64
+    /// Whether a folder answered while the engine asked about another, which [[Reach.catch_up]] says.
+    news: bool
 }
 
 /// `reached` are folders the engine has looked in already. `looking` takes the looks from `asks`.
 pub fn Reach.new(asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, reached: Vec<str>) -> Reach {
     let looked: std.BTreeMap<str, Answers> = std.BTreeMap.new()
     for dir in reached { looked.insert(dir.clone(), .Yes) }
-    Reach { asks: asks.sink(), answers: answers.with_receiver({ r => r.share() }), looked, looks: 0 }
+    Reach { asks: asks.sink(), answers: answers.with_receiver({ r => r.share() }), looked, looks: 0, news: false }
 }
 
 /// Lets the tasks that look end, once every look has come back.
@@ -160,7 +162,7 @@ pub fn Reach.ask(mut r: Reach, dir: str, move what: Look) -> Found needs { std.s
         let spent = std.sys.Clock.now() - since
         let came = r.next(if spent >= ANSWER_WITHIN { 0 } else { ANSWER_WITHIN - spent })
         match move came {
-            .Some(a) => if a.look == look { return move a.found } else { let _ = r.arrived(a) },
+            .Some(a) => if a.look == look { return move a.found } else { r.news = r.arrived(a) || r.news },
             .None => {
                 r.looked.insert(folder, .Waiting { look, since, said: false })
                 fail waiting_for(dir)
@@ -172,7 +174,8 @@ pub fn Reach.ask(mut r: Reach, dir: str, move what: Look) -> Found needs { std.s
 /// Notes the folders that answered since the last call, and says in the log once which of those still waited for have
 /// taken longer than `SAY_AFTER`. Answers whether any answered.
 pub fn Reach.catch_up(mut r: Reach, now: u64) -> bool needs { std.sys.Clock, std.sys.Stdio } {
-    let any = false
+    let any = r.news
+    r.news = false
     loop {
         let came = r.next(0)
         match move came { .Some(a) => any = r.arrived(a) || any, .None => break }

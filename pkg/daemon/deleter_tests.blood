@@ -239,6 +239,27 @@ test "files in a folder that stops answering stay until it answers" {
     }
 }
 
+fn answered_meanwhile(mut p: Place) needs { Sys, FakeDisk } fails { core.Error, std.sys.IoError } {
+    let slow = "${p.root}-elsewhere"
+    FakeDisk.stall(slow)
+    expect(!p.reach.reach(slow))
+    FakeDisk.let_go(slow)
+    std.sys.Clock.sleep(std.time.millis(200))
+    // The answer of `slow` is there when the engine asks about another folder.
+    let _ = p.reach.ask(p.root, .Lineage)?
+    expect(p.reach.catch_up(std.sys.Clock.now()))
+    expect(p.reach.reached(slow))
+    expect(!p.reach.catch_up(std.sys.Clock.now()))
+}
+
+test "a folder that answers while the engine asks about another is news all the same" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("deleter")?
+        defer tmp.close()?
+        provide { Disk.Fake(plain_disk()) } { in_place(host.real_path(tmp.path()) ?? "", { mut p => let done: Option<()> = try answered_meanwhile(mut p); expect(done.is_some()) })? }
+    }
+}
+
 fn saved_in_between(mut p: Place) needs { Sys, FakeDisk } fails { core.Error, std.sys.IoError } {
     let dir = "${p.root}/downloads"
     write("$dir/notes.txt", "the download's notes")?
