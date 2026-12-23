@@ -121,7 +121,7 @@ pub fn heartbeat_ms(timeout: Option<u64>) -> u64 {
 }
 
 /// How long a wait lasts when no person watches it, in milliseconds.
-const DEFAULT_WAIT: u64 = 100_000
+pub const DEFAULT_WAIT: u64 = 100_000
 
 pub fn wait_run(m: cli.args.Matches, mut s: Session, interrupts: Interrupts) -> u8
     needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
@@ -235,11 +235,11 @@ pub struct Shown {
     each: Vec<Vec<str>> = []
 }
 
-pub fn Shown.lines(mode: cli.output.Mode, timeout: Option<u64>) -> Shown needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn Shown.lines(mode: cli.output.Mode, timeout: Option<u64>) -> Shown needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     Shown { bars: false, mode, every: heartbeat_ms(timeout) * MS, beat: std.sys.Clock.now(), live: cli.output.Live.new(false) }
 }
 
-pub fn Shown.bars() -> Shown needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn Shown.bars() -> Shown needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     Shown { bars: true, mode: .Human, every: 500 * MS, beat: 0, live: cli.output.Live.new(true) }
 }
 

@@ -131,7 +131,7 @@ fn close_inherited() needs { std.sys.Fs, std.os.Libc } {
     if listed is .Some(entries) {
         for e in entries { if core.text.parse_u32(e.name) is .Some(n) { if n <= 2147483647 { open.push(n.to_i32()) } } }
     } else {
-        for n in 3..1024 { open.push(n.to_i32()) }
+        for n in 3..std.num.min(std.os.nofile_soft_limit(), 65536) { open.push(n.to_i32()) }
     }
     for fd in open { if fd > 2 { std.os.close_quiet(std.os.from_raw(fd)) } }
 }

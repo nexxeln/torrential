@@ -13,6 +13,14 @@ test "how a command prints follows the terminal, the flag and the agent" {
     for c in cases { assert Mode.detect(c.0, c.1, daemon.Env.of([(c.2.clone(), c.3.clone())])) == c.4 }
 }
 
+test "a terminal without TERM shows colours on Windows and not elsewhere" {
+    for windows in [true, false] {
+        assert obeys(.None, windows) == windows
+        assert obeys(.Some(false), windows)
+        assert !obeys(.Some(true), windows)
+    }
+}
+
 @derive(std.Json)
 struct Ok { ok: bool }
 

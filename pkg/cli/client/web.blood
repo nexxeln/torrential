@@ -10,7 +10,7 @@ struct Web {
 
 /// Opens the web app of the engine this torrential drives. A browser that is not paired with an engine on another
 /// machine gets its pairing page first.
-pub fn web_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host } fails { core.Error } {
+pub fn web_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     let url = conn.engine.address().text()
     let opened = !m.has("no_open") && mode != .Json
     if opened { daemon.player.open_url(url, env)? }

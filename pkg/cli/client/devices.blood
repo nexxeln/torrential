@@ -72,7 +72,7 @@ pub fn blocks(rows: Vec<str>) -> str {
     out
 }
 
-pub fn devices_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Host } fails { core.Error } {
+pub fn devices_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     let adding = m.command == "devices add"
     let request: core.Request = match m.command { "devices add" => .AddDevice, "devices remove" => .RemoveDevice { id: m.text("id") ?? "" }, _ => .Devices }
     match conn.ask(request)? {

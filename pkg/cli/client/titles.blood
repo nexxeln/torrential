@@ -241,7 +241,7 @@ fn findable(e: core.Error, video: core.VideoRef) -> core.Error {
     e.clone().hinted("run torrential title $title to list its episodes").then("torrential title $title")
 }
 
-pub fn titles_run(conn: Conn, words: Vec<str>, mode: cli.output.Mode) -> u8 needs { std.sys.Host } fails { core.Error } {
+pub fn titles_run(conn: Conn, words: Vec<str>, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     let words = core.text.join(words, " ")
     match conn.ask(.Titles { words: words.clone() })? {
         .Titles { titles } => cli.output.emit(mode, titles_doc(titles, words), std.json.encode(core.Response.Titles { titles })),
@@ -249,7 +249,7 @@ pub fn titles_run(conn: Conn, words: Vec<str>, mode: cli.output.Mode) -> u8 need
     }
 }
 
-pub fn title_run(conn: Conn, video: core.VideoRef, mode: cli.output.Mode) -> u8 needs { std.sys.Host } fails { core.Error } {
+pub fn title_run(conn: Conn, video: core.VideoRef, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     match (try conn.ask(.Title { id: video.title.clone() })) {
         .Ok(.Title { title }) => cli.output.emit(mode, title_doc(title), std.json.encode(core.Response.Title { title: title.clone() })),
         .Ok(other) => fail findable(unexpected(other), video),
@@ -257,7 +257,7 @@ pub fn title_run(conn: Conn, video: core.VideoRef, mode: cli.output.Mode) -> u8 
     }
 }
 
-pub fn sources_run(conn: Conn, video: core.VideoRef, mode: cli.output.Mode) -> u8 needs { std.sys.Host } fails { core.Error } {
+pub fn sources_run(conn: Conn, video: core.VideoRef, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     match (try conn.ask(.Sources { video: video.clone() })) {
         .Ok(.Sources { sources }) => cli.output.emit(mode, sources_doc(sources, daemon.log.now()), cli.output.typed("sources", sources)),
         .Ok(other) => fail findable(unexpected(other), video),

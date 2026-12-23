@@ -24,18 +24,20 @@ fn Limiter.allows(mut l: Limiter, now: u64) -> bool {
 }
 
 /// Whether standard error is a terminal that can redraw a line.
-pub fn redraws() -> bool needs { std.sys.Env, std.sys.Stdio } {
+pub fn redraws() -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
     if !std.sys.Stdio.is_tty(2) { return false }
-    match std.sys.Env.var("TERM") { .Some(term) => term != "dumb", .None => false }
+    let dumb: Option<bool> = match std.sys.Env.var("TERM") { .Some(term) => .Some(term == "dumb"), .None => .None }
+    obeys(dumb, std.os.target() is .Windows) && console_obeys(2)
 }
 
 /// Whether a bar shows its colours, which follows standard output as indicatif's styles do.
-fn bar_colors() -> bool needs { std.sys.Env, std.sys.Stdio } {
+fn bar_colors() -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let forced = match std.sys.Env.var("CLICOLOR_FORCE") { .Some(v) => v != "0", .None => false }
     if forced { return true }
     if !std.sys.Stdio.is_tty(1) || std.sys.Env.var("NO_COLOR").is_some() { return false }
-    if (std.sys.Env.var("TERM") ?? "dumb") == "dumb" { return false }
-    std.sys.Env.var("CLICOLOR") != Option.Some("0")
+    // A Windows console shows them whatever `TERM` says.
+    let shows = if std.os.target() is .Windows { console_obeys(1) } else { (std.sys.Env.var("TERM") ?? "dumb") != "dumb" }
+    shows && std.sys.Env.var("CLICOLOR") != Option.Some("0")
 }
 
 /// The lines at the bottom of the terminal that are drawn again and again.
@@ -48,7 +50,7 @@ pub struct Live {
     limit: Limiter
 }
 
-pub fn Live.new(on: bool) -> Live needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn Live.new(on: bool) -> Live needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     Live { shown: on && redraws(), colors: bar_colors(), limit: Limiter.new(50_000_000, 20, std.sys.Clock.now()) }
 }
 
@@ -190,7 +192,7 @@ fn Spinner.stop(move s: Spinner) needs { std.sys.Stdio, std.os.Libc } {
 /// How far a copy has come, with its speed and the time left.
 pub struct Transfer { live: Live, total: u64, at: u64 = 0, asks: Limiter, speed: Speed }
 
-pub fn Transfer.new(on: bool, total: u64) -> Transfer needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn Transfer.new(on: bool, total: u64) -> Transfer needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let now = std.sys.Clock.now()
     Transfer { live: Live.new(on), total, asks: Limiter.new(1_000_000, 10, now), speed: Speed { seen: 0, last: now, start: now } }
 }

@@ -29,7 +29,7 @@ fn indexer_row(i: core.Indexer) -> Vec<cli.output.Cell> {
     ]
 }
 
-pub fn indexers_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Host } fails { core.Error } {
+pub fn indexers_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     let request: core.Request = match m.command {
         "indexers add" => .AddIndexer { url: m.text("url") ?? "", name: m.text("name"), key: match m.text("key") { .Some(k) => core.ApiKey.new(k), .None => .None } },
         "indexers remove" => .RemoveIndexer { name: m.text("name") ?? "" },

@@ -156,10 +156,22 @@ test "help folds at the terminal's width, and says more when asked at length" {
     assert help(program(), "torrential", false, 100, true).contains("\u{1b}[1m\u{1b}[4mUsage:\u{1b}[0m \u{1b}[1mtorrential\u{1b}[0m [OPTIONS] [COMMAND]")
 }
 
+/// What `-h` says of the option `id` of `command`.
+fn help_of(command: str, id: str) -> str {
+    for c in program().commands { if c.name == command { for a in c.args { if a.id == id { return a.help.clone() } } } }
+    ""
+}
+
 test "help and the docs name the values the code uses" {
     provide { std.sys.SystemFs } {
         let skill = std.sys.Fs.read_text("skills/torrential/SKILL.md")?
         let readme = std.sys.Fs.read_text("README.md")?
+        let cap = "${daemon.admission.DEFAULT_MAX_SIZE >> 30} GiB"
+        assert help_of("get", "max_size").ends_with("or $cap")
+        assert skill.contains("or $cap, and with `disk_full`")
+        let wait = cli.client.DEFAULT_WAIT / 1000
+        assert help_of("wait", "timeout").contains("Defaults to ${wait}s")
+        assert skill.contains("`wait` returns within $wait seconds")
         let plays = "${daemon.config.PLAYS_MAX >> 30} GiB"
         assert skill.contains("once they pass $plays")
         assert readme.contains("capped at $plays")

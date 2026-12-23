@@ -77,6 +77,8 @@ if ($Service) {
   Must 'engine uninstall'
   & schtasks /Query /TN "torrential engine" 2>$null
   if ($LASTEXITCODE -eq 0) { throw 'the task stays' }
+  $status = & "$dir\torrential.exe" engine status --json | ConvertFrom-Json
+  if ($status.engine -ne 'stopped') { throw 'the engine the task started stays' }
   $global:LASTEXITCODE = 0
 }
 & "$dir\torrential.exe" engine stop

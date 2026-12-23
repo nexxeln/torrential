@@ -367,9 +367,12 @@ test "the engine holds no descriptor its client inherited" {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()
-        let cmd = home.command_of("/bin/sh", ["-c", "exec 9>&1 >/dev/null 2>&1; exec \"$$0\" status", home.program.clone()])
+        // The run ends once nobody holds descriptor 9, which has 5 seconds from when the client exits.
+        let exited = home.path("exited")
+        let cmd = home.command_of("/bin/sh", ["-c", "exec 9>&1 >/dev/null 2>&1; \"$$0\" status; code=$$?; : > '$exited'; exit $$code", home.program.clone()])
         cmd.timeout_ns = 60 * S
         assert ran(cmd)? == Run { code: 0, out: "", err: "" }
+        assert std.sys.Clock.wall().ns - std.sys.Fs.stat(exited)?.modified.ns < 5_000_000_000
         assert home.engine()?.is_some()
     }
 }

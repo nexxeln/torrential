@@ -45,7 +45,7 @@ pub fn search_doc(result: core.SearchResult, now: i64) -> cli.output.Doc {
 /// `words` as a person types them in a shell.
 fn shell_words(words: Vec<str>) -> str { core.text.join([cli.output.shell_word(core.text.sanitize(w)) for w in words], " ") }
 
-pub fn search_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Host } fails { core.Error } {
+pub fn search_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     let timeout = std.num.min<u64>(duration_of(m, "timeout") ?? 0, 4_294_967_295)
     let query = core.SearchQuery {
         text: core.text.join(m.texts("words"), " "),

@@ -195,7 +195,7 @@ fn pair(address: daemon.wire.Address, code: str) -> Remote needs { std.sys.Host 
     fail core.Error.new(.NotPaired, "the engine at ${address.text()} refused to pair with HTTP ${head.status}: ${if why == "" { "no reason given" } else { why }}")
 }
 
-fn shown(mode: cli.output.Mode, connected: Connected) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+fn shown(mode: cli.output.Mode, connected: Connected) -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let doc = match connected {
         .Local => cli.output.Doc {
             body: .Fields { title: [], fields: [("engine", cli.output.styled("this machine's", .Mint))] },

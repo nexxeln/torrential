@@ -166,17 +166,17 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 
 | Module | Lines | State |
 |---|---:|---|
-| `cli.rs` | 808 | Open: the test "help and the docs name the values the code uses" leaves out four of the eight checks: "or 50 GiB" in the help of `get --max-size` and in SKILL.md, and the 100 seconds of `wait` in both |
+| `cli.rs` | 808 | Done |
 | `client/changes.rs` | 86 | Done |
 | `client/connect.rs` | 502 | Done |
 | `client/devices.rs` | 196 | Done |
 | `client/doctor/mod.rs` | 251 | Done |
 | `client/doctor/probe.rs` | 70 | Done |
-| `client/engine.rs` | 186 | Open: on Windows `engine uninstall` leaves the engine running, where 0.8.1 stops it once the task is gone |
+| `client/engine.rs` | 186 | Done; stopping the engine after `engine uninstall` on Windows has not run there yet |
 | `client/files.rs` | 121 | Done |
 | `client/get.rs` | 159 | Done |
 | `client/indexers.rs` | 125 | Done |
-| `client/launch.rs` | 248 | Open: when `/dev/fd` cannot be listed, descriptors above 1023 stay open, where 0.8.1 goes to the limit, at most 65,536. The test of inherited descriptors allows 60 s, not 5 s. Also: the Windows parts ran in Wine only |
+| `client/launch.rs` | 248 | Done; the Windows parts ran in Wine only |
 | `client/mod.rs` | 282 | Done |
 | `client/play.rs` | 452 | Done |
 | `client/pull.rs` | 419 | Done |
@@ -197,10 +197,10 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `completions.rs` | 54 | Done |
 | `main.rs` | 162 | Done; the Windows parts ran in Wine only |
 | `output/format.rs` | 119 | Done |
-| `output/mod.rs` | 368 | Open: on Windows, where `TERM` is seldom set, no colour, spinner or bar shows. 0.8.1 shows them unless `TERM` is `dumb`, and asks an older console to take colours |
+| `output/mod.rs` | 368 | Done; colours, spinner and bars without `TERM` have not run on Windows yet. A console that cannot take control sequences gets none of them, where 0.8.1 draws them through the console's own calls |
 | `output/theme.rs` | 44 | Done |
-| `schema.rs` | 232 | Open: the test of the flags does not check that the flag with `done` and `metadata` is `--until` |
-| `skill.rs` | 647 | Open: the test of a second install counts the files, where 0.8.1 compares the whole tree. Also: the Windows parts ran in Wine only |
+| `schema.rs` | 232 | Done |
+| `skill.rs` | 647 | Done; the Windows parts ran in Wine only |
 
 ## tui
 

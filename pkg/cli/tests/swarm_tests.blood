@@ -27,11 +27,12 @@ fn state(job: std.json.Value) -> str { at(job, "state") }
 
 fn verified(job: std.json.Value) -> u64 { core.text.parse_u64(at(job, "progress.verified")) ?? 0 }
 
-/// The download, once `done` says yes to it or a minute has passed.
+/// The download, once `done` says yes to it, which it has a minute for.
 fn Home.until(h: Home, id: str, done: |std.json.Value| -> bool) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
     let until = std.sys.Clock.now() + 60 * S
     let job = h.job(id)
-    while !done(job) && std.sys.Clock.now() < until {
+    while !done(job) {
+        assert std.sys.Clock.now() < until
         std.sys.Clock.sleep(std.time.millis(100))
         job = h.job(id)
     }
@@ -330,9 +331,10 @@ test "a killed engine resumes by itself without downloading verified pieces agai
             assert home.crash()
             let sent = seeder.uploaded_once_alone()
             assert home.change("resume $short") == "already_running"
+            assert home.ask("wait $short").code == 0
+            // The new engine answers before it logs its address, so this looks once the download is done.
             let now = home.logged_addresses()
             assert now.len() > listened.len() && now[now.len() - 1] == listened[listened.len() - 1]
-            assert home.ask("wait $short").code == 0
             assert seeder.uploaded() - sent <= f.total() - before
             seeder.stop()
             std.tasks.Task.join_ok(move serving)

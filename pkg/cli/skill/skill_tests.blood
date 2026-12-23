@@ -16,6 +16,21 @@ fn put(path: str, text: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } 
     daemon.files.write_atomic(path, text)?
 }
 
+/// Everything under `dir`: each folder, where each link leads, and what each file holds.
+fn tree(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        let path = "$dir/${e.name}"
+        match std.sys.Fs.stat(path)?.kind {
+            .Dir => { out.push("$path dir"); for inner in tree(path)? { out.push(inner.clone()) } }
+            .Symlink => out.push("$path -> ${std.sys.Fs.read_link(path)?}"),
+            _ => out.push("$path ${std.text.from_utf8_lossy(std.sys.Fs.read(path)?)}"),
+        }
+    }
+    std.slice.sort(mut out)
+    out
+}
+
 const BOTH_UP_TO_DATE: str = "agents up_to_date, claude up_to_date"
 
 test "the skill in the binary is the one in the repository" {
@@ -34,8 +49,10 @@ test "install writes the copy and links claude to it, and twice changes nothing"
         assert std.sys.Fs.read_link(l.link)? == "../../.agents/skills/torrential"
         assert std.sys.Fs.resolve(l.link)? == std.sys.Fs.resolve(l.copy)?
         assert std.sys.Fs.read_text("${l.copy}/.torrential.json")? == "{\n  \"managed_by\": \"torrential\",\n  \"version\": \"0.1.0\",\n  \"sha256\": \"${daemon.files.sha256(SKILL)}\"\n}"
+        let before = tree(dir.path())?
+        assert before.len() == 8
         assert said(l.install(.All, false, now(), writes(false))?) == BOTH_UP_TO_DATE
-        assert std.sys.Fs.list(l.copy)?.len() == 2
+        assert tree(dir.path())? == before
     }
 }
 

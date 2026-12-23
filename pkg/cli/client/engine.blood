@@ -67,7 +67,12 @@ pub fn engine_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -
             if running(paths, env)? is .Some(conn) { let _ = stop(conn, .Asked)? }
             service_report(daemon.service.install(env, paths)?, mode)
         }
-        _ => service_report(daemon.service.uninstall(env, paths)?, mode),
+        _ => {
+            let report = daemon.service.uninstall(env, paths)?
+            // Task Scheduler leaves running the engine its task started.
+            if report.manager == daemon.service.Manager.TaskScheduler && report.result is .Uninstalled { let _ = stop_asked(paths, env)? }
+            service_report(report, mode)
+        }
     }
 }
 
@@ -99,7 +104,7 @@ fn engine_report(paths: daemon.Paths, env: daemon.Env) -> EngineReport needs { s
     }
 }
 
-fn service_report(r: daemon.service.Report, mode: cli.output.Mode) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+fn service_report(r: daemon.service.Report, mode: cli.output.Mode) -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let result = match r.result { .Installed => "installed", .AlreadyInstalled => "already_installed", .Uninstalled => "uninstalled", .NotInstalled => "not_installed" }
     let doc = cli.output.Doc {
         body: .Fields { title: [], fields: [("result", cli.output.cell(result)), ("manager", cli.output.cell(r.manager.name())), ("unit", cli.output.cell(r.unit))] },

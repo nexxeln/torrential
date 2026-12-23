@@ -1,17 +1,25 @@
 namespace cli.output
 
 /// Whether colour may go to the stream `fd`, 1 or 2: what `NO_COLOR`, `CLICOLOR_FORCE` and `CLICOLOR` ask for, and
-/// else whether it is a terminal that shows colour.
-pub fn has_color(fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio } {
+/// else whether it is a terminal that shows colour. A Windows console is asked to take colours, and one that cannot gets none.
+pub fn has_color(fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } { wants_color(fd) && console_obeys(fd) }
+
+fn wants_color(fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio } {
     if is_set("NO_COLOR") { return false }
     if is_set("CLICOLOR_FORCE") { return true }
     let asked = std.sys.Env.var_bytes("CLICOLOR")
     if asked is .Some(v) { if v.view_of() == b"0" { return false } }
     if !std.sys.Stdio.is_tty(fd) { return false }
-    let term = std.sys.Env.var_bytes("TERM")
-    let shows = match term { .Some(t) => t.view_of() != b"dumb", .None => false }
-    shows || asked.is_some() || std.sys.Env.var_bytes("CI").is_some()
+    let dumb: Option<bool> = match std.sys.Env.var_bytes("TERM") { .Some(t) => .Some(t.view_of() == b"dumb"), .None => .None }
+    obeys(dumb, std.os.target() is .Windows) || asked.is_some() || std.sys.Env.var_bytes("CI").is_some()
 }
+
+/// Whether a terminal takes control sequences, by whether its `TERM` is `dumb`. Windows seldom sets `TERM`, so there a
+/// terminal without one takes them.
+fn obeys(dumb: Option<bool>, windows: bool) -> bool { !(dumb ?? !windows) }
+
+/// Asks the Windows console at `fd`, if there is one, to take control sequences. False where it cannot.
+fn console_obeys(fd: i32) -> bool needs { std.os.Libc } { std.sys.enable_vt_if_console(fd) }
 
 fn is_set(name: str) -> bool needs { std.sys.Env } { match std.sys.Env.var_bytes(name) { .Some(v) => v.len() > 0, .None => false } }
 
@@ -40,30 +48,30 @@ pub fn say_err(line: str) needs { std.sys.Stdio, std.sys.Process } { must(try st
 
 /// Writes `text` to standard output, without its styles where they would not show. The program ends with 101 when that
 /// fails, unless the reader has left.
-pub fn print(text: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+pub fn print(text: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     if text != "" { must_unless_left(try std.sys.Stdio.write_out(shown(text, 1)), "out") }
 }
 
 /// The same to standard error.
-pub fn print_err(text: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Process } { print_err_as(text, has_color(2)) }
+pub fn print_err(text: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } { print_err_as(text, has_color(2)) }
 
 /// The same for a caller that knows whether colour shows.
 pub fn print_err_as(text: str, colors: bool) needs { std.sys.Stdio, std.sys.Process } {
     if text != "" { must_unless_left(try std.sys.Stdio.write_err_bytes(if colors { text.clone() } else { plain(text) }), "err") }
 }
 
-fn shown(text: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } { if has_color(fd) { text.clone() } else { plain(text) } }
+fn shown(text: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio, std.os.Libc } { if has_color(fd) { text.clone() } else { plain(text) } }
 
 /// Writes `text` to standard output, without its styles where they would not show, and goes on when that fails.
-pub fn offer(text: str) needs { std.sys.Env, std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(shown(text, 1)) }
+pub fn offer(text: str) needs { std.sys.Env, std.sys.Stdio, std.os.Libc } { let _ = try std.sys.Stdio.write_out(shown(text, 1)) }
 
 /// Prints `doc` as `mode` does. Every command that prints a document exits with 0, even when nobody could read it.
-pub fn emit(mode: Mode, doc: Doc, payload: str) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn emit(mode: Mode, doc: Doc, payload: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
     offer(render(mode, doc, payload))
     0
 }
 
-pub fn print_error(mode: Mode, e: core.Error) needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+pub fn print_error(mode: Mode, e: core.Error) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     let out = error(mode, e)
     print(out.stdout)
     print_err(out.stderr)

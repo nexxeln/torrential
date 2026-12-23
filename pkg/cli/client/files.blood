@@ -81,7 +81,7 @@ pub fn file_list(conn: Conn, target: core.Target) -> core.FilesReply
     match conn.ask(.Files { target: target.clone(), timeout_ms: core.METADATA_WAIT_MS.to_u32() })? { .Files { files } => files, other => fail unexpected(other) }
 }
 
-pub fn files_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode, cwd: str) -> u8 needs { std.sys.Host } fails { core.Error } {
+pub fn files_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode, cwd: str) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     let files = file_list(conn, read_target(m.text("reference") ?? "", cwd)?)?
     let globs = m.texts("files")
     let matched: Option<FileMatch> = if globs.is_empty() { .None } else { .Some(keep_matching(mut files, globs)?) }

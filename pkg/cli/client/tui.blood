@@ -12,7 +12,7 @@ pub fn tui_run(env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Ca
 
 /// Ends the process once the terminal is as it was, or starts the torrential an update installed in its place, since a
 /// question to the engine may still wait for its answer.
-layer TuiEnding(env: daemon.Env): tui.Ending needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+layer TuiEnding(env: daemon.Env): tui.Ending needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc } {
     fn ended(how: Result<tui.Exit, str>) {
         let done: Result<(), core.Error> = try {
             match how {

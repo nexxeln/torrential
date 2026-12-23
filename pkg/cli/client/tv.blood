@@ -87,7 +87,7 @@ pub fn tv_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode, cwd: str) 
     cast_shown(conn.ask(.CastControl { tv: m.text("tv"), action })?, mode)?
 }
 
-fn cast_shown(reply: core.Response, mode: cli.output.Mode) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { core.Error } {
+fn cast_shown(reply: core.Response, mode: cli.output.Mode) -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } fails { core.Error } {
     match reply {
         .Cast { cast } => cli.output.emit(mode, cast_doc(cast), cli.output.typed("cast", cast)),
         other => fail unexpected(other),
