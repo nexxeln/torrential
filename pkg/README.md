@@ -119,6 +119,7 @@ Compare with the Rust version whenever the code has an answer that can be printe
 - In the web app, a sentence that begins with a letter whose capital is several letters, such as `ß`, keeps that letter small. The original wrote `SS`.
 - The web app's requests hold their JSON members in another order, and write a whole number of seconds as `400.0`.
 - The web app refuses an answer of the engine that lacks a field or holds an unknown word. The original checked nothing. The engine writes neither.
+- A state database whose file ends inside its last page, or with some kinds of damage inside an index, does not start the engine. 0.8.1 started, and met the damage later or never. The reason given for a damaged page is SQLite's general one, "database disk image is malformed", where 0.8.1 also named the page.
 - In Chromium 94, which TVs of 2023 have, the web app stays blank: the browser refuses WebAssembly under the page's policy. The original opened there without its styles, as that browser has no cascade layers. In Chromium 108, which TVs of 2024 have, both work.
 - On Windows, a player that is a console program gets a console window of its own, a file in use can read as "Access is denied.", and an error's code is the most common one of its kind.
 - The engine keeps fewer connections open at once: 97 event streams to the web app at last count, where 0.8.1 kept 700. Up to 64 of those places can be held by devices that are not paired.

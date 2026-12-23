@@ -115,3 +115,41 @@ test "saves fill the room kept at the end of the log, and are all there without 
         assert run(path, "SELECT count(*) FROM tombstones")? == 1521
     }
 }
+
+test "a database with a row its rules forbid is refused, as SQLite's quick_check does" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let ruled = 0
+        for step in migrations() { ruled += step.split(" CHECK (").len() - 1 }
+        // Every rule of the schema is one of these.
+        assert ruled == 10 && rules().len() == 7
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let _ = Db.connect(path)?
+        let _ = run(path, "INSERT INTO library (title, kind, name, saved_at) VALUES ('tt1', 'film', 'A', 1)")?
+        let _ = Db.connect(path)?
+        (Db { path: path.clone() }).empty_log()?
+        let bytes = std.sys.Fs.read(path)?
+        let row: [u8] = "tt1film"
+        let at: u64 = 0
+        while bytes.view_of()[at..at + row.len] != row { at += 1 }
+        bytes[at + 4] = 0x6c
+        bytes[at + 5] = 0x69
+        std.sys.Fs.write(path, bytes)?
+        assert refused(path).message == "the state database $path is damaged: CHECK constraint failed in library"
+    }
+}
+
+test "a page size SQLite does not have means the file is not a database" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let _ = Db.connect(path)?
+        let bytes = std.sys.Fs.read(path)?
+        bytes[16] = 0
+        bytes[17] = 7
+        std.sys.Fs.write(path, bytes)?
+        assert refused(path).message == "the state database $path is damaged: file is not a database"
+    }
+}

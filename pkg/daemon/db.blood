@@ -33,12 +33,32 @@ fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs, std.sys.Cl
         fail corrupt(path, "SQLite could not switch to WAL mode and is in $mode mode")
     }
     configure(path, mut conn)?
-    if existed {
-        let check = first_text(path, mut conn, "PRAGMA integrity_check")?
-        if check != "ok" { fail corrupt(path, check) }
-    }
+    if existed { check_rules(path, mut conn)? }
     migrate(path, mut conn, steps)?
     Db { path: path.clone() }
+}
+
+/// The CHECK rules of each table.
+fn rules() -> Vec<(str, str)> {
+    [
+        ("jobs", "intent IN ('running', 'paused', 'done', 'failed') AND (intent = 'done') = (finished_at IS NOT NULL) AND (intent = 'failed') = (error IS NOT NULL)"),
+        ("job_titles", "played IN (0, 1)"),
+        ("watched", "position >= 0 AND (duration IS NULL OR duration > 0)"),
+        ("library", "kind IN ('film', 'series')"),
+        ("devices", "length(token_hash) = 32"),
+        ("plays", "by_hand IN (0, 1)"),
+        ("plays_folder", "one = 1"),
+    ]
+}
+
+/// Refuses a database with a row that breaks its table's rules, as SQLite's `quick_check` does. The rest of what that looks for,
+/// bsqlite has found by now: it walks every page as it opens a file it was not told to trust.
+fn check_rules(path: str, mut conn: bsqlite.Database) needs { std.sys.Fs } fails { core.Error } {
+    for r in rules() {
+        // An older database, which is still to be migrated, does not have every table.
+        if first_int(path, mut conn, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = '${r.0}'")? == 0 { continue }
+        if first_int(path, mut conn, "SELECT count(*) FROM ${r.0} WHERE NOT (${r.1})")? != 0 { fail corrupt(path, "CHECK constraint failed in ${r.0}") }
+    }
 }
 
 /// How long a new connection waits for another that is writing, until `configure` says otherwise.
@@ -54,10 +74,29 @@ fn unlocked(path: str, checked: bool) -> bsqlite.Database needs { std.sys.Fs, st
                 conn.set_busy_timeout(std.time.nanos(OPEN_WAIT))
                 return move conn
             }
-            .Err(e) => if !(e is .Busy) || std.sys.Clock.now() >= deadline { fail e }
+            .Err(e) => {
+                if e is .Busy && !page_size_valid(path) { fail .InvalidHeader }
+                if !(e is .Busy) || std.sys.Clock.now() >= deadline { fail e }
+            }
         }
         std.sys.Clock.sleep(std.time.millis(5))
     }
+}
+
+/// Whether the header of the database at `path` gives a page size that SQLite has. bsqlite says of a file with another one that it
+/// is in use.
+fn page_size_valid(path: str) -> bool needs { std.sys.Fs } {
+    let size: Option<u64> = try {
+        let file = std.sys.Fs.open(path, .Read)?
+        let bytes = std.bytes.Bytes.new()
+        let read: Option<u64> = try std.sys.Fs.read_at(file, 16, 2, mut bytes)
+        std.sys.Fs.close(file)?
+        if read != Option.Some(2) { return true }
+        let b = bytes.view_of()
+        b[0].to_u64() * 256 + b[1].to_u64()
+    }
+    // 65,536 does not fit, and is written as 1.
+    match size { .Some(n) => n == 1 || n >= 512 && n & (n - 1) == 0, .None => true }
 }
 
 /// A new connection, set up like every other.
