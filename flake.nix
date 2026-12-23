@@ -1,5 +1,5 @@
 {
-  description = "torrential development shell";
+  description = "A shell to build torrential in";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -10,10 +10,21 @@
     in {
       # Static libraries, so the binary loads no OpenSSL from the Nix store.
       # pkgsStatic.openssl would be musl on Linux, which a glibc link can't use.
-      devShells = forAll (pkgs: let openssl = pkgs.openssl.override { static = true; }; in {
+      devShells = forAll (pkgs: let
+        openssl = pkgs.openssl.override { static = true; };
+        llvm = pkgs.llvmPackages_20;
+      in {
         default = pkgs.mkShellNoCC {
+          # Blood's compiler comes from its own installer, as the README says. It takes its clang from
+          # BLOOD_CC, by path, so that cc and CC stay what the Rust version in crates/ builds with.
+          BLOOD_CC = "${llvm.clang.override { inherit (llvm) bintools; }}/bin/clang";
+          shellHook = ''
+            export PATH="$HOME/.blood/bin:$PATH"
+          '';
+          # First Blood's tools, then those of the Rust version.
           # Linux needs a compiler/linker using the same glibc as static OpenSSL.
-          packages = [ pkgs.cmake pkgs.ninja pkgs.pkg-config pkgs.boost.dev openssl.dev openssl.out pkgs.bun ]
+          packages = [ llvm.lld llvm.llvm pkgs.binaryen ]
+            ++ [ pkgs.cmake pkgs.ninja pkgs.pkg-config pkgs.boost.dev openssl.dev openssl.out pkgs.bun ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.stdenv.cc ];
           # Cargo links C++ through rustc, so expose the matching runtime as well.
           LD_LIBRARY_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux
@@ -23,6 +34,10 @@
           OPENSSL_LIB_DIR = "${openssl.out}/lib";
           OPENSSL_INCLUDE_DIR = "${openssl.dev}/include";
         };
+      });
+
+      packages = forAll (pkgs: {
+        default = throw "torrential has no Nix package yet. Install the finished program instead, which on Linux is one static file: https://github.com/nexxeln/torrential#install";
       });
     };
 }
