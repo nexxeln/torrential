@@ -320,3 +320,20 @@ fn on_one_connection(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core
 }
 
 test "two parts of the engine take turns on one connection" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => on_one_connection(path)? })? } }
+
+fn impossible_year(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let shelf = shelf_at(path)?
+    defer Shelf.close(move shelf)
+    shelf.save_title(core.TitleCard { id: core.TitleId.parse("tt0063350")?, kind: .Film, name: "Night of the Living Dead", year: .Some(1968), rating: .None }, 10)?
+    let db = Db { path: path.clone() }
+    let conn = db.open()?
+    let changed: Option<i64> = try conn.exec_params("UPDATE library SET year = 70000", [])
+    bsqlite.Database.close(move conn)
+    expect(changed.is_some())
+    let read: Result<Vec<core.TitleCard>, core.Error> = try shelf.saved()
+    let error = match read { .Ok(_) => fail core.Error.internal("a year of 70000 was read"), .Err(e) => e }
+    expect(error.code == core.ErrorCode.StateCorrupt)
+    expect(error.message == "$path: Integer 70000 out of range at index 3")
+}
+
+test "a saved title with a year no title has is an error, and the engine goes on" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => impossible_year(path)? })? } }

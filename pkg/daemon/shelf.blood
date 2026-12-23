@@ -70,6 +70,11 @@ fn Shelf.read(mut s: Shelf, sql: str, params: [bsqlite.OwnedVal]) -> Vec<core.Wa
 
 fn Shelf.unreadable(s: Shelf, what: str) -> core.Error { core.Error.new(.StateCorrupt, "${s.path} has an unreadable $what") }
 
+/// The error for the number `n` in the column `at` that is too large or too small for what it counts.
+fn Shelf.out_of_range(s: Shelf, n: i64, at: u64) -> core.Error {
+    core.Error.new(.StateCorrupt, "${s.path}: Integer $n out of range at index $at").hinted("see ${daemon.files.join(daemon.files.parent(s.path) ?? "", "engine.log")}")
+}
+
 pub fn Shelf.is_saved(mut s: Shelf, title: core.TitleId) -> bool needs { std.sys.Fs } fails { core.Error } {
     !rows(s.path, s.conn, "SELECT 1 FROM library WHERE title = ?1", [text(title.text())])?.is_empty()
 }
@@ -81,7 +86,7 @@ pub fn Shelf.saved(mut s: Shelf) -> Vec<core.TitleCard> needs { std.sys.Fs } fai
         let word = r.text(1) ?? ""
         let kind: core.TitleKind = match word { "film" => .Film, "series" => .Series, _ => fail s.unreadable("kind $word") }
         let id = match core.TitleId.of_text(r.text(0) ?? "") { .Some(id) => id, .None => fail s.unreadable("saved title") }
-        let year: Option<u16> = match r.int(3) { .Some(y) => .Some(y.to_u16()), .None => .None }
+        let year: Option<u16> = match r.int(3) { .Some(y) => if y >= 0 && y <= 65535 { .Some(y.to_u16()) } else { fail s.out_of_range(y, 3) }, .None => .None }
         let rating: Option<f64> = match r.real(4) { .Some(x) => .Some(core.one_decimal(x)), .None => .None }
         cards.push(core.TitleCard { id, kind, name: r.text(2) ?? "", year, rating })
     }
