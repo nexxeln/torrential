@@ -700,7 +700,7 @@ test "a plays folder replaced by a link while the engine is stopped stops every 
 fn older_play_leaving(r: Rig, h: Hub, swarm: daemon.fake.Swarm) needs { std.sys.Clock, std.sys.Stdio, FakeDisk } fails { core.Error } {
     let older = made(0xe7, "older", [("older.mp4", 8 * GI)])
     let _ = r.play_web(h, swarm, older)?
-    let _ = h.until("some of it is there", { jobs => jobs[0].progress.verified >= 2 * GI })
+    let _ = h.until("some of it is there", { jobs => jobs[0].progress.verified > 2 * GI })
     let _ = h.pause([named(older)])?
     swarm.hold_of(.Removed, older.info_hash.id())
     let _ = r.play_web(h, swarm, made(0xe8, "newer", [("newer.mp4", GI)]))?

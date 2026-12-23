@@ -109,7 +109,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/owner.rs` | 2115 | Done |
 | `daemon/owner/deleter.rs` | 1139 | Done |
 | `daemon/owner/holds.rs` | 124 | Done |
-| `daemon/owner/plays.rs` | 586 | Done |
+| `daemon/owner/plays.rs` | 586 | Done. The tests' `older_play_leaving` waits for more than 2 GiB, where 0.8.1's waits for at least 2 GiB: at exactly 2 GiB the older play fits beside the newer one, and rightly stays |
 | `daemon/owner/reach.rs` | 213 | Done |
 | `daemon/owner/streams.rs` | 370 | Done |
 | `daemon/owner/trash.rs` | 713 | Done |
