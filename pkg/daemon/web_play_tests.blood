@@ -6,10 +6,10 @@ fn refused_as(a: Answered) -> str {
     "${a.status} ${core.codec.word(error.code)}: ${error.message}"
 }
 
-fn says(got: str, wanted: str) needs { std.sys.Clock, std.sys.Stdio } { if got != wanted { daemon.log.say("got $got, not $wanted") }; expect(got == wanted) }
+fn reads(got: str, wanted: str) needs { std.sys.Clock, std.sys.Stdio } { if got != wanted { daemon.log.say("got $got, not $wanted") }; expect(got == wanted) }
 
 test "other websites cannot use the engine through the browser" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle, NoSearch } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => other_websites(ctx) })? })? } }
 }
 
@@ -31,12 +31,12 @@ fn other_websites(ctx: Ctx) needs { Served } {
     expect(status_of(ctx, "POST", "/api/remove", [], body) == 415)
     expect(status_of(ctx, "PUT", "/api/remove", [TYPED], body) == 405)
     expect(status_of(ctx, "POST", "/api/remove", [TYPED], "{\"refs\":[\"${"a".repeat(70_000)}\"]}") == 413)
-    says(refused_as(posted(ctx, "/api/remove", "{\"refs\":[]}")), "400 usage: refs names no download")
-    says(refused_as(asks(ctx, "GET", "/api/nothing", [], "")), "404 not_found: the engine has no GET /api/nothing")
+    reads(refused_as(posted(ctx, "/api/remove", "{\"refs\":[]}")), "400 usage: refs names no download")
+    reads(refused_as(asks(ctx, "GET", "/api/nothing", [], "")), "404 not_found: the engine has no GET /api/nothing")
 }
 
 test "a get starts no work, since a browser without fetch metadata sends one from any website" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle } {
         searching(daemon.fake.Search.new([]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => a_get_starts_nothing(ctx, made_up) })? })?
         } })?
@@ -53,16 +53,16 @@ fn a_get_starts_nothing(ctx: Ctx, made_up: std.sync.Shared<daemon.fake.Search>) 
     ]
     for route in routes {
         let name = core.text.split(route, "?")[0].clone()
-        says(refused_as(asks(ctx, "GET", "/api/$route", [], "")), "404 not_found: the engine has no GET /api/$name")
+        reads(refused_as(asks(ctx, "GET", "/api/$route", [], "")), "404 not_found: the engine has no GET /api/$name")
     }
     expect(made_up.with { s => s.fetched().is_empty() })
     let listing = posted(ctx, "/api/files", "{\"ref\":\"$url\"}")
     expect(listing.status == 200 && listing.body.contains("\"path\":\"debian.iso\""))
-    says(asks(ctx, "GET", "/api/jobs", [], "").body, "{\"jobs\":[]}")
+    reads(asks(ctx, "GET", "/api/jobs", [], "").body, "{\"jobs\":[]}")
 }
 
 test "a search takes a JSON post, so another website cannot start one" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle } {
         searching(daemon.fake.Search.new(daemon.fake.isos()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => only_posted_searches(ctx, made_up) })? })?
         } })?
@@ -70,7 +70,7 @@ test "a search takes a JSON post, so another website cannot start one" {
 }
 
 fn only_posted_searches(ctx: Ctx, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } {
-    says(refused_as(asks(ctx, "GET", "/api/search?q=debian&fresh=1", [], "")), "404 not_found: the engine has no GET /api/search")
+    reads(refused_as(asks(ctx, "GET", "/api/search?q=debian&fresh=1", [], "")), "404 not_found: the engine has no GET /api/search")
     // A page that navigates here or posts a form searches nothing.
     expect(status_of(ctx, "POST", "/api/search", ["Content-Type: text/plain"], "{\"q\":\"debian\"}") == 415)
     expect(made_up.with { s => s.searches() } == 0)
@@ -84,7 +84,7 @@ test "a search tells each source's results as they come, with names made safe" {
     let slow = core.Release { id: .Torrent(core.TorrentId { bytes: [0xaa; 20] }), name: "dead \u{1b}[31mred", sources: ["slow"], ..daemon.fake.isos()[0].clone() }
     let quick = core.Release { id: .Torrent(core.TorrentId { bytes: [0xbb; 20] }), name: "dead fast", sources: ["quick"], ..daemon.fake.isos()[0].clone() }
     let script = [daemon.fake.Source { name: "quick", after_ms: 0 }, daemon.fake.Source { name: "slow", after_ms: 60 }]
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle } {
         searching(daemon.fake.Search.scripted([slow, quick], script.to_vec(), std.BTreeMap.new<str, Vec<u8>>()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => names_as_they_come(ctx) })? })?
         } })?
@@ -105,13 +105,13 @@ fn names_as_they_come(ctx: Ctx) needs { Served } {
             .None => told.push(text.clone()),
         }
     }
-    says("$told", "${["update [dead fast] pending [slow]", "done [dead red, dead fast] pending []"].to_vec()}")
-    says(refused_as(posted(ctx, "/api/search", "{\"q\":\" \"}")), "400 usage: the search has no words: q is empty")
-    says(refused_as(posted(ctx, "/api/search", "{\"q\":\"dead\",\"category\":\"films\"}")), "400 usage: films is not a category")
+    reads("$told", "${["update [dead fast] pending [slow]", "done [dead red, dead fast] pending []"].to_vec()}")
+    reads(refused_as(posted(ctx, "/api/search", "{\"q\":\" \"}")), "400 usage: the search has no words: q is empty")
+    reads(refused_as(posted(ctx, "/api/search", "{\"q\":\"dead\",\"category\":\"films\"}")), "400 usage: films is not a category")
 }
 
 test "play picks the video and its subtitles and says where they are" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), Idle } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, Idle } {
         searching(daemon.fake.Search.new([]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { picks_the_video(r, ctx, swarm)? }) })? })?
         } })?
@@ -151,7 +151,7 @@ fn picks_the_video(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } 
         "{\"ref\":\"${r.root}/film.torrent\"}", "{\"file\":1}",
     ]
     let refused: Vec<str> = [core.text.split(refused_as(posted(ctx, "/api/play", body)), ":")[0].clone() for body in bodies]
-    says("$refused", "${["400 usage", "404 no_selection", "404 not_found", "404 invalid_ref", "400 usage"].to_vec()}")
+    reads("$refused", "${["400 usage", "404 no_selection", "404 not_found", "404 invalid_ref", "400 usage"].to_vec()}")
     // A torrent with nothing to play starts no download.
     expect(ctx.hub.with { h => h.jobs().len() } == 1)
 }

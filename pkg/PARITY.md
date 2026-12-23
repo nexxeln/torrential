@@ -92,11 +92,11 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/engine_port.rs` | 241 | Done |
 | `daemon/fake/engine.rs` | 589 | Done |
 | `daemon/fake/fixture.rs` | 462 | Done |
-| `daemon/fake/mod.rs` | 14 | To do |
+| `daemon/fake/mod.rs` | 14 | Done |
 | `daemon/fake/search.rs` | 206 | Done |
 | `daemon/files.rs` | 171 | Done |
 | `daemon/http.rs` | 1360 | Done |
-| `daemon/indexers.rs` | 283 | To do |
+| `daemon/indexers.rs` | 283 | Done |
 | `daemon/libtorrent.rs` | 866 | To do |
 | `daemon/magnet.rs` | 113 | Done |
 | `daemon/media/ffmpeg.rs` | 308 | Done |
@@ -104,7 +104,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/media/thumbnail.rs` | 85 | Done |
 | `daemon/media/tracks.rs` | 533 | Done |
 | `daemon/metainfo.rs` | 85 | Done |
-| `daemon/mod.rs` | 485 | To do |
+| `daemon/mod.rs` | 485 | In part: with the made-up engine, not the real one |
 | `daemon/names.rs` | 271 | Done |
 | `daemon/owner.rs` | 2115 | Done |
 | `daemon/owner/deleter.rs` | 1139 | Done |
@@ -116,7 +116,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/playing.rs` | 141 | Done |
 | `daemon/resolve.rs` | 149 | Done |
 | `daemon/search_port.rs` | 68 | Done |
-| `daemon/server.rs` | 297 | In part: without titles and indexers |
+| `daemon/server.rs` | 297 | Done |
 | `daemon/shelf.rs` | 278 | Done |
 | `daemon/store.rs` | 907 | Done |
 | `daemon/subtitle_port.rs` | 109 | Done |
@@ -134,7 +134,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/web/play.rs` | 68 | Done |
 | `daemon/web/titles.rs` | 408 | To do |
 | `daemon/web/watch.rs` | 165 | Done |
-| `daemon/web/wire.rs` | 102 | To do |
+| `daemon/web/wire.rs` | 102 | Not needed: it writes TypeScript types, and the web app is not TypeScript |
 | `disk.rs` | 330 | Done |
 | `env.rs` | 260 | Done |
 | `env/hooks.rs` | 53 | To do |
@@ -320,4 +320,4 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `ui/Meter.tsx` | 21 | Done |
 | `ui/Spinner.tsx` | 9 | Done |
 | `ui/UpdateNotice.tsx` | 72 | Done |
-| `wire.ts` | 630 | To do |
+| `wire.ts` | 630 | Not needed: `web/api.blood` declares what the app reads |
