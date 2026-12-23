@@ -24,7 +24,7 @@ fn Titles.put_off(t: Titles, job: Job) {
 
 /// Does what requests leave for later, each in a task of its own, until the task is cancelled. The engine runs this in a task of
 /// its own.
-pub fn Titles.run(t: Titles) needs { Catalog, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
+pub fn Titles.run(t: Titles) needs { Catalog, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     scope {
         let running: Vec<Running> = []
         let started: u64 = 0
@@ -64,7 +64,7 @@ fn Later.take(mut l: Later, number: u64) -> Option<Job> {
     .Some(taken?.1)
 }
 
-fn Titles.work(t: Titles, number: u64) needs { Catalog, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
+fn Titles.work(t: Titles, number: u64) needs { Catalog, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     match t.later.with({ mut l => l.take(number) }) {
         .Some(.Languages(details)) => { let _ = Catalog.languages(details, LANGUAGES_AHEAD) }
         .Some(.Follow(f)) => t.follow_player(f, .Player(number))

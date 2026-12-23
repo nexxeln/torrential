@@ -47,6 +47,7 @@ blood check && blood test core
 - `@std.Json(flatten: true)` takes a struct, not an enum. `@std.Json(tag: "type")` on an enum writes serde's tagged form, and a flattened struct inside a variant works.
 - A `Vec` has no `unwrap`, `iter` or `extend_from_slice`: use comprehensions, `for`, `push_bytes`, `find_index`.
 - `Map` and `Set` hash without a seed. For keys that strangers choose, use `std.SecureMap`.
+- `Task.cancel` cancels the task's whole `scope`, siblings and the scope's own body included. Give a task that ends alone a scope of its own, and cancel last in it.
 - `blood build X` builds what `X` reaches, so it can pass while `blood check` refuses something else. Run both.
 
 Compare with the Rust version whenever the code has an answer that can be printed: feed both the same inputs, damaged ones too, and compare every line. The core was checked this way on 45,650 release names and 21,641 JSON documents.

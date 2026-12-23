@@ -19,7 +19,7 @@ pub fn Titles.follow(t: Titles, video: core.VideoRef, release: Option<core.Relea
     t.put_off(.Follow(Followed { video: video.clone(), release, socket: socket.clone() }))
 }
 
-fn Titles.follow_player(t: Titles, f: Followed, screen: Screen) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
+fn Titles.follow_player(t: Titles, f: Followed, screen: Screen) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     match move opened(f.socket) {
         .Some(fd) => {
             t.start(screen, f.video)
@@ -34,10 +34,10 @@ fn Titles.follow_player(t: Titles, f: Followed, screen: Screen) needs { std.sys.
 }
 
 /// The socket at `path` once the player opens it, or None if it never does.
-fn opened(path: str) -> Option<std.os.Fd> needs { std.sys.Clock, std.sys.Unix, std.tasks.Tasks } {
+fn opened(path: str) -> Option<std.os.Fd> needs { std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
     let deadline = std.sys.Clock.now() + OPEN_WITHIN
     loop {
-        let fd: Option<std.os.Fd> = try std.sys.Unix.connect(path)
+        let fd: Option<std.os.Fd> = try std.os.unix_connect(path)
         match move fd { .Some(fd) => return .Some(move fd), .None => {} }
         if std.sys.Clock.now() >= deadline { return .None }
         let slept: Option<()> = try std.tasks.sleep(std.time.nanos(LOOK_FOR_SOCKET))

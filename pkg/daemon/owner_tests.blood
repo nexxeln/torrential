@@ -18,11 +18,16 @@ struct Setting {
     idle_after: u64 = IDLE_AFTER
     max_size: Option<u64> = .None
     deletion_pause: u64 = 0
+    /// How long a title play waits.
+    timing: daemon.titles.Timing = TIMING
+    /// The preferences in config.yaml, and the display of this machine: none, as on a server.
+    preferences: core.Preferences = core.Preferences {}
+    display: Option<core.Display> = .None
+    /// The ffmpeg and ffprobe on this machine, and what the engine does without them.
+    tools: daemon.ffmpeg.Tools = daemon.ffmpeg.Tools {}
     fetch: daemon.ffmpeg.fetch.Fetch = .Unavailable
     /// Where searches for TVs go: nowhere that answers, unless a test runs a fake TV.
     tvs: std.sys.SocketAddr = std.sys.SocketAddr.localhost(9)
-    timing: daemon.titles.Timing = TIMING
-    tools: daemon.ffmpeg.Tools = daemon.ffmpeg.Tools {}
 }
 
 /// The engine a test asks. `hub` reaches the owner.

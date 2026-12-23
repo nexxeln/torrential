@@ -42,9 +42,9 @@ fn context(root: str, hub: std.sync.Shared<Hub>, exposure: Exposure, setting: Se
     let titles = daemon.titles.Titles.new(daemon.Shelf.open(Db { path: "$root/state.db" })?, setting.timing)
     errdefer titles.close()
     let casts = daemon.cast.Casts.new(.At(setting.tvs), port)?
-    let machine = Detector.detected(core.Machine { os: .Linux, display: .None, arch: .Some(.X86_64), language: .None }, "$root/downloads")
+    let machine = Detector.detected(core.Machine { os: .Linux, display: setting.display, arch: .Some(.X86_64), language: .None }, "$root/downloads")
     (Ctx {
-        hub: hub.share(), machine: std.sync.Shared.new(machine), version: "0.1.0", preferred: .Given(core.Preferences {}), http_port: port, assets: app(),
+        hub: hub.share(), machine: std.sync.Shared.new(machine), version: "0.1.0", preferred: .Given(setting.preferences.clone()), http_port: port, assets: app(),
         media: daemon.media.State.new(), web: daemon.web.State.new(),
         ffmpeg: daemon.ffmpeg.fetch.Ffmpeg.new(.Given(setting.tools.clone()), daemon.ffmpeg.fetch.root(root), setting.fetch.clone(), fetch.Proxies.none()), titles,
         news: daemon.switch.Board.new(), devices, strangers: daemon.http.Strangers.new(), casts, indexers: daemon.indexers.Indexers.new(paths, env_in(root)),
@@ -90,12 +90,14 @@ fn serve(root: str, setting: Setting, swarm: daemon.fake.Swarm, exposure: Exposu
         let owner = fork { own(hub.share(), asks, answers, root, setting) }
         let engine = fork { with_hub(hub.share(), swarm) }
         let web = fork { accept_first(ctx, doors) }
+        let later = fork { ctx.titles.run() }
         let ffmpeg = fork { ctx.ffmpeg.run() }
         let casting = fork { run_casts(ctx) }
         body(rig, ctx)
         casting.cancel()
         ctx.end()
         web.join_ok()
+        std.tasks.Task.cancel(move later)
         std.tasks.Task.cancel(move ffmpeg)
         hub.with { h => h.crash() }
         let _ = owner.join_ok()
