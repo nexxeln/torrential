@@ -77,48 +77,48 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | Module | Lines | State |
 |---|---:|---|
 | `config.rs` | 1466 | Done |
-| `daemon/admission.rs` | 397 | To do |
-| `daemon/book.rs` | 450 | To do |
+| `daemon/admission.rs` | 397 | Done |
+| `daemon/book.rs` | 450 | Done |
 | `daemon/cast/didl.rs` | 107 | Done |
 | `daemon/cast/mod.rs` | 1389 | Done |
 | `daemon/cast/ssdp.rs` | 239 | Done |
 | `daemon/cast/upnp.rs` | 376 | Done |
 | `daemon/cast/xml.rs` | 155 | Done |
-| `daemon/ctx.rs` | 57 | To do |
-| `daemon/db.rs` | 300 | To do |
+| `daemon/ctx.rs` | 57 | Done |
+| `daemon/db.rs` | 300 | Done |
 | `daemon/detector.rs` | 75 | Done |
 | `daemon/devices/mod.rs` | 679 | Done |
-| `daemon/downloads.rs` | 487 | To do |
-| `daemon/engine_port.rs` | 241 | To do |
-| `daemon/fake/engine.rs` | 589 | To do |
-| `daemon/fake/fixture.rs` | 462 | To do |
+| `daemon/downloads.rs` | 487 | Done |
+| `daemon/engine_port.rs` | 241 | Done |
+| `daemon/fake/engine.rs` | 589 | Done |
+| `daemon/fake/fixture.rs` | 462 | Done |
 | `daemon/fake/mod.rs` | 14 | To do |
-| `daemon/fake/search.rs` | 206 | To do |
-| `daemon/files.rs` | 171 | To do |
-| `daemon/http.rs` | 1360 | To do |
+| `daemon/fake/search.rs` | 206 | Done |
+| `daemon/files.rs` | 171 | Done |
+| `daemon/http.rs` | 1360 | Done |
 | `daemon/indexers.rs` | 283 | To do |
 | `daemon/libtorrent.rs` | 866 | To do |
-| `daemon/magnet.rs` | 113 | To do |
+| `daemon/magnet.rs` | 113 | Done |
 | `daemon/media/ffmpeg.rs` | 308 | Done |
 | `daemon/media/mod.rs` | 211 | In part: without what asks the engine |
 | `daemon/media/thumbnail.rs` | 85 | In part: without what asks the engine |
 | `daemon/media/tracks.rs` | 533 | Done |
-| `daemon/metainfo.rs` | 85 | To do |
+| `daemon/metainfo.rs` | 85 | Done |
 | `daemon/mod.rs` | 485 | To do |
 | `daemon/names.rs` | 271 | Done |
-| `daemon/owner.rs` | 2115 | To do |
-| `daemon/owner/deleter.rs` | 1139 | To do |
-| `daemon/owner/holds.rs` | 124 | To do |
-| `daemon/owner/plays.rs` | 586 | To do |
-| `daemon/owner/reach.rs` | 213 | To do |
-| `daemon/owner/streams.rs` | 370 | To do |
-| `daemon/owner/trash.rs` | 713 | To do |
-| `daemon/playing.rs` | 141 | To do |
-| `daemon/resolve.rs` | 149 | To do |
-| `daemon/search_port.rs` | 68 | To do |
-| `daemon/server.rs` | 297 | To do |
-| `daemon/shelf.rs` | 278 | To do |
-| `daemon/store.rs` | 907 | To do |
+| `daemon/owner.rs` | 2115 | Done |
+| `daemon/owner/deleter.rs` | 1139 | Done |
+| `daemon/owner/holds.rs` | 124 | Done |
+| `daemon/owner/plays.rs` | 586 | Done |
+| `daemon/owner/reach.rs` | 213 | Done |
+| `daemon/owner/streams.rs` | 370 | Done |
+| `daemon/owner/trash.rs` | 713 | Done |
+| `daemon/playing.rs` | 141 | Done |
+| `daemon/resolve.rs` | 149 | Done |
+| `daemon/search_port.rs` | 68 | Done |
+| `daemon/server.rs` | 297 | In part: without titles and indexers |
+| `daemon/shelf.rs` | 278 | Done |
+| `daemon/store.rs` | 907 | Done |
 | `daemon/subtitle_port.rs` | 109 | To do |
 | `daemon/switch.rs` | 247 | Done |
 | `daemon/titles/attempt.rs` | 803 | To do |
@@ -126,27 +126,27 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/titles/follow.rs` | 184 | To do |
 | `daemon/titles/mod.rs` | 551 | To do |
 | `daemon/titles/watching.rs` | 120 | To do |
-| `daemon/web/assets.rs` | 78 | To do |
-| `daemon/web/cast.rs` | 88 | To do |
-| `daemon/web/devices.rs` | 159 | To do |
-| `daemon/web/mod.rs` | 476 | To do |
+| `daemon/web/assets.rs` | 78 | Done |
+| `daemon/web/cast.rs` | 88 | Done |
+| `daemon/web/devices.rs` | 159 | Done |
+| `daemon/web/mod.rs` | 476 | In part: without media, titles, events and ffmpeg |
 | `daemon/web/online.rs` | 145 | To do |
-| `daemon/web/play.rs` | 68 | To do |
+| `daemon/web/play.rs` | 68 | Done |
 | `daemon/web/titles.rs` | 408 | To do |
 | `daemon/web/watch.rs` | 165 | To do |
 | `daemon/web/wire.rs` | 102 | To do |
-| `disk.rs` | 330 | To do |
-| `env.rs` | 260 | To do |
+| `disk.rs` | 330 | Done |
+| `env.rs` | 260 | Done |
 | `env/hooks.rs` | 53 | To do |
-| `exit.rs` | 78 | To do |
+| `exit.rs` | 78 | Done |
 | `ffmpeg/fetch.rs` | 1013 | Done |
 | `ffmpeg/mod.rs` | 245 | Done, without the Windows parts |
-| `folder.rs` | 37 | To do |
+| `folder.rs` | 37 | Done |
 | `folder/unix.rs` | 186 | To do |
 | `folder/windows.rs` | 218 | To do |
-| `fsutil.rs` | 159 | To do |
+| `fsutil.rs` | 159 | Done |
 | `lib.rs` | 23 | To do |
-| `log.rs` | 18 | To do |
+| `log.rs` | 18 | Done |
 | `machine.rs` | 205 | Done |
 | `paths.rs` | 296 | To do |
 | `playback/media.rs` | 228 | Done |

@@ -2,7 +2,7 @@
 namespace daemon
 
 bundle Served = {
-    Rigged, daemon.cast.Engine, daemon.cast.Lan, host.Calls, host.NetworkCalls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    Rigged, Finder, daemon.cast.Engine, daemon.cast.Lan, host.Calls, host.NetworkCalls, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
 }
 
 /// No TV is ever found, and nothing plays on one.
@@ -30,6 +30,16 @@ layer Idle: daemon.cast.Engine {
     fn begin(_target: core.Target, _file: Option<u32>, _until: u64, _refuse: |str| -> Option<core.Error>) -> daemon.cast.Begun fails { core.Error } { fail no_cast() }
     fn metainfo(_id: core.TorrentId, _until: u64) -> Metainfo fails { core.Error } { fail no_cast() }
     fn duration(_id: core.TorrentId, _file: u32) -> Option<f64> { .None }
+}
+
+/// A search that finds nothing.
+layer NoSearch: Finder {
+    fn search(_query: core.SearchQuery, _ranks: Ranks, _heard: std.sync.Shared<Feed<search.Progress>>) -> core.SearchResult fails { core.Error } { fail core.Error.internal("this test searches nothing") }
+    fn fetch_torrent(_url: str) -> Vec<u8> fails { core.Error } { fail core.Error.internal("this test fetches nothing") }
+    fn find(_prefix: core.HexPrefix) -> Vec<core.Release> { [] }
+    fn torrent_url(_release: core.Release) -> Option<str> fails { core.Error } { .None }
+    fn saved_link(_id: core.ReleaseId) -> Option<search.SavedLink> { .None }
+    fn restore(_saved: Vec<search.Remembered>) {}
 }
 
 fn app() -> Vec<daemon.web.Asset> {
@@ -173,10 +183,25 @@ fn Answered.header(a: Answered, name: str) -> Option<str> {
     .None
 }
 
+/// The next chunk of a streamed answer. None at its end, and when it is cut short.
+fn Page.chunk(mut p: Page) -> Option<str> needs { Served } {
+    let line = p.line()?
+    let size: u64 = 0
+    for c in line.chars() { size = size * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u64() }
+    if !p.need(size + 2) { return .None }
+    let text = std.text.from_utf8_lossy(p.rx.view_range(0, size))
+    p.rx.consume(size + 2)
+    if size == 0 { .None } else { .Some(text) }
+}
+
 /// A whole answer. A body is read as text, each byte that is not UTF-8 as a replacement.
 fn Page.answer(mut p: Page, head_only: bool) -> Answered needs { Served } {
     let a = p.head()
     if head_only { return a }
+    if a.header("transfer-encoding") is .Some(_) {
+        while p.chunk() is .Some(text) { a.body.push(text) }
+        return a
+    }
     let length = core.text.parse_u64(a.header("content-length") ?? "0") ?? 0
     if !p.need(length) { a.status = 0; return a }
     a.body = std.text.from_utf8_lossy(p.rx.view_range(0, length))
@@ -209,7 +234,7 @@ fn lettered(path: str, size: u64) -> str needs { std.sys.Fs } {
 }
 
 test "the app answers for its pages and not for missing scripts" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _r, ctx =>
         let page = asks(ctx, "GET", "/", [], "")
         expect(page.status == 200 && page.body.starts_with("<!doctype html>"))
@@ -225,7 +250,7 @@ test "the app answers for its pages and not for missing scripts" {
 }
 
 test "one player connection gets whole files, ranges and refusals" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { whole_files_and_ranges(r, ctx)? }) })? })? } }
 }
 
@@ -258,7 +283,7 @@ fn whole_files_and_ranges(r: Rig, ctx: Ctx) needs { Served } fails { core.Error 
 }
 
 test "a player gets a range once the engine has its pieces" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { a_range_that_arrives(r, ctx, swarm)? }) })? })? } }
 }
 
@@ -284,7 +309,7 @@ fn a_range_that_arrives(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Serv
 }
 
 test "a player that leaves while its bytes are still to come ends its stream" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { leaves(r, ctx)? }) })? })? } }
 }
 
@@ -300,7 +325,7 @@ fn leaves(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
 }
 
 test "a player that asks while an update installs hears to try again" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle } {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, Idle, NoSearch } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { updating_meanwhile(r, ctx)? }) })? })? } }
 }
 

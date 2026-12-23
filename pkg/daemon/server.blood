@@ -1,6 +1,189 @@
+/// The requests of torrential, this user's and paired machines': each a POST to the engine's HTTP port, answered in frames, with
+/// the updates of a request that streams before its reply.
 namespace daemon.server
 
-pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, asker: daemon.devices.Asker) -> bool
+/// How long a stream of download events with nothing new goes before it says it is still there.
+const HEARTBEAT: u64 = 15 * daemon.SECOND
+
+/// Answers a request at `daemon.wire.PATH`, whose token the guard has checked, with its frames. The query says the client's
+/// version and protocol. Every engine answers hello and shutdown, and refuses the rest when the protocols differ. A paired
+/// device gets only the requests a device may send. The connection closes after the reply.
+pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, http: daemon.http.Request, asker: daemon.devices.Asker) -> bool
     needs { daemon.http.Serving } fails { daemon.http.Gone } {
-    c.empty(ctx, "400 Bad Request", "", false)?
+    let speaks: Option<u32> = match http.param("wire") { .Some(text) => core.text.parse_u32(text), .None => .None }
+    let (version, speaks) = match (http.param("version"), speaks) {
+        (.Some(version), .Some(speaks)) => (version, speaks),
+        _ => return c.empty(ctx, "400 Bad Request", "", false)?,
+    }
+    let request: Result<core.Request, std.json.Bad> = try std.json.decode_bytes<core.Request>(http.body)
+    c.begin(ctx, daemon.wire.FRAMES, http)?
+    if asker is .Device { id } && request is .Ok(asked) {
+        if asked.refused_to_device() is .Some(error) {
+            daemon.log.say("refused device $id a request only this machine may send: ${error.message}")
+            c.frame(ctx, core.Response.Error { error })?
+            return c.end(ctx)?
+        }
+    }
+    let reply: core.Response = match request {
+        .Ok(.Hello) => .Hello { engine_version: ctx.version.clone(), wire: core.WIRE_VERSION, pid: std.sys.Process.pid() },
+        .Ok(.Shutdown { asked }) => if asked { handle(ctx, .Shutdown { asked }) } else { make_way(ctx, version) },
+        _ if speaks != core.WIRE_VERSION => .Error { error: other_protocol(speaks) },
+        .Err(e) => .Error { error: core.Error.internal("the engine cannot read the request: $e") },
+        .Ok(.Watch { refs }) => {
+            watch(mut c, ctx, refs)?
+            return c.end(ctx)?
+        }
+        .Ok(.Search { query, stream }) => if stream { stream_search(mut c, ctx, query)? } else { handle(ctx, .Search { query: query.clone(), stream }) },
+        .Ok(.Cast { cast }) => cast_frames(mut c, ctx, cast)?,
+        .Ok(other) => handle(ctx, other),
+    }
+    c.frame(ctx, reply)?
+    c.end(ctx)?
 }
+
+fn other_protocol(speaks: u32) -> core.Error {
+    core.Error.new(.DaemonVersion, "the engine uses protocol version ${core.WIRE_VERSION}, but this client uses $speaks")
+        .hinted("run torrential engine stop, then run the command again").then("torrential engine stop")
+}
+
+/// Sends one frame.
+fn daemon.http.Connection.frame<T: std.Json>(mut c: daemon.http.Connection, ctx: daemon.Ctx, message: T)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { daemon.http.Gone } {
+    let bytes = core.encode_frame(message)
+    c.chunk(ctx, bytes)?
+}
+
+/// The answer to a request that has one, and streams nothing.
+pub fn handle(ctx: daemon.Ctx, request: core.Request) -> core.Response needs { daemon.http.Serving } {
+    match (try single(ctx, request)) { .Ok(response) => response, .Err(error) => .Error { error } }
+}
+
+fn single(ctx: daemon.Ctx, request: core.Request) -> core.Response needs { daemon.http.Serving } fails { core.Error } {
+    match request {
+        .Hello | .Watch { .. } | .PlayTitle { .. } | .GetTitle { .. } | .Cast { .. } => fail core.Error.new(.Usage, "this request streams, so it is not a single request"),
+        .Search { query, .. } => .Search { result: ctx.search(query)? },
+        .Files { target, timeout_ms } => .Files { files: ctx.files(target, timeout_ms.to_u64() * 1_000_000)? },
+        .Get { get } => .Get { reply: ctx.get(get)? },
+        .Play { play } => .Play { reply: ctx.play(play)? },
+        .Status { refs } => .Jobs { jobs: ctx.jobs(refs)? },
+        .Pause { refs } => .Changed { changes: ctx.pause(refs)? },
+        .Resume { refs, all } => .Changed { changes: ctx.resume(refs, all)? },
+        .Remove { refs, delete } => .Changed { changes: ctx.remove(refs, delete)? },
+        .Verify { reference, repair } => .Changed { changes: ctx.verify(reference, repair)? },
+        .Shutdown { .. } => {
+            let _: Result<(), core.Error> = try ctx.shutdown()
+            .Ok
+        }
+        .Devices => .Devices { list: ctx.devices.list(ctx.http_port) },
+        .AddDevice => .Devices { list: ctx.devices.add(ctx.http_port, daemon.log.now())? },
+        .RemoveDevice { id } => .Devices { list: ctx.devices.remove(id, ctx.http_port)? },
+        .Tvs { fresh } => .Tvs { list: ctx.casts.search(fresh) },
+        .CastControl { tv, action } => .Cast { cast: ctx.casts.control(tv, action)? },
+        .Titles { .. } | .Title { .. } | .Sources { .. } | .Home | .Follow { .. } | .Indexers | .AddIndexer { .. } | .RemoveIndexer { .. } => fail core.Error.internal("this engine does not answer this request yet"),
+    }
+}
+
+/// Sends the results as each source answers, and returns the whole search.
+fn stream_search(mut c: daemon.http.Connection, ctx: daemon.Ctx, query: core.SearchQuery) -> core.Response needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    let found = c.searching(ctx, query, { p => core.encode_frame(core.Event.SearchUpdate { result: p.result.clone(), pending: p.pending.clone() }) })?
+    match found { .Ok(result) => .Search { result }, .Err(error) => .Error { error } }
+}
+
+/// A cast: a frame for each step of finding a title's source, and returns the cast once the TV plays it. The cast goes on after
+/// the client leaves.
+fn cast_frames(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: core.CastRequest) -> core.Response needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    let number = match (try ctx.casts.start(request)) { .Ok(number) => number, .Err(error) => return .Error { error } }
+    let feed: std.sync.Shared<daemon.Feed<core.AttemptEvent>> = std.sync.Shared.new(daemon.Feed.new<core.AttemptEvent>())
+    let playing: Result<Result<core.Cast, core.Error>, daemon.http.Gone> =
+        try c.steps<core.AttemptEvent, Result<core.Cast, core.Error>>(ctx, feed, { => follow_cast(ctx, number, feed) }, { step => core.encode_frame(core.TitleStep { step: step.clone() }) })
+    std.sync.Shared.release_with(move feed, { move f => f.close() })
+    match playing? { .Ok(cast) => .Cast { cast }, .Err(error) => .Error { error } }
+}
+
+fn follow_cast(ctx: daemon.Ctx, number: u64, feed: std.sync.Shared<daemon.Feed<core.AttemptEvent>>) -> Result<core.Cast, core.Error> {
+    let seen: u64 = 0
+    while ctx.casts.step(number, seen) is .Some(next) {
+        feed.with { f => f.push(next.0.clone()) }
+        seen = next.1
+    }
+    try ctx.casts.playing(number)
+}
+
+/// Answers a stop that a client sends without the person asking, to run its own version instead. An engine newer than the client
+/// keeps running, since torrential 0.4 sends this stop to an engine of any other version. Any other engine stops only when
+/// nothing plays and every download is saved.
+fn make_way(ctx: daemon.Ctx, client: str) -> core.Response needs { std.sys.Clock, std.sys.Stdio } {
+    if daemon.update.newer(ctx.version, client) {
+        daemon.log.say("torrential $client asked the engine to stop for its own version")
+        return .Error { error: core.Error.new(.DaemonVersion, "the engine runs the newer torrential ${ctx.version}, so it keeps running").hinted("restart this torrential") }
+    }
+    if !ctx.hub.with({ h => h.playing.try_shut() }) { return .Error { error: core.Error.new(.DaemonVersion, "torrential switches to $client when the film ends") } }
+    let stopped: Result<(), core.Error> = provide { daemon.Restarts(ctx.hub) } { try daemon.switch.stop_for_next() }
+    match stopped { .Ok(_) => .Ok, .Err(error) => .Error { error } }
+}
+
+/// Sends the downloads `refs` names, then each change to them, until the client goes away.
+fn watch(mut c: daemon.http.Connection, ctx: daemon.Ctx, refs: Vec<str>) needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    match (try JobEvents.start(ctx, refs)) {
+        .Err(error) => c.frame(ctx, core.Response.Error { error })?,
+        .Ok(started) => {
+            let (events, first) = started
+            let sent: Result<(), daemon.http.Gone> = try watch_on(mut c, ctx, mut events, first)
+            events.end(ctx)
+            sent?
+        }
+    }
+}
+
+fn watch_on(mut c: daemon.http.Connection, ctx: daemon.Ctx, mut events: JobEvents, first: core.Event) needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    c.frame(ctx, first)?
+    while events.next(mut c, ctx)? is .Some(event) { c.frame(ctx, event)? }
+}
+
+/// The events of some downloads: a snapshot of them, then each change, with a heartbeat while nothing changes.
+pub struct JobEvents {
+    /// The downloads followed, or None for every download, those started later too.
+    followed: Option<Vec<core.TorrentId>>
+    seat: u64
+    /// When it says it is still there, if nothing else has been said by then.
+    beat: u64
+}
+
+/// Follows the downloads `refs` names, or every download when it names none, and answers the first event: a snapshot of them.
+pub fn JobEvents.start(ctx: daemon.Ctx, refs: Vec<str>) -> (JobEvents, core.Event) needs { std.sys.Clock } fails { core.Error } {
+    let (jobs, seat) = ctx.follow(refs)?
+    let followed: Option<Vec<core.TorrentId>> = if refs.is_empty() { .None } else { .Some([j.id for j in jobs]) }
+    (JobEvents { followed, seat, beat: std.sys.Clock.now() + HEARTBEAT }, core.Event.Snapshot { jobs })
+}
+
+pub fn JobEvents.end(e: JobEvents, ctx: daemon.Ctx) { ctx.hub.with { h => h.updates.leave(e.seat) } }
+
+/// The next event, or None once the engine stops.
+pub fn JobEvents.next(mut e: JobEvents, mut c: daemon.http.Connection, ctx: daemon.Ctx) -> Option<core.Event>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { daemon.http.Gone } {
+    let event: core.Event = loop {
+        let (seen, next): (u64, Option<daemon.Next>) = ctx.hub.with { h => (h.updates.bell.count(), h.updates.poll(e.seat)) }
+        match next {
+            .Some(.Update(.Job(job))) => if e.follows(job.id) { break .Job { job } },
+            .Some(.Update(.Removed(id))) => if e.follows(id) { break .Removed { id: id.hex() } },
+            .Some(.Missed) => {
+                let refs: Vec<str> = match e.followed { .Some(ids) => [id.hex() for id in ids], .None => [] }
+                match (try ctx.jobs(refs)) { .Ok(jobs) => break .Snapshot { jobs }, .Err(_) => return .None }
+            }
+            .Some(.Over) => return .None,
+            .Some(.Quiet) | .None => {
+                let rung: Result<bool, daemon.http.Gone> = ctx.hub.with { h =>
+                    let hung = c.hang(h.updates.bell)
+                    let rung: Result<bool, daemon.http.Gone> = try c.attend(ctx, h.updates.bell, seen, e.beat)
+                    h.updates.bell.take_down(hung)
+                    rung
+                }
+                if !rung? { break .Heartbeat { at: daemon.log.now() } }
+            }
+        }
+    }
+    e.beat = std.sys.Clock.now() + HEARTBEAT
+    .Some(event)
+}
+
+fn JobEvents.follows(e: JobEvents, id: core.TorrentId) -> bool { match e.followed { .Some(ids) => ids.contains(id), .None => true } }

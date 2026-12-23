@@ -40,11 +40,21 @@ pub fn Search.ranked_for(s: Search) -> Option<core.Profile> { s.state.with { mut
 pub fn Search.serve_torrent(s: Search, url: str, bytes: Vec<u8>) { s.state.with { mut x => let _ = x.torrents.insert(url.clone(), bytes.clone()) } }
 pub fn Search.set_delay(s: Search, ms: u64) { s.state.with { mut x => x.delay_ms = ms } }
 
+/// `releases`, then those of `older` that are none of them.
+fn with_older(releases: Vec<core.Release>, older: Vec<core.Release>) -> Vec<core.Release> {
+    let all = releases.clone()
+    for r in older { if !lists(releases, r.id) { all.push(r.clone()) } }
+    all
+}
+
+fn lists(releases: Vec<core.Release>, id: core.ReleaseId) -> bool {
+    for r in releases { if r.id == id { return true } }
+    false
+}
+
 fn Search.remember(s: Search, result: core.SearchResult) -> core.SearchResult {
     s.state.with { mut x =>
-        let recent = result.releases.clone()
-        for r in x.recent { if result.releases.find_index({ n => n.id == r.id }).is_none() { recent.push(r.clone()) } }
-        x.recent = recent
+        x.recent = with_older(result.releases, x.recent)
         x.ranked_for = .Some(result.query.profile.clone())
     }
     result.clone()
@@ -109,7 +119,7 @@ fn Search.find(s: Search, prefix: core.HexPrefix) -> Vec<core.Release> {
 
 fn Search.restore(s: Search, saved: Vec<search.Remembered>) {
     s.state.with { mut x =>
-        for one in saved { if x.recent.find_index({ r => r.id == one.release.id }).is_none() { x.recent.push(one.release.clone()) } }
+        for one in saved { if !lists(x.recent, one.release.id) { x.recent.push(one.release.clone()) } }
     }
 }
 

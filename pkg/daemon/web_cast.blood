@@ -1,0 +1,59 @@
+/// Play on TV for the web app: the TVs on the home network, starting a cast, and the remote control. A paired phone may use all of
+/// it.
+namespace daemon.web
+
+/// `POST /api/tvs`: the TVs and the casts, after a search of the home network unless one ran in the last 30 seconds.
+@derive(std.Json)
+struct Fresh { fresh: bool = false }
+
+@derive(std.Json)
+struct CastStart {
+    /// A TV's ID. Without it, the only TV on the network.
+    tv: Option<str> = .None
+    /// A film or an episode to play, or with `ref`, the one the torrent holds.
+    video: Option<core.VideoRef> = .None
+    /// For a film or an episode, the one release to try.
+    source: Option<str> = .None
+    /// A download or search result ID, an infohash, a magnet link, or the URL of a .torrent file.
+    @std.Json(rename: "ref") reference: Option<str> = .None
+    file: Option<u32> = .None
+    subtitle: Option<u32> = .None
+    start_at: Option<f64> = .None
+}
+
+/// A cast, as each of these routes answers it.
+@derive(std.Json)
+struct CastReply { cast: core.Cast }
+
+@derive(std.Json)
+struct CastControl {
+    /// A TV's ID. Without it, the only cast playing.
+    tv: Option<str> = .None
+}
+
+@derive(std.Json)
+struct CastSwitch {
+    /// A TV's ID. Without it, the only cast playing.
+    tv: Option<str> = .None
+    /// The source of the film or episode to play in place of the one that plays. Without it, a switch under way is given up.
+    source: Option<core.ReleaseId> = .None
+}
+
+/// `POST /api/cast`: starts a cast and answers with it at once. `GET /api/tvs` follows it.
+fn cast_start(ctx: daemon.Ctx, ask: CastStart) -> str needs { daemon.http.Serving } fails { core.Error } {
+    let (to, video): (core.Target, Option<core.VideoRef>) = match (ask.reference, ask.video) {
+        (.Some(reference), video) => (target(reference)?, video.clone()),
+        (.None, .Some(video)) => (.Title(video.clone()), .None),
+        (.None, .None) => fail core.Error.new(.Usage, "the cast names nothing to play: give video or ref"),
+    }
+    let number = ctx.casts.start(core.CastRequest { tv: ask.tv.clone(), target: to, source: ask.source.clone(), file: ask.file, video, subtitle: ask.subtitle, start_at: ask.start_at })?
+    std.json.encode(CastReply { cast: ctx.casts.view(number) ?? fail core.Error.internal("the cast stopped without ending") })
+}
+
+/// `POST /api/cast/switch`: plays another source of what a TV plays, from where it is, and answers at once. `GET /api/tvs` says how
+/// it goes.
+fn cast_switch(ctx: daemon.Ctx, ask: CastSwitch) -> str fails { core.Error } { std.json.encode(CastReply { cast: ctx.casts.switch_to(ask.tv, ask.source)? }) }
+
+/// `POST /api/cast/control`: pauses, resumes, seeks, stops, or sets the volume of a cast.
+/// The body names the TV and, beside it, the action.
+fn cast_control(ctx: daemon.Ctx, ask: CastControl, action: core.CastAction) -> str fails { core.Error } { std.json.encode(CastReply { cast: ctx.casts.control(ask.tv, action)? }) }

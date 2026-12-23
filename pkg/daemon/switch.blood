@@ -181,6 +181,17 @@ pub shareable service Running {
     fn restart() fails { core.Error };
 }
 
+/// The engine whose parts share `hub`.
+pub layer daemon.Restarts(hub: std.sync.Shared<daemon.Hub>): Running {
+    fn playing() -> bool { hub.with { h => h.playing.any() } }
+    fn close() -> bool { hub.with { h => h.playing.shut() } }
+    fn reopen() { hub.with { h => h.playing.reopen() } }
+    fn restart() fails { core.Error } {
+        let stopped: Result<(), core.Error> = hub.with { h => try h.ask<()>({ move reply => daemon.Command.Restart { reply: move reply } }) }
+        stopped?
+    }
+}
+
 /// Installs updates as `watch` finds them, then switches to the release it installed. True once the engine has
 /// stopped for it, and false when the task is cancelled.
 pub fn follow_updates(env: daemon.Env, paths: daemon.Paths, board: Board, service: bool) -> bool

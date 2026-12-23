@@ -2,7 +2,7 @@ namespace daemon.http
 
 /// All that answering a request takes.
 pub bundle Serving = {
-    daemon.Disk, daemon.Torrents, daemon.cast.Lan, daemon.cast.Engine, host.Calls, host.NetworkCalls, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    daemon.Disk, daemon.Finder, daemon.Torrents, daemon.cast.Lan, daemon.cast.Engine, host.Calls, host.NetworkCalls, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll,
     std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
 }
 

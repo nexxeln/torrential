@@ -18,7 +18,7 @@ pub enum Next {
 /// How many changes wait for a follower.
 const KEPT: u64 = 256
 
-pub struct Updates { state: std.sync.Mutex<Followers>, bell: Bell }
+pub struct Updates { state: std.sync.Mutex<Followers>, pub bell: Bell }
 
 struct Followers { seats: Vec<Seat> = [], next: u64 = 1, over: bool = false }
 
@@ -64,12 +64,15 @@ pub fn Updates.end(u: Updates) {
     u.bell.ring()
 }
 
+/// The next change for `seat` if there is one, without waiting.
+pub fn Updates.poll(u: Updates, seat: u64) -> Option<Next> { u.state.with { mut s => s.take(seat) } }
+
 /// The next change for `seat`, waiting at most `within` nanoseconds for one.
 pub fn Updates.next(u: Updates, seat: u64, within: u64) -> Next needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now() + within
     loop {
         let seen = u.bell.count()
-        let next: Option<Next> = u.state.with { mut s => s.take(seat) }
+        let next = u.poll(seat)
         if next is .Some(n) { return n }
         let now = std.sys.Clock.now()
         if now >= deadline { return .Quiet }
