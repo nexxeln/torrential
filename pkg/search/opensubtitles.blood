@@ -1,0 +1,60 @@
+/// OpenSubtitles, through the public Stremio add-on that lists its subtitles by IMDb ID. It needs no key.
+namespace search.opensubtitles
+
+pub const NAME: str = "opensubtitles"
+/// How the add-on marks a subtitle it matched by the file's hash. The others it matched by IMDb ID (`i`).
+const BY_HASH: str = "h"
+
+const LISTING: [str; 1] = ["subtitles="]
+const LISTED: [str; 6] = ["id", "url", "lang", "m?", "subtitleFileName?", "movieReleaseName?"]
+
+/// `subtitles/movie/tt1727587.json` for a film and `subtitles/series/tt0903747:3:5.json` for an episode, with
+/// the file's hash, size, and name as one more path segment when the hash is known.
+pub fn question(base: std.url.Url, wanted: search.SubtitleFor) -> std.url.Url {
+    let path = match wanted.episode {
+        .Some(e) => "subtitles/series/${wanted.imdb}:${e.season}:${e.episode}",
+        .None => "subtitles/movie/${wanted.imdb}",
+    }
+    if wanted.hash is .Some(file) {
+        path.push("/videoHash=${std.text.fmt_hex_u64(file.hash, 16)}&videoSize=${file.size}&filename=${search.percent_all(wanted.file_name)}")
+    }
+    search.at(base, "$path.json")
+}
+
+fn listed(mut r: search.json.Reader) -> search.Subtitle fails { search.Unread } {
+    let s = search.Subtitle { id: "", language: "", name: .None, exact: false, source: NAME, url: "" }
+    let file: Option<str> = .None
+    let release: Option<str> = .None
+    r.object("Listed")?
+    loop {
+        match r.field("Listed", LISTED)? {
+            .None => break,
+            .Some(0) => s.id = r.text()?,
+            .Some(1) => s.url = r.text()?,
+            .Some(2) => s.language = r.text()?,
+            .Some(3) => s.exact = (r.maybe_text()? ?? "") == BY_HASH,
+            .Some(4) => file = r.maybe_text()?,
+            .Some(_) => release = r.maybe_text()?,
+        }
+    }
+    s.name = named(release)
+    if s.name.is_none() { s.name = named(file) }
+    s
+}
+
+fn named(name: Option<str>) -> Option<str> {
+    let plain = search.trim(name ?? "")
+    if plain.is_empty() { .None } else { .Some(plain) }
+}
+
+pub fn read(body: [u8]) -> Vec<search.Subtitle> fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let out: Vec<search.Subtitle> = []
+    r.object("Listing")?
+    while r.field("Listing", LISTING)?.is_some() {
+        r.list()?
+        while r.more()? { out.push(listed(mut r)?) }
+    }
+    r.end()?
+    out
+}

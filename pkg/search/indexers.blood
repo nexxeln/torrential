@@ -1,0 +1,199 @@
+/// Asks an address what it is before torrential searches it: a Torznab endpoint, or a Prowlarr or Jackett
+/// server, whose indexers each have an endpoint of their own.
+namespace search.indexers
+
+/// What an address turned out to be.
+@derive(Eq, Show)
+pub enum Found {
+    /// A Torznab endpoint, which answered `t=caps` with these categories.
+    Endpoint { categories: Vec<core.IndexerCategory> },
+    /// A Prowlarr or Jackett server and each indexer it has.
+    Server { app: App, indexers: Vec<Hosted> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum App { Prowlarr, Jackett }
+
+pub fn App.as_str(a: App) -> str { match a { .Prowlarr => "Prowlarr", .Jackett => "Jackett" } }
+
+/// An indexer on a Prowlarr or Jackett server: its name there, and its Torznab endpoint, which takes the
+/// server's key.
+@derive(Eq, Show)
+pub struct Hosted { pub name: str, pub url: std.url.Url }
+
+/// Why an address is not an indexer torrential can search.
+@derive(Eq, Show)
+pub enum Problem {
+    /// No answer, and why.
+    Unreachable(str),
+    /// It asks for a key, or refused the one it was given.
+    Key,
+    /// It answered, but not as a Torznab indexer: what it said.
+    NotTorznab(str),
+}
+
+pub fn Problem.reason(p: Problem, keyed: bool) -> str {
+    match p {
+        .Unreachable(why) => "cannot reach it: $why",
+        .Key => if keyed { "it refused the API key" } else { "it needs an API key" },
+        .NotTorznab(what) => what.clone(),
+    }
+}
+
+pub fn Problem.error(p: Problem, url: std.url.Url, keyed: bool) -> core.Error {
+    let said = p.reason(keyed)
+    match p {
+        .Unreachable(_) => core.Error.new(.FetchFailed, "${url.text}: $said")
+            .hinted("check that the indexer runs, and that the engine's machine reaches this address"),
+        .Key => core.Error.new(.Usage, "${url.text}: $said")
+            .hinted("copy the API key from the settings of Jackett or Prowlarr, and pass it with --key"),
+        .NotTorznab(_) => core.Error.new(.Usage, "${url.text} does not answer as a Torznab indexer: $said")
+            .hinted("pass an indexer's Torznab feed URL, or the address of Prowlarr or Jackett itself"),
+    }
+}
+
+/// `url` with `pairs` and the key added to its query.
+pub fn asked(url: std.url.Url, pairs: [(str, str)], key: Option<core.ApiKey>) -> std.url.Url {
+    let out = search.with_query(url, pairs)
+    match key { .Some(k) => search.with_query(out, [("apikey", k.expose())]), .None => out }
+}
+
+/// `path` under `base`, which may itself be under a path, such as `http://nas/prowlarr`.
+pub fn under(base: std.url.Url, path: str) -> std.url.Url {
+    let end = std.text.find(base.text, "?") ?? (std.text.find(base.text, "#") ?? base.text.len())
+    let bare = search.parse_url(base.text[0..end]) ?? base.clone()
+    let own = base.path.clone()
+    while own.ends_with("/") { own = own[0..own.len() - 1].clone() }
+    search.with_path(bare, "$own/$path")
+}
+
+const STATUS: [str; 1] = ["appName"]
+const LISTED: [str; 4] = ["id", "name", "enable", "protocol"]
+
+/// Whether a server's status says it is Prowlarr.
+pub fn is_prowlarr(body: [u8]) -> bool {
+    let read: Result<str, search.Unread> = try { app_name(body)? }
+    match read { .Ok(name) => name == "Prowlarr", .Err(_) => false }
+}
+
+fn app_name(body: [u8]) -> str fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let name = ""
+    r.object("Status")?
+    while r.field("Status", STATUS)?.is_some() { name = r.text()? }
+    r.end()?
+    name
+}
+
+/// The enabled torrent indexers a Prowlarr at `base` lists.
+pub fn prowlarr_indexers(body: [u8], base: std.url.Url) -> Vec<Hosted> fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let out: Vec<Hosted> = []
+    r.list()?
+    while r.more()? {
+        let (id, name, enable, protocol): (u32, str, bool, str) = (0, "", false, "")
+        r.object("Listed")?
+        loop {
+            match r.field("Listed", LISTED)? {
+                .None => break,
+                .Some(0) => id = r.u32()?,
+                .Some(1) => name = r.text()?,
+                .Some(2) => enable = r.truth()?,
+                .Some(_) => protocol = r.text()?,
+            }
+        }
+        if enable && protocol == "torrent" { out.push(Hosted { name, url: under(base, "$id/api") }) }
+    }
+    r.end()?
+    out
+}
+
+/// Text an indexer sent, safe to print.
+pub fn clean(text: str) -> str { core.text.truncate(core.text.sanitize(text), 160) }
+
+/// The standard top-level categories of a `t=caps` answer, each once. An indexer's own (100000 and up) are left
+/// out: Jackett and Prowlarr list the standard one each maps to as well.
+pub fn caps(body: [u8]) -> Vec<core.IndexerCategory> fails { Problem } {
+    let out: Vec<core.IndexerCategory> = []
+    for e in elements(body, "caps")? {
+        if e.depth != 2 || e.name != "category" { continue }
+        let id = core.text.parse_u32(search.trim(e.id ?? continue)) ?? continue
+        let name: str = e.title ?? continue
+        if id < 100_000 && !out.any({ c => c.id == id }) { out.push(core.IndexerCategory { id, name: clean(name) }) }
+    }
+    out
+}
+
+/// The IDs of the indexers a Jackett `t=indexers` answer lists. None when the answer is not one.
+pub fn jackett_indexers(body: [u8]) -> Option<Vec<str>> fails { Problem } {
+    let read: Result<Vec<Element>, Problem> = try { elements(body, "indexers")? }
+    let all = match move read { .Ok(all) => all, .Err(.NotTorznab(_)) => return .None, .Err(problem) => fail problem }
+    let ids: Vec<str> = []
+    for e in all {
+        if e.depth != 1 || e.name != "indexer" || (e.configured ?? "true") != "true" { continue }
+        if e.id is .Some(id) { if is_id(id) { ids.push(id.clone()) } }
+    }
+    .Some(ids)
+}
+
+/// A Jackett indexer ID that stays one path segment.
+fn is_id(id: str) -> bool {
+    for i in 0..id.len() {
+        let b = std.text.byte(id, i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    !id.is_empty() && id != "." && id != ".."
+}
+
+/// An element of an XML answer, with the attributes anything here asks for.
+struct Element {
+    /// 0 for the root.
+    depth: u64
+    name: str
+    id: Option<str>
+    title: Option<str>
+    configured: Option<str>
+}
+
+/// Every element of an XML answer whose root is `root`. A Torznab `<error>` root says why it is not, and
+/// anything else is not Torznab.
+fn elements(body: [u8], root: str) -> Vec<Element> fails { Problem } {
+    let text = std.text.from_utf8_lossy(body)
+    let r = search.xml.Reader.new(text)
+    let out: Vec<Element> = []
+    let depth: u64 = 0
+    loop {
+        let event = r.next() catch { _ => fail not_torznab(text) }
+        let tag: search.xml.Span = match event {
+            .Start(tag) => tag,
+            .Empty(tag) => tag,
+            .End(_) => {
+                if depth <= 1 { return out }
+                depth -= 1
+                continue
+            }
+            .Eof => {
+                if depth == 0 { fail not_torznab(text) }
+                return out
+            }
+            _ => continue,
+        }
+        let name = core.text.ascii_lower(r.name(tag))
+        if depth == 0 && name != root { fail (if name == "error" { torznab_error(r.attribute(tag, "code"), r.attribute(tag, "description")) } else { not_torznab(text) }) }
+        out.push(Element { depth, name, id: r.attribute(tag, "id"), title: r.attribute(tag, "name"), configured: r.attribute(tag, "configured") })
+        if event is .Start(_) { depth += 1 } else if depth == 0 { return out }
+    }
+}
+
+/// Torznab's error codes 100 to 199 are about the key or the account it belongs to.
+fn torznab_error(code: Option<str>, description: Option<str>) -> Problem {
+    let code = core.text.parse_u32(search.trim(code ?? "")) ?? 0
+    if code >= 100 && code < 200 { return .Key }
+    .NotTorznab("it answered error $code: ${clean(description ?? "")}")
+}
+
+fn not_torznab(text: str) -> Problem {
+    let start = search.trim_start(text)
+    let page = start.len() >= 15 && std.text.is_char_boundary(start, 15) && core.text.ascii_lower(start[0..15]).starts_with("<!doctype html")
+    .NotTorznab(if page || text.contains("<html") { "it answered a web page, not Torznab" } else { "it answered something else, not Torznab" })
+}

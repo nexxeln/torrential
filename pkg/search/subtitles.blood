@@ -1,0 +1,98 @@
+/// Subtitles for a video file: what is asked for, and which of those found come first.
+namespace search
+
+/// Enough of each language to find one whose timing fits, beside the exact matches.
+const PER_LANGUAGE: u64 = 5
+const HASHED: u64 = 65536
+
+/// A video file to find subtitles for.
+@derive(Eq, Show)
+pub struct Video {
+    /// What the names say the video is, most likely first, as `core.title.read_titles` gives.
+    pub titles: Vec<core.Title>
+    pub file_name: str
+    /// Known once both ends of the file have downloaded.
+    pub hash: Option<FileHash>
+}
+
+/// The OpenSubtitles hash of a file, which names the exact release a subtitle was timed for.
+@derive(Copy, Eq, Show)
+pub struct FileHash { pub hash: u64, pub size: u64 }
+
+/// The file's size plus its first and last 64 KiB summed as little-endian 64-bit words, wrapping. `head` and
+/// `tail` are those bytes, or the whole of a shorter file.
+pub fn FileHash.of(size: u64, head: [u8], tail: [u8]) -> FileHash {
+    FileHash { hash: std.u64.wrapping_add(std.u64.wrapping_add(size, words(head)), words(tail)), size }
+}
+
+fn words(bytes: [u8]) -> u64 {
+    let len = std.num.min<u64>(bytes.len, HASHED)
+    let sum: u64 = 0
+    let at: u64 = 0
+    while at + 8 <= len {
+        let word: u64 = 0
+        for i in 0..8 { word = word | (bytes[at + i].to_u64() << (8 * i)) }
+        sum = std.u64.wrapping_add(sum, word)
+        at += 8
+    }
+    sum
+}
+
+/// How many bytes of each end of a file the hash reads.
+pub fn FileHash.reach(size: u64) -> u64 { std.num.min<u64>(size, HASHED) }
+
+/// One subtitle a provider offers.
+@derive(Eq, Show)
+pub struct Subtitle {
+    /// The provider's own ID for it.
+    pub id: str
+    /// ISO 639-2, such as `eng`.
+    pub language: str
+    /// The subtitle's file or release name.
+    pub name: Option<str>
+    /// Matched by the file's hash, so it was timed for this exact file.
+    pub exact: bool
+    pub source: str
+    /// Where its text is. This comes from the provider, never from a web page.
+    pub url: str
+}
+
+/// What a search found. With no title the names matched nothing on IMDb, and nothing was searched.
+@derive(Eq, Show)
+pub struct FoundSubtitles {
+    /// The film or series as IMDb names it, with the episode the file's name gave.
+    pub title: Option<core.Title> = .None
+    /// Each language's subtitles together: exact matches first, then those whose name says the file's cut, then
+    /// the rest, each in the provider's order.
+    pub subtitles: Vec<Subtitle> = []
+}
+
+/// What a provider searches for.
+pub struct SubtitleFor {
+    /// Such as `tt1727587`.
+    pub imdb: str
+    pub episode: Option<core.Episode>
+    pub hash: Option<FileHash>
+    pub file_name: str
+}
+
+/// Each language's subtitles together, in the order the languages first appear. Within a language, exact
+/// matches come first, then those whose name says `cut`, then the provider's order. All the exact matches stay
+/// and `PER_LANGUAGE` others, so a search that learns the file's hash keeps every subtitle the search before it
+/// listed.
+pub fn best(found: Vec<Subtitle>, cut: core.Cut) -> Vec<Subtitle> {
+    let languages: Vec<str> = []
+    for s in found { if !languages.contains(s.language) { languages.push(s.language.clone()) } }
+    let out: Vec<Subtitle> = []
+    for language in languages {
+        let others: Vec<Subtitle> = []
+        for s in found { if s.language == language && s.exact && says(s, cut) { out.push(s.clone()) } }
+        for s in found { if s.language == language && s.exact && !says(s, cut) { out.push(s.clone()) } }
+        for s in found { if s.language == language && !s.exact && says(s, cut) { others.push(s.clone()) } }
+        for s in found { if s.language == language && !s.exact && !says(s, cut) { others.push(s.clone()) } }
+        for i in 0..std.num.min<u64>(others.len(), PER_LANGUAGE) { out.push(others[i].clone()) }
+    }
+    out
+}
+
+fn says(s: Subtitle, cut: core.Cut) -> bool { core.Cut.of(s.name ?? "") == cut }
