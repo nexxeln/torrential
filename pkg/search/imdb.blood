@@ -126,3 +126,28 @@ pub fn pick(title: core.Title, suggestions: Vec<Suggestion>) -> Option<Matched> 
     let found = suggestions[at].clone()
     .Some(Matched { id: found.id.clone(), title: core.Title { name: found.name.clone(), year: found.year, episode: title.episode } })
 }
+
+pub const BASE: str = "https://v3.sg.media-imdb.com/"
+/// The name of IMDb's endpoint among subtitles' endpoints.
+pub const NAME: str = "imdb"
+const LARGEST: u64 = 256 << 10
+
+/// What IMDb suggests for `words`, in its order.
+pub fn suggestions(base: std.url.Url, words: str, until: u64) -> Vec<Suggestion>
+    needs { search.Web, std.sys.Clock, std.tasks.Tasks } fails { search.FetchError } {
+    let url = search.at(base, "suggestion/x/${search.percent_all(words)}.json")
+    let body = search.fetch(search.Ask { url, agent: .Browser, cap: LARGEST, until })?
+    read(body) catch { e => fail search.FetchError.Decode(e.why.clone()) }
+}
+
+/// The first of `titles` that IMDb knows under that exact name. None when none is: subtitles for a film that only
+/// resembles this one are worse than none.
+pub fn find(base: std.url.Url, titles: [core.Title], until: u64) -> Option<Matched>
+    needs { search.Web, std.sys.Clock, std.tasks.Tasks } fails { search.FetchError } {
+    for title in titles {
+        let name = core.normalized(title.name)
+        if name.is_empty() { continue }
+        if pick(title, suggestions(base, name, until)?) is .Some(matched) { return .Some(matched) }
+    }
+    .None
+}

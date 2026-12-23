@@ -1,0 +1,689 @@
+/// The original tests of the title catalogue, over HTTP from a server on this machine that answers with what Cinemeta
+/// and IMDb's suggestions answered when the fixtures were recorded, IMDb's under `/imdb/`. Picture addresses in those
+/// answers point at the same server, Amazon's under `/amazon/`.
+namespace search
+
+const NOTLD: str = "tt0063350"
+const SINTEL_ID: str = "tt1727587"
+const BREAKING_BAD: str = "tt0903747"
+const BUNNY: str = "tt1254207"
+const SINTEL_POSTER: str = "/images/poster/small/tt1727587/img"
+const POSTER: str = "cinemeta/poster-small-tt1727587.jpg"
+
+fn replaced_all(text: str, from: str, to: str) -> str { core.text.join(core.text.split(text, from), to) }
+
+/// A recorded answer with its picture addresses moved to `base`.
+fn answer_at(base: str, name: str) -> Canned needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = replaced_all(fixture_text(name)?, "https://images.metahub.space", "$base/images")
+    text = replaced_all(replaced_all(text, "https://episodes.metahub.space", "$base/episodes"), "https://m.media-amazon.com", "$base/amazon")
+    ok(std.bytes.of_str(text))
+}
+
+const RECORDED: [(str, str); 18] = [
+    ("/imdb/suggestion/x/night%20of%20the%20living%20dead.json", "imdb/suggestion-night-of-the-living-dead.json"),
+    ("/imdb/suggestion/x/sintel.json", "imdb/suggestion-sintel.json"),
+    ("/imdb/suggestion/x/big%20buck%20bunny.json", "imdb/suggestion-big-buck-bunny.json"),
+    ("/imdb/suggestion/x/the%20matrix.json", "imdb/suggestion-the-matrix.json"),
+    ("/imdb/suggestion/x/the%20office.json", "imdb/suggestion-the-office.json"),
+    ("/catalog/movie/top/search=night%20of%20the%20living%20dead.json", "cinemeta/search-movie-night-of-the-living-dead.json"),
+    ("/catalog/series/top/search=night%20of%20the%20living%20dead.json", "cinemeta/search-series-night-of-the-living-dead.json"),
+    ("/catalog/movie/top/search=sintel.json", "cinemeta/search-movie-sintel.json"),
+    ("/catalog/series/top/search=sintel.json", "cinemeta/search-series-sintel.json"),
+    ("/catalog/movie/top/search=big%20buck%20bunny.json", "cinemeta/search-movie-big-buck-bunny.json"),
+    ("/catalog/series/top/search=big%20buck%20bunny.json", "cinemeta/search-series-big-buck-bunny.json"),
+    ("/meta/movie/tt0063350.json", "cinemeta/meta-movie-tt0063350.json"),
+    ("/meta/series/tt0063350.json", "cinemeta/meta-series-tt0063350.json"),
+    ("/meta/movie/tt1727587.json", "cinemeta/meta-movie-tt1727587.json"),
+    ("/meta/series/tt1727587.json", "cinemeta/meta-series-tt1727587.json"),
+    ("/meta/series/tt0903747.json", "cinemeta/meta-series-tt0903747.json"),
+    ("/meta/movie/tt0903747.json", "cinemeta/meta-movie-tt0903747.json"),
+    ("/images/poster/small/", ""),
+]
+
+/// Adds the recorded answers after what the site serves already.
+fn Site.recorded(mut s: Site) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = s.base()
+    for i in 0..17u64 { s.routes.push(at_path(RECORDED[i].0, answer_at(base, RECORDED[i].1)?)) }
+    s.routes.push(at_path("/images/poster/small/", file(POSTER)?))
+    s.routes.push(at_path("/amazon/images/", file(POSTER)?))
+}
+
+/// A site that answers `first`, and what was recorded to anything else.
+fn title_site(first: Vec<Route>) -> Site needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let s = Site.open(first)?
+    let read: Result<(), std.sys.IoError> = try { s.recorded()? }
+    if read is .Err(e) {
+        s.close()
+        fail e.clone()
+    }
+    s
+}
+
+/// A catalog that asks `s`, and takes pictures from it over plain HTTP.
+fn Site.catalog(s: Site, online: bool, dir: Option<str>) -> Catalog fails { core.Error } {
+    let base = s.base()
+    let c = Catalog.new(CatalogConfig {
+        online, endpoint: .Some(base.clone()), imdb_endpoint: .Some("$base/imdb"), anilist_endpoint: .Some("$base/anilist"),
+        wikidata_endpoint: .Some("$base/wikidata"), cache_dir: dir.clone(),
+    })?
+    c.picture_from.plain = .Some(web(base))
+    c
+}
+
+/// A question to a catalog.
+enum Want { Search(str), Namesakes(core.TitleCard), Title(str), Art(str, core.ArtKind), Anime(core.TitleDetails), Languages(core.TitleDetails) }
+
+/// What came of it, in the one field that fits.
+@derive(Eq, Show)
+struct Got {
+    cards: Vec<core.TitleCard> = []
+    details: Option<core.TitleDetails> = .None
+    picture: Option<Picture> = .None
+    names: Option<Vec<str>> = .None
+    languages: Vec<str> = []
+}
+
+fn Catalog.answer(c: Catalog, want: Want) -> Got needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    match want {
+        .Search(words) => Got { cards: c.search(words)? },
+        .Namesakes(card) => Got { cards: c.namesakes(card)? },
+        .Title(id) => Got { details: .Some(c.title(title_id(id))?) },
+        .Art(id, kind) => Got { picture: .Some(c.art(title_id(id), kind)?) },
+        .Anime(details) => Got { names: c.anime(details) },
+        .Languages(details) => Got { languages: [l.code() for l in c.languages(details, 3 * SECOND)] },
+    }
+}
+
+/// What `c` answers while `s` serves.
+fn Site.ask(s: Site, c: Catalog, want: Want) -> Result<Got, core.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let out: Result<Got, core.Error> = .Ok(Got {})
+    s.stopped.store(false, .SeqCst)
+    provide { Web.Live(tls.TrustStore.new(), fetch.Proxies.none()) } {
+        scope {
+            let serving = fork { s.serve() }
+            out = try { c.answer(want)? }
+            s.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+    out
+}
+
+fn card_ids(cards: Vec<core.TitleCard>) -> Vec<str> { [c.id.text() for c in cards] }
+
+fn told_of(got: Result<Got, core.Error>) -> (core.ErrorCode, str) { match got { .Err(e) => (e.code, e.message.clone()), .Ok(_) => (.Internal, "it answered") } }
+
+/// Moves every file under `dir` back in time by `days`, as if it had been kept that long.
+fn age_files(dir: str, days: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        if std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir { age_files(path, days)? } else {
+            std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: std.sys.Clock.wall().ns - days * DAY.to_i64() } })?
+        }
+    }
+}
+
+const NIGHT: str = "Night of the Living Dead"
+
+fn line_of(c: core.TitleCard) -> str {
+    let kind = match c.kind { .Film => "film", .Series => "series" }
+    let year = match c.year { .Some(y) => "$y", .None => "-" }
+    "${c.id.text()} $kind ${c.name} $year"
+}
+
+test "a search lists IMDb's titles in IMDb's order, then Cinemeta's others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = title_site([])?
+        defer site.close()
+        let catalog = site.catalog(true, .None)?
+        defer catalog.close()
+        let found = site.ask(catalog, .Search("  night of the living   DEAD "))?.cards
+        assert [line_of(c) for c in found[0..11]] == [
+            "tt0063350 film $NIGHT 1968", "tt0100258 film $NIGHT 1990", "tt33296064 film $NIGHT 2026", "tt0489244 film $NIGHT 3D 2006", "tt13742126 film $NIGHT 2021",
+            "tt49275788 series $NIGHT -", "tt3393372 film $NIGHT 2014", "tt10675496 film $NIGHT -", "tt23054560 film $NIGHT -",
+            "tt2006801 film $NIGHT: Resurrection 2012", "tt1879012 film $NIGHT 3D: Re-Animation 2012",
+        ]
+        // IMDb's five films are among Cinemeta's twenty with every word, and each is listed once.
+        assert found.len() == 20
+        let asked = site.asked()
+        asked.sort()
+        assert asked == [
+            "/catalog/movie/top/search=night%20of%20the%20living%20dead.json", "/catalog/series/top/search=night%20of%20the%20living%20dead.json",
+            "/imdb/suggestion/x/night%20of%20the%20living%20dead.json",
+        ]
+        // No request names the program.
+        assert site.agents() == ["mozilla/5.0", "mozilla/5.0", "mozilla/5.0"]
+
+        let namesakes = site.ask(catalog, .Namesakes(found[1].clone()))?.cards
+        assert card_ids(namesakes) == ["tt0063350", "tt0100258", "tt33296064", "tt13742126", "tt3393372", "tt10675496", "tt23054560"]
+        // Namesakes of a film search only films.
+        let later = site.asked()
+        assert later.len() == 5 && !later[3].contains("/series/") && !later[4].contains("/series/")
+    }
+}
+
+test "short films Cinemeta's search misses come first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = title_site([])?
+        defer site.close()
+        let catalog = site.catalog(true, .None)?
+        defer catalog.close()
+        // Not IMDb's Interstellar and The Mentalist, nor Cinemeta's Angry Birds and Intel Extreme Masters.
+        assert [line_of(c) for c in site.ask(catalog, .Search("sintel"))?.cards] == ["tt1727587 film Sintel 2010"]
+        assert [line_of(c) for c in site.ask(catalog, .Search("Big Buck Bunny"))?.cards] == ["tt1254207 film Big Buck Bunny 2008"]
+    }
+}
+
+test "IMDb's videos and people are left out and its TV films kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = title_site([])?
+        defer site.close()
+        let catalog = site.catalog(true, .None)?
+        defer catalog.close()
+        // IMDb lists the video The Matrix Recalibrated, tt0410519, and Cinemeta answers nothing.
+        assert [line_of(c) for c in site.ask(catalog, .Search("the matrix"))?.cards] == [
+            "tt0133093 film The Matrix 1999", "tt0234215 film The Matrix Reloaded 2003", "tt10838180 film The Matrix Resurrections 2021",
+            "tt0242653 film The Matrix Revolutions 2003", "tt12355912 film The Matrix: Reborn 2020", "tt9847360 film A Glitch in the Matrix 2021",
+        ]
+    }
+}
+
+test "with IMDb down a search answers in Cinemeta's order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = title_site([at_path("/imdb/", status(503))])?
+        defer site.close()
+        let catalog = site.catalog(true, .None)?
+        defer catalog.close()
+        let found = site.ask(catalog, .Search("night of the living dead"))?.cards
+        assert [line_of(c) for c in found[0..11]] == [
+            "tt0063350 film $NIGHT 1968", "tt49275788 series $NIGHT -", "tt0100258 film $NIGHT 1990", "tt33296064 film $NIGHT 2026", "tt3393372 film $NIGHT 2014",
+            "tt13742126 film $NIGHT 2021", "tt10675496 film $NIGHT -", "tt23054560 film $NIGHT -", "tt0489244 film $NIGHT 3D 2006",
+            "tt2006801 film $NIGHT: Resurrection 2012", "tt1879012 film $NIGHT 3D: Re-Animation 2012",
+        ]
+        assert found.len() == 20
+    }
+}
+
+test "with Cinemeta down a search answers from IMDb and namesakes follow IMDb's order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = title_site([at_path("/catalog/", status(503))])?
+        defer site.close()
+        let catalog = site.catalog(true, .None)?
+        defer catalog.close()
+        assert [c.name.clone() for c in site.ask(catalog, .Search("sintel"))?.cards] == ["Sintel"]
+        let american = core.TitleCard { id: title_id("tt0386676"), kind: .Series, name: "The Office", year: .Some(2005), rating: .None }
+        assert card_ids(site.ask(catalog, .Namesakes(american))?.cards) == ["tt0386676", "tt0290978", "tt10193026", "tt34231110", "tt8305218", "tt39019283"]
+        let down = Site.open([at_path("/", status(503))])?
+        defer down.close()
+        let without = down.catalog(true, .None)?
+        defer without.close()
+        assert told_of(down.ask(without, .Search("sintel"))) == (core.ErrorCode.FetchFailed, "cannot search IMDb or Cinemeta: HTTP 503")
+    }
+}
+
+test "a film's details read as Cinemeta describes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch("film")
+        defer remove_scratch(dir)
+        let site = title_site([])?
+        defer site.close()
+        let catalog = site.catalog(true, .Some(dir.clone()))?
+        defer catalog.close()
+        let film = the(site.ask(catalog, .Title(NOTLD))?.details.clone())?
+        assert line_of(film.card) == "tt0063350 film $NIGHT 1968"
+        assert (film.card.rating, film.runtime_min) == (.Some(7.8), .Some(96))
+        assert film.cast == ["Duane Jones", "Judith O'Dea", "Karl Hardman"]
+        assert film.genres == ["Horror", "Thriller"]
+        assert film.countries.list() == [core.Country.Us]
+        assert (film.synopsis ?? "").starts_with("A ragtag group of Pennsylvanians barricade th")
+        assert film.art.poster && film.art.background && film.art.logo
+        assert film.seasons.is_empty()
+        // A title of unknown kind is asked for as a series first.
+        assert site.asked() == ["/meta/series/tt0063350.json", "/meta/movie/tt0063350.json"]
+
+        let short = the(site.ask(catalog, .Title(SINTEL_ID))?.details.clone())?
+        assert line_of(short.card) == "tt1727587 film Sintel 2010"
+        assert (short.runtime_min, short.card.rating) == (.Some(14), .Some(7.6))
+        assert short.genres == ["Animation", "Short", "Fantasy"]
+        // The Netherlands has no code in release names.
+        assert short.countries.is_empty()
+        assert the(site.ask(catalog, .Title(NOTLD))?.details.clone())? == film
+        assert catalog.kept_title(title_id(NOTLD)) == .Some(film)
+        // A kept film is not asked for again.
+        assert site.asked().len() == 4
+    }
+}
+
+test "an unknown title is not found at once however Cinemeta says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let nameless = "{\"meta\":{\"id\":\"tt99999999\",\"type\":\"movie\",\"behaviorHints\":{\"hasScheduledVideos\":false}}}"
+        let site = Site.open([
+            at_path("/meta/series/tt99999999.json", said("{}")), at_path("/meta/movie/tt99999999.json", said(nameless)),
+            at_path("/meta/series/tt99999998.json", said("{\"meta\":{}}")), at_path("/meta/movie/tt99999998.json", said("{\"meta\":null}")),
+        ])?
+        defer site.close()
+        let catalog = site.catalog(true, .None)?
+        defer catalog.close()
+        for unknown in ["tt9999999999", "tt99999999", "tt99999998"] {
+            let from = std.sys.Clock.now()
+            assert told_of(site.ask(catalog, .Title(unknown.clone()))) == (core.ErrorCode.NotFound, "Cinemeta has no film or series $unknown")
+            assert std.sys.Clock.now() - from < SECOND
+        }
+        assert site.asked() == [
+            "/meta/series/tt9999999999.json", "/meta/movie/tt9999999999.json", "/meta/series/tt99999999.json", "/meta/movie/tt99999999.json",
+            "/meta/series/tt99999998.json", "/meta/movie/tt99999998.json",
+        ]
+    }
+}
+
+test "a series' details list its seasons with specials last" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = title_site([])?
+        defer site.close()
+        let catalog = site.catalog(true, .None)?
+        defer catalog.close()
+        let series = the(site.ask(catalog, .Title(BREAKING_BAD))?.details.clone())?
+        assert line_of(series.card) == "tt0903747 series Breaking Bad 2008"
+        assert (series.card.rating, series.runtime_min) == (.Some(9.5), .Some(49))
+        assert series.cast == ["Bryan Cranston", "Aaron Paul", "Anna Gunn"]
+        assert series.countries.list() == [core.Country.Us]
+        assert [(s.number, s.episodes.len()) for s in series.seasons] == [(1, 7), (2, 13), (3, 13), (4, 13), (5, 16), (0, 5)]
+        assert [e.episode.episode for e in series.seasons[0].episodes] == [1, 2, 3, 4, 5, 6, 7]
+        let second = series.seasons[0].episodes[1].clone()
+        assert second.episode == core.Episode { season: 1, episode: 2 }
+        assert second.name == .Some("Cat's in the Bag...")
+        // 2008-01-28 05:00 UTC.
+        assert second.aired == .Some(1_201_496_400)
+        assert second.overview == .Some("Walt and Jesse attempt to tie up loose ends. The desperate situation gets more complicated with the flip of a coin. Walt's wife, Skyler, becomes suspicious of Walt's strange behavior.")
+        assert second.thumbnail
+        let special = series.seasons[5].episodes[0].clone()
+        assert special.name == .Some("Good Cop Bad Cop") && special.aired == .Some(1_234_933_200)
+        // Cinemeta's wrong film for this ID is never asked for.
+        assert site.asked() == ["/meta/series/tt0903747.json"]
+    }
+}
+
+test "a picture is fetched once and then read from disk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch("pictures")
+        defer remove_scratch(dir)
+        let site = title_site([])?
+        defer site.close()
+        let catalog = site.catalog(true, .Some(dir.clone()))?
+        defer catalog.close()
+        let poster = Picture { bytes: std.slice.to_vec(fixture(POSTER)?.view_of()), format: .Jpeg }
+        for _ in 0..2u64 { assert the(site.ask(catalog, .Art(SINTEL_ID, .Poster))?.picture.clone())? == poster }
+        assert site.hits("/images/poster/small/") == 1
+
+        let before = site.asked().len()
+        let another = site.catalog(true, .Some(dir.clone()))?
+        defer another.close()
+        assert the(site.ask(another, .Art(SINTEL_ID, .Poster))?.picture.clone())? == poster
+        // Another catalog on the same folder asks no one.
+        assert site.asked().len() == before
+
+        let _ = site.ask(catalog, .Search("night of the living dead"))?
+        let before = site.asked().len()
+        let _ = site.ask(catalog, .Art(NOTLD, .Poster))?
+        // A searched title's poster needs no details, and comes from IMDb 300 pixels wide.
+        assert site.asked()[before..site.asked().len()] == ["/amazon/images/M/MV5BZGMyZTA0MWEtZjczMS00ZDE5LTk1OTQtNmIxNGYzNDA2NDVhXkEyXkFqcGc@._V1_SX300.jpg"]
+
+        let _ = site.ask(catalog, .Search("big buck bunny"))?
+        let before = site.asked().len()
+        assert the(site.ask(catalog, .Art(BUNNY, .Poster))?.picture.clone())? == poster
+        // A short only IMDb lists has a poster too.
+        assert site.asked()[before..site.asked().len()] == ["/amazon/images/M/MV5BNDA3OGZkMTMtYmUxZi00N2U0LTljZWItZmU3N2U3ZTIzYjJmXkEyXkFqcGc@._V1_SX300.jpg"]
+    }
+}
+
+test "with lookups off it asks no one and answers from disk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch("offline")
+        defer remove_scratch(dir)
+        let site = title_site([])?
+        defer site.close()
+        let offline = site.catalog(false, .Some(dir.clone()))?
+        defer offline.close()
+        assert !offline.online()
+        assert site.ask(offline, .Search("night of the living dead"))?.cards.is_empty()
+        assert told_of(site.ask(offline, .Title(NOTLD))) == (core.ErrorCode.Usage, "title lookups are off in config.yaml, and tt0063350 is not kept on this machine")
+        assert told_of(site.ask(offline, .Art(NOTLD, .Poster))) == (core.ErrorCode.Usage, "title lookups are off in config.yaml, and the picture for tt0063350 is not kept on this machine")
+        let card = core.TitleCard { id: title_id(NOTLD), kind: .Film, name: NIGHT, year: .None, rating: .None }
+        assert site.ask(offline, .Namesakes(card))?.cards.is_empty()
+        assert site.asked().is_empty()
+
+        let catalog = site.catalog(true, .Some(dir.clone()))?
+        defer catalog.close()
+        let online = site.ask(catalog, .Title(NOTLD))?
+        let asked = site.asked().len()
+        age_files(dir, 60)?
+        // A stale copy answers when turned off.
+        assert site.ask(offline, .Title(NOTLD))? == online
+        assert site.asked().len() == asked
+    }
+}
+
+test "a stale copy answers when Cinemeta is down" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch("stale-title")
+        defer remove_scratch(dir)
+        let up = title_site([])?
+        defer up.close()
+        let before = up.catalog(true, .Some(dir.clone()))?
+        defer before.close()
+        let kept = up.ask(before, .Title(BREAKING_BAD))?
+        let down = Site.open([at_path("/", status(503))])?
+        defer down.close()
+        let catalog = down.catalog(true, .Some(dir.clone()))?
+        defer catalog.close()
+        assert down.ask(catalog, .Title(BREAKING_BAD))? == kept
+        // A series kept today is fresh.
+        assert down.asked().is_empty()
+
+        age_files(dir, 2)?
+        assert down.ask(catalog, .Title(BREAKING_BAD))? == kept
+        // A series kept two days ago is asked for again.
+        assert !down.asked().is_empty() && !down.asked().any({ path => path != "/meta/series/tt0903747.json" })
+        assert told_of(down.ask(catalog, .Title(NOTLD))) == (core.ErrorCode.FetchFailed, "cannot look up tt0063350 on Cinemeta: HTTP 503")
+    }
+}
+
+test "a picture that is not an image or is too large is refused and remembered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let too_large = std.slice.to_vec(b"\xff\xd8\xff")
+        too_large.push_bytes(std.bytes.of_str(std.text.repeat("a", (5 << 20) - 2)))
+        let site = title_site([at_path("/images/poster/", said("<html>a page</html>")), at_path("/images/background/", ok(too_large))])?
+        defer site.close()
+        let catalog = site.catalog(true, .None)?
+        defer catalog.close()
+        for _ in 0..2u64 {
+            assert told_of(site.ask(catalog, .Art(SINTEL_ID, .Poster))) == (core.ErrorCode.NotFound, "the poster for tt1727587 is not a JPEG, PNG, or WebP picture")
+            assert told_of(site.ask(catalog, .Art(SINTEL_ID, .Background))) == (core.ErrorCode.NotFound, "the background for tt1727587 is larger than 5 MiB")
+            assert told_of(site.ask(catalog, .Art(SINTEL_ID, .Logo))) == (core.ErrorCode.NotFound, "the logo for tt1727587 is gone: HTTP 404")
+        }
+        assert [p.clone() for p in site.asked() if p.starts_with("/images/")]
+            == ["/images/poster/small/tt1727587/img", "/images/background/medium/tt1727587/img", "/images/logo/medium/tt1727587/img"]
+    }
+}
+
+test "a picture not at an https address is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = title_site([])?
+        defer site.close()
+        site.routes.push(at_path("/images/background/", moved("http://localhost:${site.port}$SINTEL_POSTER")))
+        let strict = Catalog.new(CatalogConfig { endpoint: .Some(site.base()) })?
+        defer strict.close()
+        assert told_of(site.ask(strict, .Art(SINTEL_ID, .Poster))) == (core.ErrorCode.NotFound, "the poster for tt1727587 is on a host pictures are not fetched from")
+        assert !site.asked().any({ path => !path.starts_with("/meta/") })
+
+        let local = site.catalog(true, .None)?
+        defer local.close()
+        assert the(site.ask(local, .Art(SINTEL_ID, .Poster))?.picture.clone())?.format == ImageFormat.Jpeg
+        assert told_of(site.ask(local, .Art(SINTEL_ID, .Background))).1 == "the background for tt1727587 is on a host pictures are not fetched from"
+        // A redirect to another plain HTTP origin is not followed.
+        assert site.hits("/images/poster/small/") == 1
+    }
+}
+
+/// Sintel's recorded details, with its posters, backgrounds and logos at the addresses `to`.
+fn Site.sintel_pictures(mut s: Site, to: [str; 3]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for kind in ["movie", "series"] {
+        let text = fixture_text("cinemeta/meta-$kind-tt1727587.json")?
+        for (i, picture) in [(0u64, "poster"), (1, "background"), (2, "logo")] { text = replaced_all(text, "https://images.metahub.space/$picture/", to[i]) }
+        s.routes.push(at_path("/meta/$kind/tt1727587.json", said(text)))
+    }
+}
+
+test "a picture on a host the catalogs do not use is refused and never asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let other = Site.open([])?
+        defer other.close()
+        let site = Site.open([])?
+        defer site.close()
+        site.sintel_pictures(["https://localhost:${other.port}/poster/", "https://127.0.0.1:${other.port}/background/", "${site.base()}/images/logo/"])?
+        let catalog = site.catalog(true, .None)?
+        defer catalog.close()
+        assert told_of(site.ask(catalog, .Art(SINTEL_ID, .Poster))) == (core.ErrorCode.NotFound, "the poster for tt1727587 is on a host pictures are not fetched from")
+        assert told_of(site.ask(catalog, .Art(SINTEL_ID, .Background))) == (core.ErrorCode.NotFound, "the background for tt1727587 is on a host pictures are not fetched from")
+        // No one connected, so there is no one to accept.
+        let came: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(other.listener)
+        match move came { .Some(fd) => { std.sys.Net.close(move fd) ?? (); assert false }, .None => {} }
+    }
+}
+
+test "a redirect from a picture host to another host is not followed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let other = Site.open([])?
+        defer other.close()
+        let site = Site.open([at_path("/images/logo/", moved("https://localhost:${other.port}/logo.png"))])?
+        defer site.close()
+        site.sintel_pictures(["${site.base()}/images/poster/", "${site.base()}/images/background/", "${site.base()}/images/logo/"])?
+        let catalog = site.catalog(true, .None)?
+        defer catalog.close()
+        assert told_of(site.ask(catalog, .Art(SINTEL_ID, .Logo))) == (core.ErrorCode.NotFound, "the logo for tt1727587 is on a host pictures are not fetched from")
+        assert site.asked()[site.asked().len() - 1] == "/images/logo/medium/tt1727587/img"
+        let came: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(other.listener)
+        match move came { .Some(fd) => { std.sys.Net.close(move fd) ?? (); assert false }, .None => {} }
+    }
+}
+
+test "a picture host whose name leads to this machine is never connected to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Web.Live(tls.TrustStore.new(), fetch.Proxies.none()) } {
+        let from = PictureFrom { mirror: .Some("localhost") }
+        let url = web("https://localhost/poster.jpg")
+        assert from.allows(url)
+        let got: Result<Vec<u8>, FetchError> = try { fetch(Ask { url, agent: .Browser, reach: .Pictures(from), cap: LARGEST_PICTURE, until: std.sys.Clock.now() + LOOKUP_WITHIN })? }
+        assert got is .Err(e) && e.reason().contains("localhost has no address on the public internet")
+    }
+}
+
+// ---- an anime's names and a title's languages ----
+
+fn described_as(id: str, name: str, year: u16, genres: Vec<str>) -> core.TitleDetails {
+    core.TitleDetails {
+        card: core.TitleCard { id: title_id(id), kind: .Series, name: name.clone(), year: .Some(year), rating: .None }
+        synopsis: .None, genres: genres.clone(), runtime_min: .Some(24), cast: [], art: core.Art { poster: false, background: false, logo: false }, seasons: []
+    }
+}
+
+fn frieren() -> core.TitleDetails { described_as("tt22248376", "Frieren: Beyond Journey's End", 2023, ["Animation", "Adventure"]) }
+
+test "an anime's other names come from AniList once and no other title asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch("aliases")
+        defer remove_scratch(dir)
+        let site = Site.open([at_path("/anilist", file("anilist/frieren-beyond-journey-s-end.json")?)])?
+        defer site.close()
+        let catalog = site.catalog(true, .Some(dir.clone()))?
+        defer catalog.close()
+        for _ in 0..2u64 { assert site.ask(catalog, .Anime(frieren()))?.names == .Some(["Sousou no Frieren"]) }
+        // Kept names are not asked for again.
+        assert site.asked() == ["/anilist"]
+        let head: Vec<str> = site.heard.with { mut heard => heard.clone() }
+        assert head[0].starts_with("POST /anilist HTTP/1.1\r\ncontent-type: application/json\r\naccept: application/json\r\nuser-agent: Mozilla/5.0\r\naccept-encoding: gzip,br\r\n")
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("$dir/aliases/tt22248376.json")?) == "[\"Sousou no Frieren\"]"
+        let offline = site.catalog(false, .Some(dir.clone()))?
+        defer offline.close()
+        assert site.ask(offline, .Anime(frieren()))?.names == .Some(["Sousou no Frieren"])
+
+        assert site.ask(catalog, .Anime(described_as(BREAKING_BAD, "Breaking Bad", 2008, ["Crime", "Drama"])))?.names is .None
+        for _ in 0..2u64 { assert site.ask(catalog, .Anime(described_as("tt0000002", "Some Cartoon", 2001, ["Animation"])))?.names is .None }
+        // A title AniList does not know is asked for once a day.
+        assert site.asked().len() == 2
+    }
+}
+
+/// Wikidata's items of the languages.
+const MALAYALAM: u32 = 36236
+const KOREAN: u32 = 9176
+const ENGLISH: u32 = 1860
+
+/// Wikidata's answers for a title whose original languages are the items `languages`.
+fn wikidata_site(languages: Vec<u32>) -> Site needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let statements: Vec<str> = ["{\"mainsnak\":{\"datavalue\":{\"value\":{\"numeric-id\":$item}}},\"rank\":\"normal\"}" for item in languages]
+    Site.open([
+        at_path("/wikidata?action=query", said("{\"query\":{\"search\":[{\"title\":\"Q124636001\"}]}}")),
+        at_path("/wikidata?action=wbgetclaims", said("{\"claims\":{\"P364\":[${core.text.join(statements, ",")}]}}")),
+    ])?
+}
+
+fn drama(from: Vec<core.Country>) -> core.TitleDetails { core.TitleDetails { countries: core.Countries.of(from), ..described_as("tt0000003", "Some Film", 2024, ["Drama"]) } }
+
+test "a title's languages come from Wikidata once, which is told who asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch("languages")
+        defer remove_scratch(dir)
+        let site = wikidata_site([MALAYALAM])?
+        defer site.close()
+        let catalog = site.catalog(true, .Some(dir.clone()))?
+        defer catalog.close()
+        for _ in 0..2u64 { assert site.ask(catalog, .Languages(drama([])))?.languages == ["ml"] }
+        let asked = site.asked()
+        // Kept languages are not asked for again.
+        assert asked.len() == 2
+        assert asked[0].contains("tt0000003") && asked[1].contains("Q124636001")
+        assert site.agents()[0] == "torrential/0.8.1 (https://github.com/nexxeln/torrential)"
+        let offline = site.catalog(false, .Some(dir.clone()))?
+        defer offline.close()
+        assert site.ask(offline, .Languages(drama([])))?.languages == ["ml"]
+        assert site.asked().len() == 2
+    }
+}
+
+test "a title in English and others is in English only from an English-speaking country" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (items, from, spoken) in [([ENGLISH, KOREAN], false, "ko"), ([ENGLISH, KOREAN], true, "en"), ([ENGLISH, ENGLISH], false, "en")] {
+            let site = wikidata_site(std.slice.to_vec(items))?
+            defer site.close()
+            let catalog = site.catalog(true, .None)?
+            defer catalog.close()
+            assert site.ask(catalog, .Languages(drama(if from { [core.Country.Us] } else { [] })))?.languages == [spoken.clone()]
+        }
+    }
+}
+
+test "without Wikidata a title from an English-speaking country is in English and others are unknown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let down = Site.open([at_path("/wikidata", status(500))])?
+        defer down.close()
+        let catalog = down.catalog(true, .None)?
+        defer catalog.close()
+        assert down.ask(catalog, .Languages(drama([])))?.languages.is_empty()
+        let before = down.asked().len()
+        assert down.ask(catalog, .Languages(drama([core.Country.Us])))?.languages == ["en"]
+        // A failed lookup is not remembered.
+        assert down.asked().len() > before
+        let unknown = wikidata_site([])?
+        defer unknown.close()
+        let catalog = unknown.catalog(true, .None)?
+        defer catalog.close()
+        for _ in 0..2u64 { assert unknown.ask(catalog, .Languages(drama([])))?.languages.is_empty() }
+        // A title Wikidata does not know is asked for once a day.
+        assert unknown.asked().len() == 2
+    }
+}
+
+test "with AniList down or turned off no title is an anime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let limited = Site.open([at_path("/anilist", status(429))])?
+        defer limited.close()
+        let a = limited.catalog(true, .None)?
+        defer a.close()
+        assert limited.ask(a, .Anime(frieren()))?.names is .None
+        let broken = Site.open([at_path("/anilist", said("<html>"))])?
+        defer broken.close()
+        let b = broken.catalog(true, .None)?
+        defer b.close()
+        for _ in 0..2u64 { assert broken.ask(b, .Anime(frieren()))?.names is .None }
+        // A failed lookup is not remembered.
+        assert broken.asked().len() == 2
+
+        let dir = scratch("aliases-kept")
+        defer remove_scratch(dir)
+        let good = Site.open([at_path("/anilist", file("anilist/frieren-beyond-journey-s-end.json")?)])?
+        defer good.close()
+        let c = good.catalog(true, .Some(dir.clone()))?
+        defer c.close()
+        assert good.ask(c, .Anime(frieren()))?.names == .Some(["Sousou no Frieren"])
+        age_files(dir, 40)?
+        let errors = Site.open([at_path("/anilist", said("{\"data\":null,\"errors\":[{\"status\":500}]}"))])?
+        defer errors.close()
+        let d = errors.catalog(true, .Some(dir.clone()))?
+        defer d.close()
+        // Stale names outlive an error, and an error answer is not kept in their place.
+        for _ in 0..2u64 { assert errors.ask(d, .Anime(frieren()))?.names == .Some(["Sousou no Frieren"]) }
+        assert errors.asked().len() == 2
+        let off = good.catalog(false, .None)?
+        defer off.close()
+        let before = good.asked().len()
+        assert good.ask(off, .Anime(frieren()))?.names is .None
+        assert good.asked().len() == before
+    }
+}
+
+// ---- lists of titles ----
+
+fn listed_as(id: str, kind: core.TitleKind, name: str, year: Option<u16>) -> Listed {
+    Listed { card: core.TitleCard { id: title_id(id), kind, name: name.clone(), year, rating: .None }, poster: .None }
+}
+
+fn listed_ids(all: Vec<Listed>) -> Vec<str> { [l.card.id.text() for l in all] }
+
+test "kept details stay within their budget and the oldest go first" {
+    provide { std.sys.Host } {
+        let catalog = Catalog.new(CatalogConfig { online: false })?
+        defer catalog.close()
+        let ids: Vec<str> = ["tt0000001", "tt0000002", "tt0000003"]
+        let large = std.bytes.of_str(std.text.repeat(" ", DETAILS_BUDGET / 3 + 1))
+        for id in ids {
+            catalog.keep_details(title_id(id), large)
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert [catalog.store.get(details_name(title_id(id))).is_some() for id in ids] == [false, true, true]
+    }
+}
+
+test "a title whose name misses a word is left out unless every title does" {
+    let found: Vec<Listed> = [
+        listed_as("tt1727587", .Film, "Sintel", .None), listed_as("tt0816692", .Film, "Interstellar", .Some(2014)), listed_as("tt1196946", .Series, "The Mentalist", .None),
+        listed_as("tt0063350", .Film, NIGHT, .Some(1968)), listed_as("tt0100258", .Film, NIGHT, .Some(1990)),
+    ]
+    assert listed_ids(holding("sintel", found)) == ["tt1727587"]
+    // A word a name starts with, as it is typed.
+    assert listed_ids(holding("SINT", found)) == ["tt1727587"]
+    // A year is the title's.
+    assert listed_ids(holding("night living 1968", found)) == ["tt0063350"]
+    // A misspelling keeps the suggestions.
+    assert holding("interstelar", found).len() == 5
+}
+
+test "exact names come first and each group takes films and series in turn" {
+    let films: Vec<Listed> = [
+        listed_as("tt0000001", .Film, "Dune: Part Two", .None), listed_as("tt0000002", .Film, "Dune", .None),
+        listed_as("tt0000003", .Film, "Dune World", .None), listed_as("tt0000004", .Film, "DUNE", .None),
+    ]
+    let series: Vec<Listed> = [listed_as("tt0000011", .Series, "Dune", .None), listed_as("tt0000002", .Film, "Dune", .None)]
+    assert listed_ids(by_name(" dune", films, series)) == ["tt0000011", "tt0000002", "tt0000004", "tt0000001", "tt0000003"]
+}
+
+test "IMDb's titles lead, and a title both list appears once with IMDb's poster first" {
+    let from_imdb: Vec<Listed> = [
+        Listed { poster: .Some(web("https://imdb/2")), ..listed_as("tt0000002", .Film, "Dune", .None) },
+        listed_as("tt0000003", .Film, "Dune World", .None), listed_as("tt0000002", .Film, "Dune", .None),
+    ]
+    let from_cinemeta: Vec<Listed> = [
+        listed_as("tt0000001", .Film, "Dune", .None), Listed { poster: .Some(web("https://cinemeta/3")), ..listed_as("tt0000003", .Film, "Dune World", .None) },
+        Listed { poster: .Some(web("https://cinemeta/2")), ..listed_as("tt0000002", .Film, "Dune", .None) },
+    ]
+    let all = one_list(from_imdb, from_cinemeta)
+    assert [match l.poster { .Some(url) => url.text.clone(), .None => "" } for l in all] == ["https://imdb/2", "https://cinemeta/3", ""]
+    assert listed_ids(all) == ["tt0000002", "tt0000003", "tt0000001"]
+}
+
+test "a picture is known by how it starts" {
+    assert ImageFormat.of(b"\xff\xd8\xff\xe0") == .Some(ImageFormat.Jpeg)
+    assert ImageFormat.of(b"\x89PNG\r\n\x1a\n..") == .Some(ImageFormat.Png)
+    assert ImageFormat.of(b"RIFF....WEBPVP8") == .Some(ImageFormat.Webp)
+    for other in ["", "RIFF", "RIFF....WAVE", "<html>", "GIF89a"] { assert ImageFormat.of(std.bytes.of_str(other)) is .None }
+}

@@ -1,0 +1,58 @@
+/// The addresses a person may put in place of a service's own.
+namespace search
+
+/// The `name` endpoint at `url` as a base that relative paths join under, with a slash at its end.
+fn endpoint(url: str, name: str) -> std.url.Url fails { core.Error } {
+    let slashed = if url.ends_with("/") { url.clone() } else { "$url/" }
+    parse_url(slashed) ?? fail core.Error.new(.Usage, "the $name endpoint $url is not a URL: ${url_fault(slashed)}")
+}
+
+/// Why `raw` is no URL, in the words of 0.8.1.
+fn url_fault(raw: str) -> str {
+    let text = trim(raw)
+    let end = std.text.find(text, ":") ?? return "relative URL without a base"
+    if !is_scheme(text[0..end]) { return "relative URL without a base" }
+    let rest = after_slashes(text[end + 1..text.len()])
+    let stop: u64 = 0
+    while stop < rest.len() && !is_authority_end(std.text.byte(rest, stop)) { stop += 1 }
+    let host = rest[0..stop].clone()
+    if core.text.rsplit_once(host, "@") is .Some(split) { host = split.1.clone() }
+    if host.starts_with("[") {
+        let close = std.text.find(host, "]") ?? return "invalid IPv6 address"
+        return if close + 1 == host.len() || is_port(host[close + 1..host.len()]) { "invalid IPv6 address" } else { "invalid port number" }
+    }
+    if core.text.rsplit_once(host, ":") is .Some(split) {
+        if split.0.is_empty() { return "empty host" }
+        if !is_port(":${split.1}") { return "invalid port number" }
+        host = split.0.clone()
+    }
+    if host.is_empty() { return "empty host" }
+    let labels = core.text.split(host, ".")
+    let last = labels[labels.len() - 1].clone()
+    if core.text.is_digits(last) && !last.is_empty() { "invalid IPv4 address" } else { "invalid international domain name" }
+}
+
+fn is_scheme(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        let letter = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+        if !letter && (i == 0 || !(b >= '0' && b <= '9') && b != '+' && b != '-' && b != '.') { return false }
+    }
+    !s.is_empty()
+}
+
+fn after_slashes(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (std.text.byte(s, i) == '/' || std.text.byte(s, i) == '\\') { i += 1 }
+    s[i..s.len()].clone()
+}
+
+fn is_authority_end(b: u8) -> bool { b == '/' || b == '\\' || b == '?' || b == '#' }
+
+/// Whether `s` is a colon and a port, or a colon alone.
+fn is_port(s: str) -> bool {
+    if !s.starts_with(":") { return false }
+    let digits = s[1..s.len()].clone()
+    if digits.is_empty() { return true }
+    core.text.is_digits(digits) && (core.text.parse_u32(digits) ?? 65536) < 65536
+}

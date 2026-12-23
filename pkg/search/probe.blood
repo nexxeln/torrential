@@ -1,0 +1,69 @@
+/// Asks an address whether it is an indexer torrential can search.
+namespace search.indexers
+
+/// How long one question to an indexer may take.
+const WITHIN: u64 = 10_000_000_000
+const CAP: u64 = 4 << 20
+
+/// What `url` is: a Torznab endpoint, else a Prowlarr or Jackett server with at least one indexer. Fails with
+/// `fetch_failed` when nothing answers there, and with `usage` when its answer refuses the key or is neither.
+pub fn find(url: std.url.Url, key: Option<core.ApiKey>) -> Found needs { search.Web, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let keyed = key.is_some()
+    let asked_caps: Result<Vec<core.IndexerCategory>, Problem> = try { ask_caps(url, key)? }
+    let first: Problem = match asked_caps {
+        .Ok(categories) => return .Endpoint { categories: categories.clone() },
+        .Err(problem) => problem.clone(),
+    }
+    if !(first is .NotTorznab(_)) { fail first.error(url, keyed) }
+    for app in [App.Prowlarr, App.Jackett] {
+        let listed: Option<Vec<Hosted>> = hosted(app, url, key) catch { problem => fail problem.error(url, keyed) }
+        let indexers: Vec<Hosted> = listed ?? continue
+        if indexers.is_empty() {
+            let what = if app == App.Prowlarr { "enabled torrent indexers" } else { "configured indexers" }
+            fail core.Error.new(.Usage, "${app.as_str()} at ${url.text} has no $what").hinted("add your tracker in ${app.as_str()}, then run this again")
+        }
+        return .Server { app, indexers }
+    }
+    fail first.error(url, keyed)
+}
+
+/// Whether the Torznab endpoint at `url` answers now, and with which categories.
+pub fn check(url: std.url.Url, key: Option<core.ApiKey>) -> core.IndexerCheck needs { search.Web, std.sys.Clock, std.tasks.Tasks } {
+    let asked_caps: Result<Vec<core.IndexerCategory>, Problem> = try { ask_caps(url, key)? }
+    match asked_caps { .Ok(categories) => .Answers { categories: categories.clone() }, .Err(problem) => .Fails { reason: problem.reason(key.is_some()) } }
+}
+
+fn ask_caps(url: std.url.Url, key: Option<core.ApiKey>) -> Vec<core.IndexerCategory> needs { search.Web, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    caps(get(asked(url, [("t", "caps")], key))?)?
+}
+
+/// The indexers of the `app` server at `base`. None when `base` is not such a server.
+fn hosted(app: App, base: std.url.Url, key: Option<core.ApiKey>) -> Option<Vec<Hosted>> needs { search.Web, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let question = match app {
+        .Prowlarr => asked(under(base, "api/v1/system/status"), [], key),
+        .Jackett => asked(under(base, "api/v2.0/indexers/all/results/torznab/api"), [("t", "indexers"), ("configured", "true")], key),
+    }
+    let answer: Result<Vec<u8>, Problem> = try { get(question)? }
+    let body: Vec<u8> = match answer { .Ok(body) => body.clone(), .Err(.NotTorznab(_)) => return .None, .Err(problem) => fail problem.clone() }
+    match app {
+        .Prowlarr => {
+            if !is_prowlarr(body) { return .None }
+            let listed = get(asked(under(base, "api/v1/indexer"), [], key))?
+            .Some(prowlarr_indexers(listed, base) catch { e => fail Problem.NotTorznab("its list of indexers did not read: ${e.why}") })
+        }
+        .Jackett => {
+            let ids: Vec<str> = jackett_indexers(body)? ?? return .None
+            .Some([Hosted { name: id.clone(), url: under(base, "api/v2.0/indexers/$id/results/torznab/api") } for id in ids])
+        }
+    }
+}
+
+fn get(url: std.url.Url) -> Vec<u8> needs { search.Web, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let got = search.fetch_once(search.Ask { url: url.clone(), cap: CAP, until: std.sys.Clock.now() + WITHIN }) catch { e => fail match e {
+        .Status(status) => if status == 401 || status == 403 { Problem.Key } else { Problem.NotTorznab("it answered HTTP $status") },
+        .Timeout(_) => Problem.Unreachable("no answer in ${WITHIN / 1_000_000_000} seconds"),
+        .Connect(why) | .Decode(why) => Problem.Unreachable(clean(why)),
+        .TooLarge(cap) => Problem.NotTorznab("its answer is larger than ${cap >> 20} MiB"),
+    } }
+    got.body
+}
