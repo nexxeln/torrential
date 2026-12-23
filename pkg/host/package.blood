@@ -1,0 +1,7 @@
+/// The few system calls Blood's standard library does not have, and folders held open.
+Package {
+    name: "host"
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    ffi: Ffi { symbols: ["chmod", "geteuid", "statfs", "statvfs", "syscall", "renameatx_np"] }
+}

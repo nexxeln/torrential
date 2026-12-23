@@ -1,0 +1,12 @@
+/// The engine process: downloads and their state, the HTTP server the web app and players use, casting,
+/// title plays, conversion with ffmpeg, updates and the login service.
+Package {
+    name: "daemon"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "core" },
+        Dep { name: "host", allow_ffi: true, caps: [.Fs] },
+    ]
+    ffi: Ffi {}
+}

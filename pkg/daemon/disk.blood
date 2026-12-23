@@ -1,0 +1,57 @@
+/// The disk a download lands on: its free space, the part of it torrential leaves free, and what is already
+/// there.
+namespace daemon
+
+const GIB: u64 = 1_073_741_824
+
+@derive(Copy, Eq, Show)
+pub struct Space { pub device: u64, pub total: u64, pub free: u64 }
+
+pub shareable service Disk {
+    fn space(path: str) -> Space fails { std.sys.IoError };
+    /// The identities of the folder `path` names, or of the nearest one above it that exists, and of every
+    /// folder above that.
+    fn lineage(path: str) -> Vec<host.Identity> fails { std.sys.IoError };
+    /// Which file or folder `path` names, following a link.
+    fn identity(path: str) -> host.Identity fails { std.sys.IoError };
+    /// What is at `path`, without following a link, or None when nothing is there.
+    fn entry(path: str) -> Option<host.Entry> fails { std.sys.IoError };
+    fn is_link(path: str) -> bool;
+}
+
+/// What torrential leaves free on a disk of `total` bytes.
+pub fn reserve(total: u64) -> u64 { std.num.max<u64>(2 * GIB, std.num.min<u64>(total / 50, 10 * GIB)) }
+
+pub layer Disk.Real: Disk needs { host.Calls, std.os.Libc } {
+    fn space(path: str) -> Space fails { std.sys.IoError } { real_space(path)? }
+    fn lineage(path: str) -> Vec<host.Identity> fails { std.sys.IoError } { host.lineage(path)? }
+    fn identity(path: str) -> host.Identity fails { std.sys.IoError } { host.identity(path)? }
+    fn entry(path: str) -> Option<host.Entry> fails { std.sys.IoError } { host.entry(path)? }
+    fn is_link(path: str) -> bool { host.links(path) }
+}
+
+fn real_space(path: str) -> Space needs { host.Calls, std.os.Libc } fails { std.sys.IoError } {
+    let at = path.clone()
+    loop {
+        let found: Option<host.Identity> = try host.identity(at)
+        if found is .Some(id) {
+            let room = host.room(at)?
+            return Space { device: id.device, total: room.total, free: room.free }
+        }
+        at = match daemon.files.parent(at) { .Some(up) => if up == "" { "." } else { up }, .None => "/" }
+    }
+}
+
+pub fn exists(path: str) -> bool needs { Disk } { try { Disk.entry(path)?.is_some() } catch { _ => false } }
+
+/// Whether anything is at `path`, or why the disk cannot say.
+pub fn found(path: str) -> bool needs { Disk } fails { std.sys.IoError } { Disk.entry(path)?.is_some() }
+
+/// Space already allocated to a regular file, which is less than its length while it is sparse.
+pub fn allocated_file_bytes(path: str) -> Option<u64> needs { Disk } {
+    let e: Option<host.Entry> = try { Disk.entry(path)? } catch { _ => .None }
+    match e {
+        .Some(e) => if e.kind == host.Kind.File { .Some(std.num.min<u64>(e.bytes, e.len)) } else { .None },
+        .None => .None,
+    }
+}

@@ -1,0 +1,78 @@
+/// The user, file permissions, and what kind of disk a path is on.
+namespace host
+
+/// A root provides it to whatever reads the disk.
+pub shareable extern service Calls {
+    fn geteuid() -> u32 = "geteuid";
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn statfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statfs";
+    fn statvfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statvfs";
+}
+
+/// `path` as C reads it. A path cannot hold a zero byte.
+fn terminated(path: [u8]) -> Vec<u8> fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    for b in path {
+        if b == 0 { fail std.sys.io(.Invalid, "") }
+        out.push(b)
+    }
+    out.push(0)
+    out
+}
+
+pub fn uid() -> u32 needs { Calls } { Calls.geteuid() }
+
+/// Sets the permission bits of the file or folder at `path`.
+pub fn set_mode(path: str, mode: u32) needs { Calls } fails { std.sys.IoError } {
+    try { let _ = Calls.chmod(terminated(path)?, mode)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
+}
+
+/// The type of the file system `path` is on, when it is one that works over a network, where SQLite's
+/// locks and its write-ahead log are unreliable.
+pub fn network_kind(path: str) -> Option<str> needs { Calls } fails { std.sys.IoError } {
+    // Larger than the system's structure everywhere.
+    let out: [u8; 4096] = [0; 4096]
+    try { let _ = Calls.statfs(terminated(path)?, mut out)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
+    if std.os.macos() {
+        let name = ""
+        // After eight 4-byte and five 8-byte members.
+        for i in 72..88u64 {
+            if out[i] == 0 { break }
+            std.text.push_byte(mut name, out[i] & 127)
+        }
+        let kinds = ["nfs", "smbfs", "afpfs", "webdav", "cifs", "ftp"]
+        return if (for k in kinds { if k == name { break true } } else { false }) { .Some(name) } else { .None }
+    }
+    kind_of_magic(std.bytes.load_u64_le(out, 0))
+}
+
+fn kind_of_magic(magic: u64) -> Option<str> {
+    match magic {
+        0x6969 => .Some("nfs"),
+        0x517b => .Some("smb"),
+        0xff53_4d42 => .Some("cifs"),
+        0xfe53_4d42 => .Some("smb2"),
+        0x0102_1997 => .Some("9p"),
+        0x5346_414f => .Some("afs"),
+        0x00c3_6400 => .Some("ceph"),
+        0x6573_5546 => .Some("fuse"),
+        _ => .None,
+    }
+}
+
+/// The size of the disk `path` is on, and what of it this user may still write.
+@derive(Copy, Eq, Show)
+pub struct Room { pub total: u64, pub free: u64 }
+
+pub fn room(path: str) -> Room needs { Calls } fails { std.sys.IoError } {
+    // Larger than the system's structure everywhere.
+    let out: [u8; 4096] = [0; 4096]
+    try { let _ = Calls.statvfs(terminated(path)?, mut out)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
+    let block = std.bytes.load_u64_le(out, 8)
+    // The counts are 8 bytes each on Linux, and 4 on macOS.
+    if std.os.macos() {
+        Room { total: std.bytes.load_u32_le(out, 16).to_u64() * block, free: std.bytes.load_u32_le(out, 24).to_u64() * block }
+    } else {
+        Room { total: std.bytes.load_u64_le(out, 16) * block, free: std.bytes.load_u64_le(out, 32) * block }
+    }
+}

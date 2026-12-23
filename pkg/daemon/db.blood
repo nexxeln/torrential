@@ -1,0 +1,163 @@
+/// The engine's SQLite database: its schema, how it migrates, and the one way to open it.
+namespace daemon
+
+/// The schema, one step for each version. A step that shipped never changes.
+fn migrations() -> Vec<str> {
+    [
+        "CREATE TABLE jobs ( id TEXT PRIMARY KEY, info_hash TEXT NOT NULL, name TEXT, dir BLOB NOT NULL, selection TEXT NOT NULL, max_size INTEGER NOT NULL, magnet TEXT, intent TEXT NOT NULL CHECK (intent IN ('running', 'paused', 'done', 'failed')), finished_at INTEGER, error TEXT, added_at INTEGER NOT NULL, verified INTEGER NOT NULL DEFAULT 0, CHECK ((intent = 'done') = (finished_at IS NOT NULL)), CHECK ((intent = 'failed') = (error IS NOT NULL)) ) STRICT;\nCREATE TABLE aliases ( hash TEXT PRIMARY KEY, job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE ) STRICT;\nCREATE TABLE metainfo ( id TEXT PRIMARY KEY, bytes BLOB NOT NULL, saved_at INTEGER NOT NULL ) STRICT;\nCREATE TABLE resume ( job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, bytes BLOB NOT NULL, saved_at INTEGER NOT NULL ) STRICT;\nCREATE TABLE tombstones ( id TEXT PRIMARY KEY, name TEXT, path BLOB, removed_at INTEGER NOT NULL ) STRICT;\nCREATE TABLE results ( id TEXT PRIMARY KEY, release TEXT NOT NULL, seen_at INTEGER NOT NULL ) STRICT;",
+        "ALTER TABLE jobs ADD COLUMN piece_map TEXT;",
+        "ALTER TABLE jobs ADD COLUMN files_verified TEXT;",
+        "ALTER TABLE jobs ADD COLUMN max_size_from_setup INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE results ADD COLUMN link TEXT;",
+        "CREATE TABLE job_titles ( job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, title TEXT NOT NULL, span TEXT NOT NULL, release TEXT, played INTEGER NOT NULL DEFAULT 0 CHECK (played IN (0, 1)), linked_at INTEGER NOT NULL ) STRICT;\nCREATE INDEX job_titles_by_title ON job_titles(title);\nCREATE TABLE watched ( video TEXT PRIMARY KEY, title TEXT NOT NULL, position REAL NOT NULL CHECK (position >= 0), duration REAL CHECK (duration IS NULL OR duration > 0), release TEXT, updated_at INTEGER NOT NULL ) STRICT;\nCREATE INDEX watched_by_title ON watched(title, updated_at);\nCREATE TABLE library ( title TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('film', 'series')), name TEXT NOT NULL, year INTEGER, rating REAL, saved_at INTEGER NOT NULL ) STRICT;",
+        "CREATE TABLE devices ( id TEXT PRIMARY KEY, token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32), name TEXT NOT NULL, added_at INTEGER NOT NULL, seen_at INTEGER NOT NULL ) STRICT;",
+        "CREATE TABLE plays ( job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, watched_at INTEGER NOT NULL, by_hand INTEGER NOT NULL DEFAULT 0 CHECK (by_hand IN (0, 1)), device INTEGER NOT NULL, inode INTEGER NOT NULL ) STRICT;\nCREATE TABLE plays_folder ( one INTEGER PRIMARY KEY CHECK (one = 1), device INTEGER NOT NULL, inode INTEGER NOT NULL ) STRICT;\nCREATE TABLE deletions ( job TEXT NOT NULL, play TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, bytes INTEGER NOT NULL ) STRICT;",
+        "ALTER TABLE devices ADD COLUMN seen_from TEXT;",
+    ]
+}
+
+/// The engine's database file, checked and migrated to this version's schema. The store, the shelf and the
+/// devices each open their own connection to it, so none can reach it unmigrated.
+pub struct Db { pub path: str }
+
+/// Opens the database at `path`, making it if it is not there, checks one that was, and migrates it. Before
+/// migrating, it keeps the old database as `state.v{N}.bak`.
+pub fn Db.connect(path: str) -> Db needs { std.sys.Fs } fails { core.Error } { connect_with(path, migrations())? }
+
+fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs } fails { core.Error } {
+    let existed = std.sys.Fs.exists(path) ?? false
+    let conn = match (try bsqlite.Database.open_rw(path)) { .Ok(conn) => move conn, .Err(e) => fail corrupt(path, bsqlite.error_text(e)) }
+    defer bsqlite.Database.close(move conn)
+    let mode = first_text(path, mut conn, "PRAGMA journal_mode = WAL")?
+    if core.text.ascii_lower(mode) != "wal" {
+        fail corrupt(path, "SQLite could not switch to WAL mode and is in $mode mode")
+    }
+    configure(path, mut conn)?
+    if existed {
+        let check = first_text(path, mut conn, "PRAGMA integrity_check")?
+        if check != "ok" { fail corrupt(path, check) }
+    }
+    migrate(path, mut conn, steps)?
+    Db { path: path.clone() }
+}
+
+/// A new connection, set up like every other.
+pub fn Db.open(db: Db) -> bsqlite.Database needs { std.sys.Fs } fails { core.Error } {
+    let conn = match (try bsqlite.Database.open_rw(db.path)) { .Ok(conn) => move conn, .Err(e) => fail db.fault(e) }
+    errdefer bsqlite.Database.close(move conn)
+    configure(db.path, mut conn)?
+    move conn
+}
+
+pub fn Db.fault(db: Db, e: bsqlite.Error) -> core.Error { sql_error(db.path, e) }
+
+fn configure(path: str, mut conn: bsqlite.Database) needs { std.sys.Fs } fails { core.Error } {
+    conn.set_busy_timeout(std.time.seconds(1))
+    match (try conn.exec("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")) { .Ok(_) => {}, .Err(e) => fail sql_error(path, e) }
+}
+
+fn migrate(path: str, mut conn: bsqlite.Database, steps: Vec<str>) needs { std.sys.Fs } fails { core.Error } {
+    let version = first_int(path, mut conn, "PRAGMA user_version")?
+    if version < 0 { fail corrupt(path, "schema version $version is not valid") }
+    let version = version.to_u64()
+    if version > steps.len() { fail newer(path, version, steps.len()) }
+    if version == steps.len() { return }
+    if version > 0 { back_up(path, mut conn, backup_path(path, version))? }
+    let batch = "BEGIN;\n"
+    for i in version..steps.len() { batch = "$batch${steps[i]}\n" }
+    match (try conn.exec("${batch}PRAGMA user_version = ${steps.len()};\nCOMMIT;")) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = try conn.exec("ROLLBACK;")
+            fail corrupt(path, "migration failed: ${bsqlite.error_text(e)}")
+        }
+    }
+}
+
+/// Copies the database to `backup`. Everything is moved out of the write-ahead log first, so the one file is
+/// the whole database.
+fn back_up(path: str, mut conn: bsqlite.Database, backup: str) needs { std.sys.Fs } fails { core.Error } {
+    let _ = try std.sys.Fs.remove(backup)
+    let left = first_int(path, mut conn, "PRAGMA wal_checkpoint(TRUNCATE)")?
+    if left != 0 { fail corrupt(path, "backup before migrating failed: the database is in use") }
+    try { let _ = std.sys.Fs.copy_file_with(path, backup, std.sys.CopyOptions {})? } catch {
+        std.sys.IoError { kind, path: at } => fail corrupt(path, "backup before migrating failed: ${daemon.files.why(std.sys.IoError { kind, path: at })}"),
+    }
+}
+
+fn backup_path(path: str, version: u64) -> str {
+    let stem = if path.ends_with(".db") { path[0..path.len() - 3].clone() } else { path.clone() }
+    "$stem.v$version.bak"
+}
+
+/// The first value a statement answers.
+fn first(path: str, mut conn: bsqlite.Database, sql: str) -> bsqlite.OwnedVal needs { std.sys.Fs } fails { core.Error } {
+    match (try first_value(mut conn, sql)) { .Ok(value) => move value, .Err(e) => fail sql_error(path, e) }
+}
+
+fn first_text(path: str, mut conn: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } fails { core.Error } {
+    match first(path, mut conn, sql)? { .Text(t) => std.text.from_utf8_lossy(t), .Int(n) => "$n", _ => "" }
+}
+
+fn first_int(path: str, mut conn: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { core.Error } {
+    match first(path, mut conn, sql)? { .Int(n) => n, _ => 0 }
+}
+
+fn first_value(mut conn: bsqlite.Database, sql: str) -> bsqlite.OwnedVal needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = conn.prepare(sql)?
+    let read = try {
+        let value: bsqlite.OwnedVal = .Null
+        // Every row is taken, so the statement does its whole work.
+        let seen = false
+        while st.step(mut conn)? == .Row { if !seen { value = st.column(0)?.to_owned(); seen = true } }
+        move value
+    }
+    match bsqlite.Statement.finish(move st, mut conn) {
+        .Closed => {},
+        .Failed(e) => fail e,
+        .WrongOwner(still) => { give_up(move still); fail .Usage },
+    }
+    match move read { .Ok(value) => move value, .Err(e) => fail e }
+}
+
+fn never(wrong: bool) requires !wrong {}
+
+/// Lets go of a statement that its own connection did not take back, which cannot happen here.
+fn give_up(move st: bsqlite.Statement) {
+    let _: () = loop (cur: bsqlite.Statement = move st) {
+        match move bsqlite.Statement.release_closed(move cur) {
+            .None => break,
+            .Some(still) => { never(true); continue(move still) }
+        }
+    }
+}
+
+pub fn sql_error(path: str, e: bsqlite.Error) -> core.Error {
+    match e {
+        .Corrupt | .InvalidHeader => corrupt(path, bsqlite.error_text(e)),
+        .Full => core.Error.new(.StorageError, "the disk containing $path is full").hinted("free some space on that disk"),
+        _ => core.Error.new(.StateCorrupt, "$path: ${bsqlite.error_text(e)}")
+            .hinted("see ${daemon.files.join(daemon.files.parent(path) ?? "", "engine.log")}"),
+    }
+}
+
+pub fn corrupt(path: str, reason: str) -> core.Error {
+    core.Error.new(.StateCorrupt, "the state database $path is damaged: $reason")
+        .hinted("the state is never reset automatically; move $path aside to start fresh, or restore a backup")
+}
+
+/// A newer torrential migrated the database past `known`. It kept the database it migrated from as
+/// `state.v{known}.bak`, the state this version last wrote.
+fn newer(path: str, version: u64, known: u64) -> core.Error needs { std.sys.Fs } {
+    let backup = backup_path(path, known)
+    let error = core.Error.new(
+        .StateCorrupt,
+        "the state database $path is from a newer torrential (schema version $version; this version reads up to $known)",
+    )
+    let kept = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(backup))?.kind == std.sys.FileKind.File } catch { _ => false }
+    error.hinted(if kept {
+        "install the newer torrential again, or stop it and replace $path with $backup, the state from before the update"
+    } else {
+        "install the newer torrential again"
+    })
+}

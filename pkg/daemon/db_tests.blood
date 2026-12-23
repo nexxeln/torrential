@@ -1,0 +1,75 @@
+namespace daemon
+
+fn refused(path: str) -> core.Error needs { std.sys.Fs } {
+    match (try Db.connect(path)) { .Ok(_) => core.Error.internal("it opened"), .Err(e) => move e }
+}
+
+fn run(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { core.Error } {
+    let conn = (Db { path: path.clone() }).open()?
+    defer bsqlite.Database.close(move conn)
+    first_int(path, mut conn, sql)?
+}
+
+test "damaged state is reported and never reset" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let text = "this is not a database, but it is somebody's data"
+        let bytes: [u8] = text
+        std.sys.Fs.write(path, bytes.to_vec())?
+        assert refused(path).code == core.ErrorCode.StateCorrupt
+        assert std.sys.Fs.read_text(path)? == text
+    }
+}
+
+test "migrating backs up the old database first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let _ = Db.connect(path)?
+        let _ = run(path, "INSERT INTO tombstones (id, removed_at) VALUES ('a', 100)")?
+        let steps = migrations()
+        let shipped = steps.len()
+        steps.push("ALTER TABLE jobs ADD COLUMN note TEXT;")
+        let _ = connect_with(path, steps)?
+        assert run(path, "PRAGMA user_version")? == shipped.to_i64() + 1
+        let backup = "${dir.path()}/state.v$shipped.bak"
+        assert run(backup, "SELECT count(*) FROM tombstones")? == 1
+        assert run(backup, "PRAGMA user_version")? == shipped.to_i64()
+        assert run(backup, "SELECT count(*) FROM sqlite_schema WHERE sql LIKE '%note TEXT%'")? == 0
+    }
+}
+
+test "a failed migration leaves the database as it was" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let _ = Db.connect(path)?
+        let steps = migrations()
+        steps.push("CREATE TABLE extra (a TEXT) STRICT;\nALTER TABLE nothing ADD COLUMN note TEXT;")
+        assert (try connect_with(path, steps)) is .Err(_)
+        assert run(path, "PRAGMA user_version")? == 9
+        assert run(path, "SELECT count(*) FROM sqlite_schema WHERE name = 'extra'")? == 0
+    }
+}
+
+test "a newer schema is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let _ = Db.connect(path)?
+        let _ = run(path, "PRAGMA user_version = 99")?
+        let e = refused(path)
+        assert e.code == core.ErrorCode.StateCorrupt
+        assert e.message == "the state database $path is from a newer torrential (schema version 99; this version reads up to 9)"
+        assert e.hint == Option.Some("install the newer torrential again")
+        let backup = "${dir.path()}/state.v9.bak"
+        let text: [u8] = "the state before the update"
+        std.sys.Fs.write(backup, text.to_vec())?
+        assert refused(path).hint == Option.Some("install the newer torrential again, or stop it and replace $path with $backup, the state from before the update")
+    }
+}

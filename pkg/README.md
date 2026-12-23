@@ -52,4 +52,5 @@ Compare with the Rust version whenever the code has an answer that can be printe
 
 ## Known differences from 0.8.1
 
-- The core refuses or accepts a few damaged JSON documents that serde did not, all of them documents neither version writes: an enum given by its number, a struct given as an array, an error's `details` with no member, a search's `anime` given as null, a key's origin with extra members.
+- The core refuses or accepts a few damaged JSON documents that serde did not, all of them documents neither version writes: an enum given by its number, a struct given as an array, an error's `details` with no member, a search's `anime` given as null, a key's origin with extra members or as `{"config":null}`.
+- A search sent with `"anime": false` comes back with that member. 0.8.1 left it out. No torrential client sends it, since both versions leave a false one out when they write a search themselves.
