@@ -26,7 +26,11 @@ RUN --mount=type=bind,target=/context \
     echo "There is no $program. This Dockerfile packs a finished program and compiles none: the lines at its top say how to get one. The finished image is ghcr.io/nexxeln/torrential." >&2; \
     exit 1; \
   fi; \
-  install -m 755 "/context/$program" /out/torrential
+  install -m 755 "/context/$program" /out/torrential; \
+  mkdir /out/doc; \
+  for file in LICENSE THIRD-PARTY-NOTICES; do \
+    [ ! -f "/context/image/$TARGETARCH/$file" ] || install -m 644 "/context/image/$TARGETARCH/$file" /out/doc/; \
+  done
 
 FROM debian:13-slim
 LABEL org.opencontainers.image.source="https://github.com/nexxeln/torrential" \
@@ -35,6 +39,7 @@ LABEL org.opencontainers.image.source="https://github.com/nexxeln/torrential" \
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build --chown=1000:1000 /out/data /data
 COPY --from=build /out/torrential /usr/local/bin/torrential
+COPY --from=build /out/doc /usr/share/doc/torrential
 # Config in /data/config, downloads in /data/Downloads/torrential.
 ENV HOME=/data TORRENTIAL_HOME=/data TORRENTIAL_IMAGE=ghcr.io/nexxeln/torrential
 USER 1000:1000
