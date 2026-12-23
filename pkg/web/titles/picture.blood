@@ -2,6 +2,8 @@
 namespace web
 
 pub struct Pictures {
+    /// Counts changes to what follows that show.
+    turn: u64 = 1
     /// Pictures loaded in this visit. One shown again, on any screen, appears at once.
     loaded: Map<str, bool> = Map.new<str, bool>()
     /// Pictures the engine does not have. Their fallback shows at once instead of after asking again.
@@ -26,12 +28,17 @@ pub enum PictureMsg {
 /// without fading in.
 const CACHED_MS: f64 = 100.0
 
+/// Tells the ways a picture can show apart, for the stamp of the part it is in.
+pub fn Pictures.look(p: Pictures, src: str) -> u64 {
+    if p.missing.contains_str(src) { 1 } else if !p.loaded.contains_str(src) { 0 } else if p.fading.contains(src) { 2 } else { 3 }
+}
+
 pub fn App.picture_heard(mut a: App, move m: PictureMsg, ev: web.js.Val) needs { Page } {
     match move m {
         // A picture already decoded in this page shows before the first paint, with no fade.
         .Shown { src, logo } => {
             a.pictures.asked.insert(src.clone(), web.Browser.steady())
-            if !ev.get("complete").truthy() || ev.get("naturalWidth").number() == 0.0 || a.pictures.loaded.contains_str(src) {
+            if !ev.get("complete").truthy() || ev.get_number("naturalWidth") == 0.0 || a.pictures.loaded.contains_str(src) {
                 a.quiet = true
                 return
             }

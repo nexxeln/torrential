@@ -163,7 +163,7 @@ fn App.remotes_heard(mut a: App, move m: RemotesMsg, ev: web.js.Val, reply: web.
         }
         .Scrub { key } => {
             let i = a.remotes.bar(key)
-            a.remotes.bars[i].scrub = .Some(ev.get("currentTarget").get("value").number())
+            a.remotes.bars[i].scrub = .Some(ev.get("currentTarget").get_number("value"))
         }
         .Scrubbed { key } => {
             let i = a.remotes.bar(key)
@@ -172,7 +172,7 @@ fn App.remotes_heard(mut a: App, move m: RemotesMsg, ev: web.js.Val, reply: web.
         }
         .Level { key } => {
             let i = a.remotes.bar(key)
-            a.remotes.bars[i].level = .Some(ev.get("currentTarget").get("value").number())
+            a.remotes.bars[i].level = .Some(ev.get("currentTarget").get_number("value"))
         }
         .Levelled { key } => {
             let i = a.remotes.bar(key)

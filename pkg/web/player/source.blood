@@ -110,15 +110,11 @@ pub struct Remux {
     shortfall: Option<web.api.Error> = .None
 }
 
-/// The ranges of seconds an element has buffered.
+/// The ranges of seconds an element has buffered, of which there are a few.
 pub fn buffered(video: web.js.Val) -> Vec<(f64, f64)> needs { Page } {
-    let ranges = video.get("buffered")
-    let out: Vec<(f64, f64)> = []
-    for i in 0..ranges.get("length").number().to_u64() {
-        let at = [web.js.num(i.to_f64())]
-        out.push((ranges.call("start", at).number(), ranges.call("end", at).number()))
-    }
-    out
+    let edges: [f64; 128] = [0.0; 128]
+    let n = video.get("buffered").ranges(mut edges)
+    [(edges[i * 2], edges[i * 2 + 1]) for i in 0..n]
 }
 
 /// Seconds buffered ahead of the playhead, in the range it is in or the first that starts just after it.
@@ -128,7 +124,7 @@ pub fn ahead_around(video: web.js.Val) -> Option<f64> needs { Page } {
     .None
 }
 
-fn playhead(video: web.js.Val) -> f64 needs { Page } { video.get("currentTime").number() }
+fn playhead(video: web.js.Val) -> f64 needs { Page } { video.get_number("currentTime") }
 fn seek(video: web.js.Val, to: f64) needs { Page } { video.set("currentTime", web.js.num(to)) }
 
 fn range_at(video: web.js.Val, time: f64) -> Option<(f64, f64)> needs { Page } {
@@ -144,7 +140,7 @@ fn ahead_now(video: web.js.Val) -> f64 needs { Page } {
 /// What the browser says went wrong with the element.
 pub fn media_error(video: web.js.Val) -> web.api.Error needs { Page } {
     let error = video.get("error")
-    let code = if error.exists() { error.get("code").number().to_u64() } else { 0 }
+    let code = if error.exists() { error.get_number("code").to_u64() } else { 0 }
     web.api.Error {
         code: "media_error_$code",
         message: match code {
@@ -176,7 +172,7 @@ fn App.source_open(mut a: App, at: f64) needs { Page } {
     } else {
         // A file the browser reads itself can go to an AirPlay screen. A Media Source cannot.
         video.set("disableRemotePlayback", web.js.FALSE)
-        video.set("src", web.js.text(a.stage.url))
+        video.set_text("src", a.stage.url)
     }
     a.stage.begins = .Some(at)
     if at > 0.0 { seek(video, at) }
@@ -389,7 +385,7 @@ fn App.source_heard(mut a: App, m: SourceMsg, ev: web.js.Val) needs { Page } {
         .Nap => a.source_go(),
         .Answered { turn: t } => {
             if t != turn { return }
-            let status = ev.get("status").number().to_u64()
+            let status = ev.get_number("status").to_u64()
             let body = ev.get("body")
             if status >= 200 && status < 300 && body.exists() {
                 a.remux.reader = body.call("getReader", []).keep()
@@ -427,7 +423,7 @@ fn App.source_heard(mut a: App, m: SourceMsg, ev: web.js.Val) needs { Page } {
             }
             a.source_load(playhead(video), true)
         },
-        .Short => if a.remux.shortfall is .Some(error) { if video.get("readyState").number() < 3.0 { a.source_fail(error) } },
+        .Short => if a.remux.shortfall is .Some(error) { if video.get_number("readyState") < 3.0 { a.source_fail(error) } },
         .Unstick => {
             if !video.get("seeking").truthy() || a.remux.nudges >= SEEK_NUDGES {
                 a.remux.nudges = 0

@@ -16,7 +16,7 @@ pub enum DownloadsMsg {
 
 /// What the row of one download remembers.
 struct DownloadRow {
-    id: str
+    id: core.TorrentId
     busy: bool = false
     asking: bool = false
     /// It asked for the files, to find the film that Save to this device copies.
@@ -26,7 +26,10 @@ struct DownloadRow {
 }
 
 pub struct DownloadsPage {
+    /// In the order of the downloads.
     rows: Vec<DownloadRow> = []
+    /// The turns of the app and of the downloads that `rows` are in step with.
+    settled: web.dom.Stamp = web.dom.Stamp {}
     problem: Option<web.api.Error> = .None
     notice: Option<str> = .None
 }
@@ -45,24 +48,37 @@ fn App.downloads_mounted(mut a: App) needs { Page } {
     a.downloads = DownloadsPage {}
 }
 
-fn DownloadsPage.row(mut d: DownloadsPage, id: str) -> u64 {
-    match d.rows.find_index({ r => r.id == id }) {
+/// The row of a download, unless it is gone.
+fn DownloadsPage.row(d: DownloadsPage, id: str) -> Option<u64> { d.rows.find_index({ r => r.id.hex() == id }) }
+
+/// Puts the row of the `at`th download in its place.
+fn DownloadsPage.place(mut d: DownloadsPage, at: u64, id: core.TorrentId) {
+    if at < d.rows.len() && d.rows[at].id == id { return }
+    let from = match d.rows.find_index({ r => r.id == id }) {
         .Some(i) => i,
         .None => {
-            d.rows.push(DownloadRow { id: id.clone() })
+            d.rows.push(DownloadRow { id })
             d.rows.len() - 1
         }
+    }
+    while from > at {
+        d.rows.swap(from, from - 1)
+        from -= 1
     }
 }
 
 /// Lists the files of each download whose row offers to save its film, and forgets the rows that are gone.
 fn App.downloads_settle(mut a: App) needs { Page } {
-    a.downloads.rows.retain { r => a.jobs.all.any { j => j.id.hex() == r.id } }
-    for job in a.jobs.all.clone() {
-        let id = job.id.hex()
-        let i = a.downloads.row(id)
-        let saves = job.status is .Done { .. } && !a.downloads.rows[i].asking
+    let now = web.dom.Stamp { a: a.turn, b: a.jobs.turn }
+    if a.downloads.settled == now { return }
+    a.downloads.settled = now
+    a.downloads.rows.retain { r => a.jobs.all.any { j => j.id == r.id } }
+    for i in 0..a.jobs.all.len() {
+        let of = a.jobs.all[i].id
+        a.downloads.place(i, of)
+        let saves = a.jobs.all[i].status is .Done { .. } && !a.downloads.rows[i].asking
         if saves && !a.downloads.rows[i].listed {
+            let id = of.hex()
             a.downloads.rows[i].listed = true
             a.downloads.rows[i].request = a.net.send(mut a.slots, web.net.Ask {
                 path: "/api/files", body: core.json.encode(Reference { reference: id.clone() }), scope: a.scope,
@@ -78,9 +94,10 @@ fn App.downloads_settle(mut a: App) needs { Page } {
 fn App.downloads_heard(mut a: App, move m: DownloadsMsg, reply: web.api.Reply) needs { Page } {
     match move m {
         .Act { id, deed } => {
-            let i = a.downloads.row(id)
-            a.downloads.rows[i].busy = true
-            a.downloads.rows[i].asking = false
+            if a.downloads.row(id) is .Some(i) {
+                a.downloads.rows[i].busy = true
+                a.downloads.rows[i].asking = false
+            }
             let name = match a.job(id) { .Some(j) => job_name(j).title, .None => "" }
             let path = match deed { .Pause => "/api/pause", .Resume => "/api/resume", _ => "/api/remove" }
             let body = core.json.encode(ChangeAsk { refs: [id.clone()], delete: deed == JobDeed.Delete })
@@ -92,16 +109,11 @@ fn App.downloads_heard(mut a: App, move m: DownloadsMsg, reply: web.api.Reply) n
                 .Ok(r) => if deed == JobDeed.Delete && !r.changes.is_empty() { a.downloads.notice = .Some(trashed(name, r.changes[0])) },
                 .Err(error) => a.downloads.problem = .Some(error),
             }
-            let i = a.downloads.row(id)
-            a.downloads.rows[i].busy = false
+            if a.downloads.row(id) is .Some(i) { a.downloads.rows[i].busy = false }
         }
-        .Ask { id, on } => {
-            let i = a.downloads.row(id)
-            a.downloads.rows[i].asking = on
-        }
+        .Ask { id, on } => if a.downloads.row(id) is .Some(i) { a.downloads.rows[i].asking = on },
         .Files { id } => if (try reply.read<web.wire.Files>()) is .Ok(r) {
-            let i = a.downloads.row(id)
-            a.downloads.rows[i].file = web.release.saved_video(r.files)
+            if a.downloads.row(id) is .Some(i) { a.downloads.rows[i].file = web.release.saved_video(r.files) }
         },
     }
 }
@@ -140,9 +152,17 @@ fn deed(busy: bool, words: str, title: str, move message: DownloadsMsg) -> web.d
     press(button_class(.Quiet, .Medium), .Downloads(move message), [disabled(busy), set_if(!title.is_empty(), "title", title)], [txt(words.clone())])
 }
 
-fn download_row(a: App, job: core.Job) -> web.dom.Node {
+/// The `i`th download, drawn again when it or what its row remembers changed.
+fn download_part(a: App, i: u64) -> web.dom.Node {
+    let row = a.downloads.rows[i]
+    let looks = (if row.busy { 1u64 } else { 0 }) + (if row.asking { 2 } else { 0 }) + (if row.file.is_some() { 4 } else { 0 })
+    part("li", row.id.hex(), .Download { i }, a.jobs.turns[i], looks)
+}
+
+pub fn download_row(a: App, i: u64) -> web.dom.Node {
+    let job = a.jobs.all[i]
+    let row = a.downloads.rows[i]
     let id = job.id.hex()
-    let row = match a.downloads.rows.find_index({ r => r.id == id }) { .Some(i) => a.downloads.rows[i].clone(), .None => DownloadRow { id: id.clone() } }
     let name = job_name(job)
     let done = job.status is .Done { .. }
     // Cancel stands where Pause does, and a TV's focus stays on it when one becomes the other.
@@ -213,7 +233,7 @@ fn downloads_view(a: App) -> web.dom.Node {
                     "Nothing has been downloaded yet. What you watch shows up here."
                 })
             } else {
-                el("ul", "divide-y divide-white/8", [set("role", "list")], [download_row(a, j).keyed(j.id.hex()) for j in a.jobs.all])
+                el("ul", "divide-y divide-white/8", [set("role", "list")], [download_part(a, i) for i in 0..a.jobs.all.len()])
             },
         ]),
     ])

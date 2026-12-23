@@ -44,8 +44,8 @@ pub fn is_tv() -> bool needs { web.js.Js } {
     let navigator = web.js.GLOBAL.get("navigator")
     looks_like_tv(Signals {
         user_agent: navigator.get("userAgent").to_text(),
-        width: web.js.GLOBAL.get("screen").get("width").number(),
-        touch: navigator.get("maxTouchPoints").number() > 0.0,
+        width: web.js.GLOBAL.get("screen").get_number("width"),
+        touch: navigator.get_number("maxTouchPoints") > 0.0,
         pointerless: web.js.media("(any-pointer: none)"),
     })
 }

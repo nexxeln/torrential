@@ -86,7 +86,7 @@ pub fn Press.of(event: web.js.Val) -> Press needs { web.js.Js } {
     Press {
         key: event.get("key").to_text(),
         code: event.get("code").to_text(),
-        key_code: event.get("keyCode").number().to_u32(),
+        key_code: event.get_number("keyCode").to_u32(),
         shift: event.get("shiftKey").truthy(),
         held: event.get("metaKey").truthy() || event.get("ctrlKey").truthy() || event.get("altKey").truthy(),
         in_text: inside && target.within("input, textarea, [contenteditable]"),

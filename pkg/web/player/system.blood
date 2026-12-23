@@ -9,7 +9,7 @@ fn media_session() -> web.js.Val needs { Page } { web.js.GLOBAL.get("navigator")
 fn App.session_settle(mut a: App) needs { Page } {
     let session = media_session()
     if !session.exists() { return }
-    session.set("playbackState", web.js.text(if a.stage.seen.paused { "paused" } else { "playing" }))
+    session.set_text("playbackState", if a.stage.seen.paused { "paused" } else { "playing" })
     let (title, album) = a.now_playing()
     let others: [bool; 2] = [a.neighbor(false).is_some(), a.neighbor(true).is_some()]
     let key = "$title\n$album\n${word(others[0])} ${word(others[1])}"
@@ -44,7 +44,7 @@ fn App.session_heard(mut a: App, action: str, details: web.js.Val) needs { Page 
         "pause" => { let _ = a.player.video.call("pause", []) }
         "seekbackward" => a.seek_by(-by),
         "seekforward" => a.seek_by(by),
-        "seekto" => if details.get("seekTime").exists() { a.seek_to(details.get("seekTime").number()) },
+        "seekto" => if details.get("seekTime").exists() { a.seek_to(details.get_number("seekTime")) },
         "previoustrack" => if a.neighbor(false) is .Some(other) { navigate(mut a, other.1, true) },
         _ => if a.neighbor(true) is .Some(other) { navigate(mut a, other.1, true) },
     }

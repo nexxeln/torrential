@@ -3,6 +3,10 @@ namespace web.js
 
 enum Thing { Undefined, Null, Truth(bool), Object, Number(f64), Text(str) }
 
+fn Thing.number(t: Thing) -> f64 {
+    match t { .Number(n) => n, .Undefined | .Object | .Text(_) => std.f64.NAN, .Truth(b) => if b { 1.0 } else { 0.0 }, .Null => 0.0 }
+}
+
 struct Things {
     /// By their handles.
     all: Vec<Thing> = [.Undefined, .Null, .Truth(false), .Truth(true), .Object]
@@ -53,6 +57,16 @@ pub layer Js.Fake: Js, FakeBrowser {
         let name = "$of.${words(key)}"
         state.with_mutex({ mut s => s.members.insert(name, value) })
     }
+    fn get_number(of: u32, key: [u8]) -> f64 {
+        let name = "$of.${words(key)}"
+        state.with_mutex({ mut s => match s.members.get_cloned(name) { .Some(i) => s.all[i.to_u64()].number(), .None => std.f64.NAN } })
+    }
+    fn set_text(of: u32, key: [u8], value: [u8]) {
+        let name = "$of.${words(key)}"
+        let held = made(state, .Text(words(value)))
+        state.with_mutex({ mut s => s.members.insert(name, held) })
+    }
+    fn set_attribute(_of: u32, _name: [u8], _value: [u8]) {}
     fn call(of: u32, key: [u8], _args: [u32]) -> u32 {
         if of < 2 { return THREW }
         let name = words(key)
@@ -62,7 +76,7 @@ pub layer Js.Fake: Js, FakeBrowser {
     fn make(of: u32, _args: [u32]) -> u32 { if of < 2 { THREW } else { made(state, .Object) } }
     fn thrown() -> u32 { made(state, .Object) }
     fn to_number(of: u32) -> f64 {
-        state.with_mutex({ mut s => match s.all[of.to_u64()] { .Number(n) => n, .Undefined | .Object | .Text(_) => std.f64.NAN, .Truth(b) => if b { 1.0 } else { 0.0 }, .Null => 0.0 } })
+        state.with_mutex({ mut s => s.all[of.to_u64()].number() })
     }
     fn same(a: u32, b: u32) -> u32 { if a == b { 1 } else { 0 } }
     fn truthy(of: u32) -> u32 {
@@ -78,6 +92,8 @@ pub layer Js.Fake: Js, FakeBrowser {
         let copy = state.with_mutex({ mut s => s.copy.clone() })
         for i in 0..copy.len() { into[i] = std.text.byte(copy, i) }
     }
+    fn measures(_of: u32, _each: u32, _call: [u8], _keys: [u8], mut into: [f64]) { into.fill(0.0) }
+    fn ranges(_of: u32, mut into: [f64]) -> u32 { into.fill(0.0); 0 }
     fn keep(of: u32) -> u32 { of }
     fn release(_of: u32) {}
     fn refuse(key: str) { state.with_mutex({ mut s => s.refused.push("${GLOBAL.raw}.$key") }) }

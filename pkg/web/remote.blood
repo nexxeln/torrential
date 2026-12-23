@@ -75,7 +75,7 @@ pub struct Remote {
     timer: Option<Timer> = .None
 }
 
-const FOCUSABLE: str = "a[href], button:not(:disabled), input:not(:disabled):not([type=hidden]), select:not(:disabled), textarea:not(:disabled), [tabindex]"
+const FOCUSABLE: str = ":is(a[href], button:not(:disabled), input:not(:disabled):not([type=hidden]), select:not(:disabled), textarea:not(:disabled), [tabindex]):not([tabindex^='-'])"
 /// Fields that use Left and Right to move the caret or change a value.
 const SIDEWAYS: str = "input:not([type=radio]):not([type=checkbox]), textarea, [role=slider]"
 const TEXT: str = "input:not([type=radio]):not([type=checkbox]):not([type=range]), textarea"
@@ -91,9 +91,12 @@ fn active() -> Option<web.js.Val> needs { Page } {
     if !element.exists() || element.same(body()) { .None } else { .Some(element) }
 }
 
+const EDGES: str = "left top right bottom"
+
 fn rect(element: web.js.Val) -> Spot needs { Page } {
-    let r = element.call("getBoundingClientRect", [])
-    Spot { left: r.get("left").number(), top: r.get("top").number(), right: r.get("right").number(), bottom: r.get("bottom").number() }
+    let r: [f64; 4] = [0.0; 4]
+    element.measure("getBoundingClientRect", EDGES, mut r)
+    Spot { left: r[0], top: r[1], right: r[2], bottom: r[3] }
 }
 
 /// A radio button drawn as its label is where its label is.
@@ -109,16 +112,46 @@ fn computed(element: web.js.Val, property: str) -> str needs { Page } {
     web.js.GLOBAL.call("getComputedStyle", [element]).get(property).to_text()
 }
 
-fn focusables(scope: web.js.Val) -> Vec<web.js.Val> needs { Page } {
+/// What can take the focus, and where each is.
+struct Controls { all: web.js.Val, spots: Vec<Spot> }
+
+/// Nowhere. No arrow leads to it.
+const AWAY: Spot = Spot { left: std.f64.NAN, top: std.f64.NAN, right: std.f64.NAN, bottom: std.f64.NAN }
+
+/// Measures the controls in `scope` in one call to the browser. One of no size is `AWAY`. Whether one is visible
+/// and not inert is asked only of the one that is picked.
+fn controls(scope: web.js.Val) -> Controls needs { Page } {
     let all = scope.call("querySelectorAll", [web.js.text(FOCUSABLE)])
-    let out: Vec<web.js.Val> = []
-    for i in 0..all.get("length").number().to_u64() {
-        let element = all.at(i)
-        if element.get("tabIndex").number() < 0.0 || element.within("[inert]") { continue }
-        let b = spot_of(element)
-        if b.right - b.left > 0.0 && b.bottom - b.top > 0.0 && computed(element, "visibility") != "hidden" { out.push(element) }
+    let n = all.get_number("length").to_u64()
+    let edges: Vec<f64> = [0.0 for _ in 0..n * 4]
+    all.measure_each("getBoundingClientRect", EDGES, mut edges)
+    let choices = scope.call("querySelector", [web.js.text(CHOICES)]).exists()
+    let spots: Vec<Spot> = []
+    for i in 0..n {
+        let b = Spot { left: edges[i * 4], top: edges[i * 4 + 1], right: edges[i * 4 + 2], bottom: edges[i * 4 + 3] }
+        if choices { b = spot_of(all.at(i)) }
+        spots.push(if b.right - b.left > 0.0 && b.bottom - b.top > 0.0 { b } else { AWAY })
     }
-    out
+    Controls { all, spots }
+}
+
+/// The `i`th control if it can take the focus. Otherwise it is `AWAY` from now on.
+fn Controls.pick(mut c: Controls, i: u64) -> Option<web.js.Val> needs { Page } {
+    let element = c.all.at(i)
+    if !element.within("[inert]") && computed(element, "visibility") != "hidden" { return .Some(element) }
+    c.spots[i] = AWAY
+    .None
+}
+
+fn Spot.is_away(s: Spot) -> bool { s.left != s.left }
+
+/// The first control on the page, but for one in the search field when `outside`.
+fn Controls.first(mut c: Controls, outside: bool) -> Option<web.js.Val> needs { Page } {
+    for i in 0..c.spots.len() {
+        if c.spots[i].is_away() { continue }
+        if c.pick(i) is .Some(element) { if !outside || !element.within("search") { return .Some(element) } }
+    }
+    .None
 }
 
 /// Scrolls the list that holds `element`, such as the player's files panel, just far enough to show it.
@@ -127,9 +160,9 @@ fn reveal(element: web.js.Val) needs { Page } {
     while list.exists() {
         let overflow = computed(list, "overflowY")
         let scrolls = std.text.contains(overflow, "auto") || std.text.contains(overflow, "scroll")
-        if scrolls && list.get("scrollHeight").number() > list.get("clientHeight").number() {
+        if scrolls && list.get_number("scrollHeight") > list.get_number("clientHeight") {
             let (inner, outer) = (rect(element), rect(list))
-            let top = list.get("scrollTop").number()
+            let top = list.get_number("scrollTop")
             if inner.top < outer.top {
                 list.set("scrollTop", web.js.num(top - (outer.top - inner.top)))
             } else if inner.bottom > outer.bottom {
@@ -153,7 +186,7 @@ fn land(element: web.js.Val, page: bool) needs { Page } {
     }
     let _ = element.call("focus", [])
     let b = rect(element)
-    let height = web.js.GLOBAL.get("innerHeight").number()
+    let height = web.js.GLOBAL.get_number("innerHeight")
     let margin = height * 0.15
     if b.top < margin || b.bottom > height - margin {
         let _ = element.call("scrollIntoView", [web.js.object([("block", web.js.text("center")), ("inline", web.js.text("nearest"))])])
@@ -162,8 +195,8 @@ fn land(element: web.js.Val, page: bool) needs { Page } {
 
 /// The first thing to focus on a page: what it shows, rather than its search field.
 fn first_in(scope: web.js.Val) -> Option<web.js.Val> needs { Page } {
-    for element in focusables(scope) { if !element.within("search") { return .Some(element) } }
-    .None
+    let c = controls(scope)
+    c.first(true)
 }
 
 /// Where arrow keys move focus from the element with focus, or None when they do something else there: an open
@@ -174,7 +207,7 @@ fn scope_of(from: Option<web.js.Val>, way: Way) -> Option<web.js.Val> needs { Pa
         if f.within("[role=menu]") || (way == Way.Left || way == Way.Right) && f.is(SIDEWAYS) { return .None }
     }
     let overlays = web.js.document().call("querySelectorAll", [web.js.text("[data-overlay]")])
-    let n = overlays.get("length").number().to_u64()
+    let n = overlays.get_number("length").to_u64()
     if n > 0 { return .Some(overlays.at(n - 1)) }
     let player = web.js.find("[data-player]")
     if player.exists() {
@@ -203,13 +236,16 @@ fn App.remote_pressed(mut a: App, ev: web.js.Val) needs { Page } {
         let page = within.same(body())
         let target: Option<web.js.Val> = .None
         if from is .Some(f) {
-            let others = [e for e in focusables(within) if !e.same(f)]
-            let spots = [spot_of(e) for e in others]
-            if nearest(spot_of(f), way, spots) is .Some(i) { target = .Some(others[i]) }
+            let c = controls(within)
+            let here = spot_of(f)
+            while target.is_none() { if nearest(here, way, c.spots) is .Some(i) { target = c.pick(i) } else { break } }
         } else {
             let main = if page { web.js.find("main") } else { within }
             target = first_in(if main.exists() { main } else { within })
-            if target.is_none() { target = focusables(within).get_cloned(0) }
+            if target.is_none() {
+                let c = controls(within)
+                target = c.first(false)
+            }
         }
         if target is .Some(t) {
             let _ = ev.call("preventDefault", [])
@@ -281,17 +317,26 @@ fn place_focus() -> bool needs { Page } {
 fn App.remote_rescue(a: App) needs { Page } {
     if a.remote.last is .Some(last) {
         if last.href != a.href || last.element.get("isConnected").truthy() || active().is_some() { return }
-        let best: Option<web.js.Val> = .None
-        let least = std.f64.INFINITY
-        for element in focusables(body()) {
-            let b = spot_of(element)
-            let away = std.f64.hypot(middle(b.left, b.right) - last.x, middle(b.top, b.bottom) - last.y)
-            if away < least {
-                best = .Some(element)
-                least = away
+        let c = controls(body())
+        loop {
+            let best: Option<u64> = .None
+            let least = std.f64.INFINITY
+            for i in 0..c.spots.len() {
+                let b = c.spots[i]
+                let away = std.f64.hypot(middle(b.left, b.right) - last.x, middle(b.top, b.bottom) - last.y)
+                if away < least {
+                    best = .Some(i)
+                    least = away
+                }
+            }
+            match best {
+                .Some(i) => if c.pick(i) is .Some(element) {
+                    focus_still(element)
+                    return
+                },
+                .None => return,
             }
         }
-        if best is .Some(element) { focus_still(element) }
     }
 }
 

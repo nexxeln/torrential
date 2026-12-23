@@ -58,6 +58,25 @@ pub enum Msg {
     Leaving,
 }
 
+/// A piece of a page that is drawn again only when what it shows changed.
+@derive(Copy)
+pub enum Piece {
+    /// The first page's films and shows in progress.
+    GoingOn,
+    /// Its results, or what is saved.
+    Posters { results: bool },
+    Poster { results: bool, i: u64 },
+    /// A title's page under the header.
+    Details,
+    /// The `i`th episode of the season that shows.
+    Episode { i: u64 },
+    /// The torrent search's results.
+    Results,
+    Result { i: u64 },
+    /// The `i`th download.
+    Download { i: u64 },
+}
+
 /// A `setTimeout` or `setInterval` under way.
 @derive(Copy)
 pub struct Timer { id: f64, slot: u32 }
@@ -80,6 +99,10 @@ pub struct App {
     later: Vec<Msg> = []
     /// What happened shows nowhere, so the page is not drawn again.
     quiet: bool = false
+    /// Counts what happened, but for what `counts` tells apart. Parts are stamped with it.
+    turn: u64 = 1
+    /// The turn a title's page and the torrent search were last put in step with.
+    settled: u64 = 0
     remote: Remote = Remote {}
     jobs: Jobs = Jobs {}
     on_mac: bool = false
@@ -88,6 +111,8 @@ pub struct App {
     pictures: Pictures = Pictures {}
     field: Field = Field {}
     streams: Vec<Stream> = [Stream {}, Stream {}, Stream {}, Stream {}]
+    /// What a search that found nothing answers.
+    nothing: Vec<core.Release> = []
     decoding: Decoding = Decoding {}
     casts: Casts = Casts {}
     picker: Picker = Picker {}
@@ -135,14 +160,20 @@ pub fn App.clear(mut a: App, timer: Option<Timer>) needs { Page } {
 
 pub fn App.then(mut a: App, move on: Msg) { a.later.push(move on) }
 
-pub fn name_tab(name: str) needs { Page } { web.js.document().set("title", web.js.text(name)) }
+pub fn name_tab(name: str) needs { Page } { web.js.document().set_text("title", name) }
 
 /// A phone or TV that was removed on the engine's machine goes to the page that pairs it again.
 pub fn leave_if_unpaired(status: u64) needs { Page } {
     if status == 401 { let _ = web.js.GLOBAL.get("location").call("assign", [web.js.text("/pair")]) }
 }
 
+/// Whether what a message changes shows only outside the parts of a page, or in those stamped with its own count.
+fn stands_apart(m: Msg) -> bool {
+    m is .Net { .. } | .Jobs(_) | .Picture(_) | .Notice(_) | .Remote(_) | .Key | .AnyKey | .Click | .Focus | .FocusFirst
+}
+
 fn update(mut a: App, move msg: Msg, ev: web.js.Val, move reply: web.api.Reply) needs { Page } {
+    if !stands_apart(msg) { a.turn += 1 }
     match move msg {
         .Net { id, stage } => {
             for next in move a.net.step(mut a.slots, id, stage, ev) {
@@ -154,8 +185,14 @@ fn update(mut a: App, move msg: Msg, ev: web.js.Val, move reply: web.api.Reply) 
         .Idle => {}
         .Follow { to, replace } => follow(mut a, ev, to, replace),
         .Moved => arrive(mut a),
-        .Key => key(mut a, ev),
-        .Click => clicked(mut a, ev),
+        .Key => {
+            key(mut a, ev)
+            if !a.quiet { a.turn += 1 }
+        }
+        .Click => {
+            clicked(mut a, ev)
+            if !a.quiet { a.turn += 1 }
+        }
         .Resized => a.picker_resized(),
         .Focus => {
             a.quiet = true
@@ -174,7 +211,10 @@ fn update(mut a: App, move msg: Msg, ev: web.js.Val, move reply: web.api.Reply) 
         .Jobs(m) => a.jobs_heard(m, ev),
         .OnMac => match (try reply.read<web.api.Me>()) { .Ok(me) => a.on_mac = me.asker == "mac", .Err(_) => a.mac_asked = false },
         .Notice(m) => a.notice_heard(m, reply),
-        .Picture(m) => a.picture_heard(move m, ev),
+        .Picture(m) => {
+            a.picture_heard(move m, ev)
+            if !a.quiet { a.pictures.turn += 1 }
+        }
         .Field(m) => a.field_heard(m, ev),
         .Found { owner } => a.stream_heard(owner, reply),
         .SearchFor { owner, key } => a.stream_open(owner, key),
@@ -222,7 +262,7 @@ fn clicked(mut a: App, ev: web.js.Val) needs { Page } {
 /// Follows a link without loading the page. Modified clicks keep their browser meaning.
 fn follow(mut a: App, ev: web.js.Val, to: str, replace: bool) needs { Page } {
     a.quiet = true
-    if ev.get("defaultPrevented").truthy() || ev.get("button").number() != 0.0 { return }
+    if ev.get("defaultPrevented").truthy() || ev.get_number("button") != 0.0 { return }
     for held in ["metaKey", "ctrlKey", "shiftKey", "altKey"] { if ev.get(held).truthy() { return } }
     let _ = ev.call("preventDefault", [])
     navigate(mut a, to, replace)
@@ -266,6 +306,7 @@ fn arrive(mut a: App) needs { Page } {
     let href = web.js.GLOBAL.get("location").get("href").to_text()
     if href == a.href { return }
     a.quiet = false
+    a.turn += 1
     a.href = href
     let route = here()
     if route == a.route { return }
@@ -330,7 +371,7 @@ fn mounted(mut a: App) needs { Page } {
 fn view(a: App) -> Vec<web.dom.Node> needs { Page } {
     let page = match a.route {
         .Home { query } => home_view(a, query),
-        .Title { id, season, sources } => title_view(a, id, season, sources),
+        .Title { id, .. } => title_view(a, id),
         .Torrents { query, everything } => torrents_view(a, query, everything),
         .Downloads => downloads_view(a),
         .Devices => devices_view(a),
@@ -346,11 +387,27 @@ fn view(a: App) -> Vec<web.dom.Node> needs { Page } {
     [page.keyed("${a.route.place()}$round"), bar.0, bar.1]
 }
 
+/// What a part of the page shows now.
+pub fn part_view(a: App, part: Piece) -> web.dom.Node needs { Page } {
+    match part {
+        .GoingOn => going_on(a),
+        .Posters { results } => posters(a, results),
+        .Poster { results, i } => poster(a, results, i),
+        .Details => details_view(a),
+        .Episode { i } => episode_part(a, i),
+        .Results => results_view(a),
+        .Result { i } => result_part(a, i),
+        .Download { i } => download_row(a, i),
+    }
+}
+
 /// Puts what depends on the page in step with it before it is drawn.
 fn settle(mut a: App) needs { Page } {
     match a.route {
-        .Title { .. } => a.title_settle(),
-        .Torrents { .. } => a.torrents_settle(),
+        .Title { .. } | .Torrents { .. } => if a.settled != a.turn {
+            a.settled = a.turn
+            if a.route is .Title { .. } { a.title_settle() } else { a.torrents_settle() }
+        },
         .Downloads => a.downloads_settle(),
         .Play { .. } | .Watch { .. } => a.player_settle(),
         _ => {}
@@ -363,10 +420,15 @@ fn draw(mut a: App) needs { Page } {
     loop {
         settle(mut a)
         let told: Vec<web.dom.Told> = []
-        let tree = view(a)
-        a.page.show(mut a.slots, move tree, mut told)
-        let sheet = picker_sheet(a)
-        a.sheets.show(mut a.slots, move sheet, mut told)
+        // Out of the app while its parts are drawn from the rest.
+        let slots = std.mem.replace(mut a.slots, web.dom.Slots.new())
+        let page = std.mem.replace(mut a.page, web.dom.unmounted())
+        page.show(a, mut slots, view(a), mut told)
+        a.page = move page
+        let sheets = std.mem.replace(mut a.sheets, web.dom.unmounted())
+        sheets.show(a, mut slots, picker_sheet(a), mut told)
+        a.sheets = move sheets
+        a.slots = move slots
         let later = std.mem.take(mut a.later)
         if told.is_empty() && later.is_empty() { break }
         a.quiet = false
@@ -430,13 +492,13 @@ pub fn App.hear(mut a: App, event: str, move on: Msg, capture: bool) needs { Pag
     let _ = web.js.GLOBAL.call("addEventListener", [web.js.text(event), callback, web.js.bool(capture)])
 }
 
-/// Hears a call from the browser: the callback's number, and the array of what it was given.
-pub fn call(app: u64, id: u32, args: u32) needs { web.js.Js } {
+/// Hears a call from the browser: the callback's number, and the first thing it was given.
+pub fn call(app: u64, id: u32, given: u32) needs { web.js.Js } {
     std.hot.with_box_mut<App, ()>(app) { mut a =>
         if a.slots.take(id) is .Some(message) {
             provide { Browser.Live(a.tv, a.names) } {
                 a.quiet = false
-                update(mut a, move message, web.js.Val { raw: args }.at(0), .Broken)
+                update(mut a, move message, web.js.Val { raw: given }, .Broken)
                 if !a.quiet || !a.later.is_empty() { draw(mut a) }
             }
         }

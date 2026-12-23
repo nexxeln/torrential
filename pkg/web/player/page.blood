@@ -402,7 +402,7 @@ fn App.place(a: App) -> f64 needs { Page } {
 /// The frame on screen, to keep showing while the next source loads.
 fn App.still(a: App) -> str needs { Page } {
     let v = a.player.video
-    if !v.exists() || v.get("videoWidth").number() == 0.0 { return "" }
+    if !v.exists() || v.get_number("videoWidth") == 0.0 { return "" }
     let canvas = web.js.document().call("createElement", [web.js.text("canvas")])
     canvas.set("width", v.get("videoWidth"))
     canvas.set("height", v.get("videoHeight"))
@@ -469,7 +469,7 @@ fn App.prime_heard(mut a: App, step: Primed, ev: web.js.Val) needs { Page } {
     if a.player.prime.media.is_none() { return }
     match step {
         .Answered => {
-            let status = ev.get("status").number().to_u64()
+            let status = ev.get_number("status").to_u64()
             if status >= 200 && status < 300 && ev.get("body").exists() {
                 a.player.prime.reader = ev.get("body").call("getReader", []).keep()
                 a.prime_waits(a.player.prime.reader.call("read", []), .Chunk)
@@ -480,7 +480,7 @@ fn App.prime_heard(mut a: App, step: Primed, ev: web.js.Val) needs { Page } {
         }
         .Chunk => {
             if !ev.get("done").truthy() {
-                a.player.prime.got += ev.get("value").get("length").number()
+                a.player.prime.got += ev.get("value").get_number("length")
                 if a.player.prime.got < ENOUGH {
                     a.prime_waits(a.player.prime.reader.call("read", []), .Chunk)
                     return
@@ -500,7 +500,7 @@ fn App.prime_done(mut a: App) needs { Page } {
     let media = match a.player.prime.media.clone() { .Some(m) => m, .None => return }
     let start = a.prime_place()
     let v = a.player.video
-    let held = v.exists() && v.get("paused").truthy() && !v.get("ended").truthy() && v.get("readyState").number() >= 2.0
+    let held = v.exists() && v.get("paused").truthy() && !v.get("ended").truthy() && v.get_number("readyState") >= 2.0
     a.player.coming[2].begun = .None
     a.player.before = a.player.current.clone()
     a.player_swap(Current { started, media: media.clone(), start, resumed: false, poster: a.still(), held })
@@ -599,7 +599,7 @@ fn App.player_sample(mut a: App) needs { Page } {
     if a.player.switching.under_way() {
         let from = match a.player.before { .Some(b) => b.started.release.clone(), .None => current.started.release }
         if from is .Some(release) {
-            a.player_turn(.Sample { seen: web.switching.Sample { now, time, waiting, still: paused && v.get("readyState").number() >= 2.0 }, from: release })
+            a.player_turn(.Sample { seen: web.switching.Sample { now, time, waiting, still: paused && v.get_number("readyState") >= 2.0 }, from: release })
         }
         return
     }

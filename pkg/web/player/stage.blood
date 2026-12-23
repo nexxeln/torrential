@@ -218,9 +218,12 @@ pub struct Stage {
     /// Where the pointer is along the bar, from 0 to 1.
     pointed: Option<f64> = .None
     drawn_at: f64 = -1.0
-    drawn_buffered: str = ""
+    drawn_buffered: bool = false
+    /// The ranges the bar shows as buffered, in percent.
+    buffered: Vec<(f64, f64)> = []
     drawn_second: f64 = -1.0
-    drawn_clock: str = ""
+    /// The seconds the time label shows, and whether it counts down.
+    drawn_clock: (f64, bool) = NO_CLOCK
     /// The time label counts down.
     remaining: bool = false
     chapter: Option<u64> = .None
@@ -229,6 +232,8 @@ pub struct Stage {
     pieces_request: u32 = 0
     pieces_timer: Option<Timer> = .None
     polling: bool = false
+    /// Asked for before every repaint, and its slot.
+    frames: (web.js.Val, u32) = NO_FRAMES
     thumb: Thumbing = Thumbing {}
     /// Seconds to the next episode, or None when the person stays.
     left: Option<u64> = .None
@@ -258,6 +263,9 @@ pub fn Stage.length(s: Stage) -> Option<f64> { if s.media.duration.is_some() { s
 
 pub fn Stage.converts(s: Stage) -> bool { s.media.ffmpeg == web.api.Readiness.Ready }
 
+const NO_CLOCK: (f64, bool) = (-1.0, false)
+const NO_FRAMES: (web.js.Val, u32) = (web.js.UNDEFINED, 0)
+
 /// Starts a video on the element, from `start` seconds.
 pub fn App.stage_enter(mut a: App, play: web.api.PlayInfo, media: web.api.MediaInfo, start: f64, resumed: bool, held: bool, hears: Vec<str>) needs { Page } {
     let now = web.Browser.steady()
@@ -276,6 +284,8 @@ pub fn App.stage_enter(mut a: App, play: web.api.PlayInfo, media: web.api.MediaI
     }
     if a.player.video.exists() { let _ = a.stage_seen("") }
     a.stage_online()
+    let (callback, slot) = a.slots.always(a.on_stage(.Frame))
+    a.stage.frames = (callback.keep(), slot)
     a.stage_frame_next()
 }
 
@@ -311,14 +321,15 @@ pub fn App.stage_leave(mut a: App) needs { Page } {
     a.session_over()
     a.lock_drop()
     if !a.stage.wired.is_empty() { a.source_close() }
+    a.slots.drop(a.stage.frames.1)
+    a.stage.frames.0.release()
     a.stage = Stage { n: a.stage.n + 1 }
 }
 
 fn hidden() -> bool needs { Page } { web.js.document().get("hidden").truthy() }
 
 fn App.stage_frame_next(mut a: App) needs { Page } {
-    let (callback, _) = a.slots.once(a.on_stage(.Frame))
-    let _ = web.js.GLOBAL.call("requestAnimationFrame", [callback])
+    let _ = web.js.GLOBAL.call("requestAnimationFrame", [a.stage.frames.0])
 }
 
 /// Reads the element again after it said `event`. True when what the player shows of it changed.
@@ -327,15 +338,15 @@ fn App.stage_seen(mut a: App, event: str) -> bool needs { Page } {
     let s = a.stage.seen
     let was = s
     if event == "emptied" { s.started = false }
-    let enough = v.get("readyState").number() >= 3.0
+    let enough = v.get_number("readyState") >= 3.0
     s.paused = v.get("paused").truthy()
     s.ended = v.get("ended").truthy()
     if event == "playing" || event == "canplay" && playhead(v) > 0.0 || !s.paused && enough && playhead(v) > 0.0 { s.started = true }
     s.waiting = !s.ended && (v.get("seeking").truthy() || !enough)
-    s.volume = v.get("volume").number()
+    s.volume = v.get_number("volume")
     s.muted = v.get("muted").truthy()
-    s.speed = v.get("playbackRate").number()
-    let length = v.get("duration").number()
+    s.speed = v.get_number("playbackRate")
+    let length = v.get_number("duration")
     s.duration = if std.f64.is_nan(length) || std.f64.is_infinite(length) { .None } else { .Some(length) }
     a.stage.seen = s
     s != was
@@ -559,14 +570,14 @@ fn App.seek_by(mut a: App, seconds: f64) needs { Page } {
 fn App.set_volume(mut a: App, volume: f64) needs { Page } {
     let v = a.player.video
     v.set("volume", web.js.num(std.f64.min(1.0, std.f64.max(0.0, web.text.round(volume * 100.0) / 100.0))))
-    v.set("muted", web.js.bool(v.get("volume").number() == 0.0))
+    v.set("muted", web.js.bool(v.get_number("volume") == 0.0))
     a.save_volume()
 }
 
 fn App.save_volume(mut a: App) needs { Page } {
     let v = a.player.video
     let p = web.storage.preferences()
-    p.volume = v.get("volume").number()
+    p.volume = v.get_number("volume")
     p.muted = v.get("muted").truthy()
     web.storage.save_preferences(p)
     let says = if p.muted || p.volume == 0.0 { "Muted" } else { "Volume ${web.text.number(web.text.round(p.volume * 100.0))}%" }
@@ -630,7 +641,7 @@ fn App.fill_screen(mut a: App) needs { Page } {
 /// changes nothing.
 fn App.turn_sideways(mut a: App) needs { Page } {
     let v = a.player.video
-    if !web.js.media("(pointer: coarse)") || v.get("videoWidth").number() <= v.get("videoHeight").number() { return }
+    if !web.js.media("(pointer: coarse)") || v.get_number("videoWidth") <= v.get_number("videoHeight") { return }
     let turning = web.js.GLOBAL.get("screen").get("orientation").call("lock", [web.js.text("landscape")])
     if turning.exists() { let _ = a.slots.settle(turning, .Idle, .Idle) }
 }
@@ -706,15 +717,15 @@ fn App.stage_run(mut a: App, c: web.keys.Command) needs { Page } {
             a.stage_note("${web.format.clock(time)}.$thousandths", .None)
         },
         .Chapter { on } => a.chapter_by(on),
-        .VolumeBy(amount) => a.set_volume((if v.get("muted").truthy() { 0.0 } else { v.get("volume").number() }) + amount),
+        .VolumeBy(amount) => a.set_volume((if v.get("muted").truthy() { 0.0 } else { v.get_number("volume") }) + amount),
         .Mute => {
             let muted = !v.get("muted").truthy()
             v.set("muted", web.js.bool(muted))
-            if !muted && v.get("volume").number() == 0.0 { v.set("volume", web.js.num(0.5)) }
+            if !muted && v.get_number("volume") == 0.0 { v.set("volume", web.js.num(0.5)) }
             a.save_volume()
         }
         .SpeedBy(steps) => {
-            let now = v.get("playbackRate").number()
+            let now = v.get_number("playbackRate")
             let at: i64 = 3
             for i in 0..SPEEDS.len { if SPEEDS[i] == now { at = i.to_i64() } }
             a.set_speed(SPEEDS[std.num.min<i64>(SPEEDS.len.to_i64() - 1, std.num.max<i64>(0, at + steps)).to_u64()])
@@ -783,7 +794,7 @@ pub fn App.cast_open(a: App) -> bool { a.picker.key == "player" }
 /// Touch: a tap shows or hides the controls, and a second tap soon after seeks on the side it lands.
 fn App.stage_tap(mut a: App, ev: web.js.Val) needs { Page } {
     let box = ev.get("currentTarget").call("getBoundingClientRect", [])
-    let side = (ev.get("clientX").number() - box.get("left").number()) / box.get("width").number()
+    let side = (ev.get_number("clientX") - box.get_number("left")) / box.get_number("width")
     let now = web.Browser.steady()
     let again = now - a.stage.tap_at < 320.0 && apart(side, a.stage.tap_side) < 0.2
     a.stage.tap_at = if again { 0.0 } else { now }
@@ -827,7 +838,6 @@ fn App.stage_click(mut a: App, count: u64) needs { Page } {
 /// Draws what follows the playhead, straight to the page, and ends what showed for long enough.
 fn App.stage_frame(mut a: App, now: f64) needs { Page } {
     a.quiet = true
-    a.stage_frame_next()
     let v = a.player.video
     if !v.exists() { return }
     let own = playhead(v)
@@ -887,7 +897,7 @@ fn App.stage_frame(mut a: App, now: f64) needs { Page } {
     if over { a.quiet = false }
 }
 
-fn value_of(ev: web.js.Val) -> f64 needs { Page } { ev.get("currentTarget").get("value").number() }
+fn value_of(ev: web.js.Val) -> f64 needs { Page } { ev.get("currentTarget").get_number("value") }
 
 fn is_mouse(ev: web.js.Val) -> bool needs { Page } { ev.get("pointerType").to_text() == "mouse" }
 
@@ -896,7 +906,8 @@ pub fn App.stage_heard(mut a: App, move m: StageMsg, ev: web.js.Val, reply: web.
         .Shown(part) => {
             let i = part.at()
             if a.player.parts[i].exists() { a.player.parts[i].release() }
-            a.player.parts[i] = ev.keep()
+            // Of what follows the playhead, only the style is ever touched.
+            a.player.parts[i] = if part is .Played | .Thumb | .Buffered { ev.get("style").keep() } else { ev.keep() }
             match part {
                 .Video => {
                     a.player.video = a.player.parts[i]
@@ -904,18 +915,23 @@ pub fn App.stage_heard(mut a: App, move m: StageMsg, ev: web.js.Val, reply: web.
                 }
                 .Bar | .Played | .Thumb | .Buffered => {
                     a.stage.drawn_at = -1.0
-                    a.stage.drawn_buffered = ""
+                    a.stage.drawn_buffered = false
                     a.stage.drawn_second = -1.0
                     a.quiet = true
                 }
                 _ => {
-                    a.stage.drawn_clock = ""
+                    a.stage.drawn_clock = NO_CLOCK
                     a.quiet = true
                 }
             }
         }
         .Video => a.stage_video(ev),
-        .Frame => a.stage_frame(ev.number()),
+        .Frame => {
+            let n = a.stage.n
+            a.stage_frame(ev.number())
+            // Another video asks for its own.
+            if a.stage.n == n { a.stage_frame_next() }
+        }
         .Save => {
             a.quiet = true
             a.stage_remember(!hidden())
@@ -954,19 +970,19 @@ pub fn App.stage_heard(mut a: App, move m: StageMsg, ev: web.js.Val, reply: web.
             a.stage.mouse = is_mouse(ev)
             if !a.stage.mouse { a.stage_tap(ev) }
         }
-        .Clicked => a.stage_click(ev.get("detail").number().to_u64()),
+        .Clicked => a.stage_click(ev.get_number("detail").to_u64()),
         .Single => {
             a.stage.click = .None
             a.toggle(true)
         }
         .Wheel => {
             a.quiet = true
-            a.stage.wheel += ev.get("deltaY").number()
+            a.stage.wheel += ev.get_number("deltaY")
             let steps = std.f64.trunc(a.stage.wheel / WHEEL_STEP)
             if steps == 0.0 { return }
             a.stage.wheel -= steps * WHEEL_STEP
             let v = a.player.video
-            a.set_volume((if v.get("muted").truthy() { 0.0 } else { v.get("volume").number() }) - steps * 0.05)
+            a.set_volume((if v.get("muted").truthy() { 0.0 } else { v.get_number("volume") }) - steps * 0.05)
         }
         .StartOver => {
             a.player_forget()

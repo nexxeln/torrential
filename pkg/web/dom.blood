@@ -30,7 +30,16 @@ pub struct Node {
     pub text: str = ""
     pub attrs: Vec<Attr> = []
     pub kids: Vec<Node> = []
+    /// What to build here, when the page does not show it with `stamp` already. The node then says no more than its tag
+    /// and key.
+    pub part: Option<web.Piece> = .None
+    pub stamp: Stamp = Stamp {}
 }
+
+/// Tells one look of a part from another. A part stays as it is for as long as its stamp does, so the stamp changes with
+/// everything the part shows.
+@derive(Copy, Eq)
+pub struct Stamp { pub a: u64 = 0, pub b: u64 = 0 }
 
 pub const NOTHING: str = "!"
 
@@ -125,6 +134,8 @@ pub struct Mounted {
     pub element: web.js.Val
     kids: Vec<Mounted> = []
     listeners: Vec<Listener> = []
+    /// That of the part it shows.
+    stamp: Stamp = Stamp {}
 }
 
 /// What drawing asks the app to hear once the page is up to date.
@@ -132,17 +143,25 @@ pub struct Told { pub message: web.Msg, pub element: web.js.Val }
 
 const SVG: str = "http://www.w3.org/2000/svg"
 
+/// A tree that is nowhere.
+pub fn unmounted() -> Mounted { Mounted { tag: "", key: "", element: web.js.UNDEFINED } }
+
 /// Puts a tree that starts empty under `root`, an element already on the page.
 pub fn mount(root: web.js.Val) -> Mounted needs { web.js.Js } {
     Mounted { tag: "div", key: "", element: root.keep() }
 }
 
-/// Makes the page under `m` read as `kids`.
-pub fn Mounted.show(mut m: Mounted, mut slots: Slots, move kids: Vec<Node>, mut told: Vec<Told>) needs { web.js.Js } {
-    patch_kids(mut m, mut slots, move kids, mut told)
+/// Makes the page under `m` read as `kids`, whose parts show `app`.
+pub fn Mounted.show(mut m: Mounted, app: web.App, mut slots: Slots, move kids: Vec<Node>, mut told: Vec<Told>) needs { web.Page } {
+    patch_kids(mut m, app, mut slots, move kids, mut told)
 }
 
-fn create(mut slots: Slots, move node: Node, mut told: Vec<Told>) -> Mounted needs { web.js.Js } {
+fn create(app: web.App, mut slots: Slots, move node: Node, mut told: Vec<Told>) -> Mounted needs { web.Page } {
+    if node.part is .Some(part) {
+        let made = create(app, mut slots, web.part_view(app, part).keyed(node.key), mut told)
+        made.stamp = node.stamp
+        return made
+    }
     if node.tag == NOTHING { return Mounted { tag: node.tag, key: node.key, element: web.js.UNDEFINED } }
     let doc = web.js.document()
     if node.tag.is_empty() {
@@ -155,7 +174,7 @@ fn create(mut slots: Slots, move node: Node, mut told: Vec<Told>) -> Mounted nee
         doc.call("createElement", [web.js.text(node.tag)]).keep()
     }
     let made = Mounted { tag: node.tag, key: node.key, element }
-    patch_kids(mut made, mut slots, move node.kids, mut told)
+    patch_kids(mut made, app, mut slots, move node.kids, mut told)
     patch_attrs(mut made, mut slots, move node.attrs)
     for a in made.attrs {
         if a is .Ready { message } { told.push(Told { message: message.clone(), element }) }
@@ -175,14 +194,21 @@ fn discard(mut slots: Slots, move m: Mounted, mut told: Vec<Told>) needs { web.j
     m.element.release()
 }
 
-fn patch(mut m: Mounted, mut slots: Slots, move node: Node, mut told: Vec<Told>) needs { web.js.Js } {
+fn patch(mut m: Mounted, app: web.App, mut slots: Slots, move node: Node, mut told: Vec<Told>) needs { web.Page } {
+    if node.part is .Some(part) {
+        if m.stamp == node.stamp { return }
+        patch(mut m, app, mut slots, web.part_view(app, part), mut told)
+        m.stamp = node.stamp
+        return
+    }
+    m.stamp = Stamp {}
     if node.tag == NOTHING { return }
     if node.tag.is_empty() {
-        if m.text != node.text { m.element.set("data", web.js.text(node.text)) }
+        if m.text != node.text { m.element.set_text("data", node.text) }
         m.text = move node.text
         return
     }
-    patch_kids(mut m, mut slots, move node.kids, mut told)
+    patch_kids(mut m, app, mut slots, move node.kids, mut told)
     patch_attrs(mut m, mut slots, move node.attrs)
 }
 
@@ -200,7 +226,7 @@ fn place_before(old: Vec<Option<Mounted>>, i: u64, node: Node) -> Option<u64> {
     .None
 }
 
-fn patch_kids(mut m: Mounted, mut slots: Slots, move kids: Vec<Node>, mut told: Vec<Told>) needs { web.js.Js } {
+fn patch_kids(mut m: Mounted, app: web.App, mut slots: Slots, move kids: Vec<Node>, mut told: Vec<Told>) needs { web.Page } {
     if kids.is_empty() && m.kids.is_empty() { return }
     let old: Vec<Option<Mounted>> = []
     for kid in move std.mem.take(mut m.kids) { old.push(Option.Some(move kid)) }
@@ -222,10 +248,10 @@ fn patch_kids(mut m: Mounted, mut slots: Slots, move kids: Vec<Node>, mut told: 
     for kid in move kids {
         match std.mem.take(mut stays[i]) {
             .Some(o) => {
-                patch(mut o, mut slots, move kid, mut told)
+                patch(mut o, app, mut slots, move kid, mut told)
                 m.kids.push(move o)
             }
-            .None => m.kids.push(create(mut slots, move kid, mut told)),
+            .None => m.kids.push(create(app, mut slots, move kid, mut told)),
         }
         i += 1
     }
@@ -262,14 +288,14 @@ fn patch_attrs(mut m: Mounted, mut slots: Slots, move attrs: Vec<Attr>) needs { 
         match a {
             .Set { name, value } => {
                 let same = match attr_of(m, name) { .Some(v) => v == value, .None => false }
-                if !same { let _ = m.element.call("setAttribute", [web.js.text(name), web.js.text(value)]) }
+                if !same { m.element.set_attribute(name, value) }
             }
             .Style { name, value } => {
                 let same = match style_of(m, name) { .Some(v) => v == value, .None => false }
                 if !same { let _ = m.element.get("style").call("setProperty", [web.js.text(name), web.js.text(value)]) }
             }
             .Text { name, value } => {
-                if m.element.get(name).to_text() != value { m.element.set(name, web.js.text(value)) }
+                if m.element.get(name).to_text() != value { m.element.set_text(name, value) }
             }
             .Flag { name, on } => {
                 if m.element.get(name).truthy() != on { m.element.set(name, web.js.bool(on)) }

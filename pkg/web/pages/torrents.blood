@@ -54,10 +54,10 @@ fn App.torrents_heard_more(mut a: App) needs { Page } { a.field_waits() }
 
 fn App.torrents_leave(mut a: App) needs { Page } { a.clear(a.torrents.timer) }
 
-fn App.selected(a: App) -> Option<core.Release> {
-    let releases = a.search(.Torrents).releases()
-    let chosen = releases.find { r => r.id.text() == a.torrents.chosen }
-    if chosen.is_some() { chosen } else { releases.get_cloned(0) }
+fn App.selected(a: App) -> Option<view core.Release> {
+    let releases = a.releases(.Torrents)
+    for i in 0..releases.len() { if releases[i].id.text() == a.torrents.chosen { return .Some(releases[i]) } }
+    if releases.is_empty() { .None } else { .Some(releases[0]) }
 }
 
 /// Keeps what the page remembers of its results and of what there is to pick up in step with what it shows.
@@ -84,7 +84,7 @@ fn unfinished() -> Vec<web.storage.Position> needs { Page } { [p.clone() for p i
 pub fn get_command(r: core.Release) -> str { "torrential get ${r.id.text()[0..SHORT_ID]}" }
 
 fn App.torrents_copy(mut a: App, id: str) needs { Page } {
-    if (a.search(.Torrents).releases().find { r => r.id.text() == id }) is .Some(r) {
+    if (a.releases(.Torrents).find { r => r.id.text() == id }) is .Some(r) {
         let done = web.js.GLOBAL.get("navigator").get("clipboard").call("writeText", [web.js.text(get_command(r))])
         if done.exists() { let _ = a.slots.settle(done, .Idle, .Idle) }
         if a.torrents.copied == id { return }
@@ -97,11 +97,11 @@ fn App.torrents_copy(mut a: App, id: str) needs { Page } {
 /// Up and Down move the selection wherever the focus is, and Enter opens it.
 fn App.torrents_key(mut a: App, ev: web.js.Val) needs { Page } {
     let press = web.keys.Press.of(ev)
-    let selected = match a.selected() { .Some(r) => r, .None => return }
+    let selected = match a.selected() { .Some(r) => r.to_owned(), .None => return }
     if press.held { return }
     if press.key == "ArrowDown" || press.key == "ArrowUp" {
         let _ = ev.call("preventDefault", [])
-        let releases = a.search(.Torrents).releases()
+        let releases = a.releases(.Torrents)
         let at = releases.find_index({ r => r.id == selected.id }) ?? 0
         let to = if press.key == "ArrowUp" { if at > 0 { at - 1 } else { 0 } } else if at + 1 < releases.len() { at + 1 } else { at }
         a.torrents.chosen = releases[to].id.text()
@@ -169,7 +169,7 @@ fn torrents_status(s: Search) -> str {
 
 fn torrents_view(a: App, query: str, everything: bool) -> web.dom.Node needs { Page } {
     let state = a.search(.Torrents)
-    let releases = state.releases()
+    let releases = a.releases(.Torrents)
     let scope = none()
     if !query.is_empty() {
         let kids: Vec<web.dom.Node> = [say("legend", "sr-only", "What to search")]
@@ -201,14 +201,7 @@ fn torrents_view(a: App, query: str, everything: bool) -> web.dom.Node needs { P
     let results = none()
     let keys = none()
     if !releases.is_empty() {
-        let selected = match a.selected() { .Some(r) => r.id.text(), .None => "" }
-        let stale = state is .Looking { stale, .. } && stale
-        let rows: Vec<web.dom.Node> = []
-        for r in releases {
-            let id = r.id.text()
-            rows.push(result_row(r, Row { href: web.route.watch(id, .None), listed: true, selected: id == selected, copied: id == a.torrents.copied, tv: a.tv }, none()).keyed(id))
-        }
-        results = el("ol", "-mx-3 flex flex-col gap-px aria-busy:opacity-50", [set("role", "list"), set("aria-label", "Results"), set("aria-busy", word(stale))], move rows)
+        results = part("ol", "", .Results, a.turn, 0)
         keys = box("p", "pt-4 text-sm text-pencil max-sm:hidden tv:hidden", [
             say("kbd", "font-sans font-medium text-soft", "↑ ↓"), txt(" to choose · "),
             say("kbd", "font-sans font-medium text-soft", "Enter"), txt(" to play · "),
@@ -222,6 +215,29 @@ fn torrents_view(a: App, query: str, everything: bool) -> web.dom.Node needs { P
             shown, results, keys,
         ]),
     ])
+}
+
+pub fn results_view(a: App) -> web.dom.Node needs { Page } {
+    let state = a.search(.Torrents)
+    let releases = a.releases(.Torrents)
+    let selected = match a.selected() { .Some(r) => r.id.text(), .None => "" }
+    let stale = state is .Looking { stale, .. } && stale
+    // How long ago each was published is in minutes at the finest.
+    let minute = (web.Browser.now() / 60.0).to_u64()
+    let rows: Vec<web.dom.Node> = []
+    for i in 0..releases.len() {
+        let id = releases[i].id.text()
+        let looks = (if id == selected { 1u64 } else { 0 }) + (if id == a.torrents.copied { 2 } else { 0 }) + minute * 4
+        rows.push(part("li", id, .Result { i }, a.streams[Owner.Torrents.at()].turn, looks))
+    }
+    el("ol", "-mx-3 flex flex-col gap-px aria-busy:opacity-50", [set("role", "list"), set("aria-label", "Results"), set("aria-busy", word(stale))], move rows)
+}
+
+pub fn result_part(a: App, i: u64) -> web.dom.Node needs { Page } {
+    let r = a.releases(.Torrents)[i]
+    let id = r.id.text()
+    let selected = match a.selected() { .Some(s) => s.id == r.id, .None => false }
+    result_row(r, Row { href: web.route.watch(id, .None), listed: true, selected, copied: id == a.torrents.copied, tv: a.tv }, none())
 }
 
 pub fn codec_name(c: core.Codec) -> str { match c { .H264 => "H.264", .Hevc => "HEVC", .Av1 => "AV1" } }
@@ -341,7 +357,7 @@ fn job_summary(job: core.Job) -> str {
 /// What there is to pick up again, shown before a search: unfinished videos first, then the latest downloads.
 fn recent_view(a: App) -> web.dom.Node {
     let kept = a.torrents.unfinished
-    let others = [j.clone() for j in a.jobs.all if !kept.any { p => p.id == j.id.hex() }]
+    let others = [i for i in 0..a.jobs.all.len() if !kept.any { p => p.id == a.jobs.all[i].id.hex() }]
     if kept.is_empty() && others.is_empty() {
         return say("p", "max-w-[60ch] text-base text-pretty text-pencil sm:text-sm", if a.jobs.link == Link.Connecting {
             "Connecting to the torrential engine."
@@ -354,7 +370,7 @@ fn recent_view(a: App) -> web.dom.Node {
     let downloads: Vec<web.dom.Node> = []
     for i in 0..others.len() {
         if i >= SHOWN { break }
-        let job = others[i]
+        let job = a.jobs.all[others[i]]
         let name = job_name(job)
         downloads.push(box("li", "", [link(web.route.watch(job.id.hex(), .None), RECENT, [], [
             div("truncate text-base font-medium text-ink sm:text-sm", [txt("${name.title} "), say("span", "font-normal text-pencil", name.tags.clone())]),

@@ -104,14 +104,14 @@ fn App.native_begin(mut a: App) needs { Page } {
         a.player.native = a.player.video.call("addTextTrack", [web.js.text("subtitles"), web.js.text("Subtitles")]).keep()
     }
     a.stage.native.track = a.player.native
-    a.player.native.set("mode", web.js.text("showing"))
+    a.player.native.set_text("mode", "showing")
     a.native_sync()
 }
 
 fn App.native_over(mut a: App) needs { Page } {
     if !a.stage.native.track.exists() { return }
     a.native_again()
-    a.stage.native.track.set("mode", web.js.text("disabled"))
+    a.stage.native.track.set_text("mode", "disabled")
     a.stage.native.track = web.js.UNDEFINED
 }
 

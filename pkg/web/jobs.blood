@@ -17,6 +17,10 @@ pub struct Jobs {
     link: Link = .Connecting
     /// Newest first.
     all: Vec<core.Job> = []
+    /// Counts changes to the downloads.
+    turn: u64 = 0
+    /// The turn each download last changed in.
+    turns: Vec<u64> = []
     source: Option<web.js.Val> = .None
     slots: Vec<u32> = []
 }
@@ -61,25 +65,51 @@ fn newest_first(mut jobs: Vec<core.Job>) {
     }
 }
 
+/// Puts the downloads in order, all as if they had changed.
+fn Jobs.sort(mut s: Jobs) {
+    newest_first(mut s.all)
+    s.turn += 1
+    s.turns = [s.turn for _ in s.all]
+}
+
+/// Takes in what the engine said about one download. One that stays where it was costs the others nothing.
+fn Jobs.put(mut s: Jobs, move job: core.Job) {
+    match s.all.find_index({ j => j.id == job.id }) {
+        .Some(at) => {
+            let stays = s.all[at].added_at == job.added_at
+            s.all[at] = job
+            if stays {
+                s.turn += 1
+                s.turns[at] = s.turn
+            } else {
+                s.sort()
+            }
+        }
+        .None => {
+            s.all.push(job)
+            s.sort()
+        }
+    }
+}
+
 pub fn App.jobs_heard(mut a: App, m: JobsMsg, ev: web.js.Val) needs { Page } {
     a.quiet = true
     match m {
         .Said => match (try web.wire.read<web.wire.Event>(ev.get("data").to_text())) {
             .Ok(.Snapshot { jobs }) => {
                 a.jobs.all = jobs
-                newest_first(mut a.jobs.all)
+                a.jobs.sort()
                 a.quiet = false
                 a.link_is(.Live)
             }
             .Ok(.Job { job }) => {
-                a.jobs.all.retain { j => j.id != job.id }
-                a.jobs.all.push(job)
-                newest_first(mut a.jobs.all)
+                a.jobs.put(job)
                 a.quiet = false
                 a.link_is(.Live)
             }
             .Ok(.Removed { id }) => {
                 a.jobs.all.retain { j => j.id.hex() != id }
+                a.jobs.sort()
                 a.quiet = false
                 a.link_is(.Live)
             }
@@ -96,7 +126,7 @@ pub fn App.jobs_heard(mut a: App, m: JobsMsg, ev: web.js.Val) needs { Page } {
             }
             // The browser gives up on a stream the engine refused, which it does once a device is removed.
             // The answer to this then sends it to the page that pairs it again.
-            if a.jobs.source is .Some(source) { if source.get("readyState").number() == 2.0 { let _ = a.ask_on("/api/me", "", .Idle) } }
+            if a.jobs.source is .Some(source) { if source.get_number("readyState") == 2.0 { let _ = a.ask_on("/api/me", "", .Idle) } }
         }
     }
 }

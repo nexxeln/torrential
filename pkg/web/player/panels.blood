@@ -85,7 +85,7 @@ fn App.stats_view(a: App) -> web.dom.Node needs { Page } {
         ("Audio", match audio { .Some(i) => "${std.text.upper(media.audio[i].codec)} · ${media.audio[i].channels} channels", .None => "None" }),
         ("Container", media.container.clone()),
         ("Buffer", match ahead_around(v) { .Some(s) => "${web.text.fixed(s, 1)} s ahead", .None => "Empty" }),
-        ("Frames", "${web.text.number(frames.get("droppedVideoFrames").number())} dropped of ${web.text.number(frames.get("totalVideoFrames").number())}"),
+        ("Frames", "${web.text.number(frames.get_number("droppedVideoFrames"))} dropped of ${web.text.number(frames.get_number("totalVideoFrames"))}"),
         ("Download", match job.status {
             .Downloading => "${web.format.rate(job.progress.down_rate.to_f64())} from ${web.format.count(job.progress.peers.to_u64(), "peer")}",
             .Queued => "queued", .Metadata => "metadata", .Checking => "checking", .Paused => "paused", .Done { .. } => "done", .Error { .. } => "error",

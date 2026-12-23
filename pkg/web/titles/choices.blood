@@ -19,13 +19,13 @@ fn choices(found: Vec<core.Release>, current: Option<core.Release>, playing: Vec
 /// The release of a list that was chosen.
 pub fn App.chosen(a: App, owner: Owner, id: str, current: Option<core.Release>) -> Option<core.Release> {
     if current is .Some(c) { if c.id.text() == id { return .Some(c.clone()) } }
-    a.search(owner).releases().find { r => r.id.text() == id }
+    a.releases(owner).find { r => r.id.text() == id }
 }
 
 /// Focus starts on the source that plays. `switching` is the ID of the source being switched to.
 pub fn source_choices(a: App, owner: Owner, current: Option<core.Release>, playing: Vec<str>, switching: str) -> Vec<web.dom.Node> needs { Page } {
     let state = a.search(owner)
-    let releases = choices(state.releases(), current, playing)
+    let releases = choices(a.releases(owner), current, playing)
     let items: Vec<web.dom.Node> = []
     let others = false
     for r in releases {

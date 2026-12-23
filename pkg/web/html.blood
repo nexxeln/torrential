@@ -12,6 +12,12 @@ pub fn div(classes: str, move kids: Vec<web.dom.Node>) -> web.dom.Node { box("di
 pub fn say(tag: str, classes: str, move words: str) -> web.dom.Node { box(tag, classes, [txt(move words)]) }
 pub fn txt(move words: str) -> web.dom.Node { web.dom.Node { tag: "", text: words } }
 
+/// An element that is drawn only when `stamp` differs from the one it was last drawn with. `part_view` has to answer an
+/// element with this tag.
+pub fn part(tag: str, key: str, what: Piece, a: u64, b: u64) -> web.dom.Node {
+    web.dom.Node { tag: tag.clone(), key: key.clone(), part: .Some(what), stamp: web.dom.Stamp { a, b } }
+}
+
 /// A place that shows nothing. The nodes after it keep theirs.
 pub fn none() -> web.dom.Node { web.dom.Node { tag: web.dom.NOTHING } }
 

@@ -28,7 +28,7 @@ fn speed_word(speed: f64) -> str { if speed == 1.0 { "Normal" } else { "${web.te
 
 fn menu_items(menu: web.js.Val) -> Vec<web.js.Val> needs { Page } {
     let all = menu.call("querySelectorAll", [web.js.text(ITEMS)])
-    [all.at(i) for i in 0..all.get("length").number().to_u64()]
+    [all.at(i) for i in 0..all.get_number("length").to_u64()]
 }
 
 /// A page of the menu came up: its choice in effect takes focus, or its first row.

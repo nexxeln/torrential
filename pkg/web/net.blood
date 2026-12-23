@@ -56,9 +56,9 @@ pub fn Net.send(mut n: Net, mut slots: web.dom.Slots, ask: Ask, move on: web.Msg
     let abort = web.js.GLOBAL.get("AbortController").make([]).keep()
     let options = web.js.object([("signal", abort.get("signal"))])
     if !ask.body.is_empty() {
-        options.set("method", web.js.text("POST"))
+        options.set_text("method", "POST")
         options.set("headers", web.js.object([("content-type", web.js.text("application/json"))]))
-        options.set("body", web.js.text(ask.body))
+        options.set_text("body", ask.body)
     }
     if ask.keepalive { options.set("keepalive", web.js.TRUE) }
     let promise = web.js.GLOBAL.call("fetch", [web.js.text(ask.path), options])
@@ -74,7 +74,7 @@ pub fn Net.step(mut n: Net, mut slots: web.dom.Slots, id: u32, stage: Stage, val
     let on = n.requests[at].on.clone()
     match stage {
         .Answered => {
-            let status = value.get("status").number().to_u64()
+            let status = value.get_number("status").to_u64()
             n.requests[at].status = status
             if n.requests[at].want != As.Whole && status >= 200 && status < 300 && value.get("body").exists() {
                 let decoder = web.js.GLOBAL.get("TextDecoderStream").make([])

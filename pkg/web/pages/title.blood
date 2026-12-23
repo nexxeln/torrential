@@ -25,6 +25,9 @@ pub struct TitleView {
     open: bool = false
     /// The page still has to scroll to the list, which a link opened.
     reveal: bool = false
+    /// The place of the season that shows, and the episode Play plays.
+    season: Option<u64> = .None
+    next: str = ""
 }
 
 /// Asks the engine about a title.
@@ -59,18 +62,30 @@ fn App.title_mounted(mut a: App) needs { Page } {
     a.title_ask(a.title_id())
 }
 
+/// The place of the season to show, and the episode or film Play plays. None until the title is known.
+fn App.title_shows(a: App) -> Option<(Option<u64>, str)> {
+    if a.route is .Title { id, season, sources } { if a.kept.pages.get_view_str(id) is .Some(page) {
+        let next: str = match primary_of(page) { .Some(p) => p.video.clone(), .None => "" }
+        let at = season_shown(page.details.seasons, season, sources, next)
+        return .Some((at, next))
+    } }
+    .None
+}
+
 /// Keeps the list of sources that of the film or episode it is for.
 fn App.title_settle(mut a: App) needs { Page } {
-    let (id, sources) = match a.route { .Title { id, sources, .. } => (id.clone(), sources.clone()), _ => return }
-    let page = match a.kept.pages.get_cloned_str(id) { .Some(p) => p, .None => return }
-    let listed: str = match sources { .Some(s) => s.clone(), .None => match primary_of(page) { .Some(p) => p.video, .None => "" } }
+    let sources = match a.route { .Title { sources, .. } => sources.clone(), _ => return }
+    let (shown, next) = match a.title_shows() { .Some(s) => s, .None => return }
+    let listed: str = match sources { .Some(s) => s.clone(), .None => next.clone() }
     if listed != a.title.listed {
         a.stream_drop(.Title)
         a.title = TitleView { listed: listed.clone(), open: sources.is_some(), reveal: sources.is_some() }
         if a.title.open { a.tvs_find() }
     }
+    a.title.season = shown
+    a.title.next = next
     a.stream_set(.Title, if a.title.open { listed } else { "" })
-    if a.title.reveal && !a.search(.Title).releases().is_empty() {
+    if a.title.reveal && !a.releases(.Title).is_empty() {
         a.title.reveal = false
         a.then(.Title(.Reveal))
     }
@@ -91,7 +106,7 @@ fn App.title_heard(mut a: App, move m: TitleMsg, ev: web.js.Val, reply: web.api.
             .Err(_) => a.title_saved(id, !wanted),
         },
         .Season => {
-            let number = ev.get("currentTarget").get("value").number().to_u32()
+            let number = ev.get("currentTarget").get_number("value").to_u32()
             if a.route is .Title { id, sources, .. } {
                 let to = web.route.title(id, .Some(number), sources)
                 navigate(mut a, to, true)
@@ -183,10 +198,10 @@ fn backdrop(a: App, page: core.TitlePage) -> web.dom.Node {
     ])
 }
 
-fn title_view(a: App, id: str, season: Option<u32>, sources: Option<str>) -> web.dom.Node needs { Page } {
-    let page = a.kept.pages.get_cloned_str(id)
+fn title_view(a: App, id: str) -> web.dom.Node needs { Page } {
+    let page = a.kept.pages.get_view_str(id)
     let shown = match page {
-        .Some(p) => details_view(a, p, season, sources).keyed("page"),
+        .Some(_) => part("main", "page", .Details, a.turn, a.pictures.turn),
         .None => match a.kept.error {
             .Some(error) => box("main", "flex max-w-[60ch] flex-col items-start gap-2 pt-[min(8vh,--spacing(16))]", [
                 say("h1", "text-lg font-medium text-ink", "This title cannot be shown"),
@@ -203,7 +218,8 @@ fn title_view(a: App, id: str, season: Option<u32>, sources: Option<str>) -> web
     ])
 }
 
-fn details_view(a: App, page: core.TitlePage, season: Option<u32>, sources: Option<str>) -> web.dom.Node needs { Page } {
+pub fn details_view(a: App) -> web.dom.Node needs { Page } {
+    let page = match a.kept.pages.get_view_str(a.title_id()) { .Some(p) => p, .None => return box("main", "", []) }
     let d = page.details
     let id = d.card.id.text()
     let primary = primary_of(page)
@@ -224,7 +240,6 @@ fn details_view(a: App, page: core.TitlePage, season: Option<u32>, sources: Opti
         txt(if page.saved { "Saved" } else { "Save" }),
     ]))
     let series = d.card.kind == core.TitleKind.Series
-    let next = match primary { .Some(p) => p.video.clone(), .None => "" }
     box("main", "flex flex-col gap-12 pt-[min(24vh,--spacing(52))]", [
         box("section", "flex max-w-xl flex-col gap-5", [
             box("h1", "flex min-h-24 items-end sm:min-h-32", [if d.art.logo { logo(a, web.api.art_url(id, .Logo), d.card.name, named) } else { named }]),
@@ -234,7 +249,7 @@ fn details_view(a: App, page: core.TitlePage, season: Option<u32>, sources: Opti
             div("flex flex-wrap items-center gap-2 pt-1", move play),
         ]),
         if a.title.listed.is_empty() { none() } else { sources_view(a, page, series).keyed(a.title.listed) },
-        if series { episodes_view(a, page, season, sources, next) } else { none() },
+        if series { episodes_view(a, page) } else { none() },
     ])
 }
 
@@ -261,7 +276,9 @@ fn sources_view(a: App, page: core.TitlePage, series: bool) -> web.dom.Node need
     let state = a.search(.Title)
     let items: Vec<web.dom.Node> = []
     if a.title.open {
-        for r in state.releases() {
+        let found = a.releases(.Title)
+        for i in 0..found.len() {
+            let r = found[i]
             let id = r.id.text()
             let action = if !a.casts.list.tvs.is_empty() && web.release.is_video(r) {
                 cast_button(a, .Row, id, "Play ${web.release.readable(r.name).title} on TV", web.api.CastStart { video: .Some(video.clone()), source: .Some(id.clone()) })
@@ -311,24 +328,39 @@ fn season_in(seasons: Vec<core.Season>, video: str) -> Option<u32> {
     match video_of(video) { .Some(v) => match web.words.find_episode(seasons, v) { .Some(e) => .Some(e.episode.season), .None => .None }, .None => .None }
 }
 
-/// A series' episodes, one season at a time. `next` is the episode Play plays.
-fn episodes_view(a: App, page: core.TitlePage, season: Option<u32>, sources: Option<str>, next: str) -> web.dom.Node needs { Page } {
-    let seasons = page.details.seasons
+/// The place of the season a title's page shows. `next` is the episode Play plays.
+fn season_shown(seasons: Vec<core.Season>, season: Option<u32>, sources: Option<str>, next: str) -> Option<u64> {
     let number: Option<u32> = season
     if number.is_none() { if sources is .Some(s) { number = season_in(seasons, s) } }
     if number.is_none() { number = season_in(seasons, next) }
     if number.is_none() { number = season_order(seasons).get_cloned(0) }
-    if number.is_none() || seasons.is_empty() { return none() }
-    let at = seasons.find_index({ s => Option.Some(s.number) == number }) ?? 0
-    let shown = seasons[at]
+    if number.is_none() || seasons.is_empty() { return .None }
+    .Some(seasons.find_index({ s => Option.Some(s.number) == number }) ?? 0)
+}
+
+/// The `i`th episode of the season that shows.
+pub fn episode_part(a: App, i: u64) -> web.dom.Node needs { Page } {
+    let page = match a.kept.pages.get_view_str(a.title_id()) { .Some(p) => p, .None => return box("li", "", []) }
+    let e = page.details.seasons[a.title.season ?? 0].episodes[i]
+    let video = core.VideoRef { title: page.details.card.id.clone(), episode: .Some(e.episode) }
+    let watched: Option<core.Watched> = .None
+    for w in page.watched { if w.video == video { watched = .Some(w.clone()) } }
+    let text = video.text()
+    episode_row(a, page.details.card.id.text(), e, text, watched, text == a.title.next)
+}
+
+/// A series' episodes, one season at a time.
+fn episodes_view(a: App, page: core.TitlePage) -> web.dom.Node needs { Page } {
+    let seasons = page.details.seasons
+    let shown = match a.title.season { .Some(at) => seasons[at], .None => return none() }
     let id = page.details.card.id.text()
     let options = [el("option", "", [set("value", "$n")], [txt(web.words.season_name(n))]).keyed("$n") for n in season_order(seasons)]
     let rows: Vec<web.dom.Node> = []
-    for e in shown.episodes {
+    for i in 0..shown.episodes.len() {
+        let e = shown.episodes[i]
         let video = core.VideoRef { title: page.details.card.id.clone(), episode: .Some(e.episode) }
-        let watched: Option<core.Watched> = .None
-        for w in page.watched { if w.video == video { watched = .Some(w.clone()) } }
-        rows.push(episode_row(a, id, e, video.text(), watched, video.text() == next).keyed(video.text()))
+        let looks = if e.thumbnail { a.pictures.look(web.api.art_url(id, .Thumbnail(e.episode))) } else { 0 }
+        rows.push(part("li", video.text(), .Episode { i }, a.turn, looks))
     }
     el("section", "flex flex-col gap-3", [set("aria-labelledby", "episodes")], [
         div("flex items-center justify-between gap-4", [

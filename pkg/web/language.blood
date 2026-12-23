@@ -99,7 +99,7 @@ pub fn preferred(chosen: Option<str>) -> Vec<str> needs { web.js.Js } {
     let out: Vec<str> = []
     if chosen is .Some(c) && !c.is_empty() { out.push(c.clone()) }
     let tags = web.js.GLOBAL.get("navigator").get("languages")
-    for i in 0..tags.get("length").number().to_u64() {
+    for i in 0..tags.get_number("length").to_u64() {
         let tag = core.text.lower(tags.at(i).to_text())
         let two = tag[0..std.text.floor_char_boundary(tag, 2)].clone()
         if !out.contains(two) { out.push(two) }

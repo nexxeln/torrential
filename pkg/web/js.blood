@@ -11,6 +11,9 @@ pub service Js {
     fn callback(id: u32) -> u32;
     fn get(of: u32, key: [u8]) -> u32;
     fn set(of: u32, key: [u8], value: u32);
+    fn get_number(of: u32, key: [u8]) -> f64;
+    fn set_text(of: u32, key: [u8], value: [u8]);
+    fn set_attribute(of: u32, name: [u8], value: [u8]);
     fn call(of: u32, key: [u8], args: [u32]) -> u32;
     fn make(of: u32, args: [u32]) -> u32;
     fn thrown() -> u32;
@@ -19,6 +22,8 @@ pub service Js {
     fn truthy(of: u32) -> u32;
     fn measure(of: u32) -> u32;
     fn read(mut into: [u8]);
+    fn measures(of: u32, each: u32, call: [u8], keys: [u8], mut into: [f64]);
+    fn ranges(of: u32, mut into: [f64]) -> u32;
     fn keep(of: u32) -> u32;
     fn release(of: u32);
 }
@@ -30,6 +35,9 @@ pub extern service Bridge {
     fn callback(id: u32) -> u32 = "js_callback";
     fn get(of: u32, key: [u8]) -> u32 = "js_get";
     fn set(of: u32, key: [u8], value: u32) = "js_set";
+    fn get_number(of: u32, key: [u8]) -> f64 = "js_get_number";
+    fn set_text(of: u32, key: [u8], value: [u8]) = "js_set_text";
+    fn set_attribute(of: u32, name: [u8], value: [u8]) = "js_set_attribute";
     fn call(of: u32, key: [u8], args: [u32]) -> u32 = "js_call";
     fn make(of: u32, args: [u32]) -> u32 = "js_make";
     fn thrown() -> u32 = "js_thrown";
@@ -38,6 +46,8 @@ pub extern service Bridge {
     fn truthy(of: u32) -> u32 = "js_truthy";
     fn measure(of: u32) -> u32 = "js_measure";
     fn read(mut into: [u8]) = "js_read";
+    fn measures(of: u32, each: u32, call: [u8], keys: [u8], mut into: [f64]) = "js_measures";
+    fn ranges(of: u32, mut into: [f64]) -> u32 = "js_ranges";
     fn keep(of: u32) -> u32 = "js_keep";
     fn release(of: u32) = "js_release";
 }
@@ -49,6 +59,9 @@ pub layer Js.Live: Js needs { Bridge } {
     fn callback(id: u32) -> u32 { Bridge.callback(id) }
     fn get(of: u32, key: [u8]) -> u32 { Bridge.get(of, key) }
     fn set(of: u32, key: [u8], value: u32) { Bridge.set(of, key, value) }
+    fn get_number(of: u32, key: [u8]) -> f64 { Bridge.get_number(of, key) }
+    fn set_text(of: u32, key: [u8], value: [u8]) { Bridge.set_text(of, key, value) }
+    fn set_attribute(of: u32, name: [u8], value: [u8]) { Bridge.set_attribute(of, name, value) }
     fn call(of: u32, key: [u8], args: [u32]) -> u32 { Bridge.call(of, key, args) }
     fn make(of: u32, args: [u32]) -> u32 { Bridge.make(of, args) }
     fn thrown() -> u32 { Bridge.thrown() }
@@ -57,6 +70,8 @@ pub layer Js.Live: Js needs { Bridge } {
     fn truthy(of: u32) -> u32 { Bridge.truthy(of) }
     fn measure(of: u32) -> u32 { Bridge.measure(of) }
     fn read(mut into: [u8]) { Bridge.read(mut into) }
+    fn measures(of: u32, each: u32, call: [u8], keys: [u8], mut into: [f64]) { Bridge.measures(of, each, call, keys, mut into) }
+    fn ranges(of: u32, mut into: [f64]) -> u32 { Bridge.ranges(of, mut into) }
     fn keep(of: u32) -> u32 { Bridge.keep(of) }
     fn release(of: u32) { Bridge.release(of) }
 }
@@ -93,10 +108,19 @@ pub fn Val.get(v: Val, key: str) -> Val needs { Js } {
 }
 pub fn Val.at(v: Val, i: u64) -> Val needs { Js } { v.get("$i") }
 pub fn Val.set(v: Val, key: str, value: Val) needs { Js } { Js.set(v.raw, key, value.raw) }
+/// `get` and `number` in one call.
+pub fn Val.get_number(v: Val, key: str) -> f64 needs { Js } { Js.get_number(v.raw, key) }
+/// Sets a member to a string, in one call.
+pub fn Val.set_text(v: Val, key: str, value: str) needs { Js } { Js.set_text(v.raw, key, value) }
 
+/// Sets an element's attribute, in one call.
+pub fn Val.set_attribute(v: Val, name: str, value: str) needs { Js } { Js.set_attribute(v.raw, name, value) }
+
+/// With at most eight arguments.
 pub fn Val.try_call(v: Val, name: str, args: [Val]) -> Val needs { Js } fails { Thrown } {
-    let raw = [a.raw for a in args]
-    let got = Js.call(v.raw, name, raw)
+    let raw: [u32; 8] = [0; 8]
+    for i in 0..args.len { raw[i] = args[i].raw }
+    let got = Js.call(v.raw, name, raw[0..args.len])
     if got == THREW { fail Thrown { error: Val { raw: Js.thrown() } } }
     Val { raw: got }
 }
@@ -118,6 +142,15 @@ pub fn Val.truthy(v: Val) -> bool needs { Js } { Js.truthy(v.raw) != 0 }
 pub fn Val.same(v: Val, other: Val) -> bool needs { Js } { Js.same(v.raw, other.raw) != 0 }
 pub fn Val.keep(v: Val) -> Val needs { Js } { Val { raw: Js.keep(v.raw) } }
 pub fn Val.release(v: Val) needs { Js } { Js.release(v.raw) }
+
+/// Numbers of what the method `name` answers on `v`: the members in `keys`, which spaces part.
+pub fn Val.measure(v: Val, name: str, keys: str, mut into: [f64]) needs { Js } { Js.measures(v.raw, 0, name, keys, mut into) }
+
+/// The same of each item of a list, one after another, in a single call.
+pub fn Val.measure_each(v: Val, name: str, keys: str, mut into: [f64]) needs { Js } { Js.measures(v.raw, 1, name, keys, mut into) }
+
+/// Where each of a `TimeRanges` starts and ends, by turns, as far as `into` holds them. Answers how many there are.
+pub fn Val.ranges(v: Val, mut into: [f64]) -> u64 needs { Js } { Js.ranges(v.raw, mut into).to_u64() }
 
 /// The bytes of a string, a buffer, or a view of one.
 pub fn Val.to_bytes(v: Val) -> Vec<u8> needs { Js } {

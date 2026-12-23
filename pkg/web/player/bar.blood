@@ -50,47 +50,58 @@ fn chapter_mask(chapters: Vec<web.api.Chapter>, duration: f64) -> str {
 
 fn clamp(x: f64) -> f64 { std.f64.min(1.0, std.f64.max(0.0, x)) }
 
+/// A share in percent, to a twentieth of one.
+fn twentieth(share: f64) -> f64 { web.text.round(clamp(share) * 100.0 * 20.0) / 20.0 }
+
 fn App.bar_frame(mut a: App, time: f64) needs { Page } {
     let length = a.stage.length() ?? 0.0
-    let shown = if a.stage.remaining && length > 0.0 { "−${web.format.clock(std.f64.max(0.0, length - time))}" } else { web.format.clock(time) }
-    if shown != a.stage.drawn_clock {
-        a.stage.drawn_clock = shown.clone()
-        for part in [Part.Clock, Part.ClockToo] { if a.player.parts[part.at()].exists() { a.player.parts[part.at()].set("textContent", web.js.text(shown)) } }
+    let down = a.stage.remaining && length > 0.0
+    let left = if down { std.f64.max(0.0, length - time) } else { time }
+    let reads = (std.f64.floor(left), down)
+    if reads.0 != a.stage.drawn_clock.0 || down != a.stage.drawn_clock.1 {
+        a.stage.drawn_clock = reads
+        let shown = if down { "−${web.format.clock(left)}" } else { web.format.clock(left) }
+        for part in [Part.Clock, Part.ClockToo] { if a.player.parts[part.at()].exists() { a.player.parts[part.at()].set_text("textContent", shown) } }
     }
     let bar = a.player.parts[Part.Bar.at()]
     if length <= 0.0 || !bar.exists() { return }
     let fraction = clamp(time / length)
     if apart(fraction, a.stage.drawn_at) > 0.00002 {
         a.stage.drawn_at = fraction
-        a.player.parts[Part.Played.at()].get("style").set("scale", web.js.text("${web.text.number(fraction)} 1"))
-        a.player.parts[Part.Thumb.at()].get("style").set("left", web.js.text(percentage(fraction * 100.0)))
+        a.player.parts[Part.Played.at()].set_text("scale", "${web.text.number(fraction)} 1")
+        a.player.parts[Part.Thumb.at()].set_text("left", percentage(fraction * 100.0))
     }
-    let ranges: Vec<Range> = []
-    for r in buffered(a.player.video) {
-        let edge = [web.text.round(clamp(x / length) * 100.0 * 20.0) / 20.0 for x in [r.0, r.1]]
-        ranges.push(Range { from: edge[0], to: edge[1], color: "rgb(255 255 255 / 0.5)" })
+    let edges: [f64; 128] = [0.0; 128]
+    let n = a.player.video.get("buffered").ranges(mut edges)
+    let same = a.stage.drawn_buffered && a.stage.buffered.len() == n
+    for i in 0..n {
+        let range = (twentieth(edges[i * 2] / length), twentieth(edges[i * 2 + 1] / length))
+        same = same && a.stage.buffered[i] == range
+        edges[i * 2] = range.0
+        edges[i * 2 + 1] = range.1
     }
-    let painted = paint(ranges)
-    if painted != a.stage.drawn_buffered {
-        a.stage.drawn_buffered = painted.clone()
-        a.player.parts[Part.Buffered.at()].get("style").set("background", web.js.text(painted))
+    if !same {
+        a.stage.drawn_buffered = true
+        a.stage.buffered = [(edges[i * 2], edges[i * 2 + 1]) for i in 0..n]
+        let painted = paint([Range { from: r.0, to: r.1, color: "rgb(255 255 255 / 0.5)" } for r in a.stage.buffered])
+        a.player.parts[Part.Buffered.at()].set_text("background", painted)
     }
     let second = std.f64.floor(time)
     if second != a.stage.drawn_second {
         a.stage.drawn_second = second
-        let _ = bar.call("setAttribute", [web.js.text("aria-valuenow"), web.js.text(web.text.number(second))])
-        let _ = bar.call("setAttribute", [web.js.text("aria-valuetext"), web.js.text("${web.format.clock(time)} of ${web.format.clock(length)}")])
+        bar.set_attribute("aria-valuenow", web.text.number(second))
+        bar.set_attribute("aria-valuetext", "${web.format.clock(time)} of ${web.format.clock(length)}")
     }
 }
 
 fn App.bar_under(a: App, ev: web.js.Val) -> f64 needs { Page } {
     let b = rect(a.player.parts[Part.Bar.at()])
-    clamp((ev.get("clientX").number() - b.left) / (b.right - b.left))
+    clamp((ev.get_number("clientX") - b.left) / (b.right - b.left))
 }
 
 fn App.bar_down(mut a: App, ev: web.js.Val) needs { Page } {
     let length = a.stage.length() ?? 0.0
-    if length <= 0.0 || ev.get("button").number() != 0.0 { return }
+    if length <= 0.0 || ev.get_number("button") != 0.0 { return }
     let _ = ev.get("currentTarget").call("setPointerCapture", [ev.get("pointerId")])
     let at = a.bar_under(ev)
     a.stage.pointed = .Some(at)
