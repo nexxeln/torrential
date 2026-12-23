@@ -36,7 +36,8 @@ test "status starts an engine that outlives the call" {
         let (pid, version) = home.engine()? ?? (0, "")
         assert daemon.process.alive(pid) && version == VERSION
         assert core.text.trim(text_at("${home.state()}/engine.lock")) == "$pid"
-        assert home.log().contains("started, pid $pid")
+        // It answers before it has written this.
+        assert eventually(10, { => home.log().contains("started, pid $pid") })
     }
 }
 

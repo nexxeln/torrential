@@ -267,6 +267,9 @@ test "a hybrid torrent downloads by its magnet, and pad files are not listed" {
                 }
                 k.does(.Select { id: f.id, wanted: [true, true, true] })
                 let _ = k.until({ e => is_finished(e) })
+                // The v1 hashes prove the files, which can all be here before the piece hashes that a peer sends.
+                let end = std.sys.Clock.now() + PATIENCE
+                while (try k.torrent_file(f.id)) is .Ok(b) && value_of(b, "piece layers").is_none() && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 50) }
                 k.settle(f.id)
                 for n in 0u64..3 { expect(f.intact("$root/dl", n)) }
                 let now = match (try k.torrent_file(f.id)) { .Ok(bytes) => bytes, .Err(_) => [] }
@@ -1063,10 +1066,10 @@ test "a DHT that reaches no node has none, and runs again after a restart" {
             let end = std.sys.Clock.now() + PATIENCE
             while !k.session.is_dht_running() && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
             expect(k.session.is_dht_running() && k.session.dht_nodes() == 0)
-            // As after two minutes without a node.
-            k.dht_watch = DhtWatch { empty_since: .Some(0) }
+            // As after its wait without a node, which is short here, for the machine may have started just now.
+            k.dht_watch = DhtWatch { empty_since: .Some(0), wait: SECOND }
             k.watch_dht()
-            expect(k.dht_watch.wait == 4 * MINUTE)
+            expect(k.dht_watch.wait == 2 * SECOND)
             while !k.session.is_dht_running() && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
             expect(k.session.is_dht_running() && k.session.dht_nodes() == 0)
         }) })?
