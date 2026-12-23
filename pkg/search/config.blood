@@ -1,0 +1,58 @@
+/// What the settings file says of the sources, the subtitles and the title catalogue.
+namespace search
+
+@derive(Eq, Show)
+pub struct SearchConfig {
+    /// Where the Academic Torrents catalog, the official listing pages, and hashed `.torrent` files are kept
+    /// between processes. None writes nothing to disk.
+    pub cache_dir: Option<str> = .None
+    /// Searched after the built-in sources, in this order.
+    pub torznab: Vec<TorznabConfig> = []
+    /// Replacement base URLs for built-in sources, by source name, such as a mirror. torrential never adds mirrors
+    /// on its own.
+    pub endpoints: Map<str, str> = Map.new()
+    /// Sources never searched, by name. A query that names one fails.
+    pub disabled: Vec<str> = []
+}
+
+/// A Jackett, Prowlarr, or bitmagnet Torznab endpoint, such as
+/// `http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/api`.
+@derive(Eq)
+pub struct TorznabConfig {
+    /// The `--source` name: lowercase letters, digits, `-`, `_`, and `.`.
+    pub name: str
+    pub url: str
+    pub api_key: Option<str> = .None
+}
+
+/// Leaves out the key, so that a printed config never shows it.
+impl std.Show for TorznabConfig {
+    fn show(x: Self, mut out: str) {
+        let key = if x.api_key.is_some() { "Some(\"<redacted>\")" } else { "None" }
+        out.push("TorznabConfig { name: ${core.text.quoted(x.name)}, url: ${core.text.quoted(x.url)}, api_key: $key }")
+    }
+}
+
+@derive(Eq, Show)
+pub struct SubtitleConfig {
+    /// False keeps every lookup off the network.
+    pub online: bool = true
+    /// Replacement base URLs, for `imdb` and for each provider by name.
+    pub endpoints: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct CatalogConfig {
+    /// False keeps every lookup and every picture fetch off the network.
+    pub online: bool = true
+    /// A Cinemeta mirror. None is https://v3-cinemeta.strem.io.
+    pub endpoint: Option<str> = .None
+    /// Where IMDb's suggestions are asked for. None is https://v3.sg.media-imdb.com.
+    pub imdb_endpoint: Option<str> = .None
+    /// Where AniList is asked for an anime's other names. None is https://graphql.anilist.co.
+    pub anilist_endpoint: Option<str> = .None
+    /// Where Wikidata is asked for a title's languages. None is https://www.wikidata.org/w/api.php.
+    pub wikidata_endpoint: Option<str> = .None
+    /// Where details and pictures are kept. None keeps them in memory.
+    pub cache_dir: Option<str> = .None
+}
