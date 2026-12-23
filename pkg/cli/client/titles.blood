@@ -295,7 +295,7 @@ pub fn shown_steps(conn: Conn, request: core.Request, video: core.VideoRef, mode
 }
 
 fn show_step(spinner: cli.output.Spinner, step: core.AttemptEvent, mode: cli.output.Mode, started: str, colors: bool)
-    needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    needs { std.sys.Stdio, std.sys.Process, std.os.Libc, std.sys.Clock } {
     if mode == .Json { return }
     if spinner.shown() { if step is .Check { check } { spinner.say(check_line(check)) } }
     let line = step_line(step, started) ?? return
@@ -304,7 +304,7 @@ fn show_step(spinner: cli.output.Spinner, step: core.AttemptEvent, mode: cli.out
         .Playing { .. } => cli.output.paint(.Mint, line),
         _ => line,
     }
-    if spinner.shown() { spinner.print(line) } else { let _ = try std.sys.Stdio.write_err_bytes("${if colors { line.clone() } else { cli.output.plain(line) }}\n") }
+    if spinner.shown() { spinner.print(line) } else { cli.output.print_err_as("$line\n", colors) }
 }
 
 /// Plays a film or an episode from the first of its sources that starts.

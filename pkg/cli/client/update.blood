@@ -21,7 +21,7 @@ pub fn print_notices(s: Session) needs { std.sys.Host, std.os.Libc, host.Calls }
     for line in lines {
         match to {
             .Person => cli.output.print_err("${cli.output.paint(.Muted, line)}\n"),
-            .Agent => std.sys.Stdio.eprintln(line),
+            .Agent => cli.output.say_err(line),
         }
     }
 }
@@ -70,7 +70,7 @@ pub fn update_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -
         return cli.output.emit(mode, doc, cli.output.typed("update_check", CheckReport { current, latest: latest.text(), update_available, policy }))
     }
     let (latest, updated) = match daemon.update.release.install(releases, paths, env, daemon.log.now())? { .Updated(latest) => (latest, true), .Latest(latest) => (latest, false) }
-    line_out(if mode == .Json {
+    cli.output.say(if mode == .Json {
         cli.output.json_document(cli.output.typed("update", UpdateReport { current: current.clone(), latest: latest.text(), result: if updated { "updated" } else { "up_to_date" } }), .None)
     } else if updated { "Updated torrential $current → ${latest.text()}.\n" } else { "torrential $current is up to date.\n" })
     0

@@ -15,23 +15,55 @@ pub fn has_color(fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio } {
 
 fn is_set(name: str) -> bool needs { std.sys.Env } { match std.sys.Env.var_bytes(name) { .Some(v) => v.len() > 0, .None => false } }
 
-/// Writes `text` to standard output, without its styles where they would not show.
-pub fn print(text: str) needs { std.sys.Env, std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out(if has_color(1) { text.clone() } else { plain(text) })
+/// The exit status of a command that could not print what it had to say.
+const CANNOT_PRINT: u8 = 101
+
+/// Ends the program when `wrote`, a write to standard `stream`, failed.
+fn must(wrote: Result<(), std.sys.IoError>, stream: str) needs { std.sys.Stdio, std.sys.Process } {
+    if wrote is .Err(e) {
+        std.sys.Stdio.eprintln("failed printing to std$stream: ${daemon.files.why(e)}")
+        std.sys.Process.exit(CANNOT_PRINT)
+    }
 }
 
-/// Writes `text` to standard error, without its styles where they would not show.
-pub fn print_err(text: str) needs { std.sys.Env, std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_err_bytes(if has_color(2) { text.clone() } else { plain(text) })
+/// The same, except that a reader may leave early.
+fn must_unless_left(wrote: Result<(), std.sys.IoError>, stream: str) needs { std.sys.Stdio, std.sys.Process } {
+    if wrote is .Err(e) { if e.kind == std.sys.IoKind.BrokenPipe { return } }
+    must(wrote, stream)
 }
 
-/// Prints `doc` as `mode` does. Every command that prints a document exits with 0.
+/// Writes `text` as it is to standard output, and ends the program with 101 when that fails.
+pub fn say(text: str) needs { std.sys.Stdio, std.sys.Process } { must(try std.sys.Stdio.write_out(text), "out") }
+
+/// Writes `line` as it is to standard error, and ends the program with 101 when that fails.
+pub fn say_err(line: str) needs { std.sys.Stdio, std.sys.Process } { must(try std.sys.Stdio.write_err_bytes("$line\n"), "err") }
+
+/// Writes `text` to standard output, without its styles where they would not show. The program ends with 101 when that
+/// fails, unless the reader has left.
+pub fn print(text: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    if text != "" { must_unless_left(try std.sys.Stdio.write_out(shown(text, 1)), "out") }
+}
+
+/// The same to standard error.
+pub fn print_err(text: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Process } { print_err_as(text, has_color(2)) }
+
+/// The same for a caller that knows whether colour shows.
+pub fn print_err_as(text: str, colors: bool) needs { std.sys.Stdio, std.sys.Process } {
+    if text != "" { must_unless_left(try std.sys.Stdio.write_err_bytes(if colors { text.clone() } else { plain(text) }), "err") }
+}
+
+fn shown(text: str, fd: i32) -> str needs { std.sys.Env, std.sys.Stdio } { if has_color(fd) { text.clone() } else { plain(text) } }
+
+/// Writes `text` to standard output, without its styles where they would not show, and goes on when that fails.
+pub fn offer(text: str) needs { std.sys.Env, std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(shown(text, 1)) }
+
+/// Prints `doc` as `mode` does. Every command that prints a document exits with 0, even when nobody could read it.
 pub fn emit(mode: Mode, doc: Doc, payload: str) -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    print(render(mode, doc, payload))
+    offer(render(mode, doc, payload))
     0
 }
 
-pub fn print_error(mode: Mode, e: core.Error) needs { std.sys.Env, std.sys.Stdio } {
+pub fn print_error(mode: Mode, e: core.Error) needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
     let out = error(mode, e)
     print(out.stdout)
     print_err(out.stderr)

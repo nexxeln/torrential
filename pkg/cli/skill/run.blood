@@ -20,7 +20,7 @@ pub fn run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env, cwd: str
         "skill show" => {
             let body = Shown { version: shipped.version.clone(), text: SKILL }
             let text = if mode == .Json { cli.output.json_document(cli.output.typed("skill", body), .None) } else { SKILL }
-            let _ = try std.sys.Stdio.write_out(text)
+            cli.output.say(text)
             0
         }
         "skill status" => {

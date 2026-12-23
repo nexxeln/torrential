@@ -101,8 +101,8 @@ fn launcher(exe: str) -> std.sys.Output needs { std.sys.Process } fails { std.sy
 pub fn launch_stage(env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } {
     close_inherited()
     match (try launched(env)) {
-        .Ok(pid) => { let _ = try std.sys.Stdio.write_out("$pid\n"); 0 }
-        .Err(e) => { let _ = try std.sys.Stdio.write_out("${e.message}\n"); daemon.exit.code(.DaemonUnavailable) }
+        .Ok(pid) => { cli.output.say("$pid\n"); 0 }
+        .Err(e) => { cli.output.say("${e.message}\n"); daemon.exit.code(.DaemonUnavailable) }
     }
 }
 

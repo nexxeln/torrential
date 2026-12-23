@@ -213,7 +213,7 @@ fn Playing.resumes_at(p: Playing) -> Option<f64> {
     if at >= 0.0 && at < 18446744073709551616.0 { .Some(at) } else { .None }
 }
 
-fn say_resuming(p: Playing) needs { std.sys.Env, std.sys.Stdio } { if p.resumes_at() is .Some(at) { cli.output.print_err("${resuming(at)}\n") } }
+fn say_resuming(p: Playing) needs { std.sys.Env, std.sys.Stdio, std.sys.Process } { if p.resumes_at() is .Some(at) { cli.output.print_err("${resuming(at)}\n") } }
 
 /// Where the person stopped `video` now, unless they finished it.
 pub fn start_at(conn: Conn, video: core.VideoRef) -> Option<f64>

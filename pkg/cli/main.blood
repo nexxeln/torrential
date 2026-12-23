@@ -15,17 +15,65 @@ const SHORT_HELP: str = r#"torrential searches torrent indexes and downloads tor
 Run torrential --help for every command, or torrential schema for JSON.
 "#
 
-pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } { provide { host.NetworkCalls, host.Disk, assets.Carried, std.tasks.PoolTasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } { program() } }
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    provide { host.NetworkCalls, host.Disk, assets.Carried, std.tasks.PoolTasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } {
+        hold_standard_streams()
+        // A reader that leaves early makes a write fail instead of ending the program.
+        let quiet: Option<std.sys.SigpipeGuard> = try std.sys.ignore_sigpipe_scoped()
+        let exit = program()
+        if move quiet is .Some(guard) { std.sys.SigpipeGuard.restore(move guard) }
+        exit
+    }
+}
+
+/// Opens /dev/null in the place of each standard stream that is closed, so that no file or connection the program opens
+/// later takes its number and gets what the program prints.
+fn hold_standard_streams() needs { std.sys.Fs } {
+    for _ in 0..3 {
+        let opened: Option<std.os.Fd> = try std.sys.Fs.open("/dev/null", .ReadWrite)
+        if move opened is .Some(fd) {
+            let raw = std.os.into_raw(move fd)
+            if raw > 2 {
+                std.sys.Fs.close(std.os.from_raw(raw)) ?? ()
+                return
+            }
+        }
+    }
+}
+
 
 fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } {
     let env = daemon.Env.from_process()
     let line: Vec<str> = [match std.sys.Env.arg0_bytes() { .Some(b) => b.to_str() ?? "", .None => "" }]
     for a in std.os.args() { line.push(a.clone()) }
     match (try cli.complete.answer(line, env.home(), { => cli.client.downloads(env) })) {
-        .Ok(done) => if done is .Some(text) { let _ = try std.sys.Stdio.write_out(text); return 0 },
+        .Ok(done) => if done is .Some(text) {
+            if (try std.sys.Stdio.write_out(text)) is .Err(e) {
+                let _ = try std.sys.Stdio.write_err_bytes("error: ${daemon.files.why(e)}\n")
+                return 2
+            }
+            return 0
+        },
         .Err(e) => { let _ = try std.sys.Stdio.write_err_bytes("error: ${e.why}"); return 2 }
     }
+    for a in raw_words() {
+        if (try a.to_str()) is .Err(_) {
+            std.sys.Stdio.eprintln("an argument is not UTF-8: ${core.text.quoted(std.text.from_utf8_lossy(a.view_of()))}")
+            return NOT_TEXT
+        }
+    }
     started(line, env)
+}
+
+/// The exit status when an argument is not UTF-8.
+const NOT_TEXT: u8 = 101
+
+/// The arguments as the system gives them, the program's own name first.
+fn raw_words() -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
+    let out: Vec<std.bytes.Bytes> = []
+    if std.sys.Env.arg0_bytes() is .Some(name) { out.push(name) }
+    for a in std.os.args_bytes() { out.push(a.clone()) }
+    out
 }
 
 fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling } {
@@ -36,7 +84,7 @@ fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.L
         .Ok(m) => m,
         .Err(stop) => return match stop {
             .Help(text) => { let _ = try std.sys.Stdio.write_out(text); 0 }
-            .Version => { let _ = try std.sys.Stdio.write_out("torrential ${env.version()}\n"); 0 }
+            .Version => { cli.output.say("torrential ${env.version()}\n"); 0 }
             .Wrong(why) => {
                 cli.output.print_error(cli.output.Mode.detect(core.text.has(line, "--json"), terminal, env), usage_error(why, words))
                 daemon.exit.USAGE
@@ -46,7 +94,7 @@ fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.L
     let mode = cli.output.Mode.detect(m.json, terminal, env)
     match m.command {
         "" => {
-            if m.json || !terminal || !std.sys.Stdio.is_tty(0) { let _ = try std.sys.Stdio.write_out(SHORT_HELP); return 0 }
+            if m.json || !terminal || !std.sys.Stdio.is_tty(0) { cli.output.say(SHORT_HELP); return 0 }
             m.command = "tui"
             mode = .Human
         }
@@ -61,7 +109,7 @@ fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.L
     if m.command == "engine run" { return engine(m, mode, env) }
     let s = cli.client.Session { env: env.clone(), mode, cwd: cli.client.here() }
     let exit: u8 = if m.command == "schema" {
-        let _ = try std.sys.Stdio.write_out(cli.output.json_document(cli.schema.document(cli.args.program(), env.version()), .None))
+        cli.output.say(cli.output.json_document(cli.schema.document(cli.args.program(), env.version()), .None))
         0
     } else { cli.client.run(m, mut s) }
     if m.command != "update" && m.command != "tui" { cli.client.print_notices(s) }
@@ -109,11 +157,11 @@ fn usage_error(why: str, words: Vec<str>) -> core.Error {
 @derive(std.Json)
 struct Completions { shell: str, rc_file: str, line: str }
 
-fn completions(m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Stdio } {
+fn completions(m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Stdio, std.sys.Process } {
     let shell = match (try cli.complete.Shell.of(m.text("shell") ?? "")) { .Ok(s) => s.setup(), .Err(_) => return daemon.exit.INTERNAL }
     let text = if mode == .Json {
         cli.output.json_document(cli.output.typed("completions", Completions { shell: shell.shell.clone(), rc_file: shell.rc_file.clone(), line: shell.line.clone() }), .None)
     } else { shell.text() }
-    let _ = try std.sys.Stdio.write_out(text)
+    cli.output.say(text)
     0
 }

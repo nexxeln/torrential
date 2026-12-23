@@ -80,7 +80,7 @@ pub fn devices_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode) -> u8
             let doc = devices_doc(list, daemon.log.now())
             if adding {
                 if list.offer is .Some(offer) {
-                    if mode == .Human { cli.output.print(blocks(daemon.qr.qr(offer.url))) }
+                    if mode == .Human { cli.output.offer(blocks(daemon.qr.qr(offer.url))) }
                     doc = offer_doc(offer, list.unreachable, daemon.log.now())
                 }
             }

@@ -94,7 +94,7 @@ fn get_title_run(m: cli.args.Matches, mut s: Session, interrupts: Interrupts) ->
 fn follow_job(exit: u8, job: core.Job, mut s: Session, interrupts: Interrupts) -> u8
     needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
     if s.mode != .Human || job.status.is_stopped() { return exit }
-    std.sys.Stdio.eprintln("Press Ctrl-C to stop watching. The download continues in the background.")
+    cli.output.say_err("Press Ctrl-C to stop watching. The download continues in the background.")
     let paths = daemon.Paths.from_process(s.env)?
     let conn = s.engine()?
     follow(conn, Engines { paths, env: s.env.clone() }, [job.id.hex()], .Done, .None, Shown.bars(), interrupts)?

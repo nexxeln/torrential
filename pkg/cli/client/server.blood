@@ -25,7 +25,7 @@ fn server_install(env: daemon.Env, paths: daemon.Paths, mode: cli.output.Mode) -
     let uid = host.uid()
     let lingered = daemon.service.lingering(env, uid)
     if !lingered {
-        if mode == .Human { std.sys.Stdio.eprintln("Turning on lingering, so systemd runs the engine without a login. sudo may ask for your password.") }
+        if mode == .Human { cli.output.say_err("Turning on lingering, so systemd runs the engine without a login. sudo may ask for your password.") }
         daemon.service.linger(env, uid, true, mode == .Human && std.sys.Stdio.is_tty(0))?
         try {
             paths.make_state()?
@@ -46,7 +46,7 @@ fn server_install(env: daemon.Env, paths: daemon.Paths, mode: cli.output.Mode) -
     let fields = server_fields(report)
     let summary = ["the engine starts at boot without a login, and paired devices reach it from anywhere"].to_vec()
     if list.offer is .Some(offer) {
-        if mode == .Human { cli.output.print(blocks(daemon.qr.qr(offer.url))) }
+        if mode == .Human { cli.output.offer(blocks(daemon.qr.qr(offer.url))) }
         for f in offer_fields(offer, daemon.log.now()) { fields.push(f.clone()) }
         for line in offer_summary(list.unreachable) { summary.push(line.clone()) }
     }

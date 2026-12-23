@@ -294,7 +294,7 @@ fn all_lines(each: Vec<Vec<str>>, from: u64) -> Vec<str> {
     out
 }
 
-fn Shown.end(mut s: Shown, end: WaitEnd, secs: u64, jobs: Vec<Followed>) needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+fn Shown.end(mut s: Shown, end: WaitEnd, secs: u64, jobs: Vec<Followed>) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     if !s.bars { line_out(wait_result(s.mode, end, secs, jobs)); return }
     s.live.paint([], [])
     let (summary, next) = wait_end(end, secs, jobs)
@@ -302,9 +302,9 @@ fn Shown.end(mut s: Shown, end: WaitEnd, secs: u64, jobs: Vec<Followed>) needs {
 }
 
 /// Shows that the engine no longer has a download the wait follows.
-fn Shown.removed(mut s: Shown, end: WaitEnd, secs: u64, jobs: Vec<Followed>) needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+fn Shown.removed(mut s: Shown, end: WaitEnd, secs: u64, jobs: Vec<Followed>) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     if !s.bars { s.end(end, secs, jobs); return }
-    if end is .Stopped { id } { std.sys.Stdio.eprintln("$id was removed") }
+    if end is .Stopped { id } { cli.output.say_err("$id was removed") }
 }
 
 /// Takes the bars away, one after the other.
@@ -326,7 +326,7 @@ pub fn follow(conn: Conn, engines: Engines, refs: Vec<str>, until: Until, timeou
 }
 
 fn follow_heard(heard: std.sync.Channel<Heard>, started: u64, until: Until, timeout: Option<u64>, mut shown: Shown, interrupts: Interrupts) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.Clock } fails { core.Error } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.sys.Clock } fails { core.Error } {
     let jobs = match (try heard.recv()) {
         .Ok(.Event(.Snapshot { jobs })) => followed(jobs),
         .Ok(.Lost(e)) => fail e.clone(),
