@@ -191,6 +191,13 @@ pub fn Reach.catch_up(mut r: Reach, now: u64) -> bool needs { std.sys.Clock, std
     any
 }
 
+/// Whether a folder has yet to answer, or answered since the last `Reach.catch_up`.
+fn Reach.waits(r: Reach) -> bool {
+    if r.news { return true }
+    for kv in r.looked.entries_cloned() { if kv.1 is .Waiting { .. } { return true } }
+    false
+}
+
 /// Waits at most `within` for each of `dirs` to answer, as the engine starts.
 pub fn Reach.wait(mut r: Reach, dirs: Vec<str>, within: u64) needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now() + within

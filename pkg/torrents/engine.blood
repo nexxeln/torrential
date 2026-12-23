@@ -12,6 +12,8 @@ const SAVE_DHT_EVERY: u64 = 15 * MINUTE
 const CHECK_DHT_EVERY: u64 = MINUTE
 /// How long the engine sleeps without an order or an event. It reports progress at least this often.
 const IDLE: u64 = SECOND / 2
+/// How long the session's task sleeps at most while no torrent moves. An order wakes it, and so does the session.
+const SLEEP: u64 = 60 * MINUTE
 
 @derive(Eq, Show)
 pub enum Network {
@@ -48,6 +50,8 @@ linear struct Keeper {
     dht_saved_at: u64
     dht_checked_at: u64
     dht_watch: DhtWatch
+    /// A torrent was not paused at the last statistics, or something has happened since.
+    moving: bool = true
 }
 
 /// The network interface every torrent socket is bound to, as last seen.
@@ -185,6 +189,7 @@ fn Keeper.serve(mut k: Keeper, hub: daemon.Hub, inbox: std.sync.Channel<daemon.E
         loop {
             match move inbox.try_recv() {
                 .Ok(l) => {
+                    k.moving = true
                     let said: Result<daemon.Said, core.Error> = try k.act(l.order, l.reply.is_some())
                     l.done(said, hub)
                 },
@@ -192,7 +197,7 @@ fn Keeper.serve(mut k: Keeper, hub: daemon.Hub, inbox: std.sync.Channel<daemon.E
                 .Err(.Closed) => return,
             }
         }
-        for event in k.poll(IDLE) { hub.happened(event) }
+        for event in k.poll(k.free_for(std.sys.Clock.now())) { hub.happened(event) }
     }
 }
 
@@ -323,7 +328,7 @@ fn Keeper.hear_of(mut k: Keeper, id: core.TorrentId, alert: btorrent.Alert) need
         .MetadataReceived { .. } => k.metadata(id),
         .MetadataFailed { error, .. } => daemon.log.say("${short(id)} sent metadata that failed its hash check: ${told(error)}"),
         // Whoever waits for a film to start hears of its first piece at once, and of the others with the next report.
-        .PieceFinished { .. } => if !k.torrents[i].begun { k.stats_of(i) },
+        .PieceFinished { .. } => if !k.torrents[i].begun { let _ = k.stats_of(i) },
         .TorrentFinished { .. } => k.report_if_finished(id),
         .TorrentPaused { .. } => if k.torrents[i].own_pause_pending { k.torrents[i].own_pause_pending = false } else {
             k.report_paused(id)
@@ -474,18 +479,22 @@ fn Keeper.fetch_ahead(mut k: Keeper, id: core.TorrentId, t: btorrent.TorrentId, 
     .Done
 }
 
-fn Keeper.stats(mut k: Keeper) { for i in 0..k.torrents.len() { k.stats_of(i) } }
+fn Keeper.stats(mut k: Keeper) {
+    k.moving = false
+    for i in 0..k.torrents.len() { if k.stats_of(i) { k.moving = true } }
+}
 
-/// Tells how far torrent `i` is, unless it is paused.
-fn Keeper.stats_of(mut k: Keeper, i: u64) {
+/// Tells how far torrent `i` is, unless it is paused, and whether it is not.
+fn Keeper.stats_of(mut k: Keeper, i: u64) -> bool {
     let id = k.torrents[i].id
-    let s = match (try k.status(id)) { .Ok(s) => s, .Err(_) => return }
-    if s.paused { return }
+    let s = match (try k.status(id)) { .Ok(s) => s, .Err(_) => return false }
+    if s.paused { return false }
     let stats = sample(s, k.torrents[i])
     stats.piece_map = k.piece_map(i)
     stats.missing = k.missing(i, s)
     if stats.verified > 0 { k.torrents[i].begun = true }
     k.events.push(.Stats { id, stats })
+    true
 }
 
 fn Keeper.report_paused(mut k: Keeper, id: core.TorrentId) {
@@ -729,10 +738,17 @@ fn Keeper.add_web_seed(mut k: Keeper, id: core.TorrentId, seed: str) needs { std
     try { k.session.add_web_seed(t, seed)? } catch { e => fail Trouble.of(e).about(id) }
 }
 
+/// How long nothing but an order or the session needs this task.
+fn Keeper.free_for(k: Keeper, now: u64) -> u64 {
+    if k.moving || k.bound.is_some() { return IDLE }
+    if k.dht_state.is_none() { return SLEEP }
+    std.num.min(k.dht_saved_at + SAVE_DHT_EVERY, k.dht_checked_at + CHECK_DHT_EVERY).saturating_sub(now)
+}
+
 /// Waits up to `most` for something to happen, and answers what did.
 fn Keeper.poll(mut k: Keeper, most: u64) -> Vec<daemon.EngineEvent> needs { Running } {
     match (try k.session.wait_alerts(if k.events.is_empty() { most } else { 0 })) {
-        .Ok(all) => for p in all { k.hear(p) },
+        .Ok(all) => for p in all { k.moving = true; k.hear(p) },
         .Err(e) => daemon.log.say("cannot read libtorrent alerts: ${Trouble.of(e).line()}"),
     }
     if std.sys.Clock.now() - k.stats_at >= STATS_EVERY {

@@ -33,6 +33,9 @@ const FOLDERS_AT_START: u64 = SECOND
 
 const TICK: u64 = 100_000_000
 
+/// How long the owner sleeps at most while only a letter can give it something to do.
+const SLEEP: u64 = 3600 * SECOND
+
 /// What `rm` takes off the list: a download, or one already removed, which it answers for.
 @derive(Eq, Show)
 enum Removing { Download(core.TorrentId), Gone(Tombstone) }
@@ -101,6 +104,8 @@ pub linear struct Owner {
     resume_saved_at: u64
     /// The network interface torrents are bound to, while it is missing or down.
     waiting_for: Option<str>
+    /// When a letter last came.
+    stirred_at: u64
 }
 
 /// `m` without the `.torrent` it came from, which can be large.
@@ -146,7 +151,7 @@ fn Owner.of(move hub: std.sync.Shared<Hub>, move records: Records, move reach: R
         others: .Free, slowed: no_ids(), decided_at: .None, holds: Holds {}, waiters: Vec.new_linear<MetadataWaiter>(), pauses: Vec.new_linear<PendingPause>(),
         deleter: move deleter, tending: Tending {}, removals: Vec.new_linear<Removal>(),
         stop: Stop { on: false, waiting: no_ids(), deadline: 0, replies: Vec.new_linear<Reply<()>>(), restart: .None, unsaved: false }, ended: .None,
-        reach: move reach, parked: Vec.new_linear<Parked>(), unadmitted: no_ids(), config, resume_saved_at: std.sys.Clock.now(), waiting_for: .None,
+        reach: move reach, parked: Vec.new_linear<Parked>(), unadmitted: no_ids(), config, resume_saved_at: std.sys.Clock.now(), waiting_for: .None, stirred_at: std.sys.Clock.now(),
     }
 }
 
@@ -246,6 +251,7 @@ pub fn Owner.run(mut o: Owner) -> Ended needs { host.FolderCalls, Owning } {
             return ended
         }
         let due = ticked + TICK
+        if o.rests() { due = std.num.max<u64>(due, std.sys.Clock.now() + SLEEP) }
         for w in o.waiters.view_linear() { due = std.num.min<u64>(due, w.deadline) }
         let now = std.sys.Clock.now()
         if now < due {
@@ -271,7 +277,20 @@ fn Hub.next_mail(h: Hub, within: u64) -> Option<Mail> {
     match h.mail.recv_timeout(within) { .Ok(m) => .Some(move m), .Err(_) => .None }
 }
 
+/// Whether nothing the owner has to do comes with time alone: no download runs, no one streams or did within the last minute,
+/// no folder, engine or deletion is waited for, and each part of `Owner.tick` has run since the last letter.
+fn Owner.rests(o: Owner) -> bool {
+    if (o.decided_at ?? 0) < o.stirred_at || (o.tending.tended_at ?? 0) < o.stirred_at { return false }
+    if o.ended.is_some() || o.stop.on || !o.waiters.is_empty_linear() || !o.pauses.is_empty_linear() || !o.removals.is_empty_linear() || !o.parked.is_empty_linear() { return false }
+    if !o.probes.is_empty() || !o.draining.is_empty() || !o.slowed.is_empty() || !o.tending.leaving.is_empty() || o.tending.refused.is_some() { return false }
+    let streamed: bool = o.hub.with { h => !h.leases.is_empty() }
+    if streamed || o.reach.waits() || !o.deleter.pending.is_empty() { return false }
+    for job in o.jobs { if job.record.intent is .Running || job.observed is .InEngine(.Metadata | .Checking | .Downloading | .Pausing | .Finishing { .. }) { return false } }
+    true
+}
+
 fn Owner.receive(mut o: Owner, move m: Mail) needs { host.FolderCalls, Owning } {
+    o.stirred_at = std.sys.Clock.now()
     match move m {
         .Command(c) => if o.ended.is_some() { c.refuse(stopping()) } else { o.run_or_park(move c, std.sys.Clock.now()) },
         .Event(e) => if o.ended.is_none() { o.engine_event(e) },

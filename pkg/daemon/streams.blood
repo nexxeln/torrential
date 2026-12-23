@@ -105,6 +105,9 @@ fn Leases.at(l: Leases, number: u64) -> u64 {
     l.state.with { mut s => let at: u64 = 0; for x in s.open { if x.number == number { at = x.reading.at } }; at }
 }
 
+/// Whether no one streams, and no one did since `closed` and `forget` last ran.
+fn Leases.is_empty(l: Leases) -> bool { l.state.with { mut s => s.open.is_empty() && s.ended.is_empty() && s.known.is_empty() } }
+
 /// The downloads someone streams now.
 fn Leases.streamed(l: Leases) -> std.BTreeSet<core.TorrentId> {
     l.state.with { mut s => let out: std.BTreeSet<core.TorrentId> = std.BTreeSet.new(); for x in s.open { let _ = out.insert(x.id) }; out }
