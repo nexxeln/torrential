@@ -317,7 +317,10 @@ priv fn reach(client: Client, place: Place, until: u64) -> Stream needs { std.sy
         .None => return stream_of(dial(addresses(place.host, place.port, client.options.only_public)?, until)?)?
         .Some(proxy) => proxy.clone()
     }
-    if !proxy.spoken { fail unreachable("this program cannot use the proxy ${proxy.host}: it is not an http:// one") }
+    if proxy.scheme != "http" {
+        let within: str = if place.secure { "tunnel error: failed to create underlying connection: " } else { "" }
+        fail unreachable("${within}unsupported scheme ${proxy.scheme}")
+    }
     let stream: Stream = stream_of(dial(addresses(proxy.host, proxy.port, client.options.only_public)?, until)?)?
     if !place.secure { return stream }
     let opened: Result<(), Error> = try { tunnel(mut stream, client.options.agent, place, proxy, until)? }

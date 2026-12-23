@@ -101,10 +101,12 @@ test "a clear request goes to the proxy whole, and an encrypted one through a tu
 test "a proxy this client cannot speak to is an error and not a reason to go straight" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         for scheme in ["https", "socks4", "socks5", "socks5h"] {
-            let client = Client.new(Options { agent: "test/1", roots: tls.TrustStore.new(), proxies: Proxies { http: proxy_at("$scheme://p.x:1") } })
+            let client = Client.new(Options { agent: "test/1", roots: tls.TrustStore.new(), proxies: Proxies { http: proxy_at("$scheme://p.x:1"), https: proxy_at("$scheme://p.x:1") } })
             let got: Result<Reply, Error> = try { client.fetch(Request { url: "http://127.0.0.1:1/" }, soon())? }
+            let tunnelled: Result<Reply, Error> = try { client.fetch(Request { url: "https://127.0.0.1:1/" }, soon())? }
             client.close()
-            assert told(got) == "connect error sending request: client error (Connect): this program cannot use the proxy p.x: it is not an http:// one"
+            assert told(tunnelled) == "connect error sending request: client error (Connect): tunnel error: failed to create underlying connection: unsupported scheme $scheme"
+            assert told(got) == "connect error sending request: client error (Connect): unsupported scheme $scheme"
         }
     }
 }

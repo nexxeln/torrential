@@ -8,9 +8,9 @@ priv struct Proxy {
     priv port: u16
     /// What Proxy-Authorization says, when the proxy's URL has a user.
     priv login: Option<str>
-    /// Whether this client can speak to it. One that it cannot is an error where it is needed, and
-    /// never a reason to go without.
-    priv spoken: bool
+    /// This client speaks to an "http" one. Another is an error where it is needed, and never a
+    /// reason to go without.
+    priv scheme: str
 }
 
 /// An address or a network that is reached without a proxy.
@@ -58,10 +58,10 @@ priv fn proxy_at(value: str) -> Option<Proxy> {
     if value.is_empty() { return .None }
     let full: str = if value.contains("://") { value.clone() } else { "http://$value" }
     let url: std.url.Url = std.url.parse(full) ?? return .None
-    let known: bool = match url.scheme { "http" => true, "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => false, _ => return .None }
+    match url.scheme { "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => (), _ => return .None }
     if url.host.is_empty() { return .None }
     let port: u16 = url.port ?? (if url.scheme == "https" { 443 } else { 80 })
-    .Some(Proxy { host: url.host.clone(), port, login: login_of(url), spoken: known })
+    .Some(Proxy { host: url.host.clone(), port, login: login_of(url), scheme: url.scheme.clone() })
 }
 
 /// The Basic credentials (RFC 7617) in a URL, or `None` when it has no user.

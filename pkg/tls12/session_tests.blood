@@ -193,3 +193,20 @@ test "a closed session says so to the server and then nothing" {
     assert !p.session.is_alive()
     part(move p)
 }
+
+test "a session that is marked failed gives and takes nothing more" {
+    let p = paired(.EcdsaAes128Gcm)
+    let wire = std.bytes.Bytes.new()
+    sends(mut p.server.write, .ApplicationData, "one", mut wire)
+    p.session.mark_failed()
+    let tx = std.bytes.Bytes.new()
+    let sealed: Result<(), Error> = try { p.session.seal("two", mut tx)? }
+    assert sealed is .Err(Error.Protocol { rule: Rule.KeySpent, .. }) && tx.len() == 0
+    // Even of nothing, so that nobody waits for more.
+    let empty: Result<(), Error> = try { p.session.seal("", mut tx)? }
+    assert empty is .Err(_)
+    assert refused(mut p.session, mut wire) == .Some(Error.Protocol { rule: Rule.KeySpent, at: .Connected })
+    wire.clear()
+    assert refused(mut p.session, mut wire) == .Some(Error.Protocol { rule: Rule.KeySpent, at: .Connected })
+    part(move p)
+}
