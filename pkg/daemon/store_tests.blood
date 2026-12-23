@@ -12,7 +12,7 @@ fn stored_job(n: u8) -> JobRecord {
 
 fn b(text: str) -> Vec<u8> { let bytes: [u8] = text; bytes.to_vec() }
 
-fn open_at(path: str) -> Store needs { std.sys.Fs } fails { core.Error } { Store.open(Db.connect(path)?)? }
+fn open_at(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Store.open(Db.connect(path)?)? }
 
 /// An `assert` where a database is open, which has to be closed on every way out.
 fn expect(ok: bool) { assert ok }
@@ -25,7 +25,7 @@ fn with_db(body: |str| -> () from { body } fails E) needs { std.sys.Fs, std.sys.
     body(path)?
 }
 
-fn intents(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn intents(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let map = core.PieceMap.of_text("${"8".repeat(32)}${"-".repeat(32)}")
     let full = Intent.Failed { error: core.Error.new(.DiskFull, "full").hinted("free some") }
     let store = open_at(path)?
@@ -55,9 +55,9 @@ fn intents(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(store.resume(id_of(3))? == Option.Some(b("resume")))
 }
 
-test "downloads round-trip through every intent" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => intents(path)? })? } }
+test "downloads round-trip through every intent" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => intents(path)? })? } }
 
-fn links_kept(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn links_kept(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let link = core.TitleLink { title: core.TitleId.parse("tt9999901")?, span: core.Span.parse("s1")?, release: .Some(.Torrent(id_of(1))) }
     let store = open_at(path)?
     {
@@ -78,9 +78,9 @@ fn links_kept(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(first_int(path, mut store.conn, "SELECT count(*) FROM job_titles")? == 1)
 }
 
-test "a title link keeps whether it played and goes with its download" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => links_kept(path)? })? } }
+test "a title link keeps whether it played and goes with its download" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => links_kept(path)? })? } }
 
-fn checks(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn checks(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let store = open_at(path)?
     defer Store.close(move store)
     store.insert(stored_job(6), .None, 100)?
@@ -95,9 +95,9 @@ fn checks(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(store.resume(id_of(6))?.is_none())
 }
 
-test "a failed check replaces the progress and drops the resume data it contradicts" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => checks(path)? })? } }
+test "a failed check replaces the progress and drops the resume data it contradicts" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => checks(path)? })? } }
 
-fn aliases(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn aliases(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let store = open_at(path)?
     defer Store.close(move store)
     store.insert(stored_job(1), .None, 100)?
@@ -106,9 +106,9 @@ fn aliases(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(store.alias_owners(.V1([3; 20]))?.is_empty())
 }
 
-test "both hashes of a hybrid lead to one download" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => aliases(path)? })? } }
+test "both hashes of a hybrid lead to one download" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => aliases(path)? })? } }
 
-fn removal(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn removal(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let store = open_at(path)?
     defer Store.close(move store)
     store.insert(stored_job(1), .None, 100)?
@@ -119,7 +119,7 @@ fn removal(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(store.tombstones(1001 + TOMBSTONE_SECS)?.is_empty())
 }
 
-test "removal leaves a short tombstone" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => removal(path)? })? } }
+test "removal leaves a short tombstone" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => removal(path)? })? } }
 
 fn a_play(n: u8, watched_at: i64, by_hand: bool, folder: host.Identity) -> JobRecord {
     let r = stored_job(n)
@@ -127,7 +127,7 @@ fn a_play(n: u8, watched_at: i64, by_hand: bool, folder: host.Identity) -> JobRe
     r
 }
 
-fn deletions(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn deletions(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let folder = host.Identity { device: std.u64.MAX, inode: 7 }
     let store = open_at(path)?
     let key: i64 = 0
@@ -149,11 +149,11 @@ fn deletions(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(store.deletions()?.is_empty())
 }
 
-test "a play keeps its place, and its deletion outlives the engine until done" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => deletions(path)? })? } }
+test "a play keeps its place, and its deletion outlives the engine until done" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => deletions(path)? })? } }
 
 fn homes(mut store: Store) -> Vec<(Home, Intent)> needs { std.sys.Fs } fails { core.Error } { [(j.record.home, j.record.intent.clone()) for j in store.jobs()?] }
 
-fn another_folder(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn another_folder(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let store = open_at(path)?
     defer Store.close(move store)
     let first = host.Identity { device: 1, inode: 2 }
@@ -173,9 +173,9 @@ fn another_folder(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(homes(mut store)? == [(Home.Folder, Intent.Failed { error: stopped.clone() }), (Home.Folder, done.intent.clone())])
 }
 
-test "a plays folder other than the one used before turns its plays into downloads in a folder" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => another_folder(path)? })? } }
+test "a plays folder other than the one used before turns its plays into downloads in a folder" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => another_folder(path)? })? } }
 
-fn cached(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn cached(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let store = open_at(path)?
     defer Store.close(move store)
     let largest: Vec<u8> = Vec.filled(16_777_216, 7)
@@ -195,9 +195,9 @@ fn cached(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(store.jobs()?[0].metainfo == Option.Some(b("tracked")))
 }
 
-test "cached file lists expire and fit a budget, but a download's stays" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => cached(path)? })? } }
+test "cached file lists expire and fit a budget, but a download's stays" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => cached(path)? })? } }
 
-fn from_0_4_0(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn from_0_4_0(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let steps = migrations()
     steps.truncate(6)
     let old = Store.open(connect_with(path, steps)?)?
@@ -218,15 +218,15 @@ fn from_0_4_0(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(store.jobs()?[1].record == a_play(3, 200_000, false, folder))
 }
 
-test "a database from 0.4.0 gains plays and keeps its downloads" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => from_0_4_0(path)?; assert std.sys.Fs.exists("${path[0..path.len() - 3]}.v6.bak")? })? } }
+test "a database from 0.4.0 gains plays and keeps its downloads" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => from_0_4_0(path)?; assert std.sys.Fs.exists("${path[0..path.len() - 3]}.v6.bak")? })? } }
 
 fn stop_at(video: str, position: f64, duration: Option<f64>, at: i64) -> core.Watched fails { core.Error } { core.Watched { video: core.VideoRef.parse(video)?, position, duration, at } }
 
 fn seen(list: Vec<core.Watched>) -> Vec<(str, f64, i64)> { [(w.video.text(), w.position, w.at) for w in list] }
 
-fn shelf_at(path: str) -> Shelf needs { std.sys.Fs } fails { core.Error } { Shelf.open(Db.connect(path)?)? }
+fn shelf_at(path: str) -> Shelf needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Shelf.open(Db.connect(path)?)? }
 
-fn positions(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn positions(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let shelf = shelf_at(path)?
     defer Shelf.close(move shelf)
     let release = core.ReleaseId.of_text("9b521219bc48550140a666f74a29048ed78e933b")
@@ -242,9 +242,9 @@ fn positions(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(shelf.watched(core.TitleId.parse("tt0100258")?)?.is_empty())
 }
 
-test "a video saved again keeps one row with the newest position and its release" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => positions(path)? })? } }
+test "a video saved again keeps one row with the newest position and its release" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => positions(path)? })? } }
 
-fn same_second(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn same_second(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let shelf = shelf_at(path)?
     defer Shelf.close(move shelf)
     let stops: Vec<(str, f64, i64)> = [("tt9999901:1:1", 60.0, 10), ("tt9999901:1:2", 30.0, 10), ("tt9999901:1:2", 90.0, 20), ("tt9999901:1:1", 75.0, 20)]
@@ -253,9 +253,9 @@ fn same_second(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(seen(shelf.recent(1)?) == [("tt9999901:1:1", 75.0, 20)])
 }
 
-test "of two videos saved in the same second, the one saved last is the latest" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => same_second(path)? })? } }
+test "of two videos saved in the same second, the one saved last is the latest" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => same_second(path)? })? } }
 
-fn recent(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn recent(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let shelf = shelf_at(path)?
     defer Shelf.close(move shelf)
     let stops: Vec<(str, f64, i64)> = [("tt9999901:1:1", 60.0, 10), ("tt0063350", 5.0, 20), ("tt9999901:1:2", 30.0, 30), ("tt0100258", 1.0, 5)]
@@ -268,9 +268,9 @@ fn recent(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(seen(shelf.recent(10)?) == [("tt9999901:1:1", 60.0, 10), ("tt0100258", 1.0, 5)])
 }
 
-test "recent lists the newest video of each title newest first, without a forgotten one" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => recent(path)? })? } }
+test "recent lists the newest video of each title newest first, without a forgotten one" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => recent(path)? })? } }
 
-fn library(path: str) needs { std.sys.Fs } fails { core.Error } {
+fn library(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let night = core.TitleCard { id: core.TitleId.parse("tt0063350")?, kind: .Film, name: "Night of the Living Dead", year: .Some(1968), rating: .Some(7.8) }
     let harbor = core.TitleCard { id: core.TitleId.parse("tt9999901")?, kind: .Series, name: "Harbor Lights", year: .Some(2019), rating: .None }
     let shelf = shelf_at(path)?
@@ -291,4 +291,4 @@ fn library(path: str) needs { std.sys.Fs } fails { core.Error } {
     expect(shelf.saved()?.len() == 1)
 }
 
-test "the library keeps each saved title card until it is unsaved" { provide { std.sys.SystemFs, std.sys.SystemEnv } { with_db({ path => library(path)? })? } }
+test "the library keeps each saved title card until it is unsaved" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => library(path)? })? } }

@@ -22,11 +22,11 @@ pub struct Db { pub path: str }
 
 /// Opens the database at `path`, making it if it is not there, checks one that was, and migrates it. Before
 /// migrating, it keeps the old database as `state.v{N}.bak`.
-pub fn Db.connect(path: str) -> Db needs { std.sys.Fs } fails { core.Error } { connect_with(path, migrations())? }
+pub fn Db.connect(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { connect_with(path, migrations())? }
 
-fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs } fails { core.Error } {
+fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let existed = std.sys.Fs.exists(path) ?? false
-    let conn = match (try bsqlite.Database.open_rw(path)) { .Ok(conn) => move conn, .Err(e) => fail corrupt(path, bsqlite.error_text(e)) }
+    let conn = match (try unlocked(path)) { .Ok(conn) => move conn, .Err(e) => fail corrupt(path, bsqlite.error_text(e)) }
     defer bsqlite.Database.close(move conn)
     let mode = first_text(path, mut conn, "PRAGMA journal_mode = WAL")?
     if core.text.ascii_lower(mode) != "wal" {
@@ -41,9 +41,27 @@ fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs } fails { c
     Db { path: path.clone() }
 }
 
+/// How long a new connection waits for another that is writing, until `configure` says otherwise.
+const OPEN_WAIT: u64 = 5 * SECOND
+
+/// A new connection. bsqlite reads the database as it opens it, and fails at once while another connection writes to it.
+fn unlocked(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let deadline = std.sys.Clock.now() + OPEN_WAIT
+    loop {
+        match move (try bsqlite.Database.open_rw(path)) {
+            .Ok(conn) => {
+                conn.set_busy_timeout(std.time.nanos(OPEN_WAIT))
+                return move conn
+            }
+            .Err(e) => if !(e is .Busy) || std.sys.Clock.now() >= deadline { fail e }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
 /// A new connection, set up like every other.
-pub fn Db.open(db: Db) -> bsqlite.Database needs { std.sys.Fs } fails { core.Error } {
-    let conn = match (try bsqlite.Database.open_rw(db.path)) { .Ok(conn) => move conn, .Err(e) => fail db.fault(e) }
+pub fn Db.open(db: Db) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let conn = match (try unlocked(db.path)) { .Ok(conn) => move conn, .Err(e) => fail db.fault(e) }
     errdefer bsqlite.Database.close(move conn)
     configure(db.path, mut conn)?
     move conn

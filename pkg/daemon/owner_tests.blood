@@ -857,7 +857,7 @@ test "a stop whose save fails leaves the engine with the error that stopped it" 
     }
 }
 
-fn run_sql(root: str, sql: str) needs { std.sys.Fs } fails { core.Error } {
+fn run_sql(root: str, sql: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let db = Db.connect("$root/state.db")?.open()?
     let done = (try db.exec(sql)) is .Ok(_)
     db.close()

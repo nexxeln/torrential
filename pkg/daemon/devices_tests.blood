@@ -33,7 +33,7 @@ fn pass(d: Devices, seconds: u64) needs { Skew } {
     d.bell.ring()
 }
 
-fn state_db(dir: str) -> daemon.Db needs { std.sys.Fs } fails { core.Error } { daemon.Db.connect("$dir/state.db")? }
+fn state_db(dir: str) -> daemon.Db needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { daemon.Db.connect("$dir/state.db")? }
 
 /// The devices in `dir`'s database. It has a public address, so it offers a code on a machine with no network.
 fn at_home(dir: str) -> Devices needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } {

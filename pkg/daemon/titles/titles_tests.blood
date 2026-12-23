@@ -5,7 +5,7 @@ bundle Shelved = { std.sys.Fs, std.sys.Clock }
 
 fn film_ref(text: str) -> core.VideoRef fails { core.Error } { core.VideoRef.parse(text)? }
 
-fn opened_at(path: str) -> Titles needs { std.sys.Fs } fails { core.Error } { Titles.new(daemon.Shelf.open(daemon.Db.connect(path)?)?, Timing {}) }
+fn opened_at(path: str) -> Titles needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Titles.new(daemon.Shelf.open(daemon.Db.connect(path)?)?, Timing {}) }
 
 fn numbered(n: u8) -> core.TorrentId { core.TorrentId { bytes: [n; 20] } }
 

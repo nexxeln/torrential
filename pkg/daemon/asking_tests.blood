@@ -275,7 +275,7 @@ test "each unfinished seed draws its progress with pieces out of order" {
     provide { std.sys.Host, std.os.Libc, host.Disk, Torrents.Fake } { provide { Disk.Fake(plenty()) } { rigged(0, { root, _ => went(try { drawn(root)? }) })? } }
 }
 
-fn drawn(root: str) needs { Disk, Torrents, std.sys.Fs } fails { core.Error } {
+fn drawn(root: str) needs { Disk, Torrents, std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let store = Store.open(Db.connect("$root/state.db")?)?
     defer store.close()
     daemon.fake.seed(mut store, root, 0)?

@@ -30,7 +30,7 @@ pub struct Doomed { pub play: PlayName, pub folder: host.Identity, pub bytes: u6
 
 pub linear struct Store { priv conn: bsqlite.Database, priv path: str }
 
-pub fn Store.open(db: Db) -> Store needs { std.sys.Fs } fails { core.Error } { Store { conn: db.open()?, path: db.path.clone() } }
+pub fn Store.open(db: Db) -> Store needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Store { conn: db.open()?, path: db.path.clone() } }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { conn, path: _ } = move s

@@ -1,17 +1,17 @@
 namespace daemon
 
-fn refused(path: str) -> core.Error needs { std.sys.Fs } {
+fn refused(path: str) -> core.Error needs { std.sys.Fs, std.sys.Clock } {
     match (try Db.connect(path)) { .Ok(_) => core.Error.internal("it opened"), .Err(e) => move e }
 }
 
-fn run(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { core.Error } {
+fn run(path: str, sql: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let conn = (Db { path: path.clone() }).open()?
     defer bsqlite.Database.close(move conn)
     first_int(path, mut conn, sql)?
 }
 
 test "damaged state is reported and never reset" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.r#test.TempDir.with_prefix("db")?
         defer dir.close()?
         let path = "${dir.path()}/state.db"
@@ -24,7 +24,7 @@ test "damaged state is reported and never reset" {
 }
 
 test "migrating backs up the old database first" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.r#test.TempDir.with_prefix("db")?
         defer dir.close()?
         let path = "${dir.path()}/state.db"
@@ -43,7 +43,7 @@ test "migrating backs up the old database first" {
 }
 
 test "a failed migration leaves the database as it was" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.r#test.TempDir.with_prefix("db")?
         defer dir.close()?
         let path = "${dir.path()}/state.db"
@@ -57,7 +57,7 @@ test "a failed migration leaves the database as it was" {
 }
 
 test "a newer schema is refused" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.r#test.TempDir.with_prefix("db")?
         defer dir.close()?
         let path = "${dir.path()}/state.db"

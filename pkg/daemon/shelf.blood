@@ -4,7 +4,7 @@ namespace daemon
 /// Watch positions and the library, on a connection of its own to the engine's database.
 pub linear struct Shelf { priv conn: bsqlite.Database, priv path: str }
 
-pub fn Shelf.open(db: Db) -> Shelf needs { std.sys.Fs } fails { core.Error } { Shelf { conn: db.open()?, path: db.path.clone() } }
+pub fn Shelf.open(db: Db) -> Shelf needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Shelf { conn: db.open()?, path: db.path.clone() } }
 
 pub fn Shelf.close(move s: Shelf) needs { std.sys.Fs } {
     let Shelf { conn, path: _ } = move s
