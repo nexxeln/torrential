@@ -253,8 +253,6 @@ pub fn Reader.close(move r: Reader) needs { std.sys.Net, std.sys.Poll } {
     stream.close()
 }
 
-pub fn Reader.wait_at_most(mut r: Reader, within: Option<u64>) { r.within = within }
-
 fn deadline(within: Option<u64>) -> u64 needs { std.sys.Clock } { match within { .Some(ns) => std.sys.Clock.now().saturating_add(ns), .None => fetch.NEVER } }
 
 /// Waits for more, and answers false at the end.

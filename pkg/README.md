@@ -124,6 +124,5 @@ Compare with the Rust version whenever the code has an answer that can be printe
 - The engine keeps fewer connections open at once: 97 event streams to the web app at last count, where 0.8.1 kept 700. Up to 64 of those places can be held by devices that are not paired.
 - The web app's page allows WebAssembly: its Content-Security-Policy has `'wasm-unsafe-eval'`, which the original had no need of.
 - Before it migrates a database, the engine copies the file, where 0.8.1 had SQLite write a new one. At each start it runs SQLite's `integrity_check`, where 0.8.1 ran the shorter `quick_check`.
-- Right after a play starts, `status` and the web app may say `checking` or `downloading` where 0.8.1 said `queued` for a moment.
 - When the note about a file going to the Trash cannot be written because of an invalid argument, the reason given is that the disk cannot move the file in one step. 0.8.1 gave the system's words.
 - The engine's address for `torrential connect` may hold letters from any language, but rare ones are not folded as the original did: `①.com` stays as typed where 0.8.1 read `1.com`, and a broken `xn--` name is tried where 0.8.1 refused it.
