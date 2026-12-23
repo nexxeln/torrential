@@ -10,13 +10,16 @@ pub struct Interrupts { said: std.sync.Mutex<Option<str>> }
 pub fn Interrupts.say(i: Interrupts, text: str) { i.said.with { mut said => if said.is_none() { said = .Some(text.clone()) } } }
 
 pub shareable extern service Signalling {
-    fn pthread_sigmask(how: i32, @ptr set: [u8], old: u64) -> i32 = "pthread_sigmask";
-    fn signal(number: i32, action: u64) -> u64 = "signal";
-    fn raise(number: i32) -> i32 = "raise";
+    @target(os = "linux", os = "macos") fn pthread_sigmask(how: i32, @ptr set: [u8], old: u64) -> i32 = "pthread_sigmask";
+    @target(os = "linux", os = "macos") fn signal(number: i32, action: u64) -> u64 = "signal";
+    @target(os = "linux", os = "macos") fn raise(number: i32) -> i32 = "raise";
+    @target(os = "windows") fn ExitProcess(code: u32) = "ExitProcess";
 }
 
 /// Ends this process with the signal Ctrl-C sent, as if nothing had waited for it.
 fn die_of_it() needs { Signalling } {
+    // What Windows ends a program with on Ctrl-C.
+    if std.os.target() is .Windows { Signalling.ExitProcess(0xC000_013A); return }
     // SIGINT is the second signal of a set.
     let set: [u8; 128] = [0; 128]
     set[0] = 2
@@ -28,7 +31,26 @@ fn die_of_it() needs { Signalling } {
 /// Waits until `fd`, which the system tells of signals through, has one.
 fn Interrupts.watch(i: Interrupts, fd: std.os.BorrowedFd) needs { std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Signalling } {
     let caught: Result<bool, std.sys.IoError> = try { wait_readable(fd)? }
-    if caught != Result.Ok(true) { return }
+    if caught == Result.Ok(true) { i.stop() }
+}
+
+/// Waits for Ctrl-C on Windows, which has no descriptor for it.
+fn Interrupts.watch_console(i: Interrupts) needs { std.sys.Process, std.sys.Stdio, Signalling } {
+    let caught: Result<bool, std.sys.IoError> = try {
+        provide { std.sys.Signals.Live } {
+            let watcher = std.sys.Signals.open([.Int])?
+            defer std.sys.Signals.close(move watcher) catch { _ => {} }
+            loop {
+                if std.tasks.scope_cancelled() { break false }
+                if std.sys.Signals.wait(watcher, .Some(LOOK))? is .Some(_) { break true }
+            }
+        }
+    }
+    if caught == Result.Ok(true) { i.stop() }
+}
+
+/// Ends the program, saying what the command left to say.
+fn Interrupts.stop(i: Interrupts) needs { std.sys.Process, std.sys.Stdio, Signalling } {
     if i.said.with({ mut said => said.clone() }) is .Some(text) { std.sys.Stdio.eprintln("\n$text") } else { die_of_it() }
     std.sys.Process.exit(130)
 }
@@ -49,6 +71,13 @@ fn interruptible(m: cli.args.Matches, mut s: Session) -> u8 needs { std.sys.Host
     let i = Interrupts { said: std.sync.Mutex.new<Option<str>>(.None) }
     defer (move i).close()
     if s.mode != .Human { return following(m, mut s, i)? }
+    if std.os.target() is .Windows {
+        return scope {
+            let watching = fork { i.watch_console() }
+            defer watching.cancel()
+            following(m, mut s, i)?
+        }
+    }
     let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([.Int])
     let watcher = match move opened { .Ok(w) => w, .Err(_) => return following(m, mut s, i)? }
     defer std.sys.Signals.close(move watcher) catch { _ => {} }

@@ -55,7 +55,7 @@ test "wait ends soon after the engine is stopped" {
 }
 
 test "wait follows a download again when the engine comes back" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.fake("1MiB")?
         defer (move home).close()
@@ -73,7 +73,7 @@ test "wait follows a download again when the engine comes back" {
 }
 
 test "wait that finds a newer engine after a restart says to restart this torrential" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.fake("1MiB")?
         defer (move home).close()
@@ -188,7 +188,7 @@ test "play opens the configured player with the subtitles and the system languag
 }
 
 test "a killed engine comes back with the download running" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.fake("1MiB")?
         defer (move home).close()
@@ -247,7 +247,7 @@ test "usage errors exit 2 with a hint" {
 }
 
 test "daemon stop twice stops once" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()
@@ -292,7 +292,7 @@ test "the engine writes its port and a new token where only this user can read t
 
 /// What listens there closes each connection without a word, as a BitTorrent listener does with an HTTP request.
 test "a command whose token file names a port another program took starts an engine" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()
@@ -303,7 +303,7 @@ test "a command whose token file names a port another program took starts an eng
 }
 
 test "an engine stop stops an engine it cannot reach" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()
@@ -319,7 +319,7 @@ test "an engine stop stops an engine it cannot reach" {
 }
 
 test "a command that finds an engine it cannot reach says to stop it" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()
@@ -336,7 +336,7 @@ test "a command that finds an engine it cannot reach says to stop it" {
 }
 
 test "an engine stop after the engine crashed says already stopped at once" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()
@@ -353,7 +353,7 @@ test "an engine stop after the engine crashed says already stopped at once" {
 }
 
 test "an engine stop whose engine exits before it answers stops the engine that starts next" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()

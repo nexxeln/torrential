@@ -1,7 +1,7 @@
 /// The Trash that macOS and Windows keep, each through its own shell.
 namespace host
 
-/// The Finder Trash and the Recycle Bin, which `finder.m` and `recycle.c` reach.
+/// The Finder Trash and the Recycle Bin, which `finder.m` and `shell.c` reach.
 pub shareable extern service Bins {
     @target(os = "macos") fn torrential_finder_trash(@ptr path: [u8], @ptr mut out: [u8], room: u64) -> i32 = "torrential_finder_trash";
     @target(os = "windows") fn torrential_recycle(@ptr path: [u16], @ptr mut code: [u32]) -> i32 = "torrential_recycle";

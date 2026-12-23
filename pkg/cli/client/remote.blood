@@ -32,7 +32,7 @@ fn Remotes.read(paths: daemon.Paths) -> Remotes needs { std.sys.Fs } fails { cor
     fail core.Error.new(.StateCorrupt, "cannot read $file: $why").hinted("run torrential connect --local, or connect to the engine again")
 }
 
-fn Remotes.write(r: Remotes, paths: daemon.Paths) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+fn Remotes.write(r: Remotes, paths: daemon.Paths) needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
     let file = paths.remotes()
     let text: [u8] = std.json.encode_pretty(r)
     try {

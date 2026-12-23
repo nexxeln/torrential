@@ -112,14 +112,14 @@ fn laptop() -> core.Preferences { core.Preferences { screen: .Some(.Laptop), max
 
 /// What is in config.yaml after `prefs` is saved over `text`, or over no file when it is None.
 fn after_saving(text: Option<str>, prefs: core.Preferences) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { std.sys.IoError, core.Error, std.Malformed } {
+    needs { host.Calls, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { std.sys.IoError, core.Error, std.Malformed } {
     let dir = std.r#test.TempDir.with_prefix("config")?
     defer dir.close()?
     saved_in(dir.path(), text, prefs)?
 }
 
 fn saved_in(home: str, text: Option<str>, prefs: core.Preferences) -> str
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, core.Error, std.Malformed } {
+    needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, core.Error, std.Malformed } {
     if text is .Some(text) { put(home, "config.yaml", text)? }
     let paths = paths_in(home)?
     let changed = save_preferences(paths, prefs, quiet())?.1
@@ -252,7 +252,7 @@ fn indexer(name: str, url: str, move key: Key) -> IndexerEntry { IndexerEntry { 
 
 /// What is in config.yaml after the indexers are saved over what is there.
 fn with_indexers(home: str, move entries: Vec<IndexerEntry>, move disabled: Vec<str>) -> str
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, core.Error, std.Malformed } {
+    needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, core.Error, std.Malformed } {
     let _ = save_indexers(paths_in(home)?, Indexers { entries, disabled }, quiet())?
     std.sys.Fs.read_text("$home/config/config.yaml")?
 }

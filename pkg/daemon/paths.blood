@@ -20,8 +20,9 @@ pub fn Paths.from_process(env: Env) -> Paths needs { std.sys.Fs, host.Calls } fa
 }
 
 /// The person's download folder as the desktop names it: `XDG_DOWNLOAD_DIR` in `user-dirs.dirs` on Linux,
-/// and `Downloads` on macOS.
-fn os_downloads(env: Env) -> Option<str> needs { std.sys.Fs } {
+/// `Downloads` on macOS, and where the person moved it on Windows.
+fn os_downloads(env: Env) -> Option<str> needs { std.sys.Fs, host.Calls } {
+    if std.os.target() is .Windows { return host.downloads_folder() }
     let home = match env.home() { .Some(home) => home, .None => return .None }
     if std.os.macos() { return .Some(daemon.files.join(home, "Downloads")) }
     let set = env.get("XDG_CONFIG_HOME") ?? ""
@@ -111,10 +112,17 @@ fn Paths.under(root: str, downloads: str) -> Paths {
     }
 }
 
-/// A new path for a player's socket. `n` tells the sockets of one engine apart.
-pub fn Paths.player_socket(p: Paths, pid: u32, n: u64) -> str { daemon.files.join(p.runtime, "player-$pid-$n.sock") }
+/// A new path for a player's socket. `n` tells the sockets of one engine apart. On Windows it is a named pipe, which is what
+/// mpv opens there.
+pub fn Paths.player_socket(p: Paths, pid: u32, n: u64) -> str {
+    if std.os.target() is .Windows { "\\\\.\\pipe\\torrential-player-$pid-$n" } else { daemon.files.join(p.runtime, "player-$pid-$n.sock") }
+}
 
 pub fn Paths.lock(p: Paths) -> str { daemon.files.join(p.state, "engine.lock") }
+
+/// Where the engine that holds the lock at `lock` writes its process ID: in the lock file, or beside it on Windows, which
+/// lets no other process read a locked file.
+pub fn pid_file(lock: str) -> str { if std.os.target() is .Windows { std.path.with_extension_in(.Windows, lock, "pid") ?? lock } else { lock.clone() } }
 
 pub fn Paths.log(p: Paths) -> str { daemon.files.join(p.state, "engine.log") }
 

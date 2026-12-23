@@ -17,7 +17,7 @@ layer TuiEnding(env: daemon.Env): tui.Ending needs { std.sys.Env, std.sys.Fs, st
         let done: Result<(), core.Error> = try {
             match how {
                 .Ok(.Quit) => {}
-                .Ok(.Restart) => restart(env.installed()?)?,
+                .Ok(.Restart) => std.sys.Process.exit(restart(env.installed()?)?),
                 .Err(why) => fail core.Error.internal("the terminal UI stopped: $why"),
             }
         }
@@ -25,13 +25,22 @@ layer TuiEnding(env: daemon.Env): tui.Ending needs { std.sys.Env, std.sys.Fs, st
     }
 }
 
-/// Runs the torrential an update installed in place of this one.
-fn restart(exe: str) needs { std.sys.Env, std.sys.ProcSys } fails { core.Error } {
+/// Runs the torrential an update installed in place of this one. Windows cannot run another program in this process's place, so
+/// there the new torrential runs in this terminal until it ends, and this one ends as it does.
+fn restart(exe: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys } fails { core.Error } {
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command(exe)
+        for a in std.os.args() { cmd.args.push(a.clone()) }
+        let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+        let ended = try { std.sys.spawn_io(cmd, options)?.wait()? } catch { e => fail core.Error.internal("cannot start the new torrential at $exe: ${daemon.files.why(e)}") }
+        return match ended { .Code { code } => code, _ => 1 }
+    }
     let argv: Vec<str> = [exe.clone()]
     for a in std.os.args() { argv.push(a.clone()) }
     try { std.sys.exec_replace(exe, argv, std.sys.Env.snapshot())? } catch {
         std.os.Errno { code } => fail core.Error.internal("cannot start the new torrential at $exe: ${daemon.files.why(std.sys.io_of(code, exe))}"),
     }
+    0
 }
 
 /// Asks the engine on a connection of its own for each question, starting one when none runs.
@@ -147,7 +156,7 @@ layer EngineBackend(paths: daemon.Paths, downloads: str, env: daemon.Env, vars: 
 }
 
 fn connected(paths: daemon.Paths, env: daemon.Env) -> Conn
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+    needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
     let mismatch: Option<str> = .None
     ensure(paths, env, mut mismatch)?
 }

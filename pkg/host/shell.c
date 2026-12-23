@@ -1,4 +1,5 @@
-/* The Recycle Bin, through the shell's file operation, which is a set of COM interfaces. */
+/* What only the Windows shell does: the Recycle Bin, through its file operation, which is a set of COM interfaces, and
+   the folder the person keeps their downloads in. */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -171,4 +172,16 @@ uint32_t torrential_message(uint32_t code, wchar_t *out, uint32_t room) {
     while (len > 0 && (out[len - 1] == L'\r' || out[len - 1] == L'\n' || out[len - 1] == L' ')) len--;
     if (len < room) out[len] = 0;
     return len;
+}
+
+/* Writes in `out` where the person's download folder is. Answers 0 when Windows does not say. */
+int32_t torrential_downloads(wchar_t *out, uint32_t room) {
+    wchar_t *path = NULL;
+    int32_t found = 0;
+    if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_Downloads, 0, NULL, &path)) && (uint32_t)lstrlenW(path) < room) {
+        lstrcpyW(out, path);
+        found = 1;
+    }
+    CoTaskMemFree(path);
+    return found;
 }

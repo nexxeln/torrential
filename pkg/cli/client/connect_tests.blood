@@ -56,7 +56,7 @@ test "only a denied send counts as a sandbox" {
 }
 
 test "the engine starts from the binary this process started from" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { host.Calls, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("launch")?
         defer dir.close()?
         let installed = "${dir.path()}/torrential"

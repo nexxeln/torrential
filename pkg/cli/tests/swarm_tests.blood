@@ -46,7 +46,7 @@ fn Home.change(h: Home, line: str) -> str needs { std.sys.Process } { at(h.doc(l
 fn Home.stop(h: Home) needs { std.sys.Process } { let _ = h.doc("daemon stop") }
 
 /// Ends the engine as a crash would, and says whether it is gone.
-fn Home.crash(h: Home) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+fn Home.crash(h: Home) -> bool needs { host.Calls, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let pid = core.text.parse_u32(at(h.doc("daemon status"), "pid")) ?? 0
     if pid == 0 { return false }
     end_at_once(pid)
@@ -312,7 +312,7 @@ fn Home.logged_addresses(h: Home) -> Vec<str> needs { std.sys.Fs } {
 
 @timeout(secs: 400)
 test "a killed engine resumes by itself without downloading verified pieces again" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let f = big(5)
         let seeder = Seeder.new(f, SLOW)?
@@ -345,7 +345,7 @@ test "a killed engine resumes by itself without downloading verified pieces agai
 /// pieces still being written, so only "some, at most that" holds.
 @timeout(secs: 200)
 test "a killed engine trusts its last periodic save instead of hashing the files" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let f = big(8)
         let seeder = Seeder.new(f, SLOW)?

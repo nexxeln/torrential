@@ -19,7 +19,8 @@ pub fn Titles.follow(t: Titles, video: core.VideoRef, release: Option<core.Relea
     t.put_off(.Follow(Followed { video: video.clone(), release, socket: socket.clone() }))
 }
 
-fn Titles.follow_player(t: Titles, f: Followed, screen: Screen) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+fn Titles.follow_player(t: Titles, f: Followed, screen: Screen) needs { host.Calls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    if std.os.target() is .Windows { t.follow_pipe(f, screen); return }
     match move opened(f.socket) {
         .Some(fd) => {
             t.start(screen, f.video)
@@ -43,6 +44,61 @@ fn opened(path: str) -> Option<std.os.Fd> needs { std.sys.Clock, std.os.Libc, st
         let slept: Option<()> = try std.tasks.sleep(std.time.nanos(LOOK_FOR_SOCKET))
         if slept.is_none() { return .None }
     }
+}
+
+/// Follows a player on Windows, where mpv opens a named pipe in place of a socket.
+fn Titles.follow_pipe(t: Titles, f: Followed, screen: Screen) needs { host.Calls, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + OPEN_WITHIN
+    let pipe: host.Pipe = loop {
+        let found: Option<host.Pipe> = try host.Pipe.open(f.socket)
+        match move found { .Some(pipe) => break move pipe, .None => {} }
+        if std.sys.Clock.now() >= deadline {
+            daemon.log.say("the player of ${f.video.text()} opened no socket at ${f.socket}, so its place is not kept")
+            return
+        }
+        let slept: Option<()> = try std.tasks.sleep(std.time.nanos(LOOK_FOR_SOCKET))
+        if slept.is_none() { return }
+    }
+    t.start(screen, f.video)
+    let followed: Result<(), std.sys.IoError> = try t.follow_open_pipe(f, screen, pipe)
+    if followed is .Err(e) { daemon.log.say("lost the player of ${f.video.text()}: ${daemon.files.why(e)}") }
+    pipe.close()
+    t.stop(screen, f.video)
+}
+
+fn Titles.follow_open_pipe(t: Titles, f: Followed, screen: Screen, pipe: host.Pipe) needs { host.Calls, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let place = Place {}
+    let saved = place
+    for i in 0..OBSERVED.len {
+        let ask: [u8] = "{\"command\":[\"observe_property\",${i + 1},\"${OBSERVED[i]}\"]}\n"
+        pipe.send(ask)?
+    }
+    let rx = std.bytes.Bytes.new()
+    let due = std.sys.Clock.now() + SAVE_EVERY
+    let quit: Result<(), std.sys.IoError> = loop {
+        let now = std.sys.Clock.now()
+        if now >= due {
+            if place != saved { t.save_place(f, screen, place); saved = place }
+            due = now + SAVE_EVERY
+        }
+        let got: Result<Vec<u8>, std.sys.IoError> = try pipe.receive()
+        match got {
+            .Ok(bytes) => {
+                rx.push_bytes(bytes)
+                if bytes.is_empty() {
+                    let slept: Option<()> = try std.tasks.sleep(std.time.nanos(LOOK_FOR_SOCKET))
+                    // The engine stops, and what the player says after it is not kept.
+                    if slept.is_none() { return }
+                }
+            }
+            .Err(e) => break if e.kind is .BrokenPipe { .Ok(()) } else { .Err(e) },
+        }
+        while next_line(mut rx) is .Some(line) { if place.heard(line) { t.start(screen, f.video) } }
+    }
+    // A player that quits need not end its last line.
+    let _ = place.heard(std.text.from_utf8_lossy(rx.view_of()))
+    if place != saved { t.save_place(f, screen, place) }
+    quit?
 }
 
 /// What the player last said.

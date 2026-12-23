@@ -76,7 +76,7 @@ fn Site.during<T>(s: Site, body: () -> T) -> T needs { std.sys.Net, std.sys.Cloc
 }
 
 /// An engine stand-in that `home`'s torrential finds by its token file.
-fn Site.engine(home: Home, acts: Acts) -> Site needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+fn Site.engine(home: Home, acts: Acts) -> Site needs { host.Calls, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(home.state())?
     let site = Site.open(acts)?
     let wrote: Result<(), std.sys.IoError> = try daemon.wire.Access { port: site.port, token: std.text.repeat("5a", 32) }.write(home.token_file())

@@ -36,6 +36,7 @@ pub struct Unanswered { pub why: str }
 /// How many parts the path of a program has.
 fn parts(path: str) -> u64 {
     let n: u64 = if path.starts_with("/") || path == "." || path.starts_with("./") { 1 } else { 0 }
+    let path = if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() }
     for p in core.text.split(path, "/") { if !p.is_empty() && p != "." { n += 1 } }
     n
 }

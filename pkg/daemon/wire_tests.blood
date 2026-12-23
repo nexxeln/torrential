@@ -37,7 +37,7 @@ test "a file's address ends in its name" {
 }
 
 test "only this user can read the token, and one that is damaged says so" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { host.Calls, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("access")?
         defer dir.close()?
         let path = "${dir.path()}/engine-token"

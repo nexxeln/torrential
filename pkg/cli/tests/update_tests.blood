@@ -351,7 +351,7 @@ test "a release that says its version but cannot run an engine is never installe
 /// The release writes its process ID, and hangs instead of exiting once its engine stops.
 @timeout(secs: 120)
 test "a release that hangs once its trial engine stops holds up neither the engine nor a stop" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() || target() == "" { return }
         let server = Site.web()?
         defer (move server).close()

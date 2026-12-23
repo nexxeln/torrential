@@ -143,7 +143,7 @@ fn tracks_and_stream(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served 
 }
 
 /// Whether the process `pid` is gone within ten seconds.
-fn ends_soon(pid: u32) -> bool needs { std.sys.Process, std.sys.Clock } {
+fn ends_soon(pid: u32) -> bool needs { host.Calls, std.sys.Process, std.sys.Clock } {
     let until = soon()
     while daemon.process.alive(pid) { if std.sys.Clock.now() > until { return false }; nap(20) }
     true

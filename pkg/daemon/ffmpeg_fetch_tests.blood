@@ -147,14 +147,14 @@ test "the programs come out of a zip build, as Windows builds are" {
         defer dir.close()?
         let (archive, into) = ("${dir.path()}/archive", "${dir.path()}/into")
         let packed = zip.Archive.new()
-        for name in ["ffmpeg", "ffprobe", "ffplay"] { packed.put("ffmpeg-n8.1/bin/${program_file(name)}", name, .Deflated)? }
+        for name in ["ffmpeg", "ffprobe", "ffplay"] { packed.put("ffmpeg-n8.1/bin/${daemon.files.program(name)}", name, .Deflated)? }
         packed.put("LICENSE.txt", "GPL", .Deflated)?
         std.sys.Fs.write(archive, packed.to_bytes())?
         std.sys.Fs.create_dir_mode(into, 0o700)?
         let said: Result<(), Unusable> = try { unpack(archive, .Zip, "ffmpeg-n8.1/bin", into)? }
         assert said is .Ok(_)
-        assert in_folder(into)? == [program_file("ffmpeg"), program_file("ffprobe")]
-        assert std.sys.Fs.read_text("$into/${program_file("ffprobe")}")? == "ffprobe"
+        assert in_folder(into)? == [daemon.files.program("ffmpeg"), daemon.files.program("ffprobe")]
+        assert std.sys.Fs.read_text("$into/${daemon.files.program("ffprobe")}")? == "ffprobe"
     }
 }
 

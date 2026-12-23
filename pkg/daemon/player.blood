@@ -80,13 +80,10 @@ pub fn Player.launch(p: Player, launch: Launch) needs { std.sys.Process } fails 
 priv fn spawn(program: str, move args: Vec<str>, own_group: bool) needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.args = args
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group, reset_sigpipe: true }
-    let child = std.sys.spawn_io(cmd, options)?
-    match move std.sys.IoChild.detach(move child) {
-        .Ok(_) => {}
-        // Only Windows can fail to let go.
-        .Err(std.sys.IoDetachError { child: held, error }) => { std.sys.IoChild.abort(move held); fail error }
-    }
+    // On Windows Blood ends a group with the program that started it. There the player has a console of its own instead, which
+    // the terminal's Ctrl-C does not reach either.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: own_group && !(std.os.target() is .Windows), reset_sigpipe: true }
+    let _ = daemon.process.let_go(std.sys.spawn_io(cmd, options)?)?
 }
 
 /// The configured player, or the first one installed: IINA, mpv, then VLC on macOS, and mpv, VLC, then the
@@ -107,7 +104,8 @@ pub fn find(choice: Option<Choice>, env: daemon.Env) -> Option<Player> needs { s
     }
     if mpv(env) is .Some(p) { return .Some(p) }
     if vlc(env) is .Some(p) { return .Some(p) }
-    player(.Opener, on_path("xdg-open", env))
+    // Windows has no program that hands a stream to the default player.
+    if std.os.target() is .Windows { .None } else { player(.Opener, on_path("xdg-open", env)) }
 }
 
 priv fn player(kind: Kind, program: Option<str>) -> Option<Player> {
@@ -153,7 +151,7 @@ priv fn installed(env: daemon.Env, program: str) -> Option<str> needs { std.sys.
 
 /// Opens `url`, or a folder, in the default app. A test names a program in `OPENER` to run in its place.
 pub fn open_url(url: str, env: daemon.Env) needs { std.sys.Process } fails { core.Error } {
-    let program = env.hook(daemon.hooks.OPENER) ?? (if std.os.macos() { "/usr/bin/open" } else { "xdg-open" })
+    let program = env.hook(daemon.hooks.OPENER) ?? (match std.os.target() { .MacOs => "/usr/bin/open", .Windows => "explorer.exe", _ => "xdg-open" })
     try { spawn(program, [url.clone()], false)? } catch {
         std.sys.IoError { kind, path } => fail core.Error.new(.NotFound, "cannot open a browser with $program: ${daemon.files.why(std.sys.IoError { kind, path })}")
             .hinted("open $url in your browser"),
@@ -177,14 +175,15 @@ pub fn missing(choice: Option<Choice>, url: str, config: str) -> core.Error {
 
 priv fn on_path(name: str, env: daemon.Env) -> Option<str> needs { std.sys.Fs } {
     let path = match env.get("PATH") { .Some(path) => path, .None => return .None }
-    for dir in core.text.split(path, ":") {
-        let program = daemon.files.join(dir, name)
+    for dir in daemon.files.folders_of(path) {
+        let program = daemon.files.join(dir, daemon.files.program(name))
         if runnable(program) { return .Some(program) }
     }
     .None
 }
 
 priv fn runnable(path: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return daemon.files.is_file(path) }
     try {
         let found = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
         found.kind == std.sys.FileKind.File && found.mode & 0o111 != 0

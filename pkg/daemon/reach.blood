@@ -105,7 +105,10 @@ pub fn Reach.close(move r: Reach) {
 }
 
 /// Whether `dir` is `folder` or in it.
-fn is_within(dir: str, folder: str) -> bool { dir == folder || dir.starts_with(if folder.ends_with("/") { folder.clone() } else { "$folder/" }) }
+fn is_within(dir: str, folder: str) -> bool {
+    if std.os.target() is .Windows { return dir == folder || std.path.is_under_in(.Windows, dir, folder) }
+    dir == folder || dir.starts_with(if folder.ends_with("/") { folder.clone() } else { "$folder/" })
+}
 
 /// The folder `dir` answers with, the nearest one looked in at or above it, and whether it answers now.
 fn Reach.holding(r: Reach, dir: str) -> Option<(str, bool)> {

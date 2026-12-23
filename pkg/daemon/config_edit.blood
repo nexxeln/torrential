@@ -65,7 +65,7 @@ pub fn indexers(paths: daemon.Paths) -> Indexers needs { std.sys.Fs } fails { co
 
 /// Writes the preferences into config.yaml, and answers the file and whether it changed.
 pub fn save_preferences(paths: daemon.Paths, wanted: core.Preferences, writes: daemon.files.Writes) -> (str, bool)
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+    needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
     let (path, text) = current(paths)?
     let edited = if wanted.is_empty() { without_block(text, "preferences") } else { with_block(text, "preferences", block(wanted)) }
     let held: Option<core.Preferences> = try read_preferences(edited)
@@ -73,7 +73,7 @@ pub fn save_preferences(paths: daemon.Paths, wanted: core.Preferences, writes: d
 }
 
 pub fn save_updates(paths: daemon.Paths, wanted: Policy, writes: daemon.files.Writes) -> (str, bool)
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+    needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
     let (path, text) = current(paths)?
     let edited = with_block(text, "updates", "updates: ${wanted.word()}\n")
     let held: Option<Policy> = try read_updates(edited)
@@ -82,7 +82,7 @@ pub fn save_updates(paths: daemon.Paths, wanted: Policy, writes: daemon.files.Wr
 
 /// Writes `server: true` into config.yaml, or takes the line out.
 pub fn save_server(paths: daemon.Paths, on: bool, writes: daemon.files.Writes) -> (str, bool)
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+    needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
     let (path, text) = current(paths)?
     let edited = if on { with_block(text, "server", "server: true\n") } else { without_block(text, "server") }
     let held: Option<bool> = try read_server(edited)
@@ -92,7 +92,7 @@ pub fn save_server(paths: daemon.Paths, on: bool, writes: daemon.files.Writes) -
 /// Writes `wanted` into config.yaml. It keeps every line outside `sources`, and in the list each entry that
 /// stays as it was, with its comments. The file becomes readable by this user alone while it holds a key.
 pub fn save_indexers(paths: daemon.Paths, wanted: Indexers, writes: daemon.files.Writes) -> (str, bool)
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+    needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
     let (path, text) = current(paths)?
     let edited = edit_torznab(text, wanted.entries)
     if !holds(edited, wanted) {
@@ -124,7 +124,7 @@ fn holds_key(text: str) -> bool {
 }
 
 fn save(path: str, text: str, edited: Option<str>, writes: daemon.files.Writes, part: str) -> (str, bool)
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+    needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
     let edited = match edited {
         .Some(edited) => edited.clone(),
         .None => fail invalid(path, daemon.yaml.Problem { line: .None, message: "setup cannot rewrite the $part in this file" }),

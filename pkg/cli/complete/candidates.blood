@@ -170,10 +170,11 @@ fn values(a: cli.args.Arg, text: str, cwd: str, home: Option<str>, downloads: ()
 
 /// The files and folders whose path `text` starts.
 fn paths(text: str, cwd: str, home: Option<str>) -> Vec<Candidate> needs { std.sys.Fs } {
-    let named = !text.is_empty() && !text.ends_with("/") && daemon.files.name(text).is_some()
+    let sep = daemon.files.separator()
+    let named = !text.is_empty() && !text.ends_with("/") && !text.ends_with(sep) && daemon.files.name(text).is_some()
     let folder: str = if named { daemon.files.parent(text) ?? "" } else { text.clone() }
     let start: str = if named { daemon.files.name(text) ?? "" } else { "" }
-    let root: str = if folder.starts_with("/") { folder.clone() }
+    let root: str = if daemon.files.is_absolute(folder) { folder.clone() }
         else if folder == "~" || folder.starts_with("~/") {
             match home { .Some(h) => daemon.files.join(h, core.text.after(folder, "~/") ?? ""), .None => return [] }
         }
@@ -186,7 +187,7 @@ fn paths(text: str, cwd: str, home: Option<str>) -> Vec<Candidate> needs { std.s
         let stat: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(daemon.files.join(root, e.name)))
         let is_folder = match stat { .Some(s) => s.kind is .Dir, .None => false }
         let path = if folder.is_empty() { e.name.clone() } else { daemon.files.join(folder, e.name) }
-        out.push(Candidate { value: if is_folder { "$path/" } else { path }, hidden: e.name.starts_with(".") })
+        out.push(Candidate { value: if is_folder { "$path$sep" } else { path }, hidden: e.name.starts_with(".") })
     }
     out.sort_by { a, b => a.value.cmp(b.value) }
     out

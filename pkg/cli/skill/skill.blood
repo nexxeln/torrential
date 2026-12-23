@@ -69,7 +69,8 @@ pub fn Layout.new(scope: Scope, env: daemon.Env, cwd: str) -> Layout fails { cor
 }
 
 pub fn Layout.under(root: str) -> Layout {
-    Layout { copy: daemon.files.join(root, ".agents/skills/torrential"), link: daemon.files.join(root, ".claude/skills/torrential") }
+    let skill = [daemon.files.join(daemon.files.join(daemon.files.join(root, agent), "skills"), "torrential") for agent in [".agents", ".claude"]]
+    Layout { copy: skill[0].clone(), link: skill[1].clone() }
 }
 
 /// The path with its links followed, or None when nothing is there.
@@ -227,14 +228,27 @@ fn write_link(link: str, writes: daemon.files.Writes) needs { std.sys.Fs, std.sy
     let partial = daemon.files.temporary(link)
     let _ = try std.sys.Fs.remove(partial)
     try {
-        std.sys.Fs.symlink(LINK, partial)?
+        if std.os.target() is .Windows { make_junction(partial, link, writes)? } else { std.sys.Fs.symlink(LINK, partial)? }
+        // Windows moves nothing onto a link to a folder.
+        if std.os.target() is .Windows { let _ = try std.sys.Fs.remove(link) }
         std.sys.Fs.rename(partial, link)?
     } catch {
         std.sys.IoError { kind, path } => {
             let _ = try std.sys.Fs.remove(partial)
             fail writes.error(link, std.sys.IoError { kind, path })
         }
+        _ => ?,
     }
+}
+
+/// Windows makes a symbolic link only for an administrator or in Developer Mode, so there `at` is a junction, which anyone can
+/// make, to the full path of the shared copy, which is `LINK` from where `at` is.
+fn make_junction(at: str, link: str, writes: daemon.files.Writes) needs { std.sys.Fs, std.sys.Process } fails { core.Error, std.sys.IoError } {
+    // mklink takes only \ between a path's parts.
+    let full = std.path.normalize_in(.Windows, daemon.files.join(cli.client.here(), at))
+    let target = std.path.normalize_in(.Windows, daemon.files.join(daemon.files.parent(full) ?? "", LINK))
+    let made = daemon.process.run("cmd.exe", ["/d", "/c", "mklink", "/J", full, target], .None)?
+    if !made.succeeded() { fail writes.failed(link, false, "mklink /J failed for $at") }
 }
 
 /// Puts the link where a folder with only a skill in it stands, or a file or another link.

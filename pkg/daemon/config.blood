@@ -302,6 +302,9 @@ fn parse(text: str, env: daemon.Env) -> Config fails { daemon.yaml.Problem } {
         out.exposure.public_address = .Some(daemon.PublicAddress.parse(a.text) ?? fail at(a.line, "public_address ${core.text.quoted(a.text)} is not an address such as https://tv.example.com or http://box.tailnet.ts.net:47919"))
     }
     if file.torrent_interface is .Some(name) {
+        // The engine library names Windows adapters by GUID and binds to their addresses rather than to them, so torrent
+        // traffic could still leave by another adapter.
+        if std.os.target() is .Windows { fail at(name.line, "torrent_interface works on Linux and macOS, not on Windows") }
         if !is_interface_name(name.text) { fail at(name.line, "torrent_interface ${core.text.quoted(name.text)} is not a network interface name; use one like wg0") }
         out.torrent_interface = .Some(name.text.clone())
     }

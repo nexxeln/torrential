@@ -1,7 +1,7 @@
 namespace daemon.process
 
 test "a process is alive until it is asked to stop and gone" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { host.Calls, std.sys.SystemProcess, std.sys.Clock.Live } {
         assert alive(std.sys.Process.pid())
         let cmd = std.sys.command("/bin/sleep")
         cmd.args = ["30"]

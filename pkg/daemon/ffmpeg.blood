@@ -15,8 +15,8 @@ pub enum Readiness { Ready, Fetch, Missing }
 /// Looks in each folder of `env`'s `PATH`, then in the folders ffmpeg is usually installed to, which a `PATH` from
 /// before the install lacks. Each look reads the folders again, so an ffmpeg installed while the engine runs is found.
 pub fn Tools.find(env: daemon.Env) -> Tools needs { std.sys.Fs } {
-    let dirs: Vec<str> = match env.get("PATH") { .Some(path) => core.text.split(path, ":"), .None => [] }
-    for dir in usual_dirs() { dirs.push(dir.clone()) }
+    let dirs: Vec<str> = match env.get("PATH") { .Some(path) => daemon.files.folders_of(path), .None => [] }
+    for dir in usual_dirs(env) { dirs.push(dir.clone()) }
     find_in(dirs)
 }
 
@@ -24,7 +24,7 @@ fn find_in(dirs: Vec<str>) -> Tools needs { std.sys.Fs } { Tools { ffmpeg: first
 
 fn first(dirs: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs } {
     for dir in dirs {
-        let path = daemon.files.join(dir, name)
+        let path = daemon.files.join(dir, daemon.files.program(name))
         if daemon.files.is_absolute(path) && daemon.files.is_file(path) { return .Some(path) }
     }
     .None
@@ -32,8 +32,36 @@ fn first(dirs: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs } {
 
 pub fn Tools.both(t: Tools) -> Option<Programs> { .Some(Programs { ffmpeg: t.ffmpeg.clone()?, ffprobe: t.ffprobe.clone()? }) }
 
-/// Where ffmpeg lives when the engine's own `PATH` is the bare one launchd and systemd give a service.
-fn usual_dirs() -> Vec<str> { ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] }
+/// Where ffmpeg lives when the engine's own `PATH` is the bare one launchd and systemd give a service. On Windows it is where
+/// winget, Scoop and Chocolatey put it: each adds its folder to the person's `PATH`, which an engine started before the install
+/// does not see.
+fn usual_dirs(env: daemon.Env) -> Vec<str> needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] }
+    let dirs: Vec<str> = []
+    let kept = [("LOCALAPPDATA", "Microsoft\\WinGet\\Links"), ("ProgramFiles", "WinGet\\Links"), ("USERPROFILE", "scoop\\shims"), ("ProgramData", "chocolatey\\bin")]
+    for k in kept { if env.get(k.0) is .Some(root) { dirs.push(daemon.files.join(root, k.1)) } }
+    if env.get("LOCALAPPDATA") is .Some(local) { for bin in gyan_bins(daemon.files.join(local, "Microsoft\\WinGet\\Packages")) { dirs.push(bin.clone()) } }
+    dirs
+}
+
+/// The `bin` folders of the Gyan ffmpeg builds winget unpacked into `packages`, as
+/// `Gyan.FFmpeg_<source>\ffmpeg-<version>-full_build\bin`. winget links them into its `Links` folder only when Windows lets it
+/// make links.
+fn gyan_bins(packages: str) -> Vec<str> needs { std.sys.Fs } {
+    let bins: Vec<str> = []
+    for package in listed(packages) {
+        if !package.starts_with("Gyan.FFmpeg") { continue }
+        let folder = daemon.files.join(packages, package)
+        for build in listed(folder) { bins.push(daemon.files.join(daemon.files.join(folder, build), "bin")) }
+    }
+    bins.sort()
+    bins
+}
+
+fn listed(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    [e.name.clone() for e in entries ?? []]
+}
 
 /// How a person installs ffmpeg here, as the end of a sentence.
 pub fn install() -> str {

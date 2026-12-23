@@ -505,7 +505,10 @@ const LEAVES: str = "its path leaves the download's folder"
 fn open_parent(folder: host.Folder, inside: str) -> Option<host.Folder> needs { host.Held } fails { Refused } {
     let parts: Vec<str> = []
     let first = true
+    let inside = if std.os.target() is .Windows { inside.replace("\\", "/") } else { inside.clone() }
     for part in core.text.split(inside, "/") {
+        // A disk or a stream of a file, which Windows names with a colon.
+        if std.os.target() is .Windows && part.contains(":") { fail Refused { why: LEAVES } }
         if part == ".." || first && (part == "." || part == "") { fail Refused { why: LEAVES } }
         first = false
         if part != "" && part != "." { parts.push(part.clone()) }

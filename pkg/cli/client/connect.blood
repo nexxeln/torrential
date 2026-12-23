@@ -205,7 +205,7 @@ pub fn found(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { std.s
 
 /// The engine a command uses: the one on another machine that `torrential connect` chose, or this machine's, which this
 /// starts, or restarts to run this release, as needed. `mismatch` learns why it may not run this torrential.
-pub fn ensure(paths: daemon.Paths, env: daemon.Env, mut mismatch: Option<str>) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+pub fn ensure(paths: daemon.Paths, env: daemon.Env, mut mismatch: Option<str>) -> Conn needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
     if Remotes.using(paths)? is .Some(chosen) { return remote(chosen, env)? }
     let service = daemon.service.starts_another(env, paths)
     let conn = this_or_any(paths, env, service.is_some())?
@@ -215,7 +215,7 @@ pub fn ensure(paths: daemon.Paths, env: daemon.Env, mut mismatch: Option<str>) -
 
 /// This torrential's engine, or the engine that runs when this one cannot take over. An engine newer by its patch
 /// stays, and so does one the login service would only start again from another binary.
-fn this_or_any(paths: daemon.Paths, env: daemon.Env, service_elsewhere: bool) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+fn this_or_any(paths: daemon.Paths, env: daemon.Env, service_elsewhere: bool) -> Conn needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
     let conn = match existing(paths, env)? { .Some(conn) => conn, .None => return start_engine(paths, env)? }
     let stays = conn.engine_version == env.version() || daemon.update.newer(conn.engine_version, env.version()) || service_elsewhere
     let speaks = conn.wire == core.WIRE_VERSION
@@ -261,7 +261,7 @@ pub fn mismatch_notice(mismatch: str, audience: daemon.update.Audience) -> str {
 /// This torrential's engine, in place of an older one that just exited. When the login service started the older engine,
 /// it starts this release once that engine exits, so this waits for that engine instead of starting one, which would
 /// leave the service's engine without the state folder.
-fn replace_engine(paths: daemon.Paths, env: daemon.Env) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+fn replace_engine(paths: daemon.Paths, env: daemon.Env) -> Conn needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
     if daemon.service.switching(paths, daemon.log.now()) {
         if poll(BACK_WITHIN, { => existing(paths, env)? })? is .Some(conn) { return conn }
     }
@@ -277,7 +277,7 @@ pub enum Stop {
 }
 
 /// Asks the engine to stop and waits until it exits, or fails with why the engine stays.
-pub fn stop(conn: Conn, why: Stop) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
+pub fn stop(conn: Conn, why: Stop) -> u32 needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
     let request = core.Request.Shutdown { asked: why == .Asked }
     let within = request.within_ms() * MS
     let read: Result<Option<core.Response>, core.Error> = try {
@@ -291,7 +291,7 @@ pub fn stop(conn: Conn, why: Stop) -> u32 needs { std.sys.Net, std.sys.Poll, std
 }
 
 /// Waits up to `within` for the engine `pid` to exit.
-fn exits(pid: u32, within: u64) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
+fn exits(pid: u32, within: u64) -> u32 needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
     let gone: Option<bool> = poll(within, { => if daemon.process.alive(pid) { .None } else { .Some(true) } })
     match gone {
         .Some(_) => pid,
@@ -303,7 +303,7 @@ fn exits(pid: u32, within: u64) -> u32 needs { std.sys.Net, std.sys.Poll, std.sy
 /// for the login service to start an update says so in its state folder, so this waits across the gap until the new
 /// engine starts and stops that one too. An engine that holds the state folder but does not answer, such as one from a
 /// torrential before 0.6, gets a SIGTERM, which it takes as a stop.
-pub fn stop_asked(paths: daemon.Paths, env: daemon.Env) -> Option<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
+pub fn stop_asked(paths: daemon.Paths, env: daemon.Env) -> Option<u32> needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
     let deadline = std.sys.Clock.now() + BACK_WITHIN
     let stopped: Option<u32> = .None
     loop {

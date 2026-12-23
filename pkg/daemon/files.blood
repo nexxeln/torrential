@@ -3,6 +3,7 @@ namespace daemon.files
 
 /// What the system said, as every message of torrential ends: `No such file or directory (os error 2)`.
 pub fn why(e: std.sys.IoError) -> str {
+    if std.os.target() is .Windows { return windows_why(e) }
     let code: i32 = match e.kind {
         .NotFound => std.os.ENOENT,
         .Denied => std.os.EACCES,
@@ -20,8 +21,53 @@ pub fn why(e: std.sys.IoError) -> str {
     "${(std.os.Errno { code }).message()} (os error $code)"
 }
 
+/// The same as Windows says it, with its own code: `The system cannot find the file specified. (os error 2)`. Blood keeps the
+/// kind of a failure and not Windows' code, so each kind has the code that is met the most.
+fn windows_why(e: std.sys.IoError) -> str {
+    let (code, message): (i32, str) = match e.kind {
+        .NotFound => (2, "The system cannot find the file specified."),
+        .Denied => (5, "Access is denied."),
+        .Exists => (183, "Cannot create a file when that file already exists."),
+        .NotDir => (267, "The directory name is invalid."),
+        .IsDir => (5, "Access is denied."),
+        .Invalid => (87, "The parameter is incorrect."),
+        .NotEmpty => (145, "The directory is not empty."),
+        .TimedOut => (10060, "A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond."),
+        .BrokenPipe => (109, "The pipe has been ended."),
+        .WouldBlock => (10035, "A non-blocking socket operation could not be completed immediately."),
+        .UnexpectedEof => return "failed to fill whole buffer",
+        .Other { code } => if code == std.os.EBUSY { (32, "The process cannot access the file because it is being used by another process.") }
+            else if code == std.os.ENOSPC { (112, "There is not enough space on the disk.") }
+            else if code == std.os.EROFS { (19, "The media is write protected.") }
+            else if code == std.os.EXDEV { (17, "The system cannot move the file to a different disk drive.") }
+            else if code == std.os.EMFILE { (4, "The system cannot open the file.") }
+            else if code == std.os.ENAMETOOLONG { (206, "The filename or extension is too long.") }
+            else if code == std.os.ELOOP { (1921, "The name of the file cannot be resolved by the system.") }
+            else if code == std.os.ECONNREFUSED { (10061, "No connection could be made because the target machine actively refused it.") }
+            else if code == std.os.ECONNRESET { (10054, "An existing connection was forcibly closed by the remote host.") }
+            else if code == std.os.ECONNABORTED { (10053, "An established connection was aborted by the software in your host machine.") }
+            else if code == std.os.EADDRINUSE { (10048, "Only one usage of each socket address (protocol/network address/port) is normally permitted.") }
+            else if code == std.os.ENETUNREACH { (10051, "A socket operation was attempted to an unreachable network.") }
+            else if code == std.os.EHOSTUNREACH { (10065, "A socket operation was attempted to an unreachable host.") }
+            else { return "os error $code" },
+    }
+    "$message (os error $code)"
+}
+
+/// What stands between the parts of a path here.
+pub fn separator() -> str { if std.os.target() is .Windows { "\\" } else { "/" } }
+
+/// The file a program is in here: `ffmpeg`, or `ffmpeg.exe` on Windows.
+pub fn program(name: str) -> str { if std.os.target() is .Windows { "$name.exe" } else { name.clone() } }
+
+/// The folder for files that nothing keeps.
+pub fn temporary_folder(env: daemon.Env) -> str {
+    if std.os.target() is .Windows { env.get("TMP") ?? env.get("TEMP") ?? env.get("USERPROFILE") ?? "C:\\Windows\\Temp" } else { env.get("TMPDIR") ?? "/tmp" }
+}
+
 /// `name` in the folder `dir`. An absolute `name` stands by itself.
 pub fn join(dir: str, name: str) -> str {
+    if std.os.target() is .Windows { return std.path.join_in(.Windows, dir, name) }
     if name.starts_with("/") || dir.len() == 0 { return name.clone() }
     if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
 }
@@ -43,6 +89,7 @@ fn last_slash(path: str, end: u64) -> Option<u64> {
 
 /// The last part of `path`, or None when it has none, as `/` and a path that ends in `..`.
 pub fn name(path: str) -> Option<str> {
+    if std.os.target() is .Windows { return try std.path.file_name_in(.Windows, path) }
     let end = bare(path)
     let from = match last_slash(path, end) { .Some(i) => i + 1, .None => 0 }
     if from >= end { return .None }
@@ -52,6 +99,7 @@ pub fn name(path: str) -> Option<str> {
 
 /// The folder `path` is in. None for the root and for nothing, and empty for a bare name.
 pub fn parent(path: str) -> Option<str> {
+    if std.os.target() is .Windows { return try std.path.parent_in(.Windows, path) }
     let end = bare(path)
     if end == 0 || path[0..end] == "/" { return .None }
     match last_slash(path, end) {
@@ -61,7 +109,10 @@ pub fn parent(path: str) -> Option<str> {
     }
 }
 
-pub fn is_absolute(path: str) -> bool { path.starts_with("/") }
+pub fn is_absolute(path: str) -> bool { if std.os.target() is .Windows { std.path.is_fully_qualified_win(path) } else { path.starts_with("/") } }
+
+/// The folders that `path`, the value of the variable `PATH`, names.
+pub fn folders_of(path: str) -> Vec<str> { if std.os.target() is .Windows { std.path.split_paths_in(.Windows, path) } else { core.text.split(path, ":") } }
 
 /// The file at `path` as text, or None when it is not there or cannot be read.
 pub fn text(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -80,8 +131,12 @@ pub struct Writes { pub sandboxed: bool, pub rerun: str }
 pub fn Writes.new(env: daemon.Env, rerun: str) -> Writes { Writes { sandboxed: env.sandbox_harness().is_some(), rerun: rerun.clone() } }
 
 pub fn Writes.error(w: Writes, path: str, e: std.sys.IoError) -> core.Error {
-    let denied = match e.kind { .Denied => true, .Other { code } => code == std.os.EROFS, _ => false }
-    let message = "cannot write $path: ${why(e)}"
+    w.failed(path, match e.kind { .Denied => true, .Other { code } => code == std.os.EROFS, _ => false }, why(e))
+}
+
+/// The same for a write that failed for the reason `why`, which is that the system did not allow it when `denied`.
+pub fn Writes.failed(w: Writes, path: str, denied: bool, why: str) -> core.Error {
+    let message = "cannot write $path: $why"
     if denied && w.sandboxed {
         core.Error.new(.SandboxWriteBlocked, message).hinted("the sandbox blocks this write; ask the user to run it in a terminal: ${w.rerun}")
     } else {
@@ -96,8 +151,16 @@ pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process,
 }
 
 /// Writes `bytes` to `path` whole, so that only this user can read it.
-pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
-    replace(path, bytes, .Some(0o600))?
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process, std.os.Libc, host.Calls } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        // The file is its owner's alone before anything is in it.
+        let partial = temporary(path)
+        errdefer discard(partial)
+        fill(partial, [], .None)?
+        host.owner_only(partial)?
+        fill(partial, bytes, .None)?
+        std.sys.Fs.rename(partial, path)?
+    } else { replace(path, bytes, .Some(0o600))? }
 }
 
 fn replace(path: str, bytes: [u8], mode: Option<u32>) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
@@ -111,7 +174,7 @@ fn fill(path: str, bytes: [u8], mode: Option<u32>) needs { std.sys.Fs, std.os.Li
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode ?? 0o666)?
     defer std.sys.Fs.close_quiet(move file)
     // The umask may have narrowed the mode asked for.
-    if mode is .Some(m) { try { std.os.fchmod(file.borrow().raw_fd(), m)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) } }
+    if mode is .Some(m) && !(std.os.target() is .Windows) { try { std.os.fchmod(file.borrow().raw_fd(), m)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) } }
     std.sys.Fs.write_all(file, bytes)?
 }
 

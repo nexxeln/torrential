@@ -85,7 +85,7 @@ fn real_space(path: str) -> Space needs { host.FolderCalls, host.Calls, std.os.L
             let room = host.room(at)?
             return Space { device: id.device, total: room.total, free: room.free }
         }
-        at = match daemon.files.parent(at) { .Some(up) => if up == "" { "." } else { up }, .None => "/" }
+        at = match daemon.files.parent(at) { .Some(up) => if up == "" { "." } else { up }, .None => if std.os.target() is .Windows { fail std.sys.io(.NotFound, path) } else { "/" } }
     }
 }
 

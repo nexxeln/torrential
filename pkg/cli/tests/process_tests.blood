@@ -26,7 +26,7 @@ fn Home.ask_as(h: Home, version: str, wire: u32, request: core.Request) -> std.j
 }
 
 test "status starts an engine that outlives the call" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()
@@ -62,7 +62,7 @@ test "concurrent clients share one engine" {
 }
 
 test "a version mismatch restarts the engine" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()
@@ -155,7 +155,7 @@ test "a client uses an engine newer by its patch and says so" {
 }
 
 test "a stop that an older torrential sends for its own version leaves a newer engine running" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()
@@ -221,7 +221,7 @@ fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
 
 /// What `status` says to an engine that `acts` as told, and what it asked that engine.
 fn status_against(home: Home, acts: Acts) -> (Run, Vec<str>)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { host.Calls, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let site = Site.engine(home, acts)?
     let run = Run { code: 255, out: "", err: "" }
     scope {
@@ -236,7 +236,7 @@ fn status_against(home: Home, acts: Acts) -> (Run, Vec<str>)
 }
 
 test "a newer client that cannot talk to an engine playing a film says when it switches" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()
@@ -247,7 +247,7 @@ test "a newer client that cannot talk to an engine playing a film says when it s
 }
 
 test "a client whose engine gives way to a newer one says to restart this torrential" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()
@@ -277,7 +277,7 @@ test "a client whose engine gives way to a newer one says to restart this torren
 }
 
 test "a client that an engine playing a film turns away never uses a newer one it finds next" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let home = Home.new()?
         defer (move home).close()

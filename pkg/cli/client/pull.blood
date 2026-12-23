@@ -77,7 +77,8 @@ fn inside(dir: str, name: str, path: str) -> Option<str> {
     for part in plain_parts(path)? { parts.push(part.clone()) }
     let out = dir.clone()
     for part in parts {
-        if part.contains("\\") { return .None }
+        // Windows reads both as more than a name.
+        if part.contains("\\") || std.os.target() is .Windows && part.contains(":") { return .None }
         out = daemon.files.join(out, part)
     }
     .Some(out)

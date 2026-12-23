@@ -32,7 +32,7 @@ fn Indexers.check(x: Indexers, entry: daemon.config.IndexerEntry) -> core.Indexe
 }
 
 /// Writes `listed` to config.yaml, and searches it from now on. A config.yaml that fails to load as a whole keeps the old list.
-fn Indexers.apply(x: Indexers, listed: daemon.config.Indexers, rerun: str) needs { Changing } fails { core.Error } {
+fn Indexers.apply(x: Indexers, listed: daemon.config.Indexers, rerun: str) needs { host.Calls, Changing } fails { core.Error } {
     let before = daemon.config.Config.load(x.paths, x.env)?.search
     let torznab: Vec<search.TorznabConfig> = []
     for e in listed.entries {
@@ -59,7 +59,7 @@ struct Wanted { named: Option<str>, derived: str, url: std.url.Url }
 
 /// Asks `text` what it is, and writes each indexer it finds to config.yaml with `key`: one for a Torznab endpoint, and each
 /// indexer of a Prowlarr or Jackett server. An entry with the same URL takes the new key, and the name when one is given.
-pub fn Indexers.add(x: Indexers, text: str, name: Option<str>, key: Option<core.ApiKey>) -> core.IndexerList needs { Changing } fails { core.Error } {
+pub fn Indexers.add(x: Indexers, text: str, name: Option<str>, key: Option<core.ApiKey>) -> core.IndexerList needs { host.Calls, Changing } fails { core.Error } {
     let (url, key) = parse(text, key)?
     if name is .Some(n) { valid(n)? }
     let wanted: Vec<Wanted> = match search.indexers.find(url, key)? {
@@ -78,7 +78,7 @@ pub fn Indexers.add(x: Indexers, text: str, name: Option<str>, key: Option<core.
 }
 
 /// The names of the entries it wrote.
-fn Indexers.write(x: Indexers, wanted: Vec<Wanted>, key: Option<core.ApiKey>) -> Vec<str> needs { Changing } fails { core.Error } {
+fn Indexers.write(x: Indexers, wanted: Vec<Wanted>, key: Option<core.ApiKey>) -> Vec<str> needs { host.Calls, Changing } fails { core.Error } {
     let listed = daemon.config.indexers(x.paths)?
     let added: Vec<str> = []
     for w in wanted {
@@ -111,14 +111,14 @@ fn holding(listed: daemon.config.Indexers, url: std.url.Url) -> Option<u64> {
 }
 
 /// Takes the indexer named `name` out of config.yaml, and out of `sources.disabled`.
-pub fn Indexers.remove(x: Indexers, name: str) -> core.IndexerList needs { Changing } fails { core.Error } {
+pub fn Indexers.remove(x: Indexers, name: str) -> core.IndexerList needs { host.Calls, Changing } fails { core.Error } {
     let written: Result<(), core.Error> = x.writing.with { mut _x => try x.leave_out(name) }
     written?
     daemon.log.say("removed the indexer $name")
     x.list()?
 }
 
-fn Indexers.leave_out(x: Indexers, name: str) needs { Changing } fails { core.Error } {
+fn Indexers.leave_out(x: Indexers, name: str) needs { host.Calls, Changing } fails { core.Error } {
     let listed = daemon.config.indexers(x.paths)?
     let before = listed.entries.len()
     listed.entries.retain({ e => e.name != name })

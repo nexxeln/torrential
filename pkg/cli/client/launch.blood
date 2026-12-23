@@ -54,7 +54,7 @@ pub fn sandbox_error(blocked: Blocked, env: daemon.Env) -> core.Error {
 fn unavailable(why: str, paths: daemon.Paths) -> core.Error { core.Error.new(.DaemonUnavailable, why).hinted("see ${paths.log()}") }
 
 /// Starts the engine and waits until it answers.
-pub fn start_engine(paths: daemon.Paths, env: daemon.Env) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+pub fn start_engine(paths: daemon.Paths, env: daemon.Env) -> Conn needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
     if sandbox_signal(env, { => send_udp() }) is .Some(signal) { fail sandbox_error(.Network { signal }, env) }
     try { paths.make_state()? } catch { e => fail core.Error.new(.StateCorrupt, "cannot create ${paths.state}: ${daemon.files.why(e)}") }
     let _ = try std.sys.Fs.remove(paths.startup_error())
@@ -79,7 +79,7 @@ pub fn start_engine(paths: daemon.Paths, env: daemon.Env) -> Conn needs { std.sy
 }
 
 /// The engine once it answers. An engine that exited fails with why, which it leaves in its state folder.
-fn started_or_failed(paths: daemon.Paths, env: daemon.Env, pid: u32) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
+fn started_or_failed(paths: daemon.Paths, env: daemon.Env, pid: u32) -> Option<Conn> needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
     if existing(paths, env)? is .Some(conn) { return .Some(conn) }
     if daemon.process.alive(pid) { return .None }
     match (try paths.recorded_startup_error()) {
@@ -89,17 +89,22 @@ fn started_or_failed(paths: daemon.Paths, env: daemon.Env, pid: u32) -> Option<C
     }
 }
 
+/// Whether Blood starts a program in a session of its own. On Windows that would give it no console, and the engine hears that
+/// it should stop through one. There a program none of whose streams is this one's gets a console of its own with no window,
+/// so neither the terminal closing nor its Ctrl-C stops it.
+fn on_its_own() -> bool { !(std.os.target() is .Windows) }
+
 /// Runs `torrential daemon launch` of `exe` in a session of its own, and answers what it said and how it ended.
 fn launcher(exe: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(exe)
     cmd.args = ["daemon", "launch"]
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true, detached: on_its_own() }
     std.sys.spawn_io(cmd, options)?.close()?
 }
 
 /// `torrential daemon launch`: starts the engine in a session of its own, and prints its process ID.
 pub fn launch_stage(env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } {
-    close_inherited()
+    if !(std.os.target() is .Windows) { close_inherited() }
     match (try launched(env)) {
         .Ok(pid) => { cli.output.say("$pid\n"); 0 }
         .Err(e) => { cli.output.say("${e.message}\n"); daemon.exit.code(.DaemonUnavailable) }
@@ -114,13 +119,8 @@ fn launched(env: daemon.Env) -> u32 needs { std.sys.Host, std.os.Libc, host.Call
     let cmd = std.sys.command(env.binary()?)
     cmd.args = ["daemon", "run"]
     let into = std.sys.Stream.File { path: log, append: true }
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: into.clone(), stderr: into, own_group: false, reset_sigpipe: true, detached: true }
-    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => fail core.Error.internal(daemon.files.why(e)) }
-    match move child.detach() {
-        .Ok(pid) => pid,
-        // Only Windows can fail to let go.
-        .Err(std.sys.IoDetachError { child: held, error }) => { std.sys.IoChild.abort(move held); fail core.Error.internal(daemon.files.why(error)) }
-    }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: into.clone(), stderr: into, own_group: false, reset_sigpipe: true, detached: on_its_own() }
+    try { daemon.process.let_go(std.sys.spawn_io(cmd, options)?)? } catch { e => fail core.Error.internal(daemon.files.why(e)) }
 }
 
 /// Closes what this process holds open but its three streams, which an agent's pipes are among. The engine would keep
@@ -144,5 +144,5 @@ pub fn holder(path: str) -> Option<u32> needs { std.sys.Fs } {
         try { std.sys.Fs.lock(fd, .SharedNonBlocking)?; false } catch { e => e.kind is .WouldBlock }
     }
     if held != Option.Some(true) { return .None }
-    core.text.parse_u32(core.text.trim(daemon.files.text(path) ?? return .None))
+    core.text.parse_u32(core.text.trim(daemon.files.text(daemon.pid_file(path)) ?? return .None))
 }

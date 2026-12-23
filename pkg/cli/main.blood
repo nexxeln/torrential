@@ -100,7 +100,11 @@ fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.L
         }
         "engine launch" => return cli.client.launch_stage(env),
         "engine interrupt" => {
-            if core.text.parse_u32(m.text("pid") ?? "") is .Some(pid) { daemon.process.interrupt(pid) }
+            if core.text.parse_u32(m.text("pid") ?? "") is .Some(pid) {
+                // On Windows this process goes to the engine's console, so it is the only work it does.
+                if std.os.target() is .Windows { return if host.send_interrupt(pid) { daemon.exit.SUCCESS } else { daemon.exit.code(.DaemonUnavailable) } }
+                daemon.process.interrupt(pid)
+            }
             return daemon.exit.SUCCESS
         }
         "completions" => return completions(m, mode),

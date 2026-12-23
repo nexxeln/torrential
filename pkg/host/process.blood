@@ -1,0 +1,73 @@
+/// Other processes on Windows, which signals do not reach, and the pipes players open there.
+namespace host
+
+/// Whether the process `pid` is running. Only Windows needs this.
+pub fn process_runs(pid: u32) -> bool needs { Calls } {
+    if std.os.target() is .Windows {
+        // 0x100000 is the right to wait for it.
+        let process = Calls.OpenProcess(0x10_0000, 0, pid)
+        if process == 0 { return false }
+        // A process still running has not signalled its handle yet, so the wait ends by its time, 258.
+        let running = Calls.WaitForSingleObject(process, 0) == 258
+        let _ = Calls.CloseHandle(process)
+        return running
+    }
+    false
+}
+
+/// Sends Ctrl-C to every process on the console of `pid`, from this process, which ignores it, and answers whether it could.
+/// It leaves this process on that console, so only `torrential daemon interrupt` calls it.
+pub fn send_interrupt(pid: u32) -> bool needs { Calls } {
+    if std.os.target() is .Windows {
+        let _ = Calls.FreeConsole()
+        return Calls.AttachConsole(pid) != 0 && Calls.SetConsoleCtrlHandler(0, 1) != 0 && Calls.GenerateConsoleCtrlEvent(0, 0) != 0
+    }
+    false
+}
+
+/// The person's download folder as Windows keeps it, which they can move.
+pub fn downloads_folder() -> Option<str> needs { Calls } {
+    let out: Vec<u16> = Vec.filled(1024, 0)
+    if std.os.target() is .Windows { if Calls.torrential_downloads(mut out, 1024) == 0 { return .None } }
+    let path: Option<str> = try text_of(out)
+    if path == Option.Some("") { .None } else { path }
+}
+
+/// This end of a named pipe another program opened, which is what mpv opens on Windows where it opens a socket elsewhere.
+pub linear struct Pipe { priv handle: u64 }
+
+pub fn Pipe.open(path: str) -> Pipe needs { Calls } fails { std.sys.IoError } {
+    let name = wide(path)?
+    if std.os.target() is .Windows {
+        // To read and to write, alone, a pipe that is there.
+        let handle = Calls.CreateFileW(name, 0xC000_0000, 0, 0, 3, 0, 0)
+        if handle == INVALID_HANDLE { fail failure(Calls.GetLastError(), path) }
+        return Pipe { handle }
+    }
+    fail std.sys.io(.Invalid, path)
+}
+
+pub fn Pipe.close(move p: Pipe) needs { Calls } {
+    let Pipe { handle } = move p
+    if std.os.target() is .Windows { let _ = Calls.CloseHandle(handle) }
+}
+
+pub fn Pipe.send(p: Pipe, bytes: [u8]) needs { Calls } fails { std.sys.IoError } {
+    let wrote: [u32; 1] = [0]
+    if std.os.target() is .Windows {
+        if Calls.WriteFile(p.handle, bytes, bytes.len.to_u32(), mut wrote, 0) == 0 { fail failure(Calls.GetLastError(), "") }
+    }
+}
+
+/// What the other end has sent, without waiting for more. Fails as a broken pipe once the other end is gone.
+pub fn Pipe.receive(p: Pipe) -> Vec<u8> needs { Calls } fails { std.sys.IoError } {
+    let there: [u32; 1] = [0]
+    let read: [u32; 1] = [0]
+    let out: Vec<u8> = Vec.filled(16384, 0)
+    if std.os.target() is .Windows {
+        if Calls.PeekNamedPipe(p.handle, 0, 0, 0, mut there, 0) == 0 { fail failure(Calls.GetLastError(), "") }
+        if there[0] == 0 { return [] }
+        if Calls.ReadFile(p.handle, mut out, std.num.min(there[0], 16384), mut read, 0) == 0 { fail failure(Calls.GetLastError(), "") }
+    }
+    out[0..read[0].to_u64()].to_vec()
+}

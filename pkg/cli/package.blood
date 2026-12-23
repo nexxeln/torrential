@@ -13,5 +13,5 @@ Package {
         Dep { name: "tui", allow_ffi: true, caps: [.Clock, .Env, .Process, .Scheduler, .Stdio] },
         Dep { name: "search", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] },
     ]
-    ffi: Ffi { symbols: ["pthread_sigmask", "signal", "raise"] }
+    ffi: Ffi { symbols: ["pthread_sigmask", "signal", "raise", "ExitProcess"] }
 }

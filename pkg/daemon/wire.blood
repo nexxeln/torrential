@@ -66,7 +66,7 @@ pub fn Access.read(path: str) -> Option<Access> needs { std.sys.Fs } fails { Fai
 }
 
 /// Writes this to `path`, so that only this user can read it.
-pub fn Access.write(a: Access, path: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+pub fn Access.write(a: Access, path: str) needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     let text: [u8] = std.json.encode(a)
     daemon.files.write_private(path, text)?
 }

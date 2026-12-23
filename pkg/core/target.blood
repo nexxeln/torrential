@@ -29,7 +29,7 @@ pub fn Target.parse(input: str, cwd: str, is_file: |str| -> bool) -> Target fail
     if lower.starts_with("magnet:?") { return .Magnet(input) }
     if lower.starts_with("http://") || lower.starts_with("https://") { return .TorrentUrl(input) }
     if parse_infohash(input) is .Some(hash) { return .InfoHash(hash) }
-    let path: str = if input.starts_with("/") { input.clone() } else if cwd.ends_with("/") { "$cwd$input" } else { "$cwd/$input" }
+    let path: str = if std.os.target() is .Windows { std.path.join_in(.Windows, cwd, input) } else if input.starts_with("/") { input.clone() } else if cwd.ends_with("/") { "$cwd$input" } else { "$cwd/$input" }
     if lower.ends_with(".torrent") {
         if is_file(path) { return .TorrentFile(path) }
         fail Error.new(.InvalidRef, "no such file: $path")

@@ -154,7 +154,7 @@ fn put_locked(releases: Releases, env: daemon.Env, version: daemon.update.Versio
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls } fails { core.Error } {
     if version_of(exe) is .Some(installed) { if !version.after(installed) { return daemon.switch.Put.Current { version: installed } } }
     let writes = daemon.files.Writes.new(env, "torrential update")
-    let partial = daemon.files.join(dir, ".torrential.${std.sys.Process.pid()}.update")
+    let partial = daemon.files.join(dir, daemon.files.program(".torrential.${std.sys.Process.pid()}.update"))
     create_partial(partial, dir, writes)?
     // Once the binary is in place there is nothing here any more.
     defer { let _: Option<()> = try std.sys.Fs.remove(partial) }
@@ -172,7 +172,10 @@ fn put_locked(releases: Releases, env: daemon.Env, version: daemon.update.Versio
 
 /// An exclusive lock on the folder `dir` itself, once no one else holds it. Closing it lets go.
 fn folder_lock(dir: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let held = try { std.sys.Fs.open(dir, .Read)? } catch { e => fail unlocked(dir, e) }
+    // Windows locks only files, so there a file in the folder stands for it.
+    let held = try {
+        if std.os.target() is .Windows { std.sys.Fs.open(daemon.files.join(dir, "torrential.update.lock"), .ReadWriteCreate)? } else { std.sys.Fs.open(dir, .Read)? }
+    } catch { e => fail unlocked(dir, e) }
     loop {
         match (try std.sys.Fs.lock(held, .ExclusiveNonBlocking)) {
             .Ok(_) => return held,
@@ -239,12 +242,13 @@ fn says(binary: str) -> Result<str, str> needs { std.sys.Process } {
 /// replaces anything.
 fn trial(binary: str, version: daemon.update.Version, env: daemon.Env)
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls } fails { core.Error } {
-    let home = daemon.files.join(env.get("TMPDIR") ?? "/tmp", "torrential-trial.${std.sys.Process.pid()}")
+    let home = daemon.files.join(daemon.files.temporary_folder(env), "torrential-trial.${std.sys.Process.pid()}")
     let _: Option<()> = try std.sys.Fs.remove_tree(home)
     defer { let _: Option<()> = try std.sys.Fs.remove_tree(home) }
     try {
-        daemon.files.make_folders("$home/config", 0o700)?
-        std.sys.Fs.write("$home/config/config.yaml", std.bytes.of_str("updates: off\n"))?
+        let config = daemon.files.join(home, "config")
+        daemon.files.make_folders(config, 0o700)?
+        std.sys.Fs.write(daemon.files.join(config, "config.yaml"), std.bytes.of_str("updates: off\n"))?
     } catch { e => fail core.Error.new(.StorageError, "cannot prepare $home: ${daemon.files.why(e)}") }
     let paths = daemon.Paths.from_process(env.clone().with("TORRENTIAL_HOME", home))?
     let cmd = std.sys.command(binary)
@@ -354,8 +358,39 @@ fn write_partial(path: str, binary: [u8], at: str, writes: daemon.files.Writes) 
     } catch { e => fail writes.error(at, e) }
 }
 
-/// Moves the binary at `path` to `at` and syncs the folder, so the move outlasts a power cut.
-fn place(path: str, at: str, dir: str, writes: daemon.files.Writes) needs { std.sys.Fs } fails { core.Error } {
+/// Moves the binary at `path` to `at` and syncs the folder, so the move outlasts a power cut. Windows replaces no program while
+/// it runs but lets it be renamed, so there the binary at `at` moves aside first, and `remove_set_aside` deletes it at a later
+/// start.
+fn place(path: str, at: str, dir: str, writes: daemon.files.Writes) needs { std.sys.Fs, std.sys.Process } fails { core.Error } {
+    if std.os.target() is .Windows { try { set_aside(at)? } catch { e => fail writes.error(at, e) } }
     try { std.sys.Fs.rename(path, at)? } catch { e => fail writes.error(at, e) }
+    if std.os.target() is .Windows { return }
     try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch { e => fail writes.error(dir, e) }
+}
+
+/// Moves the binary `exe` aside to `torrential.old`, or to `torrential.<pid>.old` while an earlier one still runs from
+/// `torrential.old`.
+fn set_aside(exe: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let old = "${stem(exe)}.old"
+    let _: Option<()> = try std.sys.Fs.remove(old)
+    let there = std.sys.Fs.exists(old) ?? true
+    std.sys.Fs.rename(exe, if there { "${stem(exe)}.${std.sys.Process.pid()}.old" } else { old })?
+}
+
+/// `path` without its extension.
+fn stem(path: str) -> str { std.path.with_extension_in(std.path.host_flavor(), path, "") ?? path }
+
+/// Deletes the binaries updates moved aside next to `exe`, except those still running.
+pub fn remove_set_aside(exe: str) needs { std.sys.Fs } {
+    let dir = daemon.files.parent(exe) ?? return
+    let named = daemon.files.name(stem(exe)) ?? return
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for entry in entries ?? [] { if is_set_aside(named, entry.name) { let _: Option<()> = try std.sys.Fs.remove(daemon.files.join(dir, entry.name)) } }
+}
+
+/// Whether `name` is `<stem>.old` or `<stem>.<pid>.old`.
+fn is_set_aside(stem: str, name: str) -> bool {
+    let rest = core.text.after(name, "$stem.") ?? return false
+    if rest == "old" { return true }
+    rest.ends_with(".old") && core.text.parse_u32(rest[0..rest.len() - 4]).is_some()
 }

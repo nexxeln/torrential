@@ -17,6 +17,18 @@ pub shareable extern service Calls {
     @target(os = "windows") fn GetSecurityDescriptorDacl(descriptor: u64, @ptr mut present: [i32], @ptr mut list: [u64], @ptr mut defaulted: [i32]) -> i32 = "GetSecurityDescriptorDacl";
     @target(os = "windows") fn SetNamedSecurityInfoW(@ptr path: [u16], kind: i32, what: u32, owner: u64, group: u64, list: u64, audit: u64) -> u32 = "SetNamedSecurityInfoW";
     @target(os = "windows") fn LocalFree(memory: u64) -> u64 = "LocalFree";
+    @target(os = "windows") fn OpenProcess(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    @target(os = "windows") fn WaitForSingleObject(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os = "windows") fn CloseHandle(handle: u64) -> i32 = "CloseHandle";
+    @target(os = "windows") fn FreeConsole() -> i32 = "FreeConsole";
+    @target(os = "windows") fn AttachConsole(pid: u32) -> i32 = "AttachConsole";
+    @target(os = "windows") fn SetConsoleCtrlHandler(handler: u64, add: i32) -> i32 = "SetConsoleCtrlHandler";
+    @target(os = "windows") fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32 = "GenerateConsoleCtrlEvent";
+    @target(os = "windows") fn CreateFileW(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    @target(os = "windows") fn ReadFile(handle: u64, @ptr mut into: [u8], room: u32, @ptr mut read: [u32], overlapped: u64) -> i32 = "ReadFile";
+    @target(os = "windows") fn WriteFile(handle: u64, @ptr bytes: [u8], len: u32, @ptr mut wrote: [u32], overlapped: u64) -> i32 = "WriteFile";
+    @target(os = "windows") fn PeekNamedPipe(handle: u64, into: u64, room: u32, read: u64, @ptr mut there: [u32], left: u64) -> i32 = "PeekNamedPipe";
+    @target(os = "windows") fn torrential_downloads(@ptr mut out: [u16], room: u32) -> i32 = "torrential_downloads";
 }
 
 /// `path` as C reads it. A path cannot hold a zero byte.

@@ -7,24 +7,54 @@ const LOOK_EVERY: u64 = 1_000_000_000
 
 /// Whether the process `pid` is running, and one this user may signal. The system reads 0 as this
 /// process's own group, which always runs.
-pub fn alive(pid: u32) -> bool needs { std.sys.Process } {
+pub fn alive(pid: u32) -> bool needs { std.sys.Process, host.Calls } {
+    if std.os.target() is .Windows { return host.process_runs(pid) }
     if pid == 0 { return true }
     try { std.sys.Process.kill(pid.to_u64(), 0)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Asks the process `pid` to stop. 0 is no process, and nothing is asked.
+///
+/// Windows has no signals, so there it is Ctrl-C on the process's console. A process can be on one console at a time, so a
+/// helper, `torrential daemon interrupt`, attaches to that console and sends it, and this process keeps its own terminal.
 pub fn interrupt(pid: u32) needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        let exe: Option<str> = try std.sys.Process.self_path()
+        if exe is .Some(exe) { let _: Option<Ran> = try run(exe, ["daemon", "interrupt", "$pid"], .None) }
+        return
+    }
     try { std.sys.Process.kill(pid.to_u64(), SIGTERM)? } catch { std.os.Errno { .. } => () }
 }
 
 /// Keeps SIGTERM, and Ctrl-C in this process's terminal, for `asked_to_stop`. Call it before any thread
 /// starts: on Linux a thread that is already running would still take the signal, and end the process.
-pub fn watch() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } { std.sys.Signals.open([.Term, .Int])? }
+///
+/// On Windows it is Ctrl-C or Ctrl-Break on its console, its console closing, or the person logging off or the system
+/// shutting down.
+pub fn watch() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open(if std.os.target() is .Windows { [.Term, .Int, .Hup, .Quit] } else { [.Term, .Int] })?
+}
 
 /// Waits until this process is asked to stop: SIGTERM, or Ctrl-C in its terminal.
 pub fn asked_to_stop(watcher: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError } {
     // A signal of another kind can end a wait early.
     while std.sys.Signals.wait(watcher, .None)? is .None {}
+}
+
+/// Waits until this process is asked to stop through its console on Windows. Answers false when the task ends first.
+pub fn asked_on_console() -> bool needs { std.sys.Signals } {
+    let opened: Option<std.sys.SignalWatcher> = try watch()
+    match move opened {
+        .Some(watcher) => {
+            defer std.sys.Signals.close(move watcher) catch { _ => {} }
+            while !std.tasks.scope_cancelled() {
+                let heard: Option<Option<std.sys.Signal>> = try std.sys.Signals.wait(watcher, .Some(LOOK_EVERY / 10))
+                if (heard ?? .None).is_some() { return true }
+            }
+            false
+        }
+        .None => false,
+    }
 }
 
 /// What a program that ended left behind.
@@ -44,6 +74,14 @@ pub fn run(program: str, args: Vec<str>, within: Option<u64>) -> Ran needs { std
     match ended {
         .Ok(ran) => { let _ = child.close_exit()?; ran },
         .Err(e) => { child.abort(); fail e }
+    }
+}
+
+/// Lets go of `child`, which runs on by itself, and answers its process ID. Only Windows can fail to.
+pub fn let_go(move child: std.sys.IoChild) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(pid) => pid,
+        .Err(std.sys.IoDetachError { child: held, error }) => { std.sys.IoChild.abort(move held); fail error }
     }
 }
 

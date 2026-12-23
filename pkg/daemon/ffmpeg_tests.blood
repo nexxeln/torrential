@@ -32,7 +32,7 @@ test "PATH is split the way this system splits it" {
 }
 
 test "a service without Homebrew on its PATH still looks there" {
-    assert usual_dirs() == ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+    provide { std.sys.SystemFs } { assert usual_dirs(daemon.Env.of([("PATH", "/nowhere")])) == ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] }
 }
 
 test "a program Windows blocks says so and how to get one it runs" {

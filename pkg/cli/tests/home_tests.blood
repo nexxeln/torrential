@@ -175,7 +175,7 @@ fn eventually(secs: u64, done: () -> bool fails E) -> bool needs { std.sys.Clock
 fn end_at_once(pid: u32) needs { std.sys.Process } { let _: Option<()> = try std.sys.Process.kill(pid.to_u64(), 9) }
 
 /// Whether the process that `end_at_once` ended is gone.
-fn gone(pid: u32) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } { eventually(5, { => !daemon.process.alive(pid) }) }
+fn gone(pid: u32) -> bool needs { host.Calls, std.sys.Process, std.sys.Clock, std.sys.Fs } { eventually(5, { => !daemon.process.alive(pid) }) }
 
 /// Puts `PORT` in place of each loopback port.
 fn portless(text: str) -> str { after_each(text, "127.0.0.1:", "PORT") }
