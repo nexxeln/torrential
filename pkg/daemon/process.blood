@@ -1,0 +1,27 @@
+/// Other processes and this one: whether a process runs, asking one to stop, and hearing that this one is
+/// asked to.
+namespace daemon.process
+
+const SIGTERM: i32 = 15
+
+/// Whether the process `pid` is running, and one this user may signal. The system reads 0 as this
+/// process's own group, which always runs.
+pub fn alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return true }
+    try { std.sys.Process.kill(pid.to_u64(), 0)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Asks the process `pid` to stop. 0 is no process, and nothing is asked.
+pub fn interrupt(pid: u32) needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid.to_u64(), SIGTERM)? } catch { std.os.Errno { .. } => () }
+}
+
+/// Keeps SIGTERM, and Ctrl-C in this process's terminal, for `asked_to_stop`. Call it before any thread
+/// starts: on Linux a thread that is already running would still take the signal, and end the process.
+pub fn watch() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } { std.sys.Signals.open([.Term, .Int])? }
+
+/// Waits until this process is asked to stop: SIGTERM, or Ctrl-C in its terminal.
+pub fn asked_to_stop(watcher: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError } {
+    // A signal of another kind can end a wait early.
+    while std.sys.Signals.wait(watcher, .None)? is .None {}
+}

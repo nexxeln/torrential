@@ -1,0 +1,72 @@
+namespace daemon.machine
+
+fn display(width: u32, height: u32, hdr: bool) -> Option<core.Display> { .Some(core.Display { width, height, hdr }) }
+
+const FIXTURES: str = "crates/daemon/tests/fixtures/machine"
+
+test "reads the panel of a MacBook Pro and its HDR" {
+    provide { std.sys.SystemFs } {
+        assert profiled_display(std.sys.Fs.read_text("$FIXTURES/system_profiler-macbook-pro-m4.json")?) == display(3024, 1964, true)
+    }
+}
+
+test "takes the largest display and falls back to the frame size" {
+    let json = r#"{"SPDisplaysDataType": [{"spdisplays_ndrvs": [
+        {"spdisplays_pixelresolution": "spdisplays_2880x1800Retina", "spdisplays_display_type": "spdisplays_built-in_retinaLCD"},
+        {"_spdisplays_pixels": "3840 x 2160", "spdisplays_pixelresolution": "spdisplays_2160p"}
+    ]}]}"#
+    assert profiled_display(json) == display(3840, 2160, false)
+    assert profiled_display(r#"{"SPDisplaysDataType": [{"_name": "Apple M2", "sppci_model": "Apple M2"}]}"#).is_none()
+    assert profiled_display("not json").is_none()
+}
+
+test "reads the largest mode of connected DRM connectors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert drm_display("$FIXTURES/drm") == display(3840, 2160, false)
+        let none = std.r#test.TempDir.with_prefix("drm")?
+        defer none.close()?
+        let root = none.path().clone()
+        std.sys.Fs.create_dir_mode("$root/card0-HDMI-A-1", 0o755)?
+        let status: [u8] = "disconnected\n"
+        let modes: [u8] = "1920x1080\n"
+        std.sys.Fs.write("$root/card0-HDMI-A-1/status", status.to_vec())?
+        std.sys.Fs.write("$root/card0-HDMI-A-1/modes", modes.to_vec())?
+        assert drm_display(root).is_none()
+        assert drm_display("$root/missing").is_none()
+    }
+}
+
+fn code(language: Option<core.Language>) -> str { match language { .Some(l) => l.code(), .None => "" } }
+
+test "reads the first Apple language, then the locale variables" {
+    assert code(first_apple_language("(\n    \"en-IN\"\n)\n")) == "en"
+    assert code(first_apple_language("(\n    fr,\n    \"en-GB\"\n)\n")) == "fr"
+    assert first_apple_language("").is_none()
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert code(language(.Linux, daemon.Env.of([("LANG", "de_DE.UTF-8")]))) == "de"
+        assert language(.Linux, daemon.Env.of([("LANG", "de_DE.UTF-8"), ("LC_ALL", "C")])).is_none()
+        assert language(.Linux, daemon.Env.of([])).is_none()
+    }
+}
+
+test "a test gives the machine as JSON" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let json = r#"{"os":"macos","display":{"width":3024,"height":1964,"hdr":true},"arch":"arm64","language":"en"}"#
+        let env = daemon.Env.of([(daemon.hooks.ENGINE, "fake"), (daemon.hooks.MACHINE, json)])
+        assert detect(env)? == core.Machine { os: .Macos, display: display(3024, 1964, true), arch: .Some(.Arm64), language: core.Language.of("en") }
+        assert code(system_language(env)) == "en"
+        assert try { detect(daemon.Env.of([(daemon.hooks.ENGINE, "fake"), (daemon.hooks.MACHINE, "{")]))?; false } catch { core.Error { code, .. } => code == core.ErrorCode.Usage }
+    }
+}
+
+test "a command that fails or outlives the timeout gives nothing" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let second: u64 = 1_000_000_000
+        assert run("/bin/echo", ["1920x1080"], second) == Option.Some("1920x1080\n")
+        assert run("/bin/sh", ["-c", "echo partial; exit 3"], second).is_none()
+        assert run("/nonexistent/program", [], second).is_none()
+        let started = std.sys.Clock.now()
+        assert run("/bin/sh", ["-c", "echo early; sleep 30"], 200_000_000).is_none()
+        assert std.sys.Clock.now() - started < second
+    }
+}
