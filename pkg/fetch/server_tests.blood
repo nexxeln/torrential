@@ -168,8 +168,14 @@ priv fn test_client(roots: tls.TrustStore) -> Client { Client.new(Options { agen
 /// Sends `requests` one after another, from one client, to a server that does `plays`.
 priv fn talk(plays: Vec<Play>, requests: Vec<Request>, limits: Limits, leaf: Vec<u8>, roots: tls.TrustStore) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    talk_as(Options { agent: "test/1", roots: roots.clone() }, plays, requests, limits, leaf)?
+}
+
+/// `talk` from a client with `options`.
+priv fn talk_as(move options: Options, plays: Vec<Play>, requests: Vec<Request>, limits: Limits, leaf: Vec<u8>) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let (listener, port) = listen_at("127.0.0.1")?
-    let client: Client = test_client(roots)
+    let client: Client = Client.new(move options)
     let out = Outcome { got: [], heard: [] }
     scope {
         let server = fork { serve(listener, port, plays, leaf) }

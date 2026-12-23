@@ -184,6 +184,21 @@ test "a post does not go out on a kept connection, which may be closed as it arr
     }
 }
 
+test "a client that reuses its connections for everything posts on them too, and never twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let post = Request { method: "POST", url: "http://127.0.0.1:PORT/2", body: std.bytes.of_str("hi") }
+        let options = Options { agent: "test/1", roots: tls.TrustStore.new(), reuse_for_all: true }
+        let r = talk_as(move options, [Play { replies: [OK, OK] }], [at("/1"), post.clone()], soon(), [])?
+        assert r.got[1] is .Ok(_) && r.heard.len() == 2 && r.heard[1].starts_with("POST /2 ") && r.heard[1].ends_with("\r\n\r\nhi")
+
+        // The server closes as the second post arrives, and may have done what it asks.
+        let options = Options { agent: "test/1", roots: tls.TrustStore.new(), reuse_for_all: true }
+        let r = talk_as(move options, [Play { replies: [OK, ""] }], [post.clone(), post], soon(), [])?
+        assert told(r.got[1]) == "connect error sending request: client error (SendRequest): connection closed before message completed"
+        assert r.heard.len() == 2 && r.heard[1].starts_with("POST /2 ")
+    }
+}
+
 test "a request that ran out of time is not asked again" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let from: u64 = std.sys.Clock.now()

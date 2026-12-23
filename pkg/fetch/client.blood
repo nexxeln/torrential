@@ -10,6 +10,9 @@ pub struct Options {
     /// Whether a host name leads only to its addresses on the public internet. A redirect to an
     /// address written out that is not public then ends there, unless it stays at the same origin.
     pub only_public: bool = false
+    /// Whether any request may go out on a kept connection, not only a GET or a HEAD. One that is lost there
+    /// because the server closes it as the request arrives fails, since it may have been carried out.
+    pub reuse_for_all: bool = false
 }
 
 /// Many tasks may use one client at once.
@@ -381,13 +384,17 @@ priv fn ask_one(client: Client, url: std.url.Url, method: str, headers: Vec<Head
     let key: str = place_key(place)
     let bytes: std.bytes.Bytes = request_bytes(client.options.agent, place, url, method, headers, body, packed)?
     let safe: bool = method == "GET" || method == "HEAD"
-    if safe {
+    if safe || client.options.reuse_for_all {
         if reuse(client, key) is .Some(kept) {
             let stream: Stream = kept
             match try_exchange(mut stream, bytes, method == "HEAD", limits) {
                 .Ok(head) => return answer_of(move stream, key, url, move head)
                 // The server had closed it, or did so as the request arrived.
-                .Err(.Unheard { .. }) => stream.close()
+                .Err(.Unheard { error }) => {
+                    let why: Error = error.clone()
+                    stream.close()
+                    if !safe { fail why }
+                }
                 .Err(.Failed { error }) => {
                     let why: Error = error.clone()
                     stream.close()
