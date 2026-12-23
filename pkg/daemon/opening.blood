@@ -13,6 +13,7 @@ const NEW_DATABASE: str = "H4sIAAAAAAAAA+yZzW7bRhDHKduRYtmy3SQO4yhG1gFSS6jURHFvh
 /// downloads in it too, read on the connection that checked them, which has every page and the schema at hand. It has none when
 /// something keeps them from being read. Who loads them again then says what.
 fn open_state(path: str) -> (Db, Option<Vec<JobEntry>>) needs { Torrents, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { core.Error } {
+    keep_old(path)?
     let _: Option<()> = try make_new(path)
     let conn = checked(path, migrations())?
     let jobs: Option<Vec<JobEntry>> = try entries(path, mut conn)
@@ -41,6 +42,64 @@ fn make_new(path: str) needs { std.sys.Fs } fails { std.Malformed, std.compress.
     std.sys.Fs.close_quiet(move file)
     written?
     std.sys.Fs.rename(new, path)?
+    sync_folder(path)?
+}
+
+/// The copy of the database at `path` as 0.8.1 or an older torrential left it.
+fn kept_path(path: str) -> str { "${if path.ends_with(".db") { path[0..path.len() - 3].clone() } else { path.clone() }}.before-0.9.0.bak" }
+
+/// Copies the database at `path` beside it before this torrential writes to it for the first time, so a person can go back to the
+/// torrential that made it. The log an engine that was killed left goes along, under the name SQLite looks for beside the copy.
+/// The copy is on the disk, and has its name, before this returns, and one that is there is never written again. The database
+/// stays closed when there can be no copy.
+fn keep_old(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let kept = kept_path(path)
+    if !is_there(path) || is_there(kept) { return }
+    let new = "$kept.new"
+    let done: Result<(), std.sys.IoError> = try {
+        // The database gets its name last, for that is what says that the copy is whole.
+        for end in ["-wal", "-journal"] {
+            daemon.files.remove("$kept$end")?
+            if is_there("$path$end") { copy_synced("$path$end", "$kept$end")? }
+        }
+        copy_synced(path, new)?
+        sync_folder(path)?
+        std.sys.Fs.rename(new, kept)?
+        sync_folder(path)?
+    }
+    let .Err(e) = done else { return }
+    // Without the database these are no copy, and they may be what fills the disk.
+    if !is_there(kept) { for part in [new, "$kept-wal", "$kept-journal"] { let _: Option<()> = try daemon.files.remove(part) } }
+    let full = match e.kind { .Other { code } => code == std.os.ENOSPC, _ => false }
+    if !full { fail core.Error.new(.StorageError, "cannot copy the state database $path to $kept before the update changes it: ${daemon.files.why(e)}").hinted("nothing was changed; make sure that folder is writable, then run the command again") }
+    let bytes: u64 = 0
+    for end in ["", "-wal", "-journal"] { let size: Option<u64> = try { std.sys.Fs.stat("$path$end")?.len }; bytes += size ?? 0 }
+    fail core.Error.new(.StorageError, "the disk containing $path is too full to copy the state database before the update changes it")
+        .hinted("nothing was changed; free ${core.units.size(bytes)} on that disk, then run the command again")
+}
+
+/// Copies the file `from` to `to`, which only this user can read, and waits until the disk has it.
+fn copy_synced(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .Truncate, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    let part = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        part.clear()
+        let read = std.sys.Fs.read_at(source, at, COPIED_AT_ONCE, mut part)?
+        if read == 0 { break }
+        std.sys.Fs.write_all(file, part.view_of())?
+        at += read
+    }
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+const COPIED_AT_ONCE: u64 = 1 << 20
+
+/// Has the disk keep the names in the folder of `path`. Windows has no such call.
+fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.os.target() is .Windows { return }
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(daemon.files.parent(path) ?? "."))?
 }

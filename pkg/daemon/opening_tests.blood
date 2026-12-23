@@ -89,3 +89,87 @@ fn new_or_kept(path: str) needs { std.sys.Fs } fails { std.Malformed, std.compre
         daemon.files.remove("$path$there")?
     }
 }
+
+/// Every file in the folder of `path` with what is in it, by name.
+fn folder_of(path: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = daemon.files.parent(path) ?? "."
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    std.slice.sort(mut names)
+    let out: Vec<(str, Vec<u8>)> = []
+    for name in names { out.push((name.clone(), std.sys.Fs.read("$dir/$name")?)) }
+    out
+}
+
+test "the database an older torrential left is copied once, with its log, before it is opened" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } { with_db({ path => old_is_kept(path)? })? }
+}
+
+fn old_is_kept(path: str) needs { Torrents, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error, std.sys.IoError } {
+    let store = open_at(path)?
+    let saved: Result<(), core.Error> = try { store.insert(stored_job(1), .None, 100)? }
+    store.close()
+    saved?
+    let (old, log) = (std.sys.Fs.read(path)?, std.sys.Fs.read("$path-wal")?)
+    expect(log.len() > 0)
+    let _ = open_state(path)?
+    let kept = kept_path(path)
+    expect(kept == "${daemon.files.parent(path) ?? ""}/state.before-0.9.0.bak")
+    expect(std.sys.Fs.read(kept)? == old && std.sys.Fs.read("$kept-wal")? == log)
+    if !(std.os.target() is .Windows) { expect(std.sys.Fs.stat(kept)?.mode.to_u32() & 0o777 == 0o600) }
+    // What comes later is not in the copy, which stays as it is.
+    let store = open_at(path)?
+    let saved: Result<(), core.Error> = try { store.insert(stored_job(2), .None, 100)? }
+    store.close()
+    saved?
+    expect((open_state(path)?.1 ?? []).len() == 2)
+    expect(std.sys.Fs.read(kept)? == old && std.sys.Fs.read("$kept-wal")? == log)
+    // The copy opens as a database, and has what the older torrential knew.
+    let store = open_at(kept)?
+    let jobs: Result<Vec<StoredJob>, core.Error> = try store.jobs()
+    store.close()
+    expect(jobs?.len() == 1)
+}
+
+test "a copy of the old database that was cut short is made again, and a new home has none" {
+    provide { std.sys.Host } { with_db({ path => cut_short(path)? })? }
+}
+
+fn cut_short(path: str) needs { std.sys.Fs } fails { core.Error, std.sys.IoError } {
+    let kept = kept_path(path)
+    keep_old(path)?
+    expect(folder_of(path)?.is_empty())
+    std.sys.Fs.write(path, b("the state"))?
+    // An engine that was killed left a part of the copy, and a log the database no longer has.
+    std.sys.Fs.write("$kept.new", b("the st"))?
+    std.sys.Fs.write("$kept-wal", b("half a log"))?
+    keep_old(path)?
+    let name = "state.before-0.9.0.bak"
+    expect(folder_of(path)? == [(name.clone(), b("the state")), ("state.db", b("the state"))])
+    std.sys.Fs.write(path, b("later"))?
+    std.sys.Fs.write("$path-wal", b("its log"))?
+    keep_old(path)?
+    expect(folder_of(path)? == [(name, b("the state")), ("state.db", b("later")), ("state.db-wal", b("its log"))])
+}
+
+test "a disk too full for the copy leaves the old database closed and as it was" {
+    // Every write to /dev/full says that the disk is full.
+    if std.os.linux() { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } { with_db({ path => no_room(path)? })? } }
+}
+
+fn no_room(path: str) needs { Torrents, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error, std.sys.IoError } {
+    let _ = Db.connect(path)?
+    std.sys.Fs.write("$path-wal", [])?
+    let before = folder_of(path)?
+    std.sys.Fs.symlink("/dev/full", "${kept_path(path)}.new")?
+    match (try open_state(path)) {
+        .Ok(_) => expect(false),
+        .Err(e) => {
+            expect(e.code == core.ErrorCode.StorageError && e.message == "the disk containing $path is too full to copy the state database before the update changes it")
+            expect(e.hint == Option.Some("nothing was changed; free ${core.units.size(std.sys.Fs.stat(path)?.len)} on that disk, then run the command again"))
+        }
+    }
+    expect(folder_of(path)? == before)
+    // With room again it opens.
+    let _ = open_state(path)?
+    expect(is_there(kept_path(path)))
+}
