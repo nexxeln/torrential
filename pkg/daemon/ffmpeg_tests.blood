@@ -1,0 +1,54 @@
+namespace daemon.ffmpeg
+
+fn make(dir: str, files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..files.len {
+        daemon.files.make_folders("$dir/${files[i].0}", 0o755)?
+        std.sys.Fs.write("$dir/${files[i].0}/${files[i].1}", [])?
+    }
+}
+
+test "the tools are found in the first folder that has them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("tools")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        make(root, [("first", "ffprobe"), ("second", "ffmpeg"), ("second", "ffprobe")])?
+        let found = find_in(["relative", "$root/none", "$root/first", "$root/second"])
+        assert found == Tools { ffmpeg: .Some("$root/second/ffmpeg"), ffprobe: .Some("$root/first/ffprobe") }
+        assert found.both() == Option.Some(Programs { ffmpeg: "$root/second/ffmpeg", ffprobe: "$root/first/ffprobe" })
+        assert find_in(["$root/first"]).both().is_none()
+    }
+}
+
+test "PATH is split the way this system splits it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("path")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        make(root, [("a", "ffmpeg"), ("b", "ffprobe")])?
+        let found = Tools.find(daemon.Env.of([("PATH", "$root/none:$root/a:$root/b")]))
+        assert found == Tools { ffmpeg: .Some("$root/a/ffmpeg"), ffprobe: .Some("$root/b/ffprobe") }
+    }
+}
+
+test "a service without Homebrew on its PATH still looks there" {
+    assert usual_dirs() == ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+}
+
+test "a program Windows blocks says so and how to get one it runs" {
+    let program = "C:\\Tools\\ffprobe.exe"
+    for code in [4551i32, 1260, 225] {
+        let error = cannot_run(program, std.sys.IoError { kind: .Other { code }, path: program.clone() })
+        assert error.message == "Windows blocked C:\\Tools\\ffprobe.exe (Smart App Control or an App Control policy)"
+        assert error.hint == Option.Some("${install()}, then press Play again")
+    }
+    assert cannot_run(program, std.sys.io_of(2, program)).message == "cannot run C:\\Tools\\ffprobe.exe: No such file or directory (os error 2)"
+    // Access denied is a permission, not a policy.
+    assert !blocked(std.sys.io_of(5, program))
+}
+
+test "a failure reads as ffmpeg's first line" {
+    assert complaint("\n[matroska,webm @ 0x7a310a4300] EBML header parsing failed\nError opening input\n") == "EBML header parsing failed"
+    assert complaint("Error opening input file") == "Error opening input file"
+    assert complaint(" \n") == "it printed no reason"
+}

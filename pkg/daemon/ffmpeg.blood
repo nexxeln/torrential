@@ -1,0 +1,77 @@
+/// Finds ffmpeg and ffprobe, or fetches them, for the web player to convert what a browser cannot read.
+namespace daemon.ffmpeg
+
+@derive(Eq, Show)
+pub struct Tools { pub ffmpeg: Option<str> = .None, pub ffprobe: Option<str> = .None }
+
+/// ffmpeg and ffprobe, both found, which converting a file needs.
+@derive(Eq, Show)
+pub struct Programs { pub ffmpeg: str, pub ffprobe: str }
+
+/// Whether the engine converts a file now, once it has fetched ffmpeg, or not at all.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Readiness { Ready, Fetch, Missing }
+
+/// Looks in each folder of `env`'s `PATH`, then in the folders ffmpeg is usually installed to, which a `PATH` from
+/// before the install lacks. Each look reads the folders again, so an ffmpeg installed while the engine runs is found.
+pub fn Tools.find(env: daemon.Env) -> Tools needs { std.sys.Fs } {
+    let dirs: Vec<str> = match env.get("PATH") { .Some(path) => core.text.split(path, ":"), .None => [] }
+    for dir in usual_dirs() { dirs.push(dir.clone()) }
+    find_in(dirs)
+}
+
+fn find_in(dirs: Vec<str>) -> Tools needs { std.sys.Fs } { Tools { ffmpeg: first(dirs, "ffmpeg"), ffprobe: first(dirs, "ffprobe") } }
+
+fn first(dirs: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in dirs {
+        let path = daemon.files.join(dir, name)
+        if daemon.files.is_absolute(path) && daemon.files.is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+pub fn Tools.both(t: Tools) -> Option<Programs> { .Some(Programs { ffmpeg: t.ffmpeg.clone()?, ffprobe: t.ffprobe.clone()? }) }
+
+/// Where ffmpeg lives when the engine's own `PATH` is the bare one launchd and systemd give a service.
+fn usual_dirs() -> Vec<str> { ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] }
+
+/// How a person installs ffmpeg here, as the end of a sentence.
+pub fn install() -> str {
+    match std.os.target() {
+        .MacOs => "run brew install ffmpeg",
+        .Windows => "run winget install Gyan.FFmpeg in PowerShell",
+        _ => "install ffmpeg with your package manager",
+    }
+}
+
+/// Whether Windows refused to start a program because a policy forbids it, which trying again does not change:
+/// Smart App Control, an App Control policy, or antivirus. Unix has no error numbers this high, so none of them is
+/// a Unix error.
+pub fn blocked(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => match code { 225 | 786 | 1260 | 4551 | 4556 | 4557 | 4558 | 4580 | 4582 => true, _ => false },
+        _ => false,
+    }
+}
+
+/// What a person reads when Windows will not start `what`, a program named for them.
+pub fn blocked_error(code: core.ErrorCode, what: str) -> core.Error {
+    core.Error.new(code, "Windows blocked $what (Smart App Control or an App Control policy)").hinted("${install()}, then press Play again")
+}
+
+/// Why the installed or fetched `program` did not start.
+pub fn cannot_run(program: str, e: std.sys.IoError) -> core.Error {
+    if blocked(e) { return blocked_error(.Internal, program) }
+    core.Error.new(.Internal, "cannot run $program: ${daemon.files.why(e)}")
+}
+
+/// The first line ffmpeg printed about a failure, without the address it puts in its prefix.
+pub fn complaint(stderr: str) -> str {
+    let said = "it printed no reason"
+    for line in core.text.split(stderr, "\n") {
+        let line = core.text.trim(line)
+        if line != "" { said = line; break }
+    }
+    if said.starts_with("[") { if core.text.split_once(said, "] ") is .Some(p) { return core.text.sanitize(p.1) } }
+    core.text.sanitize(said)
+}

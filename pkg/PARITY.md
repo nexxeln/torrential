@@ -99,10 +99,10 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/indexers.rs` | 283 | To do |
 | `daemon/libtorrent.rs` | 866 | To do |
 | `daemon/magnet.rs` | 113 | To do |
-| `daemon/media/ffmpeg.rs` | 308 | To do |
-| `daemon/media/mod.rs` | 211 | To do |
-| `daemon/media/thumbnail.rs` | 85 | To do |
-| `daemon/media/tracks.rs` | 533 | To do |
+| `daemon/media/ffmpeg.rs` | 308 | Done |
+| `daemon/media/mod.rs` | 211 | In part: without what asks the engine |
+| `daemon/media/thumbnail.rs` | 85 | In part: without what asks the engine |
+| `daemon/media/tracks.rs` | 533 | Done |
 | `daemon/metainfo.rs` | 85 | To do |
 | `daemon/mod.rs` | 485 | To do |
 | `daemon/names.rs` | 271 | Done |
@@ -140,7 +140,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `env/hooks.rs` | 53 | To do |
 | `exit.rs` | 78 | To do |
 | `ffmpeg/fetch.rs` | 1013 | To do |
-| `ffmpeg/mod.rs` | 245 | To do |
+| `ffmpeg/mod.rs` | 245 | Done, without the Windows parts |
 | `folder.rs` | 37 | To do |
 | `folder/unix.rs` | 186 | To do |
 | `folder/windows.rs` | 218 | To do |

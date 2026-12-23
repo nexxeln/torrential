@@ -25,3 +25,43 @@ pub fn asked_to_stop(watcher: std.sys.SignalWatcher) needs { std.sys.Signals } f
     // A signal of another kind can end a wait early.
     while std.sys.Signals.wait(watcher, .None)? is .None {}
 }
+
+/// What a program that ended left behind.
+pub struct Ran { pub exit: std.sys.Exit, pub out: Vec<u8>, pub err: Vec<u8> }
+
+pub fn Ran.succeeded(r: Ran) -> bool { r.exit == std.sys.Exit.Code { code: 0 } }
+
+/// Runs `program` with nothing to read until it ends, and answers all it wrote. One that has not ended `within`
+/// nanoseconds, when there is a limit, is killed and fails as timed out.
+pub fn run(program: str, args: Vec<str>, within: Option<u64>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = within ?? 0
+    let done = std.sys.run_bytes(cmd, 0)?
+    Ran { exit: done.status, out: done.stdout.clone(), err: done.stderr.clone() }
+}
+
+/// How a program ended, as Rust writes it: `exit status: 1`, or `signal: 9 (SIGKILL)`.
+pub fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => {
+            let name = signal_name(number.to_u32())
+            if name == "" { "signal: $number" } else { "signal: $number ($name)" }
+        }
+        .Unknown => "unrecognised wait status",
+    }
+}
+
+/// The name of a signal that ends a process, or empty for one without a name here.
+fn signal_name(n: u32) -> str {
+    match n {
+        1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 4 => "SIGILL", 5 => "SIGTRAP", 6 => "SIGABRT", 8 => "SIGFPE", 9 => "SIGKILL",
+        11 => "SIGSEGV", 13 => "SIGPIPE", 14 => "SIGALRM", 15 => "SIGTERM", 24 => "SIGXCPU", 25 => "SIGXFSZ", 26 => "SIGVTALRM", 27 => "SIGPROF",
+        _ => if std.os.macos() {
+            match n { 7 => "SIGEMT", 10 => "SIGBUS", 12 => "SIGSYS", 30 => "SIGUSR1", 31 => "SIGUSR2", _ => "" }
+        } else {
+            match n { 7 => "SIGBUS", 10 => "SIGUSR1", 12 => "SIGUSR2", 16 => "SIGSTKFLT", 29 => "SIGIO", 30 => "SIGPWR", 31 => "SIGSYS", _ => "" }
+        },
+    }
+}

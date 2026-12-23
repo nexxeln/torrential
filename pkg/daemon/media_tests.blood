@@ -1,0 +1,224 @@
+namespace daemon.media
+
+/// ffprobe 9.0's report of a Matroska film: HEVC Main 10 in HDR, E-AC-3 and AAC audio, a cover picture, text and
+/// picture subtitles, and chapters out of order.
+fn film() -> str {
+    core.text.join([
+        "{\"streams\":[",
+        "{\"index\":0,\"codec_name\":\"hevc\",\"profile\":\"Main 10\",\"codec_type\":\"video\",\"width\":3840,\"height\":2160,",
+        "\"pix_fmt\":\"yuv420p10le\",\"level\":153,\"color_transfer\":\"smpte2084\",\"avg_frame_rate\":\"24000/1001\",",
+        "\"disposition\":{\"default\":1,\"forced\":0,\"attached_pic\":0}},",
+        "{\"index\":1,\"codec_name\":\"eac3\",\"codec_type\":\"audio\",\"mime_codec_string\":\"ec-3\",\"channels\":6,",
+        "\"avg_frame_rate\":\"0/0\",\"disposition\":{\"default\":1,\"forced\":0,\"attached_pic\":0},",
+        "\"tags\":{\"language\":\"eng\",\"title\":\"Surround 5.1\"}},",
+        "{\"index\":2,\"codec_name\":\"aac\",\"codec_type\":\"audio\",\"mime_codec_string\":\"mp4a.40.2\",\"channels\":2,",
+        "\"disposition\":{\"default\":0,\"forced\":0,\"attached_pic\":0},\"tags\":{\"LANGUAGE\":\"fra\",\"title\":\" \"}},",
+        "{\"index\":3,\"codec_name\":\"subrip\",\"codec_type\":\"subtitle\",",
+        "\"disposition\":{\"default\":0,\"forced\":1,\"attached_pic\":0},\"tags\":{\"language\":\"eng\",\"title\":\"Forced\"}},",
+        "{\"index\":4,\"codec_name\":\"hdmv_pgs_subtitle\",\"codec_type\":\"subtitle\",",
+        "\"disposition\":{\"default\":0,\"forced\":0,\"attached_pic\":0},\"tags\":{\"language\":\"und\"}},",
+        "{\"index\":5,\"codec_name\":\"mjpeg\",\"codec_type\":\"video\",\"width\":600,\"height\":900,",
+        "\"disposition\":{\"default\":0,\"forced\":0,\"attached_pic\":1}}",
+        "],\"chapters\":[",
+        "{\"id\":2,\"time_base\":\"1/1000000000\",\"start_time\":\"40.000000\",\"end_time\":\"90.000000\",\"tags\":{\"title\":\"The Middle\"}},",
+        "{\"id\":1,\"time_base\":\"1/1000000000\",\"start_time\":\"0.000000\",\"end_time\":\"40.000000\",\"tags\":{\"title\":\"Opening\"}},",
+        "{\"id\":3,\"time_base\":\"1/1000000000\",\"start_time\":\"90.000000\",\"end_time\":\"5400.250000\"},",
+        "{\"id\":4,\"time_base\":\"1/1000000000\",\"start_time\":\"100.000000\",\"end_time\":\"100.000000\",\"tags\":{\"title\":\"Empty\"}}",
+        "],\"format\":{\"format_name\":\"matroska,webm\",\"start_time\":\"0.000000\",\"duration\":\"5400.250000\"}}",
+    ], "\n")
+}
+
+/// An MP4 as ffprobe reports it, cut to the fields `Media` reads.
+fn mp4(video: str, audio: str) -> str {
+    core.text.join([
+        "{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":1920,\"height\":1080,\"avg_frame_rate\":\"25/1\",", video.clone(),
+        "},{\"index\":1,\"codec_type\":\"audio\",\"channels\":2,", audio.clone(),
+        "}],\"format\":{\"format_name\":\"mov,mp4,m4a,3gp,3g2,mj2\",\"duration\":\"60.5\"}}",
+    ], "")
+}
+
+test "a film lists its tracks and cannot play as it is" {
+    let media = Media.from_ffprobe(film(), "Film.2160p.mkv")?
+    assert std.json.encode(media) == "{\"duration\":5400.25,\"container\":\"matroska\",\"video\":{\"stream\":0,\"codec\":\"hevc\",\"mime\":\"hvc1.2.4.L153.B0\",\"width\":3840,\"height\":2160,\"bit_depth\":10,\"hdr\":true,\"fps\":23.976},\"audio\":[{\"stream\":1,\"codec\":\"eac3\",\"channels\":6,\"language\":\"eng\",\"title\":\"Surround 5.1\",\"default\":true},{\"stream\":2,\"codec\":\"aac\",\"channels\":2,\"language\":\"fra\",\"title\":null,\"default\":false}],\"subtitles\":[{\"stream\":3,\"codec\":\"subrip\",\"language\":\"eng\",\"title\":\"Forced\",\"default\":false,\"forced\":true,\"text\":true},{\"stream\":4,\"codec\":\"hdmv_pgs_subtitle\",\"language\":null,\"title\":null,\"default\":false,\"forced\":false,\"text\":false}],\"direct\":null,\"ffmpeg\":\"ready\",\"chapters\":[{\"start\":0.0,\"end\":40.0,\"title\":\"Opening\"},{\"start\":40.0,\"end\":90.0,\"title\":\"The Middle\"},{\"start\":90.0,\"end\":5400.25,\"title\":null}]}"
+    assert media.audio_track(.None).get()?.stream == 1
+    assert media.audio_track(.Some(2)).get()?.stream == 2
+    assert media.audio_track(.Some(3)).is_none()
+}
+
+test "each codec gets the string browsers know it by" {
+    let cases = [
+        ("\"codec_name\":\"h264\",\"profile\":\"High\",\"level\":40", "avc1.640028"),
+        ("\"codec_name\":\"h264\",\"profile\":\"Main\",\"level\":31", "avc1.4d001f"),
+        ("\"codec_name\":\"h264\",\"profile\":\"Constrained Baseline\",\"level\":30", "avc1.42001e"),
+        ("\"codec_name\":\"h264\",\"profile\":\"High 10\",\"level\":51,\"pix_fmt\":\"yuv420p10le\"", "avc1.6e0033"),
+        ("\"codec_name\":\"h264\",\"profile\":\"High\",\"level\":30,\"mime_codec_string\":\"avc1.64001e\"", "avc1.64001e"),
+        ("\"codec_name\":\"hevc\",\"profile\":\"Main\",\"level\":120", "hvc1.1.6.L120.B0"),
+        ("\"codec_name\":\"hevc\",\"profile\":\"Main 10\",\"level\":150,\"pix_fmt\":\"yuv420p10le\"", "hvc1.2.4.L150.B0"),
+        ("\"codec_name\":\"hevc\",\"profile\":\"Main\",\"level\":93,\"mime_codec_string\":\"hev1.1.6.L93.B0\"", "hvc1.1.6.L93.B0"),
+        ("\"codec_name\":\"av1\",\"profile\":\"Main\",\"level\":8,\"pix_fmt\":\"yuv420p10le\"", "av01.0.08M.10"),
+        ("\"codec_name\":\"vp9\",\"profile\":\"Profile 0\",\"level\":-99", "vp09.00.40.08"),
+        ("\"codec_name\":\"vp9\",\"profile\":\"Profile 2\",\"level\":41,\"pix_fmt\":\"yuv420p10le\"", "vp09.02.41.10"),
+        ("\"codec_name\":\"mpeg4\",\"profile\":\"Advanced Simple Profile\",\"level\":5", "-"),
+    ]
+    for c in cases {
+        let media = Media.from_ffprobe(mp4(c.0, "\"codec_name\":\"aac\""), "a.mp4")?
+        assert (media.video.get()?.mime ?? "-") == c.1
+    }
+}
+
+fn webm(video: str, audio: str) -> str { mp4(codec(video), codec(audio)).replace("mov,mp4,m4a,3gp,3g2,mj2", "matroska,webm") }
+
+fn codec(name: str) -> str { "\"codec_name\":\"$name\"" }
+
+test "a container browsers read names the type to try" {
+    let h264 = "\"codec_name\":\"h264\",\"profile\":\"High\",\"level\":40"
+    let cases = [
+        ("a.mp4", mp4(h264, codec("aac")), "video/mp4; codecs=\"avc1.640028, mp4a.40.2\""),
+        ("a.mp4", mp4(h264, codec("ac3")), "video/mp4; codecs=\"avc1.640028, ac-3\""),
+        ("a.mp4", mp4(h264, codec("dts")), "video/mp4; codecs=\"avc1.640028, dtsc\""),
+        ("a.mp4", mp4(codec("mpeg4"), codec("mp3")), "-"),
+        ("a.webm", webm("vp9", "opus"), "video/webm; codecs=\"vp9, opus\""),
+        ("a.mkv", webm("vp8", "vorbis"), "video/webm; codecs=\"vp8, vorbis\""),
+        ("a.mkv", webm("vp9", "aac"), "-"),
+        ("a.mkv", webm("h264", "aac"), "-"),
+    ]
+    for c in cases { assert (Media.from_ffprobe(c.1, c.0)?.direct ?? "-") == c.2 }
+}
+
+/// What the file's name says: its container, the type to try, and what came in with the name.
+fn read(name: str) -> str {
+    let m = Media.without_ffprobe(name, .Some(7.0), .Fetch)
+    if m.duration != Option.Some(7.0) || m.ffmpeg != daemon.ffmpeg.Readiness.Fetch { return "lost" }
+    "${m.container} ${m.direct ?? "-"}"
+}
+
+test "a file without ffprobe goes by its name" {
+    assert read("Film.MP4") == "mp4 video/mp4"
+    assert read("clip.webm") == "webm video/webm"
+    assert read("Film.mkv") == "matroska -"
+    assert read("Film.avi") == "avi -"
+}
+
+test "output that is not JSON is an error" {
+    let read: Result<Media, core.Error> = try { Media.from_ffprobe("moov atom not found", "a.mp4")? }
+    assert read is .Err(e) && e.code == core.ErrorCode.Internal
+}
+
+test "fuzz: a damaged report reads or fails" {
+    let report: [u8] = film()
+    let seed: u64 = 3
+    for _ in 0..3000u64 {
+        let bytes = report.to_vec()
+        for _ in 0..3u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            bytes[(seed >> 33) % bytes.len()] = (seed >> 24 & 0xff).to_u8()
+        }
+        let read: Option<Media> = try Media.from_ffprobe(bytes, "a.mkv")
+        if read is .Some(m) { for c in m.chapters { assert c.end > c.start } }
+    }
+}
+
+const URL: str = "http://127.0.0.1:47919/ab/0/film.mkv"
+
+fn film_of(codec: str, audio: [(str, bool)]) -> Media {
+    Media {
+        duration: .Some(60.0), container: "matroska",
+        video: .Some(Video { stream: 0, codec: codec.clone(), mime: .None, width: 3840, height: 2160, bit_depth: 10, hdr: false, fps: .Some(23.976) }),
+        audio: [Audio { stream: i.to_u32() + 1, codec: audio[i].0.clone(), channels: 6, language: .None, title: .None, default: audio[i].1 } for i in 0..audio.len],
+        subtitles: [], direct: .None, ffmpeg: .Ready, chapters: [],
+    }
+}
+
+fn line(args: Vec<str>) -> str { core.text.join(args, " ") }
+
+test "a stream copies what browsers decode and converts the rest" {
+    let film = film_of("hevc", [("ac3", false), ("aac", true)])
+    let tail = "-map_chapters -1 -map_metadata -1 -avoid_negative_ts disabled -movflags frag_keyframe+empty_moov+default_base_moof+frag_discont -f mp4 pipe:1"
+    assert line(daemon.media.ffmpeg.stream(URL, film, 3000.5, .None, .Copy, .X264, false))
+        == "-v error -nostdin -ss 3000.500 -copyts -i $URL -map 0:0 -c:v copy -tag:v hvc1 -map 0:2 -c:a copy $tail"
+    assert line(daemon.media.ffmpeg.stream(URL, film_of("h264", [("ac3", false)]), 0.0, .Some(1), .Copy, .X264, false))
+        == "-v error -nostdin -copyts -i $URL -map 0:0 -c:v copy -map 0:1 -c:a aac -ac 2 -b:a 192k $tail"
+    let fit = "-vf scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p -g 48"
+    assert line(daemon.media.ffmpeg.stream(URL, film_of("mpeg4", []), -4.0, .Some(7), .H264, .VideoToolbox, false))
+        == "-v error -nostdin -copyts -i $URL -map 0:0 $fit -c:v h264_videotoolbox -profile:v high -b:v 8M $tail"
+    assert line(daemon.media.ffmpeg.stream(URL, film, 1.0, .None, .H264, .X264, false))
+        .contains("$fit -c:v libx264 -preset veryfast -crf 21 -profile:v high -map 0:2")
+}
+
+test "a paced conversion reads at one and a half times its speed after a minute" {
+    let film = film_of("h264", [("aac", true)])
+    assert line(daemon.media.ffmpeg.stream(URL, film, 600.0, .None, .Copy, .X264, true))
+        .starts_with("-v error -nostdin -ss 600.000 -readrate 1.5 -readrate_initial_burst 60 -copyts -i $URL")
+    assert line(daemon.media.ffmpeg.embedded_subtitles(URL, 3, 0.0, true))
+        == "-v error -nostdin -readrate 1.5 -readrate_initial_burst 60 -copyts -i $URL -map 0:3 -c:s webvtt -avoid_negative_ts disabled -flush_packets 1 -f webvtt pipe:1"
+}
+
+test "only ffmpeg 6.1 and later pace their reading" {
+    let versions = [
+        ("ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers", true),
+        ("ffmpeg version n8.1.3-27-g8dca1586f4 Copyright (c) 2000-2026 the FFmpeg developers", true),
+        ("ffmpeg version 7.0 Copyright (c) 2000-2024 the FFmpeg developers", true),
+        ("ffmpeg version N-118185-g1e2bd3f44c-20250102 Copyright (c) 2000-2025 the FFmpeg developers", true),
+        ("ffmpeg version 6.0 Copyright (c) 2000-2023 the FFmpeg developers", false),
+        ("ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg developers", false),
+        ("ffmpeg version git-2024-01-02 Copyright", false),
+        ("", false),
+    ]
+    for v in versions { assert daemon.media.ffmpeg.paces(v.0) == v.1 }
+}
+
+test "a thumbnail is read from the file on disk" {
+    assert line(daemon.media.ffmpeg.thumbnail("/downloads/Film (2024)/film.mkv", 1230.0))
+        == "-v error -nostdin -ss 1230.000 -i file:/downloads/Film (2024)/film.mkv -frames:v 1 -an -sn -dn -vf scale=240:-2 -q:v 5 -f mjpeg pipe:1"
+}
+
+test "a subtitle file's name says its format" {
+    assert [daemon.media.ffmpeg.subtitle_format(name) ?? "-" for name in ["a.srt", "a.SSA", "a.en.vtt", "a.sub", "a"]] == ["srt", "ass", "webvtt", "-", "-"]
+}
+
+test "a number is written with every digit" {
+    let cases: Vec<(f64, str)> = [(0.0, "0"), (12.0, "12"), (3000.5, "3000.5"), (1.5e-7, "0.00000015"), (1e16, "10000000000000000"), (1.25e21, "1250000000000000000000"), (-1e-9, "-0.000000001")]
+    for c in cases { assert decimal(c.0) == c.1 }
+}
+
+test "what is kept makes room by dropping the oldest" {
+    let kept: Kept<u32, str> = Kept.new(2)
+    kept.put(1, "a")
+    kept.put(2, "b")
+    kept.put(1, "c")
+    kept.put(3, "d")
+    assert [kept.get(n) ?? "-" for n in [1u32, 2, 3]] == ["-", "b", "d"]
+}
+
+/// A program in `dir` that does what the shell script `text` says.
+fn script(dir: str, name: str, text: str) -> str needs { std.sys.Fs, host.Calls } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    let bytes: [u8] = text
+    std.sys.Fs.write(path, bytes.to_vec())?
+    host.set_mode(path, 0o755)?
+    path
+}
+
+test "ffprobe and ffmpeg are run, and what they say is read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("media")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        assert paces(script(root, "new", "#!/bin/sh\necho ffmpeg version 7.0 Copyright\n")?) == Option.Some(true)
+        assert paces(script(root, "old", "#!/bin/sh\necho ffmpeg version 4.4 Copyright\n")?) == Option.Some(false)
+        assert paces("$root/none") == Option.Some(false)
+        // One that does not answer in two seconds is asked again the next time.
+        assert paces(script(root, "slow", "#!/bin/sh\nexec sleep 20\n")?).is_none()
+
+        let failing = script(root, "bad", "#!/bin/sh\necho '[mov @ 0x1] moov atom not found' >&2; exit 1\n")?
+        let bad: Result<Media, core.Error> = try { probe(failing, URL, "film.mp4")? }
+        assert bad is .Err(e) && e.message == "ffprobe cannot read film.mp4: moov atom not found"
+        assert probe(script(root, "good", "#!/bin/sh\necho '{\"format\":{\"format_name\":\"avi\"}}'\n")?, URL, "film.avi")?.container == "avi"
+
+        let drawn = daemon.media.thumbnail.draw(script(root, "draw", "#!/bin/sh\nprintf jpeg\n")?, "/film", "film", 3.0)?
+        assert std.text.from_utf8_lossy(drawn) == "jpeg"
+        let damaged = script(root, "complain", "#!/bin/sh\nprintf jpeg; echo damaged >&2\n")?
+        let complained: Result<Vec<u8>, core.Error> = try { daemon.media.thumbnail.draw(damaged, "/film", "film", 3.0)? }
+        assert complained is .Err(e) && e.message == "no picture of film at 3 s: ffmpeg could not read a frame there"
+    }
+}

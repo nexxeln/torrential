@@ -1,0 +1,57 @@
+/// Small pictures of a video for the player's seek bar.
+namespace daemon.media.thumbnail
+
+/// How many ffmpeg processes make thumbnails at once. A seek bar asks for many in a row.
+pub const AT_ONCE: u64 = 2
+pub const KEPT: u64 = 500
+/// How long a request waits for its turn, in nanoseconds.
+pub const QUEUE_FOR: u64 = 3_000_000_000
+const DECODE_WITHIN: u64 = 10_000_000_000
+/// A film's bitrate varies, so the bytes of a second can be this far from where an even bitrate would put them: 8
+/// MiB, or 2% of a large file.
+const MARGIN: u64 = 8388608
+const MARGIN_SHARE: u64 = 50
+/// Seconds of video one thumbnail stands for. The seek bar asks for one at the start of each.
+pub const EVERY: u32 = 10
+
+/// Why there is no picture of `name` at `t` seconds.
+pub fn none(name: str, t: f64, why: str) -> core.Error { core.Error.new(.NotFound, "no picture of $name at ${daemon.media.decimal(t)} s: $why") }
+
+/// The error for a request that waited `QUEUE_FOR` and got no turn.
+pub fn busy() -> core.Error { core.Error.new(.DaemonUnavailable, "the engine is busy making other thumbnails").hinted("ask again in a moment") }
+
+/// The length of the video, when a frame can be read at `t` seconds of it.
+pub fn length(name: str, t: f64, media: daemon.media.Media) -> f64 fails { core.Error } {
+    let duration = media.duration ?? 0.0
+    if !(duration > 0.0) { fail none(name, t, "its length is not known") }
+    if media.video.is_none() || t >= duration { fail none(name, t, "the video has no frame there") }
+    duration
+}
+
+/// The start of the seconds the thumbnail at `t` stands for, which it is kept by.
+pub fn slot(t: f64) -> u32 {
+    let whole: u32 = if !(t > 0.0) { 0 } else if t >= 4294967295.0 { 0xffff_ffff } else { t.to_u32() }
+    whole / EVERY * EVERY
+}
+
+/// The bytes of a file of `size` that must be on disk to draw the frame `share` of the way into it: where they
+/// start and end. The container's index, at one end of the file, is not among them: the player's own reading has
+/// fetched what it needs of it, and a frame read from bytes that are missing fails in ffmpeg.
+pub fn stretch(size: u64, share: f64) -> (u64, u64) {
+    if size == 0 { return (0, 0) }
+    let margin = std.num.max<u64>(MARGIN, size / MARGIN_SHARE)
+    let place = size.to_f64() * share
+    let at = if !(place > 0.0) { 0 } else if place >= 18446744073709551616.0 { size - 1 } else { std.num.min<u64>(place.to_u64(), size - 1) }
+    (at.saturating_sub(margin), std.num.min<u64>(at.saturating_add(margin), size))
+}
+
+/// Draws the frame at `t` seconds of the video at `path`, named `name`, as a JPEG.
+pub fn draw(program: str, path: str, name: str, t: f64) -> Vec<u8> needs { std.sys.Process } fails { core.Error } {
+    let ran = match (try daemon.process.run(program, daemon.media.ffmpeg.thumbnail(path, t), .Some(DECODE_WITHIN))) {
+        .Ok(ran) => ran,
+        .Err(e) => fail if e.kind is .TimedOut { none(name, t, "ffmpeg took too long") } else { daemon.ffmpeg.cannot_run(program, e) },
+    }
+    // ffmpeg can draw a frame from damaged bytes and only complain. Such a picture is not kept.
+    if !ran.succeeded() || ran.out.is_empty() || !ran.err.is_empty() { fail none(name, t, "ffmpeg could not read a frame there") }
+    ran.out.clone()
+}

@@ -1,0 +1,278 @@
+/// What is inside a video file, as ffprobe reports it and as the web player needs it.
+namespace daemon.media
+
+/// The JSON of `GET /api/media`.
+@derive(Eq, std.Json)
+pub struct Media {
+    /// Seconds.
+    pub duration: Option<f64>
+    pub container: str
+    pub video: Option<Video>
+    pub audio: Vec<Audio>
+    pub subtitles: Vec<Subtitle>
+    /// A type for `canPlayType`, when browsers read the file's container.
+    pub direct: Option<str>
+    /// Whether the engine can convert the file as it plays.
+    pub ffmpeg: daemon.ffmpeg.Readiness
+    /// The file's own chapters, in order.
+    pub chapters: Vec<Chapter>
+}
+
+@derive(Eq, std.Json)
+pub struct Chapter {
+    /// Seconds.
+    pub start: f64
+    pub end: f64
+    pub title: Option<str>
+}
+
+@derive(Eq, std.Json)
+pub struct Video {
+    pub stream: u32
+    pub codec: str
+    /// The RFC 6381 codec string. None when MP4 cannot carry the codec.
+    pub mime: Option<str>
+    pub width: u32
+    pub height: u32
+    pub bit_depth: u8
+    pub hdr: bool
+    pub fps: Option<f64>
+}
+
+@derive(Eq, std.Json)
+pub struct Audio {
+    pub stream: u32
+    pub codec: str
+    pub channels: u32
+    pub language: Option<str>
+    pub title: Option<str>
+    pub default: bool
+}
+
+@derive(Eq, std.Json)
+pub struct Subtitle {
+    pub stream: u32
+    pub codec: str
+    pub language: Option<str>
+    pub title: Option<str>
+    pub default: bool
+    pub forced: bool
+    /// False for picture subtitles, which cannot become WebVTT.
+    pub text: bool
+}
+
+@derive(std.Json)
+struct Probe { streams: Vec<Stream> = [], format: Format = Format {}, chapters: Vec<Marked> = [] }
+
+/// A chapter as ffprobe prints it.
+@derive(std.Json)
+struct Marked { start_time: Option<str> = .None, end_time: Option<str> = .None, tags: Tags = Tags {} }
+
+@derive(std.Json)
+struct Format { format_name: str = "", duration: Option<str> = .None }
+
+@derive(std.Json)
+struct Stream {
+    index: u32 = 0
+    codec_name: str = ""
+    codec_type: str = ""
+    profile: Option<str> = .None
+    mime_codec_string: Option<str> = .None
+    width: u32 = 0
+    height: u32 = 0
+    pix_fmt: Option<str> = .None
+    level: Option<i32> = .None
+    color_transfer: Option<str> = .None
+    avg_frame_rate: Option<str> = .None
+    channels: u32 = 0
+    disposition: Disposition = Disposition {}
+    tags: Tags = Tags {}
+}
+
+@derive(std.Json)
+struct Disposition { default: u8 = 0, forced: u8 = 0, attached_pic: u8 = 0 }
+
+@derive(std.Json)
+struct Tags {
+    @std.Json(alias: "LANGUAGE") language: Option<str> = .None
+    @std.Json(alias: "TITLE") title: Option<str> = .None
+}
+
+/// Reads the JSON `ffprobe -show_format -show_streams` printed about the file named `name`.
+pub fn Media.from_ffprobe(json: [u8], name: str) -> Media fails { core.Error } {
+    let probe = match (try std.json.decode_bytes<Probe>(json)) {
+        .Ok(probe) => probe,
+        .Err(e) => fail core.Error.new(.Internal, "ffprobe printed JSON that does not parse: $e"),
+    }
+    let video: Option<Video> = .None
+    let audio: Vec<Audio> = []
+    let subtitles: Vec<Subtitle> = []
+    for s in probe.streams {
+        match s.codec_type {
+            "video" => if video.is_none() && s.disposition.attached_pic == 0 {
+                let depth = bit_depth(s.pix_fmt ?? "")
+                video = .Some(Video {
+                    stream: s.index, codec: s.codec_name.clone(), mime: video_mime(s, depth), width: s.width, height: s.height, bit_depth: depth,
+                    hdr: match s.color_transfer { .Some(transfer) => transfer == "smpte2084" || transfer == "arib-std-b67", .None => false },
+                    fps: match s.avg_frame_rate { .Some(text) => rate(text), .None => .None },
+                })
+            },
+            "audio" => audio.push(Audio {
+                stream: s.index, codec: s.codec_name.clone(), channels: s.channels, language: language(s.tags), title: said(s.tags.title), default: s.disposition.default == 1,
+            }),
+            "subtitle" => subtitles.push(Subtitle {
+                stream: s.index, codec: s.codec_name.clone(), language: language(s.tags), title: said(s.tags.title),
+                default: s.disposition.default == 1, forced: s.disposition.forced == 1, text: !is_picture(s.codec_name),
+            }),
+            _ => (),
+        }
+    }
+    let container = container(probe.format.format_name, name, video, audio)
+    let direct = direct(container, video, audio)
+    let length = number(probe.format.duration)
+    let duration: Option<f64> = match length { .Some(d) => if d > 0.0 { length } else { .None }, .None => .None }
+    let chapters: Vec<Chapter> = []
+    for c in probe.chapters {
+        if number(c.start_time) is .Some(from) { if number(c.end_time) is .Some(to) {
+            if to > from { chapters.push(Chapter { start: from, end: to, title: said(c.tags.title) }) }
+        } }
+    }
+    chapters.sort_by { a, b => total_order(a.start).cmp(total_order(b.start)) }
+    Media { duration, container, video, audio, subtitles, direct, ffmpeg: .Ready, chapters }
+}
+
+/// What the file's name and header say when ffprobe is not installed.
+pub fn Media.without_ffprobe(name: str, duration: Option<f64>, ffmpeg: daemon.ffmpeg.Readiness) -> Media {
+    let t = core.FileType.of(name) ?? core.FileType {}
+    let known = if t.kind == Option.Some(core.FileKind.Video) { t } else { core.FileType {} }
+    Media {
+        duration,
+        container: match known.ffmpeg { .Some(format) => format.text(), .None => core.extension(name) },
+        video: .None, audio: [], subtitles: [],
+        direct: match known.browser { .Some(mime) => .Some(mime.text()), .None => .None },
+        ffmpeg, chapters: [],
+    }
+}
+
+/// The audio track with this stream index, or the one a player starts with: the first marked as the default, or
+/// else the first.
+pub fn Media.audio_track(m: Media, stream: Option<u32>) -> Option<Audio> {
+    for a in m.audio { if (match stream { .Some(n) => a.stream == n, .None => a.default }) { return .Some(a.clone()) } }
+    if stream.is_none() && !m.audio.is_empty() { .Some(m.audio[0].clone()) } else { .None }
+}
+
+/// Where a number stands among all of them, zeroes of both signs and the ones that are no number included.
+fn total_order(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    if bits >> 63 == 1 { std.u64.MAX - bits } else { bits | 1u64 << 63 }
+}
+
+fn number(text: Option<str>) -> Option<f64> {
+    let n: Option<f64> = try std.num.parse_f64(text?)
+    n
+}
+
+/// A tag without the spaces around it, or None when nothing is left.
+fn said(value: Option<str>) -> Option<str> {
+    let text = core.text.trim(value?)
+    if text == "" { .None } else { .Some(text) }
+}
+
+fn language(tags: Tags) -> Option<str> {
+    let language = said(tags.language)?
+    if language == "und" { .None } else { .Some(language) }
+}
+
+/// Whether `codec` stores subtitles as pictures.
+fn is_picture(codec: str) -> bool {
+    match codec { "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub" | "dvb_teletext" => true, _ => false }
+}
+
+/// `matroska` and `webm` are one format to ffprobe. A file is WebM by its name or by holding only what WebM allows.
+fn container(format: str, name: str, video: Option<Video>, audio: Vec<Audio>) -> str {
+    let first = core.text.split(format, ",")[0]
+    if first == "mov" { return "mp4" }
+    if first == "matroska" && (core.text.ascii_lower(name).ends_with(".webm") || only_webm(video, audio)) { return "webm" }
+    first.clone()
+}
+
+fn only_webm(video: Option<Video>, audio: Vec<Audio>) -> bool {
+    let codec = match video { .Some(v) => v.codec.clone(), .None => return false }
+    for a in audio { if a.codec != "opus" && a.codec != "vorbis" { return false } }
+    codec == "vp8" || codec == "vp9" || codec == "av1"
+}
+
+fn direct(container: str, video: Option<Video>, audio: Vec<Audio>) -> Option<str> {
+    let video = video?
+    let sound: Option<str> = if audio.is_empty() { .None } else { .Some(audio[0].codec.clone()) }
+    let picture = match container {
+        "mp4" => video.mime.clone()?,
+        "webm" => if video.codec == "vp8" || video.codec == "vp9" { video.codec.clone() } else { video.mime.clone()? },
+        _ => return .None,
+    }
+    let codecs = match sound {
+        .Some(codec) => "$picture, ${if container == "mp4" { mp4_sound(codec) } else { codec }}",
+        .None => picture,
+    }
+    .Some("video/$container; codecs=\"$codecs\"")
+}
+
+fn mp4_sound(codec: str) -> str {
+    match codec {
+        "aac" => "mp4a.40.2", "ac3" => "ac-3", "eac3" => "ec-3", "mp3" => "mp4a.6B", "dts" => "dtsc", "truehd" => "mlpa",
+        _ => codec.clone(),
+    }
+}
+
+/// The codec string of a video stream inside MP4. ffprobe gives one for some codecs.
+fn video_mime(s: Stream, bit_depth: u8) -> Option<str> {
+    let profile = s.profile ?? ""
+    let level = match s.level { .Some(level) => if level > 0 { level.to_u64() } else { 0 }, .None => 0 }
+    let given = (s.mime_codec_string ?? "").clone()
+    if s.codec_name == "vp8" { return .None }
+    if s.codec_name == "hevc" {
+        // The engine tags HEVC `hvc1` when it converts, which Safari needs.
+        if given != "" { return .Some(match core.text.split_once(given, "hev1") { .Some(p) => "${p.0}hvc1${p.1}", .None => given }) }
+        let kind = match profile { "Main" => "1.6", "Main 10" => "2.4", _ => "4.10" }
+        return .Some("hvc1.$kind.L${if level == 0 { 120 } else { level }}.B0")
+    }
+    if given != "" { return .Some(given) }
+    match s.codec_name {
+        "h264" => {
+            let kind = match profile {
+                "Baseline" | "Constrained Baseline" => "42",
+                "Main" => "4d",
+                "Extended" => "58",
+                "High 10" | "High 10 Intra" => "6e",
+                "High 4:2:2" | "High 4:2:2 Intra" => "7a",
+                "High 4:4:4 Predictive" | "High 4:4:4 Intra" => "f4",
+                _ => "64",
+            }
+            .Some("avc1.${kind}00${std.text.fmt_hex_u64(if level == 0 { 40 } else { level }, 2)}")
+        }
+        "av1" => {
+            let kind = match profile { "High" => "1", "Professional" => "2", _ => "0" }
+            .Some("av01.$kind.${core.text.two(if level == 0 { 8 } else { level })}M.${core.text.two(bit_depth.to_u64())}")
+        }
+        "vp9" => {
+            let n = core.text.parse_u64(core.text.after(profile, "Profile ") ?? "") ?? 0
+            .Some("vp09.${core.text.two(if n > 255 { 0 } else { n })}.${core.text.two(if level == 0 { 40 } else { level })}.${core.text.two(bit_depth.to_u64())}")
+        }
+        _ => .None,
+    }
+}
+
+/// Bits per color sample, read from a pixel format such as `yuv420p10le`.
+fn bit_depth(pix_fmt: str) -> u8 {
+    let end = pix_fmt.len()
+    for tail in ["le", "be"] { while pix_fmt[0..end].ends_with(tail) { end -= 2 } }
+    let format = pix_fmt[0..end].clone()
+    if format.ends_with("16") { 16 } else if format.ends_with("14") { 14 } else if format.ends_with("12") { 12 } else if format.ends_with("10") { 10 } else { 8 }
+}
+
+/// A rate such as `24000/1001` as frames per second.
+fn rate(text: str) -> Option<f64> {
+    let (frames, seconds) = core.text.split_once(text, "/")?
+    let (frames, seconds) = (number(.Some(frames))?, number(.Some(seconds))?)
+    if frames > 0.0 && seconds > 0.0 { .Some(std.f64.round(frames / seconds * 1000.0) / 1000.0) } else { .None }
+}
