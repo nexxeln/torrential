@@ -3,5 +3,5 @@ Package {
     name: "host"
     caps: [.Fs, .Net]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
-    ffi: Ffi { symbols: ["chmod", "geteuid", "statfs", "statvfs", "realpath", "syscall", "renameatx_np", "gethostname", "getifaddrs", "freeifaddrs", "setsockopt", "memcpy", "strncpy"] }
+    ffi: Ffi { symbols: ["chmod", "removexattr", "geteuid", "statfs", "statvfs", "realpath", "syscall", "renameatx_np", "gethostname", "getifaddrs", "freeifaddrs", "setsockopt", "memcpy", "strncpy"] }
 }

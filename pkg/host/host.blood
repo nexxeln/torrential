@@ -5,6 +5,7 @@ namespace host
 pub shareable extern service Calls {
     fn geteuid() -> u32 = "geteuid";
     fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    @target(os = "macos") fn removexattr(@ptr path: [u8], @ptr name: [u8], options: i32) -> i32 fails { std.os.Errno } = "removexattr";
     fn statfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statfs";
     fn statvfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statvfs";
     fn realpath(@ptr path: [u8], @ptr mut out: [u8]) -> i64 = "realpath";
@@ -40,6 +41,21 @@ pub fn real_path(path: str) -> Option<str> needs { Calls } {
     let end: u64 = 0
     while end < 4096 && out[end] != 0 { end += 1 }
     .Some(std.text.from_utf8_lossy(out[0..end]))
+}
+
+/// macOS says so when a file has no such attribute, and its flag to work on a link itself.
+const ENOATTR: i32 = 93
+const XATTR_NOFOLLOW: i32 = 1
+
+/// Clears the quarantine mark macOS can put on a downloaded program, which stops it running. A file without the mark is
+/// left as it is.
+pub fn unquarantine(path: str) needs { Calls } fails { std.sys.IoError } {
+    if std.os.target() is .MacOs {
+        try { let _ = Calls.removexattr(terminated(path)?, "com.apple.quarantine\0", XATTR_NOFOLLOW)? } catch {
+            std.os.Errno { code } => if code != ENOATTR { fail std.sys.io_of(code, path) },
+            _ => ?,
+        }
+    }
 }
 
 /// The type of the file system `path` is on, when it is one that works over a network, where SQLite's
