@@ -135,10 +135,10 @@ pub fn Titles.spinning(t: Titles) -> bool {
 /// A series' episodes in the order a person watches them: each season in turn, specials last. A film has none.
 pub fn episodes(page: core.TitlePage) -> Vec<core.EpisodeInfo> {
     let order = [i for i in 0..page.details.seasons.len()]
-    order.sort_by { a, b =>
+    core.sort_by(mut order, { a, b =>
         let (x, y) = (page.details.seasons[a].number, page.details.seasons[b].number)
         if (x == 0) != (y == 0) { if x == 0 { .Greater } else { .Less } } else { x.cmp(y) }
-    }
+    })
     let out: Vec<core.EpisodeInfo> = []
     for i in order { for e in page.details.seasons[i].episodes { out.push(e.clone()) } }
     out

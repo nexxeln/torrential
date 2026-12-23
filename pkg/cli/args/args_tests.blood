@@ -26,6 +26,32 @@ fn names_are_new(s: Spec) {
 
 test "every name in the table is there once, and what an argument needs or excludes is there" { names_are_new(program()) }
 
+fn values_are_named(s: Spec) {
+    // A word the table's reader does not know becomes the name of the value.
+    for a in s.args { assert a.value_name == std.text.upper(a.value_name) }
+    for c in s.commands { values_are_named(c) }
+}
+
+test "the table has no word its reader does not know" { values_are_named(program()) }
+
+test "a command that is named comes whole, and the others with what a list of them says" {
+    let all = program()
+    for c in all.commands {
+        for name in [c.name.clone(), c.alias.clone()] {
+            if name.is_empty() { continue }
+            let some = program_for(["--json", name.clone()])
+            assert help(some, "torrential", true, 100, false) == help(all, "torrential", true, 100, false)
+            match some.command(name) {
+                .Some(found) => {
+                    assert help(found, c.name, true, 100, false) == help(c, c.name, true, 100, false)
+                    assert found.commands.len() == c.commands.len()
+                }
+                .None => assert false,
+            }
+        }
+    }
+}
+
 test "get reads repeated globs and sizes" {
     let m = read_line(["get", "6bc1af", "--files", "*.mp4", "--files", "*.srt", "--max-size", "60GiB"])?
     assert m.command == "get"

@@ -263,9 +263,9 @@ pub fn State.results(s: State) -> Vec<u64> {
     }
     match s.sort {
         .BestMatch => {}
-        .Seeds => shown.sort_by { a, b => most(search.releases[a].seeders, search.releases[b].seeders) },
-        .Size => shown.sort_by { a, b => most(search.releases[a].size, search.releases[b].size) },
-        .Age => shown.sort_by { a, b => most(search.releases[a].published, search.releases[b].published) },
+        .Seeds => core.sort_by(mut shown, { a, b => most(search.releases[a].seeders, search.releases[b].seeders) }),
+        .Size => core.sort_by(mut shown, { a, b => most(search.releases[a].size, search.releases[b].size) }),
+        .Age => core.sort_by(mut shown, { a, b => most(search.releases[a].published, search.releases[b].published) }),
     }
     shown
 }
@@ -315,7 +315,7 @@ pub fn State.rate(s: State) -> u64 {
 pub fn State.resort(mut s: State) {
     for i in 1..s.downloads.len() {
         if ordered(s.downloads[i - 1], s.downloads[i]) == .Greater {
-            s.downloads.sort_by { a, b => ordered(a, b) }
+            core.sort_by(mut s.downloads, { a, b => ordered(a, b) })
             return
         }
     }

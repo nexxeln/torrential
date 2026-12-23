@@ -1,416 +1,114 @@
 namespace cli.args
 
-const DOWNLOAD_IDS: str = "Download IDs from torrential status"
-const DOWNLOAD_ID: str = "A download ID from torrential status"
-const EPISODE: str = "With a series ID, the episode, such as s03e05 or 3x05"
-const GLOBS: str = "Download only files matching this glob or exact path. `*` matches across folders and case is ignored. Repeat to add more"
-
 /// The flags of `torrential setup` with their values, for messages that say how to change a setting.
 pub const SETUP_FLAGS: str = "torrential setup --screen phone|laptop|tv|tv-4k|auto --max-size 8GB|none --playback hevc-hdr|hevc|h264|auto --language auto|hi --updates notify|auto|off"
 
 /// torrential, with every command and argument it takes.
-pub fn program() -> Spec {
-    finish(Spec {
+pub fn program() -> Spec { read_table(.None) }
+
+/// The same for a command line of `words`. Commands it does not name come without their arguments, which saves most of the
+/// reading.
+pub fn program_for(words: Vec<str>) -> Spec { read_table(.Some(words.clone())) }
+
+fn read_table(named: Option<Vec<str>>) -> Spec {
+    let top = Spec {
         name: "torrential",
         about: "Search torrent indexes and download torrents",
         after: "Examples:\n  torrential search arch linux iso\n  torrential get 9b5212 --dir ~/isos\n  torrential wait 9b5212\n  torrential titles night of the living dead\n  torrential play tt0063350\n\nAgents: run torrential skill install to add the torrential skill.",
-        commands: [
-            search(), titles(), title(), sources(), files(), get(), play(), web(), devices(), indexers(), tv(), connect(),
-            pull(), status(), wait(), pause(), resume(), rm(), verify(), setup(), doctor(), tui(), engine(), server(),
-            schema(), completions(), skill(), update(),
-        ],
-    }, true)
+    }
+    // Whether the command being read is one the caller wants whole.
+    let whole = true
+    let from: u64 = 0
+    while from < TABLE.len() {
+        let end = std.text.find_from(TABLE, "\n", from) ?? TABLE.len()
+        let line: view str = TABLE[from..end]
+        from = end + 1
+        if line.byte(0) == '+' {
+            let c = read_command(line[1..])
+            whole = match named { .Some(words) => core.text.has(words, c.name) || !c.alias.is_empty() && core.text.has(words, c.alias), .None => true }
+            top.commands.push(move c)
+        } else if whole {
+            let last = top.commands.len() - 1
+            top.commands[last].read_line(std.text.trim_start(line))
+        }
+    }
+    finish(move top, true)
 }
 
-fn downloads(move a: Arg) -> Arg { Arg { downloads: true, ..a } }
+fn read_command(line: str) -> Spec {
+    let (head, about) = core.text.split_once(line, "|") ?? (line.clone(), "")
+    let c = Spec { name: "", about }
+    for part in core.text.split(head, " ") {
+        if part == "hidden" { c.hidden = true }
+        else if part == "partial" { c.needs_command = true }
+        else if part.starts_with("alias=") { c.alias = part[6..].clone() }
+        else { c.name = part.clone() }
+    }
+    c
+}
 
-fn search() -> Spec {
-    Spec {
-        name: "search",
-        about: "Search the enabled sources",
-        after: "Examples:\n  torrential search ubuntu 24.04 desktop --limit 5\n  torrential search night of the living dead --source archive.org",
-        args: [
-            places("words", "WORDS", "Words to search for"),
-            adds("source", "NAME", "Search only this source. Repeat to add more"),
-            picks("category", words(["video", "audio", "software", "book", "game", "dataset", "other"]), "", "Show only this kind of content"),
-            option("min-seeds", "N", .Whole(0, 4_294_967_295), "Hide results with fewer reported seeders, and results with unknown seeders"),
-            option("max-size", "SIZE", .Size, "Hide results larger than this, for example 8GiB, and results with unknown size"),
-            picks("sort", words(["relevance", "seeds", "size", "age"]), "relevance", "Sort order. The default, relevance, ranks match quality above seed count"),
-            Arg { default: "10", ..option("limit", "N", .Whole(1, 65_535), "Number of results to show") },
-            Arg { default: "6s", ..option("timeout", "DURATION", .Duration, "Stop waiting for slow sources after this long") },
-            flag("adult", "adult", "Include adult results"),
-            flag("fresh", "fresh", "Skip the result cache"),
-        ],
+/// Takes in a line about the command `s`, or about the last of its commands.
+fn Spec.read_line(mut s: Spec, line: str) {
+    if line.byte(0) == '+' {
+        s.commands.push(read_command(line[1..]))
+        return
+    }
+    if !s.commands.is_empty() {
+        let last = s.commands.len() - 1
+        s.commands[last].read_line(line)
+        return
+    }
+    match line.byte(0) {
+        '>' => s.after.push(if s.after.is_empty() { "Examples:\n  ${line[2..]}" } else { "\n  ${line[2..]}" }),
+        '=' => {
+            let (name, help) = core.text.split_once(line[1..], "|") ?? (line.clone(), "")
+            let last = s.args.len() - 1
+            s.args[last].choices.push(Choice { name, help })
+        }
+        _ => s.args.push(read_argument(line)),
     }
 }
 
-fn titles() -> Spec {
-    Spec {
-        name: "titles",
-        about: "Find films and series by name",
-        after: "Examples:\n  torrential titles night of the living dead\n  torrential titles harbor lights --json",
-        args: [places("words", "WORDS", "Words of the name")],
+fn read_argument(line: str) -> Arg {
+    let (head, help) = core.text.split_once(line, "|") ?? (line.clone(), "")
+    let parts = core.text.split(head, " ")
+    let name = parts[0].clone()
+    let a = if name.starts_with("--") { flag(name[2..].clone()) } else { Arg { id: name[1..name.len() - 1].clone() } }
+    a.help = help
+    for part in parts[1..] {
+        let (key, value) = core.text.split_once(part, "=") ?? (part.clone(), "")
+        match key {
+            "required" => a.required = true,
+            "repeats" => a.repeats = true,
+            "many" => a.most = std.u64.MAX,
+            "most" => a.most = core.text.parse_u64(value) ?? 1,
+            "unless" => a.unless = value.clone(),
+            "conflicts" => a.conflicts = value.clone(),
+            "default" => a.default = value.clone(),
+            "downloads" => a.downloads = true,
+            "of" => {
+                a.reads = .Word
+                a.choices = [Choice { name: word.clone(), help: "" } for word in core.text.split(value, ",")]
+            }
+            "whole" => {
+                let (least, most) = core.text.split_once(value, "..") ?? (value.clone(), "")
+                a.reads = .Whole((core.text.parse_u64(least) ?? 0).to_i64(), (core.text.parse_u64(most) ?? 0).to_i64())
+            }
+            "word" => a.reads = .Word,
+            "path" => a.reads = .Path,
+            "size" => a.reads = .Size,
+            "limit" => a.reads = .Limit,
+            "language" => a.reads = .Language,
+            "duration" => a.reads = .Duration,
+            "time" => a.reads = .Time,
+            _ => {
+                a.value_name = key.clone()
+                a.reads = .Text
+            }
+        }
     }
+    a
 }
 
-fn title() -> Spec {
-    Spec {
-        name: "title",
-        about: "Show a film, or a series and its episodes, with where you stopped",
-        after: "Examples:\n  torrential title tt0063350\n  torrential title tt9999901 --json",
-        args: [place("id", "ID", "A title ID from torrential titles, such as tt0063350")],
-    }
-}
-
-fn sources() -> Spec {
-    Spec {
-        name: "sources",
-        about: "List the torrents of a film or an episode, in the order play tries them",
-        after: "Examples:\n  torrential sources tt0063350\n  torrential sources tt0903747 s03e05\n  torrential sources tt0903747",
-        args: [
-            place("video", "VIDEO", "A film or an episode: tt0063350, tt0903747:3:5, or a series ID for its next episode"),
-            Arg { required: false, ..place("episode", "EPISODE", EPISODE) },
-        ],
-    }
-}
-
-fn files() -> Spec {
-    Spec {
-        name: "files",
-        about: "List the files in a torrent, fetching its metadata if needed",
-        after: "Examples:\n  torrential files 6bc1af\n  torrential files 6bc1af --files '*.mp4' --files '*.srt'",
-        args: [
-            downloads(place("reference", "REF", "An ID prefix, infohash, magnet link, .torrent file, or .torrent URL")),
-            adds("files", "GLOB", "List only files matching this glob or exact path, the same way get --files selects them. `*` matches across folders and case is ignored. Repeat to add more"),
-        ],
-    }
-}
-
-fn get() -> Spec {
-    Spec {
-        name: "get",
-        about: "Start a download, or change its file selection",
-        after: "Examples:\n  torrential get 9b5212\n  torrential get 'magnet:?xt=urn:btih:…' --dir ~/isos\n  torrential get 6bc1af --files '*.mp4' --dry-run\n  torrential get tt0063350",
-        args: [
-            downloads(place("reference", "REF", "An ID prefix, infohash, magnet link, .torrent file, or .torrent URL, or a title ID such as tt0063350 or tt0903747:3:5")),
-            Arg { required: false, ..place("episode", "EPISODE", EPISODE) },
-            option("source", "ID", .Text, "With a title ID, download only this one of its torrents, by an ID from torrential sources"),
-            adds("files", "GLOB", GLOBS),
-            option("dir", "DIR", .Path, "The folder to download into"),
-            option("max-size", "SIZE", .Size, "The largest download allowed, for example 120GiB. Defaults to the max size from torrential setup, or 50 GiB"),
-            flag("dry_run", "dry-run", "Print the selected size, destination, free space, and conflicts without downloading"),
-        ],
-    }
-}
-
-fn play() -> Spec {
-    Spec {
-        name: "play",
-        about: "Play a video in your media player while it downloads",
-        after: "Examples:\n  torrential play tt0063350\n  torrential play tt0903747 s03e05\n  torrential play tt0063350 --source 4c1e9a\n  torrential play night of the living dead\n  torrential play 6bc1af --json",
-        args: [
-            downloads(places("words", "WORDS", "A title ID such as tt0063350, tt0903747:3:5, or tt0903747 s03e05, a download or search result ID, magnet link, infohash, or .torrent file or URL, or words to search for")),
-            option("source", "ID", .Text, "With a title ID, play only this one of its torrents, by an ID from torrential sources"),
-            option("dir", "DIR", .Path, "The folder to download into, if this starts a new download"),
-        ],
-    }
-}
-
-fn web() -> Spec {
-    Spec {
-        name: "web",
-        about: "Open the web app, to search and watch in your browser",
-        after: "Examples:\n  torrential web\n  torrential web --no-open",
-        args: [flag("no_open", "no-open", "Print the address without opening a browser")],
-    }
-}
-
-fn devices() -> Spec {
-    Spec {
-        name: "devices",
-        about: "List, add, or remove the phones and TVs that watch from this computer",
-        after: "Examples:\n  torrential devices\n  torrential devices add\n  torrential devices remove 3f9a0c2e --json",
-        commands: [
-            Spec { name: "list", about: "List the paired devices and the open code, the default" },
-            Spec { name: "add", about: "Show a code and a QR code that let one more phone or TV in for 10 minutes" },
-            Spec { name: "remove", about: "Lock a device out at once", args: [place("id", "ID", "A device ID from torrential devices")] },
-        ],
-    }
-}
-
-fn indexers() -> Spec {
-    Spec {
-        name: "indexers",
-        about: "List, add, or remove the Torznab indexers the engine searches, such as Jackett's or Prowlarr's",
-        after: "Examples:\n  torrential indexers\n  torrential indexers add http://127.0.0.1:9696 --key <prowlarr api key>\n  torrential indexers add http://127.0.0.1:9117 --key <jackett api key>\n  torrential indexers add http://127.0.0.1:3333/torznab --name bitmagnet\n  torrential indexers remove thepiratebay --json",
-        commands: [
-            Spec { name: "list", about: "List the indexers, whether each answers now, and their categories, the default" },
-            Spec {
-                name: "add",
-                about: "Check a Torznab feed, or Prowlarr's or Jackett's own address, and add each indexer it has",
-                args: [
-                    place("url", "URL", "A Torznab feed URL, or the address of Prowlarr or Jackett"),
-                    option("name", "NAME", .Text, "The name to search it by with --source, for one feed"),
-                    option("key", "KEY", .Text, "The API key, from the settings page of Jackett or Prowlarr"),
-                ],
-            },
-            Spec {
-                name: "remove",
-                about: "Stop searching an indexer, and take it out of config.yaml",
-                args: [place("name", "NAME", "A name from torrential indexers")],
-            },
-        ],
-    }
-}
-
-/// The TV a command is for, when more than one plays.
-fn playing_tv() -> Arg {
-    option("tv", "NAME", .Text, "The TV, by a part of its name, its address, or its ID from torrential tv, when more than one plays")
-}
-
-fn tv() -> Spec {
-    Spec {
-        name: "tv",
-        about: "List the TVs on the home network, play on one, and control what plays",
-        after: "Examples:\n  torrential tv\n  torrential tv play tt0063350\n  torrential tv play tt0903747 s03e05 --tv bedroom\n  torrential tv play 6bc1af --json\n  torrential tv pause\n  torrential tv seek 1:02:30",
-        commands: [
-            Spec { name: "list", about: "List the TVs on the home network and what plays on them, the default" },
-            Spec {
-                name: "play",
-                about: "Play a film, an episode, or a torrent's video on a TV",
-                args: [
-                    Arg { most: 2, ..downloads(places("words", "WORDS", "A title ID such as tt0063350, tt0903747:3:5, or tt0903747 s03e05, or a download or search result ID, magnet link, infohash, or .torrent file or URL")) },
-                    option("tv", "NAME", .Text, "The TV, by a part of its name, its address, or its ID from torrential tv, when more than one answers"),
-                    option("source", "ID", .Text, "With a title ID, play only this one of its torrents, by an ID from torrential sources"),
-                    option("file", "INDEX", .Whole(0, 4_294_967_295), "With a torrent, the index of the file to play, from torrential files"),
-                    option("subtitle", "INDEX", .Whole(0, 4_294_967_295), "The index of a subtitle file of the same torrent to show, from torrential files"),
-                    option("at", "TIME", .Time, "Start at this time, such as 1:02:30 or 90s, instead of where you stopped"),
-                ],
-            },
-            Spec { name: "pause", about: "Pause what plays on the TV", args: [playing_tv()] },
-            Spec { name: "resume", about: "Resume what plays on the TV", args: [playing_tv()] },
-            Spec { name: "seek", about: "Go to a time in the video", args: [Arg { reads: .Time, ..place("time", "TIME", "Such as 1:02:30, 90s, or 5m") }, playing_tv()] },
-            Spec { name: "volume", about: "Set the TV's volume", args: [Arg { reads: .Whole(0, 100), ..place("level", "LEVEL", "From 0 to 100") }, playing_tv()] },
-            Spec { name: "stop", about: "Stop what plays on the TV", args: [playing_tv()] },
-        ],
-    }
-}
-
-fn connect() -> Spec {
-    Spec {
-        name: "connect",
-        about: "Drive the engine on another machine, such as a server or a NAS, or this machine's again",
-        after: "Examples:\n  torrential connect http://nas.local:47919/pair#123456\n  torrential connect my-server --code 123456\n  torrential connect --local",
-        args: [
-            Arg {
-                required: false, unless: "local", conflicts: "local",
-                ..place("address", "ADDRESS", "The engine's address: the link torrential devices add shows there, a URL, a host:port, or a machine's name, such as its Tailscale name")
-            },
-            Arg { conflicts: "local", ..option("code", "CODE", .Text, "The code torrential devices add shows on the engine's machine") },
-            flag("local", "local", "Drive this machine's engine again"),
-        ],
-    }
-}
-
-fn pull() -> Spec {
-    Spec {
-        name: "pull",
-        about: "Copy a finished download from the engine on another machine to this one",
-        after: "Examples:\n  torrential pull 9b5212\n  torrential pull 4c1e9a --files '*.mp4' --dir ~/Movies",
-        args: [
-            downloads(place("reference", "ID", DOWNLOAD_ID)),
-            adds("files", "GLOB", "Copy only files matching this glob or exact path. Repeat to add more"),
-            option("dir", "DIR", .Path, "The folder to copy into. Defaults to the download folder on this machine"),
-        ],
-    }
-}
-
-fn status() -> Spec {
-    Spec {
-        name: "status",
-        about: "List downloads, or show one in detail",
-        args: [Arg { required: false, ..downloads(places("references", "ID", "Download IDs from torrential status. Omit to list every download")) }],
-    }
-}
-
-fn wait() -> Spec {
-    Spec {
-        name: "wait",
-        about: "Follow downloads until they finish or the timeout is reached",
-        after: "Examples:\n  torrential wait 9b5212\n  torrential wait 9b5212 --timeout 110m\n  torrential wait 9b5212 --until metadata",
-        args: [
-            downloads(places("references", "ID", DOWNLOAD_IDS)),
-            picks("until", words(["done", "metadata"]), "done", "Stop when the download is done, or as soon as its file list is available"),
-            option("timeout", "DURATION", .Duration, "Stop waiting after this long. Defaults to 100s, or no limit in an interactive terminal"),
-        ],
-    }
-}
-
-fn pause() -> Spec {
-    Spec { name: "pause", about: "Pause downloads and return once disk writes stop", args: [downloads(places("references", "ID", DOWNLOAD_IDS))] }
-}
-
-fn resume() -> Spec {
-    Spec {
-        name: "resume",
-        about: "Resume downloads, or retry failed ones",
-        args: [
-            Arg { required: false, unless: "all", ..downloads(places("references", "ID", DOWNLOAD_IDS)) },
-            Arg { conflicts: "references", ..flag("all", "all", "Resume every paused or failed download") },
-        ],
-    }
-}
-
-fn rm() -> Spec {
-    Spec {
-        name: "rm",
-        about: "Remove downloads from the list. A play's files go with it, and other files stay unless --delete moves them to the Trash",
-        after: "Examples:\n  torrential rm 9b5212\n  torrential rm 9b5212 --delete --json",
-        args: [
-            downloads(places("references", "ID", DOWNLOAD_IDS)),
-            flag("delete", "delete", "Move the files of a download in your own folder to the Trash too"),
-        ],
-    }
-}
-
-fn verify() -> Spec {
-    Spec {
-        name: "verify",
-        about: "Re-hash the data on disk and report damaged pieces",
-        args: [downloads(place("reference", "ID", DOWNLOAD_ID)), flag("repair", "repair", "Download damaged pieces again")],
-    }
-}
-
-fn setup() -> Spec {
-    Spec {
-        name: "setup",
-        about: "Show or change ranking and update settings",
-        after: "Examples:\n  torrential setup\n  torrential setup --screen tv-4k\n  torrential setup --screen auto --max-size none\n  torrential setup --updates auto",
-        args: [
-            picks("screen", [
-                Choice { name: "phone", help: "A phone or tablet: 720p" },
-                Choice { name: "laptop", help: "A laptop or monitor: 1080p" },
-                Choice { name: "tv", help: "A 1080p TV" },
-                Choice { name: "tv-4k", help: "A 4K TV: 2160p" },
-                Choice { name: "auto", help: "This machine's largest display" },
-            ], "", "The screen you watch on, if it is not this machine's display. auto uses the detected display"),
-            option("max-size", "SIZE", .Limit, "Default size limit for get when --max-size is not passed, for example 8GB, or none"),
-            picks("playback", [
-                Choice { name: "hevc-hdr", help: "HEVC (x265) and HDR" },
-                Choice { name: "hevc", help: "HEVC but not HDR" },
-                Choice { name: "h264", help: "H.264 (x264) only, which every player supports" },
-                Choice { name: "auto", help: "HEVC, and HDR when this machine's display supports it" },
-            ], "", "The formats your player supports, if they differ from this machine's. auto uses the detected formats"),
-            option("language", "LANGUAGE", .Language, "The language films and shows play in when a source has it, such as hi or Hindi. auto plays each in the language it was made in"),
-            picks("updates", [
-                Choice { name: "notify", help: "Show a notice when a newer version is available" },
-                Choice { name: "auto", help: "Install newer versions in the background, and switch to them when nothing is playing" },
-                Choice { name: "off", help: "Never check for newer versions" },
-            ], "", "How to handle new versions: show a notice, install in the background, or never check"),
-        ],
-    }
-}
-
-fn doctor() -> Spec {
-    Spec {
-        name: "doctor",
-        about: "Diagnose sandbox, disk, state, engine, config, and sources",
-        args: [flag("network", "network", "Also query each enabled source once and report its result and response time")],
-    }
-}
-
-fn tui() -> Spec { Spec { name: "tui", about: "Open the terminal UI, the default when no command is given in a terminal" } }
-
-fn engine() -> Spec {
-    Spec {
-        name: "engine",
-        alias: "daemon",
-        about: "Inspect or manage the engine process",
-        needs_command: true,
-        commands: [
-            Spec { name: "status", about: "Show whether the engine is running" },
-            Spec { name: "stop", about: "Stop the engine after it saves its state" },
-            Spec { name: "install", about: "Start the engine at login with launchd or systemd" },
-            Spec { name: "uninstall", about: "Remove the login service" },
-            Spec {
-                name: "run",
-                about: "Run the engine in the foreground",
-                hidden: true,
-                args: [
-                    flag("service", "service", "Started by launchd or systemd, which start the engine again when it exits to switch to an installed update"),
-                    option("http-port", "PORT", .Whole(0, 65_535), "The port for the web app and players when the one used last is not free, 0 for any"),
-                    flag("server", "server", "Run as a server, as `server: true` in config.yaml does: on the network from the start, with nothing paired. The container image runs the engine this way"),
-                ],
-            },
-            Spec { name: "launch", about: "The short-lived middle process of the detached start", hidden: true },
-            Spec {
-                name: "interrupt",
-                about: "Asks the engine with this process ID to stop, as `engine stop` does with one that does not answer: SIGTERM, or Ctrl-C on its console on Windows",
-                hidden: true,
-                args: [Arg { reads: .Whole(0, 4_294_967_295), ..place("pid", "PID", "") }],
-            },
-        ],
-    }
-}
-
-fn server() -> Spec {
-    Spec {
-        name: "server",
-        about: "Run the engine as a server on Linux: it starts at boot without a login, and paired devices reach it from anywhere",
-        after: "Examples:\n  torrential server install\n  torrential server uninstall --json",
-        needs_command: true,
-        commands: [
-            Spec { name: "install", about: "Start the engine at boot, keep it on the network, and show a code that pairs the first device" },
-            Spec { name: "uninstall", about: "Go back to an engine that starts at login and listens on the network only while a device is paired" },
-        ],
-    }
-}
-
-fn schema() -> Spec { Spec { name: "schema", about: "Print every command, flag, exit code, and error code as JSON" } }
-
-fn completions() -> Spec {
-    Spec {
-        name: "completions",
-        about: "Print shell completion setup",
-        args: [Arg { reads: .Word, choices: words(["bash", "zsh", "fish", "elvish", "powershell"]), ..place("shell", "SHELL", "") }],
-    }
-}
-
-/// Which copies of the skill a command is for.
-fn copies() -> Vec<Arg> {
-    [
-        picks("agent", words(["agents", "claude", "all"]), "all", "`agents` is the shared .agents/skills copy that Codex, Gemini CLI, Cursor, and others read. `claude` links .claude/skills to it"),
-        picks("scope", words(["user", "project"]), "user", "`user` installs under your home folder, `project` under the current folder"),
-    ]
-}
-
-fn skill() -> Spec {
-    let install = copies()
-    install.push(flag("force", "force", "Replace a copy that was edited or that torrential did not write"))
-    Spec {
-        name: "skill",
-        about: "Install, check, or print the torrential skill for coding agents",
-        needs_command: true,
-        commands: [
-            Spec {
-                name: "install",
-                about: "Install the skill where coding agents load it",
-                after: "Examples:\n  torrential skill install\n  torrential skill install --agent claude --scope project",
-                args: install,
-            },
-            Spec { name: "status", about: "Show whether each installed copy matches this binary", args: copies() },
-            Spec { name: "show", about: "Print the skill bundled with this binary" },
-            Spec { name: "uninstall", about: "Remove the copies torrential wrote, and keep any that were edited", args: copies() },
-            Spec { name: "refresh", about: "Rewrite the copies an older torrential wrote and nobody edited, after torrential update", hidden: true },
-        ],
-    }
-}
-
-fn update() -> Spec {
-    Spec {
-        name: "update",
-        about: "Install the latest version, or check whether a newer one is available",
-        after: "Examples:\n  torrential update\n  torrential update --check",
-        args: [flag("check", "check", "Report the latest version without installing it")],
-    }
-}
+/// An option without a value.
+fn flag(long: str) -> Arg { Arg { id: long.replace("-", "_"), long: long.clone(), reads: .Flag } }

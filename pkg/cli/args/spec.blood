@@ -120,7 +120,8 @@ fn finish(move s: Spec, top: bool) -> Spec {
         a.order = next
         next += 1
     }
-    let json = flag("json", "json", "Print JSON on stdout instead of text")
+    let json = flag("json")
+    json.help = "Print JSON on stdout instead of text"
     json.everywhere = true
     json.order = 0
     if top { s.args.push(json.clone()) }
@@ -135,26 +136,3 @@ fn finish(move s: Spec, top: bool) -> Spec {
     s.commands = [finish(c.clone(), false) for c in s.commands]
     move s
 }
-
-fn flag(id: str, long: str, help: str) -> Arg { Arg { id: id.clone(), long: long.clone(), help: help.clone(), reads: .Flag } }
-
-fn option(long: str, value_name: str, reads: Reads, help: str) -> Arg {
-    Arg { id: long.replace("-", "_"), long: long.clone(), value_name: value_name.clone(), reads, help: help.clone() }
-}
-
-/// An option that adds to what it had each time.
-fn adds(long: str, value_name: str, help: str) -> Arg { Arg { repeats: true, ..option(long, value_name, .Text, help) } }
-
-/// An option that takes one of `choices`.
-fn picks(long: str, choices: Vec<Choice>, default: str, help: str) -> Arg {
-    let name = std.text.upper(long)
-    Arg { choices: choices.clone(), default: default.clone(), ..option(long, name, .Word, help) }
-}
-
-fn words(names: [str]) -> Vec<Choice> { [Choice { name: n.clone(), help: "" } for n in names] }
-
-/// An argument that must stand at its place.
-fn place(id: str, value_name: str, help: str) -> Arg { Arg { id: id.clone(), value_name: value_name.clone(), help: help.clone(), required: true } }
-
-/// The arguments from this place on, one or more of them.
-fn places(id: str, value_name: str, help: str) -> Arg { Arg { repeats: true, most: std.u64.MAX, ..place(id, value_name, help) } }

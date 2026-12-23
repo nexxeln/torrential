@@ -102,7 +102,7 @@ fn arranged(list: Vec<Candidate>) -> Vec<Candidate> {
     let out: Vec<Candidate> = []
     for tag in tags {
         let group = [c.clone() for c in kept if c.tag == tag]
-        group.sort_by { a, b => a.order.cmp(b.order) }
+        core.sort_by(mut group, { a, b => a.order.cmp(b.order) })
         for c in group { out.push(c.clone()) }
     }
     out
@@ -118,7 +118,7 @@ fn commands(spec: cli.args.Spec, text: str) -> Vec<Candidate> {
         }
     }
     out = starting(out, text)
-    out.sort_by { a, b => a.value.cmp(b.value) }
+    core.sort_by(mut out, { a, b => a.value.cmp(b.value) })
     out
 }
 
@@ -189,6 +189,6 @@ fn paths(text: str, cwd: str, home: Option<str>) -> Vec<Candidate> needs { std.s
         let path = if folder.is_empty() { e.name.clone() } else { daemon.files.join(folder, e.name) }
         out.push(Candidate { value: if is_folder { "$path$sep" } else { path }, hidden: e.name.starts_with(".") })
     }
-    out.sort_by { a, b => a.value.cmp(b.value) }
+    core.sort_by(mut out, { a, b => a.value.cmp(b.value) })
     out
 }

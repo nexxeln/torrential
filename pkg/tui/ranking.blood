@@ -39,7 +39,7 @@ pub fn Ranking.choices(r: Ranking, row: Row) -> Vec<core.Preferences> {
         .MaxSize => {
             let caps = [cap for cap in CAPS]
             if r.saved.max_size is .Some(cap) { caps.push(cap) }
-            caps.sort()
+            core.sort_by(mut caps, { a, b => a.cmp(b) })
             caps.dedup()
             let out = [core.Preferences { max_size: .None, ..r.picks.clone() }]
             for cap in caps { out.push(core.Preferences { max_size: .Some(cap), ..r.picks.clone() }) }

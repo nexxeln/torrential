@@ -96,7 +96,7 @@ pub fn help(spec: Spec, path: str, long: bool, width: u64, color: bool) -> str {
         between = "\n\n"
     }
     let options = [a.clone() for a in spec.args if !a.is_placed()]
-    options.sort_by { a, b => if a.order == b.order { a.long.cmp(b.long) } else { a.order.cmp(b.order) } }
+    core.sort_by(mut options, { a, b => if a.order == b.order { a.long.cmp(b.long) } else { a.order.cmp(b.order) } })
     p.out.push("$between${p.heading("Options:")}\n")
     p.arguments(options)
     if !spec.after.is_empty() { p.out.push("\n\n${folded(spec.after, width)}") }

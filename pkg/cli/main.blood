@@ -80,7 +80,7 @@ fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.L
     let words = line[1..].to_vec()
     let terminal = std.sys.Stdio.is_tty(1)
     let look = cli.args.Look { width: terminal_width(), color: cli.output.has_color(1) }
-    let m = match (try cli.args.parse(cli.args.program(), words, look)) {
+    let m = match (try cli.args.parse(cli.args.program_for(words), words, look)) {
         .Ok(m) => m,
         .Err(stop) => return match stop {
             .Help(text) => { let _ = try std.sys.Stdio.write_out(text); 0 }
@@ -152,7 +152,7 @@ fn usage_error(why: str, words: Vec<str>) -> core.Error {
     let hint = "torrential --help"
     for w in words {
         if w.starts_with("-") { continue }
-        if cli.args.program().command(w).is_some() { hint = "torrential $w --help" }
+        if cli.args.program_for([]).command(w).is_some() { hint = "torrential $w --help" }
         break
     }
     core.Error.new(.Usage, why).hinted(hint).then(hint)
