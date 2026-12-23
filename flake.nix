@@ -18,6 +18,8 @@
           # Blood's compiler comes from its own installer, as the README says. It takes its clang from
           # BLOOD_CC, by path, so that cc and CC stay what the Rust version in crates/ builds with.
           BLOOD_CC = "${llvm.clang.override { inherit (llvm) bintools; }}/bin/clang";
+          # Nix's clang adds flags to harden a program that clang refuses for WebAssembly, which the web app is.
+          hardeningDisable = [ "all" ];
           shellHook = ''
             export PATH="$HOME/.blood/bin:$PATH"
           '';
