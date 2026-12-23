@@ -267,7 +267,7 @@ fn combine(id: core.ReleaseId, sightings: Vec<Sighting>, group: Vec<u64>, terms:
     let any_public = false
     let lawful = false
     let videos: Vec<VideoFile> = []
-    let relevance = terms.relevance("")
+    let relevance = terms.relevance(sightings[group[0]].row.name)
     let v1: Option<[u8; 20]> = .None
     let v2: Option<[u8; 32]> = .None
     for i in group { if sightings[i].source.public { any_public = true } }

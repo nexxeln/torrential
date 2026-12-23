@@ -1125,3 +1125,11 @@ test "an english film ties whether or not its name says english" {
     assert in_play_order("en", .None, [(marked.clone(), .Some(90)), (plain.clone(), .Some(10))])[0] == marked
     assert in_play_order("en", .None, [(plain.clone(), .Some(15)), (dual.clone(), .Some(90))])[0] == dual
 }
+
+test "among names that match no word, one with another year ranks after one without" {
+    let rows: Vec<Observation> = [
+        with(row(h(1), "Some Film 1968"), .Some(500), .None, .None),
+        with(row(h(2), "Another Film"), .Some(1), .None, .None),
+    ]
+    assert names(found(core.SearchQuery.new("his girl friday 1940"), [fresh(knaben(), rows)])) == ["Another Film", "Some Film 1968"]
+}
