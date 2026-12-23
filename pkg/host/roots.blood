@@ -135,6 +135,44 @@ fn unpacked(text: [u8]) -> Option<Vec<u8>> {
 /// Whether 0.8.1 reads the certificates itself. On macOS and Windows it leaves them, and the two variables, to the system.
 pub fn reads_roots() -> bool { !(std.os.target() is .MacOs | .Windows) }
 
+/// The list of root certificates that the Windows program carries.
+pub shareable extern service Mozilla {
+    @target(os = "windows") fn torrential_mozilla_len() -> u64 = "torrential_mozilla_len";
+    @target(os = "windows") fn torrential_mozilla_copy(@ptr mut out: [u8], len: u64) = "torrential_mozilla_copy";
+}
+
+/// The certificates this machine trusts, and on Windows also those Mozilla trusts for web servers. A new Windows stores only a
+/// few of those its maker trusts, and fetches another when a program has it check a server that needs it, as 0.8.1 did. Here
+/// Blood's check decides alone, so it has to know them. What Windows distrusts stays refused.
+pub layer Machine: std.sys.TlsRoots needs { std.sys.TlsRoots, Mozilla } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let stored = std.sys.TlsRoots.system_roots()?
+        if std.os.target() is .Windows { and_listed(stored, mozilla()) } else { stored }
+    }
+}
+
+/// The text of `mozilla.pem`, which no other program than that for Windows has.
+fn mozilla() -> Vec<u8> needs { Mozilla } {
+    if std.os.target() is .Windows {
+        let out: Vec<u8> = Vec.filled(Mozilla.torrential_mozilla_len(), 0)
+        let len = out.len()
+        Mozilla.torrential_mozilla_copy(mut out, len)
+        out
+    } else { [] }
+}
+
+/// The certificates of `machine`, and after them those in the PEM text `list` that it lacks.
+fn and_listed(machine: std.sys.RootSource, list: Vec<u8>) -> std.sys.RootSource {
+    match beside([], machine) {
+        .Der { certs, ca_only, denied } => {
+            let all = certs.clone()
+            let _ = any_in(list, { der => if !certs.contains(der) { all.push(der.clone()) }; false })
+            .Der { certs: all, ca_only, denied: denied.clone() }
+        },
+        other => other.clone(),
+    }
+}
+
 /// What HTTPS trackers and web seeds are checked against: the certificates `file` and `folders` name, and beside them always those
 /// this machine trusts. libtorrent in 0.8.1 reads `SSL_CERT_FILE` and `SSL_CERT_DIR` that way, on every system.
 pub layer TrackerRoots(file: Option<str>, folders: Option<str>): std.sys.TlsRoots needs { std.sys.Fs, std.sys.TlsRoots } {

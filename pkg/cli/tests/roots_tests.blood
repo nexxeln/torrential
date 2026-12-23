@@ -1,0 +1,12 @@
+/// The root certificates that the Windows program carries.
+namespace cli.tests
+
+test "every certificate in Mozilla's list is one that Blood can check a server with" {
+    provide { std.sys.Host } {
+        let listed = (host.Places { file: .Some("pkg/host/mozilla.pem"), folders: [] }).certificates()
+        let head = std.sys.Fs.read("pkg/host/mozilla.pem")?.to_str()?
+        assert listed.len() > 100 && head.starts_with("# The ${listed.len()} root certificates Mozilla trusts for web servers.")
+        let roots = tls.TrustStore.from_source(.Der { certs: listed.clone(), ca_only: true })?
+        assert roots.len() == listed.len() && roots.skipped() == 0
+    }
+}

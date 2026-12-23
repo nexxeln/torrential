@@ -68,6 +68,7 @@ case "$target" in
       BLOOD_CPU=generic blood build $program.main --release --target x86_64-pc-windows-msvc --emit ir -o "dist/windows/$program"
     done
     cp pkg/release.ps1 pkg/torrential.manifest pkg/checks/windows.ps1 install.ps1 LICENSE dist/windows/
+    cat vendor/btorrent/THIRD-PARTY-NOTICES pkg/host/mozilla-notice.txt > dist/windows/THIRD-PARTY-NOTICES
     echo "copy dist/windows to a Windows machine and run release.ps1 in it"
     exit 0
     ;;
@@ -104,8 +105,8 @@ esac
 asset=torrential-$target.tar.gz
 stage=$(mktemp -d)
 cp "$bin" "$stage/torrential"
-cp LICENSE "$stage/"
-tar -czf "dist/$asset" -C "$stage" torrential LICENSE
+cp LICENSE vendor/btorrent/THIRD-PARTY-NOTICES "$stage/"
+tar -czf "dist/$asset" -C "$stage" torrential LICENSE THIRD-PARTY-NOTICES
 rm -rf "$stage"
 
 cd dist

@@ -34,9 +34,11 @@ pkg/release.sh aarch64-unknown-linux-musl   # the other Linux, from here
 pkg/release.sh windows                      # dist/windows, for release.ps1 on a Windows machine
 ```
 
-The archives have the names and contents of 0.8.1's, so `install.sh`, `install.ps1` and the `Dockerfile` take them as they are. The Linux builds need Docker, for Alpine's musl. Blood links Windows programs with a C runtime a fresh Windows may lack, so `release.sh` stops at LLVM IR there and `release.ps1` links with the static one.
+The archives have the names and contents of 0.8.1's, and `THIRD-PARTY-NOTICES` beside them, so `install.sh`, `install.ps1` and the `Dockerfile` take them as they are. The Linux builds need Docker, for Alpine's musl. Blood links Windows programs with a C runtime a fresh Windows may lack, so `release.sh` stops at LLVM IR there and `release.ps1` links with the static one.
 
 The Linux builds are compiled for size, except the functions in `pkg/order/fast`, which take most of an engine's time and are compiled for speed. They come from `perf record` over launches, listings, searches, a download and serving it. The builds also put the functions an engine runs first in the program, so that Linux loads those and not most of the file. That list is `pkg/order/functions`. After large changes, record it again with `python3 pkg/order/record.py PROGRAM`, where PROGRAM is the release build made with `BLOOD_KEEP_SYMS=1`. Releases carry no source lines (`--strip-blame`), so an error trace of one names no place in the code; a plain `blood build` does.
+
+The Windows program carries the root certificates Mozilla trusts for web servers, `pkg/host/mozilla.pem`, because a new Windows stores only a few of its own. Before a release, `python3 pkg/host/mozilla.py` writes the list anew, with what the archive says of its licence. It leaves out the roots Mozilla trusts only up to a date and those Blood cannot read, and names them.
 
 `blood test` runs only on the system it tests. `pkg/checks` is a program that checks what only Windows or macOS has, and `pkg/checks/windows.ps1` and `pkg/checks/macos.sh` run it with the rest of what has to be tried there.
 

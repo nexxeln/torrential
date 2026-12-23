@@ -22,6 +22,7 @@ Say 'the zip holds the program and its licence'
 Expand-Archive $zip "$home_\zip"
 $exe = "$home_\zip\torrential.exe"
 if (-not (Test-Path "$home_\zip\LICENSE")) { throw 'no LICENSE' }
+if (-not (Select-String -Quiet 'Mozilla Public License' "$home_\zip\THIRD-PARTY-NOTICES")) { throw 'no notice of Mozilla''s certificates' }
 & $exe --version
 Must '--version'
 

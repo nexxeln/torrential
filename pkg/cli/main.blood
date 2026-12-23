@@ -17,14 +17,17 @@ Run torrential --help for every command, or torrential schema for JSON.
 
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     let (file, folders) = daemon.Env.from_process().certificates()
-    provide { host.NetworkCalls, host.Disk, assets.Carried, std.tasks.PoolTasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling, btorrent.device.System, torrents.Torrents.Real, torrents.Swarm.Real(file, folders) } {
-        hold_standard_streams()
-        // A reader that leaves early makes a write fail instead of ending the program.
-        let quiet: Option<std.sys.SigpipeGuard> = try std.sys.ignore_sigpipe_scoped()
-        let exit = program()
-        if move quiet is .Some(guard) { std.sys.SigpipeGuard.restore(move guard) }
-        exit
-    }
+    // Outside the rest, since `Swarm.Real` keeps the certificates it finds here for trackers and web seeds.
+    provide { host.Mozilla } { provide { host.Machine } {
+        provide { host.NetworkCalls, host.Disk, assets.Carried, std.tasks.PoolTasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling, btorrent.device.System, torrents.Torrents.Real, torrents.Swarm.Real(file, folders) } {
+            hold_standard_streams()
+            // A reader that leaves early makes a write fail instead of ending the program.
+            let quiet: Option<std.sys.SigpipeGuard> = try std.sys.ignore_sigpipe_scoped()
+            let exit = program()
+            if move quiet is .Some(guard) { std.sys.SigpipeGuard.restore(move guard) }
+            exit
+        }
+    } }
 }
 
 /// Opens /dev/null in the place of each standard stream that is closed, so that no file or connection the program opens

@@ -58,7 +58,7 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) "torrential-release-$([guid]::NewG
 New-Item -ItemType Directory -Path $stage | Out-Null
 Build 'cli' (Join-Path $stage 'torrential.exe')
 Build 'checks' (Join-Path $dist 'checks.exe')
-Copy-Item LICENSE $stage
+Copy-Item LICENSE, THIRD-PARTY-NOTICES $stage
 Remove-Item -Force "dist\$asset" -ErrorAction SilentlyContinue
 Compress-Archive -Path "$stage\*" -DestinationPath "dist\$asset"
 Remove-Item -Recurse -Force $stage
