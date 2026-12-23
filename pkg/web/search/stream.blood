@@ -106,7 +106,7 @@ fn App.stream_open(mut a: App, owner: Owner, key: str) needs { Page } {
 fn App.stream_heard(mut a: App, owner: Owner, reply: web.api.Reply) needs { Page } {
     let i = owner.at()
     match reply {
-        .Text(line) => match (try std.json.decode<web.api.SearchMessage>(line)) {
+        .Text(line) => match (try web.wire.read<web.api.SearchMessage>(line)) {
             .Ok(.Update { result, pending }) => a.streams[i].state = .Looking { result: .Some(result), pending, stale: false },
             .Ok(.Done { result }) => a.streams[i].state = .Done { result },
             .Ok(.Error { error }) => a.streams[i].state = .Failed { error },

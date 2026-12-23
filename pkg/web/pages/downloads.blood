@@ -37,8 +37,8 @@ pub struct Reference { @std.Json(rename: "ref") pub reference: str }
 @derive(std.Json)
 struct ChangeAsk { refs: Vec<str>, delete: bool }
 
-@derive(std.Json)
 struct ChangeReply { changes: Vec<core.Change> }
+impl web.wire.Wire for ChangeReply { fn of(v: std.json.Value) -> ChangeReply fails { std.json.Bad } { ChangeReply { changes: web.wire.need(v, "changes")? } } }
 
 fn App.downloads_mounted(mut a: App) needs { Page } {
     name_tab("Downloads · torrential")
@@ -99,7 +99,7 @@ fn App.downloads_heard(mut a: App, move m: DownloadsMsg, reply: web.api.Reply) n
             let i = a.downloads.row(id)
             a.downloads.rows[i].asking = on
         }
-        .Files { id } => if (try reply.read<core.FilesReply>()) is .Ok(r) {
+        .Files { id } => if (try reply.read<web.wire.Files>()) is .Ok(r) {
             let i = a.downloads.row(id)
             a.downloads.rows[i].file = web.release.saved_video(r.files)
         },

@@ -63,8 +63,8 @@ pub struct Picker {
 @derive(std.Json)
 struct Fresh { fresh: bool }
 
-@derive(std.Json)
 pub struct CastReply { pub cast: core.Cast }
+impl web.wire.Wire for CastReply { fn of(v: std.json.Value) -> CastReply fails { std.json.Bad } { CastReply { cast: web.wire.need(v, "cast")? } } }
 
 pub fn App.casts_poll(mut a: App) needs { Page } {
     a.casts.round += 1

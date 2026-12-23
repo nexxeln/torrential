@@ -1,0 +1,423 @@
+/// Reads the engine's answers. The readers `std.Json` derives check every type in full and come to more than a
+/// third of the app, so here one parser makes a tree, and each type takes its fields from it by name. An error's
+/// details, a search the terminal UI shows and the plan of a search are left out: no page shows them.
+namespace web.wire
+
+pub trait Wire { fn of(v: std.json.Value) -> Self fails { std.json.Bad } }
+
+/// What `text` holds.
+pub fn read<T: Wire>(text: str) -> T fails { std.json.Bad } { T.of(std.json.decode<std.json.Value>(text)?)? }
+
+fn bad(expected: str) -> std.json.Bad { std.json.Bad { at: 0, field: .None, expected: expected.clone(), found: .Missing } }
+
+pub fn need<T: Wire>(v: std.json.Value, name: str) -> T fails { std.json.Bad } {
+    match v.get_view(name) { .Some(x) => T.of(x)?, .None => fail bad(name) }
+}
+
+fn maybe<T: Wire>(v: std.json.Value, name: str) -> Option<T> fails { std.json.Bad } {
+    match v.get_view(name) { .Some(x) => if x.is_null() { .None } else { .Some(T.of(x)?) }, .None => .None }
+}
+
+/// A list, empty where the engine leaves it out.
+fn all<T: Wire>(v: std.json.Value, name: str) -> Vec<T> fails { std.json.Bad } {
+    match v.get_view(name) { .Some(x) => Wire.of(x)?, .None => [] }
+}
+
+/// One of the words a small enum is written as.
+fn word<T: std.Json>(v: std.json.Value) -> T fails { std.json.Bad } { std.json.decode<T>(std.json.encode(text(v)?))? }
+fn need_word<T: std.Json>(v: std.json.Value, name: str) -> T fails { std.json.Bad } {
+    match v.get_view(name) { .Some(x) => word(x)?, .None => fail bad(name) }
+}
+fn maybe_word<T: std.Json>(v: std.json.Value, name: str) -> Option<T> fails { std.json.Bad } {
+    match v.get_view(name) { .Some(x) => if x.is_null() { .None } else { .Some(word(x)?) }, .None => .None }
+}
+
+fn text(v: std.json.Value) -> str fails { std.json.Bad } { match v.as_str() { .Some(s) => s, .None => fail bad("text") } }
+fn kind(v: std.json.Value, name: str) -> str fails { std.json.Bad } { need<str>(v, name)? }
+
+impl<T: Wire> Wire for Vec<T> {
+    fn of(v: std.json.Value) -> Vec<T> fails { std.json.Bad } {
+        let out: Vec<T> = []
+        match v {
+            .List { items } => { for i in 0..items.len() { out.push(T.of(items.get(i))?) } }
+            _ => fail bad("a list"),
+        }
+        out
+    }
+}
+impl Wire for str { fn of(v: std.json.Value) -> str fails { std.json.Bad } { text(v)? } }
+impl Wire for bool { fn of(v: std.json.Value) -> bool fails { std.json.Bad } { match v.as_bool() { .Some(b) => b, .None => fail bad("true or false") } } }
+impl Wire for f64 { fn of(v: std.json.Value) -> f64 fails { std.json.Bad } { match v.as_f64() { .Some(x) => x, .None => fail bad("a number") } } }
+impl Wire for i64 { fn of(v: std.json.Value) -> i64 fails { std.json.Bad } { match v.as_i64() { .Some(x) => x, .None => fail bad("a whole number") } } }
+impl Wire for u64 { fn of(v: std.json.Value) -> u64 fails { std.json.Bad } { match v.as_u64() { .Some(x) => x, .None => fail bad("a count") } } }
+fn up_to(v: std.json.Value, most: u64) -> u64 fails { std.json.Bad } {
+    let x: u64 = Wire.of(v)?
+    if x > most { fail bad("a smaller count") }
+    x
+}
+impl Wire for u32 { fn of(v: std.json.Value) -> u32 fails { std.json.Bad } { up_to(v, 4294967295)?.to_u32() } }
+impl Wire for u16 { fn of(v: std.json.Value) -> u16 fails { std.json.Bad } { up_to(v, 65535)?.to_u16() } }
+impl Wire for u8 { fn of(v: std.json.Value) -> u8 fails { std.json.Bad } { up_to(v, 255)?.to_u8() } }
+
+impl Wire for core.TitleId { fn of(v: std.json.Value) -> core.TitleId fails { std.json.Bad } { match core.TitleId.of_text(text(v)?) { .Some(x) => x, .None => fail bad("a title ID") } } }
+impl Wire for core.TorrentId { fn of(v: std.json.Value) -> core.TorrentId fails { std.json.Bad } { match core.TorrentId.of_hex(text(v)?) { .Some(x) => x, .None => fail bad("a torrent ID") } } }
+impl Wire for core.ReleaseId { fn of(v: std.json.Value) -> core.ReleaseId fails { std.json.Bad } { match core.ReleaseId.of_text(text(v)?) { .Some(x) => x, .None => fail bad("a release ID") } } }
+impl Wire for core.Language { fn of(v: std.json.Value) -> core.Language fails { std.json.Bad } { match core.Language.from_locale(text(v)?) { .Some(x) => x, .None => fail bad("a language") } } }
+impl Wire for core.Span { fn of(v: std.json.Value) -> core.Span fails { std.json.Bad } { match core.Span.of_text(text(v)?) { .Some(x) => x, .None => fail bad("a span") } } }
+impl Wire for core.PieceMap { fn of(v: std.json.Value) -> core.PieceMap fails { std.json.Bad } { match core.PieceMap.of_text(text(v)?) { .Some(x) => x, .None => fail bad("a piece map") } } }
+impl Wire for core.VideoRef {
+    fn of(v: std.json.Value) -> core.VideoRef fails { std.json.Bad } {
+        let read: Option<core.VideoRef> = try core.VideoRef.parse(text(v)?)
+        match read { .Some(x) => x, .None => fail bad("a film or episode") }
+    }
+}
+impl Wire for core.InfoHash {
+    fn of(v: std.json.Value) -> core.InfoHash fails { std.json.Bad } {
+        let v1: Option<[u8; 20]> = match maybe<str>(v, "v1")? { .Some(s) => match core.hex20(s) { .Some(b) => .Some(b), .None => fail bad("an infohash") }, .None => .None }
+        let v2: Option<[u8; 32]> = match maybe<str>(v, "v2")? { .Some(s) => match core.hex32(s) { .Some(b) => .Some(b), .None => fail bad("an infohash") }, .None => .None }
+        match v1 {
+            .Some(a) => match v2 { .Some(b) => .Hybrid { v1: a, v2: b }, .None => .V1(a) },
+            .None => match v2 { .Some(b) => .V2(b), .None => fail bad("an infohash") },
+        }
+    }
+}
+impl Wire for core.Error {
+    fn of(v: std.json.Value) -> core.Error fails { std.json.Bad } {
+        core.Error { code: need_word(v, "code")?, message: need(v, "message")?, hint: maybe(v, "hint")?, details: .None, next: maybe(v, "next")? }
+    }
+}
+impl Wire for web.api.Error {
+    fn of(v: std.json.Value) -> web.api.Error fails { std.json.Bad } { web.api.Error { code: need(v, "code")?, message: need(v, "message")?, hint: maybe(v, "hint")? } }
+}
+
+impl Wire for core.TitleCard {
+    fn of(v: std.json.Value) -> core.TitleCard fails { std.json.Bad } {
+        core.TitleCard { id: need(v, "id")?, kind: need_word(v, "kind")?, name: need(v, "name")?, year: maybe(v, "year")?, rating: maybe(v, "rating")? }
+    }
+}
+impl Wire for core.Episode {
+    fn of(v: std.json.Value) -> core.Episode fails { std.json.Bad } { core.Episode { season: need(v, "season")?, episode: need(v, "episode")? } }
+}
+impl Wire for core.EpisodeInfo {
+    fn of(v: std.json.Value) -> core.EpisodeInfo fails { std.json.Bad } {
+        core.EpisodeInfo {
+            episode: core.Episode.of(v)?, name: maybe(v, "name")?, aired: maybe(v, "aired")?, has_aired: maybe<bool>(v, "has_aired")? ?? false,
+            overview: maybe(v, "overview")?, thumbnail: need(v, "thumbnail")?,
+        }
+    }
+}
+impl Wire for core.Season {
+    fn of(v: std.json.Value) -> core.Season fails { std.json.Bad } { core.Season { number: need(v, "number")?, episodes: need(v, "episodes")? } }
+}
+impl Wire for core.Art {
+    fn of(v: std.json.Value) -> core.Art fails { std.json.Bad } { core.Art { poster: need(v, "poster")?, background: need(v, "background")?, logo: need(v, "logo")? } }
+}
+impl Wire for core.TitleDetails {
+    fn of(v: std.json.Value) -> core.TitleDetails fails { std.json.Bad } {
+        let countries: Vec<core.Country> = []
+        for code in all<str>(v, "countries")? { match core.Country.of_code(code) { .Some(c) => countries.push(c), .None => fail bad("a country code") } }
+        core.TitleDetails {
+            card: core.TitleCard.of(v)?, synopsis: maybe(v, "synopsis")?, genres: need(v, "genres")?, runtime_min: maybe(v, "runtime_min")?,
+            cast: need(v, "cast")?, countries: core.Countries.of(countries), art: need(v, "art")?, seasons: need(v, "seasons")?,
+        }
+    }
+}
+impl Wire for core.Watched {
+    fn of(v: std.json.Value) -> core.Watched fails { std.json.Bad } {
+        core.Watched { video: need(v, "video")?, position: need(v, "position")?, duration: maybe(v, "duration")?, at: need(v, "at")? }
+    }
+}
+impl Wire for core.Next {
+    fn of(v: std.json.Value) -> core.Next fails { std.json.Bad } { core.Next { video: need(v, "video")?, resume_at: maybe(v, "resume_at")? } }
+}
+impl Wire for core.TitlePage {
+    fn of(v: std.json.Value) -> core.TitlePage fails { std.json.Bad } {
+        core.TitlePage {
+            details: core.TitleDetails.of(v)?, saved: need(v, "saved")?, watched: need(v, "watched")?, next: maybe(v, "next")?,
+            play_target: maybe(v, "play_target")?, downloads: need(v, "downloads")?,
+        }
+    }
+}
+impl Wire for core.Continue {
+    fn of(v: std.json.Value) -> core.Continue fails { std.json.Bad } {
+        core.Continue { title: need(v, "title")?, video: need(v, "video")?, episode: maybe(v, "episode")?, resume_at: maybe(v, "resume_at")?, duration: maybe(v, "duration")? }
+    }
+}
+impl Wire for core.Home {
+    fn of(v: std.json.Value) -> core.Home fails { std.json.Bad } { core.Home { going_on: need(v, "continue")?, saved: need(v, "saved")? } }
+}
+
+impl Wire for core.SourceReport {
+    fn of(v: std.json.Value) -> core.SourceReport fails { std.json.Bad } {
+        let outcome: core.Outcome = match kind(v, "outcome")? {
+            "ok" => .Ok { results: need(v, "results")? },
+            "cached" => .Cached { results: need(v, "results")? },
+            "timeout" => .Timeout,
+            "http" => .Http { status: need(v, "status")? },
+            "connect" => .Connect { reason: need(v, "reason")? },
+            "bad_response" => .BadResponse { reason: need(v, "reason")? },
+            "irrelevant" => .Irrelevant,
+            _ => fail bad("a source's outcome"),
+        }
+        core.SourceReport { source: need(v, "source")?, outcome, elapsed_ms: need(v, "elapsed_ms")? }
+    }
+}
+impl Wire for core.Skip {
+    fn of(v: std.json.Value) -> core.Skip fails { std.json.Bad } {
+        match kind(v, "reason")? {
+            "no_file_list" => .NoFileList { waited_s: need(v, "waited_s")? },
+            "no_video" => .NoVideo,
+            "unplayable" => .Unplayable { container: need(v, "container")? },
+            "not_on_tv" => .NotOnTv { container: need(v, "container")? },
+            "too_large" => .TooLarge { error: need(v, "error")? },
+            "no_data" => .NoData { waited_s: need(v, "waited_s")? },
+            "stalled" => .Stalled,
+            "failed" => .Failed { error: need(v, "error")? },
+            _ => fail bad("why a source was skipped"),
+        }
+    }
+}
+impl Wire for core.Tried {
+    fn of(v: std.json.Value) -> core.Tried fails { std.json.Bad } { core.Tried { release: need(v, "release")?, reason: need(v, "reason")? } }
+}
+impl Wire for core.Spoken {
+    fn of(v: std.json.Value) -> core.Spoken fails { std.json.Bad } { core.Spoken { languages: need(v, "languages")?, several: need(v, "several")? } }
+}
+impl Wire for core.Release {
+    fn of(v: std.json.Value) -> core.Release fails { std.json.Bad } {
+        let flags: Vec<core.Flag> = []
+        for f in need<Vec<str>>(v, "flags")? { core.add_flag(mut flags, std.json.decode<core.Flag>(std.json.encode(f))?) }
+        core.Release {
+            id: need(v, "id")?, name: need(v, "name")?, size: maybe(v, "size")?, seeders: maybe(v, "seeders")?, leechers: maybe(v, "leechers")?,
+            published: maybe(v, "published")?, category: maybe_word(v, "category")?, flags, sources: need(v, "sources")?, magnet: maybe(v, "magnet")?,
+            torrent_url: maybe(v, "torrent_url")?, info_url: maybe(v, "info_url")?, span: maybe(v, "span")?, swarm: maybe_word(v, "swarm")?,
+            spoken: maybe(v, "spoken")?, failed: maybe(v, "failed")?,
+        }
+    }
+}
+
+impl Wire for core.Progress {
+    fn of(v: std.json.Value) -> core.Progress fails { std.json.Bad } {
+        core.Progress {
+            size: maybe(v, "size")?, verified: need(v, "verified")?, piece_map: maybe(v, "piece_map")?, down_rate: need(v, "down_rate")?,
+            up_rate: need(v, "up_rate")?, peers: need(v, "peers")?, seeds: need(v, "seeds")?, eta: maybe(v, "eta")?,
+        }
+    }
+}
+impl Wire for core.Selection {
+    fn of(v: std.json.Value) -> core.Selection fails { std.json.Bad } {
+        match kind(v, "kind")? { "all" => .All, "patterns" => .Patterns(need(v, "value")?), _ => fail bad("a selection of files") }
+    }
+}
+impl Wire for core.TitleLink {
+    fn of(v: std.json.Value) -> core.TitleLink fails { std.json.Bad } { core.TitleLink { title: need(v, "title")?, span: need(v, "span")?, release: maybe(v, "release")? } }
+}
+impl Wire for core.Job {
+    fn of(v: std.json.Value) -> core.Job fails { std.json.Bad } {
+        let status: core.JobStatus = match kind(v, "state")? {
+            "queued" => .Queued,
+            "metadata" => .Metadata,
+            "checking" => .Checking,
+            "downloading" => .Downloading,
+            "paused" => .Paused,
+            "done" => .Done { finished_at: need(v, "finished_at")? },
+            "error" => .Error { error: need(v, "error")? },
+            _ => fail bad("a download's state"),
+        }
+        core.Job {
+            id: need(v, "id")?, info_hash: need(v, "info_hash")?, name: maybe(v, "name")?, dir: need(v, "dir")?, path: maybe(v, "path")?, status,
+            progress: need(v, "progress")?, selection: need(v, "selection")?, added_at: need(v, "added_at")?, title: maybe(v, "title")?,
+            place: maybe_word<core.Place>(v, "place")? ?? core.Place.Folder, waiting_for: maybe(v, "waiting_for")?,
+        }
+    }
+}
+/// What the downloads' event stream sends.
+pub enum Event { Snapshot { jobs: Vec<core.Job> }, Job { job: core.Job }, Removed { id: str }, Heartbeat }
+impl Wire for Event {
+    fn of(v: std.json.Value) -> Event fails { std.json.Bad } {
+        match kind(v, "event")? {
+            "snapshot" => .Snapshot { jobs: need(v, "jobs")? },
+            "job" => .Job { job: need(v, "job")? },
+            "removed" => .Removed { id: need(v, "id")? },
+            "heartbeat" => .Heartbeat,
+            _ => fail bad("news of downloads"),
+        }
+    }
+}
+impl Wire for core.Kept { fn of(v: std.json.Value) -> core.Kept fails { std.json.Bad } { core.Kept { path: need(v, "path")?, reason: need(v, "reason")? } } }
+impl Wire for core.Change {
+    fn of(v: std.json.Value) -> core.Change fails { std.json.Bad } {
+        core.Change {
+            id: need(v, "id")?, name: maybe(v, "name")?, result: need_word(v, "result")?, path: maybe(v, "path")?, deleted: all(v, "deleted")?,
+            trashed: all(v, "trashed")?, kept: all(v, "kept")?,
+        }
+    }
+}
+impl Wire for core.TorrentFile {
+    fn of(v: std.json.Value) -> core.TorrentFile fails { std.json.Bad } {
+        core.TorrentFile { index: need(v, "index")?, path: need(v, "path")?, size: need(v, "size")?, selected: need(v, "selected")?, verified: need(v, "verified")? }
+    }
+}
+/// The files of a torrent.
+pub struct Files { pub files: Vec<core.TorrentFile> }
+impl Wire for Files { fn of(v: std.json.Value) -> Files fails { std.json.Bad } { Files { files: need(v, "files")? } } }
+
+impl Wire for core.Tv {
+    fn of(v: std.json.Value) -> core.Tv fails { std.json.Bad } {
+        let plays: core.Containers = match v.get_view("plays") { .Some(x) => std.json.decode<core.Containers>(std.json.encode(x))?, .None => fail bad("plays") }
+        core.Tv { id: need(v, "id")?, name: need(v, "name")?, address: need(v, "address")?, plays, decodes: need_word(v, "decodes")?, volume: need(v, "volume")? }
+    }
+}
+impl Wire for core.Cast {
+    fn of(v: std.json.Value) -> core.Cast fails { std.json.Bad } {
+        let state: core.CastState = match kind(v, "state")? {
+            "finding" => .Finding,
+            "loading" => .Loading,
+            "playing" => .Playing,
+            "paused" => .Paused,
+            "ended" => .Ended { error: maybe(v, "error")? },
+            _ => fail bad("a cast's state"),
+        }
+        core.Cast {
+            tv: need(v, "tv")?, tv_name: need(v, "tv_name")?, name: need(v, "name")?, video: maybe(v, "video")?, download: maybe(v, "download")?,
+            file: maybe(v, "file")?, subtitle: maybe(v, "subtitle")?, state, position: maybe(v, "position")?, duration: maybe(v, "duration")?,
+            volume: maybe(v, "volume")?, started_at: need(v, "started_at")?, switching: maybe(v, "switching")?, switch_error: maybe(v, "switch_error")?,
+        }
+    }
+}
+impl Wire for core.TvList { fn of(v: std.json.Value) -> core.TvList fails { std.json.Bad } { core.TvList { tvs: need(v, "tvs")?, casts: need(v, "casts")? } } }
+impl Wire for core.Device {
+    fn of(v: std.json.Value) -> core.Device fails { std.json.Bad } {
+        core.Device { id: need(v, "id")?, name: need(v, "name")?, added_at: need(v, "added_at")?, seen_at: need(v, "seen_at")?, seen_from: maybe(v, "seen_from")? }
+    }
+}
+impl Wire for core.PairingOffer {
+    fn of(v: std.json.Value) -> core.PairingOffer fails { std.json.Bad } {
+        core.PairingOffer {
+            code: need(v, "code")?, url: need(v, "url")?, address: need(v, "address")?, lan_address: maybe(v, "lan_address")?,
+            tailnet_address: maybe(v, "tailnet_address")?, expires_at: need(v, "expires_at")?,
+        }
+    }
+}
+impl Wire for web.api.Offer { fn of(v: std.json.Value) -> web.api.Offer fails { std.json.Bad } { web.api.Offer { qr: need(v, "qr")?, offer: core.PairingOffer.of(v)? } } }
+impl Wire for web.api.DeviceList {
+    fn of(v: std.json.Value) -> web.api.DeviceList fails { std.json.Bad } { web.api.DeviceList { devices: need(v, "devices")?, offer: maybe(v, "offer")?, unreachable: maybe(v, "unreachable")? } }
+}
+impl Wire for web.api.Me { fn of(v: std.json.Value) -> web.api.Me fails { std.json.Bad } { web.api.Me { asker: need(v, "asker")? } } }
+impl Wire for web.api.Version { fn of(v: std.json.Value) -> web.api.Version fails { std.json.Bad } { web.api.Version { version: need(v, "version")?, notice: maybe(v, "notice")? } } }
+
+impl Wire for web.api.Results {
+    fn of(v: std.json.Value) -> web.api.Results fails { std.json.Bad } {
+        web.api.Results { releases: need(v, "releases")?, total: need(v, "total")?, hidden_adult: need(v, "hidden_adult")?, sources: need(v, "sources")? }
+    }
+}
+impl Wire for web.api.SearchMessage {
+    fn of(v: std.json.Value) -> web.api.SearchMessage fails { std.json.Bad } {
+        match kind(v, "type")? {
+            "update" => .Update { result: need(v, "result")?, pending: need(v, "pending")? },
+            "done" => .Done { result: need(v, "result")? },
+            "error" => .Error { error: need(v, "error")? },
+            _ => fail bad("a search's message"),
+        }
+    }
+}
+impl Wire for web.api.TitleSearch {
+    fn of(v: std.json.Value) -> web.api.TitleSearch fails { std.json.Bad } { web.api.TitleSearch { titles: need(v, "titles")?, offline: maybe<bool>(v, "offline")? ?? false } }
+}
+impl Wire for web.api.Streamed {
+    fn of(v: std.json.Value) -> web.api.Streamed fails { std.json.Bad } {
+        web.api.Streamed { index: need(v, "index")?, path: need(v, "path")?, size: need(v, "size")?, url: need(v, "url")?, offset: need(v, "offset")? }
+    }
+}
+impl Wire for web.api.PlayInfo {
+    fn of(v: std.json.Value) -> web.api.PlayInfo fails { std.json.Bad } {
+        web.api.PlayInfo {
+            id: need(v, "id")?, name: need(v, "name")?, job: need(v, "job")?, files: need(v, "files")?, total_size: need(v, "total_size")?,
+            video: need(v, "video")?, subtitles: need(v, "subtitles")?,
+        }
+    }
+}
+impl Wire for web.api.VideoTrack {
+    fn of(v: std.json.Value) -> web.api.VideoTrack fails { std.json.Bad } {
+        web.api.VideoTrack {
+            stream: need(v, "stream")?, codec: need(v, "codec")?, mime: maybe(v, "mime")?, width: need(v, "width")?, height: need(v, "height")?,
+            bit_depth: need(v, "bit_depth")?, hdr: need(v, "hdr")?, fps: maybe(v, "fps")?,
+        }
+    }
+}
+impl Wire for web.api.AudioTrack {
+    fn of(v: std.json.Value) -> web.api.AudioTrack fails { std.json.Bad } {
+        web.api.AudioTrack {
+            stream: need(v, "stream")?, codec: need(v, "codec")?, channels: need(v, "channels")?, language: maybe(v, "language")?,
+            title: maybe(v, "title")?, default: need(v, "default")?,
+        }
+    }
+}
+impl Wire for web.api.SubtitleTrack {
+    fn of(v: std.json.Value) -> web.api.SubtitleTrack fails { std.json.Bad } {
+        web.api.SubtitleTrack {
+            stream: need(v, "stream")?, codec: need(v, "codec")?, language: maybe(v, "language")?, title: maybe(v, "title")?,
+            default: need(v, "default")?, forced: need(v, "forced")?, text: need(v, "text")?,
+        }
+    }
+}
+impl Wire for web.api.Chapter {
+    fn of(v: std.json.Value) -> web.api.Chapter fails { std.json.Bad } { web.api.Chapter { start: need(v, "start")?, end: need(v, "end")?, title: maybe(v, "title")? } }
+}
+impl Wire for web.api.MediaInfo {
+    fn of(v: std.json.Value) -> web.api.MediaInfo fails { std.json.Bad } {
+        web.api.MediaInfo {
+            duration: maybe(v, "duration")?, container: need(v, "container")?, video: maybe(v, "video")?, audio: need(v, "audio")?,
+            subtitles: need(v, "subtitles")?, direct: maybe(v, "direct")?, ffmpeg: need_word(v, "ffmpeg")?, chapters: need(v, "chapters")?,
+        }
+    }
+}
+impl Wire for web.api.FfmpegMessage {
+    fn of(v: std.json.Value) -> web.api.FfmpegMessage fails { std.json.Bad } {
+        match kind(v, "type")? {
+            "progress" => .Progress { done: need(v, "done")?, size: need(v, "size")? },
+            "ready" => .Ready,
+            "error" => .Error { error: need(v, "error")? },
+            _ => fail bad("news of ffmpeg"),
+        }
+    }
+}
+impl Wire for web.api.OnlineTitle {
+    fn of(v: std.json.Value) -> web.api.OnlineTitle fails { std.json.Bad } { web.api.OnlineTitle { name: need(v, "name")?, year: maybe(v, "year")?, season: maybe(v, "season")?, episode: maybe(v, "episode")? } }
+}
+impl Wire for web.api.OnlineSubtitle {
+    fn of(v: std.json.Value) -> web.api.OnlineSubtitle fails { std.json.Bad } {
+        web.api.OnlineSubtitle { id: need(v, "id")?, language: need(v, "language")?, name: maybe(v, "name")?, exact: need(v, "exact")?, source: need(v, "source")? }
+    }
+}
+impl Wire for web.api.OnlineSubtitles {
+    fn of(v: std.json.Value) -> web.api.OnlineSubtitles fails { std.json.Bad } { web.api.OnlineSubtitles { title: maybe(v, "title")?, subtitles: need(v, "subtitles")?, hashed: need(v, "hashed")? } }
+}
+impl Wire for web.api.FilePieces { fn of(v: std.json.Value) -> web.api.FilePieces fails { std.json.Bad } { web.api.FilePieces { pieces: need(v, "pieces")? } } }
+impl Wire for web.api.PlayMessage {
+    fn of(v: std.json.Value) -> web.api.PlayMessage fails { std.json.Bad } {
+        match kind(v, "type")? {
+            "resolved" => .Resolved { video: need(v, "video")?, title: need(v, "title")?, episode: maybe(v, "episode")? },
+            "searched" => .Searched { found: need(v, "found")?, sources: need(v, "sources")? },
+            "trying" => .Trying { rank: need(v, "rank")?, of: need(v, "of")?, release: need(v, "release")? },
+            "check" => .Check { check: need_word(v, "check")? },
+            "skipped" => .Skipped { release: need(v, "release")?, reason: need(v, "reason")? },
+            "playing" => .Playing { video: need(v, "video")?, release: need(v, "release")?, play: need(v, "play")?, resume_at: maybe(v, "resume_at")?, hears: need(v, "hears")? },
+            "failed" => .Failed { error: need(v, "error")?, tried: need(v, "tried")? },
+            _ => fail bad("a play's message"),
+        }
+    }
+}
+
+test "a download reads as the generated reader reads it" {
+    let id = std.text.repeat("a1", 20)
+    let text = "{\"id\":\"$id\",\"info_hash\":{\"v1\":\"$id\"},\"name\":\"x\",\"dir\":\"/d\",\"path\":null,\"state\":\"done\",\"finished_at\":3,\"progress\":{\"size\":9,\"verified\":9,\"down_rate\":0,\"up_rate\":0,\"peers\":0,\"seeds\":0,\"eta\":null},\"selection\":{\"kind\":\"all\"},\"added_at\":1,\"place\":\"plays\"}"
+    let read: core.Job = read(text)?
+    assert read == std.json.decode<core.Job>(text)?
+}
+
+test "a play's message that lacks a field is refused" {
+    let whole = "{\"type\":\"check\",\"check\":\"file_list\"}"
+    assert (try read<web.api.PlayMessage>(whole)) is .Ok(.Check { check: .FileList })
+    assert (try read<web.api.PlayMessage>("{\"type\":\"check\"}")) is .Err(_)
+}

@@ -111,8 +111,8 @@ fn App.title_heard(mut a: App, move m: TitleMsg, ev: web.js.Val, reply: web.api.
 @derive(std.Json)
 struct SaveAsk { title: str, saved: bool }
 
-@derive(std.Json)
 struct SaveReply { saved: bool }
+impl web.wire.Wire for SaveReply { fn of(v: std.json.Value) -> SaveReply fails { std.json.Bad } { SaveReply { saved: web.wire.need(v, "saved")? } } }
 
 fn App.title_saved(mut a: App, id: str, saved: bool) {
     if a.kept.pages.get_cloned_str(id) is .Some(page) {

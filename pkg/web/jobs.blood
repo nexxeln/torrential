@@ -64,7 +64,7 @@ fn newest_first(mut jobs: Vec<core.Job>) {
 pub fn App.jobs_heard(mut a: App, m: JobsMsg, ev: web.js.Val) needs { Page } {
     a.quiet = true
     match m {
-        .Said => match (try std.json.decode<core.Event>(ev.get("data").to_text())) {
+        .Said => match (try web.wire.read<web.wire.Event>(ev.get("data").to_text())) {
             .Ok(.Snapshot { jobs }) => {
                 a.jobs.all = jobs
                 newest_first(mut a.jobs.all)

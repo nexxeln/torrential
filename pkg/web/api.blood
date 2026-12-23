@@ -27,8 +27,8 @@ pub fn unreachable() -> Error {
 
 pub fn of_core(e: core.Error) -> Error { Error { code: e.code.word(), message: e.message.clone(), hint: e.hint.clone() } }
 
-@derive(std.Json)
-struct Failure { error: Option<Error> = .None }
+struct Failure { error: Error }
+impl web.wire.Wire for Failure { fn of(v: std.json.Value) -> Failure fails { std.json.Bad } { Failure { error: web.wire.need(v, "error")? } } }
 
 /// How a request ended.
 pub enum Reply {
@@ -45,19 +45,19 @@ pub enum Reply {
 /// The error a failed answer carries. The engine names every failure, so a server error without a name is
 /// a proxy in front of an engine that is not running.
 pub fn error_of(status: u64, body: str) -> Error {
-    let named: Option<Error> = match (try std.json.decode<Failure>(body)) { .Ok(f) => f.error.clone(), .Err(_) => .None }
+    let named: Option<Error> = match (try web.wire.read<Failure>(body)) { .Ok(f) => .Some(f.error.clone()), .Err(_) => .None }
     if named is .Some(e) { return e }
     if status >= 500 { unreachable() } else { Error { code: "internal", message: "the engine answered $status" } }
 }
 
 /// What the reply holds, or why there is none.
-pub fn Reply.read<T: std.Json>(r: Reply) -> T fails { Error } {
+pub fn Reply.read<T: web.wire.Wire>(r: Reply) -> T fails { Error } {
     match r {
         .Answer { status, body } => {
             if status < 200 || status >= 300 { fail error_of(status, body) }
-            match (try std.json.decode<T>(body)) { .Ok(v) => v, .Err(_) => fail unreachable() }
+            match (try web.wire.read<T>(body)) { .Ok(v) => v, .Err(_) => fail unreachable() }
         }
-        .Text(line) => match (try std.json.decode<T>(line)) { .Ok(v) => v, .Err(_) => fail unreachable() },
+        .Text(line) => match (try web.wire.read<T>(line)) { .Ok(v) => v, .Err(_) => fail unreachable() },
         _ => fail unreachable(),
     }
 }
