@@ -46,3 +46,46 @@ fn read_early_or_not(path: str) needs { Torrents, std.sys.Fs, std.sys.Clock, std
     expect(early.is_none())
     for why in [try read_plainly(db), try read_by_tasks(db)] { match why { .Ok(_) => expect(false), .Err(e) => expect(e.code == core.ErrorCode.StateCorrupt && e.message.starts_with("the stored file list of ${id_of(1).hex()} does not parse")) } }
 }
+
+test "the database the program carries is what the steps make" {
+    provide { std.sys.Host } { with_db({ path => as_the_steps_make(path)? })? }
+}
+
+fn as_the_steps_make(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { core.Error, bsqlite.Error, std.sys.IoError } {
+    let conn = checked(path, migrations())?
+    let emptied: Option<bsqlite.OwnedVal> = try first_value(mut conn, EMPTY_LOG)
+    bsqlite.Database.close(move conn)
+    expect(emptied.is_some())
+    let steps = std.sys.Fs.read(path)?
+    let made = "$path.made"
+    let _: Option<()> = try make_new(made)
+    let same = is_there(made) && std.sys.Fs.read(made)? == steps
+    if !same {
+        let packed: Vec<u8> = []
+        let _ = std.compress.gzip.compress_level_into(steps, 9, mut packed)
+        std.sys.Stdio.eprintln("NEW_DATABASE is to be ${std.enc.base64_str(packed, .Standard)}")
+    }
+    expect(same)
+}
+
+test "a new database is there whole or not at all, and one that is there stays as it is" {
+    provide { std.sys.Host } { with_db({ path => new_or_kept(path)? })? }
+}
+
+/// How many files the folder of `path` has.
+fn beside(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list(daemon.files.parent(path) ?? ".")?.len() }
+
+fn new_or_kept(path: str) needs { std.sys.Fs } fails { std.Malformed, std.compress.gzip.Error, std.sys.IoError } {
+    // An engine that was killed as it made one left half of it.
+    std.sys.Fs.write("$path.new", b("half"))?
+    make_new(path)?
+    expect(is_there(path) && beside(path)? == 1)
+    // One that is there, or whose log or journal is, is not made again.
+    for there in ["", "-wal", "-journal"] {
+        daemon.files.remove(path)?
+        std.sys.Fs.write("$path$there", b("kept"))?
+        make_new(path)?
+        expect(std.sys.Fs.read("$path$there")? == b("kept") && beside(path)? == 1)
+        daemon.files.remove("$path$there")?
+    }
+}

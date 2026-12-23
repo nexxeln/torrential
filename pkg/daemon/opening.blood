@@ -6,10 +6,14 @@ namespace daemon
 const MANY: u64 = 2 * 1024 * 1024
 const READERS: u64 = 4
 
+/// The database that the steps of `migrations` make, packed with gzip. A test says when it is not, and what it is then.
+const NEW_DATABASE: str = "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"
+
 /// Opens the database at `path` as `Db.connect` does, and empties the write-ahead log the last engine left. The answer has the
 /// downloads in it too, read on the connection that checked them, which has every page and the schema at hand. It has none when
 /// something keeps them from being read. Who loads them again then says what.
 fn open_state(path: str) -> (Db, Option<Vec<JobEntry>>) needs { Torrents, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { core.Error } {
+    let _: Option<()> = try make_new(path)
     let conn = checked(path, migrations())?
     let jobs: Option<Vec<JobEntry>> = try entries(path, mut conn)
     // Nothing else reads the database now, or the log could not be emptied.
@@ -17,6 +21,31 @@ fn open_state(path: str) -> (Db, Option<Vec<JobEntry>>) needs { Torrents, std.sy
     bsqlite.Database.close(move conn)
     (Db { path: path.clone() }, jobs)
 }
+
+/// Makes the database at `path` where there is none, whole or not at all: it gets its name once it is on the disk. The steps would
+/// take a dozen synced writes, and bsqlite reads the whole schema again after each statement, so what they come to is in the program.
+/// When this fails, `checked` takes the steps, and says what is wrong.
+fn make_new(path: str) needs { std.sys.Fs } fails { std.Malformed, std.compress.gzip.Error, std.sys.IoError } {
+    // A log or journal without its database would be taken for the new one's.
+    for end in ["", "-wal", "-journal"] { if is_there("$path$end") { return } }
+    let bytes = std.compress.gzip.decompress(std.enc.base64_decode_vec(NEW_DATABASE, .Standard)?, 1 << 20)?
+    let new = "$path.new"
+    // An engine that was killed here left one.
+    daemon.files.remove(new)?
+    defer { let _: Option<()> = try daemon.files.remove(new) }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(new), .Truncate, 0o644)?
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(file, bytes)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move file)
+    written?
+    std.sys.Fs.rename(new, path)?
+    if std.os.target() is .Windows { return }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(daemon.files.parent(path) ?? "."))?
+}
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { match (try std.sys.Fs.lstat(path)) { .Err(e) => !(e.kind is .NotFound), .Ok(_) => true } }
 
 /// The downloads in the database of `conn`, in the order of their IDs.
 fn entries(path: str, mut conn: bsqlite.Database) -> Vec<JobEntry> needs { Torrents, std.sys.Fs, std.tasks.Tasks } fails { core.Error } {
