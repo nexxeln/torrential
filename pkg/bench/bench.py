@@ -55,7 +55,10 @@ ROWS = [
     ("play-tcp", "second jump s", "The second of two jumps in a row, peers over TCP only, s", HALF),
     ("watch", "jump s", "One jump, while 64 Mbit/s come in, s", HALF),
     ("watch", "second jump s", "The second of two jumps in a row, while 64 Mbit/s come in, s", HALF),
-    ("watch", "stood still s", "Film stood still, start and jumps together, s", LEVEL),
+    ("watch", "still at the start s", "Film stood still in its first 45 s, s", LEVEL),
+    ("watch", "still after a jump s", "Film stood still in 15 s after one jump, s", LEVEL),
+    ("watch", "still after two jumps s", "Film stood still in 15 s after two jumps in a row, s", LEVEL),
+    ("watch", "still s", "Film stood still, all three together, s", LEVEL),
     ("full-tcp-1", "MiB/s", "4 GiB from 1 peer over TCP, MiB/s", LEVEL),
     ("full-tcp-5", "MiB/s", "4 GiB from 5 peers over TCP, MiB/s", LEVEL),
     ("full-tcp-50", "MiB/s", "4 GiB from 50 peers over TCP, MiB/s", LEVEL),
@@ -404,13 +407,14 @@ def watch(bench):
             body, first = e.film(id, 0)
             e.memory()
             c, began = e.cpu(), time.perf_counter()
-            still = read(body, 45)
+            still = [read(body, 45)]
             r = {"start s": first, "cpu %": (e.cpu() - c) / (time.perf_counter() - began) * 100, **e.memory()}
             body, r["jump s"] = e.film(id, size * 6 // 10)
-            still += read(body, 15)
+            still.append(read(body, 15))
             e.film(id, size * 3 // 10)[0].close()
             body, r["second jump s"] = e.film(id, size * 85 // 100)
-            r["stood still s"] = still + read(body, 15)
+            still.append(read(body, 15))
+            r.update({"still at the start s": still[0], "still after a jump s": still[1], "still after two jumps s": still[2], "still s": sum(still)})
             return r
 
     size = 2 * GIB
