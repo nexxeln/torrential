@@ -1,0 +1,558 @@
+/// What each command prints, against the snapshots of 0.8.1.
+namespace cli.client
+
+const NOW: i64 = 1_792_314_723
+const DAY: i64 = 86_400
+const GIB: u64 = 1_073_741_824
+const ARCH: str = "9b521219bc48550140a666f74a29048ed78e933b"
+
+fn hex40(lead: str) -> str { "$lead${std.text.repeat("0", 40 - lead.len())}" }
+
+fn tid(lead: str) -> core.TorrentId { core.TorrentId.of_hex(hex40(lead)) ?? core.TorrentId { bytes: [0; 20] } }
+
+/// `json` as serde_json lays it out for a person.
+fn pretty(json: str) -> str fails { std.json.Bad } { std.json.encode_pretty(std.json.decode<std.json.Value>(json)?) }
+
+/// What a command prints for a program that reads lines, and as JSON.
+fn both(doc: cli.output.Doc, payload: str) -> str fails { std.json.Bad } {
+    "${cli.output.render(.Plain, doc, payload)}\n--- json\n${pretty(cli.output.render(.Json, doc, payload))?}\n"
+}
+
+/// The first line where what was printed is not what 0.8.1 printed, or empty.
+fn against(name: str, printed: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let file = "crates/torrential/src/client/snapshots/torrential__client__tests__$name.snap"
+    let text = std.sys.Fs.read_text(file)?
+    let (_, body) = core.text.split_once(text, "\n---\n") ?? ("", "")
+    let theirs = core.text.split(core.text.trim_end(body).clone(), "\n")
+    let ours = core.text.split(core.text.trim_end(printed).clone(), "\n")
+    for i in 0..std.num.max<u64>(theirs.len(), ours.len()) {
+        let a = if i < theirs.len() { theirs[i].clone() } else { "<the end>" }
+        let b = if i < ours.len() { ours[i].clone() } else { "<the end>" }
+        if a != b { return "line ${i + 1}\n  0.8.1: $a\n  here:  $b" }
+    }
+    ""
+}
+
+fn torrent(lead: str, name: str) -> core.Release { core.Release { id: .Torrent(tid(lead)), name: name.clone(), sources: ["knaben"] } }
+
+fn mac() -> core.Profile {
+    core.Profile {
+        detected: .Some(core.Machine { os: .Macos, display: .Some(core.Display { width: 3024, height: 1964, hdr: true }), arch: .Some(.Arm64), language: core.Language.from_locale("en-IN") }),
+        room: .Some(400 * GIB),
+    }
+}
+
+fn result(text: str, releases: Vec<core.Release>, total: u32, sources: Vec<core.SourceReport>) -> core.SearchResult {
+    core.SearchResult { query: core.SearchQuery { profile: mac(), ..core.SearchQuery.new(text) }, releases: releases.clone(), total, hidden_adult: 0, sources: sources.clone(), elapsed_ms: 1432 }
+}
+
+fn report(source: str, outcome: core.Outcome) -> core.SourceReport { core.SourceReport { source: source.clone(), outcome: outcome.clone(), elapsed_ms: 300 } }
+
+test "search with a failed source" {
+    let r = result("arch linux iso", [
+        core.Release {
+            size: .Some(1_640_497_152), seeders: .Some(412), published: .Some(NOW - 17 * DAY), flags: [.Official], sources: ["archlinux", "knaben"],
+            magnet: .Some("magnet:?xt=urn:btih:$ARCH"), ..torrent(ARCH, "archlinux-2026.10.01-x86_64.iso")
+        },
+        core.Release { size: .Some(1_503_238_553), seeders: .Some(37), published: .Some(NOW - 47 * DAY), ..torrent("51e0c7", "archlinux-2026.09.01-x86_64.iso") },
+        core.Release { id: .Locator([0xd4; 20]), sources: ["jackett"], ..torrent("0", "Arch Linux 2026.10.01 x86_64 ISO + checksums") },
+        core.Release { seeders: .Some(3), size: .Some(2 * GIB), published: .Some(NOW - 3 * 365 * DAY), ..torrent("9b5213", "arch\u{1b}[31m linux\tISO\u{202e}gpj.exe") },
+    ], 14, [report("archlinux", .Ok { results: 1 }), report("knaben", .Ok { results: 12 }), report("apibay", .Http { status: 503 }), report("nyaa", .Timeout)])
+    r.hidden_adult = 1
+    provide { std.sys.SystemFs } { assert against("search_with_a_failed_source", both(search_doc(r, NOW), std.json.encode(core.Response.Search { result: r }))?)? == "" }
+}
+
+fn film_release(lead: str, name: str, size: u64) -> core.Release {
+    core.Release { size: .Some(size), seeders: .Some(40), published: .Some(NOW - 30 * DAY), category: .Some(.Video), ..torrent(lead, name) }
+}
+
+test "search for a film shows the quality its names give" {
+    let r = result("night of the living dead 1968", [
+        film_release("b42ef9", "Night of the Living Dead (1968)", 1_173_905_628),
+        film_release("5c7c3c", "Night of the Living Dead (1968) 2160p UHD BluRay HDR10 x265", 59 * GIB),
+        film_release("082e09", "Night Of The Living Dead 720p 1968 x264", 1_112_690_010),
+    ], 3, [report("archive.org", .Ok { results: 3 })])
+    provide { std.sys.SystemFs } { assert against("search_for_a_film_shows_the_quality_its_names_give", search_doc(r, NOW).plain())? == "" }
+}
+
+fn ranked(releases: Vec<core.Release>, category: Option<core.Category>, profile: core.Profile) -> Vec<str> {
+    let r = result("arch linux iso", releases, 1, [report("archive.org", .Ok { results: 1 })])
+    r.query.category = category
+    r.query.profile = profile.clone()
+    search_doc(r, NOW).summary[1..].to_vec()
+}
+
+test "film and software searches say what they ranked for" {
+    let movie = core.Release { category: .Some(.Video), ..torrent("082e09", "Night Of The Living Dead 720p 1968") }
+    assert ranked([movie.clone()], .None, mac()) == ["ranked for this Mac: 1080p screen, HDR, HEVC, arm64, English"]
+    let tv = core.Profile { preferences: core.Preferences { screen: .Some(.Tv4k), max_size: .Some(8_000_000_000) }, ..mac() }
+    assert ranked([movie], .None, tv) == ["ranked for this Mac: 2160p screen, up to 8 GB, arm64, English · overrides: screen tv-4k, max_size 8GB"]
+    assert ranked([], .Some(.Video), core.Profile {}) == ["filtered by --category video", "ranked for this machine, not detected yet"]
+    assert ranked([torrent(ARCH, "archlinux-2026.10.01-x86_64.iso")], .None, mac()) == ["ranked for this Mac: arm64"]
+    assert ranked([torrent("5c7c3c", "Ubuntu Linux Bible, 11th Edition [PDF]")], .None, mac()).is_empty()
+}
+
+test "search's next opens the top result" {
+    let r = result("arch linux iso", [torrent(ARCH, "archlinux-2026.10.01-x86_64.iso"), torrent("51e0c7", "archlinux-2026.09.01-x86_64.iso")], 2, [report("knaben", .Ok { results: 2 })])
+    assert search_doc(r, NOW).next == Option.Some("torrential files 9b5212")
+}
+
+test "a search with no results drops its filters or skips the cache" {
+    let r = result("arch linux iso", [], 0, [report("knaben", .Cached { results: 0 })])
+    let plain = search_doc(r, NOW)
+    assert plain.summary == ["no results · 1 of 1 source ok · 1.4s"]
+    assert plain.next == Option.Some("torrential search arch linux iso --fresh")
+    r.query.sources = ["knaben"]
+    r.query.min_seeds = .Some(50)
+    let filtered = search_doc(r, NOW)
+    assert filtered.summary == ["no results · 1 of 1 source ok · 1.4s", "filtered by --source knaben --min-seeds 50"]
+    assert filtered.next == Option.Some("torrential search arch linux iso")
+}
+
+fn file(index: u32, path: str, size: u64) -> core.TorrentFile { core.TorrentFile { index, path: path.clone(), size, selected: false, verified: 0 } }
+
+fn film_files() -> core.FilesReply {
+    core.FilesReply {
+        id: hex40("6bc1af"),
+        name: .Some("night_of_the_living_dead_dvd"),
+        total_size: 5_046_586_573,
+        files: [
+            file(0, "Night.asr.srt", 52_633), file(1, "Night.mp4", 596_399_542), file(2, "VTS_01_1.mp4", 262_668_288),
+            core.TorrentFile { risk: .Some(.Executable), ..file(3, "Codec Installer.exe", 1_200_000) },
+        ],
+        metadata_source: .TorrentUrl,
+        elapsed_ms: 412,
+    }
+}
+
+test "files from a torrent URL mark executables" {
+    let reply = film_files()
+    provide { std.sys.SystemFs } { assert against("files_from_a_torrent_url_mark_executables", both(files_doc(reply, .None), std.json.encode(core.Response.Files { files: reply }))?)? == "" }
+}
+
+test "files matching globs list only those" {
+    let reply = film_files()
+    let matched = keep_matching(mut reply, ["*.MP4", "Night.asr.srt"])?
+    let doc = files_doc(reply, .Some(matched.clone()))
+    provide { std.sys.SystemFs } { assert against("files_matching_globs_list_only_those", both(doc, cli.output.typed("files", Files { files: reply, matched: .Some(matched) }))?)? == "" }
+}
+
+test "a match summary counts the matches and their size" {
+    let reply = film_files()
+    let matched = keep_matching(mut reply, ["night.mp4"])?
+    let doc = files_doc(reply, .Some(matched))
+    assert doc.summary == ["1 of 4 files in night_of_the_living_dead_dvd match · 569 MiB · file list from the .torrent URL in 0.4s"]
+    assert doc.next == Option.Some("torrential get 6bc1af --files night.mp4")
+    let other = film_files()
+    let exe = keep_matching(mut other, ["Codec Installer.exe"])?
+    assert files_doc(other, .Some(exe)).next == Option.Some("torrential get 6bc1af --files 'Codec Installer.exe'")
+    match (try keep_matching(mut other, ["*.mkv"])) {
+        .Err(e) => assert e.code == .NoSelection && e.message == "no file in night_of_the_living_dead_dvd matches \"*.mkv\"",
+        .Ok(_) => assert false,
+    }
+}
+
+test "files of a download show progress per file" {
+    let reply = core.FilesReply {
+        id: ARCH,
+        name: .Some("debian-13.1.0-amd64-DVD"),
+        total_size: 12 * GIB,
+        files: [
+            core.TorrentFile { selected: true, verified: 4 * GIB, ..file(0, "debian-13.1.0-amd64-DVD-1.iso", 4 * GIB) },
+            core.TorrentFile { selected: true, verified: GIB, ..file(1, "debian-13.1.0-amd64-DVD-2.iso", 4 * GIB) },
+            file(2, "debian-13.1.0-amd64-DVD-3.iso", 4 * GIB),
+        ],
+        metadata_source: .Download,
+        elapsed_ms: 3,
+    }
+    provide { std.sys.SystemFs } { assert against("files_of_a_download_show_progress_per_file", both(files_doc(reply, .None), std.json.encode(core.Response.Files { files: reply }))?)? == "" }
+}
+
+test "a one-file torrent counts one file" {
+    let reply = core.FilesReply {
+        id: ARCH, name: .Some("archlinux-2026.10.01-x86_64.iso"), total_size: GIB, files: [file(0, "archlinux-2026.10.01-x86_64.iso", GIB)],
+        metadata_source: .Peers, elapsed_ms: 900,
+    }
+    assert files_doc(reply, .None).summary == ["1 file in archlinux-2026.10.01-x86_64.iso · 1.0 GiB · file list from peers in 0.9s"]
+}
+
+const HOME_DIR: str = "/Users/ada/Downloads/torrential"
+
+fn job(lead: str, name: Option<str>, status: core.JobStatus, progress: core.Progress) -> core.Job {
+    let id = tid(lead)
+    core.Job {
+        id, info_hash: .V1(id.bytes), name: name.clone(), path: match name { .Some(n) => .Some("$HOME_DIR/$n"), .None => .None }, dir: HOME_DIR,
+        status: status.clone(), progress, selection: .All, added_at: NOW - 3600,
+    }
+}
+
+fn sized(size: u64, verified: u64) -> core.Progress { core.Progress { size: .Some(size), verified, ..core.Progress.none() } }
+
+fn downloading() -> core.Progress {
+    core.Progress { size: .Some(1_640_497_152), verified: 50_855_411, down_rate: 32_715_571, up_rate: 120_000, peers: 48, seeds: 31, eta: .Some(49) }
+}
+
+fn plan(conflicts: Vec<str>) -> core.DownloadPlan {
+    core.DownloadPlan {
+        selected_files: 2, total_files: 255, selected_size: 596_452_175, destination: "/Users/ada/Movies/night_of_the_living_dead_dvd",
+        free_space: 410 * GIB, conflicts: conflicts.clone(), max_size: .Some(50 * GIB),
+    }
+}
+
+test "a dry run shows the size cap beside the size and free space" {
+    let reply = core.GetReply {
+        outcome: .Planned, job: job("6bc1af", .Some("night_of_the_living_dead_dvd"), .Checking, core.Progress.none()),
+        plan: .Some(core.DownloadPlan { max_size: .Some(8 * GIB), ..plan([]) }),
+    }
+    match get_doc(reply, .None).body {
+        .Fields { fields, .. } => assert ["${f.0}: ${f.1.text}" for f in fields] == [
+            "files: all (2 of 255, 569 MiB)",
+            "path: /Users/ada/Downloads/torrential/night_of_the_living_dead_dvd",
+            "free: 410 GiB",
+            "cap: 8 GiB",
+            "conflicts: none",
+        ],
+        .Table { .. } => assert false,
+    }
+}
+
+fn movie(status: core.JobStatus) -> core.Job {
+    core.Job {
+        dir: "/Users/ada/Movies", path: .Some("/Users/ada/Movies/night_of_the_living_dead_dvd"), selection: .Patterns(["Night.mp4", "*.srt"]),
+        ..job("6bc1af", .Some("night_of_the_living_dead_dvd"), status, core.Progress.none())
+    }
+}
+
+test "get outcomes" {
+    let arch = "archlinux-2026.10.01-x86_64.iso"
+    let taken = plan(["/Users/ada/Movies/night_of_the_living_dead_dvd/Night.mp4"])
+    let cases: Vec<(str, core.GetReply)> = [
+        ("started from a magnet", core.GetReply { outcome: .Started, job: job(ARCH, .None, .Metadata, core.Progress.none()), plan: .None }),
+        ("queued", core.GetReply { outcome: .Queued, job: movie(.Queued), plan: .Some(plan([])) }),
+        ("existing", core.GetReply { outcome: .Existing, job: job(ARCH, .Some(arch.clone()), .Downloading, downloading()), plan: .None }),
+        ("existing and done", core.GetReply { outcome: .Existing, job: job(ARCH, .Some(arch), .Done { finished_at: NOW }, downloading()), plan: .None }),
+        ("updated", core.GetReply { outcome: .Updated, job: movie(.Checking), plan: .Some(plan([])), previous_selection: .Some(.All) }),
+        ("planned in the default folder", core.GetReply { outcome: .Planned, job: movie(.Checking), plan: .Some(plan([])) }),
+        ("planned with conflicts", core.GetReply { outcome: .Planned, job: movie(.Checking), plan: .Some(taken) }),
+        ("planned with --dir", core.GetReply { outcome: .Planned, job: movie(.Checking), plan: .Some(plan([])) }),
+    ]
+    let out = ""
+    for c in cases {
+        let dir: Option<str> = if c.0.ends_with("--dir") { .Some("/Users/ada/Movies") } else { .None }
+        let reply = c.1.clone()
+        let doc = get_doc(reply, dir)
+        out.push("=== ${c.0}\n${both(doc, std.json.encode(core.Response.Get { reply }))?}")
+    }
+    provide { std.sys.SystemFs } { assert against("get_outcomes", out)? == "" }
+}
+
+fn fleet() -> Vec<core.Job> fails { std.json.Bad } {
+    let full = match (try daemon.admission.check_disk(daemon.Space { device: 1, total: 250 * GIB, free: 3 * GIB }, 6_345_887_744, 0)) { .Err(e) => e, .Ok(_) => core.Error.internal("") }
+    [
+        job(ARCH, .Some("archlinux-2026.10.01-x86_64.iso"), .Downloading, downloading()),
+        job("c32cdd", .Some("stackexchange"), .Checking, sized(99_535_000_000, 79_130_000_000)),
+        job("6bc1af", .Some("night_of_the_living_dead_dvd"), .Done { finished_at: NOW - 600 }, sized(596_452_175, 596_452_175)),
+        job("e3a1f0", .Some("ubuntu-24.04.5-desktop-amd64.iso"), .Error { error: full }, sized(6_345_887_744, 0)),
+        job("d40a19", .None, .Metadata, core.Progress { peers: 4, ..core.Progress.none() }),
+        job("51e0c7", .Some("archlinux-2026.09.01-x86_64.iso"), .Queued, sized(1_503_238_553, 0)),
+        job("a282c6", .Some("Night Of The Living Dead"), .Paused, sized(2_899_102_924, 1_000_000_000)),
+    ]
+}
+
+test "status lists every state" {
+    let jobs = fleet()?
+    provide { std.sys.SystemFs } { assert against("status_lists_every_state", both(jobs_doc(jobs), std.json.encode(core.Response.Jobs { jobs }))?)? == "" }
+}
+
+test "status offers resume for failed downloads" {
+    let all = fleet()?
+    let doc = jobs_doc(all)
+    assert doc.next == Option.Some("torrential wait 9b5212 c32cdd d40a19 51e0c7")
+    assert doc.summary[doc.summary.len() - 1] == "to retry failed downloads: torrential resume e3a1f0"
+    assert jobs_doc([j.clone() for j in all if j.status.is_stopped()]).next == Option.Some("torrential resume e3a1f0")
+    let paused = jobs_doc([j.clone() for j in all if j.status is .Paused])
+    assert paused.summary.len() == 1 && paused.next == Option.Some("torrential resume a282c6")
+}
+
+fn change(lead: str, name: str, result: core.ChangeResult, path: Option<str>) -> core.Change {
+    core.Change { id: hex40(lead), name: .Some(name.clone()), result, path: path.clone() }
+}
+
+test "pause, resume, rm and verify" {
+    let iso = "archlinux-2026.10.01-x86_64.iso"
+    let night = "night_of_the_living_dead_dvd"
+    let played = "/Users/ada/.local/share/torrential/plays/6bc1af0000000000-0"
+    let cases: Vec<(core.JobAction, Vec<core.Change>)> = [
+        (.Pause, [change(ARCH, iso, .Paused, .None), change("c32cdd", "stackexchange", .AlreadyPaused, .None)]),
+        (.Resume, [change("c32cdd", "stackexchange", .Resumed, .None), change("6bc1af", night, .AlreadyDone, .None)]),
+        (.Remove, [
+            core.Change {
+                trashed: ["/Users/ada/isos/$iso"], kept: [core.Kept { path: "/Users/ada/isos/$iso.sig", reason: "another download uses it" }],
+                ..change(ARCH, iso, .Removed, .Some("/Users/ada/isos/$iso"))
+            },
+            change("c32cdd", "stackexchange", .AlreadyRemoved, .Some("/Users/ada/datasets/stackexchange")),
+            core.Change { deleted: [played.clone()], ..change("6bc1af", night, .Removed, .Some("$played/$night")) },
+            change("d4d4d4", "pioneer_one", .Removed, .Some("/Users/ada/Downloads/torrential/pioneer_one")),
+        ]),
+        (.Verify, [change("6bc1af", night, .Checking, .None)]),
+    ]
+    let out = ""
+    for c in cases {
+        let name = match c.0 { .Pause => "Pause", .Resume => "Resume", .Remove => "Remove", .Verify => "Verify" }
+        let changes = c.1.clone()
+        let doc = changes_doc(c.0, changes)
+        out.push("=== $name\n${both(doc, std.json.encode(core.Response.Changed { changes }))?}")
+    }
+    provide { std.sys.SystemFs } { assert against("pause_resume_rm_and_verify", out)? == "" }
+}
+
+fn transcript(mode: cli.output.Mode, end: WaitEnd, frames: Vec<(u64, core.Job)>, secs: u64) -> str {
+    let last = followed([frames[frames.len() - 1].1.clone()])
+    let out = if mode == .Json { "" } else { WAIT_HEADER }
+    for f in frames { out.push(wait_line(mode, f.0, Followed { id: last[0].id.clone(), job: f.1.clone() })) }
+    out.push(wait_result(mode, end, secs, last))
+    out
+}
+
+fn iso(status: core.JobStatus, progress: core.Progress) -> core.Job { job(ARCH, .Some("archlinux-2026.10.01-x86_64.iso"), status, progress) }
+
+test "wait until done, timeout, error and stop" {
+    let later = core.Progress { verified: 1_240_000_000, eta: .Some(12), ..downloading() }
+    let full = core.Error.new(.DiskFull, "needs 1.5 GiB more on this disk, but only 900.0 MiB is free and 2.0 GiB is kept in reserve")
+        .hinted("free some space, or choose another disk with --dir")
+    let none = core.Progress.none()
+    let cases: Vec<(str, WaitEnd, Vec<(u64, core.Job)>, u64)> = [
+        ("done", .Done, [(0, iso(.Downloading, downloading())), (44, iso(.Done { finished_at: NOW }, sized(1_640_497_152, 1_640_497_152)))], 44),
+        ("timeout", .Timeout, [(0, iso(.Downloading, downloading())), (60, iso(.Downloading, later))], 100),
+        ("error", .Failed { id: "9b5212" }, [(0, iso(.Metadata, none)), (3, iso(.Error { error: full }, none))], 3),
+        ("stopped", .Stopped { id: "9b5212" }, [(0, iso(.Paused, later))], 0),
+        ("metadata", .Metadata, [(0, iso(.Metadata, none)), (2, iso(.Downloading, downloading()))], 2),
+    ]
+    let out = ""
+    for c in cases {
+        out.push("=== ${c.0}, exit ${c.1.exit()}\n${transcript(.Plain, c.1, c.2, c.3)}--- ndjson\n${transcript(.Json, c.1, c.2, c.3)}")
+    }
+    provide { std.sys.SystemFs } { assert against("wait_until_done_timeout_error_and_stop", out)? == "" }
+}
+
+test "heartbeats scale with the timeout within bounds" {
+    assert [heartbeat_ms(.Some(100_000)), heartbeat_ms(.Some(45 * 60_000)), heartbeat_ms(.Some(110 * 60_000)), heartbeat_ms(.None)] == [60_000, 135_000, 240_000, 240_000]
+}
+
+fn numbered(n: u8, status: core.JobStatus, size: Option<u64>) -> core.Job {
+    core.Job { id: core.TorrentId { bytes: [n; 20] }, progress: core.Progress { size, ..core.Progress.none() }, ..job("0", .Some("job $n"), status, core.Progress.none()) }
+}
+
+test "a wait ends on done, error or a stop" {
+    let done: core.JobStatus = .Done { finished_at: 1 }
+    let failed: core.JobStatus = .Error { error: core.Error.new(.DiskFull, "full") }
+    assert evaluate(followed([numbered(1, done, .Some(5)), numbered(2, done, .Some(5))]), .Done) == Option.Some(WaitEnd.Done)
+    let running = followed([numbered(1, done, .Some(5)), numbered(2, .Downloading, .Some(5))])
+    assert evaluate(running, .Done).is_none()
+    assert evaluate(running, .Metadata) == Option.Some(WaitEnd.Metadata)
+    assert evaluate(followed([numbered(1, .Downloading, .None), numbered(2, failed, .Some(5))]), .Done) == Option.Some(WaitEnd.Failed { id: "020202" })
+    let paused = followed([numbered(1, .Paused, .Some(5)), numbered(2, done, .Some(5))])
+    assert evaluate(paused, .Done) == Option.Some(WaitEnd.Stopped { id: "010101" })
+    assert evaluate(paused, .Metadata) == Option.Some(WaitEnd.Metadata)
+}
+
+test "doctor's report" {
+    let checks: Vec<Finding> = [
+        Finding { check: "sandbox", status: .Fail, detail: "CODEX_SANDBOX_NETWORK_DISABLED=1" },
+        Finding { check: "disk", status: .Ok, detail: "410.2 GiB free in /Users/ada/Downloads/torrential" },
+        Finding { check: "state", status: .Ok, detail: "/Users/ada/.local/state/torrential" },
+        Finding { check: "engine", status: .Ok, detail: "not running; the next command starts it" },
+        Finding { check: "sources", status: .Fail, detail: "1 of 2 responded" },
+        Finding { check: "source archive.org", status: .Ok, detail: "12 results, 380 ms" },
+        Finding { check: "source knaben", status: .Fail, detail: "HTTP 503, 211 ms" },
+    ]
+    let doc = doctor_doc(checks, .Some("in interactive Codex, rerun with sandbox_permissions \"require_escalated\" and prefix_rule [\"torrential\"]"))
+    provide { std.sys.SystemFs } { assert against("doctor_report", both(doc, cli.output.typed("doctor", Findings { checks }))?)? == "" }
+}
+
+test "one failed source is one problem" {
+    let probed = [Finding { check: "sources", status: .Fail, detail: "" }, Finding { check: "source archive.org", status: .Ok, detail: "" }, Finding { check: "source knaben", status: .Fail, detail: "" }]
+    assert doctor_doc(probed.to_vec(), .None).summary == ["1 problem"]
+    assert doctor_doc([Finding { check: "config", status: .Fail, detail: "" }, Finding { check: "sources", status: .Skipped, detail: "" }], .None).summary == ["1 problem"]
+    assert doctor_doc([Finding { check: "sources", status: .Fail, detail: "" }], .None).summary == ["1 problem"]
+}
+
+fn placed(target: cli.skill.Target, state: cli.skill.State, version: Option<str>) -> cli.skill.Installed {
+    cli.skill.Installed { target, path: "/Users/ada/.${target.word()}/skills/torrential", state, version: version.clone() }
+}
+
+test "skill status suggests install only when it loses no edits" {
+    let stale = [placed(.Agents, .Outdated, .Some("0.0.9")), placed(.Claude, .Missing, .None)].to_vec()
+    assert cli.skill.status_doc(stale, "0.1.0", "torrential skill install").plain() == "TARGET\tSTATE\tVERSION\tPATH\nagents\toutdated\t0.0.9\t/Users/ada/.agents/skills/torrential\nclaude\tmissing\t-\t/Users/ada/.claude/skills/torrential\n# this binary includes the skill from torrential 0.1.0\nnext: torrential skill install\n"
+    let edited = [placed(.Agents, .Modified, .Some("0.1.0")), placed(.Claude, .Foreign, .None)].to_vec()
+    assert cli.skill.status_doc(edited, "0.1.0", "torrential skill install").plain() == "TARGET\tSTATE\tVERSION\tPATH\nagents\tmodified\t0.1.0\t/Users/ada/.agents/skills/torrential\nclaude\tforeign\t-\t/Users/ada/.claude/skills/torrential\n# this binary includes the skill from torrential 0.1.0\n# agents was edited after torrential wrote it\n# claude was not written by torrential\n# to replace them: torrential skill install --force\n"
+    assert skill_check(stale) == (Finding { check: "skill", status: .Warn, detail: "agents outdated, claude missing" }, Option.Some("torrential skill install"))
+    assert skill_check(edited) == (Finding { check: "skill", status: .Warn, detail: "agents modified, claude foreign" }, Option.None)
+}
+
+test "a tab in a path stays inside its column" {
+    let project = "/src/my\trepo"
+    let path = "$project/.agents/skills/torrential"
+    let install = cli.skill.command("install", .All, .Project, false, project)
+    assert cli.skill.status_doc([cli.skill.Installed { target: .Agents, path: path.clone(), state: .Missing, version: .None }], "0.1.0", install).plain()
+        == "TARGET\tSTATE\tVERSION\tPATH\nagents\tmissing\t-\t/src/my repo/.agents/skills/torrential\n# this binary includes the skill from torrential 0.1.0\nnext: cd '/src/my repo' && torrential skill install --scope project\n"
+    assert cli.skill.changes_doc([cli.skill.Change { target: .Agents, path, result: "installed" }]).plain() == "TARGET\tRESULT\tPATH\nagents\tinstalled\t/src/my repo/.agents/skills/torrential\n"
+    assert engine_doc(EngineReport { engine: "stopped", log: .Some("/state/my\ntorrential/engine.log"), this_version: "0.1.0" }).plain()
+        == "engine: stopped\nlog:    /state/my torrential/engine.log\nnext:   torrential status\n"
+    let row = wait_row(3, Followed { id: "9b5212", job: job("9b5212", .Some("arch\tlinux.iso"), .Paused, core.Progress.none()) })
+    assert core.text.join([c.text.clone() for c in row], "\t") == "3s\t9b5212\tpaused\t?\t?\t-\t-\t-\tarch linux.iso"
+}
+
+fn stream(index: u32, path: str, size: u64) -> core.Stream { core.Stream { index, path: path.clone(), size, url: "http://127.0.0.1:47919/${hex40("6bc1af")}/$index/$path" } }
+
+test "play shows the files it plays, and the runtime once known" {
+    let night = "Night of the Living Dead (1968)"
+    let film = job("6bc1af", .Some("night_of_the_living_dead_dvd"), .Downloading, downloading())
+    let reply = core.PlayReply { job: film.clone(), streams: [stream(1, "Night.mp4", 596_399_542), stream(0, "Night.asr.srt", 52_633)] }
+    let bare = core.PlayReply { job: film.clone(), streams: [stream(2, "VTS_01_1.mp4", 262_668_288)] }
+    let title = core.TitlePlayed { video: core.VideoRef.parse("tt0063350")?, name: night.clone(), release: torrent("6bc1af", "$night [DVD]"), tried: [], resume_at: .None }
+    assert play_doc(Playing { name: night.clone(), reply }, .Some(5772 * 1_000_000_000)).plain()
+        == "6bc1af $night\nvideo:     Night.mp4 (569 MiB)\nsubtitles: Night.asr.srt\nruntime:   1:36:12\nnext:      torrential status 6bc1af\n"
+    assert play_doc(Playing { name: "night_of_the_living_dead_dvd", reply: bare.clone() }, .None).plain()
+        == "6bc1af night_of_the_living_dead_dvd\nvideo: VTS_01_1.mp4 (250 MiB)\nnext:  torrential status 6bc1af\n"
+    assert play_doc(Playing { name: night.clone(), reply: bare, title: .Some(title) }, .None).plain()
+        == "6bc1af $night\nsource: $night [DVD]\nvideo:  VTS_01_1.mp4 (250 MiB)\nnext:   torrential status 6bc1af\n"
+    assert playing_line("IINA", film) == "\u{1b}[38;2;153;255;228m▶\u{1b}[0m Playing in IINA. The download continues: torrential status 6bc1af\n"
+}
+
+test "a held start says why and for how long" {
+    let second: u64 = 1_000_000_000
+    assert hold_line(.Reading) == "Buffering…"
+    assert hold_line(.Buffering(4 * second)) == "Buffering… ready in 0:04"
+    assert hold_line(.Countdown((29 * 60 + 40) * second)) == "Starts in 29:40 so playback does not pause. Press Enter to start now"
+    assert hold_line(.Stalled) == "Waiting for peers"
+}
+
+test "a title play says each step, and why it skipped a source, in plain words" {
+    let video = core.VideoRef.parse("tt9999901:1:2")?
+    let card = core.TitleCard { id: core.TitleId.parse("tt9999901")?, kind: .Series, name: "Harbor Lights", year: .Some(2019), rating: .None }
+    let pack = core.Release { size: .Some(9 * GIB), ..torrent("a1b2c3", "Harbor.Lights.S01.1080p.WEB.x264") }
+    let id = pack.id
+    let steps: Vec<(core.AttemptEvent, str)> = [
+        (.Resolved { video: video.clone(), title: card, episode: .None }, "Finding sources of Harbor Lights S01E02"),
+        (.Searched { found: 1, sources: [] }, "Found 1 source"),
+        (.Trying { rank: 1, of: 1, release: pack.clone() }, "Trying 1 of 1: a1b2c3 Harbor.Lights.S01.1080p.WEB.x264, 1080p h264, 9.0 GiB"),
+        (.Check { check: .FileList }, ""),
+        (.Skipped { release: id, reason: .NoFileList { waited_s: 20 } }, "Skipped a1b2c3: no peer sent its file list in 20s"),
+        (.Skipped { release: id, reason: .NoVideo }, "Skipped a1b2c3: none of its files is the video"),
+        (.Skipped { release: id, reason: .Unplayable { container: "mkv" } }, "Skipped a1b2c3: its .mkv file needs ffmpeg, which is not installed"),
+        (.Skipped { release: id, reason: .TooLarge { error: core.Error.new(.DiskFull, "not enough space for Harbor.Lights.S01") } }, "Skipped a1b2c3: not enough space for Harbor.Lights.S01"),
+        (.Skipped { release: id, reason: .NoData { waited_s: 30 } }, "Skipped a1b2c3: no data arrived in 30s"),
+        (.Skipped { release: id, reason: .Stalled }, "Skipped a1b2c3: it stalled"),
+        (.Playing { video, release: pack, job: tid("a1b2c3"), file: 1, resume_at: .None }, "Playing a1b2c3 Harbor.Lights.S01.1080p.WEB.x264, 1080p h264, 9.0 GiB"),
+    ]
+    for s in steps { assert (step_line(s.0, "Playing") ?? "") == s.1 }
+}
+
+test "a title list shows ratings only when a title has one" {
+    let sintel = core.TitleCard { id: core.TitleId.parse("tt1727587")?, kind: .Film, name: "Sintel", year: .Some(2010), rating: .None }
+    assert titles_doc([sintel.clone()], "sintel").plain() == "ID\tKIND\tYEAR\tNAME\ntt1727587\tfilm\t2010\tSintel\n# 1 title\nnext: torrential title tt1727587\n"
+    let two = core.TitleCard { id: core.TitleId.parse("tt0000001")?, name: "Sintel Two", ..sintel.clone() }
+    sintel.rating = .Some(7.4)
+    assert titles_doc([sintel, two], "sintel").plain()
+        == "ID\tKIND\tYEAR\tRATING\tNAME\ntt1727587\tfilm\t2010\t7.4\tSintel\ntt0000001\tfilm\t2010\t?\tSintel Two\n# 2 titles\nnext: torrential title tt1727587\n"
+    assert titles_doc([], "Sintel (2010) it's").next == Option.Some("torrential search Sintel 2010 'it'\\''s'")
+}
+
+fn stopped_at(position: f64, duration: Option<f64>) -> str fails { core.Error } { stopped(core.Watched { video: core.VideoRef.parse("tt0063350")?, position, duration, at: 0 }) }
+
+test "where a video stopped reads as a clock, and a stored time no clock can show as unknown" {
+    assert stopped_at(1834.2, .Some(5760.0))? == "stopped at 30:34 of 1:36:00"
+    assert stopped_at(5750.0, .Some(5760.0))? == "finished"
+    assert stopped_at(59.9, .None)? == "stopped at 0:59"
+    for t in [1.0e30f64, std.f64.INFINITY, std.f64.NAN, -5.0] { assert stopped_at(t, .None)? == "stopped at ?" }
+    for t in [1.0e30f64, std.f64.NAN, -5.0] { assert stopped_at(60.0, .Some(t))? == "stopped at 1:00 of ?" }
+    assert stopped_at(60.0, .Some(std.f64.INFINITY))? == "finished"
+}
+
+fn indexer(name: str, url: str, key: core.KeyFrom, check: core.IndexerCheck) -> core.Indexer { core.Indexer { name: name.clone(), url: url.clone(), key: key.clone(), check: check.clone() } }
+
+test "the list of indexers shows whether each answers and what it carries" {
+    let names = ["Console", "Movies", "Audio", "PC", "TV", "XXX"]
+    let categories = [core.IndexerCategory { id: (i + 1).to_u32() * 1000, name: names[i].clone() } for i in 0..6]
+    let list = core.IndexerList {
+        indexers: [
+            indexer("thepiratebay", "http://127.0.0.1:9117/api/v2.0/indexers/thepiratebay/results/torznab/api", .Config, .Answers { categories }),
+            indexer("filelist", "http://127.0.0.1:9696/3/api", .Env("PROWLARR_KEY"), .Fails { reason: "it refused the API key" }),
+            indexer("bitmagnet", "http://127.0.0.1:3333/torznab", .None, .Answers { categories: [] }),
+        ],
+        added: ["thepiratebay"],
+    }
+    assert indexers_doc(list).plain() == "NAME\tANSWERS\tKEY\tCATEGORIES\tURL\nthepiratebay\tyes\tconfig.yaml\tConsole, Movies, Audio, PC, +2\thttp://127.0.0.1:9117/api/v2.0/indexers/thepiratebay/results/torznab/api\nfilelist\tno\t$$PROWLARR_KEY\t-\thttp://127.0.0.1:9696/3/api\nbitmagnet\tyes\t-\t-\thttp://127.0.0.1:3333/torznab\n# 3 indexers\n# added thepiratebay\n# filelist does not answer: it refused the API key\n"
+    assert indexers_doc(core.IndexerList { indexers: [] }).plain() == "NAME\tANSWERS\tKEY\tCATEGORIES\tURL\n# 0 indexers\n# add one with torrential indexers add <address> --key <key>\n"
+}
+
+const SEEN: i64 = 1_800_000_000
+
+fn offer() -> core.PairingOffer {
+    core.PairingOffer {
+        code: "482913", url: "http://studio-mac.local:47919/pair#482913", address: "http://studio-mac.local:47919",
+        lan_address: .Some("http://192.168.1.23:47919"), tailnet_address: .Some("http://studio-mac.tail1234.ts.net:47919"), expires_at: SEEN + 300,
+    }
+}
+
+test "the list of devices shows each and the open code" {
+    let list = core.DeviceList {
+        devices: [
+            core.Device { id: "3f9a0c2e", name: "iPhone", added_at: SEEN - 3 * 86_400, seen_at: SEEN - 120, seen_from: .Some("100.101.3.4") },
+            core.Device { id: "b71d04aa", name: "LG TV", added_at: SEEN - 3_600, seen_at: SEEN - 3_600, seen_from: .None },
+        ],
+        offer: .Some(offer()),
+        unreachable: .None,
+    }
+    assert devices_doc(list, SEEN).plain() == "ID\tNAME\tADDED\tSEEN\tFROM\n3f9a0c2e\tiPhone\t3d\t2m\t100.101.3.4\nb71d04aa\tLG TV\t1h\t1h\t-\n# 2 devices\n# code 482913 is open: open http://studio-mac.local:47919 on the phone or TV and enter it\n# away from home, a device on your tailnet opens http://studio-mac.tail1234.ts.net:47919\n"
+    assert devices_doc(core.DeviceList { devices: [], offer: .None, unreachable: .None }, SEEN).plain() == "ID\tNAME\tADDED\tSEEN\tFROM\n# 0 devices\nnext: torrential devices add\n"
+}
+
+test "the list of devices says why no phone or TV can reach the Mac" {
+    let why = "no phone or TV can reach this computer yet, because torrential cannot listen on the home network on port 47919 (address in use) and keeps trying"
+    assert devices_doc(core.DeviceList { devices: [], offer: .None, unreachable: .Some(why.clone()) }, SEEN).plain() == "ID\tNAME\tADDED\tSEEN\tFROM\n# 0 devices\n# $why\nnext: torrential devices add\n"
+}
+
+test "adding a device shows the address and the code to type" {
+    assert offer_doc(offer(), .None, SEEN).plain() == "address: http://studio-mac.local:47919\ncode:    482913\nor:      http://192.168.1.23:47919\ntailnet: http://studio-mac.tail1234.ts.net:47919\nexpires: in 5m\n# scan the QR code with the phone's camera, or open the address on the TV and enter the code\nnext:    torrential devices\n"
+}
+
+test "a QR code takes two rows a line inside a light margin" {
+    let rows = daemon.qr.qr("http://studio-mac.local:47919/pair#482913")
+    let lines = core.text.split(core.text.trim_end(blocks(rows)).clone(), "\n")
+    assert lines.len() == (rows.len() + 9) / 2
+    let blank = "\u{1b}[30;107m${std.text.repeat(" ", rows.len() + 8)}\u{1b}[0m"
+    assert lines[0] == blank && lines[1] == blank
+    assert lines[2].starts_with("\u{1b}[30;107m    █▀▀▀▀▀█")
+}
+
+fn tv(name: str, decodes: core.Playback) -> core.Tv {
+    core.Tv { id: "uuid:$name", name: name.clone(), address: "192.168.1.40", plays: core.Containers.of([.Mkv, .Mp4]), decodes, volume: true }
+}
+
+fn sintel(state: core.CastState) -> core.Cast fails { core.Error } {
+    core.Cast {
+        tv: "uuid:[LG] webOS TV OLED55C1", tv_name: "[LG] webOS TV OLED55C1", name: "Sintel (2010)", video: .Some(core.VideoRef.parse("tt1727587")?),
+        download: .Some("6bc1af0e9d1c55a2d8e1c3f0a9b8c7d6e5f40312"), file: .Some(0), subtitle: .Some("Sintel/Sintel.en.srt"), state: state.clone(),
+        position: .Some(245.0), duration: .Some(888.0), volume: .Some(12), started_at: 1_800_000_000,
+    }
+}
+
+test "the list of TVs shows what each plays and what plays on it" {
+    let list = core.TvList { tvs: [tv("[LG] webOS TV OLED55C1", .Hevc), tv("Bedroom TV", .H264)], casts: [sintel(.Playing)?] }
+    assert tvs_doc(list).plain() == "TV\tADDRESS\tPLAYS\tNOW\n[LG] webOS TV OLED55C1\t192.168.1.40\tMKV, MP4 (HEVC)\tplaying Sintel (2010) 4:05 / 14:48\nBedroom TV\t192.168.1.40\tMKV, MP4 (H.264)\t\n# 2 TVs\nnext: torrential tv play <title or download ID>\n"
+    assert tvs_doc(core.TvList { tvs: [], casts: [] }).plain() == "TV\tADDRESS\tPLAYS\tNOW\n# 0 TVs\n# no TV answered: check that it is on, on the same network as the computer running torrential, and that its DLNA or media sharing setting is on\n"
+}
+
+test "a cast shows the TV, the video and where it is" {
+    assert cast_doc(sintel(.Paused)?).plain() == "tv:       [LG] webOS TV OLED55C1\nvideo:    Sintel (2010)\nstate:    paused\nat:       4:05 / 14:48\nvolume:   12\nsubtitle: Sintel/Sintel.en.srt\ndownload: 6bc1af file 0\nnext:     torrential tv resume\n"
+    let lost = core.Error.new(.NetworkUnavailable, "[LG] webOS TV OLED55C1 stopped answering")
+    let failed = core.Cast { position: .None, volume: .None, subtitle: .None, ..sintel(.Ended { error: .Some(lost) })? }
+    assert cast_doc(failed).plain() == "tv:       [LG] webOS TV OLED55C1\nvideo:    Sintel (2010)\nstate:    failed\ndownload: 6bc1af file 0\n# [LG] webOS TV OLED55C1 stopped answering\n"
+}
+
+test "the schema is the one 0.8.1 prints" {
+    let text = cli.output.json_document(cli.schema.document(cli.args.program(), "0.1.0"), .None)
+    provide { std.sys.SystemFs } { assert against("schema_document", pretty(text)?)? == "" }
+}

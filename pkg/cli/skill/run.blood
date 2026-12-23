@@ -47,7 +47,7 @@ pub fn run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env, cwd: str
     }
 }
 
-fn status_doc(installed: Vec<Installed>, version: str, install: str) -> cli.output.Doc {
+pub fn status_doc(installed: Vec<Installed>, version: str, install: str) -> cli.output.Doc {
     let rows: Vec<Vec<cli.output.Cell>> = []
     let summary = ["this binary includes the skill from torrential $version"].to_vec()
     let kept = false
@@ -70,7 +70,7 @@ fn status_doc(installed: Vec<Installed>, version: str, install: str) -> cli.outp
     }
 }
 
-fn changes_doc(changes: Vec<Change>) -> cli.output.Doc {
+pub fn changes_doc(changes: Vec<Change>) -> cli.output.Doc {
     let rows: Vec<Vec<cli.output.Cell>> = []
     for c in changes { rows.push([cli.output.styled(c.target.word(), .Accent), cli.output.styled(c.result, .Mint), cli.output.cell(c.path)]) }
     cli.output.Doc { body: .Table { header: ["TARGET", "RESULT", "PATH"], rows }, summary: [], next: .None }

@@ -1,0 +1,73 @@
+/// `torrential devices`: the phones and TVs that watch from this computer over the home network.
+namespace cli.client
+
+pub fn devices_doc(list: core.DeviceList, now: i64) -> cli.output.Doc {
+    let rows: Vec<Vec<cli.output.Cell>> = []
+    for d in list.devices {
+        rows.push([
+            cli.output.styled(d.id, .Accent),
+            cli.output.cell(d.name),
+            cli.output.cell(cli.output.age(.Some(d.added_at), now)),
+            cli.output.cell(cli.output.age(.Some(d.seen_at), now)),
+            cli.output.cell(d.seen_from ?? cli.output.NONE),
+        ])
+    }
+    let summary = [core.units.count(list.devices.len(), "device")].to_vec()
+    if list.offer is .Some(offer) {
+        summary.push("code ${offer.code} is open: open ${offer.address} on the phone or TV and enter it")
+        if offer.tailnet_address is .Some(tailnet) { if tailnet != offer.address { summary.push("away from home, a device on your tailnet opens $tailnet") } }
+    }
+    if list.unreachable is .Some(why) { summary.push(why.clone()) }
+    cli.output.Doc {
+        body: .Table { header: ["ID", "NAME", "ADDED", "SEEN", "FROM"], rows },
+        summary,
+        next: if list.devices.is_empty() { .Some("torrential devices add") } else { .None },
+    }
+}
+
+/// The fields that pair a phone or a TV.
+pub fn offer_fields(offer: core.PairingOffer, now: i64) -> Vec<(str, cli.output.Cell)> {
+    let fields: Vec<(str, cli.output.Cell)> = [("address", cli.output.styled(offer.address, .Accent)), ("code", cli.output.styled(offer.code, .Accent))]
+    if offer.lan_address is .Some(lan) { if lan != offer.address { fields.push(("or", cli.output.cell(lan))) } }
+    if offer.tailnet_address is .Some(tailnet) { if tailnet != offer.address { fields.push(("tailnet", cli.output.cell(tailnet))) } }
+    let left: u64 = if offer.expires_at <= now { 0 } else { offer.expires_at.wrapping_sub(now).to_u64() }
+    fields.push(("expires", cli.output.cell(if left < 60 { "in under a minute" } else { "in ${core.units.age(left)}" })))
+    fields
+}
+
+pub fn offer_summary(unreachable: Option<str>) -> Vec<str> {
+    let out = ["scan the QR code with the phone's camera, or open the address on the TV and enter the code"].to_vec()
+    if unreachable is .Some(why) { out.push(why.clone()) }
+    out
+}
+
+pub fn offer_doc(offer: core.PairingOffer, unreachable: Option<str>, now: i64) -> cli.output.Doc {
+    cli.output.Doc { body: .Fields { title: [], fields: offer_fields(offer, now) }, summary: offer_summary(unreachable), next: .Some("torrential devices") }
+}
+
+/// The light around a QR code that a camera needs to find it, in modules.
+const MARGIN: u64 = 4
+
+/// Whether the module `x` across and `y` down, margin and all, is dark.
+fn is_dark(rows: Vec<str>, x: u64, y: u64) -> bool {
+    let size = rows.len()
+    x >= MARGIN && y >= MARGIN && x < size + MARGIN && y < size + MARGIN && rows[y - MARGIN].byte(x - MARGIN) == '1'
+}
+
+/// A QR code in half blocks, two rows to a line, dark on light whatever the terminal's colors.
+pub fn blocks(rows: Vec<str>) -> str {
+    let across = rows.len() + 2 * MARGIN
+    let out = ""
+    let y: u64 = 0
+    while y < across {
+        out.push("\u{1b}[30;107m")
+        for x in 0..across {
+            let top = is_dark(rows, x, y)
+            let bottom = is_dark(rows, x, y + 1)
+            out.push(if top && bottom { "█" } else if top { "▀" } else if bottom { "▄" } else { " " })
+        }
+        out.push("\u{1b}[0m\n")
+        y += 2
+    }
+    out
+}

@@ -1,0 +1,46 @@
+/// `torrential search`: torrents that match the words.
+namespace cli.client
+
+pub fn search_doc(result: core.SearchResult, now: i64) -> cli.output.Doc {
+    let ids = release_ids(result.releases)
+    let video = result.is_video()
+    let shown = result.releases.len()
+    let ok: u64 = 0
+    let cached = false
+    for s in result.sources {
+        if s.outcome.is_ok() { ok += 1 }
+        if s.outcome is .Cached { .. } { cached = true }
+    }
+    let line: Vec<str> = [
+        if shown == 0 { "no results" } else { "$shown of ${core.units.count(result.total.to_u64(), "result")}" },
+        "$ok of ${core.units.count(result.sources.len(), "source")} ok",
+    ]
+    for f in failed_sources(result.sources) { line.push(f.clone()) }
+    line.push(cli.output.seconds_tenths(result.elapsed_ms))
+    if result.hidden_adult > 0 { line.push("${result.hidden_adult} adult hidden: --adult") }
+    if result.total.to_u64() > shown { line.push("more: --limit ${std.num.min<u64>(result.total.to_u64(), shown + 10)}") }
+    let summary = [core.text.join(line, " · ")].to_vec()
+    let query = result.query.clone()
+    let next = if shown > 0 { "torrential files ${ids[0]}" } else { "torrential search ${shell_words(core.text.split_space(query.text))}" }
+    if shown == 0 {
+        let filters = ["--source ${cli.output.shell_word(core.text.sanitize(s))}" for s in query.sources]
+        if query.category is .Some(c) { filters.push("--category ${c.word()}") }
+        if query.min_seeds is .Some(min) { filters.push("--min-seeds $min") }
+        if query.max_size is .Some(max) { filters.push("--max-size ${core.units.size_text(max)}") }
+        if !filters.is_empty() { summary.push("filtered by ${core.text.join(filters, " ")}") } else if cached { next.push(" --fresh") }
+    }
+    let for_an_arch = false
+    for r in result.releases { if !core.Arch.named_in(r.name).is_empty() { for_an_arch = true } }
+    if video { summary.push("ranked for ${ranked_for(query.profile)}") } else if for_an_arch { summary.push("ranked for ${query.profile.describe_arch()}") }
+    cli.output.Doc {
+        body: .Table {
+            header: ["ID", "SEEDS", "SIZE", "QUALITY", "AGE", "SOURCE", "FLAGS", "NAME"],
+            rows: [release_row(result.releases[i], ids[i], video, now) for i in 0..shown],
+        },
+        summary,
+        next: .Some(next),
+    }
+}
+
+/// `words` as a person types them in a shell.
+fn shell_words(words: Vec<str>) -> str { core.text.join([cli.output.shell_word(core.text.sanitize(w)) for w in words], " ") }

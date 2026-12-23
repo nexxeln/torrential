@@ -1,0 +1,45 @@
+/// `torrential doctor`: what it checked, and what each check found.
+namespace cli.client
+
+/// What one check found. `check` is what it checks, such as `disk`, or `source knaben` for a source that `--network`
+/// asked.
+@derive(Eq, Show, std.Json)
+pub struct Finding { pub check: str, pub status: Health, pub detail: str }
+
+@derive(std.Json)
+pub struct Findings { pub checks: Vec<Finding> }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Health { Ok, Warn, Fail, Skipped }
+
+fn Health.cell(h: Health) -> cli.output.Cell {
+    cli.output.styled(core.codec.word(h), match h { .Ok => .Mint, .Warn => .Accent, .Fail => .Error, .Skipped => .Muted })
+}
+
+pub fn doctor_doc(findings: Vec<Finding>, fix: Option<str>) -> cli.output.Doc {
+    let probed = false
+    for f in findings { if f.check.starts_with("source ") { probed = true } }
+    let problems: u64 = 0
+    let rows: Vec<Vec<cli.output.Cell>> = []
+    for f in findings {
+        // A source that failed counts on its own line.
+        if f.status is .Warn | .Fail { if !(probed && f.check == "sources") { problems += 1 } }
+        rows.push([cli.output.cell(f.check), f.status.cell(), cli.output.cell(f.detail)])
+    }
+    cli.output.Doc { body: .Table { header: ["CHECK", "STATUS", "DETAIL"], rows }, summary: [core.units.count(problems, "problem")], next: fix.clone() }
+}
+
+/// The line about the skill, and the command that brings it up to date, when that loses no edits.
+pub fn skill_check(installed: Vec<cli.skill.Installed>) -> (Finding, Option<str>) {
+    let fresh = true
+    let missing = true
+    let fixable = true
+    for i in installed {
+        if i.state != .UpToDate { fresh = false }
+        if i.state != .Missing { missing = false }
+        if i.state is .Modified | .Foreign { fixable = false }
+    }
+    let status: Health = if fresh { .Ok } else if missing { .Skipped } else { .Warn }
+    let detail = core.text.join(["${i.target.word()} ${i.state.word()}" for i in installed], ", ")
+    (Finding { check: "skill", status, detail }, if fixable && !fresh { .Some("torrential skill install") } else { .None })
+}

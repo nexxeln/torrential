@@ -1,0 +1,121 @@
+/// What `torrential wait` prints.
+namespace cli.client
+
+@derive(Copy, Eq, Show)
+pub enum Until { Done, Metadata }
+
+/// A download a wait follows, under its short ID.
+@derive(Eq, Show)
+pub struct Followed { pub id: str, pub job: core.Job }
+
+pub fn followed(jobs: Vec<core.Job>) -> Vec<Followed> {
+    let ids = short_ids([j.id for j in jobs])
+    [Followed { id: ids[i].clone(), job: jobs[i].clone() } for i in 0..jobs.len()]
+}
+
+@derive(Eq, Show)
+pub enum WaitEnd { Done, Metadata, Timeout, Failed { id: str }, Stopped { id: str } }
+
+pub fn WaitEnd.exit(e: WaitEnd) -> u8 {
+    match e { .Done | .Metadata => 0, .Timeout | .Stopped { .. } => daemon.exit.PENDING, .Failed { .. } => daemon.exit.DOWNLOAD }
+}
+
+pub fn WaitEnd.outcome(e: WaitEnd) -> str {
+    match e { .Done => "done", .Metadata => "metadata", .Timeout => "timeout", .Failed { .. } => "error", .Stopped { .. } => "stopped" }
+}
+
+/// How the wait ends now, if it does.
+pub fn evaluate(jobs: Vec<Followed>, until: Until) -> Option<WaitEnd> {
+    let all = true
+    let paused: Option<str> = .None
+    for f in jobs {
+        if f.job.status is .Error { .. } { return .Some(.Failed { id: f.id.clone() }) }
+        let met = match until { .Done => f.job.status is .Done { .. }, .Metadata => f.job.progress.size.is_some() }
+        if met { continue }
+        all = false
+        if paused.is_none() && f.job.status is .Paused { paused = .Some(f.id.clone()) }
+    }
+    if all { return .Some(if until == .Done { .Done } else { .Metadata }) }
+    match paused { .Some(id) => .Some(.Stopped { id }), .None => .None }
+}
+
+pub const WAIT_HEADER: str = "ELAPSED\tID\tSTATE\tPROGRESS\tSIZE\tDOWN\tPEERS\tETA\tNAME\n"
+
+pub fn wait_row(secs: u64, f: Followed) -> Vec<cli.output.Cell> {
+    let row: Vec<cli.output.Cell> = [cli.output.styled(core.units.elapsed(secs), .Muted)]
+    for c in job_row(f.id, f.job) { row.push(c.clone()) }
+    row
+}
+
+@derive(std.Json)
+struct ProgressLine { elapsed: u64, job: core.Job }
+
+@derive(std.Json)
+struct ResultLine { outcome: str, elapsed: u64, jobs: Vec<core.Job> }
+
+/// The line that says where a download is `secs` into the wait.
+pub fn wait_line(mode: cli.output.Mode, secs: u64, f: Followed) -> str {
+    if mode == .Json { return cli.output.json_line(cli.output.typed("progress", ProgressLine { elapsed: secs, job: f.job.clone() })) }
+    "${core.text.join([c.text.clone() for c in wait_row(secs, f)], "\t")}\n"
+}
+
+/// The lines that end a wait.
+pub fn wait_result(mode: cli.output.Mode, end: WaitEnd, secs: u64, jobs: Vec<Followed>) -> str {
+    let (summary, next) = wait_end(end, secs, jobs)
+    if mode == .Json {
+        return cli.output.json_document(cli.output.typed("result", ResultLine { outcome: end.outcome(), elapsed: secs, jobs: [f.job.clone() for f in jobs] }), next)
+    }
+    cli.output.Doc { body: .Table { header: [], rows: [] }, summary, next }.plain()
+}
+
+fn status_of(jobs: Vec<Followed>, id: str) -> Option<core.JobStatus> {
+    for f in jobs { if f.id == id { return .Some(f.job.status.clone()) } }
+    .None
+}
+
+/// What a wait says as it ends, and the command to run next.
+pub fn wait_end(end: WaitEnd, secs: u64, jobs: Vec<Followed>) -> (Vec<str>, Option<str>) {
+    let after = core.units.elapsed(secs)
+    let all = core.text.join([f.id.clone() for f in jobs], " ")
+    match end {
+        .Done => (["done after $after · path ${core.text.join([core.text.sanitize(f.job.path ?? f.job.dir) for f in jobs], ", ")}"], .None),
+        .Metadata => (["file list ready after $after"], .Some("torrential files $all")),
+        .Timeout => {
+            let eta: Option<u64> = .None
+            for f in jobs { if f.job.progress.eta is .Some(e) { eta = .Some(std.num.max<u64>(e, eta ?? 0)) } }
+            let line = "still running after $after"
+            if eta.is_some() { line.push(" · eta ${cli.output.eta(eta)}") }
+            ([line], .Some("torrential wait $all"))
+        }
+        .Failed { id } => {
+            let status = match status_of(jobs, id) { .Some(s) => s, .None => return ([], .None) }
+            let lines: Vec<str> = []
+            if status is .Error { error } {
+                lines.push("$id stopped after $after with error[${error.code.word()}]: ${core.text.sanitize(error.message)}")
+                if error.hint is .Some(hint) { lines.push("hint: $hint") }
+            }
+            (lines, next_for_stopped(status, id))
+        }
+        .Stopped { id } => {
+            let state = match status_of(jobs, id) { .Some(s) => s.name(), .None => "stopped" }
+            (["$id is $state and will not finish until resumed"], .Some("torrential resume $id"))
+        }
+    }
+}
+
+/// What a download's bar says beside it.
+pub fn live_message(job: core.Job) -> str {
+    let name = match job.name { .Some(n) => core.text.sanitize(n), .None => "" }
+    let percent = cli.output.percent(job.progress)
+    if job.waiting_for is .Some(interface) { return "waiting for ${core.text.sanitize(interface)}  $percent  $name" }
+    if job.status is .Downloading {
+        let p = job.progress
+        return "$percent  ${core.units.rate(p.down_rate)}  ${core.units.count(p.peers.to_u64(), "peer")}  eta ${cli.output.eta(p.eta)}  $name"
+    }
+    "${job.status.name()}  $percent  $name"
+}
+
+/// How often a wait says that it goes on, in seconds, when it lasts at most `timeout` milliseconds.
+pub fn heartbeat_ms(timeout: Option<u64>) -> u64 {
+    match timeout { .Some(ms) => std.num.min<u64>(std.num.max<u64>(ms / 20, 60000), 240000), .None => 240000 }
+}

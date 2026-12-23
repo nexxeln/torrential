@@ -167,13 +167,13 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | Module | Lines | State |
 |---|---:|---|
 | `cli.rs` | 808 | Done |
-| `client/changes.rs` | 86 | To do |
+| `client/changes.rs` | 86 | Done |
 | `client/connect.rs` | 502 | To do |
 | `client/devices.rs` | 196 | To do |
 | `client/doctor/mod.rs` | 251 | To do |
 | `client/doctor/probe.rs` | 70 | To do |
 | `client/engine.rs` | 186 | To do |
-| `client/files.rs` | 121 | To do |
+| `client/files.rs` | 121 | Done |
 | `client/get.rs` | 159 | To do |
 | `client/indexers.rs` | 125 | To do |
 | `client/launch.rs` | 248 | To do |
@@ -181,14 +181,14 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `client/play.rs` | 452 | To do |
 | `client/pull.rs` | 419 | To do |
 | `client/remote.rs` | 214 | To do |
-| `client/rows.rs` | 148 | To do |
+| `client/rows.rs` | 148 | Done |
 | `client/search.rs` | 98 | To do |
 | `client/server.rs` | 149 | To do |
 | `client/setup.rs` | 134 | To do |
 | `client/skill.rs` | 130 | Done |
-| `client/status.rs` | 110 | To do |
+| `client/status.rs` | 110 | Done |
 | `client/titles/mod.rs` | 229 | To do |
-| `client/titles/view.rs` | 291 | To do |
+| `client/titles/view.rs` | 291 | Done |
 | `client/tui.rs` | 208 | To do |
 | `client/tv.rs` | 238 | To do |
 | `client/update.rs` | 121 | To do |

@@ -1,0 +1,76 @@
+/// `torrential files`: the files of a torrent or a download.
+namespace cli.client
+
+@derive(std.Json)
+pub struct Files {
+    pub files: core.FilesReply
+    @std.Json(omit_empty: true) pub matched: Option<FileMatch> = .None
+}
+
+/// What `--files` picked.
+@derive(Eq, Show, std.Json)
+pub struct FileMatch { pub patterns: Vec<str>, pub total_files: u64, pub size: u64 }
+
+const MAX_FILE_ROWS: u64 = 200
+
+/// Leaves in `reply` only the files the globs pick.
+pub fn keep_matching(mut reply: core.FilesReply, patterns: Vec<str>) -> FileMatch fails { core.Error } {
+    let picks = daemon.selection.compile(patterns)?
+    let wanted = [picks.matches(f.path) for f in reply.files]
+    if !wanted.contains(true) {
+        // It fails, with the words the engine uses.
+        let _ = picks.of([f.path.clone() for f in reply.files], patterns, reply.name ?? reply.id, reply.id)?
+    }
+    let total_files = reply.files.len()
+    let kept: Vec<core.TorrentFile> = [reply.files[i].clone() for i in 0..total_files if wanted[i]]
+    let size: u64 = 0
+    for f in kept { size += f.size }
+    reply.files = kept
+    FileMatch { patterns: patterns.clone(), total_files, size }
+}
+
+pub fn files_doc(reply: core.FilesReply, matched: Option<FileMatch>) -> cli.output.Doc {
+    let downloaded = reply.metadata_source == .Download
+    let risky = false
+    let pending = false
+    for f in reply.files {
+        if f.risk.is_some() { risky = true }
+        if f.selected && f.verified < f.size { pending = true }
+    }
+    let count = reply.files.len()
+    let rows: Vec<Vec<cli.output.Cell>> = []
+    for i in 0..std.num.min<u64>(count, MAX_FILE_ROWS) {
+        let f = reply.files[i].clone()
+        let done = if downloaded && f.selected { cli.output.percent(core.Progress { size: .Some(f.size), verified: f.verified, ..core.Progress.none() }) } else { cli.output.NONE }
+        let row: Vec<cli.output.Cell> = [cli.output.cell(core.units.size(f.size)), cli.output.cell(done), cli.output.cell(f.path)]
+        if risky { row.push(if f.risk.is_some() { cli.output.styled("executable", .Error) } else { cli.output.cell(cli.output.NONE) }) }
+        rows.push(row)
+    }
+    let header: Vec<str> = ["SIZE", "DONE", "PATH"]
+    if risky { header.push("RISK") }
+    let name = match reply.name { .Some(n) => core.text.sanitize(n), .None => cli.output.UNKNOWN }
+    let source = match reply.metadata_source {
+        .Download => "from the download",
+        .Cache => "from cache",
+        .TorrentFile => "from the .torrent file",
+        .TorrentUrl => "from the .torrent URL",
+        .Peers => "from peers",
+    }
+    let listed = "file list $source in ${cli.output.seconds_tenths(reply.elapsed_ms)}"
+    let summary: Vec<str> = [match matched {
+        .Some(m) => "$count of ${core.units.count(m.total_files, "file")} in $name match · ${core.units.size(m.size)} · $listed",
+        .None => "${core.units.count(count, "file")} in $name · ${core.units.size(reply.total_size)} · $listed",
+    }]
+    if count > MAX_FILE_ROWS { summary.push("showing $MAX_FILE_ROWS of ${core.units.count(count, "file")}; narrow the list with torrential files --files <GLOB>") }
+    if risky { summary.push("executables in a media torrent are a common sign of malware") }
+    let id = short_ref(reply.id)
+    let next: Option<str> = .None
+    match matched {
+        .Some(m) => next = .Some(rerun_get(id, .Patterns(m.patterns.clone()), .None)),
+        .None => if downloaded { if pending { next = .Some("torrential wait $id") } } else {
+            if count > 1 { summary.push("to download only matching files: torrential get $id --files <GLOB>") }
+            next = .Some("torrential get $id")
+        },
+    }
+    cli.output.Doc { body: .Table { header, rows }, summary, next }
+}

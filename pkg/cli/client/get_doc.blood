@@ -1,0 +1,50 @@
+/// `torrential get`: a download it started, or the plan for one with `--dry-run`.
+namespace cli.client
+
+pub fn get_doc(reply: core.GetReply, dir: Option<str>) -> cli.output.Doc {
+    let job = reply.job.clone()
+    let id = short_ids([job.id])[0].clone()
+    let planned = reply.outcome == .Planned
+    let token: cli.output.Token = match reply.outcome { .Started => .Mint, .Existing => .Muted, .Queued | .Updated | .Planned => .Accent }
+    let title: Vec<cli.output.Cell> = [cli.output.styled(core.codec.word(reply.outcome), token), cli.output.styled(id, .Accent)]
+    if job.name is .Some(name) { title.push(cli.output.cell(name)) }
+    let fields: Vec<(str, cli.output.Cell)> = []
+    if !planned { fields.push(("state", state_cell(job.status))) }
+    let picked = selection(job.selection)
+    fields.push(("files", cli.output.cell(match reply.plan {
+        .Some(plan) => "$picked (${plan.selected_files} of ${plan.total_files}, ${core.units.size(plan.selected_size)})",
+        .None => match job.progress.size { .Some(size) => "$picked (${core.units.size(size)})", .None => "$picked, file list pending" },
+    })))
+    if reply.previous_selection is .Some(previous) { fields.push(("was", cli.output.cell(selection(previous)))) }
+    fields.push(("path", cli.output.cell(job.path ?? job.dir)))
+    let summary: Vec<str> = []
+    let conflicts: u64 = 0
+    if planned {
+        if reply.plan is .Some(plan) {
+            conflicts = plan.conflicts.len()
+            fields.push(("free", cli.output.cell(core.units.size(plan.free_space))))
+            if plan.max_size is .Some(cap) { fields.push(("cap", cli.output.cell(core.units.limit(cap)))) }
+            fields.push(("conflicts", cli.output.cell(if conflicts == 0 { "none" } else { "$conflicts" })))
+            for i in 0..std.num.min<u64>(conflicts, 5) { summary.push("exists: ${core.text.sanitize(plan.conflicts[i])}") }
+        }
+    }
+    let next: Option<str> = if planned {
+        let to: Option<str> = if conflicts > 0 { .Some("<EMPTY DIR>") } else { match dir { .Some(d) => .Some(cli.output.shell_word(core.text.sanitize(d))), .None => .None } }
+        .Some(rerun_get(id, job.selection, to))
+    } else if job.status.is_stopped() { next_for_stopped(job.status, id) } else { .Some("torrential wait $id") }
+    cli.output.Doc { body: .Fields { title, fields }, summary, next }
+}
+
+/// A download a title play started, as `get` shows one, under the title's name.
+pub fn get_title_doc(reply: core.GetReply, name: str) -> cli.output.Doc {
+    let doc = get_doc(reply, .None)
+    let body: cli.output.Body = match doc.body {
+        .Fields { title, fields } => {
+            let all: Vec<(str, cli.output.Cell)> = [("title", cli.output.cell(name))]
+            for f in fields { all.push(f.clone()) }
+            .Fields { title: title.clone(), fields: all }
+        }
+        .Table { header, rows } => .Table { header: header.clone(), rows: rows.clone() },
+    }
+    cli.output.Doc { body, summary: doc.summary.clone(), next: doc.next.clone() }
+}

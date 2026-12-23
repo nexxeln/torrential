@@ -1,0 +1,194 @@
+/// What the title commands print: films and series, one title, its sources, and the steps of a title play.
+namespace cli.client
+
+/// With one decimal, as IMDb shows it.
+fn rating(r: Option<f64>) -> str {
+    match r {
+        .Some(r) => {
+            let tenths = std.f64.round_ties_even(r * 10.0).to_i64()
+            if tenths < 0 { "-${-tenths / 10}.${-tenths % 10}" } else { "${tenths / 10}.${tenths % 10}" }
+        }
+        .None => cli.output.UNKNOWN,
+    }
+}
+
+/// The torrent search for `words`, such as a title's name and year.
+pub fn search_for(words: str) -> str { "torrential search ${shell_words(core.text.split_space(words.replace("(", " ").replace(")", " ")))}" }
+
+/// Films and series named like `words`, as `torrential titles` lists them.
+pub fn titles_doc(titles: Vec<core.TitleCard>, words: str) -> cli.output.Doc {
+    // IMDb's suggestions carry no ratings, so a list made only of them has no rating column.
+    let rated = false
+    for t in titles { if t.rating.is_some() { rated = true } }
+    let rows: Vec<Vec<cli.output.Cell>> = []
+    for t in titles {
+        let row: Vec<cli.output.Cell> = [
+            cli.output.styled(t.id.text(), .Accent),
+            cli.output.cell(t.kind.word()),
+            cli.output.cell(match t.year { .Some(y) => "$y", .None => cli.output.UNKNOWN }),
+        ]
+        if rated { row.push(cli.output.cell(rating(t.rating))) }
+        row.push(cli.output.cell(t.name))
+        rows.push(row)
+    }
+    cli.output.Doc {
+        body: .Table { header: if rated { ["ID", "KIND", "YEAR", "RATING", "NAME"] } else { ["ID", "KIND", "YEAR", "NAME"] }, rows },
+        summary: [if titles.is_empty() { "no film or series has that name" } else { core.units.count(titles.len(), "title") }],
+        next: .Some(if titles.is_empty() { search_for(words) } else { "torrential title ${titles[0].id.text()}" }),
+    }
+}
+
+/// One film as fields, or one series as its episodes, with where the person stopped.
+pub fn title_doc(page: core.TitlePage) -> cli.output.Doc {
+    let card = page.details.card.clone()
+    let series = card.kind == .Series
+    let summary: Vec<str> = []
+    if series {
+        summary.push(core.text.join(about(page), " · "))
+        if page.details.synopsis is .Some(s) { summary.push(core.text.sanitize(s)) }
+        if !page.details.cast.is_empty() { summary.push("cast: ${core.text.join(page.details.cast, ", ")}") }
+        if !page.downloads.is_empty() { summary.push("downloads: ${made(page)}") }
+        summary.push(up_next(page))
+    }
+    cli.output.Doc {
+        body: if series { episodes(page) } else { film(page) },
+        summary,
+        next: .Some("torrential play ${match page.next { .Some(next) => next.video.text(), .None => card.id.text() }}"),
+    }
+}
+
+fn about(page: core.TitlePage) -> Vec<str> {
+    let d = page.details.clone()
+    let out: Vec<str> = ["${d.card.id.text()} ${core.title_name(d.card, .None)}", d.card.kind.word()]
+    if d.card.rating.is_some() { out.push("rated ${rating(d.card.rating)}") }
+    if !d.genres.is_empty() { out.push(core.text.join(d.genres, ", ")) }
+    if d.runtime_min is .Some(minutes) { out.push("$minutes min") }
+    out
+}
+
+fn film(page: core.TitlePage) -> cli.output.Body {
+    let d = page.details.clone()
+    let fields: Vec<(str, cli.output.Cell)> = [("kind", cli.output.cell("film")), ("rating", cli.output.cell(rating(d.card.rating)))]
+    if d.runtime_min is .Some(minutes) { fields.push(("runtime", cli.output.cell("$minutes min"))) }
+    if !d.genres.is_empty() { fields.push(("genres", cli.output.cell(core.text.join(d.genres, ", ")))) }
+    if !d.cast.is_empty() { fields.push(("cast", cli.output.cell(core.text.join(d.cast, ", ")))) }
+    for w in page.watched { if w.video.episode.is_none() { fields.push(("watched", cli.output.cell(stopped(w)))); break } }
+    if !page.downloads.is_empty() { fields.push(("downloads", cli.output.cell(made(page)))) }
+    if d.synopsis is .Some(synopsis) { fields.push(("about", cli.output.cell(synopsis))) }
+    .Fields { title: [cli.output.styled(d.card.id.text(), .Accent), cli.output.cell(core.title_name(d.card, .None))], fields }
+}
+
+fn episodes(page: core.TitlePage) -> cli.output.Body {
+    let rows: Vec<Vec<cli.output.Cell>> = []
+    for season in page.details.seasons {
+        for info in season.episodes {
+            let seen = cli.output.styled(cli.output.NONE, .Muted)
+            for w in page.watched {
+                if w.video.episode != Option.Some(info.episode) { continue }
+                seen = if w.finished() { cli.output.styled("finished", .Mint) } else { cli.output.cell(clock(w.position)) }
+                break
+            }
+            rows.push([
+                cli.output.styled(info.episode.text(), .Accent),
+                cli.output.cell(match info.aired { .Some(at) => core.units.timestamp(at)[0..10].clone(), .None => cli.output.UNKNOWN }),
+                seen,
+                cli.output.cell(info.name ?? cli.output.UNKNOWN),
+            ])
+        }
+    }
+    .Table { header: ["EPISODE", "AIRED", "WATCHED", "NAME"], rows }
+}
+
+fn stopped(w: core.Watched) -> str {
+    if w.finished() { return "finished" }
+    match w.duration { .Some(d) => "stopped at ${clock(w.position)} of ${clock(d)}", .None => "stopped at ${clock(w.position)}" }
+}
+
+/// The downloads playing this title made.
+fn made(page: core.TitlePage) -> str {
+    let ids = short_ids([j.id for j in page.downloads])
+    core.text.join(["${ids[i]} ${page.downloads[i].status.name()}" for i in 0..ids.len()], ", ")
+}
+
+fn up_next(page: core.TitlePage) -> str {
+    let next = match page.next { .Some(n) => n.clone(), .None => return "caught up, so play starts from the first episode" }
+    let episode = match next.video.episode { .Some(e) => e, .None => return "" }
+    let line = "up next: ${episode.text()}"
+    let named = false
+    for season in page.details.seasons {
+        for info in season.episodes {
+            if named || info.episode != episode { continue }
+            named = true
+            if info.name is .Some(name) { line.push(" $name") }
+        }
+    }
+    if next.resume_at is .Some(at) { line.push(", from ${clock(at)}") }
+    line
+}
+
+/// A film's or an episode's sources, in the order a play tries them.
+pub fn sources_doc(sources: core.TitleSources, now: i64) -> cli.output.Doc {
+    let result = sources.result.clone()
+    let ids = release_ids(result.releases)
+    let episode = sources.video.episode.is_some()
+    let rows: Vec<Vec<cli.output.Cell>> = []
+    let failed: Vec<str> = []
+    for i in 0..ids.len() {
+        let r = result.releases[i].clone()
+        let row = release_row(r, ids[i], true, now)
+        if episode {
+            let name = row.pop() ?? cli.output.cell("")
+            row.push(cli.output.cell(match r.span { .Some(span) => span.text(), .None => cli.output.NONE }))
+            row.push(name)
+        }
+        rows.push(row)
+        if r.failed is .Some(why) { failed.push("${ids[i]} failed lately, so play tries it last: ${why.text()}") }
+    }
+    let name = core.title_name(sources.title, sources.video.episode)
+    let found = if ids.is_empty() { "no source of $name was found" } else { "${core.units.count(ids.len(), "source")} of $name, in the order play tries them" }
+    let summary = ["$found · ${cli.output.seconds_tenths(result.elapsed_ms)}"].to_vec()
+    let silent = failed_sources(result.sources)
+    if !silent.is_empty() { summary.push(core.text.join(silent, " · ")) }
+    for f in failed { summary.push(f.clone()) }
+    summary.push("ranked for ${ranked_for(result.query.profile)}")
+    let video = sources.video.text()
+    if !ids.is_empty() { summary.push("to play only one: torrential play $video --source <ID>") }
+    cli.output.Doc {
+        body: .Table {
+            header: if episode { ["ID", "SEEDS", "SIZE", "QUALITY", "AGE", "SOURCE", "FLAGS", "HOLDS", "NAME"] } else { ["ID", "SEEDS", "SIZE", "QUALITY", "AGE", "SOURCE", "FLAGS", "NAME"] },
+            rows,
+        },
+        summary,
+        next: .Some(if ids.is_empty() { search_for(name) } else { "torrential play $video" }),
+    }
+}
+
+/// A title play's step as a line, or None for a step a person need not see. `started` names what happens to the
+/// source that starts, such as `Playing`.
+pub fn step_line(step: core.AttemptEvent, started: str) -> Option<str> {
+    match step {
+        .Resolved { video, title, .. } => .Some("Finding sources of ${core.title_name(title, video.episode)}"),
+        .Searched { found, .. } => .Some("Found ${core.units.count(found.to_u64(), "source")}"),
+        .Trying { rank, of, release } => .Some("Trying $rank of $of: ${described(release)}"),
+        .Skipped { release, reason } => .Some("Skipped ${short_ref(release.text())}: ${reason.text()}"),
+        .Playing { release, .. } => .Some("$started ${described(release)}"),
+        .Check { .. } | .Failed { .. } => .None,
+    }
+}
+
+/// What a title play waits for while it checks a source.
+pub fn check_line(check: core.Check) -> str {
+    match check {
+        .FileList => "Waiting for its file list",
+        .Start => "Starting the download",
+        .FirstBytes => "Waiting for the first bytes of the video",
+    }
+}
+
+fn described(r: core.Release) -> str {
+    let parts: Vec<str> = ["${short_ref(r.id.text())} ${core.text.sanitize(r.name)}"]
+    let quality = r.quality().text()
+    if quality != "" { parts.push(quality) }
+    parts.push(cli.output.size(r.size))
+    core.text.join(parts, ", ")
+}
