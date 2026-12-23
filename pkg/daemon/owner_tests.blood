@@ -491,10 +491,14 @@ fn case_get_runs_a_download_stopped_over_its_cap_once_it_fits(root: str, swarm: 
         expect(match fewer.plan { .Some(p) => p.selected_size == 2 * GI, .None => false })
         let raised = r.request(by_id(show))
         raised.max_size = .Some(4 * GI)
+        let id = show.info_hash.id()
+        // The test engine is done checking at once, too soon for a reader to see it.
+        swarm.hold_of(.Downloading, id)
         expect(h.get(raised)?.outcome is .Started | .Queued)
         expect(h.get(raised)?.outcome == core.GetOutcome.Existing)
-        let id = show.info_hash.id()
         let _ = h.until("the show runs", { jobs => let any = false; for j in jobs { any = any || j.id == id && j.status.name() == "checking" }; any })
+        swarm.let_go()
+        let _ = h.until("the show downloads", { jobs => let any = false; for j in jobs { any = any || j.id == id && j.status.name() == "downloading" }; any })
     }) })
 }
 

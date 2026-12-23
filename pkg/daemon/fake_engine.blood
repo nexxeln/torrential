@@ -28,12 +28,13 @@ struct SwarmState {
 
 /// The events a test can keep back.
 @derive(Copy, Eq, Show)
-pub enum Kind { Any, Metadata, Finished, Paused, ResumeData, Removed }
+pub enum Kind { Any, Metadata, Downloading, Finished, Paused, ResumeData, Removed }
 
 fn Kind.is(k: Kind, e: daemon.EngineEvent) -> bool {
     match k {
         .Any => true,
         .Metadata => e is .Metadata { .. },
+        .Downloading => e is .Activity { activity: .Downloading, .. },
         .Finished => e is .Finished { .. },
         .Paused => e is .Paused { .. },
         .ResumeData => e is .ResumeData { .. },
