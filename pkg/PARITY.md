@@ -166,7 +166,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 
 | Module | Lines | State |
 |---|---:|---|
-| `cli.rs` | 808 | To do |
+| `cli.rs` | 808 | Done |
 | `client/changes.rs` | 86 | To do |
 | `client/connect.rs` | 502 | To do |
 | `client/devices.rs` | 196 | To do |
@@ -194,12 +194,12 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `client/update.rs` | 121 | To do |
 | `client/wait.rs` | 555 | To do |
 | `client/web.rs` | 38 | To do |
-| `completions.rs` | 54 | To do |
-| `main.rs` | 162 | To do |
-| `output/format.rs` | 119 | To do |
-| `output/mod.rs` | 368 | To do |
-| `output/theme.rs` | 44 | To do |
-| `schema.rs` | 232 | To do |
+| `completions.rs` | 54 | Done, except that no download IDs come until the connection to the engine is here |
+| `main.rs` | 162 | Started: help, usage errors, `schema`, `completions` |
+| `output/format.rs` | 119 | Done |
+| `output/mod.rs` | 368 | Done |
+| `output/theme.rs` | 44 | Done |
+| `schema.rs` | 232 | Done |
 | `skill.rs` | 647 | To do |
 
 ## tui

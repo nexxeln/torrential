@@ -1,0 +1,169 @@
+namespace cli.args
+
+fn look() -> Look { Look { width: 100, color: false } }
+
+fn read_line(line: [str]) -> Matches fails { Stop } { parse(program(), [w.clone() for w in line], look())? }
+
+/// What is wrong with a line, or empty.
+fn wrong_with(line: [str]) -> str { match (try read_line(line)) { .Err(e) => match e { .Wrong(why) => why, .Help(_) => "help", .Version => "version" }, .Ok(_) => "" } }
+
+fn names_are_new(s: Spec) {
+    let ids: Vec<str> = []
+    let all = [b.id.clone() for b in s.args]
+    for a in s.args {
+        assert !core.text.has(ids, a.id)
+        ids.push(a.id.clone())
+        for other in [a.unless.clone(), a.conflicts.clone()] { assert other.is_empty() || core.text.has(all, other) }
+    }
+    let names: Vec<str> = []
+    for c in s.commands {
+        assert !core.text.has(names, c.name) && !core.text.has(names, c.alias)
+        names.push(c.name.clone())
+        if !c.alias.is_empty() { names.push(c.alias.clone()) }
+        names_are_new(c)
+    }
+}
+
+test "every name in the table is there once, and what an argument needs or excludes is there" { names_are_new(program()) }
+
+test "get reads repeated globs and sizes" {
+    let m = read_line(["get", "6bc1af", "--files", "*.mp4", "--files", "*.srt", "--max-size", "60GiB"])?
+    assert m.command == "get"
+    assert m.texts("files") == ["*.mp4", "*.srt"]
+    assert read_size(m.text("max_size") ?? "")? == 60 * 1024 * 1024 * 1024
+}
+
+test "a time in a video reads as a player or a duration writes it" {
+    assert read_time("1:02:30")? == 3750.0
+    assert read_time("62:30")? == 3750.0
+    assert read_time("90s")? == 90.0
+    assert read_time("5m")? == 300.0
+    assert read_time("90")? == 90.0
+    match (try read_time("1::30")) {
+        .Err(e) => assert e.why == "\"1::30\" is not a time in a video; use a form like 1:02:30, 90s, or 5m",
+        .Ok(_) => assert false,
+    }
+    assert (try read_time("1:2:3:4")).is_err()
+    assert (try read_time("soon")).is_err()
+    let m = read_line(["tv", "play", "tt0903747", "s03e05", "--tv", "bedroom", "--at", "1:00"])?
+    assert m.command == "tv play"
+    assert m.texts("words") == ["tt0903747", "s03e05"]
+    assert m.text("tv") == Option.Some("bedroom")
+    assert read_time(m.text("at") ?? "")? == 60.0
+}
+
+test "json is accepted before and after the command" {
+    assert read_line(["status", "--json"])?.json
+    assert read_line(["--json", "status"])?.json
+    assert read_line(["--json", "status", "--json"])?.json
+    assert !read_line(["status"])?.json
+}
+
+test "the setup flags name the values the config stores" {
+    let found: u64 = 0
+    if program().command("setup") is .Some(setup) {
+        for a in setup.args {
+            if a.id != "screen" && a.id != "playback" { continue }
+            for c in a.choices {
+                found += 1
+                assert c.name == "auto" || (if a.id == "screen" { core.codec.of_word<core.Screen>(c.name).is_some() } else { core.codec.of_word<core.Playback>(c.name).is_some() })
+            }
+        }
+    }
+    assert found == 9
+}
+
+test "every value the line of setup flags lists reads" {
+    let words = core.text.split(SETUP_FLAGS, " ")
+    let at: u64 = 2
+    while at + 1 < words.len() {
+        for value in core.text.split(words[at + 1], "|") { assert wrong_with(["setup", words[at].clone(), value.clone()]) == "" }
+        at += 2
+    }
+    assert at == words.len()
+}
+
+test "setup takes a size or none" {
+    assert read_limit(read_line(["setup", "--max-size", "8GB"])?.text("max_size") ?? "")?.size == Option.Some(8_000_000_000)
+    assert read_limit(read_line(["setup", "--max-size", "none"])?.text("max_size") ?? "")?.size.is_none()
+    assert wrong_with(["setup", "--max-size", "big"]) == "invalid value 'big' for '--max-size <SIZE>': \"big\" is not a size; use a form like 8GB, or none"
+}
+
+/// Each line, and what 0.8.1 says of it.
+test "a wrong line is told as 0.8.1 tells it" {
+    let cases: Vec<(str, str)> = [
+        ("nope", "unrecognized subcommand 'nope'"),
+        ("-- status", "unexpected argument 'status' found"),
+        ("--bogus", "unexpected argument '--bogus' found"),
+        ("status -xh", "unexpected argument '-x' found"),
+        ("status -hx", "help"),
+        ("status -V", "unexpected argument '-V' found"),
+        ("-V", "version"),
+        ("search", "the following required arguments were not provided:"),
+        ("search x --limit", "a value is required for '--limit <N>' but none was supplied"),
+        ("search x --limit foo --help", "invalid value 'foo' for '--limit <N>': invalid digit found in string"),
+        ("search x --limit foo --bogus", "unexpected argument '--bogus' found"),
+        ("search x --limit 0", "invalid value '0' for '--limit <N>': 0 is not in 1..=65535"),
+        ("search x --limit 99999999999999999999", "invalid value '99999999999999999999' for '--limit <N>': number too large to fit in target type"),
+        ("search x --limit=-99999999999999999999", "invalid value '-99999999999999999999' for '--limit <N>': number too small to fit in target type"),
+        ("search x --limit 5 --limit 6", "the argument '--limit <N>' cannot be used multiple times"),
+        ("search x --sort best", "invalid value 'best' for '--sort <SORT>'"),
+        ("search x --adult=1", "unexpected value '1' for '--adult' found; no more were expected"),
+        ("tv volume 101", "invalid value '101' for '<LEVEL>': 101 is not in 0..=100"),
+        ("tv play a b c", "unexpected value 'c' for '<WORDS>...' found; no more were expected"),
+        ("engine --json", "'torrential engine' requires a subcommand but one was not provided"),
+        ("engine", "Inspect or manage the engine process"),
+        ("connect x --local", "the argument '[ADDRESS]' cannot be used with '--local'"),
+        ("connect --local x --code 1", "the argument '--local' cannot be used with:"),
+        ("connect", "the following required arguments were not provided:"),
+        ("resume a --all", "the argument '[ID]...' cannot be used with '--all'"),
+        ("get x --dir=", "a value is required for '--dir <DIR>' but none was supplied"),
+        ("daemon status", ""),
+        ("connect --local", ""),
+        ("resume --all", ""),
+        ("tv play a b --tv x c", ""),
+    ]
+    for c in cases {
+        let line = core.text.split(c.0, " ")
+        assert wrong_with(line) == c.1
+    }
+}
+
+test "the first line of a value is what a message shows, without its colours" {
+    assert wrong_with(["search", "x", "--sort", "a\nb"]) == "invalid value 'a"
+    assert wrong_with(["\u{1b}[31mred"]) == "unrecognized subcommand 'red'"
+}
+
+test "a default is there when nothing was given" {
+    assert read_line(["search", "x"])?.text("limit") == Option.Some("10")
+    assert read_line(["wait", "x"])?.text("until") == Option.Some("done")
+    assert read_line(["wait", "x"])?.text("timeout").is_none()
+}
+
+test "help folds at the terminal's width, and says more when asked at length" {
+    let setup = program().command("setup")
+    match (try read_line(["web", "--help"])) {
+        .Err(e) => assert e == Stop.Help("Open the web app, to search and watch in your browser\n\nUsage: torrential web [OPTIONS]\n\nOptions:\n      --json     Print JSON on stdout instead of text\n      --no-open  Print the address without opening a browser\n  -h, --help     Print help\n\nExamples:\n  torrential web\n  torrential web --no-open\n"),
+        .Ok(_) => assert false,
+    }
+    match setup {
+        .Some(s) => {
+            assert help(s, "torrential setup", true, 100, false).contains("          Possible values:\n          - phone:  A phone or tablet: 720p\n")
+            assert help(s, "torrential setup", false, 100, false).contains("Print help (see more with '--help')")
+        }
+        .None => assert false,
+    }
+    assert help(program(), "torrential", false, 100, true).contains("\u{1b}[1m\u{1b}[4mUsage:\u{1b}[0m \u{1b}[1mtorrential\u{1b}[0m [OPTIONS] [COMMAND]")
+}
+
+test "help and the docs name the values the code uses" {
+    provide { std.sys.SystemFs } {
+        let skill = std.sys.Fs.read_text("skills/torrential/SKILL.md")?
+        let readme = std.sys.Fs.read_text("README.md")?
+        let plays = "${daemon.config.PLAYS_MAX >> 30} GiB"
+        assert skill.contains("once they pass $plays")
+        assert readme.contains("capped at $plays")
+        assert readme.contains("default ${plays.replace(" ", "")}")
+        assert read_line(["search", "x"])?.text("timeout") == Option.Some("${core.DEFAULT_TIMEOUT_MS / 1000}s")
+    }
+}

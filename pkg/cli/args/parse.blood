@@ -1,0 +1,217 @@
+namespace cli.args
+
+/// Why a command line runs no command.
+@derive(Eq, Show)
+pub enum Stop {
+    /// The help to print.
+    Help(str),
+    Version,
+    /// What is wrong with the arguments, in one line.
+    Wrong(str),
+}
+
+/// The values one argument was given.
+struct Given { id: str, values: Vec<str> }
+
+/// A command line that says what to do.
+pub struct Matches {
+    /// The commands it names, such as `tv play`. Empty when it names none.
+    pub command: str
+    pub json: bool
+    given: Vec<Given>
+}
+
+/// Every value `id` was given.
+pub fn Matches.texts(m: Matches, id: str) -> Vec<str> {
+    for g in m.given { if g.id == id { return g.values.clone() } }
+    []
+}
+
+/// The value of `id`, or its default.
+pub fn Matches.text(m: Matches, id: str) -> Option<str> {
+    let all = m.texts(id)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// Whether the flag `id` was given.
+pub fn Matches.has(m: Matches, id: str) -> bool {
+    for g in m.given { if g.id == id { return true } }
+    false
+}
+
+/// How the help is written: `width` wide, with styles for a terminal when `color`.
+@derive(Copy)
+pub struct Look { pub width: u64, pub color: bool }
+
+/// The argument whose values are still being read. They are checked when the next argument starts.
+struct Pending { arg: Arg, values: Vec<str> }
+
+/// Reads the arguments of one command.
+struct Reader { spec: Spec, path: str, look: Look, given: Vec<Given>, pending: Option<Pending> = .None }
+
+/// Reads `words`, the arguments after the program's name.
+pub fn parse(move spec: Spec, words: Vec<str>, look: Look) -> Matches fails { Stop } {
+    match (try read(move spec, "torrential", words, look)) {
+        .Ok(m) => m,
+        .Err(e) => match e {
+            .Wrong(why) => fail Stop.Wrong(first_line(cli.output.plain(why)))
+            other => fail other
+        },
+    }
+}
+
+fn first_line(text: str) -> str {
+    let end = std.text.find_from(text, "\n", 0) ?? text.len()
+    if end > 0 && end < text.len() && text.byte(end - 1) == '\r' { end -= 1 }
+    text[..end].clone()
+}
+
+fn read(move spec: Spec, path: str, words: Vec<str>, look: Look) -> Matches fails { Stop } {
+    let r = Reader { spec: move spec, path: path.clone(), look, given: [] }
+    let at: u64 = 0
+    let place: u64 = 0
+    // After `--`, every word is a value.
+    let only_values = false
+    // An argument is taking values, so a word that names a command is one of them.
+    let taking = false
+    let inner: Option<Matches> = .None
+    while at < words.len() {
+        let word = words[at].clone()
+        at += 1
+        if !only_values {
+            if !taking && r.spec.command(word) is .Some(c) {
+                let next: Spec = c.to_owned()
+                let name = "$path ${next.name}"
+                inner = .Some(read(move next, name, words[at..].to_vec(), look)?)
+                break
+            }
+            if word == "--" { only_values = true; continue }
+            if word.starts_with("--") { taking = r.long(word[2..].clone())?; continue }
+            if word.starts_with("-") && word.len() > 1 { r.short(word[1..].clone())?; taking = false; continue }
+            if taking && r.pending is .Some(p) && !p.arg.is_placed() {
+                r.pend(word)
+                taking = false
+                continue
+            }
+        }
+        let arg: Arg = match r.spec.placed(place) { .Some(a) => a.to_owned(), .None => fail Stop.Wrong(r.unknown(word, only_values)) }
+        if !(r.pending is .Some(p) && p.arg.id == arg.id && arg.is_many()) {
+            r.settle()?
+            r.pending = .Some(Pending { arg: arg.clone(), values: [] })
+        }
+        r.pend(word)
+        taking = arg.is_many()
+        if !taking { place += 1 }
+    }
+    r.settle()?
+    r.check(inner.is_some())?
+    let json = r.given_any("json")
+    match move inner {
+        .Some(m) => {
+            let name = if m.command.is_empty() { r.spec.name.clone() } else { m.command.clone() }
+            Matches { command: if path == "torrential" { name } else { "${r.spec.name} $name" }, json: json || m.json, given: m.given.clone() }
+        }
+        .None => {
+            for a in r.spec.args { if !a.default.is_empty() && !r.given_any(a.id) { r.given.push(Given { id: a.id.clone(), values: [a.default.clone()] }) } }
+            Matches { command: if path == "torrential" { "" } else { r.spec.name.clone() }, json, given: r.given.clone() }
+        }
+    }
+}
+
+fn Reader.given_any(r: Reader, id: str) -> bool {
+    for g in r.given { if g.id == id { return true } }
+    false
+}
+
+/// Adds a value to the argument that takes them.
+fn Reader.pend(mut r: Reader, value: str) {
+    let p: Pending = match r.pending { .Some(p) => p.clone(), .None => return }
+    p.values.push(value.clone())
+    r.pending = .Some(move p)
+}
+
+fn Reader.unknown(r: Reader, word: str, only_values: bool) -> str {
+    if r.spec.commands.len() > 0 && !(only_values && r.spec.command(word).is_some()) { "unrecognized subcommand '$word'" } else { "unexpected argument '$word' found" }
+}
+
+/// Takes the option in `text`, the word without its dashes. Whether it still needs a value.
+fn Reader.long(mut r: Reader, text: str) -> bool fails { Stop } {
+    let cut: Option<u64> = try std.text.find_from(text, "=", 0)
+    let name: str = match cut { .Some(n) => text[..n].clone(), .None => text.clone() }
+    let arg: Option<Arg> = .None
+    if !name.is_empty() { for a in r.spec.args { if a.long == name { arg = .Some(a.clone()) } } }
+    let a: Arg = match arg { .Some(a) => a, .None => fail Stop.Wrong("unexpected argument '--$name' found") }
+    match cut {
+        .Some(n) => {
+            let value: str = text[n + 1..].clone()
+            if !a.takes_value() { fail Stop.Wrong("unexpected value '$value' for '${a.text()}' found; no more were expected") }
+            r.take(a, [value], true)?
+            false
+        }
+        .None => {
+            if !a.takes_value() { r.take(a, [], true)?; return false }
+            r.settle()?
+            r.pending = .Some(Pending { arg: move a, values: [] })
+            true
+        }
+    }
+}
+
+/// Takes the flags in `text`, the word without its dash.
+fn Reader.short(mut r: Reader, text: str) fails { Stop } {
+    for c in text.chars() {
+        let name = ""
+        std.text.push_scalar(mut name, c)
+        let arg: Option<Arg> = .None
+        for a in r.spec.args { if a.short == name { arg = .Some(a.clone()) } }
+        match arg { .Some(a) => r.take(a, [], false)?, .None => fail Stop.Wrong("unexpected argument '-$name' found") }
+    }
+}
+
+/// Checks the values of the argument that was taking them.
+fn Reader.settle(mut r: Reader) fails { Stop } {
+    let p: Pending = match r.pending { .Some(p) => p.clone(), .None => return }
+    r.pending = .None
+    r.take(p.arg, p.values, true)?
+}
+
+/// Records one use of `a` with `values`. `long` is whether its long name was used.
+fn Reader.take(mut r: Reader, a: Arg, values: Vec<str>, long: bool) fails { Stop } {
+    r.settle()?
+    if a.takes_value() {
+        if values.is_empty() { fail Stop.Wrong(missing(a)) }
+        if values.len() > a.most { fail Stop.Wrong("unexpected value '${values[values.len() - 1]}' for '${a.text()}' found; no more were expected") }
+    }
+    if a.reads is .Help { fail Stop.Help(help(r.spec, r.path, long, r.look.width, r.look.color)) }
+    if a.reads is .Version { fail Stop.Version }
+    if !a.repeats && r.given_any(a.id) { fail Stop.Wrong("the argument '${a.text()}' cannot be used multiple times") }
+    for v in values { if wrong(a, v) is .Some(why) { fail Stop.Wrong(why) } }
+    for g in mut r.given { if g.id == a.id { for v in values { g.values.push(v.clone()) }; return } }
+    r.given.push(Given { id: a.id.clone(), values: values.clone() })
+}
+
+/// Checks what the arguments say together. `inner` is whether one of them is a command.
+fn Reader.check(r: Reader, inner: bool) fails { Stop } {
+    if r.spec.needs_command && !inner {
+        // With nothing at all, the error is the first line of the help.
+        if r.given.is_empty() { fail Stop.Wrong(help(r.spec, r.path, false, r.look.width, false)) }
+        fail Stop.Wrong("'${r.path}' requires a subcommand but one was not provided")
+    }
+    for g in r.given {
+        let against: Vec<str> = []
+        for a in r.spec.args {
+            for other in r.spec.args {
+                if a.id != g.id || !r.given_any(other.id) || other.id == a.id { continue }
+                if a.conflicts == other.id || other.conflicts == a.id { against.push(other.text()) }
+            }
+        }
+        if against.is_empty() { continue }
+        let name = ""
+        for a in r.spec.args { if a.id == g.id { name = a.text() } }
+        fail Stop.Wrong(if against.len() == 1 { "the argument '$name' cannot be used with '${against[0]}'" } else { "the argument '$name' cannot be used with:" })
+    }
+    for a in r.spec.args {
+        let needed = a.required || !a.unless.is_empty() && !r.given_any(a.unless)
+        if needed && !r.given_any(a.id) { fail Stop.Wrong("the following required arguments were not provided:") }
+    }
+}

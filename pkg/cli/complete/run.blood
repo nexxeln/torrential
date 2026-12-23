@@ -1,0 +1,41 @@
+namespace cli.complete
+
+/// Answers a shell that asks for completions, which sets `COMPLETE` to its name. `args` is the whole command
+/// line with the program's name first. None when no shell asks.
+pub fn answer(args: Vec<str>, home: Option<str>, downloads: () -> Vec<(str, str)>) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs } fails { Unanswered }
+{
+    let asked = match std.sys.Env.var("COMPLETE") { .Some(v) => v, .None => return .None }
+    if asked.is_empty() || asked == "0" { return .None }
+    let shell = match (try Shell.of(asked)) { .Ok(s) => s, .Err(e) => fail Unanswered { why: e.text() } }
+    let here: Option<str> = try std.sys.Fs.resolve(".")
+    let cwd = here ?? "/"
+    let words: Vec<str> = []
+    let past = false
+    for i in 1..args.len() {
+        if past { words.push(args[i].clone()) }
+        else if args[i] == "--" { past = true }
+    }
+    if words.is_empty() {
+        let binary = args[0].clone()
+        return .Some(shell.script(if parts(binary) > 1 { daemon.files.join(cwd, binary) } else { binary }))
+    }
+    let index = match shell {
+        .Fish | .Powershell => words.len() - 1,
+        _ => core.text.parse_u64(std.sys.Env.var("_CLAP_COMPLETE_INDEX") ?? "") ?? 0,
+    }
+    if shell is .Zsh && index == words.len() { words.push("") }
+    match candidates(cli.args.program(), words, index, cwd, home, downloads) {
+        .Some(list) => .Some(shell.lines(list, std.sys.Env.var("_CLAP_IFS") ?? "\n")),
+        .None => fail Unanswered { why: "no completion generated" },
+    }
+}
+
+pub struct Unanswered { pub why: str }
+
+/// How many parts the path of a program has.
+fn parts(path: str) -> u64 {
+    let n: u64 = if path.starts_with("/") || path == "." || path.starts_with("./") { 1 } else { 0 }
+    for p in core.text.split(path, "/") { if !p.is_empty() && p != "." { n += 1 } }
+    n
+}

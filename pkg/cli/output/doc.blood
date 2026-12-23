@@ -1,0 +1,155 @@
+namespace cli.output
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Json, Plain, Human }
+
+pub fn Mode.detect(json: bool, stdout_is_terminal: bool, env: daemon.Env) -> Mode {
+    if json { .Json }
+    else if stdout_is_terminal && env.get("TERM") != Option.Some("dumb") && env.agent().is_none() { .Human }
+    else { .Plain }
+}
+
+@derive(Eq, Show)
+pub struct Cell { pub text: str, pub token: Token }
+
+pub fn cell(text: str) -> Cell { styled(text, .Text) }
+
+pub fn styled(text: str, token: Token) -> Cell { Cell { text: core.text.sanitize(text), token } }
+
+/// `text`, or a muted `?` when it is not known.
+pub fn cell_or_unknown(text: Option<str>) -> Cell { match text { .Some(t) => cell(t), .None => styled(UNKNOWN, .Muted) } }
+
+@derive(Eq, Show)
+pub enum Body {
+    Table { header: Vec<str>, rows: Vec<Vec<Cell>> },
+    Fields { title: Vec<Cell>, fields: Vec<(str, Cell)> },
+}
+
+/// What a command says: a table or fields, lines that sum it up, and the command to run next.
+@derive(Eq, Show)
+pub struct Doc { pub body: Body, pub summary: Vec<str>, pub next: Option<str> }
+
+fn next_line(next: Option<str>) -> str { match next { .Some(n) => core.text.sanitize(n), .None => "" } }
+
+fn padded(text: str, width: u64) -> str {
+    let n = std.text.char_count(text)
+    if n < width { "$text${std.text.repeat(" ", width - n)}" } else { text.clone() }
+}
+
+/// The width of the names of `fields`, `least` at least, with the colon and a space.
+fn names_width(fields: Vec<(str, Cell)>, least: u64) -> u64 {
+    let width = least
+    for f in fields { width = std.num.max<u64>(width, f.0.len()) }
+    width + 2
+}
+
+/// The document as lines a program can split.
+pub fn Doc.plain(d: Doc) -> str {
+    let out = ""
+    let before_next = "next: "
+    match d.body {
+        .Table { header, rows } => {
+            if header.len() > 0 { out.push("${core.text.join(header, "\t")}\n") }
+            for row in rows { out.push("${core.text.join([c.text.clone() for c in row], "\t")}\n") }
+        }
+        .Fields { title, fields } => {
+            if title.len() > 0 { out.push("${core.text.join([c.text.clone() for c in title], " ")}\n") }
+            let width = names_width(fields, 4)
+            for f in fields { out.push("${padded("${f.0}:", width)}${f.1.text}\n") }
+            before_next = padded("next:", width)
+        }
+    }
+    for s in d.summary { out.push("# ${core.text.sanitize(s)}\n") }
+    if d.next.is_some() { out.push("$before_next${next_line(d.next)}\n") }
+    out
+}
+
+/// The document as a person reads it in a terminal.
+pub fn Doc.human(d: Doc) -> str {
+    let out = ""
+    match d.body {
+        .Table { header, rows } => {
+            let widths = [std.text.char_count(h) for h in header]
+            for row in rows {
+                for i in 0..row.len() { if i < widths.len() { widths[i] = std.num.max<u64>(widths[i], std.text.char_count(row[i].text)) } }
+            }
+            out.push("${aligned([styled(h, .Heading) for h in header], widths)}\n")
+            for row in rows { out.push("${aligned(row, widths)}\n") }
+        }
+        .Fields { title, fields } => {
+            if title.len() > 0 { out.push("${core.text.join([paint(c.token, c.text) for c in title], " ")}\n") }
+            let width = names_width(fields, 0)
+            for f in fields { out.push("${paint(.Muted, padded("${f.0}:", width))}${paint(f.1.token, f.1.text)}\n") }
+        }
+    }
+    for s in d.summary { out.push("${paint(.Muted, core.text.sanitize(s))}\n") }
+    if d.next.is_some() { out.push("${paint(.Muted, "next: ${next_line(d.next)}")}\n") }
+    out
+}
+
+fn aligned(cells: Vec<Cell>, widths: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..std.num.min<u64>(cells.len(), widths.len()) {
+        if i > 0 { out.push("  ") }
+        out.push(paint(cells[i].token, cells[i].text))
+        if i + 1 < cells.len() { out.push(std.text.repeat(" ", widths[i] - std.text.char_count(cells[i].text))) }
+    }
+    out
+}
+
+/// `body`, an object, as JSON with the kind of document it is.
+pub fn typed<T: std.Json>(kind: str, body: T) -> str { with_first("type", std.json.encode(kind), std.json.encode(body)) }
+
+/// The JSON object `object` with the member `key` before its own.
+fn with_first(key: str, value: str, object: str) -> str {
+    let rest: str = object[1..].clone()
+    if rest == "}" { "{\"$key\":$value}" } else { "{\"$key\":$value,$rest" }
+}
+
+/// One line of JSON: the JSON object `payload` with the version of the schema before it.
+pub fn json_line(payload: str) -> str { "${with_first("schema", "${core.SCHEMA_VERSION}", payload)}\n" }
+
+/// `payload` as the last or only JSON a command prints, with the command to run next.
+pub fn json_document(payload: str, next: Option<str>) -> str {
+    let line = json_line(payload)
+    "${line[..line.len() - 2]},\"next\":${std.json.encode(next)}}\n"
+}
+
+/// `doc` as `mode` prints it. `payload` is the JSON that says the same.
+pub fn render(mode: Mode, doc: Doc, payload: str) -> str {
+    match mode { .Json => json_document(payload, doc.next), .Plain => doc.plain(), .Human => doc.human() }
+}
+
+/// What an error prints on each stream.
+pub struct ErrorOutput { pub stdout: str, pub stderr: str }
+
+@derive(std.Json)
+struct ErrorDocument { error: core.Error }
+
+pub fn error(mode: Mode, e: core.Error) -> ErrorOutput {
+    if mode == .Json {
+        let said = ErrorDocument { error: core.Error { next: .None, ..e.clone() } }
+        return ErrorOutput { stdout: json_document(typed("error", said), e.next), stderr: "" }
+    }
+    let human = mode == .Human
+    let head = "error[${e.code.word()}]:"
+    let out = "${if human { paint(.Error, head) } else { head }} ${core.text.sanitize(e.message)}\n"
+    if e.details is .Some(d) { for line in detail_lines(d) { out.push("  $line\n") } }
+    for said in [("hint", e.hint.clone()), ("next", e.next.clone())] {
+        let text = match said.1 { .Some(t) => "${said.0}: ${core.text.sanitize(t)}", .None => continue }
+        out.push("${if human { paint(.Muted, text) } else { text }}\n")
+    }
+    ErrorOutput { stdout: "", stderr: out }
+}
+
+fn detail_lines(d: core.Details) -> Vec<str> {
+    if d.candidates is .Some(list) { return ["${c.id}\t${core.text.sanitize(c.name)}\t${core.codec.word(c.kind)}" for c in list] }
+    if d.sources is .Some(list) { return ["${r.source}: ${source_outcome(r.outcome)}" for r in list] }
+    if d.sandbox is .Some(s) {
+        return [match s.harness { .Some(harness) => "signal: ${s.signal} ($harness)", .None => "signal: ${s.signal}" }]
+    }
+    if d.versions is .Some(v) { return ["client ${v.client}, engine ${v.daemon}"] }
+    if d.paths is .Some(list) { return [core.text.sanitize(p) for p in list] }
+    // The space is in the message, and a play has shown each release as it moved past it.
+    []
+}

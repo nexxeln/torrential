@@ -1,0 +1,95 @@
+/// The `torrential` program.
+namespace cli
+
+const SHORT_HELP: str = r#"torrential searches torrent indexes and downloads torrents.
+
+  torrential search <words>       search for torrents
+  torrential titles <words>       find a film or series
+  torrential play <ID>            play a film, an episode, or a torrent's video
+  torrential files <ID>           list a torrent's files
+  torrential get <ID>             start a download
+  torrential wait <ID>            follow a download until it finishes
+  torrential status               list downloads
+  torrential tui                  open the terminal UI
+
+Run torrential --help for every command, or torrential schema for JSON.
+"#
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let env = daemon.Env.from_process()
+    let line: Vec<str> = [match std.sys.Env.arg0_bytes() { .Some(b) => b.to_str() ?? "", .None => "" }]
+    for a in std.os.args() { line.push(a.clone()) }
+    match (try cli.complete.answer(line, env.home(), { => [] })) {
+        .Ok(done) => if done is .Some(text) { let _ = try std.sys.Stdio.write_out(text); return 0 },
+        .Err(e) => { let _ = try std.sys.Stdio.write_err_bytes("error: ${e.why}"); return 2 }
+    }
+    started(line, env)
+}
+
+fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host } {
+    let words = line[1..].to_vec()
+    let terminal = std.sys.Stdio.is_tty(1)
+    let look = cli.args.Look { width: terminal_width(), color: cli.output.has_color(1) }
+    let m = match (try cli.args.parse(cli.args.program(), words, look)) {
+        .Ok(m) => m,
+        .Err(stop) => return match stop {
+            .Help(text) => { let _ = try std.sys.Stdio.write_out(text); 0 }
+            .Version => { let _ = try std.sys.Stdio.write_out("torrential ${env.version()}\n"); 0 }
+            .Wrong(why) => {
+                cli.output.print_error(cli.output.Mode.detect(core.text.has(line, "--json"), terminal, env), usage_error(why, words))
+                daemon.exit.USAGE
+            }
+        },
+    }
+    let mode = cli.output.Mode.detect(m.json, terminal, env)
+    match m.command {
+        "" => { let _ = try std.sys.Stdio.write_out(SHORT_HELP); 0 }
+        "schema" => { let _ = try std.sys.Stdio.write_out(cli.output.json_document(cli.schema.document(cli.args.program(), env.version()), .None)); 0 }
+        "completions" => completions(m, mode),
+        _ => {
+            let e = core.Error.internal("torrential ${m.command} is not ported to Blood yet")
+            cli.output.print_error(mode, e)
+            daemon.exit.code(e.code)
+        }
+    }
+}
+
+/// How wide the help may be: as the terminal, else as `COLUMNS` says, else 100 columns.
+fn terminal_width() -> u64 needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    for fd in [1i32, 2, 0] {
+        if !std.sys.Stdio.is_tty(fd) { continue }
+        let size: Option<std.sys.Winsize> = columns(fd)
+        if size is .Some(s) { if s.rows > 0 && s.cols > 0 { return s.cols.to_u64() } }
+    }
+    core.text.parse_u64(std.sys.Env.var("COLUMNS") ?? "") ?? 100
+}
+
+fn columns(fd: i32) -> Option<std.sys.Winsize> needs { std.sys.Tty } {
+    let stream = std.os.from_raw(fd)
+    let size: Option<std.sys.Winsize> = try std.sys.Tty.winsize(stream)
+    let _ = std.os.into_raw(move stream)
+    size
+}
+
+/// What is wrong with the arguments, with the help to read.
+fn usage_error(why: str, words: Vec<str>) -> core.Error {
+    let hint = "torrential --help"
+    for w in words {
+        if w.starts_with("-") { continue }
+        if cli.args.program().command(w).is_some() { hint = "torrential $w --help" }
+        break
+    }
+    core.Error.new(.Usage, why).hinted(hint).then(hint)
+}
+
+@derive(std.Json)
+struct Completions { shell: str, rc_file: str, line: str }
+
+fn completions(m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Stdio } {
+    let shell = match (try cli.complete.Shell.of(m.text("shell") ?? "")) { .Ok(s) => s.setup(), .Err(_) => return daemon.exit.INTERNAL }
+    let text = if mode == .Json {
+        cli.output.json_document(cli.output.typed("completions", Completions { shell: shell.shell.clone(), rc_file: shell.rc_file.clone(), line: shell.line.clone() }), .None)
+    } else { shell.text() }
+    let _ = try std.sys.Stdio.write_out(text)
+    0
+}

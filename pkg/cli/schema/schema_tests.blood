@@ -1,0 +1,10 @@
+namespace cli.schema
+
+test "the schema describes flags with their values" {
+    let text = document(cli.args.program(), "0.1.0")
+    assert text.starts_with("{\"type\":\"schema\",\"version\":\"0.1.0\",\"commands\":[{\"name\":\"search\"")
+    assert text.contains("{\"name\":\"--files\",\"help\":\"Download only files matching this glob or exact path. `*` matches across folders and case is ignored. Repeat to add more\",\"takes_value\":true,\"repeatable\":true,\"value_name\":\"GLOB\"}")
+    assert text.contains("\"takes_value\":true,\"repeatable\":false,\"value_name\":\"UNTIL\",\"values\":[\"done\",\"metadata\"],\"default\":\"done\"}")
+    assert text.contains("\"global_flags\":[{\"name\":\"--json\"")
+    assert !text.contains("\"interrupt\"")
+}

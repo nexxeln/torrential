@@ -1,0 +1,114 @@
+namespace cli.output
+
+test "how a command prints follows the terminal, the flag and the agent" {
+    let cases: Vec<(bool, bool, str, str, Mode)> = [
+        (true, true, "", "", .Json),
+        (false, true, "TERM", "xterm-256color", .Human),
+        (false, false, "TERM", "xterm-256color", .Plain),
+        (false, true, "TERM", "dumb", .Plain),
+        (false, true, "CLAUDECODE", "1", .Plain),
+        (false, true, "CODEX_THREAD_ID", "t-1", .Plain),
+        (false, true, "AI_AGENT", "", .Human),
+    ]
+    for c in cases { assert Mode.detect(c.0, c.1, daemon.Env.of([(c.2.clone(), c.3.clone())])) == c.4 }
+}
+
+@derive(std.Json)
+struct Ok { ok: bool }
+
+@derive(std.Json)
+struct Nothing {}
+
+test "a JSON document leads with the schema and ends with next" {
+    assert json_document("{\"type\":\"ok\"}", .Some("torrential status")) == "{\"schema\":1,\"type\":\"ok\",\"next\":\"torrential status\"}\n"
+    assert json_document(typed("a", Ok { ok: true }), .None) == "{\"schema\":1,\"type\":\"a\",\"ok\":true,\"next\":null}\n"
+    assert json_line(typed("a", Nothing {})) == "{\"schema\":1,\"type\":\"a\"}\n"
+}
+
+test "plain errors go to standard error with the hint last" {
+    let out = error(.Plain, core.Error.new(.NotFound, "no download matches 9b52").hinted("torrential status"))
+    assert out.stdout == ""
+    assert out.stderr == "error[not_found]: no download matches 9b52\nhint: torrential status\n"
+}
+
+test "an error whose hint leads with a command names it as next" {
+    let e = core.Error.new(.VerificationFailed, "3 damaged pieces in the selected files")
+        .hinted("run torrential verify 6bc1af --repair to download them again")
+        .then("torrential verify 6bc1af --repair")
+    assert error(.Plain, e).stderr == "error[verification_failed]: 3 damaged pieces in the selected files\nhint: run torrential verify 6bc1af --repair to download them again\nnext: torrential verify 6bc1af --repair\n"
+    assert error(.Json, e).stdout == "{\"schema\":1,\"type\":\"error\",\"error\":{\"code\":\"verification_failed\",\"message\":\"3 damaged pieces in the selected files\",\"hint\":\"run torrential verify 6bc1af --repair to download them again\"},\"next\":\"torrential verify 6bc1af --repair\"}\n"
+}
+
+test "a path in a hint stays on the hint's line" {
+    let e = core.Error.new(.StorageError, "cannot write SKILL.md").hinted("run it in a terminal: cd '/src/my\nrepo' && torrential skill install")
+    assert error(.Plain, e).stderr == "error[storage_error]: cannot write SKILL.md\nhint: run it in a terminal: cd '/src/my repo' && torrential skill install\n"
+}
+
+@derive(std.Json)
+struct AgeCase { seconds: i64, text: str }
+
+@derive(std.Json)
+struct PercentCase { done: u64, size: Option<u64>, cli: str }
+
+@derive(std.Json)
+struct Vectors { age: Vec<AgeCase>, percent: Vec<PercentCase> }
+
+fn progress(verified: u64, size: Option<u64>) -> core.Progress { core.Progress { size, verified, ..core.Progress.none() } }
+
+test "ages and percents read as the shared vectors say" {
+    let text = provide { std.sys.SystemFs } { std.sys.Fs.read_text("crates/core/tests/fixtures/format.json")? }
+    let v = std.json.decode<Vectors>(text)?
+    assert v.age.len() > 0 && v.percent.len() > 0
+    for c in v.age { assert age(.Some(0), c.seconds) == c.text }
+    for c in v.percent { assert percent(progress(c.done, c.size)) == c.cli }
+}
+
+test "percent never rounds up to done" {
+    assert percent(progress(341, .Some(1000))) == "34.1%"
+    assert percent(progress(9_999, .Some(10_000))) == "99.9%"
+    assert percent(progress(10_000, .Some(10_000))) == "100%"
+    assert percent(progress(0, .None)) == "?"
+    assert percent(progress(std.u64.MAX - 1, .Some(std.u64.MAX))) != "100%"
+}
+
+test "ages step from minutes to years" {
+    let now: i64 = 1_760_000_000
+    assert age(.Some(now - 45 * 60), now) == "45m"
+    assert age(.Some(now - 17 * 86_400), now) == "17d"
+    assert age(.Some(now - 3 * 365 * 86_400), now) == "3y"
+    assert age(.None, now) == "?"
+    assert age(.Some(now + 60), now) == age(.Some(now), now)
+}
+
+test "shell words are in quotes only when they need them" {
+    assert shell_word("Night.mp4") == "Night.mp4"
+    assert shell_word("*.mkv") == "'*.mkv'"
+    assert shell_word("it's here") == "'it'\\''s here'"
+    assert shell_word("") == "''"
+}
+
+test "escape sequences go, and what they surround stays" {
+    let cases = [
+        ("a\u{1b}[1;31mb\u{1b}[0mc", "abc"),
+        ("a\u{1b}]8;;http://x\u{07}b", "ab"),
+        ("a\u{1b}]0;t\u{1b}\\b", "ab"),
+        ("a\u{1b}Pq#0\u{1b}\\é", "aé"),
+        ("tab\tline\nbell\u{07}del\u{7f}.", "tab\tline\nbelldel."),
+        ("\u{1b}[1\n2mx", "\n2mx"),
+        ("\u{1b}(Bx", "x"),
+        ("é\u{85}日", "é\u{85}日"),
+        ("\u{1b}", ""),
+    ]
+    for c in cases { assert plain(c.0) == c.1 }
+}
+
+test "a table lines up for a person and splits on tabs for a program" {
+    let doc = Doc {
+        body: .Table { header: ["ID", "NAME"], rows: [[styled("9b5212", .Accent), cell("a\nb")], [styled("4c", .Accent), cell("é")]] },
+        summary: ["2 downloads"],
+        next: .Some("torrential status"),
+    }
+    assert doc.plain() == "ID\tNAME\n9b5212\ta b\n4c\té\n# 2 downloads\nnext: torrential status\n"
+    assert plain(doc.human()) == "ID      NAME\n9b5212  a b\n4c      é\n2 downloads\nnext: torrential status\n"
+    assert doc.human().starts_with("\u{1b}[1m\u{1b}[38;2;160;160;160mID\u{1b}[0m")
+}

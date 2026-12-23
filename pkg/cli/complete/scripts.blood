@@ -1,0 +1,126 @@
+namespace cli.complete
+
+@derive(Copy, Eq, Show)
+pub enum Shell { Bash, Elvish, Fish, Powershell, Zsh }
+
+pub fn Shell.name(s: Shell) -> str {
+    match s { .Bash => "bash", .Elvish => "elvish", .Fish => "fish", .Powershell => "powershell", .Zsh => "zsh" }
+}
+
+/// The shell that `text`, a name or the path of one, names.
+pub fn Shell.of(text: str) -> Shell fails { UnknownShell } {
+    let file = daemon.files.name(text) ?? text
+    let stem: str = match core.text.rsplit_once(file, ".") { .Some(p) => if p.0.is_empty() { file } else { p.0.clone() }, .None => file }
+    match stem {
+        "bash" => .Bash,
+        "elvish" => .Elvish,
+        "fish" => .Fish,
+        "powershell" | "powershell_ise" | "pwsh" => .Powershell,
+        "zsh" => .Zsh,
+        _ => fail UnknownShell { name: stem.clone() },
+    }
+}
+
+pub struct UnknownShell { pub name: str }
+
+pub fn UnknownShell.text(e: UnknownShell) -> str { "unknown shell `${e.name}`, expected one of `bash`, `elvish`, `fish`, `powershell`, `zsh`" }
+
+/// How a person turns completion on in a shell.
+pub struct Setup { pub shell: str, pub rc_file: str, pub line: str }
+
+pub fn Shell.setup(s: Shell) -> Setup {
+    match s {
+        .Bash => Setup { shell: "bash", rc_file: "~/.bashrc", line: "source <(COMPLETE=bash torrential)" },
+        .Zsh => Setup { shell: "zsh", rc_file: "~/.zshrc", line: "source <(COMPLETE=zsh torrential)" },
+        .Fish => Setup { shell: "fish", rc_file: "~/.config/fish/config.fish", line: "COMPLETE=fish torrential | source" },
+        .Elvish => Setup { shell: "elvish", rc_file: "~/.config/elvish/rc.elv", line: "eval (E:COMPLETE=elvish torrential | slurp)" },
+        .Powershell => Setup {
+            shell: "powershell",
+            rc_file: "$$PROFILE",
+            line: "$$env:COMPLETE = \"powershell\"; torrential | Out-String | Invoke-Expression; Remove-Item Env:\\COMPLETE",
+        },
+    }
+}
+
+pub fn Setup.text(s: Setup) -> str { "# add this line to ${s.rc_file}\n${s.line}\n" }
+
+/// What `list` prints for the shell to read. `between` is what the shell asked to have between two of them.
+pub fn Shell.lines(s: Shell, list: Vec<Candidate>, between: str) -> str {
+    let out = ""
+    for i in 0..list.len() {
+        let c = list[i]
+        let help = first_line(c.help)
+        match s {
+            .Bash | .Elvish => { if i > 0 { out.push(between) }; out.push(c.value) }
+            .Fish | .Powershell => { out.push(c.value); if !help.is_empty() { out.push("\t$help") }; out.push("\n") }
+            .Zsh => {
+                if i > 0 { out.push(between) }
+                out.push(c.value.replace("\\", "\\\\").replace(":", "\\:"))
+                if !help.is_empty() { out.push(":${help.replace("\\", "\\\\")}") }
+            }
+        }
+    }
+    out
+}
+
+fn first_line(text: str) -> str { match core.text.split_once(text, "\n") { .Some(p) => p.0.clone(), .None => text.clone() } }
+
+/// `text` as one word of a POSIX shell, in the quotes that need the fewest escapes.
+pub fn shell_word(text: str) -> str {
+    if text.is_empty() { return "''" }
+    let out = ""
+    let from: u64 = 0
+    while from < text.len() {
+        // Which ways of writing it every byte so far allows.
+        let bare = text.byte(from) != '^'
+        let single = true
+        let double = text.byte(from) != '^'
+        let at = if bare { from } else { from + 1 }
+        while at < text.len() {
+            let b = text.byte(at)
+            let next_bare = bare && is_bare(b)
+            let next_single = single && b != '\'' && b != '^' && b != '\\'
+            let next_double = double && b != '`' && b != '$' && b != '!' && b != '^'
+            if !next_bare && !next_single && !next_double { break }
+            bare = next_bare
+            single = next_single
+            double = next_double
+            at += 1
+        }
+        let part: str = text[from..at].clone()
+        out.push(if bare { part } else if single { "'$part'" } else { "\"${part.replace("\\", "\\\\").replace("\"", "\\\"")}\"" })
+        from = at
+    }
+    out
+}
+
+fn is_bare(b: u8) -> bool {
+    b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '+' || b == '-' || b == '.' || b == '/' || b == ':' || b == '@' || b == ']' || b == '_'
+}
+
+/// `text` as one word of the command inside the script's quotes, which fish reads twice.
+fn fish_word(text: str) -> str {
+    let out = "'"
+    let bare = !text.is_empty()
+    for c in text.chars() {
+        let plain = c < 0x80 && (is_bare(c.to_u8()) && c != ']' || c == ',' || c == '=')
+        if !plain { bare = false }
+        if c == '\\' { out.push("\\\\\\\\") }
+        else if c == '\'' { out.push("\\\\'") }
+        else if c == '"' { out.push("\\\"") }
+        else if c == '$' { out.push("\\$$") }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    if bare { text.clone() } else { "$out'" }
+}
+
+/// The script that has a shell ask `binary` for completions.
+pub fn Shell.script(s: Shell, binary: str) -> str {
+    match s {
+        .Bash => BASH.replace("COMPLETER", shell_word(binary)).replace("VAR", "COMPLETE"),
+        .Elvish => ELVISH.replace("COMPLETER", shell_word(binary)).replace("BIN", "torrential").replace("VAR", "COMPLETE"),
+        .Fish => "complete --keep-order --exclusive --command torrential --arguments \"(COMPLETE=fish ${fish_word(binary)} -- (commandline --current-process --tokenize --cut-at-cursor) (commandline --current-token))\"\n",
+        .Powershell => POWERSHELL.replace("COMPLETER", shell_word(binary)),
+        .Zsh => ZSH.replace("COMPLETER", shell_word(binary)).replace("BIN", "torrential").replace("VAR", "COMPLETE"),
+    }
+}

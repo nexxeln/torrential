@@ -1,0 +1,64 @@
+namespace cli.output
+
+/// Where in an escape sequence a byte falls.
+@derive(Copy)
+enum Inside {
+    Text, Escape, EscapeMiddle, Csi, DcsStart, DcsNumbers, DcsMiddle, Dcs, Osc,
+    /// A string only a terminal reads: SOS, PM or APC.
+    Other,
+}
+
+fn blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c }
+
+/// Whether `b` prints when it starts a character outside an escape sequence.
+fn starts_text(b: u8) -> bool { b >= 0x20 && b < 0x7f || b >= 0xc2 && b <= 0xf4 || blank(b) }
+
+fn Inside.after(s: Inside, b: u8) -> Inside {
+    if b == 0x18 || b == 0x1a { return .Text }
+    if b == 0x1b { return .Escape }
+    let next: Option<Inside> = match s {
+        .Text => .None,
+        .Escape => if b >= 0x20 && b < 0x30 { .Some(.EscapeMiddle) }
+            else if b == '[' { .Some(.Csi) }
+            else if b == ']' { .Some(.Osc) }
+            else if b == 'P' { .Some(.DcsStart) }
+            else if b == 'X' || b == '^' || b == '_' { .Some(.Other) }
+            else if b >= 0x30 && b < 0x7f { .Some(.Text) }
+            else { .None },
+        .EscapeMiddle => if b >= 0x30 && b < 0x7f { .Some(.Text) } else { .None },
+        .Csi => if b >= 0x40 && b < 0x7f { .Some(.Text) } else { .None },
+        .DcsStart | .DcsNumbers | .DcsMiddle => if b >= 0x40 && b < 0x7f { .Some(.Dcs) }
+            else if b >= 0x20 && b < 0x30 { .Some(.DcsMiddle) }
+            else if b >= 0x30 && b < 0x40 { .Some(if s is .DcsStart || s is .DcsNumbers && b < 0x3c { .DcsNumbers } else { .Dcs }) }
+            else { .None },
+        .Dcs | .Other => if b == 0x9c { .Some(.Text) } else { .None },
+        .Osc => if b == 0x07 { .Some(.Text) } else { .None },
+    }
+    next ?? s
+}
+
+/// `text` without its escape sequences and the control characters that print nothing, as a terminal without
+/// colour gets it.
+pub fn plain(text: str) -> str {
+    let out = ""
+    let inside: Inside = .Text
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let prints = match inside {
+            .Text => starts_text(b),
+            .Escape | .EscapeMiddle | .Csi => b < 0x20 && blank(b),
+            _ => false,
+        }
+        if !prints {
+            inside = inside.after(b)
+            at += 1
+            continue
+        }
+        inside = .Text
+        let from = at
+        while at < text.len() && (starts_text(text.byte(at)) || text.byte(at) >= 0x80 && text.byte(at) < 0xc0) { at += 1 }
+        out.push(text[from..at])
+    }
+    out
+}
