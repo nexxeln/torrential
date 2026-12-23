@@ -3,7 +3,7 @@
 #   pkg/release.sh            for this machine: dist/torrential-<target>.tar.gz and its .sha256
 #   pkg/release.sh TARGET     for another Linux: x86_64-unknown-linux-musl or aarch64-unknown-linux-musl
 #   pkg/release.sh windows    dist/windows, from which pkg/release.ps1 makes the zip on Windows
-# It needs Blood, clang, lld and wasm-ld as pkg/README.md says, and Docker for the Linux builds.
+# It needs Blood, clang, lld and wasm-ld as pkg/README.md says, and Docker and Python 3 for the Linux builds.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -80,7 +80,9 @@ case "$target" in
   *-linux-musl)
     BLOOD_MUSL_SYSROOT=$(musl "${target%%-*}")
     export BLOOD_MUSL_SYSROOT
-    BLOOD_CPU=generic blood build cli.main --release --target "$target" -o "$bin"
+    # pkg/order/cc puts the functions an engine runs first, which halves the memory the program takes at rest.
+    ORDER_CC=${BLOOD_CC:-clang} BLOOD_CC=$PWD/pkg/order/cc BLOOD_CPU=generic \
+      blood build cli.main --release --target "$target" -o "$bin"
     case "$(file "$bin")" in
       *"statically linked, stripped"*) ;;
       *)
