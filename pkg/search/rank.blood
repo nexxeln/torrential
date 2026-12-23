@@ -1,0 +1,320 @@
+/// How releases order: what fits the player and the disk, how close a resolution is to the screen, how a swarm
+/// stands, and the chain that sorts a search's candidates by them.
+namespace search
+
+/// Below this many Mbit/s a release is a fake or a broken file.
+const FAKE_MBPS: f64 = 0.25
+
+/// The tier of a swarm with `seeders`, listed by a lawful catalog or not. None for a swarm known to have no
+/// seeder outside a lawful catalog. A lawful catalog that does not count seeders serves its files from web seeds
+/// over HTTP, as dependable as any swarm.
+pub fn swarm(seeders: Option<u32>, lawful: bool) -> Option<core.Swarm> {
+    match seeders {
+        .None => .Some(if lawful { .Strong } else { .Unknown }),
+        .Some(n) => if n >= 20 { .Some(.Strong) } else if n >= 5 { .Some(.Fair) } else if n >= 1 { .Some(.Weak) }
+            else if lawful { .Some(.Unknown) } else { .None },
+    }
+}
+
+/// The Mbit/s at each resolution that looks right and streams comfortably. A small encode of a popular release
+/// sits low in it, and a remux runs above it.
+fn band(resolution: Option<core.Resolution>) -> (f64, f64) {
+    match resolution {
+        .Some(r) => match r { .Sd => (0.3, 4.0), .P720 => (0.6, 8.0), .P1080 => (1.0, 16.0), .P2160 => (3.0, 40.0) },
+        .None => (0.3, 16.0),
+    }
+}
+
+/// Whether a release is too small to be what its resolution tag claims.
+fn is_too_small(size: Option<u64>, resolution: core.Resolution) -> bool {
+    let floor: u64 = match resolution { .Sd => 0, .P720 | .P1080 => 50_000_000, .P2160 => 500_000_000 }
+    match size { .Some(s) => s < floor, .None => false }
+}
+
+/// False only for a release known to be larger than `max_size` or the room on disk, known to need a codec or HDR
+/// the player may not handle, or known to stream to a browser at more `mbps` than its screen shows. Unknown
+/// values fit.
+fn fits(profile: core.Profile, size: Option<u64>, quality: core.Quality, mbps: Option<f64>) -> bool {
+    if size is .Some(s) {
+        if profile.preferences.max_size is .Some(cap) { if s > cap { return false } }
+        if profile.room is .Some(cap) { if s > cap { return false } }
+    }
+    if profile.playback() is .Some(playback) { if !playback.value.plays(quality) { return false } }
+    if mbps is .Some(m) { if most_mbps(profile) is .Some(most) { return m <= most } }
+    true
+}
+
+/// The most Mbit/s a play may stream to a browser: the top of the band of the resolution its screen wants, where
+/// remuxes start. So a phone takes up to 8, about 6 GB for a film of 100 minutes, a 1080p screen up to 16, and a
+/// 4K TV up to 40. More shows the screen nothing new and only makes the download take longer. The player this
+/// machine opens keeps the rules it had.
+fn most_mbps(profile: core.Profile) -> Option<f64> {
+    if !profile.player.streams() { return .None }
+    let screen = profile.screen()?
+    .Some(band(.Some(screen.value)).1)
+}
+
+fn resolution_step(r: core.Resolution) -> u64 { match r { .Sd => 0, .P720 => 1, .P1080 => 2, .P2160 => 3 } }
+
+/// Lower is closer to the screen's resolution: the same, then one step lower, then one higher, then two lower,
+/// and so on. A bigger picture than the screen shows wastes bytes, a smaller one loses detail. Without a screen
+/// every release ties at 0. With one, an unknown resolution comes after every known one, since a name without a
+/// tag gives no sign that it suits the screen.
+fn closeness(profile: core.Profile, resolution: Option<core.Resolution>) -> u64 {
+    let .Some(screen) = profile.screen() else { return 0 }
+    let .Some(r) = resolution else { return 255 }
+    let (own, wanted) = (resolution_step(r), resolution_step(screen.value))
+    if own < wanted { (wanted - own) * 2 - 1 } else { (own - wanted) * 2 }
+}
+
+/// The file of `videos` a play in `player` opens, as the play itself picks it: in a browser, one it plays as it
+/// is when that is nearly as large as the largest.
+fn opened(player: core.Player, videos: Vec<VideoFile>) -> Option<VideoFile> {
+    let plays = if player is .External { core.Plays.any() } else { core.Plays.browser() }
+    let sized: Vec<(u64, str)> = [(v.size, v.name.clone()) for v in videos]
+    let at = plays.preferred(sized)?
+    .Some(videos[at].clone())
+}
+
+/// Tags that name a codec no browser decodes.
+const OLD_CODECS: [str; 4] = ["xvid", "divx", "mpeg2", "theora"]
+
+/// The codec of a release's video: what its catalog says of the file a play opens, else what its name says. None
+/// when neither says.
+fn codec_of(c: Candidate, video: Option<VideoFile>) -> Option<VideoCodec> {
+    if video is .Some(v) { if v.codec.is_some() { return v.codec } }
+    if c.quality.codec is .Some(codec) { return .Some(.Modern(codec)) }
+    for tag in core.name.tags(c.release.name) { if core.text.has(OLD_CODECS, tag) { return .Some(.Old) } }
+    .None
+}
+
+/// Lower decodes better in `player`: in hardware, then in software, then not at all, as a browser meets Theora,
+/// XviD and MPEG-2. A video whose codec nothing says is most likely H.264. The player this machine opens decodes
+/// every codec, and a browser that did not report how decodes each one it knows alike.
+fn decoding(player: core.Player, codec: Option<VideoCodec>) -> u64 {
+    if player is .External { return 0 }
+    match codec ?? VideoCodec.Modern(.H264) {
+        .Old => 2,
+        .Modern(modern) => match player.decoders() {
+            .Some(decoders) => match decoders.of(modern) { .Hardware => 0, .Software => 1, .No => 2 },
+            .None => 0,
+        },
+    }
+}
+
+/// Whether the file a play opens is in an older container, Ogg, AVI, MPEG, WMV or a transport stream, which plays
+/// after MP4, MKV, WebM and MOV. A file not known counts as the newer kind.
+fn old_container(video: Option<VideoFile>) -> bool {
+    let .Some(v) = video else { return false }
+    let .Some(file) = core.FileType.of(v.name) else { return false }
+    match file.container { .Some(c) => !(c is .Mp4 | .Mkv | .WebM | .Mov), .None => true }
+}
+
+/// The lines a screen of `resolution` shows: the top of its band.
+fn screen_lines(resolution: core.Resolution) -> u32 { match resolution { .Sd => 576, .P720 => 720, .P1080 => 1080, .P2160 => 2160 } }
+
+const UNKNOWN: u64 = 0xFFFF_FFFF
+
+/// Lower is a picture of `video` that suits the screen better, for releases equally close to it: the tallest that
+/// fits the screen, then the shortest taller than it, and of two as tall the wider. An unknown picture comes after
+/// every known one, and without a screen every picture ties.
+fn picture_fit(profile: core.Profile, video: Option<VideoFile>) -> (u64, u64, u64) {
+    let .Some(screen) = profile.screen() else { return (0, 0, UNKNOWN) }
+    let .Some(v) = video else { return (1, UNKNOWN, UNKNOWN) }
+    let lines = screen_lines(screen.value)
+    let narrower = UNKNOWN - v.width.to_u64()
+    if v.height <= lines { (0, (lines - v.height).to_u64(), narrower) } else { (1, (v.height - lines).to_u64(), narrower) }
+}
+
+/// 0 for a name that mentions this machine's architecture, and 1 for any other. A name for another architecture
+/// ranks no lower than one without, so on an arm64 Mac a search for Ubuntu still leads with its amd64 ISOs, not
+/// with TV episodes that mention Ubuntu.
+fn arch_rank(profile: core.Profile, named: Vec<core.Arch>) -> u64 {
+    match profile.arch() { .Some(host) => if named.contains(host) { 0 } else { 1 }, .None => 0 }
+}
+
+/// 0 for a name that marks the system language, 1 for one in the original language, and 2 for one that marks only
+/// others. The original is usually English, so a name in English or without a marker is the original, and for
+/// English it ranks first.
+fn language_rank(profile: core.Profile, named: Vec<core.Language>) -> u64 {
+    let .Some(own) = profile.language() else { return 0 }
+    let original = named.is_empty()
+    for l in named { if l.code() == "en" { original = true } }
+    if named.contains(own) || original && own.code() == "en" { 0 } else if original { 1 } else { 2 }
+}
+
+/// How a release's audio stands to the language a title should play in: the one the person chose, or without one,
+/// the one it was made in. Lower plays first.
+@derive(Copy, Eq, Show)
+struct Audio {
+    /// 0 for a release that may hold that language, 1 for one marked in others only, or for one in the original
+    /// when the person chose another, and 2 for one in neither.
+    elsewhere: u64 = 0
+    /// 0 for a release in that language alone, 1 for one with others too, where the wrong one may play first, and
+    /// 2 for one that does not say, which may be a dub.
+    doubt: u64 = 0
+}
+
+/// `original` is empty when nothing says what the title was made in, and then no release is marked down for its
+/// language. For an English title every release that may be in English ties.
+fn audio(spoken: core.Spoken, original: Vec<core.Language>, chosen: Option<core.Language>) -> Audio {
+    let as_made = Audio {}
+    if !original.is_empty() {
+        let heard = spoken.heard(original, original)
+        let english = false
+        for l in original { if l.is_english() { english = true } }
+        as_made = Audio {
+            elsewhere: if heard is .Elsewhere { 1 } else { 0 },
+            doubt: if english { 0 } else { match heard { .Alone | .Elsewhere => 0, .Among => 1, .Unsaid => 2 } },
+        }
+    }
+    let .Some(own) = chosen else { return as_made }
+    if original.len() == 1 && original[0] == own { return as_made }
+    match spoken.heard([own.clone()], original) {
+        .Alone => Audio {},
+        .Among => Audio { doubt: 1 },
+        .Unsaid => if original.contains(own) { Audio { elsewhere: as_made.elsewhere, doubt: 2 } }
+            else { Audio { elsewhere: as_made.elsewhere + 1, doubt: as_made.doubt } },
+        .Elsewhere => Audio { elsewhere: as_made.elsewhere + 1, doubt: as_made.doubt },
+    }
+}
+
+/// Mbit/s per film or episode, from the size and the catalog's runtime. None when either is unknown, and for a
+/// release of every season, whose episodes are not counted.
+fn bitrate(size: Option<u64>, span: core.Span, wanted: core.Wanted) -> Option<f64> {
+    let episodes: u64 = match span {
+        .Film | .Episode(_) => 1,
+        .Season(_) => wanted.season_episodes?.to_u64(),
+        .Seasons { first, last } => wanted.season_episodes?.to_u64() * counted(first, last),
+        .Complete => return .None,
+    }
+    per_episode(size, episodes, wanted)
+}
+
+fn counted(first: u32, last: u32) -> u64 { if last < first { 0 } else { (last - first).to_u64() + 1 } }
+
+/// Mbit/s per episode of a release that holds `episodes` of them, as a batch that counts its episodes says. None
+/// when the size or the runtime is unknown.
+fn per_episode(size: Option<u64>, episodes: u64, wanted: core.Wanted) -> Option<f64> {
+    let seconds = wanted.runtime_s?.to_f64() * episodes.to_f64()
+    if seconds > 0.0 { .Some(size?.to_f64() * 8.0 / seconds / 1e6) } else { .None }
+}
+
+/// How much more than the film or episode a release holds: none, a season, several, or all.
+fn breadth(span: Option<core.Span>) -> u64 {
+    match span {
+        .None => 0,
+        .Some(s) => match s { .Film | .Episode(_) => 0, .Season(_) => 1, .Seasons { .. } => 2, .Complete => 3 },
+    }
+}
+
+fn standing(c: Candidate) -> u64 {
+    if core.has_flag(c.release.flags, .Official) { 2 } else if c.lawful { 1 } else { 0 }
+}
+
+const LAST: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+fn bit(on: bool) -> u64 { if on { 1 } else { 0 } }
+
+/// Two numbers that put the greater value first, and an unknown one after every known.
+fn descending(mut key: Vec<u64>, value: Option<u64>) {
+    match value {
+        .Some(v) => { key.push(0); key.push(LAST - v) }
+        .None => { key.push(1); key.push(0) }
+    }
+}
+
+fn wide(n: Option<u32>) -> Option<u64> { match n { .Some(v) => .Some(v.to_u64()), .None => .None } }
+
+/// A time as a number in the same order.
+fn unsigned(at: Option<i64>) -> Option<u64> {
+    match at {
+        .Some(v) => .Some(if v >= 0 { v.to_u64() + 0x8000_0000_0000_0000 } else { (v + std.i64.MAX + 1).to_u64() }),
+        .None => .None,
+    }
+}
+
+/// Play preference for a release of the wanted title. Lower plays first.
+fn play_key(mut key: Vec<u64>, c: Candidate, t: TitleFit, profile: core.Profile, fit: bool) {
+    let video = opened(profile.player, c.videos)
+    let resolution = match video { .Some(v) => Option.Some(core.Resolution.of_width(v.width)), .None => c.resolution }
+    let off_band = match t.mbps {
+        .Some(mbps) => {
+            let (low, high) = band(c.quality.resolution)
+            mbps < low || mbps > high
+        }
+        .None => false,
+    }
+    let picture = picture_fit(profile, video)
+    key.push(bit(core.has_flag(c.release.flags, .Cam)))
+    key.push(bit(!fit))
+    // In another language than the title should play in.
+    key.push(t.audio.elsewhere)
+    // Ahead of whether it may be a dub, which matters less than whether it plays at all.
+    key.push(bit(t.swarm is .Weak | .Unknown))
+    key.push(t.audio.doubt)
+    key.push(match t.swarm { .Strong => 0, .Fair => 1, .Weak => 2, .Unknown => 3 })
+    key.push(bit(t.undated))
+    key.push(2 - standing(c))
+    // Ahead of the screen's resolution: a remux that fits the screen still does not stream.
+    key.push(bit(off_band))
+    key.push(t.other_words)
+    key.push(breadth(c.release.span))
+    key.push(decoding(profile.player, codec_of(c, video)))
+    key.push(bit(old_container(video)))
+    key.push(closeness(profile, resolution))
+    key.push(picture.0)
+    key.push(picture.1)
+    key.push(picture.2)
+    descending(mut key, wide(c.release.seeders))
+}
+
+/// In a title's search the play order leads: not a cam, fits, not in another language, a swarm of some size, is in
+/// the title's own language alone, then among others, then does not say, swarm, names the year, standing, bitrate,
+/// a plain name, span, how the player decodes it, its container, screen, picture, and seeders. The chain after it
+/// orders every search.
+fn rank(mut candidates: Vec<Candidate>, sort: core.Sort, profile: core.Profile) {
+    let videos: u64 = 0
+    for c in candidates {
+        if c.release.category == Option.Some(core.Category.Video) || c.quality.resolution.is_some() { videos += 1 }
+    }
+    let video_search = videos * 2 > candidates.len()
+    for i in 0..candidates.len() {
+        let key = order_key(candidates[i], sort, profile, video_search)
+        candidates[i].key = move key
+    }
+    candidates.sort_by({ a, b => before(a, b) })
+}
+
+fn order_key(c: Candidate, sort: core.Sort, profile: core.Profile, video_search: bool) -> Vec<u64> {
+    let r = c.release
+    let mbps: Option<f64> = match c.title { .Some(t) => t.mbps, .None => .None }
+    let fit = fits(profile, r.size, c.quality, mbps)
+    let key: Vec<u64> = []
+    if c.title is .Some(t) { play_key(mut key, c, t, profile, fit) }
+    match sort {
+        .Relevance => {}
+        .Seeds => descending(mut key, wide(r.seeders)),
+        .Size => descending(mut key, r.size),
+        .Age => descending(mut key, unsigned(r.published)),
+    }
+    key.push(LAST - c.relevance.matched.to_u64())
+    key.push(match c.relevance.year { .Same => 0, .Absent => 1, .Other => 2 })
+    key.push(bit(!fit))
+    key.push(2 - standing(c))
+    key.push(if video_search { closeness(profile, c.resolution) } else { 0 })
+    key.push(arch_rank(profile, c.arches))
+    key.push(language_rank(profile, c.spoken.languages))
+    descending(mut key, wide(r.seeders))
+    key.push(c.extra_words.to_u64())
+    descending(mut key, c.downloads)
+    key
+}
+
+fn before(a: Candidate, b: Candidate) -> Ordering {
+    for i in 0..std.num.min<u64>(a.key.len(), b.key.len()) {
+        if a.key[i] != b.key[i] { return a.key[i].cmp(b.key[i]) }
+    }
+    let names = newer_first(a.release.name, b.release.name)
+    if names is .Equal { std.text.cmp(a.release.id.text(), b.release.id.text()) } else { names }
+}

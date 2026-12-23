@@ -1,0 +1,1127 @@
+/// The original tests of merging, filtering and ranking.
+namespace search
+
+fn source(name: str, authority: u16, lawful: bool, public: bool) -> SourceMeta {
+    SourceMeta { name: name.clone(), authority, lawful, public }
+}
+
+fn archive() -> SourceMeta {
+    source("archive.org", 3, true, true)
+}
+fn knaben() -> SourceMeta {
+    source("knaben", 5, false, true)
+}
+fn apibay() -> SourceMeta {
+    source("apibay", 6, false, true)
+}
+
+fn row(hash: str, name: str) -> Observation {
+    listing(.Hash { hash: infohash(hash) ?? core.InfoHash.V1([0; 20]), torrent_url: .None }, name)
+}
+
+fn listing(identity: Identity, name: str) -> Observation {
+    Observation.new(identity, name) ?? Observation { identity: identity.clone(), name: "no name" }
+}
+
+fn with(move o: Observation, seeders: Option<u32>, size: Option<u64>, published: Option<i64>) -> Observation {
+    Observation { peers: Peers.new(seeders, .None), size, published, ..o }
+}
+
+fn fresh(source: SourceMeta, move rows: Vec<Observation>) -> Run {
+    Run { source: source.clone(), answer: .Fresh(move rows), elapsed_ms: 40 }
+}
+
+fn failed(source: SourceMeta, move failure: Failure) -> Run {
+    Run { source: source.clone(), answer: .Failed(move failure), elapsed_ms: 6000 }
+}
+
+fn assembled(query: core.SearchQuery, runs: Vec<Run>) -> Assembled { merged(query, query.profile, Terms.parse(query.text), runs, 1200) }
+
+fn found(query: core.SearchQuery, runs: Vec<Run>) -> core.SearchResult { assembled(query, runs).result }
+
+fn english() -> Vec<core.Language> { match core.Language.from_locale("en") { .Some(l) => [l], .None => [] } }
+
+fn names(result: core.SearchResult) -> Vec<str> { [r.name.clone() for r in result.releases] }
+
+fn h(byte: u8) -> str { std.text.repeat(std.enc.hex_str([byte]), 20) }
+
+test "merges one torrent listed by two sources" {
+    let from_knaben = row(h(0xaa), "Ubuntu 24.04 Desktop")
+    from_knaben.peers = .Some(Peers { seeders: 50, leechers: .Some(5) })
+    from_knaben.size = .Some(100)
+    from_knaben.published = .Some(1000)
+    from_knaben.category = .Some(.Software)
+    from_knaben.trackers = ["udp://a.example:1337/announce", "udp://b.example:1337/announce"]
+    let from_apibay = row(std.text.upper(h(0xaa)), "Ubuntu 24.04 Desktop amd64 ISO")
+    from_apibay.flag(.Trusted, true)
+    from_apibay.peers = .Some(Peers { seeders: 80, leechers: .None })
+    from_apibay.size = .Some(101)
+    from_apibay.published = .Some(900)
+    from_apibay.trackers = ["udp://b.example:1337/announce", "udp://c.example:1337/announce"]
+    from_apibay.info_url = .Some("https://thepiratebay.org/description.php?id=1")
+
+    let result = found(core.SearchQuery.new("ubuntu 24.04"), [fresh(apibay(), [from_apibay]), fresh(knaben(), [from_knaben])])
+
+    let id = std.text.repeat("aa", 20)
+    let expected = core.Release {
+        id: core.ReleaseId.of_text(id).get()?,
+        name: "Ubuntu 24.04 Desktop amd64 ISO",
+        size: .Some(100),
+        seeders: .Some(80),
+        leechers: .None,
+        published: .Some(1000),
+        category: .Some(.Software),
+        flags: [.Trusted],
+        sources: ["knaben", "apibay"],
+        magnet: .Some("magnet:?xt=urn:btih:$id&dn=Ubuntu%2024.04%20Desktop%20amd64%20ISO&tr=udp%3A%2F%2Fa.example%3A1337%2Fannounce&tr=udp%3A%2F%2Fb.example%3A1337%2Fannounce&tr=udp%3A%2F%2Fc.example%3A1337%2Fannounce"),
+        info_url: .Some("https://thepiratebay.org/description.php?id=1"),
+    }
+    assert result.releases == [expected.clone()]
+    assert result.total == 1
+}
+
+test "a cut title loses to the whole one" {
+    let cut = row(h(0xab), "Linux Command Line (Hands-On) Ubuntu Linux & Linux Scripting ...")
+    let whole = row(h(0xab), "Linux Command Line (Hands-On) Ubuntu Linux & Linux Scripting")
+    let result = found(core.SearchQuery.new("ubuntu"), [fresh(knaben(), [cut, whole])])
+    assert names(result) == ["Linux Command Line (Hands-On) Ubuntu Linux & Linux Scripting"]
+}
+
+fn hybrid(v1: u8, name: str) -> Observation {
+    listing(.Hash { hash: .Hybrid { v1: [v1; 20], v2: [0x22; 32] }, torrent_url: .None }, name)
+}
+
+test "a v2 listing joins the hybrid listing of the same torrent" {
+    let (v1, v2) = (h(0x11), std.text.repeat("22", 32))
+    let v2_only = row(v2, "ImageNet 2012 train")
+    let academic = source("academictorrents", 4, true, true)
+
+    let result = found(core.SearchQuery.new("imagenet"), [fresh(academic, [hybrid(0x11, "ImageNet 2012")]), fresh(knaben(), [v2_only])])
+
+    assert result.releases.len() == 1
+    let release = result.releases[0]
+    assert release.id.text() == v1
+    assert release.sources == ["academictorrents", "knaben"]
+    assert release.magnet == Option.Some("magnet:?xt=urn:btih:$v1&xt=urn:btmh:1220$v2&dn=ImageNet%202012%20train")
+}
+
+fn ids_and_names(move rows: Vec<Observation>) -> Vec<(str, str)> {
+    [(r.id.text(), r.name.clone()) for r in found(core.SearchQuery.new("imagenet"), [fresh(knaben(), rows)]).releases]
+}
+
+test "conflicting hybrids resolve the same way in any order" {
+    let v2_only = row(std.text.repeat("22", 32), "ImageNet 2012 train")
+    let one_way = ids_and_names([hybrid(0x02, "ImageNet 2012"), hybrid(0x01, "ImageNet 2012"), v2_only.clone()])
+    let other_way = ids_and_names([v2_only.clone(), hybrid(0x01, "ImageNet 2012"), hybrid(0x02, "ImageNet 2012")])
+    assert one_way == [(h(0x02), "ImageNet 2012"), (h(0x01), "ImageNet 2012 train")]
+    assert other_way == one_way
+}
+
+/// The magnet, the `.torrent` link and the page of a release.
+fn links(r: core.Release) -> str { "${r.magnet ?? "-"} | ${r.torrent_url ?? "-"} | ${r.info_url ?? "-"}" }
+
+test "private links stay out of results and with their own listing" {
+    let torznab = source("tracker", 8, false, false)
+    let public = row(h(0x33), "Debian 13 netinst")
+    public.trackers = ["udp://public.example:6969/announce"]
+    public.info_url = .Some("https://knaben.org/t/33")
+    let private = row(h(0x33), "Debian 13 netinst")
+    private.trackers = ["https://private.example/announce?passkey=secret"]
+    private.info_url = .Some("https://private.example/details.php?id=33&passkey=secret")
+    let private_only = listing(
+        .Hash { hash: infohash(h(0x44)).get()?, torrent_url: .Some("http://127.0.0.1:9117/dl/x/?jackett_apikey=k3y") },
+        "Debian 13 DVD",
+    )
+    private_only.trackers = ["https://private.example/announce?passkey=secret"]
+    private_only.info_url = .Some("https://private.example/details.php?id=44&passkey=secret")
+
+    let got = assembled(core.SearchQuery.new("debian 13"), [fresh(knaben(), [public]), fresh(torznab, [private, private_only])])
+
+    let shared = "magnet:?xt=urn:btih:${h(0x33)}&dn=Debian%2013%20netinst&tr=udp%3A%2F%2Fpublic.example%3A6969%2Fannounce | - | https://knaben.org/t/33"
+    let shown: Vec<str> = [links(r) for r in got.result.releases]
+    assert shown == ["magnet:?xt=urn:btih:${h(0x44)}&dn=Debian%2013%20DVD | - | -", shared.clone()]
+    let linked: Vec<str> = [links(l.release) for l in got.linked]
+    assert linked == [
+        "magnet:?xt=urn:btih:${h(0x44)}&dn=Debian%2013%20DVD&tr=https%3A%2F%2Fprivate.example%2Fannounce%3Fpasskey%3Dsecret | http://127.0.0.1:9117/dl/x/?jackett_apikey=k3y | https://private.example/details.php?id=44&passkey=secret",
+        shared,
+    ]
+}
+
+test "locator rows get a stable u ref" {
+    let url = "http://127.0.0.1:9117/dl/privatehd/?path=def"
+    let locator = listing(.Locator { torrent_url: url.clone() }, "Ubuntu 26.04 LTS")
+    let torznab = source("tracker", 8, false, false)
+    let q = core.SearchQuery.new("ubuntu")
+    let got = assembled(q, [fresh(torznab, [locator.clone()])])
+    let first = got.result.releases[0].clone()
+    let again = found(q, [fresh(torznab, [locator.clone(), locator.clone()])])
+    assert first.id == core.ReleaseId.Locator(sha1(std.bytes.of_str(url)))
+    assert first.id.text().starts_with("u")
+    assert first.torrent_url == .None && first.magnet == .None
+    assert got.linked[0].release.torrent_url == Option.Some(url) && got.linked[0].source == Option.Some("tracker")
+    assert again.releases == [first.clone()]
+}
+
+test "the guard drops a source that answered another question" {
+    let terms = Terms.parse("ubuntu")
+    let latest: Vec<Observation> = [
+        row(h(1), "Some Movie 2026 1080p"),
+        row(h(2), "Another Show S01E01"),
+        row(h(3), "Ubuntu 24.04"),
+        row(h(4), "Album 2026 FLAC"),
+    ]
+    assert vet(terms, latest) == .None
+
+    let search_rows: Vec<Observation> = [row(h(1), "Ubuntu 24.04"), row(h(2), "ubuntu-26.04-desktop"), row(h(3), "Unrelated")]
+    let kept: Vec<str> = [o.name.clone() for o in vet(terms, search_rows).get()?]
+    assert kept == ["Ubuntu 24.04", "ubuntu-26.04-desktop"]
+}
+
+fn films() -> Vec<Run> {
+    let lawful = with(row(h(0xa1), "Night of the Living Dead (1968)"), .None, .Some(5_000), .Some(100))
+    lawful.category = .Some(.Video)
+    let bluray = with(row(h(0xb2), "Night of the Living Dead 1968 1080p BluRay"), .Some(900), .Some(4_000), .Some(500))
+    let remake = with(row(h(0xc3), "Night of the Living Dead (1990)"), .Some(5_000), .Some(1_000), .Some(300))
+    let partial = with(row(h(0xd4), "Living Dead Night Collection"), .Some(10_000), .Some(3_000), .None)
+    let mirror = with(row(h(0xe5), "Night of the Living Dead 1968"), .Some(900), .Some(2_000), .Some(500))
+    [
+        fresh(archive(), [lawful]),
+        fresh(knaben(), [bluray, remake, partial]),
+        fresh(apibay(), [mirror]),
+    ]
+}
+
+test "ranks relevance before popularity then lawful seeders extra words" {
+    let result = found(core.SearchQuery.new("night of the living dead 1968"), films())
+    assert names(result) == [
+            "Night of the Living Dead (1968)",
+            "Night of the Living Dead 1968",
+            "Night of the Living Dead 1968 1080p BluRay",
+            "Night of the Living Dead (1990)",
+            "Living Dead Night Collection",
+        ]
+}
+
+const GB: u64 = 1_000_000_000
+
+fn film(byte: u8, tags: str, seeders: u32, size: u64) -> Observation { video(byte, "Night of the Living Dead 1968 $tags", .Some(seeders), size) }
+
+fn remasters() -> Vec<Run> {
+    [
+        fresh(archive(), [video(0x10, "Night of the Living Dead 1968 4K Remaster", .None, 58 * GB)]),
+        fresh(
+            knaben(),
+            [
+                film(0x11, "2160p UHD BluRay HDR10 x265", 500, 20 * GB),
+                film(0x12, "2160p WEB x265", 300, 9 * GB),
+                film(0x13, "1080p BluRay x264", 200, 8 * GB),
+                film(0x14, "1080p WEB x265", 150, 2 * GB),
+                film(0x15, "720p BluRay x264", 100, 1_500_000_000),
+                film(0x16, "DVDRip", 80, 700_000_000),
+                film(0x17, "Restored", 600, GB),
+            ],
+        ),
+    ]
+}
+
+fn machine(locale: str, display: Option<core.Display>, arch: core.Arch) -> core.Machine {
+    core.Machine { os: .Macos, display, arch: .Some(arch), language: core.Language.from_locale(locale) }
+}
+
+fn mac() -> core.Profile {
+    let panel = core.Display { width: 3024, height: 1964, hdr: true }
+    core.Profile { detected: .Some(machine("en-IN", .Some(panel), .Arm64)), ..core.Profile {} }
+}
+
+fn preferring(move preferences: core.Preferences) -> core.Profile { core.Profile { preferences } }
+
+/// The names `runs` give for `text`, ranked for `profile`.
+fn ranked_for(profile: core.Profile, text: str, runs: Vec<Run>) -> Vec<str> {
+    names(found(core.SearchQuery { profile: profile.clone(), ..core.SearchQuery.new(text) }, runs))
+}
+
+fn ranked(profile: core.Profile) -> Vec<str> {
+    [std.text.replace(n, "Night of the Living Dead 1968 ", "") for n in ranked_for(profile, "night of the living dead 1968", remasters())]
+}
+
+fn on_screen(screen: core.Screen, move profile: core.Profile) -> core.Profile {
+    core.Profile { preferences: core.Preferences { screen: .Some(screen) }, ..profile }
+}
+
+fn for_playback(playback: core.Playback) -> core.Profile { preferring(core.Preferences { playback: .Some(playback) }) }
+
+test "without a profile lawful sources then seeders lead" {
+    assert ranked(core.Profile {}) == [
+            "4K Remaster",
+            "Restored",
+            "2160p UHD BluRay HDR10 x265",
+            "2160p WEB x265",
+            "1080p BluRay x264",
+            "1080p WEB x265",
+            "720p BluRay x264",
+            "DVDRip",
+        ]
+}
+
+test "a screen ranks its resolution first and unknown resolutions last" {
+    assert ranked(mac()) == [
+            "4K Remaster",
+            "1080p BluRay x264",
+            "1080p WEB x265",
+            "720p BluRay x264",
+            "2160p UHD BluRay HDR10 x265",
+            "2160p WEB x265",
+            "DVDRip",
+            "Restored",
+        ]
+    assert ranked(on_screen(.Tv4k, mac())) == [
+            "4K Remaster",
+            "2160p UHD BluRay HDR10 x265",
+            "2160p WEB x265",
+            "1080p BluRay x264",
+            "1080p WEB x265",
+            "720p BluRay x264",
+            "DVDRip",
+            "Restored",
+        ]
+    assert ranked(on_screen(.Phone, mac())) == [
+            "4K Remaster",
+            "720p BluRay x264",
+            "DVDRip",
+            "1080p BluRay x264",
+            "1080p WEB x265",
+            "2160p UHD BluRay HDR10 x265",
+            "2160p WEB x265",
+            "Restored",
+        ]
+}
+
+test "an sdr display ranks hdr after everything it shows well" {
+    let monitor = core.Display { width: 1920, height: 1080, hdr: false }
+    let linux = core.Profile { detected: .Some(machine("en_US.UTF-8", .Some(monitor), .X86_64)), ..core.Profile {} }
+    assert ranked(linux) == [
+            "4K Remaster",
+            "1080p BluRay x264",
+            "1080p WEB x265",
+            "720p BluRay x264",
+            "2160p WEB x265",
+            "DVDRip",
+            "Restored",
+            "2160p UHD BluRay HDR10 x265",
+        ]
+}
+
+test "a size cap or a full disk ranks what fits first even before lawful sources" {
+    let expected: Vec<str> = [
+        "Restored",
+        "1080p BluRay x264",
+        "1080p WEB x265",
+        "720p BluRay x264",
+        "DVDRip",
+        "4K Remaster",
+        "2160p UHD BluRay HDR10 x265",
+        "2160p WEB x265",
+    ]
+    assert ranked(preferring(core.Preferences { max_size: .Some(8 * GB) })) == expected
+    assert ranked(core.Profile { room: .Some(8 * GB), ..core.Profile {} }) == expected
+}
+
+test "a player ranks what it may not play last" {
+    assert ranked(for_playback(.HevcHdr)) == ranked(core.Profile {})
+    assert ranked(for_playback(.Hevc)) == [
+            "4K Remaster",
+            "Restored",
+            "2160p WEB x265",
+            "1080p BluRay x264",
+            "1080p WEB x265",
+            "720p BluRay x264",
+            "DVDRip",
+            "2160p UHD BluRay HDR10 x265",
+        ]
+    assert ranked(for_playback(.H264)) == [
+            "4K Remaster",
+            "Restored",
+            "1080p BluRay x264",
+            "720p BluRay x264",
+            "DVDRip",
+            "2160p UHD BluRay HDR10 x265",
+            "2160p WEB x265",
+            "1080p WEB x265",
+        ]
+}
+
+test "every preference together ranks fit then lawful then screen" {
+    let laptop = core.Preferences {
+        screen: .Some(.Laptop),
+        max_size: .Some(2 * GB),
+        playback: .Some(.H264),
+        language: .None,
+    }
+    assert ranked(core.Profile { preferences: laptop, ..mac() }) == [
+            "720p BluRay x264",
+            "DVDRip",
+            "Restored",
+            "4K Remaster",
+            "1080p BluRay x264",
+            "1080p WEB x265",
+            "2160p UHD BluRay HDR10 x265",
+            "2160p WEB x265",
+        ]
+}
+
+test "a tagged trailer ranks after the film on a screen" {
+    let film = with(row(h(0x20), "Night of the Living Dead 1968"), .Some(40), .Some(GB), .None)
+    let trailer = with(row(h(0x21), "Night of the Living Dead 1968 Trailer HD 1080p"), .Some(40), .Some(GB / 10), .None)
+    let runs: Vec<Run> = [fresh(knaben(), [trailer, film])]
+    let film_first: Vec<str> = ["Night of the Living Dead 1968", "Night of the Living Dead 1968 Trailer HD 1080p"]
+    assert ranked_for(core.Profile {}, "night of the living dead 1968", runs) == film_first
+    assert ranked_for(mac(), "night of the living dead 1968", runs) == film_first
+}
+
+test "a screen leaves releases that are not video to seeders" {
+    let episode = with(
+        row(h(0x50), "Celtics City S01E08 Chapter VIII Ubuntu 1080p AMZN WEB-DL DDP5 1 H 264-Kits"),
+        .Some(1),
+        .Some(4 * GB),
+        .None,
+    )
+    episode.category = .Some(.Video)
+    let iso = with(row(h(0x51), "ubuntu-26.04-desktop-amd64.iso"), .Some(143), .Some(6 * GB), .None)
+    let runs: Vec<Run> = [fresh(knaben(), [episode, iso])]
+    let q = core.SearchQuery { profile: mac(), ..core.SearchQuery.new("ubuntu") }
+    assert names(found(q, runs)) == [
+            "ubuntu-26.04-desktop-amd64.iso",
+            "Celtics City S01E08 Chapter VIII Ubuntu 1080p AMZN WEB-DL DDP5 1 H 264-Kits"
+        ]
+}
+
+test "the machines architecture breaks a tie before seeders" {
+    let runs: Vec<Run> = [fresh(
+        knaben(),
+        [
+            with(row(h(0x30), "debian-13.7.0-amd64-netinst.iso"), .Some(50), .Some(GB), .None),
+            with(row(h(0x31), "debian-13.7.0-arm64-netinst.iso"), .Some(10), .Some(GB), .None),
+            with(row(h(0x32), "debian-13.7.0-source-netinst.iso"), .Some(30), .Some(GB), .None),
+        ],
+    )]
+    let pc = core.Profile { detected: .Some(machine("en", .None, .X86_64)), ..core.Profile {} }
+    assert ranked_for(mac(), "debian 13.7 netinst", runs) == ["debian-13.7.0-arm64-netinst.iso", "debian-13.7.0-amd64-netinst.iso", "debian-13.7.0-source-netinst.iso"]
+    assert ranked_for(pc, "debian 13.7 netinst", runs) == ["debian-13.7.0-amd64-netinst.iso", "debian-13.7.0-source-netinst.iso", "debian-13.7.0-arm64-netinst.iso"]
+    assert ranked_for(core.Profile {}, "debian 13.7 netinst", runs) == ["debian-13.7.0-amd64-netinst.iso", "debian-13.7.0-source-netinst.iso", "debian-13.7.0-arm64-netinst.iso"]
+}
+
+test "the system language breaks a tie before seeders" {
+    let runs: Vec<Run> = [fresh(
+        archive(),
+        [
+            with(row(h(0x40), "Night Of The Living Dead ( 1968) Doblada Al Español FULL HD"), .Some(9), .None, .None),
+            with(row(h(0x41), "Night Of The Living Dead ( 1968) English FULL HD"), .Some(3), .None, .None),
+        ],
+    )]
+    let english_first: Vec<str> = [
+        "Night Of The Living Dead ( 1968) English FULL HD",
+        "Night Of The Living Dead ( 1968) Doblada Al Español FULL HD",
+    ]
+    let spanish_first: Vec<str> = [english_first[1].clone(), english_first[0].clone()]
+    let mexico = core.Profile { detected: .Some(machine("es-MX", .None, .Arm64)), ..core.Profile {} }
+    assert ranked_for(mac(), "night of the living dead 1968", runs) == english_first
+    assert ranked_for(mexico, "night of the living dead 1968", runs) == spanish_first
+    assert ranked_for(core.Profile {}, "night of the living dead 1968", runs) == spanish_first
+}
+
+test "a file too small for its tag ranks as untagged on a screen" {
+    let laptop = preferring(core.Preferences { screen: .Some(.Laptop) })
+    let clip = with(row(h(0x22), "Night of the Living Dead |1968| WebRip US (HD 1080p)"), .Some(40), .Some(8_690_000), .None)
+    let film = with(row(h(0x23), "Night of the Living Dead (1968)"), .Some(40), .Some(GB), .None)
+    assert ranked_for(laptop, "night of the living dead 1968", [fresh(knaben(), [clip, film])]) == ["Night of the Living Dead (1968)", "Night of the Living Dead |1968| WebRip US (HD 1080p)"]
+    let episodes: Vec<Observation> = [
+        with(row(h(0x24), "Bobs Burgers S16E03"), .Some(40), .Some(300_000_000), .None),
+        with(row(h(0x25), "Bobs Burgers S16E03 1080p HEVC x265-MeGusta"), .Some(40), .Some(112_500_000), .None),
+        with(row(h(0x26), "Bobs Burgers S16E03 720p WEB x265-MiNX"), .Some(40), .Some(81_400_000), .None),
+    ]
+    assert ranked_for(laptop, "bobs burgers s16e03", [fresh(knaben(), episodes)]) == [
+            "Bobs Burgers S16E03 1080p HEVC x265-MeGusta",
+            "Bobs Burgers S16E03 720p WEB x265-MiNX",
+            "Bobs Burgers S16E03"
+        ]
+}
+
+fn sorted_by(sort: core.Sort) -> Vec<str> { names(found(core.SearchQuery { sort, ..core.SearchQuery.new("night of the living dead 1968") }, films())) }
+
+test "alternate sorts keep the same tie breaks" {
+    assert sorted_by(.Seeds) == [
+            "Living Dead Night Collection",
+            "Night of the Living Dead (1990)",
+            "Night of the Living Dead 1968",
+            "Night of the Living Dead 1968 1080p BluRay",
+            "Night of the Living Dead (1968)",
+        ]
+    assert sorted_by(.Size) == [
+            "Night of the Living Dead (1968)",
+            "Night of the Living Dead 1968 1080p BluRay",
+            "Living Dead Night Collection",
+            "Night of the Living Dead 1968",
+            "Night of the Living Dead (1990)",
+        ]
+    assert sorted_by(.Age) == [
+            "Night of the Living Dead 1968",
+            "Night of the Living Dead 1968 1080p BluRay",
+            "Night of the Living Dead (1990)",
+            "Night of the Living Dead (1968)",
+            "Living Dead Night Collection",
+        ]
+}
+
+test "filters exclude unknown values and count before the limit" {
+    let q = core.SearchQuery.new("night of the living dead 1968")
+    let runs = films()
+    runs.push(fresh(
+        source("nyaa", 7, false, true),
+        [with(row(h(0xf6), "Night of the Living Dead 1968 REMUX"), .Some(40), .None, .None)],
+    ))
+
+    q.max_size = .Some(3_000)
+    let small = found(q, runs)
+    assert names(small) == ["Night of the Living Dead 1968", "Night of the Living Dead (1990)", "Living Dead Night Collection"]
+
+    q.max_size = .None
+    q.min_seeds = .Some(1_000)
+    q.limit = 1
+    let seeded = found(q, runs)
+    assert names(seeded) == ["Night of the Living Dead (1990)"]
+    assert seeded.total == 2
+
+    q.min_seeds = .None
+    q.limit = 10
+    q.category = .Some(.Video)
+    assert names(found(q, runs)) == ["Night of the Living Dead (1968)"]
+}
+
+test "hides adult releases without eating lookalike titles" {
+    let film = row(h(0x01), "xXx (2002) 1080p BluRay")
+    film.category = .Some(.Video)
+    let by_category = row(h(0x02), "xXx 2002 scene pack")
+    by_category.flag(.Adult, true)
+    let by_name = row(h(0x03), "Brazzers xXx 2002")
+    let show = row(h(0x04), "Sex Education S04 1080p")
+    let runs: Vec<Run> = [fresh(knaben(), [film, by_category, by_name, show])]
+
+    let hidden = found(core.SearchQuery.new("xxx 2002 sex education"), runs)
+    assert names(hidden) == ["xXx (2002) 1080p BluRay", "Sex Education S04 1080p"]
+    assert hidden.total == 2 && hidden.hidden_adult == 2
+
+    let q = core.SearchQuery.new("xxx 2002 sex education")
+    q.adult = true
+    let shown = found(q, runs)
+    let adult: Vec<str> = [r.name.clone() for r in shown.releases if core.has_flag(r.flags, .Adult)]
+    assert adult == ["Brazzers xXx 2002", "xXx 2002 scene pack"]
+    assert shown.total == 4 && shown.hidden_adult == 0
+}
+
+test "flags camera releases from any listing name" {
+    let cam = row(h(0x05), "Some Movie 2024 HDCAM x264")
+    cam.category = .Some(.Video)
+    let result = found(core.SearchQuery.new("some movie 2024"), [fresh(knaben(), [cam])])
+    assert result.releases[0].flags == [core.Flag.Cam]
+}
+
+test "every source failing is an error not an empty list" {
+    let q = core.SearchQuery.new("ubuntu")
+    let runs: Vec<Run> = [failed(apibay(), .Http(503)), failed(knaben(), .Timeout), failed(archive(), .Irrelevant)]
+    let out: Result<Assembled, core.Error> = try { assemble(q, core.Profile {}, Terms.parse("ubuntu"), runs, 6000)? }
+    let .Err(err) = out else { assert false; return }
+    assert err.code == core.ErrorCode.ProvidersUnavailable
+    assert err.message == "all sources failed (archive.org, knaben, apibay)"
+    assert err.details.get()?.sources.get()? == [
+        core.SourceReport { source: "archive.org", outcome: .Irrelevant, elapsed_ms: 6000 },
+        core.SourceReport { source: "knaben", outcome: .Timeout, elapsed_ms: 6000 },
+        core.SourceReport { source: "apibay", outcome: .Http { status: 503 }, elapsed_ms: 6000 },
+    ]
+}
+
+test "one empty answer is a successful search with no results" {
+    let runs: Vec<Run> = [failed(apibay(), .Http(503)), fresh(knaben(), [])]
+    let result = found(core.SearchQuery.new("zzqqxx"), runs)
+    assert result.releases.is_empty()
+    assert result.sources == [
+            core.SourceReport { source: "knaben", outcome: .Ok { results: 0 }, elapsed_ms: 40 },
+            core.SourceReport { source: "apibay", outcome: .Http { status: 503 }, elapsed_ms: 6000 },
+        ]
+}
+
+fn shuffled(mut dice: Dice, items: Vec<Observation>) -> Vec<Observation> fails { NotFound } {
+    let left = items.clone()
+    let out: Vec<Observation> = []
+    while !left.is_empty() { out.push(left.remove(dice.pick(left.len()))?) }
+    out
+}
+
+fn crowd(n: u64) -> SourceMeta { match n { 0 => archive(), 1 => knaben(), 2 => apibay(), _ => source("tracker", 8, false, false) } }
+
+/// What each of four sources lists.
+fn crowded() -> Vec<Vec<Observation>> {
+    let titles = [
+        "Night of the Living Dead 1968",
+        "Night of the Living Dead (1968) 1080p",
+        "Night of the Living Dead 1990",
+        "Living Dead",
+        "Night of the Living Dead",
+    ]
+    let by_source: Vec<Vec<Observation>> = [[], [], [], []]
+    for i in 0..60u64 {
+        let o = row(h((i % 23 + 1).to_u8()), titles[i % 5])
+        o.peers = match i % 3 { 0 => .None, 1 => .Some(Peers { seeders: 10, leechers: .Some(1) }), _ => .Some(Peers { seeders: 10, leechers: .None }) }
+        o.size = match i % 4 { 0 => .None, 3 => .Some(1400), _ => .Some(700) }
+        o.published = if i % 3 == 0 { .None } else { .Some(50) }
+        o.trackers = ["udp://t${i % 5}.example:80/announce"]
+        if i % 11 == 0 { o.identity = .Locator { torrent_url: "https://example.org/${i % 2}.torrent" } }
+        by_source[i % 4].push(o)
+    }
+    by_source[0].push(listing(.Hash { hash: .Hybrid { v1: [0x01; 20], v2: [0xfe; 32] }, torrent_url: .None }, "Night of the Living Dead 1968 hybrid"))
+    by_source[1].push(row(std.text.repeat("fe", 32), "Night of the Living Dead 1968"))
+    by_source
+}
+
+/// A release and where its link came from, whole.
+fn whole(l: Linked) -> str { "${std.json.encode(l.release)} ${l.source ?? "-"}" }
+
+test "a thousand shuffles give one order" (seed: u64) {
+    let query = core.SearchQuery { limit: 100, ..core.SearchQuery.new("night of the living dead 1968") }
+    let base = crowded()
+    let expected = assembled(query, [fresh(crowd(n), base[n].clone()) for n in 0..4u64])
+    assert expected.result.releases.len() == 25
+    let hybrid: Vec<core.Release> = [r.clone() for r in expected.result.releases if r.id.text() == h(0x01)]
+    assert hybrid[0].name == "Night of the Living Dead (1968) 1080p"
+    assert hybrid[0].sources == ["archive.org", "knaben", "apibay", "tracker"]
+    let magnet = hybrid[0].magnet ?? ""
+    assert magnet.contains("xt=urn:btmh:1220${std.text.repeat("fe", 32)}")
+    let linked: Vec<str> = [whole(l) for l in expected.linked]
+
+    // Eight seeds of 125 each.
+    let dice = Dice.of(seed)
+    for _ in 0..125 {
+        let order: Vec<u64> = [0, 1, 2, 3]
+        let runs: Vec<Run> = []
+        while !order.is_empty() {
+            let n = order.remove(dice.pick(order.len()))?
+            runs.push(fresh(crowd(n), shuffled(mut dice, base[n])?))
+        }
+        let got = assembled(query, runs)
+        assert got.result.releases == expected.result.releases
+        let got_linked: Vec<str> = [whole(l) for l in got.linked]
+        assert got_linked == linked
+        assert got.result.sources == expected.result.sources
+    }
+}
+
+fn night(namesakes: core.Namesakes, year: u16) -> core.Wanted {
+    core.Wanted {
+        name: "Night of the Living Dead",
+        year: .Some(year),
+        episode: .None,
+        namesakes,
+        runtime_s: .Some(96 * 60),
+        season_episodes: .None,
+        countries: core.Countries.none(),
+        absolute: .None,
+        aliases: [],
+        
+        languages: english(),
+    }
+}
+
+fn video(byte: u8, name: str, seeders: Option<u32>, size: u64) -> Observation {
+    let o = with(row(h(byte), name), seeders, .Some(size), .None)
+    o.category = .Some(.Video)
+    o
+}
+
+fn bluray() -> Observation {
+    video(0x60, "Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP", .Some(120), 8 * GB)
+}
+
+fn dvdrip() -> Observation {
+    video(0x62, "Night of the Living Dead 1968 DVDRip XviD", .Some(3), 700_000_000)
+}
+
+fn for_title(wanted: core.Wanted, profile: core.Profile) -> core.SearchQuery {
+    core.SearchQuery { wanted: .Some(wanted.clone()), profile: profile.clone(), ..core.SearchQuery.new(wanted.queries()[0]) }
+}
+
+fn played(wanted: core.Wanted, profile: core.Profile, runs: Vec<Run>) -> Vec<str> { names(found(for_title(wanted, profile), runs)) }
+
+test "a cam ranks last even with the most seeders" {
+    let cam = video(0x61, "Night of the Living Dead 1968 HDCAM x264", .Some(300), 1_400_000_000)
+    let runs: Vec<Run> = [fresh(knaben(), [cam, dvdrip(), bluray()])]
+    assert played(night(.Leading, 1968), core.Profile {}, runs) == [
+            "Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP",
+            "Night of the Living Dead 1968 DVDRip XviD",
+            "Night of the Living Dead 1968 HDCAM x264",
+        ]
+}
+
+test "a release known to have no seeders is dropped outside a lawful catalog" {
+    let dead = video(0x63, "Night.of.the.Living.Dead.1968.720p.BluRay.x264", .Some(0), 4 * GB)
+    let lawful = video(0x64, "Night of the Living Dead (1968)", .Some(0), 500_000_000)
+    let runs: Vec<Run> = [fresh(archive(), [lawful]), fresh(knaben(), [dead, bluray()])]
+    let result = found(for_title(night(.Leading, 1968), core.Profile {}), runs)
+    assert names(result) == ["Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP", "Night of the Living Dead (1968)"]
+    assert result.total == 2
+}
+
+test "archive org without seeders counts as a strong swarm" {
+    let lawful = video(0x64, "Night of the Living Dead (1968)", .None, 1_200_000_000)
+    let dead = video(0x6c, "Night Of The Living Dead ( 1968)", .Some(0), 800_000_000)
+    let yts = video(0x65, "Night of the Living Dead (1968) 1080p BRRip x264 -YTS", .Some(232), 1_600_000_000)
+    let runs: Vec<Run> = [fresh(archive(), [dead, lawful]), fresh(knaben(), [dvdrip(), yts])]
+    assert played(night(.Leading, 1968), core.Profile {}, runs) == [
+            "Night of the Living Dead (1968)",
+            "Night of the Living Dead (1968) 1080p BRRip x264 -YTS",
+            "Night of the Living Dead 1968 DVDRip XviD",
+            "Night Of The Living Dead ( 1968)",
+        ]
+}
+
+test "hevc ranks after h264 for a player that may not play it" {
+    let hevc = video(0x66, "Night.of.the.Living.Dead.1968.1080p.BluRay.x265-RARBG", .Some(200), 3 * GB)
+    let runs: Vec<Run> = [fresh(knaben(), [hevc, bluray()])]
+    assert played(night(.Leading, 1968), for_playback(.H264), runs) == [
+            "Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP",
+            "Night.of.the.Living.Dead.1968.1080p.BluRay.x265-RARBG"
+        ]
+    assert played(night(.Leading, 1968), for_playback(.Hevc), runs) == [
+            "Night.of.the.Living.Dead.1968.1080p.BluRay.x265-RARBG",
+            "Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP"
+        ]
+}
+
+test "a remux ranks after an encode in its band" {
+    let remux = video(0x67, "Night.of.the.Living.Dead.1968.1080p.BluRay.REMUX.AVC.DTS-HD.MA-FGT", .Some(150), 30 * GB)
+    let runs: Vec<Run> = [fresh(knaben(), [remux, bluray()])]
+    let wanted = night(.Leading, 1968)
+    assert played(wanted, core.Profile {}, runs) == [
+            "Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP",
+            "Night.of.the.Living.Dead.1968.1080p.BluRay.REMUX.AVC.DTS-HD.MA-FGT",
+        ]
+    let raw = core.SearchQuery.new(wanted.queries()[0])
+    assert names(found(raw, runs)) == [
+            "Night.of.the.Living.Dead.1968.1080p.BluRay.REMUX.AVC.DTS-HD.MA-FGT",
+            "Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP",
+        ]
+}
+
+fn watching_on(width: u32, height: u32, scale: f64) -> core.Profile {
+    core.Profile { player: core.Player.Device(core.Viewer.measured(width, height, scale, .Hevc)), ..mac() }
+}
+
+/// An archive.org item of Night of the Living Dead with its video files, as its extension, size, width and height.
+fn archived(byte: u8, videos: Vec<(str, u64, u32, u32)>) -> Observation {
+    let total: u64 = 0
+    for v in videos { total += v.1 }
+    let o = video(byte, "Night of the Living Dead (1968)", .None, total)
+    for v in videos {
+        let codec: Option<VideoCodec> = match v.0 { "mp4" => .Some(.Modern(.H264)), "ogv" => .Some(.Old), _ => .None }
+        o.videos.push(VideoFile { name: "night.${v.0}", size: v.1, width: v.2, height: v.3, codec })
+    }
+    o
+}
+
+/// The first byte of each release's ID, best first, for a play of Night of the Living Dead.
+fn order_for(profile: core.Profile, runs: Vec<Run>) -> Vec<str> {
+    [r.id.text()[0..2].clone() for r in found(for_title(night(.Leading, 1968), profile), runs).releases]
+}
+
+fn in_browser(playback: core.Playback, decoders: Option<core.Decoders>) -> core.Profile {
+    core.Profile { player: .Browser { playback, measured: .None, decoders }, ..mac() }
+}
+
+test "a browser ranks archive org items by the picture of the file it would open" {
+    // The most downloaded item holds a 400x300 Ogg, which a browser cannot decode, and a 320x240 MP4.
+    let theater = archived(
+        0x70,
+        [("mov", 286_303_405, 320, 240), ("ogv", 469_976_138, 400, 300), ("mp4", 416_743_288, 320, 240)],
+    )
+    let dvd = archived(0x71, [("mp4", 550_635_511, 854, 480)])
+    let restored = archived(0x72, [("mp4", 1_902_907_166, 1024, 768)])
+    let narrow = archived(0x75, [("mp4", 598_000_000, 720, 480), ("ogv", 420_000_000, 450, 300)])
+    let runs: Vec<Run> = [fresh(archive(), [theater, narrow, dvd, restored])]
+    assert order_for(watching_on(800, 600, 1.0), runs) == ["71", "75", "70", "72"]
+    assert order_for(in_browser(.Hevc, .None), runs) == ["72", "71", "75", "70"]
+    assert order_for(core.Profile { player: core.Player.External, ..mac() }, runs)[0] == "72"
+}
+
+test "a browser plays what it decodes in hardware then in software then old codecs" {
+    let rows: Vec<Observation> = [
+        video(0x80, "Night.of.the.Living.Dead.1968.1080p.WEB.XviD", .Some(40), 3 * GB),
+        video(0x81, "Night.of.the.Living.Dead.1968.1080p.WEB.AV1", .Some(40), 3 * GB),
+        video(0x82, "Night.of.the.Living.Dead.1968.1080p.WEB.x265", .Some(40), 3 * GB),
+        video(0x83, "Night.of.the.Living.Dead.1968.1080p.WEB.x264", .Some(40), 3 * GB),
+    ]
+    let runs: Vec<Run> = [fresh(knaben(), rows)]
+    let reported = core.Decoders { h264: .Software, hevc: .Hardware, av1: .No }
+    assert order_for(in_browser(.HevcHdr, .Some(reported)), runs) == ["82", "83", "81", "80"]
+    // A browser that reported nothing still meets XviD last.
+    assert order_for(in_browser(.HevcHdr, .None), runs)[3] == "80"
+}
+
+test "a browser plays an mp4 before an ogg with the same picture" {
+    let ogg = archived(0x73, [("ogv", 500_000_000, 640, 480), ("mp4", 200_000_000, 320, 240)])
+    let mp4 = archived(0x74, [("mp4", 500_000_000, 640, 480)])
+    let runs: Vec<Run> = [fresh(archive(), [ogg, mp4])]
+    assert order_for(watching_on(800, 600, 1.0), runs) == ["74", "73"]
+}
+
+test "a phone plays 720p first a 4k tv 2160p and this mac its 1080p" {
+    let uhd = "Night of the Living Dead (1968) 2160p BRRip 5.1 10Bit x265 -YTS"
+    let hd = "Night of the Living Dead (1968) 1080p BRRip x264 -YTS"
+    let small = "Night Of The Living Dead 1968 720p BRRip x264-x0r"
+    let runs: Vec<Run> = [fresh(
+        knaben(),
+        [
+            video(0x93, uhd, .Some(50), 4_700_000_000),
+            video(0x94, hd, .Some(232), 1_600_000_000),
+            video(0x92, small, .Some(22), 1_700_000_000),
+        ],
+    )]
+    let wanted = night(.Leading, 1968)
+    assert played(wanted, watching_on(1170, 2532, 3.0), runs) == [small.clone(), hd.clone(), uhd.clone()]
+    assert played(wanted, watching_on(3840, 2160, 1.0), runs) == [uhd.clone(), hd.clone(), small.clone()]
+    assert played(wanted, mac(), runs) == [hd.clone(), small.clone(), uhd.clone()]
+}
+
+test "a phone plays a copy its screen shows before a remux with more seeders" {
+    let remux = "Night.of.the.Living.Dead.1968.1080p.BluRay.REMUX.AVC.DTS-HD.MA-FGT"
+    let small = "Night Of The Living Dead 1968 720p BRRip x264-x0r"
+    let runs: Vec<Run> =
+        [fresh(knaben(), [video(0x97, remux, .Some(150), 20 * GB), video(0x98, small, .Some(3), 1_700_000_000)])]
+    let wanted = night(.Leading, 1968)
+    assert played(wanted, watching_on(1170, 2532, 3.0), runs) == [small.clone(), remux.clone()]
+    assert played(wanted, watching_on(3840, 2160, 1.0), runs) == [remux.clone(), small.clone()]
+    assert played(wanted, mac(), runs) == [remux.clone(), small.clone()]
+}
+
+fn friday() -> core.Wanted {
+    core.Wanted {
+        name: "His Girl Friday",
+        year: .Some(1940),
+        episode: .None,
+        namesakes: .None,
+        runtime_s: .Some(92 * 60),
+        season_episodes: .None,
+        countries: core.Countries.none(),
+        absolute: .None,
+        aliases: [],
+        
+        languages: english(),
+    }
+}
+
+test "a small encode that streams comfortably is in band" {
+    let criterion = "His Girl Friday (1940) Criterion + Extras (1080p BluRay x265 HEVC 10bit AAC 1.0"
+    let runs: Vec<Run> = [fresh(
+        knaben(),
+        [
+            video(0x80, criterion, .Some(31), 5_600_000_000),
+            video(0x81, "His Girl Friday (1940) 1080p BRRip x264 -YTS", .Some(54), 1_500_000_000),
+        ],
+    )]
+    assert played(friday(), core.Profile {}, runs) == ["His Girl Friday (1940) 1080p BRRip x264 -YTS", criterion]
+    let runs: Vec<Run> = [fresh(
+        knaben(),
+        [
+            video(0x92, "Night Of The Living Dead 1968 720p BRRip x264-x0r", .Some(22), 1_700_000_000),
+            video(0x93, "Night of the Living Dead (1968) 2160p BRRip 5.1 10Bit x265 -YTS", .Some(50), 4_700_000_000),
+            video(0x94, "Night of the Living Dead (1968) 1080p BRRip x264 -YTS", .Some(232), 1_600_000_000),
+        ],
+    )]
+    assert played(night(.Leading, 1968), core.Profile {}, runs) == [
+            "Night of the Living Dead (1968) 1080p BRRip x264 -YTS",
+            "Night of the Living Dead (1968) 2160p BRRip 5.1 10Bit x265 -YTS",
+            "Night Of The Living Dead 1968 720p BRRip x264-x0r",
+        ]
+}
+
+test "a remux that fits the screen plays after a copy that streams" {
+    let remux = "Night of the Living Dead (1968) 4K UHD Blu-ray Remux"
+    let runs: Vec<Run> = [fresh(
+        archive(),
+        [video(0x95, remux, .None, 59 * GB), video(0x96, "Night of the Living Dead (1968)", .None, 1_200_000_000)],
+    )]
+    let on_4k = preferring(core.Preferences { screen: .Some(.Tv4k) })
+    assert played(night(.Leading, 1968), on_4k, runs) == ["Night of the Living Dead (1968)", remux]
+}
+
+fn sintel() -> core.Wanted {
+    core.Wanted {
+        name: "Sintel",
+        year: .Some(2010),
+        episode: .None,
+        namesakes: .None,
+        runtime_s: .Some(15 * 60),
+        season_episodes: .None,
+        countries: core.Countries.none(),
+        absolute: .None,
+        aliases: [],
+        
+        languages: english(),
+    }
+}
+
+test "the more seeded release wins a tie in play order" {
+    let runs: Vec<Run> = [
+        fresh(knaben(), [video(0x82, "Sintel", .Some(3), 500_000_000)]),
+        fresh(apibay(), [video(0x83, "Sintel.2010.HDRip.XviD.AC3-ViSiON", .Some(1), 300_000_000)]),
+    ]
+    assert played(sintel(), core.Profile {}, runs) == ["Sintel", "Sintel.2010.HDRip.XviD.AC3-ViSiON"]
+}
+
+test "a trailer is not the film" {
+    let runs: Vec<Run> = [fresh(
+        archive(),
+        [
+            video(0x84, "Night Of The Living Dead (1968) Trailer HD 1080p", .None, 300_000_000),
+            video(0x64, "Night of the Living Dead (1968)", .None, 1_200_000_000),
+        ],
+    )]
+    assert played(night(.Leading, 1968), core.Profile {}, runs) == ["Night of the Living Dead (1968)"]
+    let runs: Vec<Run> = [fresh(
+        archive(),
+        [
+            video(0x85, "His Girl Friday (1940) Trailer HD", .None, 800_000_000),
+            video(0x86, "His Girl Friday (1940)", .None, 2_300_000_000),
+        ],
+    )]
+    assert played(friday(), core.Profile {}, runs) == ["His Girl Friday (1940)"]
+    let boys = core.Wanted {
+        name: "Trailer Park Boys",
+        year: .Some(2001),
+        episode: .Some(core.Episode { season: 1, episode: 1 }),
+        namesakes: .None,
+        runtime_s: .Some(25 * 60),
+        season_episodes: .Some(6),
+        countries: core.Countries.none(),
+        absolute: .None,
+        aliases: [],
+        
+        languages: english(),
+    }
+    let runs: Vec<Run> = [fresh(knaben(), [video(0x87, "Trailer.Park.Boys.S01E01.720p.WEB.x264", .Some(40), 500_000_000)])]
+    assert played(boys, core.Profile {}, runs) == ["Trailer.Park.Boys.S01E01.720p.WEB.x264"]
+}
+
+test "a plainly named release plays before an alternate version" {
+    let flesh = "Night of the Living Dead (1968) - The Flesh Harvest 4k re-sound design (2024)"
+    let runs: Vec<Run> = [fresh(
+        archive(),
+        [
+            video(0x88, flesh, .None, 15 * GB),
+            video(0x89, "Night of the Living Dead (1968) [colorised, 4k, 60FPS]", .None, 6_900_000_000),
+            video(0x8a, "Night Of The Living Dead (1968) Synthwave Horror Cut", .None, 1_900_000_000),
+            video(0x8b, "Night Of The Living Dead 1968 Svengoolie", .None, 2_700_000_000),
+            video(0x8c, "Night Of The Living Dead (1968) Colorized", .None, 1_200_000_000),
+            video(0x64, "Night of the Living Dead (1968)", .None, 1_200_000_000),
+        ],
+    )]
+    let screen = preferring(core.Preferences { screen: .Some(.Tv) })
+    assert played(night(.Leading, 1968), screen, runs) == [
+            "Night of the Living Dead (1968)",
+            "Night of the Living Dead (1968) [colorised, 4k, 60FPS]",
+            "Night Of The Living Dead (1968) Colorized",
+            "Night Of The Living Dead 1968 Svengoolie",
+            "Night Of The Living Dead (1968) Synthwave Horror Cut",
+            flesh,
+        ]
+}
+
+test "a release in another language plays after the original" {
+    let english = core.Profile { detected: .Some(machine("en-US", .None, .Arm64)), ..core.Profile {} }
+    let dub = "Night Of The Living Dead ( 1968) Doblada Al Español FULL HD"
+    let runs: Vec<Run> = [
+        fresh(archive(), [video(0x8d, dub, .None, 3_600_000_000)]),
+        fresh(
+            knaben(),
+            [
+                video(0x8e, "Night of the Living Dead (1968) 1080p Ita Eng MIRCrew", .Some(6), 2_200_000_000),
+                video(0x8f, "Night of the Living Dead 1968 1080p BluRay x264-OFT", .Some(7), 4_300_000_000),
+            ],
+        ),
+    ]
+    assert played(night(.Leading, 1968), english.clone(), runs) == [
+            "Night of the Living Dead 1968 1080p BluRay x264-OFT",
+            "Night of the Living Dead (1968) 1080p Ita Eng MIRCrew",
+            dub,
+        ]
+    let runs: Vec<Run> = [fresh(
+        knaben(),
+        [
+            video(0x90, "Sintel.2010.720p.SWESUB.x264-SMS", .Some(25), 400_000_000),
+            video(0x91, "Sintel.2010.720p.WEB.H264-CLASSiCALHD", .Some(5), 400_000_000),
+        ],
+    )]
+    assert played(sintel(), english, runs) == ["Sintel.2010.720p.WEB.H264-CLASSiCALHD", "Sintel.2010.720p.SWESUB.x264-SMS"]
+}
+
+test "a release too small for the runtime is dropped as a fake" {
+    let fake = video(0x6a, "Night.of.the.Living.Dead.1968.1080p.WEB-DL.x264", .Some(900), 150_000_000)
+    let runs: Vec<Run> = [fresh(knaben(), [fake, bluray()])]
+    assert played(night(.Leading, 1968), core.Profile {}, runs) == ["Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP"]
+}
+
+test "an episode ranks before its season pack" {
+    let wanted = core.Wanted {
+        name: "Breaking Bad",
+        year: .Some(2008),
+        episode: .Some(core.Episode { season: 3, episode: 5 }),
+        namesakes: .None,
+        runtime_s: .Some(47 * 60),
+        season_episodes: .Some(13),
+        countries: core.Countries.none(),
+        absolute: .None,
+        aliases: [],
+        
+        languages: english(),
+    }
+    let runs: Vec<Run> = [fresh(
+        knaben(),
+        [
+            video(0x70, "Breaking.Bad.S03.1080p.BluRay.x264-ROVERS", .Some(300), 19_500_000_000),
+            video(0x71, "Breaking.Bad.S03E05.1080p.WEB-DL.DD5.1.H.264", .Some(25), 1_600_000_000),
+            video(0x72, "Breaking.Bad.S01-S05.1080p.BluRay.x265", .Some(900), 60 * GB),
+            video(0x73, "Breaking.Bad.The.Complete.Series.720p.BluRay", .Some(200), 40 * GB),
+            video(0x74, "Breaking.Bad.S03E06.1080p.WEB-DL.DD5.1.H.264", .Some(80), 1_600_000_000),
+        ],
+    )]
+    let result = found(for_title(wanted, core.Profile {}), runs)
+    let spans: Vec<(str, str)> = [(r.name.clone(), match r.span { .Some(s) => s.text(), .None => "" }) for r in result.releases]
+    assert spans == [
+            ("Breaking.Bad.S03E05.1080p.WEB-DL.DD5.1.H.264", "s3e5"),
+            ("Breaking.Bad.S03.1080p.BluRay.x264-ROVERS", "s3"),
+            ("Breaking.Bad.S01-S05.1080p.BluRay.x265", "s1-5"),
+            ("Breaking.Bad.The.Complete.Series.720p.BluRay", "complete"),
+        ]
+}
+
+test "a remake with another year is absent" {
+    let remake = video(0x68, "Night of the Living Dead (1990) 1080p BluRay", .Some(500), 9 * GB)
+    let dated = video(0x65, "Night Of The Living Dead 1968 720p BRRip x264-x0r", .Some(22), 1_700_000_000)
+    let yearless = video(0x6b, "night_of_the_living_dead", .None, 1_100_000_000)
+    let runs: Vec<Run> = [fresh(archive(), [yearless]), fresh(knaben(), [remake, dated])]
+    assert played(night(.Leading, 1968), core.Profile {}, runs) == ["Night Of The Living Dead 1968 720p BRRip x264-x0r", "night_of_the_living_dead"]
+    assert played(night(.None, 1968), core.Profile {}, runs) == ["night_of_the_living_dead", "Night Of The Living Dead 1968 720p BRRip x264-x0r"]
+    assert played(night(.Shadowed, 1990), core.Profile {}, runs) == ["Night of the Living Dead (1990) 1080p BluRay"]
+}
+
+test "a search without a wanted title ranks and writes as before" {
+    let remake = video(0x68, "Night of the Living Dead (1990) 1080p BluRay", .Some(500), 9 * GB)
+    let cam = video(0x61, "Night of the Living Dead 1968 HDCAM x264", .Some(300), 1_400_000_000)
+    let runs: Vec<Run> = [fresh(knaben(), [remake, cam, dvdrip(), bluray()])]
+    let result = found(core.SearchQuery.new("night of the living dead 1968"), runs)
+    assert names(result) == [
+            "Night of the Living Dead 1968 HDCAM x264",
+            "Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP",
+            "Night of the Living Dead 1968 DVDRip XviD",
+            "Night of the Living Dead (1990) 1080p BluRay",
+        ]
+    for r in result.releases { assert r.span.is_none() }
+}
+
+test "each source reports once over a titles queries" {
+    let yearless = video(0x69, "Night.of.the.Living.Dead.1080p.WEB-DL", .Some(400), 3 * GB)
+    let fair = video(0x65, "Night Of The Living Dead 1968 720p BRRip x264", .Some(12), 1_200_000_000)
+    let runs: Vec<Run> = [
+        fresh(knaben(), [bluray()]),
+        fresh(knaben(), [bluray(), yearless]),
+        failed(apibay(), .Timeout),
+        fresh(apibay(), [fair]),
+        failed(archive(), .Http(503)),
+        failed(archive(), .Timeout),
+    ]
+    let result = found(for_title(night(.Leading, 1968), core.Profile {}), runs)
+    assert result.sources == [
+            core.SourceReport {
+                source: "archive.org",
+                outcome: .Http { status: 503 },
+                elapsed_ms: 6000
+            },
+            core.SourceReport { source: "knaben", outcome: .Ok { results: 3 }, elapsed_ms: 40 },
+            core.SourceReport { source: "apibay", outcome: .Ok { results: 1 }, elapsed_ms: 6000 },
+        ]
+    let listed: Vec<(str, Vec<str>)> = [(r.name.clone(), r.sources.clone()) for r in result.releases]
+    let knaben: Vec<str> = ["knaben"]
+    let apibay: Vec<str> = ["apibay"]
+    assert listed == [
+            ("Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP", knaben.clone()),
+            ("Night.of.the.Living.Dead.1080p.WEB-DL", knaben.clone()),
+            ("Night Of The Living Dead 1968 720p BRRip x264", apibay.clone()),
+        ]
+}
+
+fn in_play_order(language: str, chosen: Option<str>, releases: Vec<(str, Option<u32>)>) -> Vec<str> {
+    let made_in: Vec<core.Language> = []
+    for code in core.text.split(language, "+") { if core.Language.of(code) is .Some(l) { made_in.push(l) } }
+    let film = core.Wanted { name: "Movie", year: .Some(2024), languages: made_in, ..night(.None, 2024) }
+    let own: Option<core.Language> = match chosen { .Some(code) => core.Language.of(code), .None => .None }
+    let profile = core.Profile { preferences: core.Preferences { language: own }, ..mac() }
+    let lawful: Vec<Observation> = []
+    let others: Vec<Observation> = []
+    for i in 0..releases.len() {
+        let o = video((i + 1).to_u8(), releases[i].0, releases[i].1, 2 * GB)
+        if o.peers.is_none() { lawful.push(o) } else { others.push(o) }
+    }
+    played(film, profile, [fresh(archive(), lawful), fresh(knaben(), others)])
+}
+
+test "a film plays in the language it was made in before a dub" {
+    let (tamil, malayalam) =
+        ("[ MS] Movie ( 2024) Tamil HDRip 1080p HEVC", "[ MS] Movie ( 2024) Malayalam HDRip 1080p HEVC")
+    let both: Vec<(str, Option<u32>)> = [(tamil.clone(), .None), (malayalam.clone(), .None)]
+    assert in_play_order("ml", .None, both) == [malayalam.clone(), tamil.clone()]
+    assert in_play_order("ta", .None, both) == [tamil.clone(), malayalam.clone()]
+    let hindi: (str, Option<u32>) = ("Movie. 1080p Hin", .Some(500))
+    assert in_play_order("te", .None, [hindi.clone(), ("Movie (2024) 1080p WEB", .Some(2))])[1] == hindi.0
+    let voiced: (str, Option<u32>) = ("Movie 2024 English Voiceover 1080p", .None)
+    assert in_play_order("ko", .None, [voiced.clone(), ("Movie 2024 1080p", .Some(3))])[1] == voiced.0
+}
+
+test "a release that does not say its language comes after one that does and has seeders enough" {
+    let (unsaid, malayalam) = ("Movie ( 2024) 1080p", "Movie (2024) 720p Malayalam")
+    assert in_play_order("ml", .None, [(unsaid.clone(), .None), (malayalam.clone(), .Some(19))]) == [malayalam.clone(), unsaid.clone()]
+    assert in_play_order("ml", .None, [(unsaid.clone(), .None), (malayalam.clone(), .Some(2))]) == [unsaid.clone(), malayalam.clone()]
+}
+
+test "a file in one language comes before an equal one in several" {
+    let (many, one) = ("Movie (2024) 1080p Multi Auds[ Tel + Tam + Mal + Hin + Kan]", "Movie (2024) 1080p Malayalam")
+    let dual = "Movie (2024) 1080p Dual Audio [Hindi ORG DD 5.1"
+    assert in_play_order("ml", .None, [(many.clone(), .None), (dual.clone(), .None), (one.clone(), .None)]) == [one.clone(), many.clone(), dual.clone()]
+    assert in_play_order("ml", .None, [(many.clone(), .Some(90)), (one.clone(), .Some(9))]) == [one.clone(), many.clone()]
+}
+
+test "a language the person chose comes before the original and then any other" {
+    let (hindi, malayalam, unsaid, tamil) =
+        ("Movie (2024) Hindi 1080p", "Movie (2024) Malayalam 1080p", "Movie (2024) 1080p", "Movie (2024) Tamil 1080p")
+    let all: Vec<(str, Option<u32>)> = [(tamil.clone(), .None), (unsaid.clone(), .None), (malayalam.clone(), .None), (hindi.clone(), .Some(3))]
+    assert in_play_order("ml", .Some("hi"), all) == [hindi.clone(), malayalam.clone(), unsaid.clone(), tamil.clone()]
+    assert in_play_order("ml", .None, all) == [malayalam.clone(), unsaid.clone(), tamil.clone(), hindi.clone()]
+}
+
+test "a chosen language comes first among those a film was made in" {
+    let (malayalam, tamil, unsaid) = ("Movie (2024) Malayalam 1080p", "Movie (2024) Tamil 1080p", "Movie (2024) 1080p")
+    let all: Vec<(str, Option<u32>)> = [(tamil.clone(), .Some(90)), (unsaid.clone(), .Some(90)), (malayalam.clone(), .Some(9))]
+    assert in_play_order("ml+ta", .Some("ml"), all) == [malayalam.clone(), unsaid.clone(), tamil.clone()]
+    assert in_play_order("ml+ta", .None, all)[0] == tamil
+    let both = "Movie (2024) 1080p English Spanish"
+    assert in_play_order("en+es", .Some("es"), [(unsaid.clone(), .Some(90)), (both.clone(), .Some(90))]) == [both.clone(), unsaid.clone()]
+}
+
+test "nothing is marked down for its language when nobody knows the original" {
+    let (tamil, unsaid) = ("Movie (2024) Tamil 1080p", "Movie (2024) 1080p")
+    assert in_play_order("", .None, [(unsaid.clone(), .Some(10)), (tamil.clone(), .Some(90))]) == [tamil.clone(), unsaid.clone()]
+}
+
+test "an english film ties whether or not its name says english" {
+    let (plain, marked, dual) =
+        ("Movie 2024 1080p WEB", "Movie 2024 1080p WEB English", "Movie 2024 1080p WEB Ita Eng")
+    assert in_play_order("en", .None, [(marked.clone(), .Some(10)), (plain.clone(), .Some(90))])[0] == plain
+    assert in_play_order("en", .None, [(marked.clone(), .Some(90)), (plain.clone(), .Some(10))])[0] == marked
+    assert in_play_order("en", .None, [(plain.clone(), .Some(15)), (dual.clone(), .Some(90))])[0] == dual
+}

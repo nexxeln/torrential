@@ -32,3 +32,10 @@ pub fn parse_i64(s: str) -> Option<i64> {
         .None => .None,
     }
 }
+
+/// `s` without the whitespace after it, in any script.
+pub fn trim_end(s: str) -> str {
+    let to: u64 = 0
+    for (at, c) in s.char_indices() { if !std.text.is_whitespace(c) { to = at + std.text.from_scalar(c).len() } }
+    s[0..to].clone()
+}
