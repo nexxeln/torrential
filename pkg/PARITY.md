@@ -1,6 +1,6 @@
 # Parity with 0.8.1
 
-Each Rust module, and where it stands. **Done** means ported with its tests, and compared with the Rust version where its answers can be printed. A module's own differences are in `README.md`.
+Each Rust module, and where it stands. **Done** means ported with its tests, and compared with the Rust version where its answers can be printed. A module's own differences are in `README.md`. What only Windows or macOS has is checked there by the program in `checks`, not by `blood test`.
 
 ## core
 
@@ -25,7 +25,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `release.rs` | 405 | Done |
 | `target.rs` | 163 | Done |
 | `text.rs` | 93 | Done |
-| `time.rs` | 8 | To do: the core has no clock, so this goes to the engine |
+| `time.rs` | 8 | Done, as `log.now` in `daemon`: the core has no clock |
 | `title.rs` | 1578 | Done |
 | `ts.rs` | 115 | Not needed: the web app uses the core itself |
 | `units.rs` | 266 | Done |
@@ -97,17 +97,17 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/files.rs` | 171 | Done |
 | `daemon/http.rs` | 1360 | Done |
 | `daemon/indexers.rs` | 283 | Done |
-| `daemon/libtorrent.rs` | 866 | In part: in `torrents`, which the usual check passes over (see its `package.blood.in`). Missing until btorrent has them: the DHT, and torrents bound to a network interface |
+| `daemon/libtorrent.rs` | 866 | Done, in `torrents` |
 | `daemon/magnet.rs` | 113 | Done |
 | `daemon/media/ffmpeg.rs` | 308 | Done |
 | `daemon/media/mod.rs` | 211 | Done |
 | `daemon/media/thumbnail.rs` | 85 | Done |
 | `daemon/media/tracks.rs` | 533 | Done |
 | `daemon/metainfo.rs` | 85 | Done |
-| `daemon/mod.rs` | 485 | In part: with the made-up engine, not the real one |
+| `daemon/mod.rs` | 485 | Done, in `run.blood` |
 | `daemon/names.rs` | 271 | Done |
 | `daemon/owner.rs` | 2115 | Done |
-| `daemon/owner/deleter.rs` | 1139 | Done |
+| `daemon/owner/deleter.rs` | 1139 | Done. Left: two tests of macOS that mount a disk image with hdiutil |
 | `daemon/owner/holds.rs` | 124 | Done |
 | `daemon/owner/plays.rs` | 586 | Done. The tests' `older_play_leaving` waits for more than 2 GiB, where 0.8.1's waits for at least 2 GiB: at exactly 2 GiB the older play fits beside the newer one, and rightly stays |
 | `daemon/owner/reach.rs` | 213 | Done |
@@ -137,18 +137,18 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `daemon/web/wire.rs` | 102 | Not needed: it writes TypeScript types, and the web app is not TypeScript |
 | `disk.rs` | 330 | Done |
 | `env.rs` | 260 | Done |
-| `env/hooks.rs` | 53 | To do |
+| `env/hooks.rs` | 53 | Done |
 | `exit.rs` | 78 | Done |
 | `ffmpeg/fetch.rs` | 1013 | Done |
 | `ffmpeg/mod.rs` | 245 | Done; the Windows parts ran in Wine only |
 | `folder.rs` | 37 | Done |
-| `folder/unix.rs` | 186 | To do |
-| `folder/windows.rs` | 218 | Done; ran in Wine only |
+| `folder/unix.rs` | 186 | Done, in `host` |
+| `folder/windows.rs` | 218 | Done, in `host`; ran in Wine only |
 | `fsutil.rs` | 159 | Done |
-| `lib.rs` | 23 | To do |
+| `lib.rs` | 23 | Not needed: it lists the modules |
 | `log.rs` | 18 | Done |
 | `machine.rs` | 205 | Done |
-| `paths.rs` | 296 | To do |
+| `paths.rs` | 296 | Done |
 | `playback/media.rs` | 228 | Done |
 | `playback/mod.rs` | 6 | Done |
 | `playback/stream.rs` | 382 | Done |
@@ -156,7 +156,7 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 | `player.rs` | 480 | Done; the Windows parts ran in Wine only |
 | `process.rs` | 110 | Done; the Windows parts ran in Wine only |
 | `qr.rs` | 10 | Done |
-| `selection.rs` | 29 | To do |
+| `selection.rs` | 29 | Done |
 | `service.rs` | 581 | Done; the Windows parts ran in Wine only |
 | `update/mod.rs` | 277 | Done |
 | `update/release.rs` | 645 | Done |
@@ -223,15 +223,15 @@ Each Rust module, and where it stands. **Done** means ported with its tests, and
 
 | Module | Lines | State |
 |---|---:|---|
-| `alert.rs` | 115 | In the engine library, nexxeln/btorrent |
-| `bridge.rs` | 486 | In the engine library, nexxeln/btorrent |
-| `config.rs` | 184 | In the engine library, nexxeln/btorrent |
-| `create.rs` | 50 | In the engine library, nexxeln/btorrent |
-| `error.rs` | 82 | In the engine library, nexxeln/btorrent |
-| `lib.rs` | 41 | In the engine library, nexxeln/btorrent |
-| `port.rs` | 79 | In the engine library, nexxeln/btorrent |
-| `session.rs` | 280 | In the engine library, nexxeln/btorrent |
-| `torrent.rs` | 343 | In the engine library, nexxeln/btorrent |
+| `alert.rs` | 115 | Done by the engine library, nexxeln/btorrent |
+| `bridge.rs` | 486 | Not needed: it is the bridge to libtorrent's C++ |
+| `config.rs` | 184 | Done by the engine library, nexxeln/btorrent, with torrential's settings in `torrents/engine.blood` |
+| `create.rs` | 50 | Done by the engine library, nexxeln/btorrent |
+| `error.rs` | 82 | Done, in `torrents/torrents.blood` |
+| `lib.rs` | 41 | Done: how a system names files is in `daemon/disk.blood` |
+| `port.rs` | 79 | Done by the engine library, nexxeln/btorrent. Left: a test of Windows that needs a UDP port Windows keeps for itself |
+| `session.rs` | 280 | Done by the engine library, nexxeln/btorrent. It has no upload policy that serves peers, which torrential never uses |
+| `torrent.rs` | 343 | Done by the engine library, nexxeln/btorrent |
 
 ## web
 

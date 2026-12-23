@@ -10,6 +10,7 @@ A test goes with the one of the same words. `ported-tests.txt` has the others, o
     <file>::<name> - <why it has none>
 
 A reason that begins with NOT PORTED is work left, which the summary counts apart.
+The last line counts the tests that an ordinary `blood test` passes over: README.md says how to run them.
 It compares names only. Whether two tests hold the program to the same thing is for a person to read.
 """
 import collections, pathlib, re, sys
@@ -88,6 +89,9 @@ def main():
         print("\n".join(listed))
     print("\n".join(wrong), end="\n" if wrong else "")
     print(f"{len(tests)} tests in 0.8.1: {count['ported']} ported, {count['not needed']} not needed, {count['not ported']} not ported, {len(wrong)} wrong; {len(blood)} tests in Blood")
+    program = len(list(found(r"^        if !(?P<name>asked_for)\(\) ", "pkg/cli/tests", "*.blood")))
+    home = len(list(found(r'^@skip\("(?P<name>needs a home network of its own)', "pkg", "**/*_tests.blood")))
+    print(f"An ordinary run passes over {program} that need TORRENTIAL_PROGRAM and {home} that need a home network")
     sys.exit(1 if wrong else 0)
 
 

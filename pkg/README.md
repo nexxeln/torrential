@@ -47,9 +47,33 @@ The archives have the names and contents of 0.8.1's, so `install.sh`, `install.p
 | `search` | Search sources, the title catalogue, subtitles, ranking. |
 | `samples` | Programs that ask the live services: what each source answers, what a title's search keeps, and recording fixtures. `replay` and `bench` time a search without the network. |
 | `torrents` | The engine's orders done by btorrent. |
+| `host` | The few system calls Blood's standard library lacks, and folders held open: Linux, macOS and Windows. |
+| `daemon` | The engine process: downloads and their state, the HTTP server, casting, playing films and shows, ffmpeg, updates, the login service. |
+| `cli` | The command line, and the program itself in `cli.main`. |
+| `assets` | The built web app, which the program carries. |
 | `tui` | The terminal UI. |
 | `checks` | A program that checks the Windows and macOS parts on their own system. |
 | `web`, `wasm` | The web app, and its WebAssembly build. |
+
+## Tests
+
+```sh
+blood test pkg/daemon                 # one package; -k TEXT picks tests by name
+pkg/daemon/home-tests.sh              # the tests that need a home network with a TV in it
+pkg/ported-tests.py                   # every test of 0.8.1 has its counterpart, or a reason it has none
+```
+
+The tests in `pkg/cli/tests` run a built program, the one `TORRENTIAL_PROGRAM` names. Without it they pass and check nothing. They take 0.8.1 as well as this port, which is how to see that a test asks for what 0.8.1 does. Two of them need a home network, so give them one:
+
+```sh
+blood build cli.main -o /tmp/torrential
+unshare -rn sh -c 'ip link set lo up && ip addr add 192.168.1.23/24 dev lo scope global &&
+  BLOOD_NO_VERDICT_CACHE=1 TORRENTIAL_PROGRAM=/tmp/torrential blood test pkg/cli/tests'
+```
+
+Give them a copy of the program, since the tests of updates replace it. `BLOOD_NO_VERDICT_CACHE=1` runs a test again that passed before with another program.
+
+The tests read recordings and expected answers under `crates/`, so those folders have to stay as long as the tests read them there.
 
 ## Conventions
 
@@ -97,3 +121,8 @@ Compare with the Rust version whenever the code has an answer that can be printe
 - The web app refuses an answer of the engine that lacks a field or holds an unknown word. The original checked nothing. The engine writes neither.
 - In Chromium 94, which TVs of 2023 have, the web app stays blank: the browser refuses WebAssembly under the page's policy. The original opened there without its styles, as that browser has no cascade layers. In Chromium 108, which TVs of 2024 have, both work.
 - On Windows, a player that is a console program gets a console window of its own, a file in use can read as "Access is denied.", and an error's code is the most common one of its kind.
+- The engine keeps fewer connections open at once: 97 event streams to the web app at last count, where 0.8.1 kept 700. Up to 64 of those places can be held by devices that are not paired.
+- The web app's page allows WebAssembly: its Content-Security-Policy has `'wasm-unsafe-eval'`, which the original had no need of.
+- Before it migrates a database, the engine copies the file, where 0.8.1 had SQLite write a new one. At each start it runs SQLite's `integrity_check`, where 0.8.1 ran the shorter `quick_check`.
+- Right after a play starts, `status` and the web app may say `checking` or `downloading` where 0.8.1 said `queued` for a moment.
+- When the note about a file going to the Trash cannot be written because of an invalid argument, the reason given is that the disk cannot move the file in one step. 0.8.1 gave the system's words.
