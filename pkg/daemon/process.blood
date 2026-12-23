@@ -3,6 +3,7 @@
 namespace daemon.process
 
 const SIGTERM: i32 = 15
+const LOOK_EVERY: u64 = 1_000_000_000
 
 /// Whether the process `pid` is running, and one this user may signal. The system reads 0 as this
 /// process's own group, which always runs.
@@ -32,13 +33,31 @@ pub struct Ran { pub exit: std.sys.Exit, pub out: Vec<u8>, pub err: Vec<u8> }
 pub fn Ran.succeeded(r: Ran) -> bool { r.exit == std.sys.Exit.Code { code: 0 } }
 
 /// Runs `program` with nothing to read until it ends, and answers all it wrote. One that has not ended `within`
-/// nanoseconds, when there is a limit, is killed and fails as timed out.
+/// nanoseconds, when there is a limit, is killed and fails as timed out. It is killed as well once the task is cancelled.
 pub fn run(program: str, args: Vec<str>, within: Option<u64>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.timeout_ns = within ?? 0
-    let done = std.sys.run_bytes(cmd, 0)?
-    Ran { exit: done.status, out: done.stdout.clone(), err: done.stderr.clone() }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options)?
+    let ended: Result<Ran, std.sys.IoError> = try { outcome(mut child, program)? }
+    match ended {
+        .Ok(ran) => { let _ = child.close_exit()?; ran },
+        .Err(e) => { child.abort(); fail e }
+    }
+}
+
+/// Waits for `child` to end, and answers all it wrote.
+fn outcome(mut child: std.sys.IoChild, program: str) -> Ran fails { std.sys.IoError } {
+    let exit = loop {
+        if child.wait_within(LOOK_EVERY)? is .Some(exit) { break exit }
+        if std.tasks.scope_cancelled() { fail std.sys.io_of(std.os.EINTR, program) }
+    }
+    let (out, err) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    // A process it started may hold its pipes open, so what is there now is all.
+    loop { let more: Option<u64> = try child.read_stdout_within(mut out, 0); if (more ?? 0) == 0 { break } }
+    loop { let more: Option<u64> = try child.read_stderr_within(mut err, 0); if (more ?? 0) == 0 { break } }
+    Ran { exit, out: out.view_of().to_vec(), err: err.view_of().to_vec() }
 }
 
 /// How a program ended, as Rust writes it: `exit status: 1`, or `signal: 9 (SIGKILL)`.
