@@ -201,6 +201,18 @@ pub fn parse_u32(s: str) -> Option<u32> {
     match parse_u64(s) { .Some(n) => if n <= 0xFFFF_FFFF { .Some(n.to_u32()) } else { .None }, .None => .None }
 }
 
+/// `s` without the whitespace around it, in any script. `std.text.trim` takes only ASCII's.
+pub fn trim(s: str) -> str {
+    let from: Option<u64> = .None
+    let to: u64 = 0
+    for (at, c) in s.char_indices() {
+        if std.text.is_whitespace(c) { continue }
+        if from.is_none() { from = .Some(at) }
+        to = at + std.text.scalar_len(std.text.byte(s, at))
+    }
+    match from { .Some(at) => s[at..to].clone(), .None => "" }
+}
+
 /// The parts of `s` between its runs of whitespace.
 pub fn split_space(s: str) -> Vec<str> {
     let out: Vec<str> = []

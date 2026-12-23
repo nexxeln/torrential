@@ -130,3 +130,8 @@ test "a cut reads from recorded names" {
     ]
     for c in cases { assert Cut.of(c.0) == c.1 }
 }
+
+test "whitespace of any script is trimmed" {
+    let cases = [("  a b\n", "a b"), ("\u{a0}\u{3000}Ünï \u{2003}", "Ünï"), ("\u{200b}x\u{b}", "\u{200b}x"), (" \t", ""), ("", "")]
+    for c in cases { assert core.text.trim(c.0) == c.1 }
+}
