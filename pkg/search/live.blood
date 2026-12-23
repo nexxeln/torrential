@@ -109,7 +109,7 @@ fn asked(client: fetch.Client, ask: Ask, at: u64, events: std.sync.Channel<Event
                     then = step(ask.reach, reply.next(), hops)
                     if then is .Final { let _ = events.send(.Head { at, status: reply.status }) }
                     packing = Packing.of(reply)
-                    too_large = packing == Packing.Plain && length_of(reply) > ask.cap
+                    too_large = !ask.landing && reply.is_success() && packing == Packing.Plain && length_of(reply) > ask.cap
                     reply.is_success() && !ask.landing && !too_large
                 }
             }?
