@@ -1,0 +1,198 @@
+namespace tui
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    /// A folder, and the node its contents end before.
+    Folder(u64),
+    /// A file, by its place in the torrent.
+    File(u64),
+}
+
+@derive(Eq, Show)
+pub struct Node { pub depth: u16, pub name: str, pub kind: NodeKind }
+
+@derive(Copy, Eq, Show)
+pub enum Check { All, Some, None }
+
+/// A torrent's files as folders, which of them are picked, and where the cursor is.
+@derive(Eq, Show)
+pub struct Tree {
+    pub files: Vec<core.TorrentFile>
+    pub nodes: Vec<Node>
+    pub picked: Vec<bool>
+    /// The folders that are closed, by node.
+    pub folded: Vec<bool>
+    pub cursor: u64 = 0
+    pub scroll: u64 = 0
+}
+
+/// A folder while the tree is built. A child is a folder by its place in the list of them, or a file.
+struct Dir { name: str, children: Vec<NodeKind> = [] }
+
+fn insert(mut dirs: Vec<Dir>, path: str, index: u64) {
+    let parts = std.text.split(path, "/")
+    let at: u64 = 0
+    for i in 0..parts.len() - 1 {
+        let next: Option<u64> = .None
+        for child in dirs[at].children {
+            if child is .Folder(d) && dirs[d].name == parts[i] {
+                next = .Some(d)
+                break
+            }
+        }
+        at = match next {
+            .Some(d) => d,
+            .None => {
+                let d = dirs.len()
+                dirs.push(Dir { name: parts[i].clone() })
+                dirs[at].children.push(.Folder(d))
+                d
+            }
+        }
+    }
+    dirs[at].children.push(.File(index))
+}
+
+fn flatten(dirs: Vec<Dir>, dir: u64, depth: u16, files: Vec<core.TorrentFile>, mut nodes: Vec<Node>) {
+    let at = nodes.len()
+    nodes.push(Node { depth, name: dirs[dir].name.clone(), kind: .Folder(0) })
+    for child in dirs[dir].children {
+        match child {
+            .Folder(d) => flatten(dirs, d, depth + 1, files, mut nodes),
+            .File(i) => nodes.push(Node { depth: depth + 1, name: leaf(files[i].path), kind: .File(i) }),
+        }
+    }
+    nodes[at].kind = .Folder(nodes.len())
+}
+
+/// What a path ends in.
+pub fn leaf(path: str) -> str { match core.text.rsplit_once(path, "/") { .Some(p) => p.1.clone(), .None => path.clone() } }
+
+/// `at` moved by `delta`, no lower than 0.
+pub fn moved(at: u64, delta: i64) -> u64 {
+    if delta >= 0 { at.saturating_add(delta.to_u64()) } else { at.saturating_sub((-delta).to_u64()) }
+}
+
+/// Folders gather their files in the order they are first seen. Files that can run start unpicked. A torrent of
+/// one file has no folder around it.
+pub fn Tree.new(name: str, move files: Vec<core.TorrentFile>) -> Tree {
+    let nodes: Vec<Node> = []
+    if files.len() == 1 && !files[0].path.contains("/") {
+        nodes.push(Node { depth: 0, name: files[0].path.clone(), kind: .File(0) })
+    } else {
+        let dirs: Vec<Dir> = [Dir { name: name.clone() }]
+        for i in 0..files.len() { insert(mut dirs, files[i].path, i) }
+        flatten(dirs, 0, 0, files, mut nodes)
+    }
+    let picked = [f.risk.is_none() for f in files]
+    let folded: Vec<bool> = std.Vec.filled(nodes.len(), false)
+    Tree { files, nodes, picked, folded }
+}
+
+/// The files at and below `node`.
+fn Tree.files_under(t: Tree, node: u64) -> Vec<u64> {
+    match t.nodes[node].kind {
+        .File(i) => [i],
+        .Folder(end) => {
+            let out: Vec<u64> = []
+            for n in node + 1..end { if t.nodes[n].kind is .File(i) { out.push(i) } }
+            out
+        }
+    }
+}
+
+/// The nodes no closed folder hides.
+pub fn Tree.visible(t: Tree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = 0
+    while n < t.nodes.len() {
+        out.push(n)
+        n = match t.nodes[n].kind { .Folder(end) if t.folded[n] => end, _ => n + 1 }
+    }
+    out
+}
+
+pub fn Tree.check(t: Tree, node: u64) -> Check {
+    let under = t.files_under(node)
+    let picked: u64 = 0
+    for i in under { if t.picked[i] { picked += 1 } }
+    if picked == 0 { .None } else if picked == under.len() { .All } else { .Some }
+}
+
+pub fn Tree.is_risky(t: Tree, file: u64) -> bool { t.files[file].risk == Option.Some(core.FileRisk.Executable) }
+
+/// Picks or unpicks what the cursor is on. A folder leaves files that can run as they are.
+pub fn Tree.toggle(mut t: Tree) {
+    match t.nodes[t.cursor].kind {
+        .File(i) => t.picked[i] = !t.picked[i],
+        .Folder(_) => {
+            let under = t.files_under(t.cursor)
+            let all = true
+            for i in under { if !t.is_risky(i) && !t.picked[i] { all = false } }
+            for i in under { if !t.is_risky(i) { t.picked[i] = !all } }
+        }
+    }
+}
+
+pub fn Tree.toggle_all(mut t: Tree) {
+    let any = t.picked.contains(true)
+    for i in 0..t.files.len() { t.picked[i] = !any && !t.is_risky(i) }
+}
+
+pub fn Tree.move_by(mut t: Tree, delta: i64) {
+    let visible = t.visible()
+    let at = visible.index_of(t.cursor) ?? 0
+    t.cursor = visible[std.num.min(moved(at, delta), visible.len() - 1)]
+}
+
+/// Closes the folder the cursor is on, or goes up to the folder around it.
+pub fn Tree.fold(mut t: Tree) {
+    if t.nodes[t.cursor].kind is .Folder(_) && !t.folded[t.cursor] {
+        t.folded[t.cursor] = true
+        return
+    }
+    let depth = t.nodes[t.cursor].depth
+    let n = t.cursor
+    while n > 0 {
+        n -= 1
+        if t.nodes[n].depth < depth {
+            t.cursor = n
+            return
+        }
+    }
+}
+
+pub fn Tree.unfold(mut t: Tree) { t.folded[t.cursor] = false }
+
+pub fn Tree.picked_count(t: Tree) -> u64 {
+    let n: u64 = 0
+    for p in t.picked { if p { n += 1 } }
+    n
+}
+
+pub fn Tree.picked_size(t: Tree) -> u64 {
+    let sum: u64 = 0
+    for i in 0..t.files.len() { if t.picked[i] { sum = sum.wrapping_add(t.files[i].size) } }
+    sum
+}
+
+pub fn Tree.risky_left_out(t: Tree) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.files.len() { if t.is_risky(i) && !t.picked[i] { n += 1 } }
+    n
+}
+
+/// The paths of the picked files.
+pub fn Tree.selection(t: Tree) -> Vec<str> { [t.files[i].path.clone() for i in 0..t.files.len() if t.picked[i]] }
+
+/// Scrolls so that the cursor is among the `rows` that show.
+pub fn Tree.settle(mut t: Tree, rows: u64) {
+    let visible = t.visible()
+    let at = visible.index_of(t.cursor) ?? 0
+    if at < t.scroll {
+        t.scroll = at
+    } else if rows > 0 && at >= t.scroll + rows {
+        t.scroll = at + 1 - rows
+    }
+    t.scroll = std.num.min(t.scroll, visible.len().saturating_sub(std.num.max(rows, 1)))
+}

@@ -1,0 +1,222 @@
+/// Text cut to fit the cells it has.
+namespace tui.format
+
+pub fn width(s: str) -> u64 { tui.draw.width(s) }
+
+pub fn char_width(c: u32) -> u64 { tui.draw.char_width(c) }
+
+pub fn ellipsize(s: str, max: u64) -> str {
+    if width(s) <= max { return s.clone() }
+    if max == 0 { return "" }
+    let out = ""
+    let used: u64 = 0
+    for c in s.chars() {
+        let w = char_width(c)
+        if used + w > max - 1 { break }
+        std.text.push_scalar(mut out, c)
+        used += w
+    }
+    "${std.text.trim_end(out)}…"
+}
+
+/// Cuts the middle out, for paths and file names, whose ends say the most.
+pub fn middle(s: str, max: u64) -> str {
+    if width(s) <= max || max < 5 { return ellipsize(s, max) }
+    let head = max / 2
+    let tail = (max - 1) / 2
+    let start: u64 = 0
+    let used: u64 = 0
+    while start < s.len() {
+        let w = char_width(std.text.scalar_at(s, start))
+        if used + w > head { break }
+        used += w
+        start += std.text.scalar_len(std.text.byte(s, start))
+    }
+    let end = s.len()
+    used = 0
+    while end > 0 {
+        let from = std.text.char_start_before(s, end)
+        let w = char_width(std.text.scalar_at(s, from))
+        if used + w > tail { break }
+        used += w
+        end = from
+    }
+    "${s[0..start]}…${s[end..s.len()]}"
+}
+
+/// How far a cut moves to fall between words.
+const NEAR: u64 = 4
+
+fn in_word(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) && !is_later(c) }
+
+/// The letters and digits Unicode 18 added, which 0.8.1 does not know.
+fn is_later(c: u32) -> bool {
+    if c < 0x558 { return false }
+    if c < 0x10000 {
+        return c == 0x558 || c == 0x58b || c == 0x58c || c == 0x5c8 || c == 0x5c9 || c == 0x208f || c >= 0x209d && c <= 0x209f || c == 0xa7dd
+            || c == 0xa7e2 || c == 0xab6c || c == 0xab6d
+    }
+    if c < 0x12000 {
+        return c >= 0x107bb && c <= 0x107bf || c >= 0x10ecb && c <= 0x10ecd || c >= 0x10ed9 && c <= 0x10ef8 || c == 0x11b0a || c == 0x11df0
+            || c == 0x11df1
+    }
+    c == 0x1246f || c >= 0x12475 && c <= 0x1247f || c >= 0x12550 && c <= 0x12686 || c >= 0x18cd6 && c <= 0x18cda || c == 0x18d1f || c == 0x18d20
+        || c >= 0x18e00 && c <= 0x191d2 || c >= 0x1b123 && c <= 0x1b128 || c == 0x1b168 || c == 0x1d6a6 || c >= 0x1df1f && c <= 0x1df24
+        || c >= 0x1df2b && c <= 0x1df96 || c >= 0x1dfcd && c <= 0x1dfff || c == 0x2b81e || c >= 0x3d000 && c <= 0x3fc3f
+}
+
+fn separator(c: std.text.Char) -> bool { std.text.is_whitespace(c) || c == '.' || c == '_' || c == '-' || c == ',' }
+
+fn cells(chars: [std.text.Char]) -> u64 {
+    let n: u64 = 0
+    for c in chars { n += char_width(c) }
+    n
+}
+
+fn inside(chars: [std.text.Char], at: u64) -> bool { at > 0 && at < chars.len() && in_word(chars[at - 1]) && in_word(chars[at]) }
+
+/// Cuts a release's name between words and keeps its end, where the resolution, the codec, and the file type are.
+pub fn name(s: str, max: u64) -> str {
+    let chars = [c for c in s.chars()]
+    if width(s) <= max || max < 8 || cells(chars) <= max { return ellipsize(s, max) }
+    let room = max - 1
+    let start = chars.len()
+    let used: u64 = 0
+    while start > 0 && used + char_width(chars[start - 1]) <= room * 2 / 3 {
+        start -= 1
+        used += char_width(chars[start])
+    }
+    if inside(chars, start) {
+        for i in start..std.num.min(start + NEAR, chars.len() - 1) + 1 {
+            if !in_word(chars[i]) {
+                start = i
+                break
+            }
+        }
+    }
+    while start < chars.len() && separator(chars[start]) { start += 1 }
+    let left = room - cells(chars[start..chars.len()])
+    let end: u64 = 0
+    used = 0
+    while end < start && used + char_width(chars[end]) <= left {
+        used += char_width(chars[end])
+        end += 1
+    }
+    if inside(chars, end) {
+        let i = end
+        while i > end.saturating_sub(NEAR) {
+            i -= 1
+            if !in_word(chars[i]) {
+                end = i
+                break
+            }
+        }
+    }
+    while end > 0 && separator(chars[end - 1]) { end -= 1 }
+    let out = ""
+    for c in chars[0..end] { std.text.push_scalar(mut out, c) }
+    std.text.push(mut out, "…")
+    for c in chars[start..chars.len()] { std.text.push_scalar(mut out, c) }
+    out
+}
+
+pub fn size(bytes: u64) -> str { core.units.size(bytes) }
+
+pub fn rate(bytes_per_second: u64) -> str { core.units.rate(bytes_per_second) }
+
+/// The seconds from `at` to `now`, or none for a time that has not come.
+pub fn since(at: i64, now: i64) -> u64 { std.num.max(now.saturating_sub(at), 0).to_u64() }
+
+/// How long before `now` the Unix time `at` was, by core's rule.
+pub fn age(at: i64, now: i64) -> str { core.units.age(since(at, now)) }
+
+pub fn seeds(n: Option<u32>) -> str {
+    match n {
+        .None => "–",
+        .Some(n) if n < 1000 => "$n",
+        .Some(n) if n < 10000 => {
+            let out = "${n / 1000},"
+            std.text.push_u64_pad_start(mut out, (n % 1000).to_u64(), 3, std.text.Char('0'))
+            out
+        }
+        .Some(n) => "${(n.to_u64() + 500) / 1000}k",
+    }
+}
+
+/// `label: a, b, c`, then the same with fewer items from the end, then the label alone.
+pub fn shortenings(text: str) -> Vec<str> {
+    let (label, list) = match core.text.split_once(text, ": ") { .Some(p) => (p.0.clone(), p.1.clone()), .None => return [text.clone()] }
+    let items = std.text.split(list, ", ")
+    let out: Vec<str> = []
+    let n = items.len()
+    while n > 0 {
+        out.push("$label: ${core.text.join(items.slice(0, n), ", ")}")
+        n -= 1
+    }
+    out.push(label)
+    out
+}
+
+pub fn first_fit(texts: Vec<str>, room: u64) -> Option<str> {
+    for text in texts { if width(text) <= room { return .Some(text.clone()) } }
+    .None
+}
+
+/// `path` with `~` for the home folder.
+pub fn home_path(path: str, home: Option<str>) -> str {
+    let home = match home { .Some(h) => h.clone(), .None => return path.clone() }
+    match under(path, home) {
+        .Some(rest) if rest.is_empty() => "~",
+        .Some(rest) => "~/$rest",
+        .None => path.clone(),
+    }
+}
+
+/// What of `path` is below `folder`, compared folder by folder as Rust's `Path::strip_prefix` does: repeated
+/// slashes and `.` say nothing, except a `.` that starts a relative path.
+fn under(path: str, folder: str) -> Option<str> {
+    if folder.is_empty() { return .Some(path.clone()) }
+    if path.starts_with("/") != folder.starts_with("/") { return .None }
+    let at = next_part(path, 0)
+    let of = next_part(folder, 0)
+    loop {
+        if of.0 == folder.len() { return .Some(rest_of(path, at.0)) }
+        if at.0 == path.len() || path[at.0..at.1] != folder[of.0..of.1] { return .None }
+        at = next_part(path, at.1)
+        of = next_part(folder, of.1)
+    }
+}
+
+/// Where the first part of `path` from `from` on starts and ends.
+fn next_part(path: str, from: u64) -> (u64, u64) {
+    let i = from
+    loop {
+        while i < path.len() && std.text.byte(path, i) == '/' { i += 1 }
+        let end = i
+        while end < path.len() && std.text.byte(path, end) != '/' { end += 1 }
+        if end == i || i == 0 || path[i..end] != "." { return (i, end) }
+        i = end
+    }
+}
+
+/// `path` from `at`, without the slashes and dots at its end that name no folder.
+fn rest_of(path: str, at: u64) -> str {
+    let end = path.len()
+    loop {
+        if end > at && std.text.byte(path, end - 1) == '/' {
+            end -= 1
+        } else if end > at + 1 && path[end - 2..end] == "/." {
+            end -= 1
+        } else {
+            return path[at..end].clone()
+        }
+    }
+}
+
+/// How much of `size` is `done`, rounded down.
+pub fn percent(done: u64, size: u64) -> str {
+    if size == 0 { return "100%" }
+    let wide = std.u64.mul_wide(done, 100)
+    let whole = (std.u64.div_rem_wide(std.u64.Wide { hi: wide.hi % size, lo: wide.lo }, size) ?? (0, 0)).0
+    "$whole%"
+}

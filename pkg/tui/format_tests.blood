@@ -1,0 +1,92 @@
+namespace tui.format
+
+test "sizes ages and percents read as the shared vectors say" {
+    let sizes: Vec<(u64, str)> = [
+        (0, "0 B"), (512, "512 B"), (1023, "1.0 KiB"), (1024, "1.0 KiB"), (1536, "1.5 KiB"), (10240, "10.0 KiB"),
+        (1048576, "1.0 MiB"), (104857600, "100 MiB"), (1072693248, "1.0 GiB"), (1610612736, "1.5 GiB"),
+        (5497558138880, "5.0 TiB"),
+    ]
+    for c in sizes { assert size(c.0) == c.1 }
+    let ages: Vec<(i64, str)> = [
+        (0, "now"), (30, "now"), (59, "now"), (60, "1m"), (119, "1m"), (3599, "59m"), (3600, "1h"), (7199, "1h"),
+        (86399, "23h"), (86400, "1d"), (172800, "2d"), (5097600, "59d"), (5184000, "60d"), (31449600, "364d"),
+        (31536000, "1y"), (63072000, "2y"), (94608000, "3y"),
+    ]
+    for c in ages { assert age(0, c.0) == c.1 }
+    let percents: Vec<(u64, u64, str)> = [
+        (0, 1000, "0%"), (1, 3, "33%"), (999, 1000, "99%"), (9999, 10000, "99%"), (1000, 1000, "100%"),
+    ]
+    for c in percents { assert percent(c.0, c.1) == c.2 }
+}
+
+test "ellipsizes by display width" {
+    assert ellipsize("archlinux-2026.10.01", 9) == "archlinu…"
+    assert ellipsize("short", 9) == "short"
+    assert ellipsize("日本語のタイトル", 7) == "日本語…"
+}
+
+test "cuts paths in the middle" {
+    assert middle("~/Downloads/night_of_the_living_dead_meta.xml", 30) == "~/Downloads/nig…_dead_meta.xml"
+    assert middle("~/x", 30) == "~/x"
+}
+
+test "names keep their ends and cut at word breaks" {
+    assert name("Night of the Living Dead (1968) [DVD]", 31) == "Night of the…Dead (1968) [DVD]"
+    assert name("Night.of.the.Living.Dead.1968.1080p.BluRay.x264", 31) == "Night.of.the…1080p.BluRay.x264"
+    assert name("ubuntu-24.04.5-desktop-amd64.iso", 20) == "ubuntu-24…amd64.iso"
+    assert name("Night of the Living Dead", 31) == "Night of the Living Dead"
+    assert name("Night of the Living Dead, original score FLAC", 24) == "Night of the…score FLAC"
+    assert name("日本語のタイトル 第1話 1080p", 16) == "日本語のタ…1080p"
+    let flags = std.text.repeat("🏳\u{fe0f}", 6)
+    assert width(flags) == 12
+    assert name(flags, 10) == "$flags…"
+}
+
+test "ages use the largest whole unit" {
+    let now: i64 = 1000000000
+    let cases: Vec<(i64, str)> = [(30, "now"), (2700, "45m"), (18000, "5h"), (1468800, "17d"), (6048000, "70d"), (283824000, "9y"), (-5, "now")]
+    for c in cases { assert age(now - c.0, now) == c.1 }
+}
+
+test "sizes keep three figures" {
+    let mib: u64 = 1048576
+    let cases: Vec<(u64, str)> = [
+        (512, "512 B"), (52633, "51.4 KiB"), (734 * mib, "734 MiB"), (1022 * mib + mib / 2, "1.0 GiB"), (1366 * mib, "1.3 GiB"),
+        (21812 * mib, "21.3 GiB"),
+    ]
+    for c in cases { assert size(c.0) == c.1 }
+    assert rate(10 * mib) == "10.0 MiB/s"
+}
+
+test "seeds read short" {
+    assert [seeds(.None), seeds(.Some(0)), seeds(.Some(2041)), seeds(.Some(41200))] == ["–", "0", "2,041", "41k"]
+}
+
+fn fit(text: str, room: u64) -> Option<str> { first_fit(shortenings(text), room) }
+
+test "a profile line shortens by whole items and keeps its label" {
+    let text = "this Mac: 1080p screen, HDR, HEVC, arm64, English"
+    assert fit(text, 49) == Option.Some(text.clone())
+    assert fit(text, 48) == Option.Some("this Mac: 1080p screen, HDR, HEVC, arm64")
+    assert fit(text, 26) == Option.Some("this Mac: 1080p screen")
+    assert fit(text, 21) == Option.Some("this Mac")
+    assert fit(text, 7) == Option.None
+    let pending = "this machine, not detected yet: 2160p screen"
+    assert fit(pending, 40) == Option.Some("this machine, not detected yet")
+    assert fit(pending, 29) == Option.None
+    assert shortenings("this machine, not detected yet") == ["this machine, not detected yet"]
+}
+
+test "home becomes a tilde" {
+    let home: Option<str> = .Some("/Users/ada")
+    assert home_path("/Users/ada/Downloads/x", home) == "~/Downloads/x"
+    assert home_path("/srv/x", home) == "/srv/x"
+    assert home_path("/Users/adam/x", home) == "/Users/adam/x"
+    assert home_path("/Users//ada/./a//b/./", home) == "~/a//b"
+    assert home_path("/Users/ada/", home) == "~"
+    assert home_path("/Users/ada", .None) == "/Users/ada"
+}
+
+test "percent rounds down" {
+    assert [percent(999, 1000), percent(1000, 1000), percent(0, 0)] == ["99%", "100%", "100%"]
+}

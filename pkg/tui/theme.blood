@@ -1,0 +1,48 @@
+/// The colours, and what stands in for them on a terminal with fewer.
+namespace tui.theme
+
+pub const PAPER: tui.draw.Color = .Rgb(0x14, 0x12, 0x0F)
+pub const INK: tui.draw.Color = .Rgb(0xF0, 0xE9, 0xDC)
+pub const TEXT: tui.draw.Color = .Rgb(0xBD, 0xB5, 0xA6)
+pub const PENCIL: tui.draw.Color = .Rgb(0x83, 0x7C, 0x70)
+pub const RULE: tui.draw.Color = .Rgb(0x3B, 0x37, 0x30)
+pub const ACTION: tui.draw.Color = .Rgb(0xA6, 0xC7, 0x9A)
+pub const ERROR: tui.draw.Color = .Rgb(0xE2, 0x80, 0x6E)
+
+/// Redraws `buf` in the colours `mode` has. Without any, what was in pencil is dim.
+pub fn degrade(mut buf: tui.draw.Buffer, mode: tui.ColorMode) {
+    if mode == .TrueColor { return }
+    for cell in mut buf.cells {
+        match mode {
+            .TrueColor => {}
+            .Ansi256 => {
+                cell.fg = indexed(cell.fg)
+                cell.bg = indexed(cell.bg)
+            }
+            .Ansi16 => {
+                cell.fg = named(cell.fg)
+                cell.bg = .Reset
+            }
+            .NoColor => {
+                if cell.fg == PENCIL || cell.fg == RULE { cell.dim = true }
+                cell.fg = .Reset
+                cell.bg = .Reset
+            }
+        }
+    }
+}
+
+fn indexed(c: tui.draw.Color) -> tui.draw.Color {
+    if c == PAPER { .Indexed(233) }
+    else if c == INK { .Indexed(255) }
+    else if c == TEXT { .Indexed(250) }
+    else if c == PENCIL { .Indexed(244) }
+    else if c == RULE { .Indexed(237) }
+    else if c == ACTION { .Indexed(151) }
+    else if c == ERROR { .Indexed(173) }
+    else { c }
+}
+
+fn named(c: tui.draw.Color) -> tui.draw.Color {
+    if c == ACTION { .Green } else if c == ERROR { .Red } else if c == PENCIL || c == RULE { .DarkGray } else { .Reset }
+}

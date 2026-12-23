@@ -1,0 +1,35 @@
+namespace tui.theme
+
+fn detect(pairs: Vec<(str, str)>) -> tui.ColorMode {
+    tui.ColorMode.detect({ key =>
+        for p in pairs { if p.0 == key { return .Some(p.1.clone()) } }
+        .None
+    })
+}
+
+test "detects the color mode from the environment" {
+    assert detect([("COLORTERM", "truecolor"), ("TERM", "xterm-256color")]) == .TrueColor
+    assert detect([("TERM", "xterm-256color")]) == .Ansi256
+    assert detect([("TERM", "xterm")]) == .Ansi16
+    assert detect([("TERM", "dumb")]) == .NoColor
+    assert detect([("NO_COLOR", "1"), ("COLORTERM", "truecolor")]) == .NoColor
+    assert detect([("NO_COLOR", ""), ("COLORTERM", "24bit")]) == .TrueColor
+}
+
+fn degraded(fg: tui.draw.Color, mode: tui.ColorMode) -> (tui.draw.Color, tui.draw.Color, bool) {
+    let buf = tui.draw.Buffer.empty(1, 1)
+    buf.cells[0].fg = fg
+    buf.cells[0].bg = PAPER
+    degrade(mut buf, mode)
+    (buf.cells[0].fg, buf.cells[0].bg, buf.cells[0].dim)
+}
+
+test "fewer colors keep the two inks and the pencil" {
+    assert degraded(ACTION, .Ansi256) == (tui.draw.Color.Indexed(151), tui.draw.Color.Indexed(233), false)
+    assert degraded(ACTION, .Ansi16) == (tui.draw.Color.Green, tui.draw.Color.Reset, false)
+    assert degraded(ERROR, .Ansi16) == (tui.draw.Color.Red, tui.draw.Color.Reset, false)
+    assert degraded(PENCIL, .Ansi16) == (tui.draw.Color.DarkGray, tui.draw.Color.Reset, false)
+    assert degraded(INK, .Ansi16) == (tui.draw.Color.Reset, tui.draw.Color.Reset, false)
+    assert degraded(PENCIL, .NoColor) == (tui.draw.Color.Reset, tui.draw.Color.Reset, true)
+    assert degraded(ERROR, .NoColor) == (tui.draw.Color.Reset, tui.draw.Color.Reset, false)
+}
