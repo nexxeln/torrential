@@ -1,0 +1,106 @@
+/// Direct requests to one configured Jellyfin server. No redirects, proxy
+/// inheritance, automatic write retries, or response bodies in errors.
+namespace jellyfin
+
+pub bundle Network = { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random }
+
+pub struct Client {
+    priv base: str
+    priv key: core.ApiKey
+    priv http: fetch.Client
+}
+
+pub fn Client.open(url: str, key: str) -> Client needs { std.sys.TlsRoots } fails { core.Error } {
+    let bad = core.Error.new(.Usage, "invalid Jellyfin URL; use an HTTP or HTTPS base URL without credentials, query or fragment")
+    let parsed = std.url.parse(url) ?? fail bad
+    if (parsed.scheme != "http" && parsed.scheme != "https") || parsed.host.is_empty()
+        || !parsed.username().is_empty() || !parsed.password().is_empty() || parsed.query.is_some() || parsed.fragment.is_some() { fail bad }
+    let base = parsed.text.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let secret = credential(key)?
+    let roots = if parsed.scheme == "https" {
+        fetch.system_roots() ?? fail core.Error.internal("cannot load TLS roots for Jellyfin")
+    } else { tls.TrustStore.new() }
+    Client { base, key: secret, http: fetch.Client.new(fetch.Options { agent: "Drewh Movies", roots }) }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { http, .. } = move c
+    fetch.Client.close(move http)
+}
+
+fn credential(text: str) -> core.ApiKey fails { core.Error } {
+    let bad = core.Error.new(.Usage, "missing or invalid Jellyfin credential")
+    for b in std.bytes.of_str(text) { if b <= 32 || b >= 127 { fail bad } }
+    core.ApiKey.new(text) ?? fail bad
+}
+
+fn encoded(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+fn id(text: str) -> str fails { core.Error } {
+    let flat = text.replace("-", "")
+    if flat.len() != 32 { fail core.Error.new(.Usage, "invalid Jellyfin ID") }
+    for b in std.bytes.of_str(core.text.ascii_lower(flat)) {
+        if !(b >= 'a' && b <= 'f' || b >= '0' && b <= '9') { fail core.Error.new(.Usage, "invalid Jellyfin ID") }
+    }
+    core.text.ascii_lower(flat)
+}
+
+fn malformed() -> core.Error { core.Error.new(.FetchFailed, "unexpected response from Jellyfin") }
+
+fn random_hex() -> str needs { std.sys.Random } fails { core.Error } {
+    let bytes = std.sys.Random.bytes(16) ?? fail core.Error.internal("cannot obtain random bytes for Jellyfin")
+    let out = ""
+    for b in bytes { out.push(std.text.fmt_hex_u64_upper(b.to_u64(), 2)) }
+    out
+}
+
+fn decode<T: core.Wire>(text: str) -> T fails { core.Error } {
+    core.json.decode<T>(text) ?? fail malformed()
+}
+
+fn Client.send(c: Client, method: str, path: str, body: str, token: Option<core.ApiKey>) -> str
+    needs { Network } fails { core.Error } {
+    let headers: Vec<fetch.Header> = []
+    if token is .Some(key) {
+        headers.push(fetch.Header { name: "x-emby-token", value: key.expose() })
+    } else {
+        // Give every login its own session, including concurrent logins by one user.
+        let device = random_hex()?
+        headers.push(fetch.Header { name: "authorization", value: "MediaBrowser Client=\"Drewh Movies\", Device=\"Server\", DeviceId=\"$device\", Version=\"1\"" })
+    }
+    if !body.is_empty() { headers.push(fetch.Header { name: "content-type", value: "application/json" }) }
+    let request = fetch.Request { method: method.clone(), url: "${c.base}$path", headers, body: std.bytes.of_str(body), redirects: .Stop }
+    let limits = fetch.Limits { until: std.sys.Clock.now() + 15_000_000_000, cap: 8_388_608 }
+    let reply = match (try c.http.fetch(request, limits)) {
+        .Ok(r) => r,
+        .Err(.Timeout) => fail core.Error.new(.NetworkUnavailable, "Jellyfin request timed out"),
+        .Err(.TooLarge { .. }) => fail core.Error.new(.FetchFailed, "Jellyfin response exceeded 8 MiB"),
+        .Err(_) => fail core.Error.new(.NetworkUnavailable, "cannot reach Jellyfin"),
+    }
+    if !reply.is_success() {
+        let code = if reply.status == 404 { core.ErrorCode.NotFound } else { core.ErrorCode.FetchFailed }
+        fail core.Error.new(code, "Jellyfin returned HTTP ${reply.status}")
+    }
+    std.text.from_utf8_lossy(reply.body)
+}
+
+fn Client.admin(c: Client, method: str, path: str, body: str) -> str needs { Network } fails { core.Error } {
+    c.send(method, path, body, .Some(c.key.clone()))?
+}
+
+@derive(core.Wire)
+pub struct Server {
+    @core.Wire(rename: "ServerName") pub name: str
+    @core.Wire(rename: "Version") pub version: str
+}
+
+pub fn Client.status(c: Client) -> Server needs { Network } fails { core.Error } {
+    // /health alone does not prove the integration key works.
+    if c.admin("GET", "/health", "")? != "Healthy" { fail core.Error.new(.NetworkUnavailable, "Jellyfin is unhealthy") }
+    decode<Server>(c.admin("GET", "/System/Info", "")?)?
+}

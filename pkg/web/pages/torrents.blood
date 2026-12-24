@@ -42,7 +42,7 @@ fn App.torrents_asked(mut a: App) needs { Page } {
 
 fn App.torrents_look(mut a: App) needs { Page } {
     if a.route is .Torrents { query, everything } {
-        name_tab(if query.is_empty() { "torrential" } else { web.text.glue([query, " · torrential"]) })
+        name_tab(if query.is_empty() { "Drewh Movies" } else { web.text.glue([query, " · Drewh Movies"]) })
         let words = web.text.trim(query)
         let key = if words.is_empty() { "" } else if everything { web.text.glue(["a", words]) } else { web.text.glue(["v", words]) }
         a.stream_set(.Torrents, key)

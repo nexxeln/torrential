@@ -74,7 +74,10 @@ fn single(ctx: daemon.Ctx, request: core.Request) -> core.Response needs { daemo
             .Ok
         }
         .Devices => .Devices { list: ctx.devices.list(ctx.http_port) },
-        .AddDevice => .Devices { list: ctx.devices.add(ctx.http_port, daemon.log.now())? },
+        .AddDevice => {
+            if !(ctx.accounts is .LegacyFixture) { fail core.Error.new(.Usage, "pairing retired; sign in at /login") }
+            .Devices { list: ctx.devices.add(ctx.http_port, daemon.log.now())? }
+        }
         .RemoveDevice { id } => .Devices { list: ctx.devices.remove(id, ctx.http_port)? },
         .Tvs { fresh } => .Tvs { list: ctx.casts.search(fresh) },
         .CastControl { tv, action } => .Cast { cast: ctx.casts.control(tv, action)? },

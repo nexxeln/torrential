@@ -1,0 +1,26 @@
+namespace daemon.devices
+
+test "local sessions expire, respect disabled users and bound Jellyfin outages" {
+    provide { std.sys.Host, host.NetworkCalls } {
+        let dir = std.r#test.TempDir.with_prefix("accounts")?
+        defer dir.close()?
+        let d = at_home(dir.path())?
+        defer d.close()
+        let now = daemon.log.now()
+        let token = auth.random()?
+        let hash = auth.digest(token)
+        d.execute("INSERT INTO users VALUES ('admin','drew','admin',1,?1)", [.Int(now - 90)])?
+        d.execute("INSERT INTO sessions VALUES ('session','admin',?1,?2,?3)", [val(hash), .Int(now - 100), .Int(now + 600)])?
+        assert d.identify(.Unavailable, token)?.user.username == "drew"
+        assert (try d.identify(.Unavailable, hash)) is .Err(_)
+        assert (try d.lookup(hash, now + 600)) is .Err(_)
+        d.execute("UPDATE users SET enabled=0", [])?
+        assert (try d.identify(.Unavailable, token)) is .Err(_)
+        d.execute("UPDATE users SET enabled=1,checked_at=?1", [.Int(now - auth.MAX_STALE)])?
+        assert (try d.identify(.Unavailable, token)) is .Err(_)
+        d.logout(token)?
+        assert d.rows("SELECT id FROM sessions", [])?.rows.is_empty()
+        for _ in 0..10 { assert d.attempt(phone(), now) }
+        assert !d.attempt(phone(), now) && d.attempt(phone(), now + 60)
+    }
+}

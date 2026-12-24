@@ -1,0 +1,48 @@
+namespace jellyfin
+
+/// The session token is only used by the client, never part of CLI output.
+pub struct Session { pub user: User, priv token: core.ApiKey }
+
+@derive(core.Wire)
+struct Login {
+    @core.Wire(rename: "User") user: User
+    @core.Wire(rename: "AccessToken") token: str
+}
+
+pub fn Client.login(c: Client, name: str, password: str) -> Session needs { Network } fails { core.Error } {
+    let body = "{\"Username\":${std.json.encode(name)},\"Pw\":${std.json.encode(password)}}"
+    let login = decode<Login>(c.send("POST", "/Users/AuthenticateByName", body, .None)?)?
+    Session { user: login.user.clone(), token: credential(login.token)? }
+}
+
+pub fn Client.logout(c: Client, session: Session) needs { Network } fails { core.Error } {
+    let _ = c.send("POST", "/Sessions/Logout", "", .Some(session.token.clone()))?
+}
+
+pub fn Client.change_password(c: Client, session: Session, current: str, next: str) needs { Network } fails { core.Error } {
+    if next.is_empty() { fail core.Error.new(.Usage, "a Jellyfin password is required") }
+    let body = "{\"CurrentPw\":${std.json.encode(current)},\"NewPw\":${std.json.encode(next)}}"
+    let _ = c.send("POST", "/Users/Password", body, .Some(session.token.clone()))?
+}
+
+@derive(core.Wire)
+struct Devices { @core.Wire(rename: "Items") items: Vec<Device> }
+
+@derive(core.Wire)
+struct Device {
+    @core.Wire(rename: "Id") id: str
+    @core.Wire(rename: "LastUserId") user: Option<str> = .None
+}
+
+/// A device deletion invalidates its tokens. Never delete another user's device.
+pub fn Client.revoke_sessions(c: Client, user: str) needs { Network } fails { core.Error } {
+    let target = id(user)?
+    let devices = decode<Devices>(c.admin("GET", "/Devices?userId=$target", "")?)?
+    for d in devices.items {
+        if d.user is .Some(owner) {
+            if id(owner)? == target {
+                let _ = c.admin("DELETE", "/Devices?id=${encoded(d.id)}", "")?
+            }
+        }
+    }
+}

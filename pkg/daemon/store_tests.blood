@@ -210,7 +210,7 @@ fn from_0_4_0(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error 
     }
     let store = open_at(path)?
     defer Store.close(move store)
-    expect(run(path, "PRAGMA user_version")? == 9)
+    expect(run(path, "PRAGMA user_version")? == 10)
     expect(store.jobs()?[0].metainfo == Option.Some(b("torrent")))
     let kept = stored_job(1)
     kept.magnet = .None

@@ -28,7 +28,7 @@ pub fn stranger(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.
     }
     if request.method == .Post { return c.send(ctx, "405 Method Not Allowed", "text/plain; charset=utf-8", "", [], request)? }
     if request.path != PAIR { return c.send(ctx, "303 See Other", "text/plain; charset=utf-8", "Location: $PAIR\r\nCache-Control: no-store\r\n", [], request)? }
-    let page = PAGE.replace("{{lead}}", if removed { REMOVED_LEAD } else { LEAD })
+    let page = PAGE.replace("{{lead}}", if removed { REMOVED_LEAD } else { LEAD }).replace("torrential", "Drewh Movies")
     let bytes: [u8] = page
     c.send(ctx, "200 OK", "text/html; charset=utf-8", PAGE_HEADERS, bytes, request)?
 }

@@ -1,0 +1,9 @@
+Package {
+    name: "jellyfin"
+    caps: [.Clock, .Env, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "fetch", caps: [.Clock, .Env, .Fs, .Net, .Random] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+    ]
+}

@@ -1,0 +1,68 @@
+# Use `make dev` to bootstrap the submodule and select a workspace-specific project.
+volumes:
+  state:
+
+services:
+  # The engine requires a local filesystem for SQLite locking. Host bind mounts
+  # on macOS can be FUSE. Only this one-shot service runs as root on the volume.
+  init-state:
+    image: "${COMPOSE_PROJECT_NAME}-movies"
+    pull_policy: never
+    user: "0:0"
+    entrypoint: ["chown", "${DEV_UID}:${DEV_GID}", "/state"]
+    volumes:
+      - state:/state
+
+  movies:
+    depends_on:
+      init-state:
+        condition: service_completed_successfully
+    build:
+      context: .
+      dockerfile: docker/dev.Dockerfile
+    user: "${DEV_UID:?use make dev}:${DEV_GID:?use make dev}"
+    ports:
+      - "127.0.0.1::47919"
+    volumes:
+      - ./.dev/data:/data
+      - state:/data/state
+      - ./.dev/secrets:/run/secrets:ro
+    environment:
+      DREWH_DISABLE_SSDP: "1"
+      JELLYFIN_API_KEY_FILE: /run/secrets/jellyfin-key
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:47919/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  jellyfin:
+    image: jellyfin/jellyfin:10.11.8
+    user: "${DEV_UID}:${DEV_GID}"
+    ports:
+      - "127.0.0.1::8096"
+    volumes:
+      - ./.dev/jellyfin/config:/config
+      - ./.dev/jellyfin/cache:/cache
+      - ./.dev/data/libraries:/media:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8096/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    profiles: [prowlarr]
+    ports:
+      - "127.0.0.1::9696"
+    environment:
+      PUID: "${DEV_UID}"
+      PGID: "${DEV_GID}"
+    volumes:
+      - ./.dev/prowlarr:/config
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9696/ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 30

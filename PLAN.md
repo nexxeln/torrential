@@ -50,18 +50,19 @@ until authentication and isolation have been verified.
 - [x] Set up the upstream Git remote.
 - [ ] Document how to incorporate upstream changes.
 - [x] Choose the product name: **Drewh Movies**.
-- [ ] Apply Drewh Movies branding to the UI and documentation.
-- [ ] Replace upstream image, release, and installer references
-      and disable upstream automatic updates.
-- [ ] Establish a baseline with the existing Blood tests. Use `blood guide` for the
+- [x] Apply initial Drewh Movies branding to the UI and documentation.
+- [x] Disable upstream automatic updates.
+- [ ] Replace upstream production image, release, and installer references.
+- [x] Establish a baseline with the existing Blood tests. Use `blood guide` for the
       language and `pkg/README.md` for project build and test instructions.
-- [ ] Build the Blood binary and embedded web assets from source. The existing
-      Dockerfile expects a prebuilt release binary.
-- [ ] Create a development Compose stack with persistent configuration, private
+- [x] Build the Blood binary and embedded web assets from source using
+      `docker/dev.Dockerfile`. The release Dockerfile expects a prebuilt binary.
+- [x] Create a development Compose stack with persistent configuration, private
       networking, Jellyfin, and optional Prowlarr using existing Torznab support.
-- [ ] Give Torrential one parent mount for downloads and libraries. Separate bind
+- [x] Give Drewh Movies one parent mount for downloads and libraries. Separate bind
       mounts can prevent hardlinks even on the same host filesystem.
-- [ ] Disable LAN discovery and casting in seedbox mode. Avoid host networking.
+- [x] Disable SSDP discovery in the development stack and avoid host networking.
+- [ ] Hide LAN casting controls in seedbox mode.
 - [ ] Establish a separate migration history for fork-specific schema changes.
       Upstream currently uses an ordered migration list and SQLite `user_version`.
 
@@ -70,37 +71,35 @@ until authentication and isolation have been verified.
 Each agent must be able to build, run, test, and tear down the full Compose
 stack from its own JJ workspace (worktree) without coordinating with other agents.
 
-- [ ] Provide one documented startup command that works from a fresh `jj workspace add`.
+- [x] Provide one documented startup command that works from a fresh `jj workspace add`.
       Bootstrap dependencies, including `vendor/btorrent`, and generate local
       development configuration without relying on files from the default workspace.
-- [ ] Derive a unique Compose project name from the workspace path. Scope containers,
+- [x] Derive a unique Compose project name from the workspace path. Scope containers,
       networks, volumes, build outputs, and image tags to that project. Build from
       the current workspace's source.
-- [ ] Let Docker allocate available loopback ports and print the resulting service
+- [x] Let Docker allocate available loopback ports and print the resulting service
       URLs. Use Compose service names internally so agents never edit ports by hand.
-- [ ] Keep generated secrets, configuration, databases, downloads, and libraries
+- [x] Keep generated secrets, configuration, databases, downloads, and libraries
       private to each workspace and out of version control. Preserve the common
       parent mount for hardlinks within each stack.
-- [ ] Document workspace-specific status, logs, tests, stop, and reset commands.
+- [x] Document workspace-specific status, logs, tests, stop, and reset commands.
       Preserve data on stop and limit destructive resets to the current project.
 
-Proposed host layout within each workspace:
+Development layout within each workspace (see [README.md](README.md)):
 
 ```text
-deployment/
-├── compose.yaml
-├── .env                  # Local configuration; keep secrets out of Git
-├── config/
-│   ├── torrential/
-│   ├── jellyfin/
-│   └── prowlarr/
+.dev/
+├── jellyfin/
+├── prowlarr/
 └── data/
+    ├── config/
     ├── downloads/
     └── libraries/
 ```
 
-Mount `./data` at `/data` in Torrential and `./data/libraries` at `/media:ro`
-in Jellyfin. Persist Jellyfin's writable configuration separately.
+Mount `.dev/data` at `/data` in Drewh Movies and `.dev/data/libraries` at `/media:ro`
+in Jellyfin. Persist Jellyfin's writable configuration separately. Use a project
+volume for `/data/state` so SQLite runs on a local Linux filesystem.
 
 **Starting points:** `Dockerfile`, `pkg/release.sh`, `pkg/daemon/config.blood`,
 `pkg/daemon/update_release.blood`, `pkg/daemon/exposure.blood`, `pkg/daemon/db.blood`.
@@ -116,21 +115,22 @@ Verify that the fork cannot update itself to an upstream release.
 
 **Goal:** Isolate Jellyfin communication in a reusable `pkg/jellyfin/` package.
 
-- [ ] Pin a Jellyfin version and verify its API contract against a running instance.
-- [ ] Configure the internal URL, public URL, API key source, and library path as
+- [x] Pin a Jellyfin version and verify its API contract against a running instance.
+- [x] Configure the internal URL, public URL, API key source, and library path as
       seen by Jellyfin.
-- [ ] Implement health checks, timeouts, error handling, and credential redaction.
-- [ ] Separate privileged API key operations from user authentication. Keep the
+- [x] Implement health checks, timeouts, error handling, and credential redaction.
+- [x] Separate privileged API key operations from user authentication. Keep the
       integration key on the server.
-- [ ] Implement authentication, temporary session logout, user lookup, creation,
+- [x] Implement authentication, temporary session logout, user lookup, creation,
       disabling, deletion, password changes, and session revocation.
-- [ ] Implement user policy updates that preserve unrelated settings.
-- [ ] Implement library creation, lookup, removal, permission assignment, media
+- [x] Implement user policy updates that preserve unrelated settings.
+- [x] Implement library creation, lookup, removal, permission assignment, media
       refresh, and item lookup.
-- [ ] Provide a fake client for tests and integration tests against the pinned version.
-- [ ] Add CLI diagnostics: `torrential jellyfin status`, `users`, and `libraries`.
+- [x] Run integration tests against the pinned version with `make jellyfin-test`.
+- [x] Provide a fake Jellyfin client for provisioning and credential recovery tests.
+- [x] Add CLI diagnostics: `torrential jellyfin status`, `users`, and `libraries`.
 
-Proposed configuration:
+Configuration:
 
 ```yaml
 jellyfin:
@@ -149,26 +149,31 @@ without exposing credentials in logs or responses.
 **Goal:** Replace pairing-based web access with Jellyfin-backed accounts and
 local Torrential sessions. Keep access admin-only until phase 4 passes.
 
-- [ ] Add `pkg/auth/` for identities, users, roles, sessions, and permissions.
-- [ ] Add `users`, `sessions`, and `audit_log` tables. Enforce unique Jellyfin IDs
+- [x] Add `pkg/auth/` for identities, users, roles, sessions, and permissions.
+- [x] Add `users`, `sessions`, and `audit_log` tables. Enforce unique Jellyfin IDs
       and store only hashes of local session tokens.
-- [ ] Add `torrential admin bootstrap <username>` to link an existing Jellyfin
+- [x] Add `torrential admin bootstrap <username>` to link an existing Jellyfin
       account to the initial local administrator.
-- [ ] Authenticate through Jellyfin, look up the enabled local account by Jellyfin
+- [x] Authenticate through Jellyfin, look up the enabled local account by Jellyfin
       ID, issue a local session, and end the temporary Jellyfin session.
-- [ ] Implement secure HTTP-only cookies, expiration, logout, revocation, login
+- [x] Implement secure HTTP-only cookies, expiration, logout, revocation, login
       rate limiting, and CSRF protection.
-- [ ] Route password changes through Jellyfin and revoke other Torrential sessions.
-- [ ] Reconcile disabled and deleted Jellyfin accounts. Define a maximum age for
+- [x] Route password changes through Jellyfin and revoke other Torrential sessions.
+- [x] Reconcile disabled and deleted Jellyfin accounts. Define a maximum age for
       cached account status and a reauthentication policy for external password changes.
-- [ ] During Jellyfin outages, block new logins and allow existing sessions only
+- [x] During Jellyfin outages, block new logins and allow existing sessions only
       within the configured validity window.
-- [ ] Retire legacy pairing tokens and UI. Remove implicit local-machine trust from
+- [x] Retire legacy pairing tokens and UI. Remove implicit local-machine trust from
       web routes and restrict `/engine` RPC to trusted administration.
-- [ ] Build login, account, password change, session management, and logout screens.
+- [x] Build login, account, password change, session management, and logout screens.
       Handle expired sessions in the web app.
 
-Proposed endpoints:
+Sessions expire after 24 hours, including after external password changes.
+Recheck account status on demand after 60 seconds. During outages, block
+access after five minutes since the last successful check. See the
+[manual testing guide](docs/auth-testing.md).
+
+Endpoints:
 
 | Method | Path |
 | --- | --- |

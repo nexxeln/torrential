@@ -7,9 +7,9 @@ fn base(pairs: [(str, str)]) -> str needs { std.sys.Env } { match Releases.from_
 test "a test engine looks for releases only where the test points it" {
     provide { std.sys.Host } {
         let local = (daemon.hooks.RELEASES, "http://127.0.0.1:8080/")
-        assert base([]) == "https://github.com/nexxeln/torrential/releases"
+        assert base([]) == "-"
         // Only a test process reads it.
-        assert base([local.clone()]) == "https://github.com/nexxeln/torrential/releases"
+        assert base([local.clone()]) == "-"
         assert base([(daemon.hooks.NETWORK, "loopback")]) == "-"
         assert base([(daemon.hooks.ENGINE, "fake")]) == "-"
         assert base([(daemon.hooks.NETWORK, "loopback"), local]) == "http://127.0.0.1:8080"
@@ -18,12 +18,12 @@ test "a test engine looks for releases only where the test points it" {
 
 test "torrential in the container image leaves updates to the image" {
     provide { std.sys.Host } {
-        let env = daemon.Env.of([(IMAGE, "ghcr.io/nexxeln/torrential")])
+        let env = daemon.Env.of([(IMAGE, "drewh-movies-dev")])
         // The engine never looks for releases.
         assert Releases.from_env(env).is_none()
         let refused: Result<Releases, core.Error> = try { Releases.required(env)? }
-        assert refused is .Err(e) && e == core.Error.new(.Usage, "torrential runs from the container image ghcr.io/nexxeln/torrential")
-            .hinted("pull the newer image and recreate the container: docker pull ghcr.io/nexxeln/torrential")
+        assert refused is .Err(e) && e == core.Error.new(.Usage, "Drewh Movies does not install upstream releases")
+            .hinted("rebuild from the fork to update")
     }
 }
 

@@ -165,7 +165,7 @@ pub fn name_tab(name: str) needs { Page } { web.js.document().set_text("title", 
 
 /// A phone or TV that was removed on the engine's machine goes to the page that pairs it again.
 pub fn leave_if_unpaired(status: u64) needs { Page } {
-    if status == 401 { let _ = web.js.GLOBAL.get("location").call("assign", [web.js.text("/pair")]) }
+    if status == 401 { let _ = web.js.GLOBAL.get("location").call("replace", [web.js.text("/login")]) }
 }
 
 /// Whether what a message changes shows only outside the parts of a page, or in those stamped with its own count.

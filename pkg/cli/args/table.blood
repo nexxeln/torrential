@@ -76,6 +76,13 @@ const TABLE: str = r#"+search|Search the enabled sources
   +add|Show a code and a QR code that let one more phone or TV in for 10 minutes
   +remove|Lock a device out at once
     <id> ID required|A device ID from torrential devices
++admin|Manage Drewh Movies administrators
+  +bootstrap|Link the first administrator to an existing Jellyfin account
+    <username> USERNAME required|An enabled Jellyfin administrator
++jellyfin|Inspect the Jellyfin server configured on this machine
+  +status|Check Jellyfin health and API access
+  +users|List Jellyfin users
+  +libraries|List Jellyfin media libraries
 +indexers|List, add, or remove the Torznab indexers the engine searches, such as Jackett's or Prowlarr's
   > torrential indexers
   > torrential indexers add http://127.0.0.1:9696 --key <prowlarr api key>

@@ -2,6 +2,7 @@
 namespace daemon
 
 pub struct Ctx {
+    pub accounts: daemon.devices.Accounts
     pub hub: std.sync.Shared<Hub>
     /// What the engine ranks for.
     pub machine: std.sync.Shared<Detector>

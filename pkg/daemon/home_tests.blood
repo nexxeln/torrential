@@ -135,7 +135,7 @@ fn pairs_and_leaves(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     }
     let idle = Page.to(ctx, ip)
     let page = phone.get(ctx, "/pair")
-    expect(page.status == 200 && page.body.contains("Enter the code that Add a device shows on the computer running torrential."))
+    expect(page.status == 200 && page.body.contains("Enter the code that Add a device shows on the computer running Drewh Movies."))
 
     let wrong = "${1_000_000 + ((core.text.parse_u32(offer.code) ?? 0) + 1) % 1_000_000}"
     expect(phone.pair(ctx, wrong[1..7]).status == 400 && phone.cookie.is_none())

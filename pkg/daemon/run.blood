@@ -160,7 +160,9 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     ports.push(http_port ?? env.http_port() ?? daemon.wire.PORT)
     let plan = Plan {
         env: env.clone(), paths: paths.clone(), db, read: std.sync.Mutex.new<Option<Vec<JobEntry>>>(read), settings: settings.clone(), service, ports, last, config: owner_config(env, paths, settings, downloads),
-        find: match env.ssdp()? { .Some(to) => .At { to }, .None => .Multicast }, proxies: fetch.Proxies.from_env(), lock,
+        find: if env.get("DREWH_DISABLE_SSDP") == .Some("1") { .Disabled }
+            else { match env.ssdp()? { .Some(to) => .At { to }, .None => .Multicast } },
+        proxies: fetch.Proxies.from_env(), lock,
     }
     defer plan.close()
     let pause = env.pause(daemon.hooks.TRASH_PAUSE)
@@ -327,6 +329,7 @@ fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, conns: Connections, hub
     let casts = daemon.cast.Casts.new(plan.find, port)?
     let installs = daemon.ffmpeg.fetch.Fetch.from_env(plan.env, plan.settings.fetch_ffmpeg)
     let ctx = Ctx {
+        accounts: daemon.devices.accounts(plan.settings.jellyfin, plan.env),
         hub: hub.share(), machine: std.sync.Shared.new(Detector.new(plan.config.default_dir)), version: plan.env.version(), preferred: .File(plan.paths.clone()), http_port: port,
         assets: daemon.web.carried(), media: daemon.media.State.new(), web: daemon.web.State.new(), titles,
         ffmpeg: daemon.ffmpeg.fetch.Ffmpeg.new(.Look(plan.env.clone()), daemon.ffmpeg.fetch.root(plan.paths.state), installs, plan.proxies.clone()),

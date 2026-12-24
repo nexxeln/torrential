@@ -2,6 +2,7 @@ namespace daemon.http
 
 /// All that answering a request takes.
 pub bundle Serving = {
+    std.sys.Dns, std.sys.TlsRoots,
     daemon.Disk, daemon.Finder, daemon.Subtitles, daemon.Torrents, daemon.cast.Lan, daemon.cast.Engine, daemon.titles.Catalog, host.Calls, host.NetworkCalls, assets.Carried, search.Web, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll,
     std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
 }
@@ -40,6 +41,7 @@ fn Connection.go(mut c: Connection, ctx: daemon.Ctx) -> Pause needs { Serving } 
         if c.answering {
             c.answering = false
             c.asker = .None
+            c.session_hash = .None
             if !c.keep { return .Over }
             c.by = std.sys.Clock.now() + REQUEST_WAIT
         }
@@ -109,6 +111,9 @@ fn Connection.one(mut c: Connection, ctx: daemon.Ctx, request: Request) -> bool 
     match asked {
         .Err(refusal) => { c.refuse(ctx, refusal)?; false },
         .Ok(asker) => {
+            if !(ctx.accounts is .LegacyFixture) && request.path != daemon.wire.PATH {
+                return c.account_gate(ctx, request)?
+            }
             // A removed device or a dropped cast loses what it was still receiving.
             c.asker = .Some(asker.clone())
             c.answer(ctx, request, asker)?
@@ -117,7 +122,7 @@ fn Connection.one(mut c: Connection, ctx: daemon.Ctx, request: Request) -> bool 
 }
 
 fn asked_by(ctx: daemon.Ctx, peer: Peer, request: Request) -> Result<daemon.devices.Asker, Refusal> needs { std.sys.Fs, std.sys.Clock } {
-    try ask(peer, request, ctx.http_port, ctx.devices, daemon.log.now())
+    try ask(peer, request, ctx.http_port, ctx.devices, daemon.log.now(), ctx.accounts is .LegacyFixture)
 }
 
 fn Connection.answer(mut c: Connection, ctx: daemon.Ctx, request: Request, asker: daemon.devices.Asker) -> bool needs { Serving } fails { Gone } {

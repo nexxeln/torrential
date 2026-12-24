@@ -1,0 +1,52 @@
+namespace jellyfin
+
+@derive(core.Wire)
+pub struct Library {
+    @core.Wire(rename: "ItemId") pub id: str
+    @core.Wire(rename: "Name") pub name: str
+    @core.Wire(rename: "Locations") pub paths: Vec<str>
+}
+
+pub fn Client.libraries(c: Client) -> Vec<Library> needs { Network } fails { core.Error } {
+    decode<Vec<Library>>(c.admin("GET", "/Library/VirtualFolders", "")?)?
+}
+
+pub fn Client.create_library(c: Client, name: str, path: str, kind: str) needs { Network } fails { core.Error } {
+    if kind != "movies" && kind != "tvshows" { fail core.Error.new(.Usage, "expected movies or tvshows") }
+    let query = "name=${encoded(name)}&collectionType=$kind&paths=${encoded(path)}&refreshLibrary=true"
+    let _ = c.admin("POST", "/Library/VirtualFolders?$query", "{}")?
+}
+
+pub fn Client.remove_library(c: Client, name: str) needs { Network } fails { core.Error } {
+    let _ = c.admin("DELETE", "/Library/VirtualFolders?name=${encoded(name)}&refreshLibrary=true", "")?
+}
+
+@derive(core.Wire)
+pub struct Item {
+    @core.Wire(rename: "Id") pub id: str
+    @core.Wire(rename: "Name") pub name: str
+    @core.Wire(rename: "Path") pub path: Option<str> = .None
+}
+
+@derive(core.Wire)
+struct Items { @core.Wire(rename: "Items") items: Vec<Item> }
+
+pub fn Client.views(c: Client, session: Session) -> Vec<Item> needs { Network } fails { core.Error } {
+    let text = c.send("GET", "/UserViews", "", .Some(session.token.clone()))?
+    decode<Items>(text)?.items.clone()
+}
+
+pub fn Client.media(c: Client, session: Session, library: str, start: u64) -> Vec<Item> needs { Network } fails { core.Error } {
+    let query = "parentId=${id(library)?}&recursive=true&fields=Path&startIndex=$start&limit=100"
+    let text = c.send("GET", "/Items?$query", "", .Some(session.token.clone()))?
+    decode<Items>(text)?.items.clone()
+}
+
+pub fn Client.refresh(c: Client) needs { Network } fails { core.Error } {
+    let _ = c.admin("POST", "/Library/Refresh", "")?
+}
+
+pub fn Client.media_added(c: Client, path: str) needs { Network } fails { core.Error } {
+    let body = "{\"Updates\":[{\"Path\":${std.json.encode(path)},\"UpdateType\":\"Created\"}]}"
+    let _ = c.admin("POST", "/Library/Media/Updated", body)?
+}

@@ -1,0 +1,36 @@
+namespace auth
+
+pub const COOKIE: str = "drewh_session"
+pub const LIFETIME: i64 = 86400
+pub const CHECK_AFTER: i64 = 60
+pub const MAX_STALE: i64 = 300
+
+@derive(core.Wire)
+pub struct Identity {
+    pub id: str
+    pub username: str
+    pub role: str
+}
+
+pub fn Identity.allowed(i: Identity, enabled: bool) -> bool {
+    enabled && i.role == "admin" && !i.id.is_empty()
+}
+
+@derive(core.Wire)
+pub struct Session {
+    pub id: str
+    pub created: i64
+    pub expires: i64
+    pub current: bool
+}
+
+pub fn random() -> str needs { std.sys.Random } fails { core.Error } {
+    std.enc.hex_str(std.sys.Random.bytes(32) ?? fail core.Error.internal("session randomness unavailable"))
+}
+
+pub fn digest(token: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token))) }
+
+pub fn cookie(token: str, secure: bool) -> str {
+    let age = if token.is_empty() { 0 } else { LIFETIME }
+    "Set-Cookie: $COOKIE=$token; Path=/; Max-Age=$age; HttpOnly; SameSite=Strict${if secure { "; Secure" } else { "" }}\r\n"
+}

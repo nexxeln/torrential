@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#14120f">
+  <title>Sign in · Drewh Movies</title>
+  <link rel="stylesheet" href="/account.css">
+  <script defer src="/account.js"></script>
+</head>
+<body>
+<main>
+  <header><a href="/">Drewh Movies</a><button id="logout" hidden>Sign out</button></header>
+  <section id="login" hidden>
+    <h1>Sign in</h1>
+    <p>Use your Jellyfin administrator account.</p>
+    <form id="signin" method="post">
+      <label>Username<input name="username" autocomplete="username" required autofocus></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="primary">Sign in</button>
+    </form>
+  </section>
+  <section id="account" hidden>
+    <h1 id="name"></h1>
+    <p>Administrator · <a href="/">Back to movies</a></p>
+    <h2>Signed-in sessions</h2>
+    <p>Sessions expire 24 hours after sign-in.</p>
+    <ul id="sessions"></ul>
+    <h2>Change password</h2>
+    <p>This changes your Jellyfin password and signs out your other Drewh Movies sessions.</p>
+    <form id="change" method="post">
+      <label>Current password<input name="current" type="password" autocomplete="current-password" required></label>
+      <label>New password (at least 12 characters)<input name="next" type="password" minlength="12" autocomplete="new-password" required></label>
+      <label>Confirm new password<input name="confirm" type="password" autocomplete="new-password" required></label>
+      <button class="primary">Change password</button>
+    </form>
+  </section>
+  <p id="status" role="status"></p>
+</main>
+</body>
+</html>

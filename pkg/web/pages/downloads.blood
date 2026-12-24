@@ -38,7 +38,7 @@ struct ChangeReply { changes: Vec<core.Change> }
 impl web.wire.Wire for ChangeReply { fn of(mut r: web.wire.Reader, v: u32) -> ChangeReply { ChangeReply { changes: web.wire.need(mut r, v, "changes") } } }
 
 fn App.downloads_mounted(mut a: App) needs { Page } {
-    name_tab("Downloads · torrential")
+    name_tab("Downloads · Drewh Movies")
     a.downloads = DownloadsPage {}
 }
 

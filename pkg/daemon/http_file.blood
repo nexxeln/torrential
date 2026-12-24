@@ -152,6 +152,7 @@ fn Connection.send_some(mut c: Connection, ctx: daemon.Ctx, mut s: Sending) -> O
     }
     let (chunk, began) = (std.bytes.Bytes.new(), s.at)
     while s.at < s.end {
+        c.check_stream(ctx)?
         if s.at - began >= KEEPS_UP { s.slow = false }
         if s.ready == 0 {
             if !s.arrive(ctx)? {

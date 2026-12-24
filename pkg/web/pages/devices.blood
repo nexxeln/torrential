@@ -30,7 +30,7 @@ const POLL_MS: f64 = 2000.0
 const QUIET: u64 = 4
 
 fn App.devices_mounted(mut a: App) needs { Page } {
-    name_tab("Devices · torrential")
+    name_tab("Devices · Drewh Movies")
     a.devices = DevicesPage { now: web.Browser.now() }
     a.devices_poll()
     a.devices.clock = a.every(1000.0, .Devices(.Tick))

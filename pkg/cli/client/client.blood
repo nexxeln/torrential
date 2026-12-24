@@ -79,6 +79,15 @@ fn dispatch(m: cli.args.Matches, mut s: Session) -> u8 needs { std.sys.Host, std
         }
         "files" => files_run(s.engine()?, m, s.mode, s.cwd)?,
         "web" => web_run(s.engine()?, m, s.mode, s.env)?,
+        "admin bootstrap" => {
+            let paths = daemon.Paths.from_process(s.env)?
+            let settings = daemon.config.Config.load(paths, s.env)?
+            let accounts = daemon.devices.accounts(settings.jellyfin, s.env)
+            daemon.devices.bootstrap(paths.database(), accounts, m.text("username") ?? "")?
+            cli.output.offer(if s.mode == .Json { "{\"admin\":true}\n" } else { "Administrator linked.\n" })
+            0
+        }
+        "jellyfin" | "jellyfin status" | "jellyfin users" | "jellyfin libraries" => jellyfin_run(s.env, m.command, s.mode)?,
         "devices" | "devices list" | "devices add" | "devices remove" => devices_run(s.engine()?, m, s.mode)?,
         "indexers" | "indexers list" | "indexers add" | "indexers remove" => indexers_run(s.engine()?, m, s.mode)?,
         "status" => {

@@ -1,30 +1,48 @@
-This repo is a Fork of a project called torrential.
+# Drewh Movies
 
-I am forking it to extend the project with multi user support, and jellyfin support + some other features and tweaks.
+Drewh Movies is a fork of Torrential adding multi-user support and Jellyfin integration.
+See [PLAN.md](PLAN.md) for the roadmap and acceptance criteria.
 
-It is written in a programming language called blood. Use `blood guide` to learn it.
+The application is written in Blood. Use `blood guide` to learn it.
+Ignore `crates/`, the old Rust implementation.
 
-Ignore the "crates" folder. That was the old version of the program written in rust.
+## Local development
 
-# Deployment
+Run commands from the current workspace root with Docker running.
 
-This repo is intended to be built for deployment on a seedbox (remote vm).
+- **Run `make dev` to start the stack and again after source changes.** There is
+  no live reload. It builds the Blood application and embedded web UI, then
+  recreates changed containers. No separate build or `make down` is required.
+- Use `make status` to find the current URLs. Ports can change after a rebuild.
+  Use the printed `*.localhost` hostnames to keep browser sessions separate.
+- Use `make logs` to follow service logs. `make down` stops the stack and
+  preserves its data.
+- Each JJ workspace has its own Compose project, ports, state volume, and
+  `.dev/` directory. Use the Make targets in your own workspace and leave
+  other agents' stacks alone. Keep credentials and `.dev/` contents private.
+- **Never run `make reset` without explicit user permission.** It deletes
+  this workspace's state, credentials, and downloads.
 
-It will run as part of a docker compose system running this, jellyfin, and potentially prowalerr.
+Before declaring application changes complete, rebuild with `make dev`, run
+`make smoke` against the running stack, and verify the changed behavior.
+Use `make test` for the Linux regression suite, `make auth-test` for sign-in
+and sessions, and `make jellyfin-test` for Jellyfin API changes. The last two
+use disposable services; `make auth-test` uses the image built by `make dev`.
+See [README.md](README.md) for prerequisites and additional commands.
 
-# Authentication
+## Authentication
 
-Right now torrential does not enforce any authenticion besides a pairing code system.
+Jellyfin verifies credentials. Drewh Movies links accounts by Jellyfin ID and
+manages its own sessions. Device pairing is retired. `make dev` bootstraps
+`drew` as the initial administrator. See [the manual testing guide](docs/auth-testing.md).
 
-We need to create a whole new auth system that allows multi user support + an admin page for management.
+Keep web access admin-only until Phase 4 data isolation passes. Phase 5 covers
+user provisioning and administration.
 
-Torrential will handle the auth for itself + setting up the jellyfin users / libraries with the same password.
+## Deployment and library
 
-# Library
-
-Torrential works great for viewing on a local device but casting to a TV when its running on a seedbox is not viable.
-To resolve this use case, we will enhance the download functionality of torrential to add movies to a jellyfin media collection
-
-We will have the torrential server talk to jellyfin to manage everything
-
-We will use hardlinks and specific jellyfin libraries per-user to limit which movies they see.
+The deployment target is a Linux seedbox running Drewh Movies, Jellyfin, and
+optional Prowlarr under Docker Compose. For TV playback, the plan is to hardlink
+completed downloads into per-user Jellyfin libraries and manage access through
+the Jellyfin API. Keep downloads and libraries on the same filesystem under
+one parent mount so hardlinks work.

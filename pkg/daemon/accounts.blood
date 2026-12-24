@@ -1,0 +1,172 @@
+namespace daemon.devices
+
+pub bundle AccountServices = { jellyfin.Network, std.sys.TlsRoots, std.sys.Fs }
+
+/// Production always requires accounts, even when the provider is unavailable.
+pub enum Accounts { Required { url: str, key: core.ApiKey }, Unavailable, LegacyFixture }
+
+pub fn accounts(settings: Option<daemon.config.Jellyfin>, env: daemon.Env) -> Accounts needs { std.sys.Fs } {
+    let cfg = settings ?? return .Unavailable
+    let key = match env.get(cfg.api_key_env) {
+        .Some(value) => value.clone(),
+        .None => {
+            let path = env.get("${cfg.api_key_env}_FILE") ?? return .Unavailable
+            std.sys.Fs.read_text(path) ?? return .Unavailable
+        },
+    }
+    .Required { url: cfg.url.clone(), key: core.ApiKey.new(key) ?? return .Unavailable }
+}
+
+fn Accounts.client(a: Accounts) -> jellyfin.Client needs { std.sys.TlsRoots } fails { core.Error } {
+    match a {
+        .Required { url, key } => jellyfin.Client.open(url, key.expose())?,
+        _ => fail core.Error.new(.NetworkUnavailable, "Jellyfin is not configured"),
+    }
+}
+
+fn val(text: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(text) }
+
+/// Runs locally after the daemon has migrated its database. Never promotes a
+/// second user or rebinds a deleted account to a new user with the same name.
+pub fn bootstrap(path: str, provider: Accounts, username: str) needs { std.sys.Host } fails { core.Error } {
+    let db = daemon.Db { path: path.clone() }
+    let conn = daemon.Conn.own(db)?
+    defer conn.close()
+    let client = provider.client()?
+    defer client.close()
+    for u in client.users()? {
+        if u.name != username || u.policy.disabled || !u.policy.admin { continue }
+        let now = daemon.log.now()
+        let result: Result<i64, bsqlite.Error> = try conn.execute("INSERT INTO users (jellyfin_id,username,role,enabled,checked_at) SELECT ?1,?2,'admin',1,?3 WHERE NOT EXISTS (SELECT 1 FROM users)", [val(u.id), val(u.name), .Int(now)])
+        match result {
+            .Err(e) => fail db.fault(e),
+            .Ok(n) => if n == 1 {
+                let _ = conn.execute("INSERT INTO audit_log VALUES (?1,'bootstrap',?2)", [.Int(now), val(u.id)]) ?? fail core.Error.internal("cannot audit bootstrap")
+                return
+            },
+        }
+        let rows = conn.query("SELECT jellyfin_id FROM users WHERE jellyfin_id=?1 AND role='admin' AND enabled=1", [val(u.id)]) ?? fail core.Error.internal("cannot read administrators")
+        if !rows.rows.is_empty() { return }
+        fail core.Error.new(.Usage, "another administrator was already linked")
+    }
+    fail core.Error.new(.Usage, "expected an enabled Jellyfin administrator")
+}
+
+fn Devices.rows(d: Devices, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { core.Error } {
+    let result: Result<bsqlite.RowSet, bsqlite.Error> = d.conn.with { mut conn => try conn.query(sql, params) }
+    match result { .Ok(rows) => rows, .Err(e) => fail d.db.fault(e) }
+}
+
+pub fn Devices.audit(d: Devices, event: str, user: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    d.execute("INSERT INTO audit_log VALUES (?1,?2,?3)", [.Int(daemon.log.now()), val(event), val(user)])?
+}
+
+pub fn Devices.attempt(d: Devices, ip: std.sys.IpAddr, now: i64) -> bool {
+    d.state.with { mut s => s.tries.count(ip, now, 10) }
+}
+
+pub struct SignedIn { pub user: auth.Identity, pub session: str }
+
+fn denied() -> core.Error { core.Error.new(.NotPaired, "sign in required") }
+
+fn Devices.lookup(d: Devices, hash: str, now: i64) -> (SignedIn, i64) needs { std.sys.Fs } fails { core.Error } {
+    let rows = d.rows("SELECT users.jellyfin_id,users.username,users.role,users.enabled,sessions.id,users.checked_at FROM sessions JOIN users ON users.jellyfin_id=sessions.user_id WHERE sessions.token_hash=?1 AND sessions.expires>?2 AND sessions.created<=?2", [val(hash), .Int(now)])?
+    for row in rows.rows {
+        let user = auth.Identity { id: row.vals[0].as_str() ?? "", username: row.vals[1].as_str() ?? "", role: row.vals[2].as_str() ?? "" }
+        if !user.allowed(row.vals[3].as_i64() == .Some(1)) { fail denied() }
+        return (SignedIn { user, session: row.vals[4].as_str() ?? fail denied() }, row.vals[5].as_i64() ?? 0)
+    }
+    fail denied()
+}
+
+fn Accounts.check(a: Accounts, id: str) -> jellyfin.User needs { AccountServices } fails { core.Error } {
+    let c = a.client()?
+    defer c.close()
+    c.user(id)?
+}
+
+pub fn Devices.identify(d: Devices, provider: Accounts, token: str) -> SignedIn needs { AccountServices } fails { core.Error } {
+    if token.len() != 64 { fail denied() }
+    d.identify_hash(provider, auth.digest(token))?
+}
+
+pub fn Devices.identify_hash(d: Devices, provider: Accounts, hash: str) -> SignedIn needs { AccountServices } fails { core.Error } {
+    let now = daemon.log.now()
+    let (signed, checked) = d.lookup(hash, now)?
+    if checked > now { fail denied() }
+    if now - checked < auth.CHECK_AFTER { return signed }
+    let id = signed.user.id.clone()
+    match (try provider.check(id)) {
+        .Ok(u) => if u.id == id && !u.policy.disabled && u.policy.admin {
+            d.execute("UPDATE users SET checked_at=?1,username=?2 WHERE jellyfin_id=?3", [.Int(now), val(u.name), val(id)])?
+            return d.lookup(hash, daemon.log.now())?.0.clone()
+        },
+        .Err(e) => if e.code != core.ErrorCode.NotFound {
+            let after = daemon.log.now()
+            if after >= checked && after - checked < auth.MAX_STALE { return d.lookup(hash, after)?.0.clone() }
+            fail core.Error.new(.NetworkUnavailable, "cannot verify administrator")
+        },
+    }
+    d.execute("DELETE FROM sessions WHERE user_id=?1", [val(id)])?
+    d.audit("access_lost", id)?
+    fail denied()
+}
+
+fn Accounts.verify(a: Accounts, username: str, password: str) -> jellyfin.User needs { AccountServices } fails { core.Error } {
+    if username.is_empty() || password.is_empty() { fail denied() }
+    let c = a.client()?
+    defer c.close()
+    let login = c.login(username, password)?
+    c.logout(login)?
+    if login.user.policy.disabled || !login.user.policy.admin { fail denied() }
+    login.user.clone()
+}
+
+pub fn Devices.login(d: Devices, provider: Accounts, username: str, password: str) -> str needs { AccountServices } fails { core.Error } {
+    let u = provider.verify(username, password)?
+    let now = daemon.log.now()
+    let token = auth.random()?
+    let hash = auth.digest(token)
+    d.execute("DELETE FROM sessions WHERE expires<=?1", [.Int(now)])?
+    d.execute("INSERT INTO sessions (id,user_id,token_hash,created,expires) SELECT ?1,jellyfin_id,?2,?3,?4 FROM users WHERE jellyfin_id=?5 AND enabled=1 AND role='admin'", [val(auth.random()?),val(hash),.Int(now),.Int(now + auth.LIFETIME),val(u.id)])?
+    let _ = d.lookup(hash, now)?
+    d.execute("UPDATE users SET username=?1,checked_at=?2 WHERE jellyfin_id=?3", [val(u.name),.Int(now),val(u.id)])?
+    d.audit("login", u.id)?
+    token
+}
+
+pub fn Devices.sessions(d: Devices, who: SignedIn) -> Vec<auth.Session> needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let rows = d.rows("SELECT id,created,expires FROM sessions WHERE user_id=?1 AND expires>?2 ORDER BY created DESC", [val(who.user.id),.Int(daemon.log.now())])?
+    let out: Vec<auth.Session> = []
+    for row in rows.rows {
+        let id = row.vals[0].as_str() ?? fail denied()
+        out.push(auth.Session { id: id.clone(), created: row.vals[1].as_i64() ?? 0, expires: row.vals[2].as_i64() ?? 0, current: id == who.session })
+    }
+    out
+}
+
+pub fn Devices.revoke(d: Devices, who: SignedIn, id: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    d.execute("DELETE FROM sessions WHERE user_id=?1 AND id=?2", [val(who.user.id), val(id)])?
+    d.audit(if id == who.session { "logout" } else { "revoke" }, who.user.id)?
+}
+
+/// Signing out requires no network access, even after the status cache expires.
+pub fn Devices.logout(d: Devices, token: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    if token.len() != 64 { return }
+    let hash = auth.digest(token)
+    let rows = d.rows("SELECT user_id FROM sessions WHERE token_hash=?1", [val(hash)])?
+    d.execute("DELETE FROM sessions WHERE token_hash=?1", [val(hash)])?
+    for row in rows.rows { d.audit("logout", row.vals[0].as_str() ?? "")? }
+}
+
+pub fn Devices.password(d: Devices, provider: Accounts, who: SignedIn, current: str, next: str) needs { AccountServices } fails { core.Error } {
+    if next.len() < 12 || next == current { fail core.Error.new(.Usage, "choose a different password of at least 12 bytes") }
+    let c = provider.client()?
+    defer c.close()
+    let login = c.login(who.user.username, current)?
+    defer { let _ = try c.logout(login) }
+    if login.user.id != who.user.id || !login.user.policy.admin || login.user.policy.disabled { fail denied() }
+    c.change_password(login, current, next)?
+    d.execute("DELETE FROM sessions WHERE user_id=?1 AND id<>?2", [val(who.user.id), val(who.session)])?
+    d.audit("password", who.user.id)?
+}

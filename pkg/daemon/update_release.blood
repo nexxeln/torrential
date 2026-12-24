@@ -1,7 +1,6 @@
 /// Fetching a release, checking it, trying it as an engine, and installing it.
 namespace daemon.update.release
 
-const RELEASES: str = "https://github.com/nexxeln/torrential/releases"
 /// Names the container image torrential runs from, which the Dockerfile sets. A newer image updates it, so it never
 /// looks for releases itself.
 const IMAGE: str = "TORRENTIAL_IMAGE"
@@ -17,15 +16,18 @@ const TRIAL_WITHIN: u64 = 20 * SECOND
 /// Where releases come from. It knows the proxies from the start, because a task cannot read the process's environment.
 pub struct Releases { base: str, proxies: fetch.Proxies }
 
-/// The GitHub releases. A test reads releases only from the server it names in `RELEASES`.
+/// Never replace the fork with an upstream executable. Tests can still supply a release server.
 pub fn Releases.from_env(env: daemon.Env) -> Option<Releases> needs { std.sys.Env } {
-    if env.get(IMAGE).is_some() { return .None }
-    let base = if env.is_test() { env.hook(daemon.hooks.RELEASES)? } else { RELEASES }
+    if env.get(IMAGE).is_some() || !env.is_test() { return .None }
+    let base = env.hook(daemon.hooks.RELEASES)?
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
     .Some(Releases { base, proxies: fetch.Proxies.from_env() })
 }
 
 pub fn Releases.required(env: daemon.Env) -> Releases needs { std.sys.Env } fails { core.Error } {
+    if !env.is_test() {
+        fail core.Error.new(.Usage, "Drewh Movies does not install upstream releases").hinted("rebuild from the fork to update")
+    }
     if env.get(IMAGE) is .Some(image) {
         fail core.Error.new(.Usage, "torrential runs from the container image $image").hinted("pull the newer image and recreate the container: docker pull $image")
     }

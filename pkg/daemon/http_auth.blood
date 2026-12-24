@@ -1,0 +1,127 @@
+namespace daemon.http
+
+@derive(core.Wire)
+struct Credentials { username: str, password: str }
+@derive(core.Wire)
+struct ChangePassword { current: str, next: str }
+@derive(core.Wire)
+struct RevokeSession { id: str }
+
+fn Connection.auth_error(mut c: Connection, ctx: daemon.Ctx, r: Request, status: str, message: str) -> bool
+    needs { Serving } fails { Gone } {
+    c.json(ctx, status, "{\"error\":{\"message\":${core.json.encode(message)}}}", r)?
+}
+
+fn Connection.auth_page(mut c: Connection, ctx: daemon.Ctx, r: Request, path: str) -> bool needs { Serving } fails { Gone } {
+    for file in ctx.assets {
+        if file.path == path {
+            let (bytes, _) = file.read(false)
+            let kind = if path.ends_with(".js") { "text/javascript" } else if path.ends_with(".css") { "text/css" } else { "text/html; charset=utf-8" }
+            return c.send(ctx, "200 OK", kind, "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n$APP_POLICY", bytes, r)?
+        }
+    }
+    c.empty(ctx, "404 Not Found", "", false)?
+}
+
+fn Connection.signed(mut c: Connection, ctx: daemon.Ctx, r: Request, token: str) -> bool needs { Serving } fails { Gone } {
+    let secure = ctx.devices.addressing().exposure.secure(r.host())
+    c.send(ctx, "200 OK", JSON, "Cache-Control: no-store\r\n${auth.cookie(token, secure)}", b"{}", r)?
+}
+
+fn Connection.auth_failure(mut c: Connection, ctx: daemon.Ctx, r: Request, error: core.Error) -> bool needs { Serving } fails { Gone } {
+    if error.code == core.ErrorCode.NotPaired || error.message == "Jellyfin returned HTTP 401" || error.message == "Jellyfin returned HTTP 403" {
+        return c.auth_error(ctx, r, "403 Forbidden", "Check your credentials and administrator access.")?
+    }
+    if error.code == core.ErrorCode.Usage || error.message == "Jellyfin returned HTTP 400" {
+        return c.auth_error(ctx, r, "400 Bad Request", "Check your input and password requirements.")?
+    }
+    c.auth_error(ctx, r, "503 Service Unavailable", "Account verification unavailable. Try again later.")?
+}
+
+/// Every browser request passes here, including loopback and media requests.
+fn Connection.account_gate(mut c: Connection, ctx: daemon.Ctx, r: Request) -> bool needs { Serving } fails { Gone } {
+    let post = r.method == .Post
+    let path = r.path.clone()
+    if !post && path == "/healthz" { return c.empty(ctx, "200 OK", "", false)? }
+    if !post && (path == "/account.css" || path == "/account.js") { return c.auth_page(ctx, r, path)? }
+    if !post && path == "/login" { return c.auth_page(ctx, r, "/account.html")? }
+    // In addition to the JSON-only parser and Fetch Metadata checks, require
+    // the exact browser origin, including scheme and port, on every mutation.
+    if post {
+        let host = r.host() ?? ""
+        let scheme = if ctx.devices.addressing().exposure.secure(r.host()) { "https" } else { "http" }
+        if host.is_empty() || r.from.origin != .Some("$scheme://$host") {
+            return c.auth_error(ctx, r, "403 Forbidden", "Same-origin request required.")?
+        }
+    }
+    if path == "/api/pair" || path.starts_with("/api/devices") {
+        return c.empty(ctx, "410 Gone", "", false)?
+    }
+    if post && (path == "/api/auth/login" || path == "/api/auth/password") {
+        if !ctx.devices.attempt(c.peer.ip(), daemon.log.now()) {
+            return c.empty(ctx, "429 Too Many Requests", "Retry-After: 60\r\n", false)?
+        }
+    }
+    if post && path == "/api/auth/login" {
+        let input = core.json.decode_bytes<Credentials>(r.body) ?? return c.auth_error(ctx, r, "400 Bad Request", "Enter a username and password.")?
+        let result: Result<str, core.Error> = try ctx.devices.login(ctx.accounts, input.username, input.password)
+        return match result {
+            .Ok(token) => c.signed(ctx, r, token)?,
+            .Err(e) => { let _ = try ctx.devices.audit("login_failed", ""); c.auth_failure(ctx, r, e)? },
+        }
+    }
+    if post && path == "/api/auth/logout" {
+        ctx.devices.logout(r.session ?? "") ?? return c.empty(ctx, "503 Service Unavailable", "", false)?
+        return c.signed(ctx, r, "")?
+    }
+    let result: Result<daemon.devices.SignedIn, core.Error> = try ctx.devices.identify(ctx.accounts, r.session ?? "")
+    let who = match result {
+        .Ok(who) => who,
+        .Err(e) => {
+            if e.code != core.ErrorCode.NotPaired { return c.auth_failure(ctx, r, e)? }
+            if post || path.starts_with("/api/") { return c.auth_error(ctx, r, "401 Unauthorized", "Sign in required.")? }
+            return c.empty(ctx, "303 See Other", "Location: /login\r\nCache-Control: no-store\r\n", false)?
+        },
+    }
+    if !post && path == "/account" { return c.auth_page(ctx, r, "/account.html")? }
+    if path.starts_with("/api/auth/") {
+        if !post && path == "/api/auth/me" { return c.json(ctx, "200 OK", core.json.encode(who.user), r)? }
+        if !post && path == "/api/auth/sessions" {
+            let sessions = ctx.devices.sessions(who) ?? return c.empty(ctx, "503 Service Unavailable", "", false)?
+            return c.json(ctx, "200 OK", core.json.encode(sessions), r)?
+        }
+        if post && path == "/api/auth/sessions/revoke" {
+            let input = core.json.decode_bytes<RevokeSession>(r.body) ?? return c.empty(ctx, "400 Bad Request", "", false)?
+            let id = input.id.clone()
+            ctx.devices.revoke(who, id) ?? return c.empty(ctx, "503 Service Unavailable", "", false)?
+            if id == who.session { return c.signed(ctx, r, "")? }
+            return c.json(ctx, "200 OK", "{}", r)?
+        }
+        if post && path == "/api/auth/password" {
+            let input = core.json.decode_bytes<ChangePassword>(r.body) ?? return c.empty(ctx, "400 Bad Request", "", false)?
+            let changed: Result<(), core.Error> = try ctx.devices.password(ctx.accounts, who, input.current, input.next)
+            if changed is .Err(e) { return c.auth_failure(ctx, r, e)? }
+            return c.json(ctx, "200 OK", "{}", r)?
+        }
+        return c.empty(ctx, "405 Method Not Allowed", "", false)?
+    }
+    if path == "/devices" || path == "/pair" { return c.empty(ctx, "303 See Other", "Location: /account\r\n", false)? }
+    if c.stranger is .Some(id) {
+        c.stranger = .None
+        if !ctx.strangers.leave(id) { fail Gone {} }
+    }
+    c.session_hash = .Some(auth.digest(r.session ?? ""))
+    c.recheck = daemon.log.now() + 5
+    c.answer(ctx, r, .Local)?
+}
+
+/// A movie or event stream can outlive the request that opened it.
+fn Connection.check_stream(mut c: Connection, ctx: daemon.Ctx) needs { Serving } fails { Gone } {
+    if c.session_hash is .Some(hash) {
+        let now = daemon.log.now()
+        if now >= c.recheck {
+            let _ = ctx.devices.identify_hash(ctx.accounts, hash) ?? fail Gone {}
+            c.recheck = now + 5
+        }
+    }
+}

@@ -68,7 +68,7 @@ fn App.home_asked(mut a: App) needs { Page } {
 
 fn App.home_look(mut a: App, query: str) needs { Page } {
     a.home.turn += 1
-    name_tab(if query.is_empty() { "torrential" } else { web.text.glue([query, " · torrential"]) })
+    name_tab(if query.is_empty() { "Drewh Movies" } else { web.text.glue([query, " · Drewh Movies"]) })
     let words = web.text.trim(query)
     if words != a.home.words {
         a.stop(a.home.request)

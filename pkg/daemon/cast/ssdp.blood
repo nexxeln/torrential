@@ -22,6 +22,8 @@ const READ: u64 = 8192
 /// Where searches go.
 @derive(Eq, Show)
 pub enum Find {
+    /// No LAN discovery in the seedbox stack.
+    Disabled
     /// The UPnP multicast group, from each address on the home network.
     Multicast
     /// One address, for a test's fake renderer.
@@ -50,6 +52,7 @@ pub fn search(find: Find, sources: Vec<std.sys.Ipv4Addr>) -> Vec<Heard>
     let sockets: Vec<std.os.Fd> = []
     defer { for fd in move sockets { std.sys.Net.close_quiet(move fd) } }
     let to = match find {
+        .Disabled => return [],
         .Multicast => {
             for ip in sources {
                 let opened: Option<std.os.Fd> = try multicast_socket(ip)

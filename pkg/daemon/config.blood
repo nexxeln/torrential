@@ -2,6 +2,7 @@
 namespace daemon.config
 
 pub struct Config {
+    pub jellyfin: Option<Jellyfin> = .None
     pub downloads: Option<str> = .None
     pub search: search.SearchConfig = search.SearchConfig {}
     pub file: Option<str> = .None
@@ -85,6 +86,7 @@ struct Overrides {
 
 /// The whole file as it is written, before any of it is judged.
 struct File {
+    jellyfin: Option<Jellyfin> = .None
     downloads_dir: Option<Spot> = .None
     sources: Sources = Sources {}
     preferences: Overrides = Overrides {}
@@ -102,7 +104,30 @@ struct File {
     public_address: Option<Spot> = .None
 }
 
-const FILE_KEYS: [str; 12] = ["downloads", "sources", "preferences", "updates", "player", "subtitles", "catalog", "ffmpeg", "plays", "server", "torrent_interface", "public_address"]
+const FILE_KEYS: [str; 13] = ["downloads", "sources", "preferences", "updates", "player", "subtitles", "catalog", "ffmpeg", "plays", "server", "torrent_interface", "public_address", "jellyfin"]
+
+/// Only the credential source belongs in config.yaml.
+pub struct Jellyfin {
+    pub url: str = "http://jellyfin:8096"
+    pub public_url: Option<str> = .None
+    pub api_key_env: str = "JELLYFIN_API_KEY"
+    pub library_path: str = "/media"
+}
+
+fn jellyfin_settings(mut r: daemon.yaml.Reader) -> Jellyfin fails { daemon.yaml.Fault } {
+    let out = Jellyfin {}
+    let m = r.members()?
+    while r.member(mut m, ["url", "public_url", "api_key_env", "library_path"])? is .Some(name) {
+        let value = r.string()?
+        match name {
+            "url" => out.url = value,
+            "public_url" => out.public_url = .Some(value),
+            "api_key_env" => out.api_key_env = value,
+            _ => out.library_path = value,
+        }
+    }
+    out
+}
 
 fn spot(mut r: daemon.yaml.Reader) -> Option<Spot> fails { daemon.yaml.Fault } {
     if r.absent()? { return .None }
@@ -215,6 +240,7 @@ fn members(mut r: daemon.yaml.Reader) -> File fails { daemon.yaml.Fault } {
             "plays" => out.plays_max = sole_spot(mut r, ["max"])?,
             "server" => out.server = flag(mut r, false)?,
             "torrent_interface" => out.torrent_interface = spot(mut r)?,
+            "jellyfin" => out.jellyfin = .Some(jellyfin_settings(mut r)?),
             _ => out.public_address = spot(mut r)?,
         }
     }
@@ -268,6 +294,7 @@ pub fn is_interface_name(name: str) -> bool {
 fn parse(text: str, env: daemon.Env) -> Config fails { daemon.yaml.Problem } {
     let file = whole(text)?
     let out = Config {}
+    out.jellyfin = file.jellyfin.clone()
     if file.downloads_dir is .Some(dir) {
         let expanded = env.expand_home(dir.text)
         if !daemon.files.is_absolute(expanded) { fail at(dir.line, "downloads.dir ${core.text.quoted(dir.text)} must be an absolute path or start with ~/") }

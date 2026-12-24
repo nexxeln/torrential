@@ -1,0 +1,45 @@
+/// Operator-only diagnostics run locally, never via a paired device's RPC connection.
+namespace cli.client
+
+fn jellyfin_run(env: daemon.Env, command: str, mode: cli.output.Mode) -> u8
+    needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    let paths = daemon.Paths.from_process(env)?
+    let settings = daemon.config.Config.load(paths, env)?.jellyfin ?? fail core.Error.new(.Usage, "configure jellyfin in config.yaml first")
+    let missing = core.Error.new(.Usage, "Jellyfin API key unavailable; check the configured environment variable or secret file")
+    let key = match env.get(settings.api_key_env) {
+        .Some(value) => value.clone(),
+        .None => {
+            let path = env.get("${settings.api_key_env}_FILE") ?? fail missing
+            core.text.trim(std.sys.Fs.read_text(path) ?? fail missing)
+        },
+    }
+    let client = jellyfin.Client.open(settings.url, key)?
+    defer jellyfin.Client.close(move client)
+    let rows: Vec<Vec<cli.output.Cell>> = []
+    let header: Vec<str> = []
+    let payload = ""
+    match command {
+        "jellyfin users" => {
+            header = ["ID", "NAME", "ADMIN", "DISABLED"]
+            let users = client.users()?
+            for u in users {
+                rows.push([cli.output.cell(u.id), cli.output.cell(u.name), cli.output.cell(if u.policy.admin { "yes" } else { "no" }),
+                    cli.output.cell(if u.policy.disabled { "yes" } else { "no" })])
+            }
+            payload = "{\"type\":\"jellyfin_users\",\"users\":${core.json.encode(users)}}"
+        }
+        "jellyfin libraries" => {
+            header = ["ID", "NAME", "PATHS"]
+            let libraries = client.libraries()?
+            for l in libraries { rows.push([cli.output.cell(l.id), cli.output.cell(l.name), cli.output.cell(core.text.join(l.paths, ", "))]) }
+            payload = "{\"type\":\"jellyfin_libraries\",\"libraries\":${core.json.encode(libraries)}}"
+        }
+        _ => {
+            header = ["SERVER", "VERSION", "STATUS"]
+            let info = client.status()?
+            rows.push([cli.output.cell(info.name), cli.output.cell(info.version), cli.output.cell("healthy")])
+            payload = cli.output.typed("jellyfin_status", info)
+        }
+    }
+    cli.output.emit(mode, cli.output.Doc { body: .Table { header, rows }, summary: [], next: .None }, payload)
+}

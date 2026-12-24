@@ -1,0 +1,81 @@
+namespace jellyfin
+
+@derive(core.Wire)
+pub struct User {
+    @core.Wire(rename: "Id") pub id: str
+    @core.Wire(rename: "Name") pub name: str
+    @core.Wire(rename: "Policy") pub policy: Policy
+}
+
+@derive(core.Wire)
+pub struct Policy {
+    @core.Wire(rename: "IsAdministrator") pub admin: bool
+    @core.Wire(rename: "IsDisabled") pub disabled: bool
+    @core.Wire(rename: "EnableAllFolders") pub all_folders: bool
+    @core.Wire(rename: "EnabledFolders") pub folders: Vec<str>
+}
+
+pub fn Client.users(c: Client) -> Vec<User> needs { Network } fails { core.Error } {
+    decode<Vec<User>>(c.admin("GET", "/Users", "")?)?
+}
+
+pub fn Client.user(c: Client, user: str) -> User needs { Network } fails { core.Error } {
+    decode<User>(c.admin("GET", "/Users/${id(user)?}", "")?)?
+}
+
+pub fn Client.create_user(c: Client, name: str, password: str) -> User needs { Network } fails { core.Error } {
+    if password.is_empty() { fail core.Error.new(.Usage, "a Jellyfin password is required") }
+    // Jellyfin grants all libraries by default. Do not install the caller's
+    // password until a read-back confirms that the account has no access.
+    let temporary = random_hex()?
+    let body = "{\"Name\":${std.json.encode(name)},\"Password\":${std.json.encode(temporary)}}"
+    let created = decode<User>(c.admin("POST", "/Users/New", body)?)?
+    errdefer { let _ = try c.delete_user(created.id) }
+    c.restrict_libraries(created.id, [])?
+    let restricted = c.user(created.id)?
+    if restricted.policy.admin || restricted.policy.all_folders || !restricted.policy.folders.is_empty() {
+        fail core.Error.new(.FetchFailed, "Jellyfin did not restrict the new account")
+    }
+    let change = "{\"CurrentPw\":${std.json.encode(temporary)},\"NewPw\":${std.json.encode(password)}}"
+    let _ = c.admin("POST", "/Users/Password?userId=${id(created.id)?}", change)?
+    restricted
+}
+
+pub fn Client.delete_user(c: Client, user: str) needs { Network } fails { core.Error } {
+    let _ = c.admin("DELETE", "/Users/${id(user)?}", "")?
+}
+
+/// Jellyfin replaces the entire policy. Carry unknown and version-specific fields through.
+fn policy_body(text: str, changes: Vec<(str, str)>) -> str fails { core.Error } {
+    let user = std.json.decode<std.json.Value>(text) ?? fail malformed()
+    let policy = user.get("Policy") ?? fail malformed()
+    if policy is .Object { keys, values } {
+        let fields: Vec<str> = []
+        for i in 0..keys.len() {
+            if !changes.any({ pair => pair.0 == keys[i] }) {
+                fields.push("${std.json.encode(keys[i])}:${std.json.encode(values[i])}")
+            }
+        }
+        for pair in changes { fields.push("${std.json.encode(pair.0)}:${pair.1}") }
+        return "{${core.text.join(fields, ",")}}"
+    }
+    fail malformed()
+}
+
+fn Client.policy(c: Client, user: str, changes: Vec<(str, str)>) needs { Network } fails { core.Error } {
+    let route = "/Users/${id(user)?}"
+    let body = policy_body(c.admin("GET", route, "")?, changes)?
+    let _ = c.admin("POST", "$route/Policy", body)?
+}
+
+pub fn Client.set_disabled(c: Client, user: str, disabled: bool) needs { Network } fails { core.Error } {
+    c.policy(user, [("IsDisabled", std.json.encode(disabled))])?
+}
+
+pub fn Client.restrict_libraries(c: Client, user: str, libraries: Vec<str>) needs { Network } fails { core.Error } {
+    let folders: Vec<str> = []
+    for library in libraries { folders.push(id(library)?) }
+    c.policy(user, [("IsAdministrator", "false"), ("EnableAllFolders", "false"),
+        ("EnabledFolders", std.json.encode(folders)), ("EnableContentDeletion", "false"),
+        ("EnableContentDeletionFromFolders", "[]")])?
+}

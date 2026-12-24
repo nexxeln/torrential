@@ -79,6 +79,7 @@ test "a search asks twice, listens three seconds, and hears one address on the n
         assert took > 3_100_000_000 && took < 6_000_000_000
         // Nowhere to search from.
         assert search(.Multicast, [])? == []
+        assert search(.Disabled, [std.sys.Ipv4Addr.LOCALHOST])? == []
     }
 }
 

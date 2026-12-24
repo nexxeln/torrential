@@ -41,6 +41,7 @@ fn Connection.put(mut c: Connection, event: core.Event) {
 /// Sends every event there is for a connection that follows them, and says what to wait for then.
 fn Connection.tell_all(mut c: Connection, ctx: daemon.Ctx) -> Pause needs { Serving } fails { Gone } {
     while c.flush()? {
+        c.check_stream(ctx)?
         let told: daemon.server.Told = match std.mem.replace<Option<Follows>>(mut c.follows, .None) {
             .None => return .Over,
             .Some(f) => {

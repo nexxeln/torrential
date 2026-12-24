@@ -21,6 +21,7 @@ pub struct Request {
     from: Sender = Sender {}
     /// The device token in the request's cookie.
     pub cookie: Option<str> = .None
+    session: Option<str> = .None
     /// The token in an `Authorization: Bearer` header, which this user's torrential sends.
     bearer: Option<str> = .None
     /// Whether the client takes an answer packed with gzip.
@@ -153,6 +154,7 @@ fn head(bytes: [u8]) -> Head {
     if l.header("transfer-encoding").is_some() { return .Refused("411 Length Required") }
     let connection = l.header("connection") ?? ""
     .Whole(Request {
+        session: named_cookie(l.header("cookie") ?? "", auth.COOKIE),
         method, path, query, range: l.header("range"), from, cookie: cookie(l.header("cookie") ?? ""), bearer: bearer(l.header("authorization") ?? ""), unpacks: unpacks(l.header("accept-encoding") ?? ""),
         agent: l.header("user-agent"), forwarded: forwarded(l.header("x-forwarded-for")),
         keep_alive: if l.minor == 1 { connection != "close" } else { connection == "keep-alive" }, chunks: l.minor == 1, length,
@@ -160,8 +162,12 @@ fn head(bytes: [u8]) -> Head {
 }
 
 fn cookie(header: str) -> Option<str> {
+    named_cookie(header, daemon.devices.COOKIE)
+}
+
+fn named_cookie(header: str, name: str) -> Option<str> {
     for one in core.text.split(header, ";") {
-        if core.text.after(core.text.trim(one), daemon.devices.COOKIE) is .Some(rest) { if core.text.after(rest, "=") is .Some(token) { return .Some(token) } }
+        if core.text.after(core.text.trim(one), "$name=") is .Some(token) { return .Some(token) }
     }
     .None
 }
@@ -249,7 +255,7 @@ enum Refusal {
 /// this user's token over loopback lets a request in, and so does a paired device's token, such as torrential's on another
 /// machine. A cast URL is let in by its grant alone, anything else over loopback is this machine, and from the network a paired
 /// device's cookie lets it in.
-fn ask(peer: Peer, request: Request, port: u16, devices: daemon.devices.Devices, now: i64) -> daemon.devices.Asker needs { std.sys.Fs } fails { Refusal } {
+fn ask(peer: Peer, request: Request, port: u16, devices: daemon.devices.Devices, now: i64, legacy: bool) -> daemon.devices.Asker needs { std.sys.Fs } fails { Refusal } {
     let addressing = devices.addressing()
     match peer {
         .Loopback => {
@@ -271,8 +277,10 @@ fn ask(peer: Peer, request: Request, port: u16, devices: daemon.devices.Devices,
     if request.path == daemon.wire.PATH {
         let token = request.bearer.clone() ?? fail Refusal.Unauthorized
         if peer == .Loopback && devices.is_local(token) { return .Local }
+        if !legacy { fail Refusal.Unauthorized }
         return match devices.holder(token, peer.ip(), now) { .Some(device) => .Device { id: device.id.clone() }, .None => fail Refusal.Unauthorized }
     }
+    if !legacy { return .Stranger { removed: false } }
     if request.path.starts_with(daemon.devices.CAST) {
         return match devices.granted(request.path) { .Some(granted) => .Cast { granted }, .None => fail Refusal.CastEnded }
     }

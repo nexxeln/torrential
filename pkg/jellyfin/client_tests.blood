@@ -1,0 +1,83 @@
+namespace jellyfin
+
+test "policy changes preserve unrelated Jellyfin settings" {
+    let doc = "{\"Policy\":{\"EnableAllFolders\":true,\"Extra\":{\"Nested\":[1,\"quoted\\\"\"]}}}"
+    let changed = policy_body(doc, [("EnableAllFolders", "false"), ("EnabledFolders", "[]")])?
+    assert changed == "{\"Extra\":{\"Nested\":[1,\"quoted\\\"\"]},\"EnableAllFolders\":false,\"EnabledFolders\":[]}"
+    assert (try policy_body("{}", [])) is .Err(_)
+    assert encoded("A & B") == "A%20%26%20B"
+    assert (try id("../Users")) is .Err(_)
+}
+
+test "Jellyfin errors omit credentials and untrusted response bodies" {
+    provide { std.sys.Host } {
+        let secret = "do-not-log-this"
+        let result: Result<Client, core.Error> = try Client.open("http://user:$secret@localhost", secret)
+        match move result {
+            .Err(e) => { assert !e.message.contains(secret) }
+            .Ok(c) => { Client.close(move c); assert false }
+        }
+        let bad: Result<User, core.Error> = try decode<User>(secret)
+        assert bad is .Err(e) && !e.message.contains(secret)
+        assert (try credential("key\r\ninjected")) is .Err(_)
+        let offline = Client.open("http://127.0.0.1:1", secret)?
+        defer Client.close(move offline)
+        let outage: Result<Server, core.Error> = try offline.status()
+        assert outage is .Err(e) && e.message == "cannot reach Jellyfin"
+    }
+}
+
+test "disposable Jellyfin authenticates, restricts, refreshes and revokes" {
+    provide { std.sys.Host } {
+        let folder = std.sys.Env.var("DREWH_TEST_SECRETS") ?? return
+        let port = std.sys.Env.var("DREWH_TEST_PORT") ?? "8096"
+        let key = core.text.trim(std.sys.Fs.read_text("$folder/secrets/jellyfin-key")?)
+        let password = core.text.trim(std.sys.Fs.read_text("$folder/jellyfin-admin-password")?)
+        let c = Client.open("http://127.0.0.1:$port/", key)?
+        defer Client.close(move c)
+        assert c.status()?.name == "Drewh Movies (test)"
+        let admin = c.login("drew", password)?
+        assert admin.user.policy.admin
+        c.logout(admin)?
+        let pass = random_hex()?
+        let a = c.create_user("alice", pass)?
+        defer { let _ = try c.delete_user(a.id) }
+        let b = c.create_user("bob", pass)?
+        defer { let _ = try c.delete_user(b.id) }
+        let name = "Private & Test"
+        c.create_library(name, "/media/$name", "movies")?
+        defer { let _ = try c.remove_library(name) }
+        let libraries = c.libraries()?
+        assert libraries.len() == 1 && libraries[0].name == name
+        let library = libraries[0].id.clone()
+        c.restrict_libraries(a.id, [library.clone()])?
+        let alice = c.login("alice", pass)?
+        let bob = c.login("bob", pass)?
+        assert c.views(alice)?.any({ v => v.name == name })
+        assert !c.views(bob)?.any({ v => v.name == name })
+        let file = "/media/$name/Probe (2025).mp4"
+        c.media_added(file)?
+        c.refresh()?
+        let until = std.sys.Clock.now() + 30_000_000_000
+        while !c.media(alice, library, 0)?.any({ item => item.path == .Some(file.clone()) }) {
+            assert std.sys.Clock.now() < until
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+        match (try c.media(bob, library, 0)) {
+            .Ok(items) => { assert items.is_empty() }
+            .Err(e) => { assert e.message == "Jellyfin returned HTTP 401" }
+        }
+        let _ = c.views(bob)?
+        let changed = random_hex()?
+        c.change_password(alice, pass, changed)?
+        let again = c.login("alice", changed)?
+        c.revoke_sessions(a.id)?
+        let revoked: Result<Vec<Item>, core.Error> = try c.views(again)
+        assert revoked is .Err(e) && e.message == "Jellyfin returned HTTP 401"
+        c.logout(bob)?
+        c.set_disabled(b.id, true)?
+        assert c.user(b.id)?.policy.disabled
+        c.set_disabled(b.id, false)?
+        assert !c.user(b.id)?.policy.disabled
+    }
+}

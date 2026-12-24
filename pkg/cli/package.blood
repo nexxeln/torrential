@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "core" },
+        Dep { name: "jellyfin", caps: [.Clock, .Env, .Fs, .Net, .Random] },
         Dep { name: "btorrent", caps: [.Clock, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true },
         Dep { name: "torrents", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
         Dep { name: "assets", allow_ffi: true },

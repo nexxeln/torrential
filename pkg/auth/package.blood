@@ -1,0 +1,5 @@
+Package {
+    name: "auth"
+    caps: [.Random]
+    deps: [Dep { name: "core" }]
+}

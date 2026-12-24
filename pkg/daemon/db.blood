@@ -13,6 +13,7 @@ fn migrations() -> Vec<str> {
         "CREATE TABLE devices ( id TEXT PRIMARY KEY, token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32), name TEXT NOT NULL, added_at INTEGER NOT NULL, seen_at INTEGER NOT NULL ) STRICT;",
         "CREATE TABLE plays ( job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, watched_at INTEGER NOT NULL, by_hand INTEGER NOT NULL DEFAULT 0 CHECK (by_hand IN (0, 1)), device INTEGER NOT NULL, inode INTEGER NOT NULL ) STRICT;\nCREATE TABLE plays_folder ( one INTEGER PRIMARY KEY CHECK (one = 1), device INTEGER NOT NULL, inode INTEGER NOT NULL ) STRICT;\nCREATE TABLE deletions ( job TEXT NOT NULL, play TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, bytes INTEGER NOT NULL ) STRICT;",
         "ALTER TABLE devices ADD COLUMN seen_from TEXT;",
+        "DELETE FROM devices;\nCREATE TABLE users (jellyfin_id TEXT PRIMARY KEY, username TEXT NOT NULL, role TEXT NOT NULL, enabled INTEGER NOT NULL, checked_at INTEGER NOT NULL) STRICT;\nCREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(jellyfin_id) ON DELETE CASCADE, token_hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, expires INTEGER NOT NULL) STRICT;\nCREATE INDEX sessions_user ON sessions(user_id);\nCREATE TABLE audit_log (at INTEGER NOT NULL, event TEXT NOT NULL, user_id TEXT NOT NULL) STRICT;",
     ]
 }
 

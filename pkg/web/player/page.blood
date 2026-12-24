@@ -183,7 +183,7 @@ pub fn App.player_leave(mut a: App) needs { Page } {
     for part in a.player.parts.clone() { if part.exists() { part.release() } }
     if a.player.native.exists() { a.player.native.release() }
     a.player = Player { round: a.player.round, frames: a.player.frames.clone(), coming: a.player.coming.clone() }
-    name_tab("torrential")
+    name_tab("Drewh Movies")
 }
 
 /// The film or series a video belongs to.
@@ -825,7 +825,7 @@ pub fn App.player_settle(mut a: App) needs { Page } {
         let title = a.player_name()
         if title.is_empty() { "" } else { match a.player_episode() { .Some(e) => web.text.glue([title, " ", web.words.episode_code(e.episode)]), .None => title } }
     }
-    name_tab(if name.is_empty() { "torrential" } else { web.text.glue([name, " · torrential"]) })
+    name_tab(if name.is_empty() { "Drewh Movies" } else { web.text.glue([name, " · Drewh Movies"]) })
 }
 
 /// A key was pressed anywhere. Until the video plays, only Back does something, and a TV's browser is kept from also

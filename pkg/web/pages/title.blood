@@ -50,9 +50,9 @@ fn App.title_name(a: App) needs { Page } {
     name_tab(match a.kept.pages.get(a.title_id()) {
         .Some(page) => {
             let year = match page.details.card.year { .Some(y) => if y == 0 { "" } else { web.text.glue([" (", web.text.whole(y.to_u64()), ")"]) }, .None => "" }
-            web.text.glue([page.details.card.name, year, " · torrential"])
+            web.text.glue([page.details.card.name, year, " · Drewh Movies"])
         }
-        .None => "torrential",
+        .None => "Drewh Movies",
     })
 }
 
