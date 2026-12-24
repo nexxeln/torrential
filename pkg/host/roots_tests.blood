@@ -38,9 +38,12 @@ test "blanks do not count in a certificate, and its padding may be missing but n
 }
 
 test "the variables name the places, even when one of them is empty" {
-    assert Places.named(.None, .None).is_none() && Places.named(.None, .Some("")).is_none() && Places.named(.None, .Some("::")).is_none()
+    assert Places.named(.None, .None).is_none() && Places.named(.None, .Some("")).is_none() && Places.named(.None, .Some(if std.os.target() is .Windows { ";;" } else { "::" })).is_none()
     assert Places.named(.Some(""), .None) == .Some(Places { file: .Some(""), folders: [] })
-    assert Places.named(.Some("/a"), .Some(":/b::/c d")) == .Some(Places { file: .Some("/a"), folders: ["/b", "/c d"] })
+    assert named_apart(.Some("/a"), .Some(":/b::/c d"), ":") == .Some(Places { file: .Some("/a"), folders: ["/b", "/c d"] })
+    assert named_apart(.None, .Some("C:\\a b;;D:\\c"), ";") == .Some(Places { file: .None, folders: ["C:\\a b", "D:\\c"] })
+    let one = if std.os.target() is .Windows { "C:\\certs" } else { "/certs" }
+    assert Places.named(.None, .Some(one.clone())) == .Some(Places { file: .None, folders: [one] })
 }
 
 test "the certificates of a file and of folders count together, each once" {
