@@ -880,6 +880,8 @@ fn settings_for(network: Network, port: u16, interface: Option<str>) -> btorrent
         // queued with every peer.
         request_queue_time: 1,
         disk_io_write_mode: .OsCache, alert_queue_size: 10000,
+        // While the disk hangs, this much waits for it in memory, and then peers wait too. By default it is 100 MiB.
+        max_queued_disk_bytes: 16777216,
         // Status, errors, storage, the DHT and finished pieces.
         alert_mask: 64 | 1 | 8 | 1024 | 4194304,
         // Nothing is uploaded: peers stay choked, and what a choked peer asks for is refused.
