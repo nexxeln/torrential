@@ -72,8 +72,13 @@ if ($Service) {
   Must 'engine install'
   & schtasks /Query /TN "torrential engine"
   Must 'schtasks /Query'
-  & "$dir\torrential.exe" engine status
-  Must 'engine status'
+  # The task starts it by itself, a little later.
+  $until = (Get-Date).AddSeconds(30)
+  do {
+    Start-Sleep -Milliseconds 200
+    $status = & "$dir\torrential.exe" engine status --json | ConvertFrom-Json
+  } until ($status.engine -eq 'running' -or (Get-Date) -gt $until)
+  if ($status.engine -ne 'running') { throw "30 s after the task started, the engine is $($status.engine)" }
   & "$dir\torrential.exe" engine uninstall
   Must 'engine uninstall'
   & schtasks /Query /TN "torrential engine" 2>$null
